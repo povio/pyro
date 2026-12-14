@@ -1,0 +1,1055 @@
+diff --git a/Source/JavaScriptCore/wasm/WasmFunctionParser.h b/Source/JavaScriptCore/wasm/WasmFunctionParser.h
+index eea8bb23..bb6be2bb 100644
+--- a/Source/JavaScriptCore/wasm/WasmFunctionParser.h
++++ b/Source/JavaScriptCore/wasm/WasmFunctionParser.h
+@@ -445,6 +445,30 @@ private:
+     unsigned m_unreachableBlocks { 0 };
+     unsigned m_loopIndex { 0 };
+     unsigned m_callProfileIndex { 0 };
++
++    struct UnreachableControlFrame {
++        BlockType blockType;
++        BlockSignature signature;
++        size_t stackBase { 0 };
++        bool unreachable { false };
++        size_t localInitStackHeight { 0 };
++    };
++    Vector<UnreachableControlFrame, 8> m_unreachableControlStack;
++    Vector<std::optional<Type>, 16> m_unreachableOperandStack;
++
++    void enterUnreachable();
++    void exitUnreachable();
++    [[nodiscard]] PartialResult unreachablePop(std::optional<Type>&);
++    [[nodiscard]] PartialResult unreachablePopExpect(Type expected, ASCIILiteral what);
++    void unreachablePush(std::optional<Type>);
++    void unreachableSetUnreachable();
++    unsigned unreachableBranchTargetArity(uint32_t target) const;
++    Type unreachableBranchTargetType(uint32_t target, unsigned index) const;
++    bool unreachableIsTry(uint32_t target) const;
++    bool unreachableIsTopLevel(uint32_t target) const;
++    bool unreachableIsAnyCatch(uint32_t target) const;
++    [[nodiscard]] PartialResult checkUnreachableBranchTarget(uint32_t target, bool consume);
++    [[nodiscard]] PartialResult checkUnreachableResults(const BlockSignature&, const UnreachableControlFrame&);
+ };
+ 
+ WTF_MAKE_TZONE_ALLOCATED_TEMPLATE_IMPL(template<typename Context>, FunctionParser<Context>);
+@@ -584,8 +608,11 @@ auto FunctionParser<Context>::parseBody() -> PartialResult
+         m_context.willParseOpcode();
+         if (m_unreachableBlocks)
+             WASM_FAIL_IF_HELPER_FAILS(parseUnreachableExpression());
+-        else
++        else {
+             WASM_FAIL_IF_HELPER_FAILS(parseExpression());
++            if (m_unreachableBlocks)
++                enterUnreachable();
++        }
+         m_context.didParseOpcode();
+     }
+     WASM_FAIL_IF_HELPER_FAILS(m_context.endTopLevel(m_expressionStack.span()));
+@@ -3953,6 +3980,166 @@ FOR_EACH_WASM_MEMORY_STORE_OP(CREATE_CASE)
+     return { };
+ }
+ 
++template<typename Context>
++void FunctionParser<Context>::enterUnreachable()
++{
++    const auto& entry = m_controlStack.last();
++    BlockType bt = BlockType::Block;
++    if (ControlType::isTopLevel(entry.controlData))
++        bt = BlockType::TopLevel;
++    else if (ControlType::isIf(entry.controlData))
++        bt = BlockType::If;
++    else if (ControlType::isTry(entry.controlData))
++        bt = BlockType::Try;
++    else if (ControlType::isAnyCatch(entry.controlData))
++        bt = BlockType::Catch;
++
++    m_unreachableControlStack.clear();
++    m_unreachableOperandStack.clear();
++    m_unreachableControlStack.append(UnreachableControlFrame {
++        bt,
++        entry.controlData.signature(),
++        0,
++        true,
++        entry.localInitStackHeight
++    });
++}
++
++template<typename Context>
++void FunctionParser<Context>::exitUnreachable()
++{
++    m_unreachableControlStack.clear();
++    m_unreachableOperandStack.clear();
++}
++
++template<typename Context>
++auto FunctionParser<Context>::unreachablePop(std::optional<Type>& out) -> PartialResult
++{
++    const auto& frame = m_unreachableControlStack.last();
++    if (m_unreachableOperandStack.size() > frame.stackBase) {
++        out = m_unreachableOperandStack.takeLast();
++        return { };
++    }
++    WASM_VALIDATOR_FAIL_IF(!frame.unreachable, "can't pop empty stack in unreachable block"_s);
++    out = std::nullopt;
++    return { };
++}
++
++template<typename Context>
++auto FunctionParser<Context>::unreachablePopExpect(Type expected, ASCIILiteral what) -> PartialResult
++{
++    std::optional<Type> actual;
++    WASM_FAIL_IF_HELPER_FAILS(unreachablePop(actual));
++    if (actual)
++        WASM_VALIDATOR_FAIL_IF(!isSubtype(*actual, expected), "type mismatch in unreachable context for "_s, what, ": expected "_s, expected, " got "_s, *actual);
++    return { };
++}
++
++template<typename Context>
++void FunctionParser<Context>::unreachablePush(std::optional<Type> type)
++{
++    m_unreachableOperandStack.append(type);
++}
++
++template<typename Context>
++void FunctionParser<Context>::unreachableSetUnreachable()
++{
++    auto& frame = m_unreachableControlStack.last();
++    frame.unreachable = true;
++    m_unreachableOperandStack.shrink(frame.stackBase);
++}
++
++template<typename Context>
++unsigned FunctionParser<Context>::unreachableBranchTargetArity(uint32_t target) const
++{
++    unsigned nested = m_unreachableControlStack.size() - 1;
++    if (target < nested) {
++        const auto& frame = m_unreachableControlStack[m_unreachableControlStack.size() - 1 - target];
++        return frame.blockType == BlockType::Loop ? frame.signature.argumentCount() : frame.signature.returnCount();
++    }
++    return m_controlStack[m_controlStack.size() - 1 - (target - nested)].controlData.branchTargetArity();
++}
++
++template<typename Context>
++Type FunctionParser<Context>::unreachableBranchTargetType(uint32_t target, unsigned index) const
++{
++    unsigned nested = m_unreachableControlStack.size() - 1;
++    if (target < nested) {
++        const auto& frame = m_unreachableControlStack[m_unreachableControlStack.size() - 1 - target];
++        return frame.blockType == BlockType::Loop ? frame.signature.argumentType(index) : frame.signature.returnType(index);
++    }
++    return m_controlStack[m_controlStack.size() - 1 - (target - nested)].controlData.branchTargetType(index);
++}
++
++template<typename Context>
++bool FunctionParser<Context>::unreachableIsTry(uint32_t target) const
++{
++    unsigned nested = m_unreachableControlStack.size() - 1;
++    if (target < nested)
++        return m_unreachableControlStack[m_unreachableControlStack.size() - 1 - target].blockType == BlockType::Try;
++    return ControlType::isTry(m_controlStack[m_controlStack.size() - 1 - (target - nested)].controlData);
++}
++
++template<typename Context>
++bool FunctionParser<Context>::unreachableIsTopLevel(uint32_t target) const
++{
++    unsigned nested = m_unreachableControlStack.size() - 1;
++    if (target < nested)
++        return false;
++    return ControlType::isTopLevel(m_controlStack[m_controlStack.size() - 1 - (target - nested)].controlData);
++}
++
++template<typename Context>
++bool FunctionParser<Context>::unreachableIsAnyCatch(uint32_t target) const
++{
++    unsigned nested = m_unreachableControlStack.size() - 1;
++    if (target < nested)
++        return m_unreachableControlStack[m_unreachableControlStack.size() - 1 - target].blockType == BlockType::Catch;
++    return ControlType::isAnyCatch(m_controlStack[m_controlStack.size() - 1 - (target - nested)].controlData);
++}
++
++template<typename Context>
++auto FunctionParser<Context>::checkUnreachableBranchTarget(uint32_t target, bool consume) -> PartialResult
++{
++    unsigned arity = unreachableBranchTargetArity(target);
++    if (!arity)
++        return { };
++    if (consume) {
++        for (unsigned i = arity; i-- > 0;)
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(unreachableBranchTargetType(target, i), "branch target"_s));
++        return { };
++    }
++    const auto& frame = m_unreachableControlStack.last();
++    size_t available = m_unreachableOperandStack.size() - frame.stackBase;
++    WASM_VALIDATOR_FAIL_IF(!frame.unreachable && available < arity, "branch target arity exceeds stack size in unreachable block"_s);
++    for (unsigned i = 0; i < arity; ++i) {
++        ssize_t offset = static_cast<ssize_t>(available) - static_cast<ssize_t>(arity) + static_cast<ssize_t>(i);
++        if (offset >= 0) {
++            if (auto actual = m_unreachableOperandStack[frame.stackBase + offset])
++                WASM_VALIDATOR_FAIL_IF(!isSubtype(*actual, unreachableBranchTargetType(target, i)), "branch target type mismatch in unreachable block"_s);
++        }
++    }
++    return { };
++}
++
++template<typename Context>
++auto FunctionParser<Context>::checkUnreachableResults(const BlockSignature& sig, const UnreachableControlFrame& frame) -> PartialResult
++{
++    for (unsigned i = sig.returnCount(); i-- > 0;) {
++        std::optional<Type> actual;
++        if (m_unreachableOperandStack.size() > frame.stackBase)
++            actual = m_unreachableOperandStack.takeLast();
++        else {
++            WASM_VALIDATOR_FAIL_IF(!frame.unreachable, "not enough values on stack at end of block in unreachable context"_s);
++            actual = std::nullopt;
++        }
++        if (actual)
++            WASM_VALIDATOR_FAIL_IF(!isSubtype(*actual, sig.returnType(i)), "block result type mismatch in unreachable context: expected "_s, sig.returnType(i), " got "_s, *actual);
++    }
++    WASM_VALIDATOR_FAIL_IF(m_unreachableOperandStack.size() != frame.stackBase, "unused values on stack at end of block in unreachable context"_s);
++    return { };
++}
++
+ // FIXME: We should try to use the same decoder function for both unreachable and reachable code. https://bugs.webkit.org/show_bug.cgi?id=165965
+ template<typename Context>
+ auto FunctionParser<Context>::parseUnreachableExpression() -> PartialResult
+@@ -3961,12 +4148,23 @@ auto FunctionParser<Context>::parseUnreachableExpression() -> PartialResult
+ #define CREATE_CASE(name, ...) case OpType::name:
+     switch (m_currentOpcode) {
+     case Else: {
+-        if (m_unreachableBlocks > 1)
++        if (m_unreachableBlocks > 1) {
++            auto& frame = m_unreachableControlStack.last();
++            WASM_VALIDATOR_FAIL_IF(frame.blockType != BlockType::If, "else block isn't associated to an if"_s);
++            WASM_FAIL_IF_HELPER_FAILS(checkUnreachableResults(frame.signature, frame));
++            frame.blockType = BlockType::Else;
++            frame.unreachable = false;
++            resetLocalInitStackToHeight(frame.localInitStackHeight);
++            for (unsigned i = 0; i < frame.signature.argumentCount(); ++i)
++                unreachablePush(frame.signature.argumentType(i));
+             return { };
++        }
+ 
+         ControlEntry& data = m_controlStack.last();
+-        m_unreachableBlocks = 0;
+         WASM_VALIDATOR_FAIL_IF(!ControlType::isIf(data.controlData), "else block isn't associated to an if");
++        WASM_FAIL_IF_HELPER_FAILS(checkUnreachableResults(data.controlData.signature(), m_unreachableControlStack.last()));
++        exitUnreachable();
++        m_unreachableBlocks = 0;
+         WASM_TRY_ADD_TO_CONTEXT(addElseToUnreachable(data.controlData));
+         m_expressionStack.shrink(m_currentStackBegin);
+         m_expressionStack.append(data.elseBlockStack.span());
+@@ -3979,11 +4177,26 @@ auto FunctionParser<Context>::parseUnreachableExpression() -> PartialResult
+         WASM_FAIL_IF_HELPER_FAILS(parseExceptionIndex(exceptionIndex));
+         const auto& exceptionSignature = m_info.rtt(m_info.typeSignatureIndexFromExceptionIndexSpace(exceptionIndex));
+ 
+-        if (m_unreachableBlocks > 1)
++        if (m_unreachableBlocks > 1) {
++            auto& frame = m_unreachableControlStack.last();
++            WASM_VALIDATOR_FAIL_IF(frame.blockType != BlockType::Try && frame.blockType != BlockType::Catch, "catch block isn't associated to a try"_s);
++            WASM_FAIL_IF_HELPER_FAILS(checkUnreachableResults(frame.signature, frame));
++            frame.blockType = BlockType::Catch;
++            frame.unreachable = false;
++            resetLocalInitStackToHeight(frame.localInitStackHeight);
++            for (unsigned i = 0; i < exceptionSignature.argumentCount(); ++i) {
++                Type argumentType = exceptionSignature.argumentType(i);
++                if (argumentType.isV128())
++                    m_context.notifyFunctionUsesSIMD();
++                unreachablePush(argumentType);
++            }
+             return { };
++        }
+ 
+         ControlEntry& data = m_controlStack.last();
+         WASM_VALIDATOR_FAIL_IF(!isTryOrCatch(data.controlData), "catch block isn't associated to a try");
++        WASM_FAIL_IF_HELPER_FAILS(checkUnreachableResults(data.controlData.signature(), m_unreachableControlStack.last()));
++        exitUnreachable();
+ 
+         m_unreachableBlocks = 0;
+         m_expressionStack.shrink(m_currentStackBegin);
+@@ -4002,13 +4215,22 @@ auto FunctionParser<Context>::parseUnreachableExpression() -> PartialResult
+     }
+ 
+     case CatchAll: {
+-        if (m_unreachableBlocks > 1)
++        if (m_unreachableBlocks > 1) {
++            auto& frame = m_unreachableControlStack.last();
++            WASM_VALIDATOR_FAIL_IF(frame.blockType != BlockType::Try && frame.blockType != BlockType::Catch, "catch block isn't associated to a try"_s);
++            WASM_FAIL_IF_HELPER_FAILS(checkUnreachableResults(frame.signature, frame));
++            frame.blockType = BlockType::Catch;
++            frame.unreachable = false;
++            resetLocalInitStackToHeight(frame.localInitStackHeight);
+             return { };
++        }
+ 
+         ControlEntry& data = m_controlStack.last();
++        WASM_VALIDATOR_FAIL_IF(!isTryOrCatch(data.controlData), "catch block isn't associated to a try");
++        WASM_FAIL_IF_HELPER_FAILS(checkUnreachableResults(data.controlData.signature(), m_unreachableControlStack.last()));
++        exitUnreachable();
+         m_unreachableBlocks = 0;
+         m_expressionStack.shrink(m_currentStackBegin);
+-        WASM_VALIDATOR_FAIL_IF(!isTryOrCatch(data.controlData), "catch block isn't associated to a try");
+         WASM_TRY_ADD_TO_CONTEXT(addCatchAllToUnreachable(data.controlData));
+         resetLocalInitStackToHeight(data.localInitStackHeight);
+         return { };
+@@ -4027,6 +4249,9 @@ auto FunctionParser<Context>::parseUnreachableExpression() -> PartialResult
+             ControlType& data = m_controlStack[m_controlStack.size() - 1 - target].controlData;
+             WASM_VALIDATOR_FAIL_IF(!ControlType::isTry(data) && !ControlType::isTopLevel(data), "delegate target isn't a try block");
+ 
++            WASM_FAIL_IF_HELPER_FAILS(checkUnreachableResults(controlEntry.controlData.signature(), m_unreachableControlStack.last()));
++            exitUnreachable();
++
+             WASM_TRY_ADD_TO_CONTEXT(addDelegateToUnreachable(data, controlEntry.controlData));
+ 
+             // Drop child's slice and pre-allocate result placeholder slots that the generator
+@@ -4041,6 +4266,14 @@ auto FunctionParser<Context>::parseUnreachableExpression() -> PartialResult
+ 
+             m_currentStackBegin = parentBegin;
+             resetLocalInitStackToHeight(controlEntry.localInitStackHeight);
++        } else {
++            UnreachableControlFrame frame = m_unreachableControlStack.takeLast();
++            WASM_VALIDATOR_FAIL_IF(frame.blockType != BlockType::Try, "delegate isn't associated to a try"_s);
++            WASM_VALIDATOR_FAIL_IF(!unreachableIsTry(target) && !unreachableIsTopLevel(target), "delegate target isn't a try block"_s);
++            WASM_FAIL_IF_HELPER_FAILS(checkUnreachableResults(frame.signature, frame));
++            resetLocalInitStackToHeight(frame.localInitStackHeight);
++            for (unsigned i = 0; i < frame.signature.returnCount(); ++i)
++                unreachablePush(frame.signature.returnType(i));
+         }
+         m_unreachableBlocks--;
+         return { };
+@@ -4049,6 +4282,8 @@ auto FunctionParser<Context>::parseUnreachableExpression() -> PartialResult
+     case End: {
+         if (m_unreachableBlocks == 1) {
+             ControlEntry data = m_controlStack.takeLast();
++            WASM_FAIL_IF_HELPER_FAILS(checkUnreachableResults(data.controlData.signature(), m_unreachableControlStack.last()));
++            exitUnreachable();
+             const uint32_t parentBegin = parentEntryBegin();
+             if (ControlType::isIf(data.controlData)) {
+                 WASM_TRY_ADD_TO_CONTEXT(addElseToUnreachable(data.controlData));
+@@ -4067,6 +4302,17 @@ auto FunctionParser<Context>::parseUnreachableExpression() -> PartialResult
+             m_currentStackBegin = parentBegin;
+             if (!ControlType::isTopLevel(data.controlData))
+                 resetLocalInitStackToHeight(data.localInitStackHeight);
++        } else {
++            UnreachableControlFrame frame = m_unreachableControlStack.takeLast();
++            WASM_FAIL_IF_HELPER_FAILS(checkUnreachableResults(frame.signature, frame));
++            if (frame.blockType == BlockType::If) {
++                WASM_VALIDATOR_FAIL_IF(frame.signature.argumentCount() != frame.signature.returnCount(), "if without else result count mismatch in unreachable context"_s);
++                for (unsigned i = 0; i < frame.signature.argumentCount(); ++i)
++                    WASM_VALIDATOR_FAIL_IF(!isSubtype(frame.signature.argumentType(i), frame.signature.returnType(i)), "if without else result type mismatch in unreachable context"_s);
++            }
++            resetLocalInitStackToHeight(frame.localInitStackHeight);
++            for (unsigned i = 0; i < frame.signature.returnCount(); ++i)
++                unreachablePush(frame.signature.returnType(i));
+         }
+         m_unreachableBlocks--;
+         return { };
+@@ -4076,44 +4322,114 @@ auto FunctionParser<Context>::parseUnreachableExpression() -> PartialResult
+     case Loop:
+     case If:
+     case Block: {
++        BlockSignature sig;
++        WASM_PARSER_FAIL_IF(!parseBlockSignatureAndNotifySIMDUseIfNeeded(sig), "can't get inline type for "_s, m_currentOpcode, " in unreachable context"_s);
++        if (m_currentOpcode == If)
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(Types::I32, "if condition"_s));
++        for (unsigned i = sig.argumentCount(); i-- > 0;)
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(sig.argumentType(i), "block argument"_s));
++
++        BlockType bt = BlockType::Block;
++        if (m_currentOpcode == Try)
++            bt = BlockType::Try;
++        else if (m_currentOpcode == Loop)
++            bt = BlockType::Loop;
++        else if (m_currentOpcode == If)
++            bt = BlockType::If;
++
++        m_unreachableControlStack.append(UnreachableControlFrame {
++            bt,
++            sig,
++            m_unreachableOperandStack.size(),
++            false,
++            m_localInitStack.size()
++        });
++        for (unsigned i = 0; i < sig.argumentCount(); ++i)
++            unreachablePush(sig.argumentType(i));
+         m_unreachableBlocks++;
+-        BlockSignature unused;
+-        WASM_PARSER_FAIL_IF(!parseBlockSignatureAndNotifySIMDUseIfNeeded(unused), "can't get inline type for "_s, m_currentOpcode, " in unreachable context"_s);
+         return { };
+     }
+ 
+     case BrTable: {
+         uint32_t numberOfTargets;
+-        uint32_t unused;
+         WASM_PARSER_FAIL_IF(!parseVarUInt32(numberOfTargets), "can't get the number of targets for br_table in unreachable context"_s);
+         WASM_PARSER_FAIL_IF(numberOfTargets == std::numeric_limits<uint32_t>::max(), "br_table's number of targets is too big "_s, numberOfTargets);
+ 
+-        for (uint32_t i = 0; i < numberOfTargets; ++i)
+-            WASM_PARSER_FAIL_IF(!parseVarUInt32(unused), "can't get "_s, i, "th target for br_table in unreachable context"_s);
++        size_t controlStackSize = m_controlStack.size() + (m_unreachableBlocks - 1);
++        Vector<uint32_t> targets;
++        WASM_ALLOCATOR_FAIL_IF(!targets.tryReserveCapacity(numberOfTargets), "can't allocate memory for br_table targets in unreachable context"_s);
++        for (uint32_t i = 0; i < numberOfTargets; ++i) {
++            uint32_t target;
++            WASM_PARSER_FAIL_IF(!parseVarUInt32(target), "can't get "_s, i, "th target for br_table in unreachable context"_s);
++            WASM_PARSER_FAIL_IF(target >= controlStackSize, "br_table target exceeds control stack size in unreachable context"_s);
++            targets.append(target);
++        }
++
++        uint32_t defaultTarget;
++        WASM_PARSER_FAIL_IF(!parseVarUInt32(defaultTarget), "can't get default target for br_table in unreachable context"_s);
++        WASM_PARSER_FAIL_IF(defaultTarget >= controlStackSize, "br_table default target exceeds control stack size in unreachable context"_s);
+ 
+-        WASM_PARSER_FAIL_IF(!parseVarUInt32(unused), "can't get default target for br_table in unreachable context"_s);
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(Types::I32, "br_table condition"_s));
++        unsigned defaultArity = unreachableBranchTargetArity(defaultTarget);
++        for (uint32_t target : targets) {
++            WASM_VALIDATOR_FAIL_IF(unreachableBranchTargetArity(target) != defaultArity, "br_table target arity mismatch in unreachable context"_s);
++            WASM_FAIL_IF_HELPER_FAILS(checkUnreachableBranchTarget(target, false));
++        }
++        WASM_FAIL_IF_HELPER_FAILS(checkUnreachableBranchTarget(defaultTarget, false));
++        unreachableSetUnreachable();
+         return { };
+     }
+ 
+     case TryTable: {
+-        m_unreachableBlocks++;
+-
+-        BlockSignature unused;
++        BlockSignature sig;
+         uint32_t numberOfCatches;
+-        WASM_PARSER_FAIL_IF(!parseBlockSignatureAndNotifySIMDUseIfNeeded(unused), "can't get try_table's signature in unreachable context"_s);
++        WASM_PARSER_FAIL_IF(!parseBlockSignatureAndNotifySIMDUseIfNeeded(sig), "can't get try_table's signature in unreachable context"_s);
+         WASM_PARSER_FAIL_IF(!parseVarUInt32(numberOfCatches), "can't get the number of catch statements for try_table in unreachable context"_s);
+ 
++        size_t controlStackSize = m_controlStack.size() + (m_unreachableBlocks - 1);
+         for (uint32_t i = 0; i < numberOfCatches; ++i) {
+             uint8_t catchOpcode = 0;
+-            uint32_t unusedTag;
+-            uint32_t unusedLabel;
++            uint32_t tag = 0;
++            uint32_t label = 0;
++            const RTT* exceptionSignature = nullptr;
+ 
+             WASM_PARSER_FAIL_IF(!parseUInt8(catchOpcode), "can't get catch opcode for try_table in unreachable context"_s);
+             WASM_PARSER_FAIL_IF(catchOpcode > 0x03, "invalid catch opcode for try_table in unreachable context"_s);
+-            if (catchOpcode < 2)
+-                WASM_PARSER_FAIL_IF(!parseExceptionIndex(unusedTag), "invalid exception tag for try_table in unreachable context"_s);
+-            WASM_PARSER_FAIL_IF(!parseVarUInt32(unusedLabel), "invalid destination label for try_table in unreachable context"_s);
+-        }
++            if (catchOpcode < 2) {
++                WASM_PARSER_FAIL_IF(!parseExceptionIndex(tag), "invalid exception tag for try_table in unreachable context"_s);
++                exceptionSignature = &m_info.rtt(m_info.typeSignatureIndexFromExceptionIndexSpace(tag));
++                for (unsigned arg = 0; arg < exceptionSignature->argumentCount(); ++arg) {
++                    if (exceptionSignature->argumentType(arg).isV128())
++                        m_context.notifyFunctionUsesSIMD();
++                }
++            }
++            WASM_PARSER_FAIL_IF(!parseVarUInt32(label), "invalid destination label for try_table in unreachable context"_s);
++            WASM_PARSER_FAIL_IF(label >= controlStackSize, "try_table catch target exceeds control stack size in unreachable context"_s);
++
++            Vector<Type, 8> catchResults;
++            if (catchOpcode == 0x00 || catchOpcode == 0x01) {
++                for (unsigned arg = 0; arg < exceptionSignature->argumentCount(); ++arg)
++                    catchResults.append(exceptionSignature->argumentType(arg));
++            }
++            if (catchOpcode == 0x01 || catchOpcode == 0x03)
++                catchResults.append(Type { TypeKind::Ref, typeIndexFromTypeKind(TypeKind::Exnref) });
++            WASM_VALIDATOR_FAIL_IF(catchResults.size() != unreachableBranchTargetArity(label), "try_table target arity mismatch in unreachable context"_s);
++            for (unsigned arg = 0; arg < catchResults.size(); ++arg)
++                WASM_VALIDATOR_FAIL_IF(!isSubtype(catchResults[arg], unreachableBranchTargetType(label, arg)), "try_table target type mismatch in unreachable context"_s);
++        }
++
++        for (unsigned i = sig.argumentCount(); i-- > 0;)
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(sig.argumentType(i), "try_table argument"_s));
++        m_unreachableControlStack.append(UnreachableControlFrame {
++            BlockType::TryTable,
++            sig,
++            m_unreachableOperandStack.size(),
++            false,
++            m_localInitStack.size()
++        });
++        for (unsigned i = 0; i < sig.argumentCount(); ++i)
++            unreachablePush(sig.argumentType(i));
++        m_unreachableBlocks++;
+         return { };
+     }
+ 
+@@ -4124,6 +4440,24 @@ auto FunctionParser<Context>::parseUnreachableExpression() -> PartialResult
+         uint32_t signatureIndex;
+         uint32_t tableIndex;
+         WASM_FAIL_IF_HELPER_FAILS(parseCallIndirectImmediates(signatureIndex, tableIndex));
++        const RTT& calleeSignature = m_info.rtt(TypeSignatureIndex(signatureIndex));
++        WASM_VALIDATOR_FAIL_IF(calleeSignature.kind() != RTTKind::Function, "invalid type index for call_indirect"_s);
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(m_info.table(tableIndex).addressType().asWasmType(), "call_indirect index"_s));
++        for (unsigned i = calleeSignature.argumentCount(); i-- > 0;)
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(calleeSignature.argumentType(i), "call_indirect arg"_s));
++        if (m_currentOpcode == TailCallIndirect) {
++            WASM_PARSER_FAIL_IF(calleeSignature.returnCount() != m_signature.returnCount(), "tail call indirect return count mismatch"_s);
++            for (unsigned i = 0; i < calleeSignature.returnCount(); ++i)
++                WASM_VALIDATOR_FAIL_IF(!isSubtype(calleeSignature.returnType(i), m_signature.returnType(i)), "tail call indirect return type mismatch"_s);
++            unreachableSetUnreachable();
++        } else {
++            for (unsigned i = 0; i < calleeSignature.returnCount(); ++i) {
++                Type ret = calleeSignature.returnType(i);
++                if (ret.isV128())
++                    m_context.notifyFunctionUsesSIMD();
++                unreachablePush(ret);
++            }
++        }
+         return { };
+     }
+ 
+@@ -4131,56 +4465,117 @@ auto FunctionParser<Context>::parseUnreachableExpression() -> PartialResult
+         WASM_PARSER_FAIL_IF(!Options::useWasmTailCalls(), "wasm tail calls are not enabled"_s);
+         [[fallthrough]];
+     case CallRef: {
+-        uint32_t unused;
+-        WASM_PARSER_FAIL_IF(!parseVarUInt32(unused), "can't call_ref's signature index in unreachable context"_s);
++        uint32_t rawTypeIndex;
++        WASM_PARSER_FAIL_IF(!parseVarUInt32(rawTypeIndex), "can't get call_ref's signature index in unreachable context"_s);
++        WASM_VALIDATOR_FAIL_IF(rawTypeIndex >= m_info.typeCount(), "call_ref index out of bounds in unreachable context"_s);
++        const RTT& calleeSignature = m_info.rtt(TypeSignatureIndex(rawTypeIndex));
++        WASM_VALIDATOR_FAIL_IF(calleeSignature.kind() != RTTKind::Function, "invalid type index for call_ref in unreachable context"_s);
++        Type calleeType = Type { TypeKind::RefNull, calleeSignature.asTypeIndex() };
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(calleeType, "call_ref callee"_s));
++        for (unsigned i = calleeSignature.argumentCount(); i-- > 0;)
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(calleeSignature.argumentType(i), "call_ref arg"_s));
++        if (m_currentOpcode == TailCallRef) {
++            WASM_PARSER_FAIL_IF(calleeSignature.returnCount() != m_signature.returnCount(), "tail call ref return count mismatch"_s);
++            for (unsigned i = 0; i < calleeSignature.returnCount(); ++i)
++                WASM_VALIDATOR_FAIL_IF(!isSubtype(calleeSignature.returnType(i), m_signature.returnType(i)), "tail call ref return type mismatch"_s);
++            unreachableSetUnreachable();
++        } else {
++            for (unsigned i = 0; i < calleeSignature.returnCount(); ++i) {
++                Type ret = calleeSignature.returnType(i);
++                if (ret.isV128())
++                    m_context.notifyFunctionUsesSIMD();
++                unreachablePush(ret);
++            }
++        }
+         return { };
+     }
+ 
+     case F32Const: {
+         uint32_t unused;
+         WASM_PARSER_FAIL_IF(!parseUInt32(unused), "can't parse 32-bit floating-point constant"_s);
++        unreachablePush(Types::F32);
+         return { };
+     }
+ 
+     case F64Const: {
+         uint64_t constant;
+         WASM_PARSER_FAIL_IF(!parseUInt64(constant), "can't parse 64-bit floating-point constant"_s);
++        unreachablePush(Types::F64);
+         return { };
+     }
+ 
+     // two immediate cases
+-    FOR_EACH_WASM_MEMORY_LOAD_OP(CREATE_CASE)
+-    FOR_EACH_WASM_MEMORY_STORE_OP(CREATE_CASE) {
+-        WASM_PARSER_FAIL_IF(!m_info.memoryCount(), "load/store instruction without memory"_s);
+-        uint32_t alignment;
+-        WASM_PARSER_FAIL_IF(!parseVarUInt32(alignment), "can't get first immediate for "_s, m_currentOpcode, " in unreachable context"_s);
+-        uint8_t memoryIndex;
+-        WASM_FAIL_IF_HELPER_FAILS(parseMemoryIndexAndFixupAlignment(alignment, memoryIndex));
+-        WASM_PARSER_FAIL_IF(alignment > memoryLog2Alignment(m_currentOpcode), "byte alignment "_s, 1ull << alignment, " exceeds "_s, m_currentOpcode, "'s natural alignment "_s, 1ull << memoryLog2Alignment(m_currentOpcode));
+-        uint64_t unusedOffset;
+-        WASM_FAIL_IF_HELPER_FAILS(parseMemoryOffset(memoryIndex, unusedOffset));
+-        return { };
+-    }
++#define CREATE_UNREACHABLE_LOAD_CASE(name, id, b3op, inc, memoryType) \
++    case OpType::name: { \
++        WASM_PARSER_FAIL_IF(!m_info.memoryCount(), "load instruction without memory"_s); \
++        uint32_t alignment; \
++        WASM_PARSER_FAIL_IF(!parseVarUInt32(alignment), "can't get first immediate for "_s, m_currentOpcode, " in unreachable context"_s); \
++        uint8_t memoryIndex; \
++        WASM_FAIL_IF_HELPER_FAILS(parseMemoryIndexAndFixupAlignment(alignment, memoryIndex)); \
++        WASM_PARSER_FAIL_IF(alignment > memoryLog2Alignment(m_currentOpcode), "byte alignment exceeds natural alignment"_s); \
++        uint64_t unusedOffset; \
++        WASM_FAIL_IF_HELPER_FAILS(parseMemoryOffset(memoryIndex, unusedOffset)); \
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(m_info.memory(memoryIndex).addressType().asWasmType(), "load pointer"_s)); \
++        unreachablePush(Types::memoryType); \
++        return { }; \
++    }
++    FOR_EACH_WASM_MEMORY_LOAD_OP(CREATE_UNREACHABLE_LOAD_CASE)
++#undef CREATE_UNREACHABLE_LOAD_CASE
++
++#define CREATE_UNREACHABLE_STORE_CASE(name, id, b3op, inc, memoryType) \
++    case OpType::name: { \
++        WASM_PARSER_FAIL_IF(!m_info.memoryCount(), "store instruction without memory"_s); \
++        uint32_t alignment; \
++        WASM_PARSER_FAIL_IF(!parseVarUInt32(alignment), "can't get first immediate for "_s, m_currentOpcode, " in unreachable context"_s); \
++        uint8_t memoryIndex; \
++        WASM_FAIL_IF_HELPER_FAILS(parseMemoryIndexAndFixupAlignment(alignment, memoryIndex)); \
++        WASM_PARSER_FAIL_IF(alignment > memoryLog2Alignment(m_currentOpcode), "byte alignment exceeds natural alignment"_s); \
++        uint64_t unusedOffset; \
++        WASM_FAIL_IF_HELPER_FAILS(parseMemoryOffset(memoryIndex, unusedOffset)); \
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(Types::memoryType, "store value"_s)); \
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(m_info.memory(memoryIndex).addressType().asWasmType(), "store pointer"_s)); \
++        return { }; \
++    }
++    FOR_EACH_WASM_MEMORY_STORE_OP(CREATE_UNREACHABLE_STORE_CASE)
++#undef CREATE_UNREACHABLE_STORE_CASE
+ 
+     case GetLocal: {
+         uint32_t index;
+         WASM_FAIL_IF_HELPER_FAILS(parseIndexForLocal(index));
+         WASM_FAIL_IF_HELPER_FAILS(checkLocalInitialized(index));
++        unreachablePush(m_locals[index]);
++        return { };
++    }
++
++    case SetLocal: {
++        uint32_t index;
++        WASM_FAIL_IF_HELPER_FAILS(parseIndexForLocal(index));
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(m_locals[index], "set_local"_s));
++        pushLocalInitialized(index);
+         return { };
+     }
+ 
+-    case SetLocal:
+     case TeeLocal: {
+         uint32_t index;
+         WASM_FAIL_IF_HELPER_FAILS(parseIndexForLocal(index));
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(m_locals[index], "tee_local"_s));
+         pushLocalInitialized(index);
++        unreachablePush(m_locals[index]);
++        return { };
++    }
++
++    case GetGlobal: {
++        uint32_t index;
++        WASM_FAIL_IF_HELPER_FAILS(parseIndexForGlobal(index));
++        unreachablePush(m_info.globals[index].type);
+         return { };
+     }
+ 
+-    case GetGlobal:
+     case SetGlobal: {
+         uint32_t index;
+         WASM_FAIL_IF_HELPER_FAILS(parseIndexForGlobal(index));
++        WASM_VALIDATOR_FAIL_IF(m_info.globals[index].mutability != Mutability::Mutable, "set_global on immutable global in unreachable context"_s);
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(m_info.globals[index].type, "set_global"_s));
+         return { };
+     }
+ 
+@@ -4190,15 +4585,30 @@ auto FunctionParser<Context>::parseUnreachableExpression() -> PartialResult
+     case Call: {
+         FunctionSpaceIndex functionIndex;
+         WASM_FAIL_IF_HELPER_FAILS(parseFunctionIndex(functionIndex));
++        const auto& calleeSignature = m_info.rtt(m_info.typeSignatureIndexFromFunctionIndexSpace(functionIndex));
++        for (unsigned i = calleeSignature.argumentCount(); i-- > 0;)
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(calleeSignature.argumentType(i), "call arg"_s));
++        if (m_currentOpcode == TailCall) {
++            WASM_PARSER_FAIL_IF(calleeSignature.returnCount() != m_signature.returnCount(), "tail call return count mismatch"_s);
++            for (unsigned i = 0; i < calleeSignature.returnCount(); ++i)
++                WASM_VALIDATOR_FAIL_IF(!isSubtype(calleeSignature.returnType(i), m_signature.returnType(i)), "tail call return type mismatch"_s);
++            unreachableSetUnreachable();
++        } else {
++            for (unsigned i = 0; i < calleeSignature.returnCount(); ++i) {
++                Type ret = calleeSignature.returnType(i);
++                if (ret.isV128())
++                    m_context.notifyFunctionUsesSIMD();
++                unreachablePush(ret);
++            }
++        }
+         return { };
+     }
+ 
+     case Rethrow: {
+         uint32_t target;
+-        WASM_FAIL_IF_HELPER_FAILS(parseBranchTarget(target));
+-
+-        ControlType& data = m_controlStack[m_controlStack.size() - 1 - target].controlData;
+-        WASM_VALIDATOR_FAIL_IF(!ControlType::isAnyCatch(data), "rethrow doesn't refer to a catch block"_s);
++        WASM_FAIL_IF_HELPER_FAILS(parseBranchTarget(target, m_unreachableBlocks));
++        WASM_VALIDATOR_FAIL_IF(!unreachableIsAnyCatch(target), "rethrow doesn't refer to a catch block"_s);
++        unreachableSetUnreachable();
+         return { };
+     }
+ 
+@@ -4206,29 +4616,46 @@ auto FunctionParser<Context>::parseUnreachableExpression() -> PartialResult
+     case BrIf: {
+         uint32_t target;
+         WASM_FAIL_IF_HELPER_FAILS(parseBranchTarget(target, m_unreachableBlocks));
++        if (m_currentOpcode == BrIf) {
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(Types::I32, "br_if condition"_s));
++            WASM_FAIL_IF_HELPER_FAILS(checkUnreachableBranchTarget(target, true));
++            unsigned arity = unreachableBranchTargetArity(target);
++            for (unsigned i = 0; i < arity; ++i)
++                unreachablePush(unreachableBranchTargetType(target, i));
++        } else {
++            WASM_FAIL_IF_HELPER_FAILS(checkUnreachableBranchTarget(target, true));
++            unreachableSetUnreachable();
++        }
+         return { };
+     }
+ 
+     case Throw: {
+         uint32_t exceptionIndex;
+         WASM_FAIL_IF_HELPER_FAILS(parseExceptionIndex(exceptionIndex));
+-
++        const auto& exceptionSignature = m_info.rtt(m_info.typeSignatureIndexFromExceptionIndexSpace(exceptionIndex));
++        for (unsigned i = exceptionSignature.argumentCount(); i-- > 0;)
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(exceptionSignature.argumentType(i), "throw arg"_s));
++        unreachableSetUnreachable();
+         return { };
+     }
+ 
+     case ThrowRef: {
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(exnrefType(), "throw_ref"_s));
++        unreachableSetUnreachable();
+         return { };
+     }
+ 
+     case I32Const: {
+         int32_t unused;
+         WASM_PARSER_FAIL_IF(!parseVarInt32(unused), "can't get immediate for "_s, m_currentOpcode, " in unreachable context"_s);
++        unreachablePush(Types::I32);
+         return { };
+     }
+ 
+     case I64Const: {
+         int64_t unused;
+         WASM_PARSER_FAIL_IF(!parseVarInt64(unused), "can't get immediate for "_s, m_currentOpcode, " in unreachable context"_s);
++        unreachablePush(Types::I64);
+         return { };
+     }
+ 
+@@ -4240,6 +4667,10 @@ auto FunctionParser<Context>::parseUnreachableExpression() -> PartialResult
+         case Ext1OpType::TableInit: {
+             TableInitImmediates immediates;
+             WASM_FAIL_IF_HELPER_FAILS(parseTableInitImmediates(immediates));
++            WASM_VALIDATOR_FAIL_IF(!isSubtype(m_info.elements[immediates.elementIndex].elementType, m_info.tables[immediates.tableIndex].wasmType()), "table.init type mismatch in unreachable context"_s);
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(Types::I32, "table.init length"_s));
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(Types::I32, "table.init src_offset"_s));
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(m_info.tables[immediates.tableIndex].addressType().asWasmType(), "table.init dst_offset"_s));
+             return { };
+         }
+         case Ext1OpType::ElemDrop: {
+@@ -4247,31 +4678,70 @@ auto FunctionParser<Context>::parseUnreachableExpression() -> PartialResult
+             WASM_FAIL_IF_HELPER_FAILS(parseElementIndex(elementIndex));
+             return { };
+         }
+-        case Ext1OpType::TableSize:
+-        case Ext1OpType::TableGrow:
++        case Ext1OpType::TableSize: {
++            unsigned tableIndex;
++            WASM_FAIL_IF_HELPER_FAILS(parseTableIndex(tableIndex));
++            unreachablePush(m_info.table(tableIndex).addressType().asWasmType());
++            return { };
++        }
++        case Ext1OpType::TableGrow: {
++            unsigned tableIndex;
++            WASM_FAIL_IF_HELPER_FAILS(parseTableIndex(tableIndex));
++            Wasm::Type addrType = m_info.table(tableIndex).addressType().asWasmType();
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(addrType, "table.grow delta"_s));
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(m_info.tables[tableIndex].wasmType(), "table.grow fill"_s));
++            unreachablePush(addrType);
++            return { };
++        }
+         case Ext1OpType::TableFill: {
+             unsigned tableIndex;
+             WASM_FAIL_IF_HELPER_FAILS(parseTableIndex(tableIndex));
++            Wasm::Type addrType = m_info.table(tableIndex).addressType().asWasmType();
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(addrType, "table.fill count"_s));
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(m_info.tables[tableIndex].wasmType(), "table.fill fill"_s));
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(addrType, "table.fill offset"_s));
+             return { };
+         }
+         case Ext1OpType::TableCopy: {
+             TableCopyImmediates immediates;
+             WASM_FAIL_IF_HELPER_FAILS(parseTableCopyImmediates(immediates));
++            WASM_VALIDATOR_FAIL_IF(!isSubtype(m_info.table(immediates.srcTableIndex).wasmType(), m_info.table(immediates.dstTableIndex).wasmType()), "table.copy type mismatch in unreachable context"_s);
++            auto dstAddrType = m_info.tables[immediates.dstTableIndex].addressType();
++            auto srcAddrType = m_info.tables[immediates.srcTableIndex].addressType();
++            Type lenType = (dstAddrType.is64Bit() && srcAddrType.is64Bit()) ? Types::I64 : Types::I32;
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(lenType, "table.copy length"_s));
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(srcAddrType.asWasmType(), "table.copy src_offset"_s));
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(dstAddrType.asWasmType(), "table.copy dst_offset"_s));
+             return { };
+         }
+         case Ext1OpType::MemoryFill: {
++            WASM_VALIDATOR_FAIL_IF(!m_info.memoryCount(), "memory must be present"_s);
+             uint8_t memoryIndex;
+             WASM_FAIL_IF_HELPER_FAILS(parseMemoryFillImmediate(memoryIndex));
++            Type addrType = m_info.memory(memoryIndex).addressType().asWasmType();
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(addrType, "memory.fill size"_s));
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(Types::I32, "memory.fill value"_s));
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(addrType, "memory.fill dst"_s));
+             return { };
+         }
+         case Ext1OpType::MemoryCopy: {
+             uint8_t dstMemoryIndex, srcMemoryIndex;
+             WASM_FAIL_IF_HELPER_FAILS(parseMemoryCopyImmediates(dstMemoryIndex, srcMemoryIndex));
++            WASM_VALIDATOR_FAIL_IF(!m_info.memoryCount(), "memory must be present"_s);
++            bool dst64 = m_info.memory(dstMemoryIndex).isMemory64();
++            bool src64 = m_info.memory(srcMemoryIndex).isMemory64();
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect((dst64 && src64) ? Types::I64 : Types::I32, "memory.copy size"_s));
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(src64 ? Types::I64 : Types::I32, "memory.copy src"_s));
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(dst64 ? Types::I64 : Types::I32, "memory.copy dst"_s));
+             return { };
+         }
+         case Ext1OpType::MemoryInit: {
+             MemoryInitImmediates immediates;
+             WASM_FAIL_IF_HELPER_FAILS(parseMemoryInitImmediates(immediates));
++            WASM_VALIDATOR_FAIL_IF(!m_info.memoryCount(), "memory must be present"_s);
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(Types::I32, "memory.init length"_s));
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(Types::I32, "memory.init src"_s));
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(m_info.memory(immediates.memoryIndex).addressType().asWasmType(), "memory.init dst"_s));
+             return { };
+         }
+         case Ext1OpType::DataDrop: {
+@@ -4279,11 +4749,32 @@ auto FunctionParser<Context>::parseUnreachableExpression() -> PartialResult
+             WASM_FAIL_IF_HELPER_FAILS(parseDataSegmentIndex(dataSegmentIndex));
+             return { };
+         }
+-#define CREATE_EXT1_CASE(name, ...) case Ext1OpType::name:
++#define CREATE_EXT1_CASE(name, id, b3op, inc, operandType, returnType) \
++        case Ext1OpType::name: { \
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(Types::operandType, "trunc_sat"_s)); \
++            unreachablePush(Types::returnType); \
++            return { }; \
++        }
+         FOR_EACH_WASM_TRUNC_SATURATED_OP(CREATE_EXT1_CASE)
+-        FOR_EACH_WASM_WIDE_ARITHMETIC_OP(CREATE_EXT1_CASE)
+-            return { };
+ #undef CREATE_EXT1_CASE
++        case Ext1OpType::I64Add128:
++        case Ext1OpType::I64Sub128: {
++            WASM_PARSER_FAIL_IF(!Options::useWasmWideArithmetic(), "wasm wide arithmetic is not enabled"_s);
++            for (unsigned i = 0; i < 4; ++i)
++                WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(Types::I64, "i64.add128/sub128"_s));
++            unreachablePush(Types::I64);
++            unreachablePush(Types::I64);
++            return { };
++        }
++        case Ext1OpType::I64MulWideS:
++        case Ext1OpType::I64MulWideU: {
++            WASM_PARSER_FAIL_IF(!Options::useWasmWideArithmetic(), "wasm wide arithmetic is not enabled"_s);
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(Types::I64, "i64.mul_wide"_s));
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(Types::I64, "i64.mul_wide"_s));
++            unreachablePush(Types::I64);
++            unreachablePush(Types::I64);
++            return { };
++        }
+         default:
+             WASM_PARSER_FAIL_IF(true, "invalid extended 0xfc op "_s, m_currentExtOp);
+             break;
+@@ -4295,23 +4786,48 @@ auto FunctionParser<Context>::parseUnreachableExpression() -> PartialResult
+     case AnnotatedSelect: {
+         AnnotatedSelectImmediates immediates;
+         WASM_FAIL_IF_HELPER_FAILS(parseAnnotatedSelectImmediates(immediates));
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(Types::I32, "select condition"_s));
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(immediates.targetType, "select zero"_s));
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(immediates.targetType, "select non-zero"_s));
++        unreachablePush(immediates.targetType);
++        return { };
++    }
++
++    case TableGet: {
++        unsigned tableIndex;
++        WASM_FAIL_IF_HELPER_FAILS(parseTableIndex(tableIndex));
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(m_info.tables[tableIndex].addressType().asWasmType(), "table.get index"_s));
++        unreachablePush(m_info.tables[tableIndex].wasmType());
+         return { };
+     }
+ 
+-    case TableGet:
+     case TableSet: {
+         unsigned tableIndex;
+         WASM_FAIL_IF_HELPER_FAILS(parseTableIndex(tableIndex));
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(m_info.tables[tableIndex].wasmType(), "table.set value"_s));
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(m_info.tables[tableIndex].addressType().asWasmType(), "table.set index"_s));
+         return { };
+     }
+ 
+     case RefIsNull: {
++        std::optional<Type> value;
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePop(value));
++        if (value)
++            WASM_VALIDATOR_FAIL_IF(!isRefType(*value), "ref.is_null expected reference type in unreachable context"_s);
++        unreachablePush(Types::I32);
+         return { };
+     }
+ 
+     case RefNull: {
+-        int32_t unused;
+-        WASM_PARSER_FAIL_IF(!parseHeapType(m_info, unused), "can't get heap type for "_s, m_currentOpcode, " in unreachable context"_s);
++        int32_t heapType;
++        WASM_PARSER_FAIL_IF(!parseHeapType(m_info, heapType), "can't get heap type for "_s, m_currentOpcode, " in unreachable context"_s);
++        Type typeOfNull;
++        if (isTypeIndexHeapType(heapType)) {
++            TypeIndex typeIndex = m_info.rtt(ModuleInformation::typeSignatureIndexFromHeapType(heapType)).asTypeIndex();
++            typeOfNull = Type { TypeKind::RefNull, typeIndex };
++        } else
++            typeOfNull = Type { TypeKind::RefNull, typeIndexFromTypeKind(static_cast<TypeKind>(heapType)) };
++        unreachablePush(typeOfNull);
+         return { };
+     }
+ 
+@@ -4321,18 +4837,63 @@ auto FunctionParser<Context>::parseUnreachableExpression() -> PartialResult
+         // Function references don't need to be declared in constant expression contexts.
+         if constexpr (!std::is_same<Context, ConstExprGenerator>())
+             WASM_VALIDATOR_FAIL_IF(!m_info.isDeclaredFunction(index), "ref.func index "_s, index, " isn't declared"_s);
++        TypeIndex typeIndex = m_info.rtt(index).asTypeIndex();
++        unreachablePush(Type { TypeKind::Ref, typeIndex });
++        return { };
++    }
++
++    case RefAsNonNull: {
++        std::optional<Type> ref;
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePop(ref));
++        if (ref) {
++            WASM_VALIDATOR_FAIL_IF(!isRefType(*ref), "ref.as_non_null expected reference type in unreachable context"_s);
++            unreachablePush(Type { TypeKind::Ref, ref->index() });
++        } else
++            unreachablePush(std::nullopt);
+         return { };
+     }
+ 
+-    case RefAsNonNull:
+     case RefEq: {
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(eqrefType(), "ref.eq"_s));
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(eqrefType(), "ref.eq"_s));
++        unreachablePush(Types::I32);
++        return { };
++    }
++
++    case BrOnNull: {
++        uint32_t target;
++        WASM_FAIL_IF_HELPER_FAILS(parseBranchTarget(target, m_unreachableBlocks));
++        std::optional<Type> ref;
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePop(ref));
++        if (ref)
++            WASM_VALIDATOR_FAIL_IF(!isRefType(*ref), "br_on_null expected reference type in unreachable context"_s);
++        WASM_FAIL_IF_HELPER_FAILS(checkUnreachableBranchTarget(target, true));
++        unsigned arity = unreachableBranchTargetArity(target);
++        for (unsigned i = 0; i < arity; ++i)
++            unreachablePush(unreachableBranchTargetType(target, i));
++        if (ref)
++            unreachablePush(Type { TypeKind::Ref, ref->index() });
++        else
++            unreachablePush(std::nullopt);
+         return { };
+     }
+ 
+-    case BrOnNull:
+     case BrOnNonNull: {
+         uint32_t target;
+-        WASM_FAIL_IF_HELPER_FAILS(parseBranchTarget(target));
++        WASM_FAIL_IF_HELPER_FAILS(parseBranchTarget(target, m_unreachableBlocks));
++        std::optional<Type> ref;
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePop(ref));
++        if (ref) {
++            WASM_VALIDATOR_FAIL_IF(!isRefType(*ref), "br_on_non_null expected reference type in unreachable context"_s);
++            unreachablePush(Type { TypeKind::Ref, ref->index() });
++        } else
++            unreachablePush(std::nullopt);
++        WASM_FAIL_IF_HELPER_FAILS(checkUnreachableBranchTarget(target, true));
++        unsigned arity = unreachableBranchTargetArity(target);
++        for (unsigned i = 0; i < arity; ++i)
++            unreachablePush(unreachableBranchTargetType(target, i));
++        std::optional<Type> dropped;
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePop(dropped));
+         return { };
+     }
+ 
+@@ -4504,11 +5065,21 @@ auto FunctionParser<Context>::parseUnreachableExpression() -> PartialResult
+         return { };
+     }
+ 
+-    case GrowMemory:
++    case GrowMemory: {
++        WASM_PARSER_FAIL_IF(!m_info.memoryCount(), "grow_memory is only valid if a memory is defined or imported"_s);
++        uint8_t memoryIndex;
++        WASM_FAIL_IF_HELPER_FAILS(parseMemoryIndex(memoryIndex));
++        Type addrType = m_info.memory(memoryIndex).addressType().asWasmType();
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(addrType, "memory.grow"_s));
++        unreachablePush(addrType);
++        return { };
++    }
++
+     case CurrentMemory: {
+-        WASM_PARSER_FAIL_IF(!m_info.memoryCount(), "grow_memory/current_memory is only valid if a memory is defined or imported"_s);
++        WASM_PARSER_FAIL_IF(!m_info.memoryCount(), "current_memory is only valid if a memory is defined or imported"_s);
+         uint8_t memoryIndex;
+         WASM_FAIL_IF_HELPER_FAILS(parseMemoryIndex(memoryIndex));
++        unreachablePush(m_info.memory(memoryIndex).addressType().asWasmType());
+         return { };
+     }
+ 
+@@ -4588,13 +5159,66 @@ auto FunctionParser<Context>::parseUnreachableExpression() -> PartialResult
+ #endif
+ 
+     // no immediate cases
+-    FOR_EACH_WASM_BINARY_OP(CREATE_CASE)
+-    FOR_EACH_WASM_UNARY_OP(CREATE_CASE)
+-    case Unreachable:
+-    case Nop:
+-    case Return:
+-    case Select:
++#define CREATE_UNREACHABLE_BINARY_CASE(name, id, b3op, inc, lhsType, rhsType, returnType) \
++    case OpType::name: { \
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(Types::rhsType, "binary right"_s)); \
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(Types::lhsType, "binary left"_s)); \
++        unreachablePush(Types::returnType); \
++        return { }; \
++    }
++    FOR_EACH_WASM_BINARY_OP(CREATE_UNREACHABLE_BINARY_CASE)
++#undef CREATE_UNREACHABLE_BINARY_CASE
++
++#define CREATE_UNREACHABLE_UNARY_CASE(name, id, b3op, inc, operandType, returnType) \
++    case OpType::name: { \
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(Types::operandType, "unary"_s)); \
++        unreachablePush(Types::returnType); \
++        return { }; \
++    }
++    FOR_EACH_WASM_UNARY_OP(CREATE_UNREACHABLE_UNARY_CASE)
++#undef CREATE_UNREACHABLE_UNARY_CASE
++
++    case Unreachable: {
++        unreachableSetUnreachable();
++        return { };
++    }
++
++    case Nop: {
++        return { };
++    }
++
++    case Return: {
++        for (unsigned i = m_signature.returnCount(); i-- > 0;)
++            WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(m_signature.returnType(i), "return"_s));
++        unreachableSetUnreachable();
++        return { };
++    }
++
++    case Select: {
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePopExpect(Types::I32, "select condition"_s));
++        std::optional<Type> zero;
++        std::optional<Type> nonZero;
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePop(zero));
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePop(nonZero));
++        if (nonZero)
++            WASM_PARSER_FAIL_IF(isRefType(*nonZero), "can't use ref-types with unannotated select"_s);
++        if (zero)
++            WASM_PARSER_FAIL_IF(isRefType(*zero), "can't use ref-types with unannotated select"_s);
++        if (nonZero && zero) {
++            WASM_VALIDATOR_FAIL_IF(*nonZero != *zero, "select result types must match in unreachable context"_s);
++            unreachablePush(*zero);
++        } else if (nonZero)
++            unreachablePush(*nonZero);
++        else if (zero)
++            unreachablePush(*zero);
++        else
++            unreachablePush(std::nullopt);
++        return { };
++    }
++
+     case Drop: {
++        std::optional<Type> unused;
++        WASM_FAIL_IF_HELPER_FAILS(unreachablePop(unused));
+         return { };
+     }
+     }
