@@ -38847,7 +38847,7 @@ diff -ruN a/values/specified/svg_path.rs b/values/specified/svg_path.rs
  
 diff -ruN a/values/specified/text.rs b/values/specified/text.rs
 --- a/values/specified/text.rs	2026-11-11 19:55:57
-+++ b/values/specified/text.rs	2026-12-08 13:41:17
++++ b/values/specified/text.rs	2026-12-14 01:52:21
 @@ -13,8 +13,8 @@
  use crate::values::computed::{Context, ToComputedValue};
  use crate::values::generics::NumberOrAuto;
@@ -38883,10 +38883,12 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
  /// A specified type for the `initial-letter` property.
  pub type InitialLetter = GenericInitialLetter<Number, Integer>;
  
-@@ -122,6 +139,18 @@
+@@ -120,6 +137,18 @@
+     Auto,
+     /// `<string>`
      String(crate::OwnedStr),
- }
- 
++}
++
 +/// A value for the `hyphenate-limit-lines` property.
 +pub type HyphenateLimitLines = GenericHyphenateLimitLines<Integer>;
 +
@@ -38897,11 +38899,9 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
 +        }
 +        Ok(Self::Number(Integer::parse_non_negative(context, input)?))
 +    }
-+}
-+
- /// A value for the `hyphenate-limit-chars` property.
- pub type HyphenateLimitChars = GenericHyphenateLimitChars<Integer>;
+ }
  
+ /// A value for the `hyphenate-limit-chars` property.
 @@ -152,11 +181,26 @@
          {
              return Ok(Self::normal());
@@ -38930,10 +38930,12 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
      }
  }
  
-@@ -360,6 +404,30 @@
+@@ -358,6 +402,30 @@
+     Capitalize,
+     /// Automatic italicization of math variables.
      MathAuto,
- }
- 
++}
++
 +/// Maps one mathematical identifier character to its italic counterpart.
 +pub fn math_auto_char(c: char) -> char {
 +    let codepoint = match c {
@@ -38956,11 +38958,9 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
 +        _ => return c,
 +    };
 +    char::from_u32(codepoint).unwrap_or(c)
-+}
-+
+ }
+ 
  #[derive(
-     Clone,
-     Copy,
 @@ -471,8 +539,39 @@
      Right,
      Center,
@@ -39044,20 +39044,20 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
  }
  
  impl Parse for RubyPosition {
-@@ -1223,6 +1337,13 @@
-             .is_ok();
+@@ -1224,6 +1338,13 @@
          if alternate && input.is_exhausted() {
              return Ok(RubyPosition::AlternateOver);
-+        }
+         }
 +        if !alternate
 +            && input
 +                .try_parse(|i| i.expect_ident_matching("inter-character"))
 +                .is_ok()
 +        {
 +            return Ok(RubyPosition::InterCharacter);
-         }
++        }
          // Parse over / under
          let over = try_match_ident_ignore_ascii_case! { input,
+             "over" => true,
 @@ -1254,16 +1375,43 @@
              RubyPosition::AlternateUnder => "alternate under",
              RubyPosition::Over => "over",
@@ -39411,7 +39411,7 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
  #[allow(missing_docs)]
  #[derive(
      Clone,
-@@ -1665,11 +2059,88 @@
+@@ -1665,11 +2059,94 @@
      ToTyped,
  )]
  #[repr(u8)]
@@ -39447,8 +39447,8 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
 +    Digits2,
 +    Digits3,
 +    Digits4,
-+}
-+
+ }
+ 
 +impl TextCombineUpright {
 +    /// pyro: the most ASCII digits a run of `digits N` combines (`None` for other values).
 +    pub fn digits(self) -> Option<usize> {
@@ -39462,7 +39462,7 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
 +}
 +
 +impl Parse for TextCombineUpright {
-+    fn parse(_context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
++    fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
 +        if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
 +            return Ok(Self::None);
 +        }
@@ -39470,15 +39470,21 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
 +            return Ok(Self::All);
 +        }
 +        input.expect_ident_matching("digits")?;
-+        match input.try_parse(|i| i.expect_integer()).unwrap_or(2) {
++        let n = match input.try_parse(|i| Integer::parse(context, i)) {
++            Ok(int) => int
++                .resolve()
++                .ok_or_else(|| ParseError::custom(StyleParseErrorKind::UnspecifiedError))?,
++            Err(_) => 2,
++        };
++        match n {
 +            2 => Ok(Self::Digits2),
 +            3 => Ok(Self::Digits3),
 +            4 => Ok(Self::Digits4),
 +            _ => Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError)),
 +        }
 +    }
- }
- 
++}
++
 +impl ToCss for TextCombineUpright {
 +    fn to_css<W: Write>(&self, dest: &mut CssWriter<W>) -> fmt::Result {
 +        dest.write_str(match self {
@@ -39500,7 +39506,7 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
  /// https://svgwg.org/svg2-draft/painting.html#TextRenderingProperty
  #[allow(missing_docs)]
  #[derive(
-@@ -1893,7 +2364,7 @@
+@@ -1893,7 +2370,7 @@
  #[repr(u8)]
  pub enum WhiteSpaceCollapse {
      Collapse,
