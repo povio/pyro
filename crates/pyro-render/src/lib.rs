@@ -6036,6 +6036,20 @@ impl Renderer {
                     }
                     find_safe_inline_root(&m.doc, text_id)?
                 }
+                pyro_dom::snapshot::FastDomChange::ReplaceSingleText {
+                    old_text_key, new_text_key, text, ..
+                } => {
+                    if text.is_empty() {
+                        return None;
+                    }
+                    let key = if already_style_synced { new_text_key } else { old_text_key };
+                    let text_id = m.node(key)?;
+                    let text_node = m.doc.get_node(text_id)?;
+                    if text_node.text_data().is_none_or(|t| t.content.is_empty()) {
+                        return None;
+                    }
+                    find_safe_inline_root(&m.doc, text_id)?
+                }
                 pyro_dom::snapshot::FastDomChange::PlainElementAttrs { key, attrs, .. } => {
                     if attrs.iter().any(|a| matches!(&*a.name.local, "lang" | "start" | "reversed" | "value")) {
                         return None;

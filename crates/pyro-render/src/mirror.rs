@@ -1115,10 +1115,31 @@ impl Mirror {
                         return Err(Rebuild::Changes);
                     }
                 }
+                FastDomChange::ReplaceSingleText { parent_key, old_text_key, new_text_key, .. } => {
+                    let parent_id = lookup_node(&self.dom_slots, &self.extra_nodes, parent_key).ok_or(Rebuild::Changes)?;
+                    let old_text_id = lookup_node(&self.dom_slots, &self.extra_nodes, old_text_key).ok_or(Rebuild::Changes)?;
+                    if lookup_node(&self.dom_slots, &self.extra_nodes, new_text_key).is_some() {
+                        return Err(Rebuild::Changes);
+                    }
+                    if !self
+                        .doc
+                        .get_node(old_text_id)
+                        .is_some_and(|n| n.text_data().is_some() && n.parent == Some(parent_id))
+                    {
+                        return Err(Rebuild::Changes);
+                    }
+                    if !self
+                        .doc
+                        .get_node(parent_id)
+                        .is_some_and(|p| p.children.len() == 1 && p.children[0] == old_text_id)
+                    {
+                        return Err(Rebuild::Changes);
+                    }
+                }
             }
         }
         let mut mutations = 0u32;
-        let Mirror { doc, dom_slots, extra_nodes, .. } = self;
+        let Mirror { doc, keys, dom_slots, extra_nodes, .. } = self;
         let mut m = doc.mutate();
         for change in changes {
             match *change {
@@ -1129,6 +1150,16 @@ impl Mirror {
                         m.set_node_text(id, text);
                         mutations += 1;
                     }
+                }
+                FastDomChange::ReplaceSingleText { old_text_key, new_text_key, text, .. } => {
+                    let id = lookup_node(dom_slots, extra_nodes, old_text_key).expect("validated node");
+                    let unchanged = m.doc.get_node(id).and_then(|n| n.text_data()).is_some_and(|t| t.content == text);
+                    if !unchanged {
+                        m.set_node_text(id, text);
+                        mutations += 1;
+                    }
+                    set_key(keys, dom_slots, extra_nodes, id, None);
+                    set_key(keys, dom_slots, extra_nodes, id, Some(new_text_key));
                 }
                 FastDomChange::PlainElementAttrs { key, attrs, .. } => {
                     let id = lookup_node(dom_slots, extra_nodes, key).expect("validated node");
@@ -1162,6 +1193,7 @@ impl Mirror {
             }
         }
         drop(m);
+        self.debug_check_keys();
         Ok(mutations)
     }
 
@@ -1568,7 +1600,7 @@ fn reorder(
     }
     if want.is_empty() {
         let ops = have.len() as u32;
-        for id in have {
+        for id in have.into_iter().rev() {
             m.remove_node(id);
         }
         return ops;
@@ -1592,17 +1624,34 @@ fn reorder(
     }
     let at: Vec<Option<usize>> = want.iter().map(|id| current.get(id).copied()).collect();
     let keep = longest_increasing(&at);
-    for i in (0..want.len()).rev() {
-        if keep[i] {
-            continue;
+    // Keep leaving children attached until after `want` is placed so nodes moved
+    // out of a leaving subtree stay connected (preserve focus/selection/state).
+    // When nothing is kept and `leaving` is non-empty, insert before `leaving[0]`
+    // so `leaving.into_iter().rev()` pops from the tail of `parent.children` in O(1).
+    let no_kept = keep.iter().all(|&k| !k);
+    if no_kept && !leaving.is_empty() {
+        m.insert_nodes_before(leaving[0], &want);
+        ops += want.len() as u32;
+    } else {
+        let mut i = want.len();
+        while i > 0 {
+            if keep[i - 1] {
+                i -= 1;
+                continue;
+            }
+            let mut start = i - 1;
+            while start > 0 && !keep[start - 1] {
+                start -= 1;
+            }
+            match want.get(i) {
+                Some(&next) => m.insert_nodes_before(next, &want[start..i]),
+                None => m.append_children(parent, &want[start..i]),
+            }
+            ops += (i - start) as u32;
+            i = start;
         }
-        match want.get(i + 1) {
-            Some(&next) => m.insert_nodes_before(next, &[want[i]]),
-            None => m.append_children(parent, &[want[i]]),
-        }
-        ops += 1;
     }
-    for id in leaving {
+    for id in leaving.into_iter().rev() {
         m.remove_node(id);
         ops += 1;
     }

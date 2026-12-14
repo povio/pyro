@@ -586,6 +586,162 @@ const SCENARIOS = [
     },
   },
   {
+    name: 'hotpath.cssom.insertRule250',
+    group: 'hotpath',
+    what: 'Insert 250 rules into a <style> sheet and flush getComputedStyle',
+    iterations: 30,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=100`);
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const c = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => { let el = document.getElementById('cssom-bench'); if (el) el.remove(); el = document.createElement('style'); el.id = 'cssom-bench'; document.head.appendChild(el); const sh = el.sheet; for (let k = 0; k < 250; k++) sh.insertRule('.r' + k + ' { color: rgb(' + (k & 255) + ', 10, ${wrap(i, 250)}); }', k); return getComputedStyle(document.body).color; })()`,
+      );
+      assert(typeof c === 'string' && c.length > 0, 'cssom insertRule color');
+    },
+  },
+  {
+    name: 'hotpath.cssom.constructed250',
+    group: 'hotpath',
+    what: 'Insert 250 rules into an adopted CSSStyleSheet and flush getComputedStyle',
+    iterations: 30,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=100`);
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const n = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => { const sh = new CSSStyleSheet(); document.adoptedStyleSheets = [sh]; for (let k = 0; k < 250; k++) sh.insertRule('.c' + k + ' { margin-top: ' + ((k + ${i}) & 15) + 'px; }', k); return sh.cssRules.length + parseInt(getComputedStyle(document.body).marginTop, 10); })()`,
+      );
+      assert(n >= 250, 'cssom constructed rule count');
+    },
+  },
+  {
+    name: 'hotpath.mirror.replace2k',
+    group: 'hotpath',
+    what: 'Populate 2000 rows, sync layout, then clear via innerHTML and sync layout',
+    iterations: 20,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/simple`);
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => { const ul = document.createElement('ul'); ul.id = 'mirror-list'; document.body.appendChild(ul); return 1; })()`,
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const h = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => { const ul = document.getElementById('mirror-list'); const f = document.createDocumentFragment(); for (let k = 0; k < 2000; k++) { const li = document.createElement('li'); li.textContent = 'row ' + k; f.appendChild(li); } ul.appendChild(f); const h1 = ul.getBoundingClientRect().height; ul.innerHTML = ''; const h2 = ul.getBoundingClientRect().height; return h1 + h2; })()`,
+      );
+      assert(h > 0, 'mirror replace height');
+    },
+  },
+  {
+    name: 'hotpath.mutation.remove2k',
+    group: 'hotpath',
+    what: 'MutationObserver subtree childList while clearing 2000 elements',
+    iterations: 30,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/simple`);
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => { window.__mutBox = document.createElement('div'); document.body.appendChild(__mutBox); window.__mutCount = 0; window.__mo = new MutationObserver((recs) => { __mutCount += recs.length; }); __mo.observe(__mutBox, { childList: true, subtree: true }); return 1; })()`,
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const n = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(async () => { window.__mutCount = 0; const f = document.createDocumentFragment(); for (let k = 0; k < 2000; k++) { const d = document.createElement('div'); d.textContent = '' + k; f.appendChild(d); } window.__mutBox.appendChild(f); await Promise.resolve(); window.__mutBox.innerHTML = ''; await Promise.resolve(); return window.__mutCount; })()`,
+        { awaitPromise: true },
+      );
+      assert(n >= 1, 'mutation records');
+    },
+  },
+  {
+    name: 'hotpath.resizeObserver.500',
+    group: 'hotpath',
+    what: 'ResizeObserver gather/deliver across 500 resized children',
+    iterations: 25,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/simple`);
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(async () => { const st = document.createElement('div'); st.id = 'ro-stage'; st.style.width = '400px'; document.body.appendChild(st); window.__roHits = 0; window.__roResolve = null; const ro = new ResizeObserver((entries) => { window.__roHits += entries.length; if (window.__roHits >= 500 && window.__roResolve) { const done = window.__roResolve; window.__roResolve = null; done(window.__roHits); } }); const p = new Promise(r => { window.__roResolve = r; }); for (let k = 0; k < 500; k++) { const d = document.createElement('div'); d.style.height = '10px'; st.appendChild(d); ro.observe(d); } window.__ro = ro; return await p; })()`,
+        { awaitPromise: true },
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const hits = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(async () => { window.__roHits = 0; const p = new Promise(r => { window.__roResolve = r; }); document.getElementById('ro-stage').style.width = '${wrap(i, 2) === 0 ? 320 : 480}px'; return await p; })()`,
+        { awaitPromise: true },
+      );
+      assert(hits >= 500, 'resizeObserver 500 entries');
+    },
+  },
+  {
+    name: 'hotpath.qsa.id.2k',
+    group: 'hotpath',
+    what: '200 document.querySelectorAll(#id) lookups across a 2000-row document',
+    iterations: 50,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=2000`);
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const total = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => { let sum = 0; for (let k = 0; k < 200; k++) sum += document.querySelectorAll('#i' + ((k * 17 + ${wrap(i, 2000)}) % 2000)).length; return sum; })()`,
+      );
+      assert(total === 200, 'qsa id count');
+    },
+  },
+  {
+    name: 'hotpath.matches.2k',
+    group: 'hotpath',
+    what: 'Element.matches() called 2000 times with a compound class selector',
+    iterations: 50,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=2000`);
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => { window.__els = Array.from({ length: 2000 }, (_, k) => { const el = document.getElementById('i' + k); if (el) el.className = 'row item'; return el; }).filter(Boolean); return window.__els.length; })()`,
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const n = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => { let c = 0; const els = window.__els; for (let k = 0; k < els.length; k++) if (els[k].matches('div.row.item')) c++; return c; })()`,
+      );
+      assert(n === 2000, 'matches count');
+    },
+  },
+  {
     name: 'ax.partialTree.2k',
     group: 'accessibility',
     what: 'Accessibility.getPartialAXTree with relatives on an element in a 2000-row document',

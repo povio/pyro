@@ -587,6 +587,7 @@ struct QueryInner {
     lp: Option<Selectors>,
     fast: Option<FastList>,
     fallback_filter: Option<crate::select_query::FallbackFilter>,
+    needs_target_pseudo_sync: bool,
 }
 
 /// A selector list for the DOM's query APIs: Stylo's (`crate::stylo::select`),
@@ -618,7 +619,9 @@ pub fn parse_query(text: &str) -> DomResult<Query> {
     } else {
         None
     };
-    Ok(Query(Arc::new(QueryInner { stylo, lp, fast, fallback_filter })))
+    let needs_target_pseudo_sync =
+        text.contains("target-current") || text.contains("target-before") || text.contains("target-after");
+    Ok(Query(Arc::new(QueryInner { stylo, lp, fast, fallback_filter, needs_target_pseudo_sync })))
 }
 
 impl Query {
@@ -626,6 +629,12 @@ impl Query {
     #[doc(hidden)]
     pub fn is_compiled(&self) -> bool {
         self.0.fast.is_some()
+    }
+
+    /// Whether the selector text mentions scroll-marker target pseudos that need
+    /// geometry sync before matching.
+    pub fn needs_target_pseudo_sync(&self) -> bool {
+        self.0.needs_target_pseudo_sync
     }
 }
 
@@ -1409,9 +1418,16 @@ impl Dom {
     pub fn query_selector_all(&self, root: NodeId, sel: &Selectors) -> DomResult<Vec<NodeId>> {
         let r = self.check(root)?;
         if let (Some(Simple::Id(id)), false) = (simple(sel), self.quirks(r) == SelQuirks::Quirks) {
-            // No element with the id in the whole tree: nothing to scan.
-            if self.indexed_by_id(self.root_idx(r), id) == Some(NIL) {
-                return Ok(Vec::new());
+            match self.indexed_by_id_count(self.root_idx(r), id) {
+                Some((_, 0)) => return Ok(Vec::new()),
+                Some((e, 1)) => {
+                    return Ok(if e != r && self.is_inclusive_ancestor(r, e) {
+                        vec![self.id_of(e)]
+                    } else {
+                        Vec::new()
+                    });
+                }
+                _ => {}
             }
         }
         let mut out = Vec::new();

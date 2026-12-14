@@ -730,6 +730,9 @@ pub struct PageDom {
     /// over: a later attribute change wins, as it updates the internal slot.
     nonces: RefCell<FxHashMap<NodeId, (Option<String>, String)>>,
     pub(crate) sheet_models: RefCell<FxHashMap<NodeId, Rc<crate::css::SheetModel>>>,
+    pub(crate) dirty_style_sheets: RefCell<Vec<NodeId>>,
+    pub(crate) dirty_constructed_sheets: RefCell<Vec<std::rc::Weak<crate::css::Constructed>>>,
+    pub(crate) has_dirty_cssom_sheets: Cell<bool>,
     /// pyro: the `disabled` flag of each node's CURRENT sheet object (its association): one entry
     /// per node, the cell every wrapper of that sheet object shares (`css::sheet_flag`). A detached
     /// sheet object's flag lives only in its wrappers and goes with them.
@@ -2064,6 +2067,9 @@ impl PageDom {
             permission_elements: Default::default(),
             nonces: RefCell::new(FxHashMap::default()),
             sheet_models: RefCell::new(FxHashMap::default()),
+            dirty_style_sheets: RefCell::new(Vec::new()),
+            dirty_constructed_sheets: RefCell::new(Vec::new()),
+            has_dirty_cssom_sheets: Cell::new(false),
             sheet_flags: RefCell::new(FxHashMap::default()),
             imported_sheets: RefCell::new(FxHashMap::default()),
             sheet_responses: RefCell::default(),
@@ -4237,9 +4243,32 @@ impl PageDom {
         }
     }
 
+    pub(crate) fn queue_dirty_style_sheet(&self, owner: NodeId) {
+        self.dirty_style_sheets.borrow_mut().push(owner);
+        self.has_dirty_cssom_sheets.set(true);
+    }
+
+    pub(crate) fn queue_dirty_constructed_sheet(&self, sheet: std::rc::Weak<crate::css::Constructed>) {
+        self.dirty_constructed_sheets.borrow_mut().push(sheet);
+        self.has_dirty_cssom_sheets.set(true);
+    }
+
+    /// Flushes deferred CSSOM rule edits into `StyleEngine` once per layout/render sync.
+    pub(crate) fn flush_dirty_cssom_sheets(&self) {
+        if !self.has_dirty_cssom_sheets.get() {
+            return;
+        }
+        if self.layout.try_borrow_mut().is_err() || self.dom.try_borrow().is_err() {
+            return;
+        }
+        self.has_dirty_cssom_sheets.set(false);
+        crate::css::flush_dirty_sheets(self);
+    }
+
     /// pyro: runs the inline style CSP checks that wait ([`crate::csp::resolve_inline_styles`])
     /// before styles are read; one `RefCell` check when none waits (any page without a policy).
     pub(crate) fn resolve_inline_styles(&self) {
+        self.flush_dirty_cssom_sheets();
         self.apply_cached_stylesheets();
         if !self.dom.try_borrow().is_ok_and(|d| d.has_pending_style_checks() || d.has_pending_base_checks()) {
             return;

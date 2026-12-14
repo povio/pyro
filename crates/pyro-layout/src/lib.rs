@@ -811,7 +811,7 @@ impl BlitzGeometry {
                             mark: None,
                             adopted: style.has_adopted().then_some(&adopted as _),
                         };
-                        dom.render_delta(style.document(), version, &opts).map(|mut delta| {
+                        dom.render_delta_light(style.document(), version, &opts).map(|mut delta| {
                             delta.ops.extend(restyled.iter().filter_map(|&owner| dom.render_style_text(owner, &opts)));
                             delta
                         })

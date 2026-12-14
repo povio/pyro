@@ -844,10 +844,11 @@ fn gather(page: &PageDom, _owner: &Rc<PageDom>, limit: Option<usize>) -> bool {
         if !observer.live.get() {
             continue;
         }
+        let mut pushed: Vec<Pending> = Vec::new();
         for target in observer.targets.borrow_mut().iter_mut() {
             let Some(tpage) = target.node.page.upgrade() else { continue };
-            let (sizes, depth) = if tpage.is_disposed() {
-                (Sizes::default(), 0)
+            let sizes = if tpage.is_disposed() {
+                Sizes::default()
             } else {
                 // Contents `content-visibility` skips are not rendered, so their targets are not
                 // observed until they are again: what they had last stays the size to compare (CSS
@@ -855,25 +856,41 @@ fn gather(page: &PageDom, _owner: &Rc<PageDom>, limit: Option<usize>) -> bool {
                 if tpage.layout().style().in_ancestors_skipped_contents(&tpage.dom.borrow(), target.node.id) {
                     continue;
                 }
-                (measure(&tpage, target.node.id), target_depth(&tpage, target.node.id))
+                measure(&tpage, target.node.id)
             };
             let size = sizes.of(target.observed);
             let frags = sizes.fragments_of(target.observed);
             if target.last == Some(size) && target.last_fragments == frags {
                 continue;
             }
-            if limit.is_some_and(|limit| depth <= limit) {
-                skipped = true;
-                continue;
+            if let Some(limit) = limit {
+                let depth = target_depth(&tpage, target.node.id);
+                if depth <= limit {
+                    skipped = true;
+                    continue;
+                }
             }
             target.last = Some(size);
             target.last_fragments = frags;
             if let Ok(node) = NodeLease::new(&tpage, target.node.id) {
-                let mut records = observer.records.borrow_mut();
-                // Only the latest size per target is reported.
-                records.retain(|r| !(r.target.id == target.node.id && r.target.page.as_ptr() == node.page.as_ptr()));
-                records.push(Pending { target: node, sizes });
+                pushed.push(Pending { target: node, sizes });
             }
+        }
+        if !pushed.is_empty() {
+            // Only the latest size per target is reported, preserving last-push delivery order.
+            let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(pushed.len(), Default::default());
+            let mut deduped = Vec::with_capacity(pushed.len());
+            for r in pushed.into_iter().rev() {
+                if seen.insert((r.target.id, r.target.page.as_ptr() as usize)) {
+                    deduped.push(r);
+                }
+            }
+            deduped.reverse();
+            let mut records = observer.records.borrow_mut();
+            if !records.is_empty() {
+                records.retain(|r| !seen.contains(&(r.target.id, r.target.page.as_ptr() as usize)));
+            }
+            records.extend(deduped);
         }
     }
     page.resizes.observers.borrow_mut().retain(|o| o.strong_count() > 0);

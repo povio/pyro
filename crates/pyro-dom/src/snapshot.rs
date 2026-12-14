@@ -219,6 +219,7 @@ pub struct RenderHtml<'a> {
 pub enum FastDomChange<'a> {
     Text { key: u64, text: &'a str },
     PlainElementAttrs { key: u64, name: &'a QualName, attrs: &'a [crate::node::Attr] },
+    ReplaceSingleText { parent_key: u64, old_text_key: u64, new_text_key: u64, text: &'a str },
 }
 
 /// Changes to a [`RenderTree`] ([`Dom::render_delta`]).
@@ -1412,10 +1413,16 @@ impl Dom {
         let cap = changes.size_hint().0;
         let mut out: Vec<FastDomChange<'_>> = Vec::with_capacity(cap);
         let mut seen = rustc_hash::FxHashSet::<u32>::default();
+        let mut pending_removes = rustc_hash::FxHashMap::<u32, u32>::default();
+        let mut replaced_parents = rustc_hash::FxHashMap::<u32, (usize, u32)>::default();
+        let mut inserted_nodes = rustc_hash::FxHashSet::<u32>::default();
         for c in changes {
             match c {
                 Change::Pseudo => {}
                 Change::Text(idx) => {
+                    if inserted_nodes.contains(&idx) {
+                        return None;
+                    }
                     if !seen.insert(idx) {
                         continue;
                     }
@@ -1452,7 +1459,64 @@ impl Dom {
                         attrs: &e.attrs,
                     });
                 }
+                Change::Removed(p, old_t, sib) => {
+                    if sib != NIL
+                        || !self.slot_live(p)
+                        || !self.slot_live(old_t)
+                        || !matches!(self.n(old_t).kind, NodeKind::Text(_))
+                        || !self.is_plain_fast_element(p)
+                        || self.has_auto_directionality(p)
+                        || !self.fast_ancestors_connected(d, self.n(p).parent)?
+                        || pending_removes.insert(p, old_t).is_some()
+                    {
+                        return None;
+                    }
+                }
+                Change::Inserted(p, new_t) => {
+                    let Some(old_t) = pending_removes.remove(&p) else {
+                        return None;
+                    };
+                    if old_t == new_t
+                        || !self.slot_live(p)
+                        || !self.slot_live(new_t)
+                        || !self.is_plain_fast_element(p)
+                        || self.has_auto_directionality(p)
+                        || !self.fast_ancestors_connected(d, self.n(p).parent)?
+                    {
+                        return None;
+                    }
+                    let NodeKind::Text(ref text) = self.n(new_t).kind else {
+                        return None;
+                    };
+                    inserted_nodes.insert(new_t);
+                    let new_text_key = render_key(self.id_of(new_t));
+                    if let Some((out_idx, expected_child)) = replaced_parents.get_mut(&p) {
+                        *expected_child = new_t;
+                        if let FastDomChange::ReplaceSingleText { new_text_key: k, text: t, .. } = &mut out[*out_idx] {
+                            *k = new_text_key;
+                            *t = text.as_str();
+                        }
+                    } else {
+                        let out_idx = out.len();
+                        out.push(FastDomChange::ReplaceSingleText {
+                            parent_key: render_key(self.id_of(p)),
+                            old_text_key: render_key(self.id_of(old_t)),
+                            new_text_key,
+                            text: text.as_str(),
+                        });
+                        replaced_parents.insert(p, (out_idx, new_t));
+                    }
+                }
                 _ => return None,
+            }
+        }
+        if !pending_removes.is_empty() {
+            return None;
+        }
+        for (p, (_, expected_child)) in replaced_parents {
+            let n = self.n(p);
+            if n.first_child != expected_child || n.last_child != expected_child {
+                return None;
             }
         }
         Some(out)
@@ -1467,9 +1531,21 @@ impl Dom {
     /// render content is not their DOM content). A change of a `<style>`'s
     /// content gives its sheet text.
     pub fn render_delta(&self, doc: NodeId, since: u64, opts: &RenderHtml<'_>) -> Option<RenderDelta> {
+        self.render_delta_inner(doc, since, opts, false)
+    }
+
+    /// Like [`Dom::render_delta`], but when shadow roots exist elsewhere in the
+    /// document, allows incremental light-DOM deltas as long as no mutated
+    /// node, parent, or inserted subtree touches a shadow root or shadow host.
+    pub fn render_delta_light(&self, doc: NodeId, since: u64, opts: &RenderHtml<'_>) -> Option<RenderDelta> {
+        self.render_delta_inner(doc, since, opts, true)
+    }
+
+    fn render_delta_inner(&self, doc: NodeId, since: u64, opts: &RenderHtml<'_>, allow_shadow_light: bool) -> Option<RenderDelta> {
         let d = self.check(doc).ok()?;
+        let has_shadows = self.shadow_root_count() != 0;
         // (User-agent shadow trees too: their nodes are not in the render tree.)
-        if self.shadow_root_count() != 0 || opts.mark.is_some() {
+        if (!allow_shadow_light && has_shadows) || opts.mark.is_some() {
             return None;
         }
         // The sheets of `xml-stylesheet` instructions are rendered as `<style>`s in the document
@@ -1553,29 +1629,35 @@ impl Dom {
         }
         // Where a node is rendered: connected to `doc`, outside elements whose
         // children are not rendered. `Err`: in an element rendered specially.
-        let rendered = |mut i: u32| -> Result<bool, ()> {
+        let rendered = |mut i: u32| -> Result<Option<bool>, ()> {
             if !self.slot_live(i) {
-                return Ok(false);
+                return Ok(Some(false));
             }
             loop {
                 if i == d {
-                    return Ok(true);
+                    return Ok(Some(true));
+                }
+                if has_shadows && matches!(self.n(i).kind, NodeKind::Fragment(ref f) if f.shadow.is_some()) {
+                    return Ok(None);
                 }
                 if let NodeKind::Element(e) = &self.n(i).kind {
+                    if has_shadows && e.shadow_root != NIL {
+                        return Ok(None);
+                    }
                     let local: &str = &e.name.local;
                     if e.is_html() && (is_childless_html(local) || self.is_omitted_void_html(i, local) || matches!(local, "script" | "iframe" | "frame")) {
-                        return Ok(false);
+                        return Ok(Some(false));
                     }
                     if e.is_html() && matches!(local, "style" | "textarea" | "link" | "slot") {
                         return Err(());
                     }
                     if e.name.ns == ns!(svg) && local == "script" {
-                        return Ok(false);
+                        return Ok(Some(false));
                     }
                 }
                 let parent = self.n(i).parent;
                 if parent == NIL {
-                    return Ok(false);
+                    return Ok(Some(false));
                 }
                 i = parent;
             }
@@ -1606,6 +1688,22 @@ impl Dom {
             }
             false
         };
+        if has_shadows {
+            for &n in &inserted {
+                if !self.slot_live(n) {
+                    continue;
+                }
+                let mut k = n;
+                while k != NIL {
+                    if let NodeKind::Element(e) = &self.n(k).kind {
+                        if e.shadow_root != NIL {
+                            return None;
+                        }
+                    }
+                    k = self.following_in(k, n);
+                }
+            }
+        }
         parents.sort_unstable();
         parents.dedup();
         if opts.adopted.is_some()
@@ -1620,10 +1718,12 @@ impl Dom {
             // again (its first `<summary>` may be another one): the whole tree. A change deeper in
             // it, or of its attributes (`open`), is a change of the nodes alone, which keep their
             // keys in the slots.
-            if rendered(p) == Ok(true) && self.renders_details_slots(p) {
+            let p_rendered = rendered(p);
+            if p_rendered == Ok(Some(true)) && self.renders_details_slots(p) {
                 return None;
             }
-            match rendered(p) {
+            match p_rendered {
+                Ok(None) => return None,
                 Err(()) => {
                     // A child of the `<style>` came or went; deeper in it,
                     // nothing rendered changed.
@@ -1633,8 +1733,8 @@ impl Dom {
                     }
                     continue;
                 }
-                Ok(false) => continue,
-                Ok(true) => {}
+                Ok(Some(false)) => continue,
+                Ok(Some(true)) => {}
             }
             // An inserted node's children are in its own serialized subtree.
             if covered(p) || inserted.contains(&p) || !seen.insert(p) {
@@ -1700,6 +1800,7 @@ impl Dom {
             let place =
                 if own_attributes && self.n(i).parent != NIL { rendered(self.n(i).parent) } else { rendered(i) };
             match place {
+                Ok(None) => return None,
                 // Inside a `<style>`: its sheet text.
                 Err(()) => match style_owner(i).filter(|&owner| owner != i) {
                     Some(owner) => {
@@ -1713,8 +1814,8 @@ impl Dom {
                     None if covered(i) || inserted.contains(&i) => continue,
                     None => return None,
                 },
-                Ok(false) => continue,
-                Ok(true) => {}
+                Ok(Some(false)) => continue,
+                Ok(Some(true)) => {}
             }
             if covered(i) || inserted.contains(&i) {
                 continue;
@@ -1745,9 +1846,9 @@ impl Dom {
                 continue;
             }
             match rendered(parent) {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(()) => return None,
+                Ok(Some(true)) => {}
+                Ok(Some(false)) => continue,
+                Ok(None) | Err(()) => return None,
             }
             let id = self.id_of(owner);
             let text = (opts.style_text)(id).unwrap_or_else(|| self.child_text_content(id).into_owned());

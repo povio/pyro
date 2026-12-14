@@ -1244,6 +1244,7 @@ pub fn inline_style<'s>(s: &Scope<'s>, page: &PageDom, id: NodeId) -> JsResult<O
 pub struct SheetModel {
     source: RefCell<String>,
     edited: Cell<bool>,
+    dirty: Cell<bool>,
     list: RuleList,
     namespaces: RefCell<Namespaces>,
     /// `Dom::version` at the last source check: unchanged means nothing to compare.
@@ -1672,6 +1673,7 @@ fn sheet_model(page: &PageDom, owner: NodeId) -> Rc<SheetModel> {
             // Never equal to a real source, so the first use parses.
             source: RefCell::new("\0".into()),
             edited: Cell::new(false),
+            dirty: Cell::new(false),
             list: RuleList::default(),
             namespaces: RefCell::default(),
             checked: Cell::new(version),
@@ -1688,6 +1690,7 @@ fn sheet_model(page: &PageDom, owner: NodeId) -> Rc<SheetModel> {
         let mut namespaces = Vec::new();
         model.list.replace(parsed_nodes(&source, &mut namespaces));
         model.margins.borrow_mut().clear();
+        model.dirty.set(false);
         *model.namespaces.borrow_mut() = namespaces;
         if model.edited.replace(false) {
             page.set_style_element_sheet(owner);
@@ -1697,17 +1700,40 @@ fn sheet_model(page: &PageDom, owner: NodeId) -> Rc<SheetModel> {
     model
 }
 
-/// A CSSOM edit: the style engine reads the rules' text from now on.
+/// A CSSOM edit: defer re-serialization and style-engine push until layout/render reads sheets.
 fn commit_edit(page: &PageDom, owner: NodeId, model: &SheetModel) {
-    let text = model.list.rules.borrow().iter().map(|r| r.source_text()).collect::<Vec<_>>().join("\n");
     model.edited.set(true);
-    let dom = page.dom.borrow();
-    if dom.element(owner).is_ok_and(|e| *e.local_name() == *"style") {
-        let generation = dom.style_sheet_generation(owner);
-        page.set_edited_style_element(owner, text, generation);
-    } else {
-        page.set_stylesheet_text(owner, &text);
-        *model.source.borrow_mut() = text;
+    if !model.dirty.replace(true) {
+        page.queue_dirty_style_sheet(owner);
+    }
+}
+
+pub(crate) fn flush_dirty_sheets(page: &PageDom) {
+    let style_owners = std::mem::take(&mut *page.dirty_style_sheets.borrow_mut());
+    for owner in style_owners {
+        let Some(model) = page.sheet_models.borrow().get(&owner).cloned() else { continue };
+        if !model.dirty.replace(false) {
+            continue;
+        }
+        if !model.edited.get() || model.generation.get() != Some(SheetGeneration::now(page, owner)) {
+            continue;
+        }
+        let text = model.list.rules.borrow().iter().map(|r| r.source_text()).collect::<Vec<_>>().join("\n");
+        let is_style = page.dom.borrow().element(owner).is_ok_and(|e| *e.local_name() == *"style");
+        if is_style {
+            let generation = page.dom.borrow().style_sheet_generation(owner);
+            page.set_edited_style_element(owner, text, generation);
+        } else {
+            page.set_stylesheet_text(owner, &text);
+            *model.source.borrow_mut() = text;
+        }
+    }
+    let constructed = std::mem::take(&mut *page.dirty_constructed_sheets.borrow_mut());
+    for weak in constructed {
+        let Some(sheet) = weak.upgrade() else { continue };
+        if sheet.model.dirty.get() {
+            sheet.push();
+        }
     }
 }
 
@@ -3168,6 +3194,7 @@ impl JsClass for CssCounterStyleRule {
 pub struct Constructed {
     /// Its id in the style engine's adopted sheets.
     pub(crate) id: u64,
+    this: Weak<Constructed>,
     page: Weak<PageDom>,
     /// Its constructor document: only that document and its shadow roots
     /// adopt it.
@@ -3202,14 +3229,16 @@ impl Constructed {
     pub(crate) fn new_with_base(page: &Rc<PageDom>, media: String, disabled: bool, base_url: Option<String>) -> Rc<Constructed> {
         static NEXT_SHEET: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_SHEET.fetch_add(1, Ordering::Relaxed);
-        Rc::new(Constructed {
+        Rc::new_cyclic(|this| Constructed {
             id,
+            this: this.clone(),
             page: Rc::downgrade(page),
             document: page.document(),
             identity: IdentityKey((1 << 56) | (1 << 52), id),
             model: Rc::new(SheetModel {
                 source: RefCell::default(),
                 edited: Cell::new(false),
+                dirty: Cell::new(false),
                 list: RuleList::default(),
                 namespaces: RefCell::default(),
                 checked: Cell::new(0),
@@ -3238,14 +3267,16 @@ impl Constructed {
         let id = NEXT_SHEET.fetch_add(1, Ordering::Relaxed);
         let mut namespaces = Vec::new();
         let rules = parse_rules(text, &mut namespaces).into_iter().map(|r| RuleNode::new(r, Weak::new())).collect();
-        let sheet = Rc::new(Constructed {
+        let sheet = Rc::new_cyclic(|this| Constructed {
             id,
+            this: this.clone(),
             page: Rc::downgrade(page),
             document: page.document(),
             identity: IdentityKey(rule.rule_node.identity.0 | (1 << 52), rule.rule_node.identity.1),
             model: Rc::new(SheetModel {
                 source: RefCell::new(text.to_owned()),
                 edited: Cell::new(false),
+                dirty: Cell::new(false),
                 list: RuleList::default(),
                 namespaces: RefCell::new(namespaces),
                 checked: Cell::new(0),
@@ -3264,6 +3295,10 @@ impl Constructed {
     /// The text the style engine applies: the rules (inside the sheet's
     /// `@media`), nothing while disabled.
     pub(crate) fn applied_text(&self) -> Rc<str> {
+        if self.model.dirty.replace(false) {
+            let text = self.model.list.rules.borrow().iter().map(|r| r.source_text()).collect::<Vec<_>>().join("\n");
+            *self.model.source.borrow_mut() = text;
+        }
         let source = self.model.source.borrow();
         let media = self.media.borrow();
         if self.disabled.get() || source.is_empty() {
@@ -3284,11 +3319,16 @@ impl Constructed {
         }
     }
 
-    /// The rules changed: adopters restyle.
+    /// The rules changed: defer serialization/push until layout/render reads sheets.
     fn commit(&self) {
-        let text = self.model.list.rules.borrow().iter().map(|r| r.source_text()).collect::<Vec<_>>().join("\n");
-        *self.model.source.borrow_mut() = text;
-        self.push();
+        if self.import.is_some() {
+            return;
+        }
+        if !self.model.dirty.replace(true) {
+            if let Some(page) = self.page.upgrade() {
+                page.queue_dirty_constructed_sheet(self.this.clone());
+            }
+        }
     }
 
     fn push(&self) {
@@ -3438,6 +3478,7 @@ fn detached_model() -> Rc<SheetModel> {
     Rc::new(SheetModel {
         source: RefCell::new(String::new()),
         edited: Cell::new(false),
+        dirty: Cell::new(false),
         list: RuleList::default(),
         namespaces: RefCell::default(),
         checked: Cell::new(0),
@@ -3754,6 +3795,7 @@ pub fn sheet_flag_count(page: &PageDom) -> usize {
 /// pyro: applies `disabled` of `node`'s current sheet object in the style engine (that style block
 /// generation's flag: an updated `<style>` block is enabled at once).
 fn apply_sheet_disabled(page: &PageDom, node: NodeId, disabled: bool) {
+    page.flush_dirty_cssom_sheets();
     let dom = page.dom.borrow();
     page.layout.borrow_mut().style_mut().set_sheet_disabled(&dom, node, disabled);
 }

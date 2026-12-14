@@ -2598,11 +2598,11 @@ impl Layout {
     pub fn bounding_client_rect(&self, dom: &Dom, el: NodeId) -> Rect {
         self.sync_before_rect_query(dom);
         // (Its box first: it renders skipped `content-visibility: auto` contents it is in.)
-        let _ = self.layout_box(dom, el);
+        let b = self.layout_box(dom, el);
         if !self.is_visible(dom, el) || crate::svg_geometry::has_non_rendered_svg_ancestor(dom, el) {
             return Rect::default();
         }
-        self.bounding_client_rect_for_visible(dom, el)
+        self.bounding_client_rect_for_visible_box(dom, el, b)
     }
 
     /// pyro: [`Self::bounding_client_rect`] of what is laid out now: an element with no box (in
@@ -3351,20 +3351,33 @@ impl Layout {
     }
 
     fn bounding_client_rect_for_visible(&self, dom: &Dom, el: NodeId) -> Rect {
+        let b = self.layout_box(dom, el);
+        self.bounding_client_rect_for_visible_box(dom, el, b)
+    }
+
+    fn bounding_client_rect_for_visible_box(&self, dom: &Dom, el: NodeId, b: Option<LayoutBox>) -> Rect {
         let (dx, dy) = self.ancestor_scroll_offset(dom, el);
         // SVG content (anything in an `<svg>` but a nested `<svg>`'s own box
         // aside) has no CSS box: its geometry is its bbox.
         if let Some(r) = self.svg_client_rect(dom, el) {
             return r;
         }
-        let Some(b) = self.layout_box(dom, el) else { return Rect::default() };
+        let Some(b) = b else { return Rect::default() };
         let (kx, ky) = self.sticky_shift_lazy(dom, el);
         let (sx, sy) = if b.fixed { (0.0, 0.0) } else { (self.window_scroll.0 as f64, self.window_scroll.1 as f64) };
-        let tx = self.transition_metric_delta(dom, el, "left", 0);
-        let ty = self.transition_metric_delta(dom, el, "top", 2);
-        let tw = self.transition_metric_delta(dom, el, "width", 4);
-        let th = self.transition_metric_delta(dom, el, "height", 5);
-        let (dx_tr, dy_tr) = self.transition_transform_delta(dom, el);
+        let (tx, ty, tw, th, dx_tr, dy_tr) = if self.style.has_animation_source() {
+            let (dx_tr, dy_tr) = self.transition_transform_delta(dom, el);
+            (
+                self.transition_metric_delta(dom, el, "left", 0),
+                self.transition_metric_delta(dom, el, "top", 2),
+                self.transition_metric_delta(dom, el, "width", 4),
+                self.transition_metric_delta(dom, el, "height", 5),
+                dx_tr,
+                dy_tr,
+            )
+        } else {
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        };
         let mut width = (b.rect.width + tw).max(0.0);
         let mut height = (b.rect.height + th).max(0.0);
         if let Some((vw, vh)) = self.nested_svg_root_viewport(dom, el).filter(|_| width > 0.0 || height > 0.0) {
