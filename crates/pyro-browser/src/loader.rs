@@ -7382,6 +7382,9 @@ impl Browser {
         if self.document_aborted(page) {
             self.abort_document_load(page);
         }
+        if let Some(dom) = self.doc(page).and_then(|d| d.main_frame.page_dom.clone()) {
+            pyro_webapi::lifecycle::stop_document_loads(&dom);
+        }
     }
 
     /// `window.stop()` aborted the frame's document load since it began.
