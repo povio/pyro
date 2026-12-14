@@ -413,9 +413,6 @@ fn focus_element_transition_inner(page: &Rc<PageDom>, el: NodeId, token: &FocusT
     if prev == Some(el) {
         return;
     }
-    if !can_focus(page, el) {
-        return;
-    }
     // Focus entering or leaving a child document reports no relatedTarget.
     let (blur_related, focus_related) = {
         let dom = page.dom.borrow();
