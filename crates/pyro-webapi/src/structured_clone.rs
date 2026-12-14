@@ -223,6 +223,15 @@ fn install_with_global(
                     let res = crate::rtc::rtc_bridge_call(s, "certFromParts", &[value], true)?;
                     Ok(res.unwrap_or_else(|| s.undefined()))
                 }
+                32 => {
+                    let obj = value
+                        .as_object()
+                        .ok_or_else(|| JsError::dom("DataCloneError", "Expected SharedArrayBuffer"))?;
+                    let contents = s.copy_shared_array_buffer_contents(obj).ok_or_else(|| {
+                        JsError::dom("DataCloneError", "SharedArrayBuffer cannot be cloned")
+                    })?;
+                    s.make_shared_array_buffer(&contents).map(|o| o.value())
+                }
                 5 => prepare_stream_transfer(s, value),
                 6 => complete_stream_transfer(s, value, args.get(2)).map(|()| s.undefined()),
                 _ => crate::message_channel::complete_transfer(s, value, args.get(2)).map(|()| s.undefined()),
@@ -713,7 +722,11 @@ enum CodecResource {
     MediaStreamTrack(crate::media_stream::TransferredTrack),
     /// A `SharedArrayBuffer` serialized for `postMessage` / `BroadcastChannel` where
     /// cross-VM shared backing memory is not supported (always fails on delivery with `DataCloneError` -> `messageerror`).
-    SharedMemoryDenied,
+    /// A `SharedArrayBuffer` backing store shared across realms/workers in the same agent cluster.
+    SharedArrayBuffer {
+        contents: std::sync::Arc<pyro_js::SharedSabContents>,
+        cluster: crate::page::AgentCluster,
+    },
 }
 
 /// A VideoFrame's state (video_frame.js `exportFrame`): JSON metadata and the pixel bytes, with the agent
@@ -790,7 +803,9 @@ impl CodecResource {
             Self::Module { bytes, .. } => crate::encoding::uint8_array(s, bytes),
             Self::MediaSourceHandle { bridge, .. } => crate::media_source::make_handle(s, bridge.clone()),
             Self::MediaStreamTrack(track) => track.wrap(s),
-            Self::SharedMemoryDenied => Err(JsError::dom("DataCloneError", "Shared memory cannot cross agent clusters.")),
+            Self::SharedArrayBuffer { contents, .. } => {
+                s.make_shared_array_buffer(contents).map(|o| o.value())
+            }
         }
     }
 
@@ -802,7 +817,7 @@ impl CodecResource {
             Self::Module { cluster, .. } => *cluster == page.agent_cluster(),
             Self::MediaSourceHandle { cluster, .. } => *cluster == page.agent_cluster(),
             Self::MediaStreamTrack(track) => track.readable_in(page),
-            Self::SharedMemoryDenied => false,
+            Self::SharedArrayBuffer { cluster, .. } => *cluster == page.agent_cluster(),
         }
     }
 
@@ -814,7 +829,7 @@ impl CodecResource {
             Self::Module { bytes, .. } => bytes.len(),
             Self::MediaSourceHandle { .. } => 0,
             Self::MediaStreamTrack(_) => 0,
-            Self::SharedMemoryDenied => 0,
+            Self::SharedArrayBuffer { .. } => 0,
         }
     }
 
@@ -822,7 +837,10 @@ impl CodecResource {
     fn needs_webcodecs(&self) -> bool {
         !matches!(
             self,
-            Self::Module { .. } | Self::MediaSourceHandle { .. } | Self::MediaStreamTrack(_) | Self::SharedMemoryDenied
+            Self::Module { .. }
+                | Self::MediaSourceHandle { .. }
+                | Self::MediaStreamTrack(_)
+                | Self::SharedArrayBuffer { .. }
         )
     }
 }
@@ -1112,10 +1130,20 @@ fn wire_host<'s>(s: &Scope<'s>, args: &pyro_js::Args<'s>) -> JsResult<pyro_js::V
             });
             Ok(s.number(index as f64))
         }
-        // A SharedArrayBuffer marker for cross-VM postMessage/BroadcastChannel delivery (`messageerror`).
+        // A SharedArrayBuffer shared via its thread-safe backing store (`ArrayBufferContents`).
         32 => {
+            let obj = value
+                .as_object()
+                .ok_or_else(|| JsError::dom("DataCloneError", "Expected SharedArrayBuffer"))?;
+            let contents = s.copy_shared_array_buffer_contents(obj).ok_or_else(|| {
+                JsError::dom("DataCloneError", "SharedArrayBuffer cannot be cloned")
+            })?;
+            let cluster = crate::target::page_of(s)?.agent_cluster();
             let index = WIRE_CODECS.with_borrow_mut(|codecs| {
-                codecs.push(CodecResource::SharedMemoryDenied);
+                codecs.push(CodecResource::SharedArrayBuffer {
+                    contents: std::sync::Arc::new(contents),
+                    cluster,
+                });
                 codecs.len() - 1
             });
             Ok(s.number(index as f64))
@@ -1272,8 +1300,8 @@ pub fn decode_message<'s>(s: &Scope<'s>, message: &WireMessage) -> JsResult<pyro
 
 /// Whether `message` encoded a `SharedArrayBuffer` marker that requires an
 /// in-process agent-cluster transfer rather than wire serialization.
-pub(crate) fn has_shared_memory_denied(message: &WireMessage) -> bool {
-    message.codecs.iter().any(|r| matches!(r, CodecResource::SharedMemoryDenied))
+pub(crate) fn has_shared_memory_denied(_message: &WireMessage) -> bool {
+    false
 }
 
 /// Captures a structured clone in `s`'s realm (preserving `SharedArrayBuffer`

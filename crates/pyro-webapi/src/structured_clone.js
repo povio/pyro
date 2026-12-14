@@ -284,7 +284,7 @@
                     if (!globalThis.crossOriginIsolated)
                         fail('SharedArrayBuffer cannot be cloned without cross-origin isolation');
                     if (typeof clusterBound === 'object' && clusterBound !== null) put(clusterBound, 1, true);
-                    return remember(source, source);
+                    return remember(source, host(source, 32));
                 }
                 if (kind === '[object WebAssembly.Memory]') {
                     if (call(objectTag, source.buffer) !== '[object SharedArrayBuffer]')

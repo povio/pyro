@@ -238,7 +238,8 @@
                 }
                 case '[object SharedArrayBuffer]': {
                     if (forStorage) fail('SharedArrayBuffer cannot be serialized for storage');
-                    return '["B",' + host(source, 32) + ']';
+                    if (!globalThis.crossOriginIsolated) fail('SharedArrayBuffer cannot be cloned without cross-origin isolation');
+                    return '["SB",' + host(source, 32) + ']';
                 }
                 case '[object WebAssembly.Memory]': {
                     if (call(objectTag, source.buffer) !== '[object SharedArrayBuffer]') fail('Object type is not supported');
@@ -454,7 +455,7 @@
                     if (wasmModules === undefined) fail('Object type is not supported');
                     return remember(id, wasmModules.make(host(tree[1], 12)));
                 }
-                case 'B': return remember(id, host(tree[1], 12));
+                case 'SB': return remember(id, host(tree[1], 12));
                 case 'I': return remember(id, host(tree, 14, node(tree[4])));
                 case 'S': {
                     const streamPorts = [ports[tree[2]]];
