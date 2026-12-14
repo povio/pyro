@@ -1067,7 +1067,7 @@ pub(crate) fn send_beacon(s: &Scope<'_>, page: &Rc<PageDom>, url: pyro_net::Url,
     });
     let sink =
         crate::resource_timing::timed_sink(page, crate::resource_timing::Initiator::Beacon, &request.url, false, sink);
-    net.fetch(request, sink);
+    crate::service_worker::route(page, &net, net.next_request_id(), request, sink);
     Ok(true)
 }
 
