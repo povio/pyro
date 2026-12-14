@@ -2371,16 +2371,41 @@ fn block_item_known_dimensions(
             })
             .map(|resolution| match resolution {
                 SizingKeywordResolution::Exact(width) => width,
-                SizingKeywordResolution::Measure(item_available_width) => tree.measure_child_size(
-                    item.node_id,
-                    Size::NONE,
-                    parent_size,
-                    Size { width: item_available_width, height: AvailableSpace::MaxContent },
-                    SizingMode::InherentSize,
-                    crate::AbsoluteAxis::Horizontal,
-                    // Must match the value passed when laying the item out (see `Cache`)
-                    if item.is_in_same_bfc { Line::TRUE } else { Line::FALSE },
-                ),
+                SizingKeywordResolution::Measure(item_available_width) => {
+                    let mut w = tree.measure_child_size(
+                        item.node_id,
+                        Size::NONE,
+                        parent_size,
+                        Size { width: item_available_width, height: AvailableSpace::MaxContent },
+                        SizingMode::InherentSize,
+                        crate::AbsoluteAxis::Horizontal,
+                        // Must match the value passed when laying the item out (see `Cache`)
+                        if item.is_in_same_bfc { Line::TRUE } else { Line::FALSE },
+                    );
+                    // pyro: `fit-content` is `min(max-content, max(min-content, avail))`. When a
+                    // descendant's `calc-size(fit-content, ...)` overflows `avail` while
+                    // `min-content <= avail`, measuring with `Definite(avail)` alone returns
+                    // `> avail` instead of clamping to `max(min-content, avail)`.
+                    if width_style.tag() == crate::style::CompactLength::FIT_CONTENT_KEYWORD_TAG
+                        || width_style.0.is_fit_content()
+                    {
+                        if let AvailableSpace::Definite(avail) = item_available_width {
+                            if w > avail {
+                                let min_w = tree.measure_child_size(
+                                    item.node_id,
+                                    Size::NONE,
+                                    parent_size,
+                                    Size { width: AvailableSpace::MinContent, height: AvailableSpace::MaxContent },
+                                    SizingMode::InherentSize,
+                                    crate::AbsoluteAxis::Horizontal,
+                                    if item.is_in_same_bfc { Line::TRUE } else { Line::FALSE },
+                                );
+                                w = min_w.max(avail);
+                            }
+                        }
+                    }
+                    w
+                }
             });
 
         let keyword_height = resolve_stretch_height(
@@ -3356,12 +3381,6 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                 && (!is_collapsing_with_first_margin_set || !own_margins_collapse_with_children.start)
             {
                 y_margin_offset = active_collapsible_margin_set.collapse_with_set(top_margin_set).resolve();
-                #[cfg(feature = "float_layout")]
-                if block_ctx.has_exclusions() {
-                    if let Some(clear_end) = block_ctx.next_clear_exclusion_end_y(committed_y_offset + y_margin_offset, final_size.height) {
-                        y_margin_offset = y_margin_offset.max(clear_end - committed_y_offset);
-                    }
-                }
             };
 
             // Compute clearance (CSS2.2 9.5.2). Clearance is introduced if the hypothetical position of the

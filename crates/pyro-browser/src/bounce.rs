@@ -19,6 +19,7 @@ impl Browser {
         state.local_storage.clear_origin(origin);
         if !origin.contains('^') {
             state.services.unregister_origin_service_workers(origin);
+            pyro_webapi::rotate_origin_device_salt(origin);
         }
     }
 

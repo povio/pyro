@@ -195,7 +195,7 @@ pub(crate) fn is_submit_button(dom: &pyro_dom::Dom, id: pyro_dom::NodeId) -> boo
             Ok(pyro_dom::forms::InputType::Submit | pyro_dom::forms::InputType::Image)
         ),
         "button" => dom.button_is_submit(id),
-        _ => false,
+        _ => dom.has_submit_behavior(id) && dom.is_form_associated(id),
     }
 }
 

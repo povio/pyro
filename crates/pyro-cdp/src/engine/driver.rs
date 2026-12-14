@@ -3540,6 +3540,7 @@ pub(super) fn implicit_role_str(dom: &Dom, id: NodeId) -> Option<&'static str> {
         }
         "time" => "time",
         "tr" => "row",
+        _ if dom.has_submit_behavior(id) => "button",
         _ => return None,
     };
     Some(role)

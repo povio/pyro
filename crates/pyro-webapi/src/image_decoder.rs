@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use pyro_canvas::image_decoder::{self, DecodedFrame, ImageType};
+use pyro_canvas::image_decoder::{self, DecodedFrame, FrameFormat, ImageType};
 use pyro_js::{ClassDef, JsClass, JsError, JsResult, Object, Scope, Value};
 use pyro_raster::{PageRasters, Reservation};
 
@@ -201,7 +201,7 @@ pub(crate) fn image_lease<'s>(s: &Scope<'s>, reservation: Rc<Reservation>) -> Js
 }
 
 fn wrap_frame<'s>(s: &Scope<'s>, page: &Rc<PageDom>, budget: &PageRasters, frame: DecodedFrame) -> JsResult<Value<'s>> {
-    let DecodedFrame { width, height, rgba, orientation, timestamp, duration, reservation } = frame;
+    let DecodedFrame { width, height, format, data: bytes, orientation, timestamp, duration, reservation } = frame;
     let (rotation, flip) = match orientation {
         1 => (0, false),
         2 => (0, true),
@@ -217,7 +217,19 @@ fn wrap_frame<'s>(s: &Scope<'s>, page: &Rc<PageDom>, budget: &PageRasters, frame
     init.set_prototype(s.null());
     init.set_atom("codedWidth", s.number(f64::from(width)))?;
     init.set_atom("codedHeight", s.number(f64::from(height)))?;
-    init.set_atom("format", s.string("RGBA"))?;
+    init.set_atom("format", s.string(match format {
+        FrameFormat::Rgba => "RGBA",
+        FrameFormat::I420 => "I420",
+    }))?;
+    if format == FrameFormat::I420 {
+        let cs = s.object();
+        cs.set_prototype(s.null());
+        cs.set_atom("primaries", s.string("bt709"))?;
+        cs.set_atom("transfer", s.string("iec61966-2-1"))?;
+        cs.set_atom("matrix", s.string("smpte170m"))?;
+        cs.set_atom("fullRange", s.boolean(true))?;
+        init.set_atom("colorSpace", cs.value())?;
+    }
     init.set_atom("timestamp", s.number(timestamp as f64))?;
     if let Some(duration) = duration {
         init.set_atom("duration", s.number(duration as f64))?;
@@ -229,9 +241,9 @@ fn wrap_frame<'s>(s: &Scope<'s>, page: &Rc<PageDom>, budget: &PageRasters, frame
         .get_atom("decodedImage")?
         .as_object()
         .ok_or_else(|| JsError::Type("VideoFrame image factory is unavailable".into()))?;
-    let copy_charge = budget.reserve(rgba.len()).map_err(|_| budget_error())?;
-    let data = crate::encoding::uint8_array(s, &rgba)?;
-    drop(rgba);
+    let copy_charge = budget.reserve(bytes.len()).map_err(|_| budget_error())?;
+    let data = crate::encoding::uint8_array(s, &bytes)?;
+    drop(bytes);
     drop(copy_charge);
     let lease = image_lease(s, Rc::new(reservation))?;
     match make.call(None, &[data, init.value(), lease.value()]) {

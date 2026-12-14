@@ -55,9 +55,15 @@ pub(crate) fn face_entries(dom: &pyro_dom::Dom, el: NodeId, out: &mut Vec<(Strin
 #[derive(Default)]
 pub struct SubmitButtonBehaviorState {
     attached: Cell<bool>,
-    name: RefCell<String>,
-    value: RefCell<String>,
-    disabled: Cell<bool>,
+    el: RefCell<Option<NodeHold>>,
+    pub(crate) name: RefCell<String>,
+    pub(crate) value: RefCell<String>,
+    pub(crate) disabled: Cell<bool>,
+    pub(crate) form_action: RefCell<String>,
+    pub(crate) form_enctype: RefCell<String>,
+    pub(crate) form_method: RefCell<String>,
+    pub(crate) form_no_validate: Cell<bool>,
+    pub(crate) form_target: RefCell<String>,
 }
 
 pub struct HtmlSubmitButtonBehavior;
@@ -79,6 +85,28 @@ impl JsClass for HtmlSubmitButtonBehavior {
             let key = IdentityKey((1 << 59) | (8 << 56), Rc::as_ptr(&data) as u64);
             s.wrap::<Self>(data, Some(key))
         });
+        def.getter("form", |s, d| {
+            let (page, id) = {
+                let guard = d.el.borrow();
+                let Some(el) = guard.as_ref() else { return Ok(s.null()) };
+                (el.page.clone(), el.id)
+            };
+            let dom = page.dom.borrow();
+            if !dom.is_form_associated(id) {
+                return Ok(s.null());
+            }
+            let form = dom.face_form(id).and_then(|f| dom.retarget_node(f, dom.root_node(id, false).ok()?));
+            drop(dom);
+            node_value(s, &page, form)
+        });
+        def.getter("labels", |s, d| {
+            let (page, id) = {
+                let guard = d.el.borrow();
+                let Some(el) = guard.as_ref() else { return Ok(s.array(&[])?.value()) };
+                (el.page.clone(), el.id)
+            };
+            Ok(crate::collections::labels(s, &page, id)?.value())
+        });
         def.accessor(
             "name",
             |s, d| Ok(s.string(&d.name.borrow())),
@@ -99,7 +127,51 @@ impl JsClass for HtmlSubmitButtonBehavior {
             "disabled",
             |s, d| Ok(s.boolean(d.disabled.get())),
             |_s, d, v| {
-                d.disabled.set(v.to_bool());
+                let disabled = v.to_bool();
+                d.disabled.set(disabled);
+                if let Some(el) = d.el.borrow().as_ref() {
+                    let _ = el.page.dom.borrow_mut().set_behavior_disabled(el.id, disabled);
+                }
+                Ok(())
+            },
+        );
+        def.accessor(
+            "formAction",
+            |s, d| Ok(s.string(&d.form_action.borrow())),
+            |_s, d, v| {
+                *d.form_action.borrow_mut() = dom_string(v)?;
+                Ok(())
+            },
+        );
+        def.accessor(
+            "formEnctype",
+            |s, d| Ok(s.string(&d.form_enctype.borrow())),
+            |_s, d, v| {
+                *d.form_enctype.borrow_mut() = dom_string(v)?;
+                Ok(())
+            },
+        );
+        def.accessor(
+            "formMethod",
+            |s, d| Ok(s.string(&d.form_method.borrow())),
+            |_s, d, v| {
+                *d.form_method.borrow_mut() = dom_string(v)?;
+                Ok(())
+            },
+        );
+        def.accessor(
+            "formNoValidate",
+            |s, d| Ok(s.boolean(d.form_no_validate.get())),
+            |_s, d, v| {
+                d.form_no_validate.set(v.to_bool());
+                Ok(())
+            },
+        );
+        def.accessor(
+            "formTarget",
+            |s, d| Ok(s.string(&d.form_target.borrow())),
+            |_s, d, v| {
+                *d.form_target.borrow_mut() = dom_string(v)?;
                 Ok(())
             },
         );
@@ -481,6 +553,12 @@ pub(crate) fn attach<'s>(s: &Scope<'s>, page: &Rc<PageDom>, el: NodeId, options:
     }
     for b in &parsed_behaviors {
         b.attached.set(true);
+        *b.el.borrow_mut() = Some(NodeHold::new(page, el)?);
+        let mut dom = page.dom.borrow_mut();
+        let _ = dom.set_has_submit_behavior(el);
+        let _ = dom.set_behavior_disabled(el, b.disabled.get());
+        drop(dom);
+        page.submit_behaviors.borrow_mut().insert(el, b.clone());
     }
     let data = InternalsData {
         el: NodeHold::new(page, el)?,

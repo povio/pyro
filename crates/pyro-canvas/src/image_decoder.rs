@@ -13,6 +13,7 @@ pub enum ImageType {
     Jpeg,
     Gif,
     Webp,
+    Jxl,
 }
 
 impl ImageType {
@@ -25,6 +26,8 @@ impl ImageType {
             Some(Self::Gif)
         } else if mime.eq_ignore_ascii_case("image/webp") {
             Some(Self::Webp)
+        } else if mime.eq_ignore_ascii_case("image/jxl") {
+            Some(Self::Jxl)
         } else {
             None
         }
@@ -50,11 +53,18 @@ impl Metadata {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameFormat {
+    Rgba,
+    I420,
+}
+
 pub struct DecodedFrame {
     pub width: u32,
     pub height: u32,
-    /// Straight-alpha RGBA8 in the image's stored pixel order.
-    pub rgba: Vec<u8>,
+    pub format: FrameFormat,
+    /// Tightly packed RGBA8 or I420 bytes in the image's stored pixel order.
+    pub data: Vec<u8>,
     pub orientation: u8,
     pub timestamp: i64,
     pub duration: Option<u64>,
@@ -98,6 +108,7 @@ fn track(kind: ImageType, bytes: &[u8], finished: bool, index: u32) -> Result<Op
         ImageType::Png => png_track(bytes, finished),
         ImageType::Gif => gif_track(bytes, finished, index),
         ImageType::Webp => webp_track(bytes, finished, index),
+        ImageType::Jxl => jxl_track(bytes, finished, index),
         ImageType::Jpeg => {
             signature(bytes, &[0xff, 0xd8])?;
             let (w, h, orientation) = match pyro_raster::jpeg_geometry(bytes) {
@@ -343,6 +354,18 @@ fn webp_track(bytes: &[u8], finished: bool, index: u32) -> Result<Option<Track>,
     Ok(Some(Track { metadata, ready }))
 }
 
+fn jxl_track(bytes: &[u8], finished: bool, index: u32) -> Result<Option<Track>, String> {
+    let Some(track) = pyro_raster::jxl_track(bytes, finished)? else {
+        return Ok(None);
+    };
+    let mut metadata = Metadata::still(track.width, track.height, track.orientation)?;
+    metadata.animated = track.animated;
+    metadata.frame_count = u32::try_from(track.frames.len()).map_err(|_| "too many JPEG XL frames")?;
+    metadata.repetition_count = track.repetition_count;
+    let ready = track.frames.get(index as usize).copied();
+    Ok(Some(Track { metadata, ready }))
+}
+
 /// Decode one complete frame. A pending frame in an unfinished stream
 /// returns None. The optional target size is a codec hint; these paths
 /// produce the original coded dimensions, as permitted by WebCodecs.
@@ -374,13 +397,29 @@ pub fn decode(
     limits.max_image_height = Some(crate::MAX_SIDE);
     limits.max_alloc = Some(scratch as u64);
 
-    let rgba = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_, String> {
+    let mut format = FrameFormat::Rgba;
+    let data = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Vec<u8>, String> {
         Ok(match kind {
             ImageType::Jpeg => {
-                let (image, exif) = pyro_raster::decode_jpeg_with_budget(bytes, size + scratch, color_convert)
-                    .map_err(|e| e.to_string())?;
-                orientation = exif.to_exif();
-                image.into_rgba8()
+                if let Some((yuv, yuv_w, yuv_h, exif)) = pyro_raster::decode_jpeg_yuv420_with_budget(bytes, size + scratch)
+                    .map_err(|e| e.to_string())?
+                {
+                    if (yuv_w, yuv_h) != (width, height) {
+                        return Err("decoded dimensions differ from image header".into());
+                    }
+                    orientation = exif.to_exif();
+                    format = FrameFormat::I420;
+                    yuv
+                } else {
+                    let (image, exif) = pyro_raster::decode_jpeg_with_budget(bytes, size + scratch, color_convert)
+                        .map_err(|e| e.to_string())?;
+                    orientation = exif.to_exif();
+                    let rgba = image.into_rgba8();
+                    if rgba.dimensions() != (width, height) || rgba.as_raw().len() != size {
+                        return Err("decoded dimensions differ from image header".into());
+                    }
+                    rgba.into_raw()
+                }
             }
             ImageType::Png => {
                 let mut decoder = image::codecs::png::PngDecoder::with_limits(Cursor::new(bytes), limits)
@@ -391,7 +430,10 @@ pub fn decode(
                 if let Some(profile) = profile {
                     pyro_raster::apply_icc_to_srgb(&profile, &mut rgba);
                 }
-                rgba
+                if rgba.dimensions() != (width, height) || rgba.as_raw().len() != size {
+                    return Err("decoded dimensions differ from image header".into());
+                }
+                rgba.into_raw()
             }
             ImageType::Gif => {
                 let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
@@ -402,7 +444,11 @@ pub fn decode(
                 for _ in 0..index {
                     frames.next().ok_or("missing preceding GIF frame")?.map_err(|e| e.to_string())?;
                 }
-                frames.next().ok_or("missing GIF frame")?.map_err(|e| e.to_string())?.into_buffer()
+                let rgba = frames.next().ok_or("missing GIF frame")?.map_err(|e| e.to_string())?.into_buffer();
+                if rgba.dimensions() != (width, height) || rgba.as_raw().len() != size {
+                    return Err("decoded dimensions differ from image header".into());
+                }
+                rgba.into_raw()
             }
             ImageType::Webp => {
                 let mut decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
@@ -421,13 +467,22 @@ pub fn decode(
                 if let Some(profile) = profile {
                     pyro_raster::apply_icc_to_srgb(&profile, &mut rgba);
                 }
+                if rgba.dimensions() != (width, height) || rgba.as_raw().len() != size {
+                    return Err("decoded dimensions differ from image header".into());
+                }
+                rgba.into_raw()
+            }
+            ImageType::Jxl => {
+                let (w, h, o, rgba) =
+                    pyro_raster::decode_jxl_frame(bytes, index, size + scratch).map_err(|e| e.to_string())?;
+                orientation = o;
+                if (w, h) != (width, height) || rgba.len() != size {
+                    return Err("decoded dimensions differ from image header".into());
+                }
                 rgba
             }
         })
     }))
     .map_err(|_| "image decoder failed")??;
-    if rgba.dimensions() != (width, height) || rgba.as_raw().len() != size {
-        return Err("decoded dimensions differ from image header".into());
-    }
-    Ok(Some(DecodedFrame { width, height, rgba: rgba.into_raw(), orientation, timestamp, duration, reservation }))
+    Ok(Some(DecodedFrame { width, height, format, data, orientation, timestamp, duration, reservation }))
 }

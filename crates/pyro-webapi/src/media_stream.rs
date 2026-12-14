@@ -427,6 +427,11 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     native.set_atom("now", now.value())?;
     let fake = s.function("fakeDevices", |s, _, _| Ok(s.boolean(crate::media_devices::fake_devices())))?;
     native.set_atom("fakeDevices", fake.value())?;
+    let device_salt = s.function("deviceSalt", |s, _, _| {
+        let page = crate::target::page_of(s)?;
+        Ok(s.string(&crate::media_devices::origin_device_salt(&page.origin_key())))
+    })?;
+    native.set_atom("deviceSalt", device_salt.value())?;
     // policy(feature): whether the document's permissions policy lets it use `feature` (`camera`,
     // `microphone`); a refusal is also reported (`crate::permissions_policy::check_feature`).
     let policy = s.function("policy", |s, _, args| {

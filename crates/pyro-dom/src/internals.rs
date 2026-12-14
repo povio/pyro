@@ -31,6 +31,8 @@ pub(crate) struct InternalsStore {
 #[derive(Default)]
 struct ElementInternalsData {
     attached: bool,
+    submit_behavior: bool,
+    behavior_disabled: bool,
     /// `CustomStateSet`, in insertion order.
     states: Vec<Atom>,
     face: Option<FaceState>,
@@ -97,6 +99,37 @@ impl Dom {
     pub fn attach_internals(&mut self, el: NodeId) -> DomResult<bool> {
         let (_, data) = self.internals_entry(el)?;
         Ok(!std::mem::replace(&mut data.attached, true))
+    }
+
+    pub fn set_has_submit_behavior(&mut self, el: NodeId) -> DomResult<()> {
+        let (_, data) = self.internals_entry(el)?;
+        data.submit_behavior = true;
+        Ok(())
+    }
+
+    pub fn has_submit_behavior(&self, el: NodeId) -> bool {
+        let Ok(i) = self.check(el) else { return false };
+        self.has_submit_behavior_idx(i)
+    }
+
+    pub(crate) fn has_submit_behavior_idx(&self, i: u32) -> bool {
+        !self.internals.map.is_empty() && self.internals.map.get(&i).is_some_and(|d| d.submit_behavior)
+    }
+
+    pub(crate) fn has_form_submit_behavior_idx(&self, i: u32) -> bool {
+        !self.internals.map.is_empty()
+            && self.internals.map.get(&i).is_some_and(|d| d.submit_behavior && d.face.is_some())
+    }
+
+    pub fn set_behavior_disabled(&mut self, el: NodeId, disabled: bool) -> DomResult<()> {
+        let (_, data) = self.internals_entry(el)?;
+        data.behavior_disabled = disabled;
+        Ok(())
+    }
+
+    pub fn is_behavior_disabled(&self, el: NodeId) -> bool {
+        let Ok(i) = self.check(el) else { return false };
+        !self.internals.map.is_empty() && self.internals.map.get(&i).is_some_and(|d| d.behavior_disabled)
     }
 
     // ----- custom states ------------------------------------------------

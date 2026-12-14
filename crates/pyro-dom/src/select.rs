@@ -1158,7 +1158,9 @@ impl Dom {
                         && e.name.local == local_name!("option")
                         && e.attr_local(&local_name!("selected")).is_some())
                     // A form's default button (HTML: "the form's default button").
-                    || (e.is_html() && matches!(&*e.name.local, "button" | "input") && self.is_default_button_idx(idx))
+                    || (e.is_html()
+                        && (matches!(&*e.name.local, "button" | "input") || self.has_form_submit_behavior_idx(idx))
+                        && self.is_default_button_idx(idx))
             }
             Empty => false,
             InRange | OutOfRange => self.range_state_idx(idx).is_some_and(|in_range| in_range == (*pc == InRange)),
@@ -1194,6 +1196,8 @@ impl Dom {
                         "details" | "dialog" => e.attr_local(&local_name!("open")).is_some(),
                         // A customizable select whose picker is open.
                         "select" => self.is_select_picker_open_idx(idx),
+                        // An input whose picker (date/color/datalist/etc.) is open.
+                        "input" => self.is_input_picker_open_idx(idx),
                         // A menuitem currently invoking a showing popover via submenu or `command="toggle-menu"`.
                         "menuitem" => {
                             let is_toggle_menu = self.n(idx).parent != NIL

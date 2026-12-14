@@ -823,7 +823,7 @@ impl Dom {
         let submit = |i: u32| match self.html_local(i).map(|l| &**l) {
             Some("button") => self.button_type_is_submit_idx(i) && !self.is_select_button_idx(i),
             Some("input") => matches!(self.input_type_idx(i), InputType::Submit | InputType::Image),
-            _ => false,
+            _ => self.has_form_submit_behavior_idx(i),
         };
         if !submit(idx) {
             return false;
@@ -984,7 +984,7 @@ impl Dom {
             let local = self.element(n).ok().filter(|e| e.is_html()).map(|e| &*e.name.local);
             match local {
                 Some("menubar" | "menulist") => root_menu = Some(n),
-                Some("submenu" | "fieldset") => {}
+                Some("submenu" | "fieldset" | "div") => {}
                 _ => {
                     if cur != Some(id) {
                         break;
@@ -1013,7 +1013,7 @@ impl Dom {
                 let in_fieldset = tag.as_deref() == Some("fieldset");
                 let in_submenu = tag.as_deref() == Some("submenu");
                 match &*e.name.local {
-                    "menubar" | "menulist" => stack.push(child),
+                    "menubar" | "menulist" | "div" => stack.push(child),
                     "submenu" => {
                         if in_fieldset {
                             return true;

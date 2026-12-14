@@ -917,7 +917,12 @@ impl Browser {
 
     /// The prefetch a navigation of `page` to `opts.url` may use (see the module header), taken
     /// out of the cache: its response, or an entry in flight to join.
-    pub(crate) fn claim_prefetch(&mut self, page: FrameKey, opts: &NavigateOpts) -> Option<Claim> {
+    pub(crate) fn claim_prefetch(
+        &mut self,
+        page: FrameKey,
+        opts: &NavigateOpts,
+        history: crate::HistoryHandling,
+    ) -> Option<Claim> {
         if page.child.is_some() || opts.post.is_some() || opts.cdp_request_id.is_some() || self.prefetches.entries.is_empty() {
             return None;
         }
@@ -928,9 +933,13 @@ impl Browser {
         let started = Instant::now();
         self.sweep_prefetches();
         // The navigation's referrer source is the initiator document's URL (a popup's is its
-        // opener's); reloads and history traversals have no referrer and match by
-        // `initiator_document` (the document of the `Location` or `History` that started it).
-        let initiator = opts.referrer.as_deref().and_then(|s| Url::parse(s).ok()).map(without_fragment);
+        // opener's); reloads and history traversals carry the history entry's saved referrer, so
+        // they match by `initiator_document` (the document of the `Location` or `History` that
+        // started them).
+        let is_history_or_reload = matches!(history, crate::HistoryHandling::Reload | crate::HistoryHandling::Traverse);
+        let initiator = (!is_history_or_reload)
+            .then(|| opts.referrer.as_deref().and_then(|s| Url::parse(s).ok()).map(without_fragment))
+            .flatten();
         let initiator_doc = opts.initiator_document;
         if initiator.is_none() && initiator_doc.is_none() {
             return None;

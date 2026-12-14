@@ -1420,6 +1420,10 @@ fn scroll_to_fragment_or(page: &Rc<PageDom>, fragment: &str, top_if_missing: boo
                 if let Some(focused) = focused {
                     crate::input::blur_element(page, focused);
                 }
+                page.sequential_start.set(Some(el));
+                page.sequential_start_range.borrow_mut().take();
+                page.sequential_start_tabindex.set(None);
+                page.sequential_start_column.set(None);
             }
             true
         }

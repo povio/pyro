@@ -55,6 +55,7 @@ where
         "RTCEncodedVideoFrame",
         "RTCEncodedAudioFrame",
         "RTCRtpScriptTransform",
+        "RTCIdentityAssertion",
     );
 }
 

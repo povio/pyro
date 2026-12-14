@@ -1101,14 +1101,14 @@ impl Layout {
 
     /// pyro: whether the document's sheets declare a web font (`@font-face`).
     pub fn declares_web_fonts(&self, dom: &Dom) -> bool {
-        const FONT_FACE: &str = "@font-face";
+        let may_declare = |t: &str| t.contains("@font-face") || t.contains("@import");
         // Loaded sheets (`<link>`, `@import`ed texts), then `<style>` elements by their text.
-        if self.style.sheet_owners().into_iter().any(|owner| self.style.sheet_text(dom, owner).is_some_and(|t| t.contains(FONT_FACE))) {
+        if self.style.sheet_owners().into_iter().any(|owner| self.style.sheet_text(dom, owner).is_some_and(may_declare)) {
             return true;
         }
         let in_style = |id: NodeId| {
             dom.element(id).is_ok_and(|e| e.is_html() && &*e.name.local == "style")
-                && dom.child_text_content(id).contains(FONT_FACE)
+                && may_declare(&dom.child_text_content(id))
         };
         // pyro: a shadow tree's `<style>` inserted in this task has no registered sheet yet and
         // is not among the document's descendants; its `@font-face` is declared all the same
@@ -2902,7 +2902,10 @@ impl Layout {
         let paint_only = contain.contains(Contain::PAINT) && !contain.contains(Contain::LAYOUT);
         let as_clip = |o: Overflow| if paint_only && o == Overflow::Visible { Overflow::Clip } else { o };
         let (ox, oy) = (as_clip(s.get_box().overflow_x), as_clip(s.get_box().overflow_y));
-        if ox != Overflow::Clip && oy != Overflow::Clip {
+        let is_svg = dom.element(el).is_ok_and(|e| e.name.ns == markup5ever::ns!(svg));
+        let clips_x = ox == Overflow::Clip || (is_svg && ox == Overflow::Hidden);
+        let clips_y = oy == Overflow::Clip || (is_svg && oy == Overflow::Hidden);
+        if !clips_x && !clips_y {
             return padding_box;
         }
         let cm = &s.get_margin().overflow_clip_margin;
@@ -2916,15 +2919,17 @@ impl Layout {
                 lb.border[BOTTOM] + lb.padding[BOTTOM],
             ),
         };
-        let m = cm.offset.px() as f64;
-        let (x, width) = if ox == Overflow::Clip {
+        let offset = cm.offset.px() as f64;
+        let (x, width) = if clips_x {
+            let m = if ox == Overflow::Clip { offset } else { 0.0 };
             let x0 = border_box.x + il - m;
             let x1 = border_box.x + border_box.width - ir + m;
             (x0, (x1 - x0).max(0.0))
         } else {
             (padding_box.x, padding_box.width)
         };
-        let (y, height) = if oy == Overflow::Clip {
+        let (y, height) = if clips_y {
+            let m = if oy == Overflow::Clip { offset } else { 0.0 };
             let y0 = border_box.y + it - m;
             let y1 = border_box.y + border_box.height - ib + m;
             (y0, (y1 - y0).max(0.0))
@@ -5723,6 +5728,14 @@ impl Layout {
         }
     }
 
+    /// Clears the recorded scroll direction of `target` (`None`: the viewport) for an absolute
+    /// scroll (`Home` / `End` keys, CSS Conditional 5 `scroll-state(scrolled: none)`).
+    pub fn clear_scroll_direction(&mut self, target: Option<NodeId>) {
+        if self.scroll_directions.remove(&target).is_some() {
+            self.scroll_generation = self.scroll_generation.wrapping_add(1);
+        }
+    }
+
     /// The directions of the last scrolls ([`Self::note_scroll_direction`]) by render key
     /// (`u64::MAX`: the viewport), for the geometry source.
     pub fn scroll_direction_keys(&self) -> Vec<(u64, (i8, i8))> {
@@ -5881,7 +5894,6 @@ impl Layout {
             }
             None => self.window_scroll = pos,
         }
-        self.note_scroll_direction(target, from, pos);
         self.scroll_anchor_carry.remove(&target);
         self.scroll_generation = self.scroll_generation.wrapping_add(1);
         self.capture_scroll_anchor(dom, target);

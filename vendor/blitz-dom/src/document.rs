@@ -3396,14 +3396,17 @@ impl BaseDocument {
                     // pyro: a broken `<img>` with alt text shows that text.
                     for (node_id, image_type) in &waiting_nodes {
                         if matches!(image_type, ImageType::Image) {
+                            let Some(node) = self.nodes.get_mut(*node_id) else {
+                                continue;
+                            };
                             if !blocked_by_csp {
-                                if let Some(element) = self.nodes.get_mut(*node_id).and_then(|n| n.element_data_mut()) {
+                                if let Some(element) = node.element_data_mut() {
                                     if element.name.local == local_name!("img") {
                                         element.set_image_failed(true);
                                     }
                                 }
                             }
-                            self.nodes[*node_id].insert_damage(ALL_DAMAGE);
+                            node.insert_damage(ALL_DAMAGE);
                             self.show_image_alt_text(*node_id);
                         }
                     }

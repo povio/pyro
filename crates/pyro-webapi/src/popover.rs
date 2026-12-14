@@ -540,6 +540,11 @@ fn close_stack_until(
             hidden.push(top);
             continue;
         }
+        if page.dom.borrow().is_input_picker_open(top) {
+            hide_input_picker(page, top);
+            hidden.push(top);
+            continue;
+        }
         let fire = fire_events && initial.contains(&top);
         let previous = page.popover.previously_focused.borrow().get(&top).copied();
         let _ = hide_popover(page, top, false, fire, false, None);
@@ -723,11 +728,18 @@ fn show_popover_with(
 /// styled before it enters or leaves the top layer, as Chromium styles it there: that style is
 /// the transition's before-change style. Whether it may.
 fn overlay_style_flush(page: &Rc<PageDom>, el: NodeId) -> bool {
-    let may = crate::animation_events::may_transition_overlay(page, el);
-    if may {
-        crate::animation_events::style_flush(page, Some(el));
+    let animates = {
+        let (Ok(dom), Some(layout)) = (page.dom.try_borrow(), page.try_layout()) else {
+            return false;
+        };
+        let style = layout.style();
+        page.animation_events.rules(&dom, style).animates()
+    };
+    if !animates {
+        return false;
     }
-    may
+    crate::animation_events::style_flush(page, Some(el));
+    crate::animation_events::may_transition_overlay(page, el)
 }
 
 /// HTML "hide popover".
@@ -942,6 +954,30 @@ pub fn check_select_picker_appearances(page: &Rc<PageDom>) {
             hide_select_picker(page, select, false);
         }
     }
+}
+
+/// Opens an `<input>`'s picker. The picker is an auto popover: auto popovers that do not hold
+/// the input close first, and light dismiss, a close request, an auto popover or a dialog shown
+/// later close it.
+pub(crate) fn show_input_picker(page: &Rc<PageDom>, input: NodeId) {
+    if page.dom.borrow().is_input_picker_open(input) {
+        return;
+    }
+    let ancestor = topmost_popover_ancestor(&page.dom.borrow(), input, PopoverStack::Auto, None);
+    hide_all_popovers_until(page, ancestor, false, true);
+    if page.dom.borrow_mut().set_input_picker_open(input, true).is_err() {
+        return;
+    }
+    page.popover.watchers.establish(Watcher::Element(input));
+}
+
+/// Closes an `<input>`'s open picker.
+pub(crate) fn hide_input_picker(page: &Rc<PageDom>, input: NodeId) {
+    if !page.dom.borrow().is_input_picker_open(input) {
+        return;
+    }
+    let _ = page.dom.borrow_mut().set_input_picker_open(input, false);
+    remove_watcher(page, input);
 }
 
 /// Opens a select's picker. The picker is an auto popover: auto popovers that do not hold the
@@ -1211,7 +1247,9 @@ fn forget_closed_watchers(page: &PageDom) {
             && if is_html(&dom, w, "dialog") && !dom.is_popover_showing(w) {
                 is_open(&dom, w)
             } else {
-                dom.is_popover_showing(w) || dom.is_select_picker_open(w)
+                dom.is_popover_showing(w)
+                    || dom.is_select_picker_open(w)
+                    || dom.is_input_picker_open(w)
             }
     });
 }
@@ -1235,6 +1273,7 @@ pub(crate) fn listens_for_close_request(page: &PageDom, w: NodeId) -> bool {
     let dom = page.dom.borrow();
     dom.is_popover_showing(w)
         || dom.is_select_picker_open(w)
+        || dom.is_input_picker_open(w)
         || dom.is_modal(w)
         || (is_html(&dom, w, "dialog")
             && is_open(&dom, w)
@@ -1248,6 +1287,9 @@ pub(crate) fn listens_for_close_request(page: &PageDom, w: NodeId) -> bool {
 pub(crate) fn request_close_element(page: &Rc<PageDom>, w: NodeId, can_prevent: bool) -> bool {
     if page.dom.borrow().is_select_picker_open(w) {
         hide_select_picker(page, w, true);
+        true
+    } else if page.dom.borrow().is_input_picker_open(w) {
+        hide_input_picker(page, w);
         true
     } else if page.dom.borrow().is_popover_showing(w) {
         let _ = hide_popover(page, w, true, true, false, None);
@@ -1289,7 +1331,7 @@ fn closed_by(dom: &Dom, el: NodeId) -> ClosedBy {
 /// element takes focus (WPT the-dialog-element/dialog-focusing-steps-prevent-autofocus).
 fn dialog_focusing_steps(page: &Rc<PageDom>, dialog: NodeId) {
     if page.dom.borrow().is_inert(dialog) {
-        crate::input::run_focus_fixup(page);
+        crate::input::run_focus_fixup_now(page);
         return;
     }
     focus_dialog_target(page, dialog);
@@ -1574,8 +1616,8 @@ pub(crate) fn submit_dialog(page: &Rc<PageDom>, form: NodeId, submitter: Option<
 }
 
 /// Whether `form`'s submission (with `submitter`) uses `method=dialog`.
-pub(crate) fn is_dialog_method(dom: &Dom, form: NodeId, submitter: Option<NodeId>) -> bool {
-    crate::formdata::is_dialog_method(dom, form, submitter)
+pub(crate) fn is_dialog_method(page: &PageDom, form: NodeId, submitter: Option<NodeId>) -> bool {
+    crate::formdata::is_dialog_method(page, form, submitter)
 }
 
 /// The `HTMLDialogElement` members.
@@ -1643,6 +1685,7 @@ fn is_submit_button(dom: &Dom, el: NodeId) -> bool {
         return button_is_submit(dom, el);
     }
     matches!(dom.input_type(el), Ok(InputType::Submit | InputType::Image))
+        || (dom.has_submit_behavior(el) && dom.is_form_associated(el))
 }
 
 /// A reset button: `<input type=reset>` or `<button type=reset>`.

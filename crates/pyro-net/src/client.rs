@@ -472,6 +472,8 @@ struct Shared {
     /// Where `Clear-Site-Data: "storage"` goes (called on the network thread with the serialized origin of the
     /// response; the embedder posts the clearing to wherever the storage lives).
     clear_storage: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+    /// Where `Clear-Site-Data: "cookies"` goes (called on the network thread with the serialized origin).
+    clear_cookies: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
     /// Where cross-site partitioned `Clear-Site-Data: "storage"` goes (`origin^top-level-site`).
     clear_storage_partition: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
     /// Device Bound Session Credentials: this context's sessions and the key maker.
@@ -576,6 +578,7 @@ impl Shared {
         // request went to another origin): Fetch includes credentials for "same-origin" then only.
         same_origin: bool,
         origin_tainted: bool,
+        redirected: bool,
     ) -> HeaderMap {
         // Read under the lock: the settings are a header map and strings a
         // request would otherwise copy to read them once.
@@ -755,7 +758,7 @@ impl Shared {
         // (`same_origin` is the hop's response tainting being "basic": `includes_credentials`.)
         let send_cookies = includes_credentials(req.hop_credentials(same_origin), same_origin);
         if send_cookies && !req.cross_site_prefetch && !h.contains_key(header::COOKIE) && !cookies_blocked(req, &req.url) {
-            let (ctx, ancestor) = cookie_site_context(req, origin_url, site);
+            let (ctx, ancestor) = cookie_site_context(req, origin_url, site, redirected);
             let cookie = {
                 let mut jar = jar_of(req, cookies).lock().unwrap();
                 if jar.is_empty() {
@@ -852,12 +855,14 @@ fn is_top_level_cookie_request(req: &Request) -> bool {
     req.destination == Destination::Document || req.is_top_level_navigation
 }
 
-fn cookie_site_context(req: &Request, origin_url: Option<&Url>, site: FetchSite) -> (SiteContext, bool) {
+fn cookie_site_context(req: &Request, origin_url: Option<&Url>, site: FetchSite, redirected: bool) -> (SiteContext, bool) {
     let top = is_top_level_cookie_request(req);
     let safe = matches!(req.method, Method::GET | Method::HEAD);
     let ancestor = cookie_partition_cross_site(req, &req.url);
     let ctx = if !top && (req.cross_site_ancestor || req.destination == Destination::Iframe && ancestor) {
         SiteContext::CrossSite
+    } else if top && req.is_reload_navigation && !redirected {
+        SiteContext::SameSite
     } else if site == FetchSite::CrossSite {
         if top && safe {
             SiteContext::CrossSiteTopLevelSafe
@@ -1043,6 +1048,7 @@ impl NetClient {
             prefetch_clears: Mutex::default(),
             bfcache_clears: Mutex::default(),
             clear_storage: Mutex::default(),
+            clear_cookies: Mutex::default(),
             clear_storage_partition: Mutex::default(),
             dbsc: Mutex::default(),
             dbsc_active: std::sync::atomic::AtomicBool::new(false),
@@ -1223,6 +1229,10 @@ impl NetClient {
     /// the network thread, before the response reaches its consumer; `None`: the type is ignored.
     pub fn set_clear_storage_sink(&self, sink: Option<Arc<dyn Fn(&str) + Send + Sync>>) {
         *self.inner.shared.clear_storage.lock().unwrap() = sink;
+    }
+    /// Where the origin (serialized) of a response with `Clear-Site-Data: "cookies"` goes.
+    pub fn set_clear_cookies_sink(&self, sink: Option<Arc<dyn Fn(&str) + Send + Sync>>) {
+        *self.inner.shared.clear_cookies.lock().unwrap() = sink;
     }
     /// Where cross-site partitioned `Clear-Site-Data: "storage"` goes (`origin^top-level-site`).
     pub fn set_clear_storage_partition_sink(&self, sink: Option<Arc<dyn Fn(&str) + Send + Sync>>) {
@@ -1562,6 +1572,7 @@ impl LocalPause {
             site,
             same_origin,
             req.origin_tainted,
+            false,
         );
         shared.cache_mode(&req, &mut headers);
         let info = || RequestInfo {
@@ -3290,6 +3301,7 @@ impl Io {
                         site,
                         basic_tainting,
                         tainted,
+                        redirects > 0,
                     ),
                     None,
                 ),
@@ -3316,6 +3328,7 @@ impl Io {
                         site,
                         basic_tainting,
                         tainted,
+                        redirects > 0,
                     );
                     match fresh.get(header::COOKIE) {
                         Some(v) => {
@@ -4336,6 +4349,12 @@ impl Io {
                     let partition = request_cookie_partition(&req, &url).map(Cow::into_owned);
                     let only = cross_site.then_some(partition.as_deref().unwrap_or(""));
                     jar_of(&req, &self.cookies).lock().unwrap().delete_for_host(&url, only);
+                    if !cross_site && req.defaults.ephemeral_cookies.is_none() {
+                        let sink = self.shared.clear_cookies.lock().unwrap().clone();
+                        if let Some(sink) = sink {
+                            sink(&url.origin().ascii_serialization());
+                        }
+                    }
                 }
                 // (A credentialless context keeps its cookies in an ephemeral jar and its storage in partitions
                 // this sink cannot name: it clears neither the persistent context's origin storage.)
@@ -5584,7 +5603,7 @@ impl NetClient {
         }
         let origin_url = req.origin.as_deref().and_then(|o| Url::parse(o).ok());
         let site = hop_site(req, origin_url.as_ref());
-        let headers = shared.build_headers(&self.inner.cookies, req, req.referrer.as_ref(), origin_url.as_ref(), false, site, true, req.origin_tainted);
+        let headers = shared.build_headers(&self.inner.cookies, req, req.referrer.as_ref(), origin_url.as_ref(), false, site, true, req.origin_tainted, false);
         let now = shared.now();
         shared.emit(NetEvent::RequestWillBeSent {
             id,

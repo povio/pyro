@@ -835,8 +835,8 @@ impl ListenerInvoker for Invoker<'_> {
                     Some(h) if is_revoked_proxy(call_s, handle_fn) => {
                         let _ = h;
                         return Err(JsError::thrown(pyro_js::Persistent::new(
-                            cs,
-                            JsError::Type("The 'handleEvent' callback is a revoked Proxy.".into()).to_value(cs),
+                            &s,
+                            JsError::Type("The 'handleEvent' callback is a revoked Proxy.".into()).to_value(&s),
                         )));
                     }
                     Some(h) => {
@@ -844,8 +844,8 @@ impl ListenerInvoker for Invoker<'_> {
                     }
                     None => {
                         return Err(JsError::thrown(pyro_js::Persistent::new(
-                            cs,
-                            JsError::Type("The provided callback is not a function.".into()).to_value(cs),
+                            &s,
+                            JsError::Type("The provided callback is not a function.".into()).to_value(&s),
                         )));
                     }
                 }
@@ -1300,7 +1300,7 @@ fn store_event_handler(
                 };
                 let cancel = match error_fields {
                     Some((message, filename, lineno, colno, error)) => {
-                        let error = error.as_ref().map_or(s.null(), |e| e.get(s));
+                        let error = error.as_ref().map_or(s.undefined(), |e| e.get(s));
                         let args = [
                             s.string(&message),
                             s.string(&filename),

@@ -174,6 +174,8 @@ pub struct PageDom {
     /// Schemeful site of this environment's top-level document at creation.
     cookie_partition_key: RefCell<Option<String>>,
     cookie_site_context: Cell<pyro_net::cookies::SiteContext>,
+    /// Inherited by dedicated workers from an iframe with cross-origin ancestors.
+    notifications_denied_by_ancestors: Cell<bool>,
     /// The document's `Document-Isolation-Policy` (0 none, 1 `isolate-and-require-corp`, 2
     /// `isolate-and-credentialless`), which keys its agent cluster with its origin.
     isolation: Cell<u8>,
@@ -396,6 +398,7 @@ pub struct PageDom {
     /// re-clamp is queued for the next frame (`layout_api::clamp_scrolls`).
     pub(crate) scroll_clamp: Cell<(Option<u64>, bool)>,
     pub(crate) pending_focus_fixup: Cell<bool>,
+    pub(crate) submit_behaviors: RefCell<FxHashMap<NodeId, Rc<crate::internals::SubmitButtonBehaviorState>>>,
     pub(crate) mutations: crate::mutation_observer::BindingState,
     /// `<img>` `currentSrc` between a relevant mutation and the microtask it queues
     /// (`html::current_src_checkpoint`).
@@ -655,6 +658,8 @@ pub struct PageDom {
     /// The node a text directive scrolled to: where the next Tab starts from when nothing is
     /// focused (HTML "sequential focus navigation starting point").
     pub(crate) sequential_start: Cell<Option<NodeId>>,
+    /// Live DOM boundary point left behind when a focused element (or its ancestor) is removed.
+    pub(crate) sequential_start_range: RefCell<Option<Rc<pyro_dom::live_range::LiveRange>>>,
     /// Positive `tabindex` of a removed focused element whose removal left `sequential_start`.
     pub(crate) sequential_start_tabindex: Cell<Option<i32>>,
     /// Column sequential focus starting point (`(multicol, column_index)`) set on
@@ -775,6 +780,8 @@ pub struct PageDom {
     input_activation: Cell<Option<std::time::Instant>>,
     /// WICG Capability Delegation: transient fullscreen token granted by a `postMessage`.
     delegated_fullscreen: Cell<Option<std::time::Instant>>,
+    /// WICG Capability Delegation: transient payment token granted by a `postMessage`.
+    delegated_payment: Cell<Option<std::time::Instant>>,
     debugger_gesture: Cell<bool>,
     /// Fullscreen API: the document's fullscreen elements, the topmost last (`crate::fullscreen`).
     pub(crate) fullscreen_stack: RefCell<Vec<NodeId>>,
@@ -1823,6 +1830,7 @@ impl PageDom {
                 pyro_net::cookies::SiteContext::CrossSite
             }),
             cookie_partition_key: RefCell::new(cookie_partition_key),
+            notifications_denied_by_ancestors: Cell::new(false),
             isolation: Cell::new(0),
             anonymous: RefCell::new(None),
             credentialless_root: std::cell::OnceCell::new(),
@@ -1908,6 +1916,7 @@ impl PageDom {
             cv_auto_check: Default::default(),
             scroll_clamp: Default::default(),
             pending_focus_fixup: Cell::new(false),
+            submit_behaviors: RefCell::new(FxHashMap::default()),
             fetch_state: Default::default(),
             xhr_state: Default::default(),
             file_readers: Default::default(),
@@ -2017,6 +2026,7 @@ impl PageDom {
             target_text: RefCell::new(Vec::new()),
             pending_fragment: RefCell::new(None),
             sequential_start: Cell::new(None),
+            sequential_start_range: RefCell::new(None),
             sequential_start_tabindex: Cell::new(None),
             sequential_start_column: Cell::new(None),
             undo: RefCell::new(Default::default()),
@@ -2068,6 +2078,7 @@ impl PageDom {
             completely_loaded: Cell::new(false),
             input_activation: Cell::new(None),
             delegated_fullscreen: Cell::new(None),
+            delegated_payment: Cell::new(None),
             debugger_gesture: Cell::new(false),
             fullscreen_stack: RefCell::new(Vec::new()),
             fullscreen_keyboard_locks: RefCell::new(Vec::new()),
@@ -2541,6 +2552,7 @@ impl PageDom {
     /// reset): with nothing focused, the next Tab starts from the top of the document.
     pub fn clear_sequential_focus_start(&self) {
         self.sequential_start.set(None);
+        self.sequential_start_range.borrow_mut().take();
         self.sequential_start_tabindex.set(None);
         self.sequential_start_column.set(None);
     }
@@ -2775,6 +2787,7 @@ impl PageDom {
         self.suppressed_render.take();
         self.pending_fragment.take();
         self.sequential_start.take();
+        self.sequential_start_range.take();
         self.sequential_start_tabindex.take();
         self.sequential_start_column.take();
         self.opaque_storage.clear();
@@ -2871,6 +2884,13 @@ impl PageDom {
     }
     pub fn origin_keyed(&self) -> bool {
         self.origin_keyed.get()
+    }
+    pub fn set_notifications_denied_by_ancestors(&self, denied: bool) {
+        self.notifications_denied_by_ancestors.set(denied);
+    }
+    pub fn notifications_denied_by_ancestors(&self) -> bool {
+        self.notifications_denied_by_ancestors.get()
+            || self.hooks().is_some_and(|h| !h.autofocus_same_origin_ancestors())
     }
     pub fn same_object_id(&self) -> u64 {
         let id = self.same_object_id.get();
@@ -3222,6 +3242,18 @@ impl PageDom {
     /// Consumes the delegated fullscreen capability token.
     pub fn consume_delegated_fullscreen(&self) {
         self.delegated_fullscreen.set(None);
+    }
+    /// Grants a short-lived delegated payment capability token received via `postMessage`.
+    pub fn grant_delegated_payment(&self) {
+        self.delegated_payment.set(Some(std::time::Instant::now()));
+    }
+    /// Whether a delegated payment capability token is currently active (1s TTL).
+    pub fn has_delegated_payment(&self) -> bool {
+        self.delegated_payment.get().is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1))
+    }
+    /// Consumes the delegated payment capability token.
+    pub fn consume_delegated_payment(&self) {
+        self.delegated_payment.set(None);
     }
     /// HTML "consume user activation": the transient activation ends (sticky activation stays), in
     /// every document of the top-level frame tree ([`PageHooks::frame_tree`]), so that another

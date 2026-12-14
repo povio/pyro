@@ -72,7 +72,7 @@ impl Io {
     }
 
     async fn dbsc_refresh_sessions(&self, req: &Request, origin_url: Option<&Url>, site: FetchSite) -> (bool, Option<String>) {
-        let (ctx, ancestor) = cookie_site_context(req, origin_url, site);
+        let (ctx, ancestor) = cookie_site_context(req, origin_url, site, false);
         let partition = request_cookie_partition(req, &req.url).map(Cow::into_owned);
         // Who started the request: its own origin, or for a navigation the document that started it; the
         // browser only for a top-level navigation nobody started, never for a frame's load.
@@ -496,7 +496,7 @@ impl Io {
         r.keepalive = false;
         let same_origin = r.origin.is_none() || origin_url.is_some_and(|o| cors::same_origin(o, url));
         let mut headers =
-            self.shared.build_headers(&self.cookies, &r, None, origin_url, false, hop_site(&r, origin_url), same_origin, false);
+            self.shared.build_headers(&self.cookies, &r, None, origin_url, false, hop_site(&r, origin_url), same_origin, false, false);
         headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
         if let Some(id) = session_id {
             headers.insert(dbsc::SEC_SECURE_SESSION_ID, HeaderValue::from_str(id).ok()?);

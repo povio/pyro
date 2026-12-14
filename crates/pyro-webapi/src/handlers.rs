@@ -119,11 +119,19 @@ macro_rules! handler_accessors {
 macro_rules! global_handler_accessors {
     ($def:expr, $get:expr, [$($ty:literal),* $(,)?]) => {
         $(
-            $def.global_accessor(
-                concat!("on", $ty),
-                |s, d| event_handler(s, $get(d), $ty),
-                |s, d, v| set_event_handler(s, $get(d), $ty, v),
-            );
+            if matches!($ty, "mouseenter" | "mouseleave") {
+                $def.global_lenient_accessor(
+                    concat!("on", $ty),
+                    |s, d| event_handler(s, $get(d), $ty),
+                    |s, d, v| set_event_handler(s, $get(d), $ty, v),
+                );
+            } else {
+                $def.global_accessor(
+                    concat!("on", $ty),
+                    |s, d| event_handler(s, $get(d), $ty),
+                    |s, d, v| set_event_handler(s, $get(d), $ty, v),
+                );
+            }
         )*
     };
 }

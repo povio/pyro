@@ -753,12 +753,12 @@ pub(super) struct FrameTransform {
 impl FrameTransform {
     pub(super) fn of_owner_with_child(page: &PageDom, owner: NodeId, child: Option<&PageDom>) -> Option<Self> {
         let placement = child.and_then(|c| pyro_webapi::layout_api::svg_subdoc_placement(page, owner, c));
-        let (fx, fy, clip) = match placement {
-            Some((fx, fy, fw, fh)) => (fx, fy, Some((fw, fh))),
-            None => (0.0, 0.0, None),
-        };
         let layout = page.layout();
         let dom = page.dom.borrow();
+        let (fx, fy, clip) = match placement {
+            Some((fx, fy, fw, fh)) => (fx, fy, Some((fw, fh))),
+            None => (0.0, 0.0, layout.content_size(&dom, owner)),
+        };
         let rect = layout.client_rect(&dom, owner)?;
         let inset = layout.content_offset(&dom, owner).unwrap_or_default();
         let (ox, oy) = (inset.0 + fx, inset.1 + fy);

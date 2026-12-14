@@ -1827,6 +1827,8 @@ fn parse_svg_resources_full(source: &[u8], resources: Option<&SvgResources>, pag
     let source = stripped_fonts.as_deref().unwrap_or(source);
     let expanded_fonts = expand_svg_font_shorthand(source);
     let source = expanded_fonts.as_deref().unwrap_or(source);
+    let rewritten_p3 = pyro_raster::rewrite_svg_display_p3(source, true);
+    let source = rewritten_p3.as_deref().unwrap_or(source);
     let fontdb = local_fontdb.clone().unwrap_or(base_fontdb);
     let resources = resources.filter(|map| !map.read().unwrap().is_empty());
     let cacheable = smil_time_s.is_none() && params.is_empty() && local_fontdb.is_none() && resources.is_none() && source.len() <= 65536 && !source.windows(5).any(|text| text.eq_ignore_ascii_case(b"data:")) && !source.starts_with(&[0x1f, 0x8b]);

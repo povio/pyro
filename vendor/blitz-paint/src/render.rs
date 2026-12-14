@@ -758,11 +758,15 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         )) * root.transform().as_deref().copied().unwrap_or_default());
         for &id in &self.top_layer {
             let node = &tree[id];
-            // An element not rendered (its own or an ancestor's `display:
-            // none`, or inside a replaced / table-column ancestor that builds
-            // no child boxes) has no backdrop either.
+            // An element whose ancestor is not rendered (`display: none`, or
+            // unstyled) has no backdrop either; its own `display: none` does
+            // not suppress its `::backdrop` (e.g. a popover kept in the top
+            // layer by an `overlay` transition without transitioning `display`).
+            if node.primary_styles().is_none() || node.parent.is_some_and(|p| !self.rendered(p)) {
+                continue;
+            }
+            self.paint_backdrop(scene, id);
             if matches!(node.taffy_display(), taffy::Display::None)
-                || node.primary_styles().is_none()
                 || !self.rendered(id)
                 || (id != root_id
                     && node.layout_parent.get().is_none()
@@ -770,7 +774,6 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             {
                 continue;
             }
-            self.paint_backdrop(scene, id);
             // The root element paints where the document pass would have
             // put it (`render_element` applies its own location, transform
             // and scroll); anything else is hoisted to the root element.

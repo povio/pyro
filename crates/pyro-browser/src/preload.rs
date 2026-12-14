@@ -48,6 +48,8 @@ pub(crate) struct Preloads {
     seen_urls: std::collections::HashSet<String>,
     /// Module sources fetched (or being fetched) by preload or import: (URL, module type) → source.
     modules: HashMap<(String, pyro_js::ModuleType), ModuleEntry>,
+    /// Integrity metadata recorded when a `<link rel="modulepreload">` created a module entry.
+    module_integrity: HashMap<(String, pyro_js::ModuleType), Option<String>>,
     /// `blob:` URL entries captured synchronously when `<link rel=preload|modulepreload|prefetch>`
     /// was inserted, only held for the synchronous `build_request` call inside `preload_event`.
     pending_blobs: HashMap<String, (bytes::Bytes, String)>,
@@ -692,6 +694,10 @@ impl Preloads {
         self.modules.contains_key(&(url.to_owned(), module))
     }
 
+    pub(crate) fn module_integrity(&self, url: &str, module: pyro_js::ModuleType) -> Option<&Option<String>> {
+        self.module_integrity.get(&(url.to_owned(), module))
+    }
+
     pub(crate) fn has_fetched_url(&self, url: &str) -> bool {
         self.fetched_urls.contains_key(url)
     }
@@ -847,7 +853,10 @@ impl Browser {
             }
             // HTML does not keep a failed fetch in the module map: what
             // waited for this one fails, the next request fetches again.
-            Err(e) => Err(e),
+            Err(e) => {
+                doc.preloads.module_integrity.remove(&key);
+                Err(e)
+            }
         };
         drop(doc);
         for (i, (waiter, import)) in waiters.into_iter().enumerate() {
@@ -1051,6 +1060,7 @@ impl Browser {
                 None => return,
                 Some(waiter) => {
                     if let Some(mut doc) = self.doc_mut(page) {
+                        doc.preloads.module_integrity.insert(key.clone(), integrity.clone());
                         doc.preloads.modules.insert(key, ModuleEntry::Pending(vec![(waiter, false)]));
                     }
                 }

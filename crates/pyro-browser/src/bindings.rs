@@ -1906,7 +1906,7 @@ fn before_navigation(
     let source = crate::nav::NavigateSource {
         element: request
             .source
-            .filter(|_| !cross_origin_target)
+            .filter(|_| !cross_origin_target && same_origin_domain_target)
             .and_then(|el| Some((frames.upgrade()?.frame(page)?.page_dom.clone()?, el))),
         form_entries: request.form_entries.take(),
         replace: request.replace,
@@ -2054,7 +2054,7 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
     if let Some(source) = javascript_url_source(&request.url).filter(|_| !opens_context) {
         // Only for a target same origin(-domain) with the initiator: a cross-origin
         // iframe's `_top`/`_parent` or named target runs no script in that document.
-        if named.is_some_and(|t| !b.page(page.page).is_some_and(|p| p.frames.same_origin(page, t))) {
+        if named.is_some_and(|t| !b.page(page.page).is_some_and(|p| p.frames.same_origin_domain(page, t))) {
             return;
         }
         // CSP `script-src-elem` of the initiator: blocked, nothing runs.

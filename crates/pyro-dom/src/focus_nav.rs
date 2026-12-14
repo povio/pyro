@@ -134,6 +134,44 @@ impl Dom {
             .and_then(|(c, t)| self.check(c).ok().map(|i| (i, t)));
         nav.next(doc, current, backward, area)
     }
+
+    /// Tab traversal from a live DOM boundary point `(container, offset)` (a sequential focus
+    /// navigation starting point left behind when a focused element was removed).
+    pub fn sequential_focus_target_from_point(
+        &self,
+        doc: NodeId,
+        container: NodeId,
+        offset: u32,
+        backward: bool,
+        area: &dyn Fn(NodeId) -> bool,
+        layout: &crate::layout::Layout,
+    ) -> Option<NodeId> {
+        self.sequential_focus_target_from_point_with_tabindex(doc, container, offset, None, backward, area, layout)
+    }
+
+    /// Like [`Self::sequential_focus_target_from_point`], preserving the removed focused element's
+    /// positive `tabindex` so Tab continues in tabindex order rather than restarting from `tabindex=1`.
+    pub fn sequential_focus_target_from_point_with_tabindex(
+        &self,
+        doc: NodeId,
+        container: NodeId,
+        offset: u32,
+        start_tabindex: Option<i32>,
+        backward: bool,
+        area: &dyn Fn(NodeId) -> bool,
+        layout: &crate::layout::Layout,
+    ) -> Option<NodeId> {
+        let mut nav = FocusNavigation::new(self, Some(layout));
+        if let Some(t) = start_tabindex.filter(|&t| t > 0) {
+            if let Ok(c_idx) = self.check(container) {
+                if self.n(c_idx).is_element() {
+                    nav.start_tabindex = Some((c_idx, t));
+                    return nav.next_from_loop(c_idx, Some(c_idx), backward, area);
+                }
+            }
+        }
+        nav.from_point(doc, container, offset, backward, area)
+    }
 }
 
 /// The reading-flow order of an element's children, as sequential
@@ -737,7 +775,7 @@ impl<'a> FocusNavigation<'a> {
     ) -> Option<NodeId> {
         let d = self.check(doc).ok()?;
         let from = current.and_then(|c| self.check(c).ok()).filter(|&c| self.scope_of(c).is_some());
-        let Some(mut cur) = from else {
+        let Some(cur) = from else {
             let r = if backward { self.last_in(d, area) } else { self.first_in(d, area) };
             return r.map(|i| self.id_of(i));
         };
@@ -754,7 +792,119 @@ impl<'a> FocusNavigation<'a> {
                 }
             }
         }
-        let mut exited_owner: Option<u32> = None;
+        self.next_from_loop(cur, None, backward, area)
+    }
+
+    fn from_point(
+        &self,
+        doc: NodeId,
+        container: NodeId,
+        offset: u32,
+        backward: bool,
+        area: &dyn Fn(NodeId) -> bool,
+    ) -> Option<NodeId> {
+        let _d = self.check(doc).ok()?;
+        let c_idx = self.check(container).ok()?;
+        if !self.n(c_idx).is_element() && !matches!(self.n(c_idx).kind, NodeKind::Document(_) | NodeKind::Fragment(_)) {
+            return self.next(doc, Some(container), backward, area);
+        }
+        let mut child = self.n(c_idx).first_child;
+        for _ in 0..offset {
+            if child == NIL {
+                break;
+            }
+            child = self.n(child).next;
+        }
+        if !backward {
+            let mut cur = child;
+            while cur != NIL {
+                if self.n(cur).is_element() {
+                    if let Some(r) = self.enter_forward_subtree(cur, area) {
+                        return Some(self.id_of(r));
+                    }
+                    return self.next(doc, Some(self.id_of(cur)), false, area);
+                }
+                cur = self.n(cur).next;
+            }
+            match &self.n(c_idx).kind {
+                NodeKind::Document(_) => None,
+                NodeKind::Fragment(f) if f.shadow.is_some() => self.next_from_loop(f.host, Some(f.host), false, area),
+                NodeKind::Fragment(_) => None,
+                _ => self.next_from_loop(c_idx, Some(c_idx), false, area),
+            }
+        } else {
+            let mut cur = if child != NIL { self.n(child).prev } else { self.n(c_idx).last_child };
+            while cur != NIL {
+                if self.n(cur).is_element() {
+                    if let Some(r) = self.enter_backward_subtree(cur, area) {
+                        return Some(self.id_of(r));
+                    }
+                    return self.next(doc, Some(self.id_of(cur)), true, area);
+                }
+                cur = self.n(cur).prev;
+            }
+            match &self.n(c_idx).kind {
+                NodeKind::Document(_) => None,
+                NodeKind::Fragment(f) if f.shadow.is_some() => {
+                    let host = f.host;
+                    if self.tabbable(host, area) {
+                        return Some(self.id_of(host));
+                    }
+                    self.next_from_loop(host, Some(host), true, area)
+                }
+                NodeKind::Fragment(_) => None,
+                _ => {
+                    if self.tabbable(c_idx, area) {
+                        return Some(self.id_of(c_idx));
+                    }
+                    self.next_from_loop(c_idx, Some(c_idx), true, area)
+                }
+            }
+        }
+    }
+
+    fn enter_forward_subtree(&self, i: u32, area: &dyn Fn(NodeId) -> bool) -> Option<u32> {
+        if self.enters(i) {
+            return self.enter_forward(i, area);
+        }
+        if self.tabbable(i, area) {
+            return Some(i);
+        }
+        let mut c = self.n(i).first_child;
+        while c != NIL {
+            if self.n(c).is_element() {
+                if let Some(r) = self.enter_forward_subtree(c, area) {
+                    return Some(r);
+                }
+            }
+            c = self.n(c).next;
+        }
+        None
+    }
+
+    fn enter_backward_subtree(&self, i: u32, area: &dyn Fn(NodeId) -> bool) -> Option<u32> {
+        if self.enters(i) {
+            return self.enter_backward(i, area);
+        }
+        let mut c = self.n(i).last_child;
+        while c != NIL {
+            if self.n(c).is_element() {
+                if let Some(r) = self.enter_backward_subtree(c, area) {
+                    return Some(r);
+                }
+            }
+            c = self.n(c).prev;
+        }
+        self.tabbable(i, area).then_some(i)
+    }
+
+    fn next_from_loop(
+        &self,
+        mut cur: u32,
+        mut exited_owner: Option<u32>,
+        backward: bool,
+        area: &dyn Fn(NodeId) -> bool,
+    ) -> Option<NodeId> {
         loop {
             let owner = self.scope_of(cur)?;
             let negative = !self.start_tabindex.is_some_and(|(s, _)| s == cur)

@@ -501,6 +501,19 @@ impl<C: JsClass> ClassDef<C> {
         self
     }
 
+    /// A `[LegacyLenientThis]` read-write attribute of a `[Global]` interface,
+    /// installed on the global object without also adding it to the interface prototype.
+    pub fn global_lenient_accessor(&mut self, name: &'static str, getter: GetterFn<C>, setter: SetterFn<C>) -> &mut Self {
+        self.global_accessors.push(GlobalAccessorSpec {
+            name,
+            get: MemberCall { invoke: lenient_getter_invoke::<C>, invoke_h: None, f: getter as *const () },
+            set: Some(MemberCall { invoke: lenient_setter_invoke::<C>, invoke_h: None, f: setter as *const () }),
+            configurable: true,
+        });
+        self.last_accessor = Some(LastAccessor::GlobalAccessor);
+        self
+    }
+
     /// Adds a read-only attribute.
     pub fn getter(&mut self, name: &'static str, g: GetterFn<C>) -> &mut Self {
         let get = MemberCall::with_h(getter_invoke::<C>, getter_invoke_args_h::<C>, g as *const ());
@@ -2584,6 +2597,19 @@ unsafe fn setter_invoke<C: JsClass>(
     Ok(unsafe { sys::JSValueMakeUndefined(scope.ctx) })
 }
 
+unsafe fn is_cross_origin_window_proxy(scope: &Scope<'_>, this: sys::JSObjectRef) -> bool {
+    let obj = unsafe { Object::from_raw(scope.ctx, this) };
+    let Some(realm) = scope.object_realm(obj) else { return false };
+    if realm.id() == scope.realm_id() {
+        return scope.is_cross_origin_window(obj)
+            || (scope.is_popup_window_proxy(obj) && scope.accessible_popup_window(obj).ok().flatten().is_none());
+    }
+    let Ok(target) = realm.scope() else { return true };
+    target.is_cross_origin_window(obj)
+        || (target.is_popup_window_proxy(obj) && target.accessible_popup_window(obj).ok().flatten().is_none())
+        || realm.is_shield()
+}
+
 unsafe fn lenient_getter_invoke<C: JsClass>(
     scope: &Scope<'_>,
     this: sys::JSObjectRef,
@@ -2593,6 +2619,9 @@ unsafe fn lenient_getter_invoke<C: JsClass>(
     match unsafe { getter_invoke::<C>(scope, this, args, f) } {
         Ok(v) => Ok(v),
         Err(JsError::Type(_)) if unsafe { this_data::<C>(scope, this) }.is_err() => {
+            if unsafe { is_cross_origin_window_proxy(scope, this) } {
+                return Err(JsError::dom("SecurityError", "Blocked a frame from accessing a cross-origin frame."));
+            }
             Ok(unsafe { sys::JSValueMakeUndefined(scope.ctx) })
         }
         Err(e) => Err(e),
@@ -2606,6 +2635,9 @@ unsafe fn lenient_setter_invoke<C: JsClass>(
     f: *const (),
 ) -> JsResult<sys::JSValueRef> {
     if unsafe { this_data::<C>(scope, this) }.is_err() {
+        if unsafe { is_cross_origin_window_proxy(scope, this) } {
+            return Err(JsError::dom("SecurityError", "Blocked a frame from accessing a cross-origin frame."));
+        }
         return Ok(unsafe { sys::JSValueMakeUndefined(scope.ctx) });
     }
     unsafe { setter_invoke::<C>(scope, this, args, f) }

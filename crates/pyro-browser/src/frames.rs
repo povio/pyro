@@ -226,7 +226,7 @@ fn proxy_key(f: &Frame) -> String {
 /// (`CrossWindow`).
 pub(crate) struct WindowShield;
 impl pyro_js::JsClass for WindowShield {
-    const NAME: &'static str = "WindowShield";
+    const NAME: &'static str = "Object";
     type Data = ();
     type Parent = pyro_js::NoParent;
     fn define(def: &mut pyro_js::ClassDef<Self>) {
@@ -1583,10 +1583,6 @@ impl FrameHost {
             }
             if let Some(creator) = &ancestor.page_dom {
                 dom.inherit_initial_referrer(creator);
-                // HTML "initialise the Document object": the initial about:blank document of a
-                // child navigable has its parent document's character encoding.
-                let charset = creator.dom.borrow().charset(creator.document());
-                let _ = dom.dom.borrow_mut().set_charset(dom.document(), charset);
                 // CSP: the initial about:blank document has its parent's policies (a page that
                 // bypasses CSP has none to give).
                 pyro_webapi::csp::InheritedCsp::of(creator).apply(&dom);
@@ -1841,32 +1837,34 @@ impl FrameHost {
     }
     pub fn detach(self: &Rc<Self>, key: FrameKey) {
         self.invalidate_focus(key, true);
-        let Some(frame) = self.frame(key) else { return };
+        let Some((frame_id, owner, parent_id)) = self.with_frame(key, |f| (f.id.clone(), f.owner, f.parent.clone())) else {
+            return;
+        };
         let descendants: Vec<_> = self
             .children
             .borrow()
             .iter()
-            .filter(|(_, d)| d.main_frame.parent.as_ref() == Some(&frame.id))
+            .filter(|(_, d)| d.main_frame.parent.as_ref() == Some(&frame_id))
             .map(|(id, _)| FrameKey { page: self.page, child: Some(*id) })
             .collect();
         for child in descendants {
             self.detach(child);
         }
         if let Some(id) = key.child {
-            if let Some(owner) = frame.owner {
+            if let Some(owner) = owner {
                 if let Ok(mut dom) = self.dom.try_borrow_mut() {
                     dom.set_frame_document(owner, None);
                 }
             }
             // The proxies stay valid for whoever holds them (they reach the removed frame's last
             // document or a shield); only the frame's list of them goes.
-            pyro_webapi::drop_reserved(&self.settings.borrow().services, &frame.id.0);
+            pyro_webapi::drop_reserved(&self.settings.borrow().services, &frame_id.0);
             self.window_proxies.borrow_mut().remove(&id);
             let removed = self.children.borrow_mut().remove(&id);
             if let Some(state) = removed {
                 self.retired.borrow_mut().push(state);
             }
-            if let Some(parent) = frame.parent.and_then(|id| self.key(&id)) {
+            if let Some(parent) = parent_id.and_then(|id| self.key(&id)) {
                 self.refresh_indices(parent);
             }
         }
@@ -2934,11 +2932,6 @@ impl FrameHost {
 /// realm), as frame `from` (the popup's top-level frame) sees it.
 /// Whether frames `a` and `b` (of any pages) are same origin.
 pub(crate) fn frames_same_origin(a: &Frame, b: &Frame) -> bool {
-    // Documents with vs without Document-Isolation-Policy isolation are in different agent clusters:
-    // they cannot script each other synchronously, which is what this answers for.
-    if (isolation_of(a) != 0) != (isolation_of(b) != 0) {
-        return false;
-    }
     if a.origin == "null" || b.origin == "null" {
         a.origin == b.origin && a.opaque_origin == b.opaque_origin
     } else {
@@ -2950,7 +2943,9 @@ pub(crate) fn frames_same_origin(a: &Frame, b: &Frame) -> bool {
 /// both must have set it to the same value and share the same scheme; otherwise
 /// falls back to `frames_same_origin`.
 pub(crate) fn frames_same_origin_domain(a: &Frame, b: &Frame) -> bool {
-    if (isolation_of(a) != 0) != (isolation_of(b) != 0) {
+    let iso_a = isolation_of(a) != 0 || a.page_dom.as_ref().is_some_and(|p| p.is_cross_origin_isolated());
+    let iso_b = isolation_of(b) != 0 || b.page_dom.as_ref().is_some_and(|p| p.is_cross_origin_isolated());
+    if iso_a != iso_b {
         return false;
     }
     if a.page_dom.as_ref().is_some_and(|p| p.origin_keyed())
@@ -3309,6 +3304,9 @@ pub(crate) fn incumbent_window_for(s: &pyro_js::Scope<'_>, host: &Rc<FrameHost>)
         matched
     };
     if let Some(top_url) = top_js_stack_url(&stack) {
+        if entry_host.page_dom(entry_key).is_some_and(|dom| dom.matches_script_url_base(top_url)) {
+            return Some((entry_host, entry_key));
+        }
         if let Some(key) = match_unique(top_url) {
             return Some((host.clone(), key));
         }
@@ -3458,7 +3456,7 @@ impl FrameHost {
             if cluster_isolated {
                 dom.set_origin_keyed(true);
             }
-            if let Some(key) = self.with_frame(page, |f| agent_cluster_key(self, f, isolation)) {
+            if let Some(key) = self.with_frame(page, |f| agent_cluster_key(self, f, isolation.max(u8::from(cross_origin_isolated)))) {
                 dom.set_window_agent_cluster(self.cluster_group.get(), key);
             }
         }

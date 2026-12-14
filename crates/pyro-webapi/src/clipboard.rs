@@ -272,8 +272,10 @@ pub(crate) fn run(page: &Rc<PageDom>, action: Action, origin: EditSource) -> boo
                     Source::EditContext(ec) if !text.is_empty() => {
                         crate::edit_context::handle_paste(page, ec, text);
                     }
-                    _ => {}
+                    _ => acted = false,
                 }
+            } else {
+                acted = false;
             }
         }
     }

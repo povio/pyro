@@ -1884,6 +1884,9 @@ impl Browser {
             let origin = origin.to_owned();
             let _ = handle.post(move |browser: &mut Browser| browser.clear_origin_storage(id, &origin));
         })));
+        client.set_clear_cookies_sink(Some(std::sync::Arc::new(|origin: &str| {
+            pyro_webapi::rotate_origin_device_salt(origin);
+        })));
         let part_handle = self.loop_handle();
         client.set_clear_storage_partition_sink(Some(std::sync::Arc::new(move |key: &str| {
             let key = key.to_owned();
@@ -3240,6 +3243,15 @@ impl Browser {
         let loader_id = LoaderId(format!("{:032X}", self.next()));
         // Invalidate the previous fetch even for blank or failed navigation.
         self.cancel_pending_document(page);
+        if page.child.is_none()
+            && opts.url.starts_with("data:")
+            && opts.cdp_request_id.is_none()
+            && !matches!(opts.reason, NavigationReason::AddressBar | NavigationReason::History)
+        {
+            self.navigation_failed(page, &opts, loader_id.clone(), "Not allowed to navigate top frame to data URL".into());
+            self.close_blocked_popup(page);
+            return Ok(loader_id);
+        }
         let frame_id = self.doc(page).ok_or(JsError::Type("no such page".into()))?.main_frame.id.clone();
         self.emit(
             page.page,

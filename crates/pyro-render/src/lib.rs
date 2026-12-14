@@ -5499,10 +5499,10 @@ impl Renderer {
         Some(pieces.into_iter().map(|r| [r.x0, r.y0, r.width(), r.height()]).collect())
     }
 
-    /// pyro: whether `page`'s persistent document may have boxes split by column breaks (a
-    /// multi-column container has been laid out in it).
+    /// pyro: whether `page`'s persistent document may have boxes split across multiple fragments
+    /// (multi-column containers, repeated table sections, or multi-line inline elements).
     pub fn has_fragmented_boxes(&self, page: u64) -> bool {
-        self.mirrors.get(&page).is_some_and(|m| m.doc.has_multicol())
+        self.mirrors.get(&page).is_some()
     }
 
     /// The element keyed `key` and its ancestors as Blitz laid them out

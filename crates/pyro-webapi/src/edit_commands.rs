@@ -1486,6 +1486,7 @@ const SUPPORTED: &[&str] = &[
     "defaultparagraphseparator",
     "copy",
     "cut",
+    "paste",
     "selectall",
     "undo",
     "redo",
@@ -6118,7 +6119,7 @@ pub(crate) fn query_enabled(page: &PageDom, doc: NodeId, command: &str) -> bool 
         "cut" => command_target(page).is_some() && has_range(),
         "undo" => page.undo.borrow().undo.last().is_some_and(|s| step_editable(&page.dom.borrow(), s)),
         "redo" => page.undo.borrow().redo.last().is_some_and(|s| step_editable(&page.dom.borrow(), s)),
-        "inserttext" | "delete" | "forwarddelete" => command_target(page).is_some(),
+        "paste" | "inserttext" | "delete" | "forwarddelete" => command_target(page).is_some(),
         "insertlinebreak" | "insertparagraph" => match command_target(page) {
             Some(Target::Control(c)) => editing::local(&page.dom.borrow(), c) == "textarea",
             Some(_) => true,

@@ -3928,11 +3928,13 @@ impl Node {
                     .ok()
                     .filter(|&n| n >= 0)
                     .unwrap_or(1);
-                let width = BorderSideWidth::from_px(px as f32);
-                push_style(PropertyDeclaration::BorderTopWidth(width.clone()));
-                push_style(PropertyDeclaration::BorderRightWidth(width.clone()));
-                push_style(PropertyDeclaration::BorderBottomWidth(width.clone()));
-                push_style(PropertyDeclaration::BorderLeftWidth(width));
+                if px > 0 || !elem.attrs.iter().any(|a| a.name.local == local_name!("frame")) {
+                    let width = BorderSideWidth::from_px(px as f32);
+                    push_style(PropertyDeclaration::BorderTopWidth(width.clone()));
+                    push_style(PropertyDeclaration::BorderRightWidth(width.clone()));
+                    push_style(PropertyDeclaration::BorderBottomWidth(width.clone()));
+                    push_style(PropertyDeclaration::BorderLeftWidth(width));
+                }
             }
 
             // pyro: HTML § 15.3.9: a table's `bordercolor` attribute maps to `border-color`

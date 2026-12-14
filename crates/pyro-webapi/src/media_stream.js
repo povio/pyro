@@ -349,8 +349,9 @@
     { kind: 'audiooutput', id: 'default', label: 'Default - Fake Audio Output', group: 'fake_group_audio_0' },
     { kind: 'audiooutput', id: 'fake_audio_output_1', label: 'Fake Audio Output 1', group: 'fake_group_audio_1' },
   ];
-  const deviceId = (d) => (d.id === 'default' ? 'default' : hex64('id:' + d.id));
-  const groupId = (d) => hex64('group:' + d.group);
+  const docSalt = Math.random().toString(36).slice(2) + ':' + Math.random().toString(36).slice(2);
+  const deviceId = (d) => hex64('id:' + native.deviceSalt() + ':' + d.kind + ':' + d.id);
+  const groupId = (d) => hex64('group:' + docSalt + ':' + d.group);
   const videoCapabilities = (d) => ({
     width: { min: 1, max: 3840 },
     height: { min: 1, max: 2160 },
@@ -831,6 +832,7 @@
       else flushStats(st);
     }
     get muted() { return trackOf(this, 'muted').muted; }
+    get isolated() { trackOf(this, 'isolated'); return false; }
     get readyState() { return trackOf(this, 'readyState').readyState; }
     get contentHint() { return trackOf(this, 'contentHint').contentHint; }
     set contentHint(v) {
@@ -902,6 +904,7 @@
   handler(MediaStreamTrack, 'mute', trackCheck);
   handler(MediaStreamTrack, 'unmute', trackCheck);
   handler(MediaStreamTrack, 'ended', trackCheck);
+  handler(MediaStreamTrack, 'isolationchange', trackCheck);
 
   // New settings for `st` under `norm` (null: keep the current ones); throws OverconstrainedError.
   const reconfigure = (st, norm) => {
@@ -2709,7 +2712,7 @@
       readyState: st.readyState,
       contentHint: st.contentHint,
       constraints: st.constraints,
-      settings: st.source.settings ? O.assign({}, st.settings, st.source.settings()) : st.settings,
+      settings: st.source.settings ? O.assign({}, st.source.settings(), st.settings) : st.settings,
       capabilities: st.source.capabilities(),
       isDevice: !!st.source.device,
       isDisplay: !!st.source.display,

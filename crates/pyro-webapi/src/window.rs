@@ -703,7 +703,6 @@ where
         let page = w.page().clone();
         if let Some(hooks) = page.hooks() {
             hooks.stop_loading();
-            crate::lifecycle::stop_document_loads(&page);
             let doc = page.document();
             if page.ready_state(doc) != "complete" {
                 crate::lifecycle::set_ready_state(&page, doc, "complete");

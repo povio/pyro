@@ -193,3 +193,25 @@ fn new_iframe_initial_document_opens_at_once() {
     );
     assert_eq!(log, ["inner hi", "written hi", "done 1 complete hi true"], "{log:?}");
 }
+
+#[test]
+fn iframe_written_external_script_preserves_incumbent_message_source() {
+    let log = load(
+        r#"<!doctype html><script src="/shared.js"></script><body><script>
+        addEventListener('load', () => {
+            const iframe = document.createElement('iframe');
+            document.body.appendChild(iframe);
+            window.addEventListener('message', (e) => {
+                console.log('done', e.data, e.source === iframe.contentWindow);
+            });
+            iframe.contentDocument.write('<script src="/shared.js"><\/script><script src="/second.js"><\/script>');
+            iframe.contentDocument.close();
+        });
+        </script></body>"#,
+        &[
+            ("/shared.js", "if (window !== window.parent) window.sendMsg = () => window.parent.postMessage('from-iframe', '*');"),
+            ("/second.js", "window.sendMsg();"),
+        ],
+    );
+    assert_eq!(log, ["done from-iframe true"], "{log:?}");
+}

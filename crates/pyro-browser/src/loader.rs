@@ -144,6 +144,7 @@ pub enum Purpose {
     /// `isHistoryNavigation`, or a cross-origin iframe delayed during prerendering).
     Navigation {
         reload: bool,
+        self_initiated_reload: bool,
         history: bool,
         prerender: bool,
         user_activated: bool,
@@ -610,6 +611,9 @@ fn prepare_net_request(
     document: Option<&Rc<pyro_webapi::PageDom>>,
 ) -> pyro_net::Request {
     let mut req = pyro_net::Request::get(url, destination);
+    if matches!(request.purpose, Some(Purpose::PrefetchAs(pyro_net::Destination::Fetch))) {
+        req.is_prefetch_as_fetch = true;
+    }
     req.parser_priority = request.parser_priority;
     req.csp = request.csp.clone();
     if let Some(integrity) = &request.integrity {
@@ -701,6 +705,8 @@ fn prepare_net_request(
         // destination such as `fetch` or `document`), so a service worker may answer with an
         // opaque response, as in Chrome.
         req.mode = pyro_net::RequestMode::NoCors;
+    } else if matches!(request.kind, ResourceKind::Document | ResourceKind::Iframe) {
+        req.mode = pyro_net::RequestMode::Navigate;
     }
     req.credentials = request.effective_credentials();
     req
@@ -790,9 +796,10 @@ impl ResourceLoader for NetLoader {
             ResourceKind::Fetch => pyro_net::Destination::Fetch,
             ResourceKind::Preconnect => pyro_net::Destination::Other,
             ResourceKind::Icon => pyro_net::Destination::Other,
-            // Destination "": `<link rel=prefetch>` always sends `Sec-Fetch-Dest: empty`
-            // regardless of its `as` attribute.
-            ResourceKind::Prefetch => pyro_net::Destination::Prefetch,
+            ResourceKind::Prefetch => match request.purpose {
+                Some(Purpose::PrefetchAs(dest)) => dest,
+                _ => pyro_net::Destination::Prefetch,
+            },
             ResourceKind::Dictionary => pyro_net::Destination::CompressionDictionary,
             ResourceKind::SpeculationRules => pyro_net::Destination::SpeculationRules,
             ResourceKind::WebBundle => pyro_net::Destination::WebBundle,
@@ -924,7 +931,7 @@ impl ResourceLoader for NetLoader {
             Some(Purpose::Prefetch { head, initiator_site, .. }) => Some((head.clone(), initiator_site.clone())),
             _ => None,
         };
-        if let Some(Purpose::Navigation { reload, history, prerender, user_activated, client_id }) = &request.purpose {
+        if let Some(Purpose::Navigation { reload, history, prerender, user_activated, client_id, .. }) = &request.purpose {
             req.is_reload_navigation = *reload;
             req.is_history_navigation = *history;
             req.client_id = client_id.clone();
@@ -941,7 +948,8 @@ impl ResourceLoader for NetLoader {
         }
         req.is_frame_element = request.kind == ResourceKind::Iframe
             && request.initiator == Some(pyro_webapi::resource_timing::Initiator::Frame);
-        req.is_prefetch_as_fetch = false;
+        req.is_prefetch_as_fetch =
+            matches!(request.purpose, Some(Purpose::PrefetchAs(pyro_net::Destination::Fetch)));
         req.is_imageset = request.initiator == Some(pyro_webapi::resource_timing::Initiator::Imageset);
         let part = request.part;
         // HTML "sandboxed downloads browsing context flag": a navigation of a frame sandboxed
@@ -2795,11 +2803,13 @@ fn keeps_storage_access(browser: &Browser, request: &FetchRequest, url: &pyro_ne
         return false;
     }
     let same_origin = frame_origin(browser, request.page, frame_id).is_some_and(|o| o != "null" && o == origin_of(url.as_str()));
-    let same_site_initiator = request
-        .referrer
-        .as_deref()
-        .and_then(|r| pyro_net::Url::parse(r).ok())
-        .is_some_and(|r| pyro_net::cookies::partition_key(&r).is_some() && pyro_net::cookies::partition_key(&r) == pyro_net::cookies::partition_key(url));
+    let same_site_reload = matches!(request.purpose, Some(Purpose::Navigation { self_initiated_reload: true, .. }));
+    let same_site_initiator = same_site_reload
+        || request
+            .referrer
+            .as_deref()
+            .and_then(|r| pyro_net::Url::parse(r).ok())
+            .is_some_and(|r| pyro_net::cookies::partition_key(&r).is_some() && pyro_net::cookies::partition_key(&r) == pyro_net::cookies::partition_key(url));
     if !(same_origin && same_site_initiator) {
         return false;
     }
@@ -4191,6 +4201,17 @@ impl Browser {
             initiator_origin: opts.initiator_origin.clone(),
             purpose: Some(Purpose::Navigation {
                 reload: matches!(history, HistoryHandling::Reload),
+                self_initiated_reload: matches!(history, HistoryHandling::Reload)
+                    && pyro_net::Url::parse(&opts.url).ok().and_then(|t| pyro_net::cookies::partition_key(&t)).is_some_and(|target_site| {
+                        opts.initiator_document.is_some_and(|id| {
+                            self.page_dom_by_id(id).is_some_and(|d| {
+                                pyro_net::Url::parse(&d.document_url())
+                                    .ok()
+                                    .and_then(|u| pyro_net::cookies::partition_key(&u))
+                                    .is_some_and(|init_site| init_site == target_site)
+                            })
+                        })
+                    }),
                 history: opts.reason == crate::NavigationReason::History || matches!(history, HistoryHandling::Traverse),
                 prerender: delayed_prerender,
                 user_activated: opts.user_activated.unwrap_or_else(|| {
@@ -4237,7 +4258,7 @@ impl Browser {
         // A speculation-rules prefetch of this URL, made by the document that navigates, answers it
         // instead of the network (`crate::prefetch`), including reloads and history traversals
         // whose `Location` or `History` belongs to the initiator document.
-        let claim = self.claim_prefetch(page, &opts);
+        let claim = self.claim_prefetch(page, &opts, history);
         let claim_url = opts.url.clone();
         let done: FetchDone = Box::new(move |b, res| {
                 if let Some((dom, guard)) = &nav_guard {
@@ -4319,6 +4340,15 @@ impl Browser {
                                 },
                             );
                         }
+                    }
+                    Ok(resource)
+                        if page.child.is_none()
+                            && resource.url.starts_with("data:")
+                            && opts.cdp_request_id.is_none()
+                            && !matches!(opts.reason, crate::NavigationReason::AddressBar | crate::NavigationReason::History) =>
+                    {
+                        b.navigation_failed(page, &opts, loader_id, "Not allowed to navigate top frame to data URL".into());
+                        b.close_blocked_popup(page);
                     }
                     Ok(resource) if b.coop_sandbox_blocks(page, &resource) => {
                         // HTML "enforce a response's cross-origin opener policy": a sandboxed
@@ -4569,7 +4599,7 @@ impl Browser {
     /// A popup whose first navigation a sandboxed creator's COOP refused (`coop_sandbox_blocks`)
     /// is closed, as Chrome does: its opener reads `closed` and loses it, and the page closes.
     /// A popup that already has a document of its own stays, on the document it had.
-    fn close_blocked_popup(&mut self, page: FrameKey) {
+    pub(crate) fn close_blocked_popup(&mut self, page: FrameKey) {
         if page.child.is_some() || !self.doc(page).is_some_and(|d| d.nav.is_initial_blank()) {
             return;
         }
@@ -4762,7 +4792,10 @@ impl Browser {
         let failed_frame = page.child.is_some()
             && !error.contains("The service worker's response failed:")
             && (shows_error_document(&error) || error == "net::ERR_INVALID_URL");
-        if (new_window && shows_error_document(&error)) || failed_frame || blocked_frame {
+        if new_window && error == "net::ERR_UNSAFE_REDIRECT" && opts.cdp_request_id.is_none() {
+            self.navigation_failed(page, &opts, loader_id, error);
+            self.close_blocked_popup(page);
+        } else if (new_window && shows_error_document(&error)) || failed_frame || blocked_frame {
             self.commit_error_document(page, opts, loader_id, error, history);
         } else {
             self.navigation_failed(page, &opts, loader_id, error);
@@ -6484,6 +6517,18 @@ impl Browser {
         // document). Blocked, it fails as a network error. The guard checks its redirects. A
         // request its initiator checked already carries that guard.
         let page_dom = self.doc(page).and_then(|p| p.main_frame.page_dom.clone());
+        let csp_integrity = if kind == ResourceKind::ModuleScript {
+            let mod_ty = module.unwrap_or(ModuleType::JavaScript);
+            let mismatch = self.doc(page).is_some_and(|d| {
+                d.preloads.has_module(&url, mod_ty)
+                    && d.preloads
+                        .module_integrity(&url, mod_ty)
+                        .is_some_and(|pre| pre.as_deref() != integrity.as_deref())
+            });
+            if mismatch { None } else { integrity.as_deref() }
+        } else {
+            integrity.as_deref()
+        };
         let csp_guard = match csp_checked {
             Some(guard) => Some(guard),
             None => match self.script_csp_check(
@@ -6493,7 +6538,7 @@ impl Browser {
                 element,
                 parser_inserted,
                 descendant_nonce.as_deref(),
-                integrity.as_deref(),
+                csp_integrity,
             ) {
                 Ok(guard) => guard,
                 Err(error) => {
@@ -7272,20 +7317,23 @@ impl Browser {
     /// automation client started commits. Runs as a task queued by the
     /// open, so a navigation a script queued after it has not started yet.
     pub(crate) fn document_reopened(&mut self, page: FrameKey, sync_leaving: bool) {
+        let stale_refresh = self.doc(page).is_some_and(|d| {
+            d.refresh.has_immediate() && d.refresh.stop_count() != d.nav.stop_count()
+        });
         let navigating = sync_leaving
             || self.doc(page).is_some_and(|d| {
                 d.pending_script
                     .as_ref()
                     .is_some_and(|(id, _)| d.pending_loader() == Some(id))
                     || d.nav.leaving_document()
-                    || d.refresh.has_immediate()
-            });
+            })
+            || stale_refresh;
         self.stop_script_navigation(page);
         let Some(mut state) = self.doc_mut(page) else { return };
         let dom = navigating.then(|| state.main_frame.page_dom.clone()).flatten();
         if navigating {
             state.images.abort_pending();
-            if state.refresh.has_immediate() {
+            if stale_refresh {
                 state.refresh.cancel();
             }
         }
@@ -7347,6 +7395,9 @@ impl Browser {
         }
         if self.document_aborted(page) {
             self.abort_document_load(page);
+        }
+        if let Some(dom) = self.doc(page).and_then(|d| d.main_frame.page_dom.clone()) {
+            pyro_webapi::lifecycle::stop_document_loads(&dom);
         }
     }
 
@@ -8001,6 +8052,7 @@ impl Browser {
         let Some(url) = src_url else {
             if blocking {
                 pyro_webapi::lifecycle::written_script_fetched(bindings, node, "", Err("invalid URL".into()));
+                self.prepare_written_scripts(page);
             } else if info.src.is_none() && info.kind == ScriptKind::Module {
                 let script_base = node_base_url(&dom.borrow(), node).unwrap_or_else(|| base.clone());
                 let url = self.dynamic_inline_module_identity(page, &script_base);
@@ -8013,8 +8065,9 @@ impl Browser {
         if blocking {
             let bindings = bindings.clone();
             let u = url.clone();
-            self.fetch_script(page, url, ResourceKind::Script, ScriptFetch::of(&info), move |_, res| {
+            self.fetch_script(page, url, ResourceKind::Script, ScriptFetch::of(&info), move |b, res| {
                 pyro_webapi::lifecycle::written_script_fetched(&bindings, node, &u, res);
+                b.prepare_written_scripts(page);
             });
             return;
         }

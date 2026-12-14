@@ -1242,6 +1242,9 @@ fn natives<'s>(
         ctx.namespace.check_live()?;
         let db = server.origins.entry(ctx.origin.clone()).or_default().entry(name).or_default();
         if db.busy.is_some_and(|b| b != ctx.handle) {
+            if !db.watchers.contains(&ctx.handle) {
+                db.watchers.push(ctx.handle);
+            }
             return Ok(s.boolean(false));
         }
         db.busy = Some(ctx.handle);
@@ -1413,6 +1416,8 @@ fn natives<'s>(
                 .any(|l| l.realm != realm && (l.write || write) && l.stores.iter().any(|n| stores.contains(n)));
             if !conflict {
                 db.locks.push(Lock { tx, realm, stores, write });
+            } else if !db.watchers.contains(&realm) {
+                db.watchers.push(realm);
             }
             Ok(!conflict)
         })?;

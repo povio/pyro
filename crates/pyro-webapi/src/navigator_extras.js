@@ -690,10 +690,11 @@
   const DIRECTIONS = ['auto', 'ltr', 'rtl'];
   // A realm without timers still gets the rest of this module.
   const setTimeoutC = globalThis.setTimeout;
+  const apply = Reflect.apply, iteratorKey = Symbol.iterator;
   // A task of a window whose document is gone (a closed popup's Notification) is never run; queueing it
   // is not an error (the realm's setTimeout throws there).
   const queueTask = (f) => {
-    try { setTimeoutC(f, 0); } catch (e) { /* the document is no longer fully active */ }
+    try { apply(setTimeoutC, globalThis, [f, 0]); } catch (e) { /* the document is no longer fully active */ }
   };
   const stringMember = (value) => value === undefined ? '' : `${value}`;
   const urlMember = (value) => {
@@ -706,7 +707,6 @@
   };
   const optionalString = value => value === undefined ? undefined : `${value}`;
   const notificationObject = v => v !== null && (typeof v === 'object' || typeof v === 'function');
-  const apply = Reflect.apply, iteratorKey = Symbol.iterator;
   // WebIDL sequence conversion propagates a member conversion error directly.
   const readActions = value => {
     if (value === undefined) return [];
@@ -875,8 +875,12 @@
     static requestPermission(callback = undefined) {
       const finish = () => {
         const state = notificationPermission();
-        if (typeof callback === 'function') queueTask(() => callback(state));
-        return resolved(state);
+        return new PromiseC((resolve) => {
+          queueTask(() => {
+            if (typeof callback === 'function') callback(state);
+            resolve(state);
+          });
+        });
       };
       return !native.worker && native.prerendering() ? native.whenActivated(finish) : finish();
     }
@@ -2535,11 +2539,15 @@
   const Proofreader = makeWritingAiClass('Proofreader', 'proofreader', 'correctionExplanationLanguage');
   const LanguageDetector = makeWritingAiClass('LanguageDetector', 'language-detector', null);
 
-  function makeInputIoAiClass(name, featureName) {
-    const validateOpts = (options) => {
-      if (options === undefined || options === null) return;
+  function makeInputIoAiClass(name, featureName, validateExtra) {
+    const validateOpts = (options, isCreate) => {
+      if (options === undefined || options === null) {
+        if (validateExtra) validateExtra(options, isCreate);
+        return;
+      }
       if (typeof options !== 'object') throw new TypeErrorC('options must be an object.');
       checkExpectedIo(options.expectedInputs);
+      if (validateExtra) validateExtra(options, isCreate);
     };
     const cls = {
       [name]: class {
@@ -2551,7 +2559,7 @@
             if (!native.active()) {
               return rejected(new DOMExceptionC('The execution context is not valid.', 'InvalidStateError'));
             }
-            validateOpts(options);
+            validateOpts(options, false);
             return resolved('unavailable');
           } catch (e) {
             return rejected(e);
@@ -2560,7 +2568,7 @@
         static create(options = undefined) {
           try {
             checkAiCreate(featureName, options);
-            validateOpts(options);
+            validateOpts(options, true);
             if (options !== undefined && options !== null && typeof options.monitor === 'function') {
               options.monitor(new EventTargetC());
             }
@@ -2576,8 +2584,45 @@
     return cls;
   }
 
-  const DecisionModel = makeInputIoAiClass('DecisionModel', 'decision-model');
-  const SemanticEmbedder = makeInputIoAiClass('SemanticEmbedder', 'semantic-embedder');
+  function validateDecisionModelOptions(options, isCreate) {
+    if (options === undefined || options === null) {
+      if (isCreate) throw new TypeErrorC('DecisionModel.create() requires options.');
+      return;
+    }
+    if (!isCreate && options.questions === undefined) return;
+    if (!iterable(options.questions)) throw new TypeErrorC('questions must be a sequence.');
+    const questions = [...options.questions];
+    if (questions.length === 0) throw new TypeErrorC('questions must not be empty.');
+    const seenIds = new Set();
+    for (const q of questions) {
+      if (!q || typeof q !== 'object') throw new TypeErrorC('question must be an object.');
+      if (typeof q.id !== 'string' || !q.id.trim()) throw new TypeErrorC('question.id must be a non-empty string.');
+      if (seenIds.has(q.id)) throw new TypeErrorC('Duplicate question.id.');
+      seenIds.add(q.id);
+      if (typeof q.prompt !== 'string' || !q.prompt.trim()) throw new TypeErrorC('question.prompt must be a non-empty string.');
+      if (q.type !== 'boolean' && q.type !== 'choice' && q.type !== 'score') {
+        throw new TypeErrorC(`Invalid question.type: ${q.type}`);
+      }
+      if (q.type === 'boolean') {
+        if (q.options !== undefined) throw new TypeErrorC('Boolean questions must not specify options.');
+      } else if (q.type === 'choice' || q.options !== undefined) {
+        if (!iterable(q.options)) throw new TypeErrorC('Choice/score questions require options.');
+        const opts = [...q.options];
+        if (opts.length < 2) throw new TypeErrorC('Choice/score questions require at least 2 options.');
+        const seenLabels = new Set();
+        for (const opt of opts) {
+          if (!opt || typeof opt !== 'object' || typeof opt.label !== 'string' || !opt.label.trim()) {
+            throw new TypeErrorC('Question option must have a non-empty label.');
+          }
+          if (seenLabels.has(opt.label)) throw new TypeErrorC('Duplicate question option label.');
+          seenLabels.add(opt.label);
+        }
+      }
+    }
+  }
+
+  const DecisionModel = makeInputIoAiClass('DecisionModel', 'decision-model', validateDecisionModelOptions);
+  const SemanticEmbedder = makeInputIoAiClass('SemanticEmbedder', 'semantic-embedder', null);
 
   class Translator {
     constructor(...args) {

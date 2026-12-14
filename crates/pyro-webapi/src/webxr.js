@@ -2590,6 +2590,16 @@
   }
   idl(XRWebGLDepthInformation, 'XRWebGLDepthInformation');
 
+  class XRGPUDepthInformation extends XRDepthInformation {
+    constructor(t, info) { super(t, info); }
+    get texture() { return slot(depthInfos, this).texture; }
+    getViewDescriptor() {
+      const info = slot(depthInfos, this);
+      return info.viewDescriptor || { format: 'r32float', dimension: '2d' };
+    }
+  }
+  idl(XRGPUDepthInformation, 'XRGPUDepthInformation');
+
   const lightProbes = new WeakMapC();
   class XRLightProbe extends EventTargetC {
     constructor(t, session, format) {
@@ -2945,6 +2955,109 @@
     }
   }
   idl(XRWebGLBinding, 'XRWebGLBinding');
+
+  const gpuBindings = new WeakMapC();
+  class XRGPUBinding {
+    constructor(session, device) {
+      if (arguments.length < 2) throw new TypeErrorC("Failed to construct 'XRGPUBinding': 2 arguments required.");
+      const ss = sessions.get(session);
+      if (!ss) throw new TypeErrorC("Failed to construct 'XRGPUBinding': invalid session.");
+      if (!device || typeof device !== 'object') throw new TypeErrorC("Failed to construct 'XRGPUBinding': invalid device.");
+      if (ss.ended) throw dom("Failed to construct 'XRGPUBinding': session has ended.", 'InvalidStateError');
+      if (ss.mode === 'inline') throw dom("Failed to construct 'XRGPUBinding': inline sessions are not supported.", 'InvalidStateError');
+      gpuBindings.set(this, { session, device });
+    }
+    get nativeProjectionScaleFactor() { slot(gpuBindings, this); return 1.0; }
+    get usesDepthValues() { slot(gpuBindings, this); return true; }
+    createProjectionLayer(init = {}) {
+      const gb = slot(gpuBindings, this);
+      const ss = sessions.get(gb.session);
+      if (ss.ended) throw dom('Session has ended.', 'InvalidStateError');
+      const d = O.assign({}, init || {});
+      const sf = d.scaleFactor === undefined ? 1.0 : MathC.max(0.2, MathC.min(2.0, +d.scaleFactor));
+      d.textureWidth = MathC.round(512 * sf);
+      d.textureHeight = MathC.round(512 * sf);
+      return new XRProjectionLayer(token, d);
+    }
+    createQuadLayer(init = {}) {
+      slot(gpuBindings, this);
+      const d = O.assign({}, init || {});
+      if (d.layout === 'default') throw new TypeErrorC("layout 'default' is not valid for XRQuadLayer.");
+      if (d.transform !== undefined && !(d.transform instanceof XRRigidTransform)) throw new TypeErrorC('transform must be an XRRigidTransform.');
+      if (!d.space || !(d.space instanceof XRSpace)) throw new TypeErrorC('space is required.');
+      return new XRQuadLayer(token, d);
+    }
+    createCylinderLayer(init = {}) {
+      slot(gpuBindings, this);
+      const d = O.assign({}, init || {});
+      if (d.layout === 'default') throw new TypeErrorC("layout 'default' is not valid for XRCylinderLayer.");
+      if (d.transform !== undefined && !(d.transform instanceof XRRigidTransform)) throw new TypeErrorC('transform must be an XRRigidTransform.');
+      if (!d.space || !(d.space instanceof XRSpace)) throw new TypeErrorC('space is required.');
+      return new XRCylinderLayer(token, d);
+    }
+    createEquirectLayer(init = {}) {
+      slot(gpuBindings, this);
+      const d = O.assign({}, init || {});
+      if (d.layout === 'default') throw new TypeErrorC("layout 'default' is not valid for XREquirectLayer.");
+      if (d.transform !== undefined && !(d.transform instanceof XRRigidTransform)) throw new TypeErrorC('transform must be an XRRigidTransform.');
+      if (!d.space || !(d.space instanceof XRSpace)) throw new TypeErrorC('space is required.');
+      return new XREquirectLayer(token, d);
+    }
+    createCubeLayer(init = {}) {
+      slot(gpuBindings, this);
+      const d = O.assign({}, init || {});
+      if (d.layout === 'default' || d.layout === 'stereo') throw new TypeErrorC(`layout '${d.layout}' is not valid for XRCubeLayer.`);
+      if (d.transform !== undefined && !(d.transform instanceof XRRigidTransform)) throw new TypeErrorC('transform must be an XRRigidTransform.');
+      if (!d.space || !(d.space instanceof XRSpace)) throw new TypeErrorC('space is required.');
+      return new XRCubeLayer(token, d);
+    }
+    getSubImage(layer, frame, eye = 'none') {
+      slot(gpuBindings, this);
+      if (arguments.length < 2) throw new TypeErrorC('2 arguments required.');
+      const f = xrFrames.get(frame);
+      if (!f || !f.active) throw dom('XRFrame is not active.', 'InvalidStateError');
+      const w = layer.textureWidth || 512, h = layer.textureHeight || 512;
+      return new XRWebGLSubImage(token, new XRViewport(token, 0, 0, w, h), w, h);
+    }
+    getViewSubImage(layer, view) {
+      slot(gpuBindings, this);
+      if (arguments.length < 2) throw new TypeErrorC('2 arguments required.');
+      const vst = xrViews.get(view);
+      const scale = vst ? (vst.cachedViewportScale ?? vst.requestedScale ?? 1.0) : 1.0;
+      const w = MathC.max(1, MathC.floor((layer.textureWidth || 512) * scale));
+      const h = MathC.max(1, MathC.floor((layer.textureHeight || 512) * scale));
+      return new XRWebGLSubImage(token, new XRViewport(token, 0, 0, w, h), w, h);
+    }
+    getPreferredColorFormat() {
+      slot(gpuBindings, this);
+      return 'bgra8unorm';
+    }
+    getDepthInformation(view) {
+      const gb = slot(gpuBindings, this);
+      if (arguments.length < 1) throw new TypeErrorC('1 argument required.');
+      const ss = sessions.get(gb.session);
+      const vst = xrViews.get(view);
+      if (!vst || vst.session !== gb.session) throw dom('View does not belong to this session.', 'InvalidStateError');
+      if (!vst.frameActive || !vst.frameAnim) throw dom('XRFrame is not an active animation frame.', 'InvalidStateError');
+      if (!ss.enabledFeatures.has('depth-sensing')) throw dom('depth-sensing not enabled.', 'NotSupportedError');
+      if (ss.depthUsage !== 'gpu-optimized') throw dom('Session depth usage is not gpu-optimized.', 'InvalidStateError');
+      if (!ss.depthActive) return null;
+      const dd = vst.depthData || (ss.device && ss.device.depthSensingData);
+      if (!dd) return null;
+      const projMat = (!ss.matchDepthView && dd.projectionMatrix) ? new Float32ArrayC(dd.projectionMatrix) : vst.projectionMatrix;
+      const viewXform = (!ss.matchDepthView && dd.viewOffset) ? transformFromMat(matMul(vst.transform.matrix, matFromFakeTransform(dd.viewOffset))) : vst.transform;
+      return new XRGPUDepthInformation(token, {
+        width: dd.width || 2, height: dd.height || 2,
+        normDepthBufferFromNormView: dd.normDepthBufferFromNormView ? transformFromMat(matFromFakeTransform(dd.normDepthBufferFromNormView)) : new XRRigidTransform(),
+        rawValueToMeters: dd.rawValueToMeters || 1.0,
+        projectionMatrix: projMat,
+        transform: viewXform,
+        texture: null,
+        viewDescriptor: { format: 'r32float', dimension: '2d' },
+      });
+    }
+  }
+  idl(XRGPUBinding, 'XRGPUBinding');
 
   // ---- Space Matrix Resolution & Ray-Triangle Intersection ------------------------------------
   const resolveSpaceMatrix = (sessionObj, spaceObj) => {
@@ -4397,7 +4510,7 @@
     XRSystem, XRSession, XRRenderState, XRFrame, XRSpace, XRReferenceSpace, XRBoundedReferenceSpace,
     XRView, XRViewport, XRPose, XRViewerPose, XRInputSource, XRInputSourceArray, XRLayer,
     XRCompositionLayer, XRProjectionLayer, XRQuadLayer, XRCylinderLayer, XREquirectLayer, XRCubeLayer,
-    XRSubImage, XRWebGLSubImage, XRDepthInformation, XRCPUDepthInformation, XRWebGLDepthInformation,
+    XRSubImage, XRWebGLSubImage, XRDepthInformation, XRCPUDepthInformation, XRWebGLDepthInformation, XRGPUDepthInformation,
     XRLightProbe, XRLightEstimate, XRAnchor, XRAnchorSet, XRPlane, XRPlaneSet,
     XRHitTestSource, XRTransientInputHitTestSource, XRHitTestResult, XRTransientInputHitTestResult,
     XRCamera, XRHand, XRJointSpace, XRJointPose, XRDOMOverlayState, XRPermissionStatus,
@@ -4413,11 +4526,11 @@
     transferWebGLPixels,
     XRSystem, XRSession, XRRenderState, XRFrame, XRSpace, XRReferenceSpace, XRBoundedReferenceSpace,
     XRView, XRViewport, XRRigidTransform, XRPose, XRViewerPose, XRInputSource, XRInputSourceArray,
-    XRLayer, XRWebGLLayer, XRWebGLBinding, XRSessionEvent, XRInputSourceEvent, XRInputSourcesChangeEvent,
+    XRLayer, XRWebGLLayer, XRWebGLBinding, XRGPUBinding, XRSessionEvent, XRInputSourceEvent, XRInputSourcesChangeEvent,
     XRReferenceSpaceEvent, XRVisibilityMaskChangeEvent, XRLayerEvent, XRPermissionStatus,
     XRRay, XRHitTestSource, XRTransientInputHitTestSource, XRHitTestResult,
     XRTransientInputHitTestResult, XRAnchor, XRAnchorSet, XRPlane, XRPlaneSet, XRLightProbe, XRLightEstimate,
-    XRDepthInformation, XRCPUDepthInformation, XRWebGLDepthInformation, XRCamera, XRHand, XRJointSpace,
+    XRDepthInformation, XRCPUDepthInformation, XRWebGLDepthInformation, XRGPUDepthInformation, XRCamera, XRHand, XRJointSpace,
     XRJointPose, XRCompositionLayer, XRProjectionLayer, XRQuadLayer, XRCylinderLayer, XREquirectLayer,
     XRCubeLayer, XRSubImage, XRWebGLSubImage, XRMediaBinding, XRMediaQuadLayer, XRMediaCylinderLayer,
     XRMediaEquirectLayer, XRDOMOverlayState,

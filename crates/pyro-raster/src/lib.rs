@@ -6,7 +6,9 @@ pub mod icc;
 mod jpeg_source;
 mod jxl;
 pub use jpeg_source::jpeg_source;
-pub use jxl::{is_avif, is_imageio_format, is_jxl, jxl_dimensions, jxl_geometry};
+pub use jxl::{
+    JxlTrack, decode_jxl_frame, is_avif, is_imageio_format, is_jxl, jxl_dimensions, jxl_geometry, jxl_track,
+};
 pub use icc::to_srgb as apply_icc_to_srgb;
 mod webp;
 
@@ -129,6 +131,56 @@ pub fn unturn(orientation: u8, width: u32, height: u32) -> [f64; 6] {
 /// is returned separately; color conversion can be disabled by WebCodecs.
 pub fn decode_jpeg_with_budget(bytes: &[u8], available: usize, color_convert: bool) -> ImageResult<(image::DynamicImage, Orientation)> {
     decode_jpeg_noting(bytes, available, color_convert, None).map(|(image, orientation, _)| (image, orientation))
+}
+
+/// Decode an 8-bit 4:2:0 YCbCr JPEG to packed I420 YUV bytes within `available`,
+/// returning `Ok(None)` if the image is not 4:2:0 or has an ICC profile.
+pub fn decode_jpeg_yuv420_with_budget(
+    bytes: &[u8],
+    available: usize,
+) -> ImageResult<Option<(Vec<u8>, u32, u32, Orientation)>> {
+    use libjpeg_turbo_rs::{DecodeLimits, Decoder, Subsampling};
+    let limits = DecodeLimits {
+        max_memory: Some((available as u64).min(Limits::default().max_alloc.unwrap_or(u64::MAX))),
+        ..Default::default()
+    };
+    let error = |err: libjpeg_turbo_rs::JpegError| {
+        if matches!(err, libjpeg_turbo_rs::JpegError::LimitExceeded { .. }) {
+            limit()
+        } else {
+            ImageError::Decoding(image::error::DecodingError::new(image::ImageFormat::Jpeg.into(), err))
+        }
+    };
+    let decoder = Decoder::new_with_limits(bytes, limits).map_err(error)?;
+    let header = decoder.header();
+    let (width, height) = (u32::from(header.width), u32::from(header.height));
+    let is_420 = header.precision == 8
+        && header.components.len() == 3
+        && header.components[0].horizontal_sampling == 2
+        && header.components[0].vertical_sampling == 2
+        && header.components[1].horizontal_sampling == 1
+        && header.components[1].vertical_sampling == 1
+        && header.components[2].horizontal_sampling == 1
+        && header.components[2].vertical_sampling == 1;
+    if !is_420 || decoder.icc_profile().ok().flatten().is_some() {
+        return Ok(None);
+    }
+    if !capture::surface(width.into(), height.into(), 5) || rgba_bytes(width.into(), height.into())? > available {
+        return Err(limit());
+    }
+    let orientation = decoder.exif_orientation().and_then(Orientation::from_exif).unwrap_or(Orientation::NoTransforms);
+    #[cfg(any(test, feature = "test-budgets"))]
+    PIXEL_DECODES.update(|count| count + 1);
+    let (packed, yuv_w, yuv_h, subsampling) = libjpeg_turbo_rs::yuv::decompress_to_yuv(bytes).map_err(error)?;
+    if subsampling != Subsampling::S420 || yuv_w != width as usize || yuv_h != height as usize {
+        return Ok(None);
+    }
+    let y_len = yuv_w * yuv_h;
+    let uv_len = yuv_w.div_ceil(2) * yuv_h.div_ceil(2);
+    if packed.len() != y_len + 2 * uv_len {
+        return Ok(None);
+    }
+    Ok(Some((packed, width, height, orientation)))
 }
 
 /// [`decode_jpeg_with_budget`], and whether the pixels are the file's own: decoded without a
@@ -1157,6 +1209,91 @@ fn tiff_orientation(tiff: &[u8]) -> Option<u8> {
         }
     }
     None
+}
+
+/// Rewrites CSS Color 4 `color(display-p3 r g b [/ a])` in an SVG document to `rgb(...)` /
+/// `rgba(...)` in sRGB (`to_srgb = true`) or Display-P3 (`to_srgb = false`) for `usvg`.
+pub fn rewrite_svg_display_p3(source: &[u8], to_srgb: bool) -> Option<Vec<u8>> {
+    if !source.windows(10).any(|w| w.eq_ignore_ascii_case(b"display-p3")) {
+        return None;
+    }
+    let text = std::str::from_utf8(source).ok()?;
+    let lower = text.to_ascii_lowercase();
+    let parse_chan = |tok: &str| -> Option<f64> {
+        if tok.eq_ignore_ascii_case("none") {
+            return Some(0.0);
+        }
+        if let Some(pct) = tok.strip_suffix('%') {
+            pct.parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v / 100.0)
+        } else {
+            tok.parse::<f64>().ok().filter(|v| v.is_finite())
+        }
+    };
+    let srgb_to_lin = |c: f64| {
+        let a = c.abs();
+        if a <= 0.04045 { c / 12.92 } else { c.signum() * ((a + 0.055) / 1.055).powf(2.4) }
+    };
+    let lin_to_u8 = |l: f64| {
+        let l = l.clamp(0.0, 1.0);
+        let s = if l <= 0.0031308 { 12.92 * l } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+        (s * 255.0).round().clamp(0.0, 255.0) as u8
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    let mut changed = false;
+    while let Some(rel) = lower[pos..].find("color(") {
+        let start = pos + rel;
+        let Some(end_rel) = text[start + 6..].find(')') else { break };
+        let end = start + 6 + end_rel;
+        let inner = text[start + 6..end].trim();
+        let (rgb_part, alpha_part) = match inner.split_once('/') {
+            Some((l, a)) => (l.trim(), Some(a.trim())),
+            None => (inner, None),
+        };
+        let mut parts = rgb_part.split_whitespace();
+        let replaced = match (parts.next(), parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(cs), Some(rs), Some(gs), Some(bs), None) if cs.eq_ignore_ascii_case("display-p3") => {
+                if let (Some(r), Some(g), Some(b)) = (parse_chan(rs), parse_chan(gs), parse_chan(bs)) {
+                    let (ro, go, bo) = if to_srgb {
+                        let (rl, gl, bl) = (srgb_to_lin(r), srgb_to_lin(g), srgb_to_lin(b));
+                        (
+                            lin_to_u8(1.2249401 * rl - 0.2249402 * gl),
+                            lin_to_u8(-0.0420569 * rl + 1.0420571 * gl),
+                            lin_to_u8(-0.0196376 * rl - 0.0786361 * gl + 1.0982736 * bl),
+                        )
+                    } else {
+                        (
+                            (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                            (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                            (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+                        )
+                    };
+                    if let Some(a_str) = alpha_part {
+                        parse_chan(a_str).map(|a| format!("rgba({ro}, {go}, {bo}, {})", a.clamp(0.0, 1.0)))
+                    } else {
+                        Some(format!("rgb({ro}, {go}, {bo})"))
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(rep) = replaced {
+            out.push_str(&text[pos..start]);
+            out.push_str(&rep);
+            pos = end + 1;
+            changed = true;
+        } else {
+            out.push_str(&text[pos..start + 6]);
+            pos = start + 6;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&text[pos..]);
+    Some(out.into_bytes())
 }
 
 #[cfg(test)]

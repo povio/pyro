@@ -2737,12 +2737,15 @@ impl PageNav {
         let frame_id = self.frame_id.clone();
         self.sched.post(TaskSource::Navigation, move |b| {
             let Some(page) = b.page(page).and_then(|p| p.frames.key(&frame_id)) else { return };
-            let Some(p) = b.doc(page) else { return };
-            // Only for the document that navigated.
-            if p.nav.state.borrow().doc_seq != document {
-                return;
-            }
-            if let Some(dom) = p.main_frame.page_dom.clone() {
+            let dom = {
+                let Some(p) = b.doc(page) else { return };
+                // Only for the document that navigated.
+                if p.nav.state.borrow().doc_seq != document {
+                    return;
+                }
+                p.main_frame.page_dom.clone()
+            };
+            if let Some(dom) = dom {
                 pyro_webapi::lifecycle::hashchange(&dom, &old_url, &new_url);
             }
         });
@@ -3559,6 +3562,39 @@ fn assign(s: &Scope<'_>, nav: &PageNav, input: Value<'_>, replace: bool) -> JsRe
     if !nav.fully_active() || !is_current_document(s, nav) {
         return Ok(());
     }
+    // HTML "allowed by sandboxing to navigate": a sandboxed source frame may not navigate another
+    // frame's popup (only its own permitted sandboxed navigator) or disallowed ancestor/top.
+    if let (Some((source_host, source_key)), Some(win)) = (
+        crate::frames::incumbent_window(),
+        s.global_data::<crate::window::Window>(),
+    ) {
+        if let (Some(target_host), Some(target_key)) = (win.frame_host(), win.frame_key()) {
+            let activation = source_host
+                .frame(source_key)
+                .and_then(|f| f.page_dom)
+                .is_some_and(|d| d.has_transient_activation());
+            let allowed = if Rc::ptr_eq(&source_host, &target_host) {
+                source_host.allowed_by_sandboxing(source_key, target_key, activation)
+            } else {
+                let is_permitted_navigator = target_key.child.is_none()
+                    && target_host
+                        .opener
+                        .borrow()
+                        .as_ref()
+                        .and_then(|w| w.upgrade())
+                        .is_some_and(|h| Rc::ptr_eq(&h, &source_host))
+                    && target_host.opener_frame.get() == Some(source_key);
+                is_permitted_navigator
+                    || !source_host.with_frame(source_key, |f| f.sandbox.navigation_blocked).unwrap_or(false)
+            };
+            if !allowed {
+                return Err(JsError::dom(
+                    "SecurityError",
+                    "The frame attempting navigation is sandboxed and is not allowed to navigate this frame.",
+                ));
+            }
+        }
+    }
     let target = parse_location(nav, input)?;
     // HTML "navigate": a navigable whose active document's unload counter is above 0 (its
     // `beforeunload`, `pagehide` or `unload` listeners are running) ignores the navigation, so
@@ -3973,9 +4009,6 @@ impl JsClass for History {
     type Parent = NoParent;
 
     fn define(def: &mut ClassDef<Self>) {
-        // Browsers accept an unbound receiver here; TanStack History calls
-        // `(push ? history.pushState : history.replaceState)(state, "", url)`.
-        def.global_receiver(|s| s.global_data::<crate::Window>().map(|w| w.nav()));
         def.getter("length", |s, n| {
             require_fully_active(s, n, "length")?;
             Ok(s.number(n.history_length() as f64))

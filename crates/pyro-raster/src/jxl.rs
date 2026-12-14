@@ -144,6 +144,33 @@ pub(crate) fn decode_animated_avif(
     }
 }
 
+pub struct JxlTrack {
+    pub width: u32,
+    pub height: u32,
+    pub orientation: u8,
+    pub animated: bool,
+    pub repetition_count: f64,
+    pub frames: Vec<(i64, Option<u64>)>,
+}
+
+pub fn jxl_track(bytes: &[u8], finished: bool) -> Result<Option<JxlTrack>, String> {
+    if bytes.len() < 2 {
+        return if finished { Err("incomplete image data".into()) } else { Ok(None) };
+    }
+    let container_prefix_ok = JXL_CONTAINER_SIG.starts_with(&bytes[..bytes.len().min(JXL_CONTAINER_SIG.len())]);
+    if !bytes.starts_with(&JXL_CODESTREAM_SIG) && !container_prefix_ok {
+        return Err("image data does not match its declared type".into());
+    }
+    if !finished && !bytes.starts_with(&JXL_CODESTREAM_SIG) && bytes.len() < JXL_CONTAINER_SIG.len() {
+        return Ok(None);
+    }
+    jxl_rs::track_info(bytes, finished)
+}
+
+pub fn decode_jxl_frame(bytes: &[u8], index: u32, max_alloc: usize) -> ImageResult<(u32, u32, u8, Vec<u8>)> {
+    jxl_rs::decode_frame(bytes, index, max_alloc)
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn decode_animated_gif_imageio(
     bytes: &[u8],
@@ -829,13 +856,112 @@ mod jxl_rs {
         }
     }
 
+    #[inline]
+    fn pq_to_nits(e: f32) -> f32 {
+        let e = e.clamp(0.0, 1.0) as f64;
+        const M1: f64 = 2610.0 / 16384.0;
+        const M2: f64 = (2523.0 / 4096.0) * 128.0;
+        const C1: f64 = 3424.0 / 4096.0;
+        const C2: f64 = (2413.0 / 4096.0) * 32.0;
+        const C3: f64 = (2392.0 / 4096.0) * 32.0;
+        let ep = e.powf(1.0 / M2);
+        let num = (ep - C1).max(0.0);
+        let den = C2 - C3 * ep;
+        if den <= 0.0 {
+            return 10000.0;
+        }
+        ((num / den).powf(1.0 / M1) * 10000.0) as f32
+    }
+
+    #[inline]
+    fn linear_to_srgb(c: f32) -> f32 {
+        let c = c.clamp(0.0, 1.0);
+        if c <= 0.003_130_8 {
+            12.92 * c
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        }
+    }
+
+    /// Converts PQ-encoded F32 samples to SDR sRGB RGBA8, tone-mapping from the image's
+    /// `intensity_target` peak (treating the JXL header default `255.0` as `10000.0` nits).
+    fn pq_to_srgb_rgba(
+        buf: &[f32],
+        is_gray: bool,
+        tone_map: &PqToneMap,
+        expected_rgba: usize,
+    ) -> Vec<u8> {
+        const SDR_WHITE: f32 = 203.0;
+        let peak_nits = if tone_map.intensity_target == 255.0
+            || tone_map.intensity_target >= 10000.0
+            || tone_map.intensity_target <= 0.0
+        {
+            10000.0
+        } else {
+            tone_map.intensity_target
+        };
+        let peak_norm = peak_nits / SDR_WHITE;
+        let mut rgba = Vec::with_capacity(expected_rgba);
+        let stride = if is_gray { 2 } else { 4 };
+        for px in buf.chunks_exact(stride) {
+            let (r, g, b, a) = if is_gray {
+                let l = pq_to_nits(px[0]);
+                (l, l, l, px[1])
+            } else {
+                let r = pq_to_nits(px[0]);
+                let g = pq_to_nits(px[1]);
+                let b = pq_to_nits(px[2]);
+                let (rs, gs, bs) = match tone_map.primaries {
+                    Some(JxlPrimaries::BT2100) => (
+                        1.660_491 * r - 0.587_641_1 * g - 0.072_849_9 * b,
+                        -0.124_550_5 * r + 1.132_899_9 * g - 0.008_349_4 * b,
+                        -0.018_150_8 * r - 0.100_578_9 * g + 1.118_729_7 * b,
+                    ),
+                    Some(JxlPrimaries::P3) => (
+                        1.224_940_1 * r - 0.224_940_1 * g,
+                        -0.042_056_9 * r + 1.042_056_9 * g,
+                        -0.019_637_6 * r - 0.078_636_1 * g + 1.098_273_7 * b,
+                    ),
+                    _ => (r, g, b),
+                };
+                (rs, gs, bs, px[3])
+            };
+            let y = (0.2126 * r.max(0.0) + 0.7152 * g.max(0.0) + 0.0722 * b.max(0.0)).max(0.0);
+            let (ro, go, bo) = if y > 0.0 {
+                let l_norm = y / SDR_WHITE;
+                let l_out = l_norm * (1.0 + l_norm / (peak_norm * peak_norm)) / (1.0 + l_norm);
+                let scale = l_out / y;
+                (
+                    linear_to_srgb(r * scale),
+                    linear_to_srgb(g * scale),
+                    linear_to_srgb(b * scale),
+                )
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+            rgba.push(f32_to_u8(ro));
+            rgba.push(f32_to_u8(go));
+            rgba.push(f32_to_u8(bo));
+            rgba.push(f32_to_u8(a));
+        }
+        rgba
+    }
+
+    #[derive(Clone)]
+    struct PqToneMap {
+        primaries: Option<JxlPrimaries>,
+        intensity_target: f32,
+    }
+
     enum ColorPipeline {
         DirectSrgbU8,
         GrayAlphaF32 {
             transform: Option<Arc<dyn moxcms::TransformExecutor<f32> + Send + Sync>>,
+            pq: Option<PqToneMap>,
         },
         RgbaF32 {
             transform: Option<Arc<dyn moxcms::TransformExecutor<f32> + Send + Sync>>,
+            pq: Option<PqToneMap>,
         },
         CmykF32 {
             has_alpha: bool,
@@ -980,9 +1106,29 @@ mod jxl_rs {
         })
         .map_err(|e| decode_err(e.to_string()))?;
 
-        let icc = dec
-            .output_color_profile()
-            .and_then(|p| p.try_as_icc());
+        let pq = match dec.output_color_profile() {
+            Some(JxlColorProfile::Simple(JxlColorEncoding::RgbColorSpace {
+                primaries,
+                transfer_function: JxlTransferFunction::PQ,
+                ..
+            })) => Some(PqToneMap {
+                primaries: Some(primaries.clone()),
+                intensity_target: info.tone_mapping.intensity_target,
+            }),
+            Some(JxlColorProfile::Simple(JxlColorEncoding::GrayscaleColorSpace {
+                transfer_function: JxlTransferFunction::PQ,
+                ..
+            })) => Some(PqToneMap {
+                primaries: None,
+                intensity_target: info.tone_mapping.intensity_target,
+            }),
+            _ => None,
+        };
+        let icc = if pq.is_none() {
+            dec.output_color_profile().and_then(|p| p.try_as_icc())
+        } else {
+            None
+        };
         if is_gray {
             let transform = icc.as_deref().and_then(|icc| {
                 moxcms_transform_f32(
@@ -992,11 +1138,12 @@ mod jxl_rs {
                     moxcms::RenderingIntent::Perceptual,
                 )
             });
-            Ok(ColorPipeline::GrayAlphaF32 { transform })
+            Ok(ColorPipeline::GrayAlphaF32 { transform, pq })
         } else {
-            let need_transform = dec
-                .output_color_profile()
-                .is_some_and(|p| !profile_is_srgb(p));
+            let need_transform = pq.is_none()
+                && dec
+                    .output_color_profile()
+                    .is_some_and(|p| !profile_is_srgb(p));
             let transform = if need_transform {
                 icc.as_deref().and_then(|icc| {
                     moxcms_transform_f32(
@@ -1009,7 +1156,7 @@ mod jxl_rs {
             } else {
                 None
             };
-            Ok(ColorPipeline::RgbaF32 { transform })
+            Ok(ColorPipeline::RgbaF32 { transform, pq })
         }
     }
 
@@ -1107,7 +1254,10 @@ mod jxl_rs {
             let expected_rgba = rgba_bytes(self.w as u64, self.h as u64)?;
             match pipeline {
                 ColorPipeline::DirectSrgbU8 => Ok(self.u8_buf.clone()),
-                ColorPipeline::GrayAlphaF32 { transform } => {
+                ColorPipeline::GrayAlphaF32 { transform, pq } => {
+                    if let Some(tone_map) = pq {
+                        return Ok(pq_to_srgb_rgba(&self.f32_buf, true, tone_map, expected_rgba));
+                    }
                     let mut rgba = Vec::with_capacity(expected_rgba);
                     if let Some(tf) = transform {
                         let mut dst = vec![0.0f32; pixel_count * 4];
@@ -1129,7 +1279,10 @@ mod jxl_rs {
                     }
                     Ok(rgba)
                 }
-                ColorPipeline::RgbaF32 { transform } => {
+                ColorPipeline::RgbaF32 { transform, pq } => {
+                    if let Some(tone_map) = pq {
+                        return Ok(pq_to_srgb_rgba(&self.f32_buf, false, tone_map, expected_rgba));
+                    }
                     let mut rgba = Vec::with_capacity(expected_rgba);
                     if let Some(tf) = transform {
                         let mut dst = vec![0.0f32; pixel_count * 4];
@@ -1254,6 +1407,20 @@ mod jxl_rs {
             return true;
         }
         if let Some(prof) = dec.embedded_color_profile() {
+            if matches!(
+                prof,
+                JxlColorProfile::Simple(
+                    JxlColorEncoding::RgbColorSpace {
+                        transfer_function: JxlTransferFunction::PQ,
+                        ..
+                    } | JxlColorEncoding::GrayscaleColorSpace {
+                        transfer_function: JxlTransferFunction::PQ,
+                        ..
+                    }
+                )
+            ) {
+                return true;
+            }
             if profile_is_gray(prof) {
                 return true;
             }
@@ -1418,5 +1585,124 @@ mod jxl_rs {
             })),
             density: (1.0, 1.0),
         }))
+    }
+
+    pub(super) fn track_info(bytes: &[u8], finished: bool) -> Result<Option<super::JxlTrack>, String> {
+        let (mut dec, mut input, info) = match open_decoder(bytes, false, true, None) {
+            Ok(v) => v,
+            Err(_) if !finished => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        let width = info.size.0 as u32;
+        let height = info.size.1 as u32;
+        let orientation = (info.orientation as u8).clamp(1, 8);
+        let mut frames = Vec::new();
+        let mut timestamp_us: i64 = 0;
+        let mut current_dur_ms: Option<f64> = None;
+        loop {
+            match dec.process(&mut input, None, None) {
+                Ok(Event::FrameHeader) => {
+                    current_dur_ms = dec.frame_header().and_then(|fh| fh.duration);
+                }
+                Ok(Event::FrameComplete { has_more_frames }) => {
+                    let dur_us = info.animation.as_ref().map(|_| {
+                        current_dur_ms.map(|d| (d.max(0.0) * 1000.0).round() as u64).unwrap_or(0)
+                    });
+                    frames.push((timestamp_us, dur_us));
+                    if let Some(us) = dur_us {
+                        timestamp_us = timestamp_us.saturating_add(us as i64);
+                    }
+                    current_dur_ms = None;
+                    if !has_more_frames || frames.len() >= MAX_JXL_FRAMES {
+                        break;
+                    }
+                }
+                Ok(Event::Complete) => break,
+                Ok(Event::NeedMoreInput { .. }) => {
+                    if !finished {
+                        return Ok(None);
+                    }
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    if frames.is_empty() {
+                        return Err(e.to_string());
+                    }
+                    break;
+                }
+            }
+        }
+        if frames.is_empty() {
+            return if finished { Err("incomplete image data".into()) } else { Ok(None) };
+        }
+        let animated = info.animation.is_some() && frames.len() > 1;
+        let repetition_count = if animated {
+            let n = info.animation.as_ref().map_or(0, |a| a.num_loops);
+            if n == 0 { f64::INFINITY } else { (n - 1) as f64 }
+        } else {
+            0.0
+        };
+        if !animated && frames.len() == 1 {
+            frames[0] = (0, None);
+        }
+        Ok(Some(super::JxlTrack {
+            width,
+            height,
+            orientation,
+            animated,
+            repetition_count,
+            frames,
+        }))
+    }
+
+    pub(super) fn decode_frame(
+        bytes: &[u8],
+        index: u32,
+        max_alloc: usize,
+    ) -> ImageResult<(u32, u32, u8, Vec<u8>)> {
+        let (mut dec, mut input, info) = open_decoder(bytes, false, false, None)?;
+        let w = info.size.0 as u32;
+        let h = info.size.1 as u32;
+        let frame_bytes = rgba_bytes(w.into(), h.into())?;
+        if frame_bytes > max_alloc {
+            return Err(limit());
+        }
+        let orientation = (info.orientation as u8).clamp(1, 8);
+        let pipeline = configure_pipeline(&mut dec, &info)?;
+        let mut staging = FrameStaging::new(info.size.0, info.size.1, &pipeline)?;
+        let mut current = 0u32;
+        loop {
+            let mut bufs = staging.make_output_buffers();
+            match dec.process(&mut input, Some(&mut bufs), None) {
+                Ok(Event::FrameComplete { has_more_frames }) => {
+                    if current == index {
+                        let mut rgba = staging.to_rgba_vec(&pipeline)?;
+                        if rgba.len() > frame_bytes {
+                            rgba.truncate(frame_bytes);
+                        }
+                        return Ok((w, h, orientation, rgba));
+                    }
+                    current += 1;
+                    if !has_more_frames {
+                        break;
+                    }
+                }
+                Ok(Event::Complete) => break,
+                Ok(Event::NeedMoreInput { .. }) => {
+                    if current == index && dec.flush_pixels(&mut bufs, None).unwrap_or(false) {
+                        let mut rgba = staging.to_rgba_vec(&pipeline)?;
+                        if rgba.len() > frame_bytes {
+                            rgba.truncate(frame_bytes);
+                        }
+                        return Ok((w, h, orientation, rgba));
+                    }
+                    return Err(decode_err("missing JPEG XL frame".into()));
+                }
+                Ok(_) => {}
+                Err(e) => return Err(decode_err(e.to_string())),
+            }
+        }
+        Err(decode_err("JPEG XL frame index out of range".into()))
     }
 }

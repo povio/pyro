@@ -6852,6 +6852,7 @@ fn queue_written_script(page: &PageDom, doc: NodeId, node: NodeId, blocking: boo
 fn eval_parser_script(page: &Rc<PageDom>, doc: NodeId, node: NodeId, text: &str, url: &str) -> JsResult<()> {
     let Some(realm) = page.main_world_realm() else { return Ok(()) };
     let scope = realm.scope()?;
+    page.note_executed_script(url);
     let outer_script = page.current_script();
     page.set_executing_classic_script(node);
     page.script_nesting.set(page.script_nesting.get() + 1);

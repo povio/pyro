@@ -2848,6 +2848,12 @@ fn register(
             format!("{prefix}: Service workers are not available to a credentialless document."),
         ));
     }
+    if page.is_window_closed() || !page.is_active_document() {
+        return Err(JsError::dom(
+            "SecurityError",
+            format!("{prefix}: The document is in an invalid state."),
+        ));
+    }
     let client = client_of(page)
         .ok_or_else(|| JsError::dom("SecurityError", format!("{prefix}: The document is in an invalid state.")))?;
     let base = page.dom.borrow().document_base_url(page.document()).ok().map(str::to_owned);

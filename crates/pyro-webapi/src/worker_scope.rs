@@ -157,6 +157,7 @@ pub(crate) struct WorkerStart {
     pub(crate) embedder_reporting: pyro_net::EmbedderReporting,
     pub(crate) cookie_partition_key: Option<String>,
     pub(crate) cookie_site_context: pyro_net::cookies::SiteContext,
+    pub(crate) notifications_denied_by_ancestors: bool,
     /// The creator's credentialless partition (`crate::credentialless`): the worker's cookies and
     /// storage keys are the partition's.
     anonymous: Option<crate::credentialless::Anonymous>,
@@ -264,6 +265,7 @@ impl WorkerStart {
             creator_cluster: Some(page.agent_cluster()),
             cookie_partition_key: page.cookie_partition_key(),
             cookie_site_context: page.cookie_site_context(),
+            notifications_denied_by_ancestors: page.notifications_denied_by_ancestors(),
             anonymous: page.anonymous(),
             insecure: page.insecure_policy(),
             embedder_policy,
@@ -338,6 +340,7 @@ impl WorkerStart {
             creator_cluster: None,
             cookie_partition_key: service.partition_key.clone(),
             cookie_site_context: service.cookie_site_context,
+            notifications_denied_by_ancestors: false,
             anonymous: None,
             creator_secure: true,
             creator_cross_origin_isolated: false,
@@ -1002,6 +1005,9 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
     }
     let cookie_site = if start.url.scheme() == "data" { pyro_net::cookies::SiteContext::CrossSite } else { start.cookie_site_context };
     page.set_cookie_context(start.cookie_partition_key.clone(), cookie_site);
+    if !start.shared_worker && start.service.is_none() {
+        page.set_notifications_denied_by_ancestors(start.notifications_denied_by_ancestors);
+    }
     page.set_anonymous(start.anonymous.clone());
     page.set_context_services(Rc::new(crate::navigator_extras::ContextServices::for_worker(
         start.permissions.clone(), start.web_locks.clone(), start.pressure.clone(), start.blob_urls.clone(), start.usb.clone(),
