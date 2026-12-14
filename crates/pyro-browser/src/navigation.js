@@ -933,6 +933,7 @@
     if (kind === 'commit') onCommit(a);
     if (kind === 'dispose') flushDisposals();
     if (kind === 'bfcache-restore') {
+      ongoing = null;
       activationInfo = native.activation();
       activationObject = null;
       activationEntries.entry = null;

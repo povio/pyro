@@ -1005,7 +1005,7 @@ impl PageNav {
         }
     }
 
-    fn notify_navigation_hooks(&self, kind: &str) {
+    pub(crate) fn notify_navigation_hooks(&self, kind: &str) {
         if self.navigation_hooks.borrow().is_empty() {
             return;
         }
@@ -1099,8 +1099,14 @@ impl PageNav {
         let keeps_push = self.push_same_url.take();
         let same_url = !keeps_push && st.entries.get(st.index).is_some_and(|e| e.url == entry_url);
         let replaces = matches!(history, HistoryHandling::Replace) || same_url;
+        let same_origin_replace = st.entries.get(st.index).is_some_and(|current| {
+            Url::parse(&current.url)
+                .ok()
+                .zip(Url::parse(entry_url).ok())
+                .is_some_and(|(a, b)| a.origin() == b.origin() && (a.origin().is_tuple() || current.url == entry_url))
+        });
         let key = match st.entries.get(st.index) {
-            Some(current) if replaces => current.key,
+            Some(current) if replaces && same_origin_replace => current.key,
             _ => st.next_entry_id(),
         };
         let current_step = match st.entries.get(st.index) {
@@ -1975,6 +1981,7 @@ impl PageNav {
         // for: a navigation started before the task runs (a link's default action after its onclick set
         // `location = "javascript:..."`) supersedes it, and nothing is evaluated.
         let asked = self.page_dom.borrow().upgrade().map(|dom| dom.navigation_started());
+        self.navigation_stopped();
         self.queue_javascript_url();
         self.sched.post(TaskSource::Navigation, move |b| {
             let Some(key) = b.page(page).and_then(|p| p.frames.key(&frame_id)) else { return };
