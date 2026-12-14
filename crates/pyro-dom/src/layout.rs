@@ -2671,15 +2671,13 @@ impl Layout {
     /// uses it (Chromium reports text boxes, even inside a `display:
     /// contents` parent that has no box).
     pub fn text_rect(&self, dom: &Dom, text: NodeId) -> Option<Rect> {
-        let within = dom.parent_element(text).ok().flatten().unwrap_or(text);
-        let result = self.text_result_within(dom, within);
+        let result = self.text_result(dom);
         let &(r, fixed) = result.texts.get(&text)?;
         Some(self.text_client_rect(dom, text, r, fixed))
     }
 
     pub fn text_range_rect(&self, dom: &Dom, text: NodeId, start: u32, end: u32) -> Option<Rect> {
-        let within = dom.parent_element(text).ok().flatten().unwrap_or(text);
-        let result = self.text_result_within(dom, within);
+        let result = self.text_result(dom);
         let mut bounds = None::<Rect>;
         for run in result.runs_for(text).filter(|run| run.start <= end && start <= run.end) {
             for pair in run.edges().windows(2) {
@@ -2723,8 +2721,7 @@ impl Layout {
         if start == end {
             return self.text_range_rect(dom, text, start, end).into_iter().collect();
         }
-        let within = dom.parent_element(text).ok().flatten().unwrap_or(text);
-        let result = self.text_result_within(dom, within);
+        let result = self.text_result(dom);
         // (The rect of the covered part of each line, in order; a line's words share their box's
         // block-axis extent.)
         let mut lines: Vec<(Rect, bool)> = Vec::new();
