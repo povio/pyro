@@ -144,6 +144,7 @@ pub enum Purpose {
     /// `isHistoryNavigation`, or a cross-origin iframe delayed during prerendering).
     Navigation {
         reload: bool,
+        self_initiated_reload: bool,
         history: bool,
         prerender: bool,
         user_activated: bool,
@@ -930,7 +931,7 @@ impl ResourceLoader for NetLoader {
             Some(Purpose::Prefetch { head, initiator_site, .. }) => Some((head.clone(), initiator_site.clone())),
             _ => None,
         };
-        if let Some(Purpose::Navigation { reload, history, prerender, user_activated, client_id }) = &request.purpose {
+        if let Some(Purpose::Navigation { reload, history, prerender, user_activated, client_id, .. }) = &request.purpose {
             req.is_reload_navigation = *reload;
             req.is_history_navigation = *history;
             req.client_id = client_id.clone();
@@ -2802,11 +2803,13 @@ fn keeps_storage_access(browser: &Browser, request: &FetchRequest, url: &pyro_ne
         return false;
     }
     let same_origin = frame_origin(browser, request.page, frame_id).is_some_and(|o| o != "null" && o == origin_of(url.as_str()));
-    let same_site_initiator = request
-        .referrer
-        .as_deref()
-        .and_then(|r| pyro_net::Url::parse(r).ok())
-        .is_some_and(|r| pyro_net::cookies::partition_key(&r).is_some() && pyro_net::cookies::partition_key(&r) == pyro_net::cookies::partition_key(url));
+    let same_site_reload = matches!(request.purpose, Some(Purpose::Navigation { self_initiated_reload: true, .. }));
+    let same_site_initiator = same_site_reload
+        || request
+            .referrer
+            .as_deref()
+            .and_then(|r| pyro_net::Url::parse(r).ok())
+            .is_some_and(|r| pyro_net::cookies::partition_key(&r).is_some() && pyro_net::cookies::partition_key(&r) == pyro_net::cookies::partition_key(url));
     if !(same_origin && same_site_initiator) {
         return false;
     }
@@ -4198,6 +4201,17 @@ impl Browser {
             initiator_origin: opts.initiator_origin.clone(),
             purpose: Some(Purpose::Navigation {
                 reload: matches!(history, HistoryHandling::Reload),
+                self_initiated_reload: matches!(history, HistoryHandling::Reload)
+                    && pyro_net::Url::parse(&opts.url).ok().and_then(|t| pyro_net::cookies::partition_key(&t)).is_some_and(|target_site| {
+                        opts.initiator_document.is_some_and(|id| {
+                            self.page_dom_by_id(id).is_some_and(|d| {
+                                pyro_net::Url::parse(&d.document_url())
+                                    .ok()
+                                    .and_then(|u| pyro_net::cookies::partition_key(&u))
+                                    .is_some_and(|init_site| init_site == target_site)
+                            })
+                        })
+                    }),
                 history: opts.reason == crate::NavigationReason::History || matches!(history, HistoryHandling::Traverse),
                 prerender: delayed_prerender,
                 user_activated: opts.user_activated.unwrap_or_else(|| {
