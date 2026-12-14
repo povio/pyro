@@ -5728,6 +5728,14 @@ impl Layout {
         }
     }
 
+    /// Clears the recorded scroll direction of `target` (`None`: the viewport) for an absolute
+    /// scroll (`Home` / `End` keys, CSS Conditional 5 `scroll-state(scrolled: none)`).
+    pub fn clear_scroll_direction(&mut self, target: Option<NodeId>) {
+        if self.scroll_directions.remove(&target).is_some() {
+            self.scroll_generation = self.scroll_generation.wrapping_add(1);
+        }
+    }
+
     /// The directions of the last scrolls ([`Self::note_scroll_direction`]) by render key
     /// (`u64::MAX`: the viewport), for the geometry source.
     pub fn scroll_direction_keys(&self) -> Vec<(u64, (i8, i8))> {
@@ -5886,7 +5894,6 @@ impl Layout {
             }
             None => self.window_scroll = pos,
         }
-        self.note_scroll_direction(target, from, pos);
         self.scroll_anchor_carry.remove(&target);
         self.scroll_generation = self.scroll_generation.wrapping_add(1);
         self.capture_scroll_anchor(dom, target);

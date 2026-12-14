@@ -2954,16 +2954,20 @@ fn keyboard_scroll_write(
             amount(dir.1, size.1, pyro_dom::layout::Axis::Height),
         );
         let edge = step == KeyScrollStep::Edge;
-        match el {
+        let moved = match el {
             Some(el) if edge => layout.element_scroll_to(dom, el, l, t),
             Some(el) => layout.element_scroll_by(dom, el, l, t),
             None if edge => layout.window_scroll_to(dom, l, t),
             None => layout.window_scroll_by(dom, l, t),
+        };
+        if edge {
+            layout.clear_scroll_direction(el);
         }
+        moved
     };
     let mut cur = start;
     while let Some(e) = cur {
-        if layout.is_root_container(dom, e) {
+        if layout.is_root_container(dom, e) && !layout.body_potentially_scrollable(dom, e) {
             break;
         }
         let wm = layout.style().computed_value(dom, e, "writing-mode").unwrap_or_default();
@@ -7524,6 +7528,7 @@ fn pan_scroll(page: &Rc<PageDom>, start: NodeId, pan: &mut TouchPan, finger: (f6
             let to = layout.clamp_scroll_position(&dom, node, want);
             let moved = layout.set_scroll_position(&dom, node, to);
             if moved {
+                layout.note_scroll_direction(node, cur, to);
                 layout.update_pan_snap(&dom, node, to);
             }
             moved
