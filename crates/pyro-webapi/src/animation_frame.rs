@@ -1824,7 +1824,11 @@ impl PageDom {
 
     fn update_animations_inner(self: &Rc<Self>, push_stuck: bool) {
         // Scroll timelines take the frame's scroll position (their times hold still until a frame).
+        // Sync the geometry mirror first so newly-inserted scroll containers exist before `push_scroll`.
         if let Some(layout) = self.try_layout() {
+            if let Ok(dom) = self.dom.try_borrow() {
+                let _ = layout.synced_geometry_source(&dom);
+            }
             layout.push_scroll();
             layout.set_scroll_pushed_at(crate::event::page_now_ms(self));
             layout.bump_timeline_epoch();
@@ -1846,6 +1850,9 @@ impl PageDom {
     /// animations first, as at a rendering opportunity.
     pub fn animation_frame(self: &Rc<Self>) -> AnimationFrame {
         if let Some(layout) = self.try_layout() {
+            if let Ok(dom) = self.dom.try_borrow() {
+                let _ = layout.synced_geometry_source(&dom);
+            }
             layout.push_scroll();
             layout.set_scroll_pushed_at(crate::event::page_now_ms(self));
             layout.bump_timeline_epoch();

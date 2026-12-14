@@ -412,9 +412,9 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         let state = {
             let dom = page.dom.borrow();
             let layout = page.layout();
-            // (A frame's time without a frame: the scroll offsets of now.)
-            layout.push_scroll_if_due(page.timeline_now_ms());
             let Some(geometry) = layout.synced_geometry_source(&dom) else { return Ok(s.null()) };
+            // (A frame's time without a frame: the scroll offsets of now, after syncing the mirror.)
+            layout.push_scroll_if_due(page.timeline_now_ms());
             let key = |id: pyro_dom::NodeId| pyro_dom::snapshot::render_key(id);
             let state = geometry.timeline_state(source.map(key), subject.map(key), pseudo, axis, inset);
             state.map(|(offset, start, end, src, contain, size, max)| {

@@ -3312,6 +3312,9 @@ impl Renderer {
             .map_err(|_| RenderError::BadArea("fast dom changes do not fit the document".into()))?;
         m.set_popover_anchors(anchors);
         m.doc.clear_content_visibility_forcing();
+        if let Some(scroll) = self.timeline_scroll.get_mut(&page) {
+            scroll.applied = false;
+        }
         self.apply_animations(page);
         let need_layout = !style_only
             || self
@@ -3390,6 +3393,9 @@ impl Renderer {
         m.set_popover_anchors(anchors);
         // pyro: a new state of the page determines `content-visibility: auto` relevance anew.
         m.doc.clear_content_visibility_forcing();
+        if let Some(scroll) = self.timeline_scroll.get_mut(&page) {
+            scroll.applied = false;
+        }
         self.apply_animations(page);
         // (Scroll-driven animations' values follow the layout: a style read lays the document out
         // too, else a new view timeline subject samples the last layout, which lacks it. So do the

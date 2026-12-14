@@ -5347,12 +5347,13 @@ impl PageDom {
         (self.window_chrome.get().0 || self.script_sizable.get()) && !self.nested_frame.get()
     }
     pub(crate) fn resize_window(&self, width: u32, height: u32) {
-        let mut vp = self.device_viewport();
-        vp.width = width;
-        vp.height = height;
-        self.set_viewport(vp);
         if let Some(h) = self.hooks() {
             h.resize_window(width, height);
+        } else {
+            let mut vp = self.device_viewport();
+            vp.width = width;
+            vp.height = height;
+            self.set_viewport(vp);
         }
     }
     pub(crate) fn close_window(&self) {
