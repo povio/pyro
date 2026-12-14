@@ -712,7 +712,7 @@ impl BaseDocument {
                 p.strip.x += layout.location.x;
                 p.strip.y += layout.location.y;
             }
-            if parent != container.id
+            if (parent != container.id || !current.is_out_of_flow())
                 && let Some(columns) = self.nodes[parent].column_fragments()
             {
                 let mut next = Vec::new();
@@ -764,7 +764,7 @@ impl BaseDocument {
                 if !next.is_empty() {
                     pieces = next;
                 }
-            } else if parent != container.id
+            } else if (parent != container.id || !current.is_out_of_flow())
                 && let Some((columns, rtl)) = self.nodes[parent].vertical_column_fragments()
             {
                 let parent_w = self.anchor_physical_size(&self.nodes[parent]).width;
