@@ -1324,7 +1324,7 @@ fn closed_by(dom: &Dom, el: NodeId) -> ClosedBy {
 /// element takes focus (WPT the-dialog-element/dialog-focusing-steps-prevent-autofocus).
 fn dialog_focusing_steps(page: &Rc<PageDom>, dialog: NodeId) {
     if page.dom.borrow().is_inert(dialog) {
-        crate::input::run_focus_fixup(page);
+        crate::input::run_focus_fixup_now(page);
         return;
     }
     focus_dialog_target(page, dialog);

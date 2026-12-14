@@ -800,24 +800,34 @@ fn default_summary_stop(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId
         && !layout.in_hidden_contents(dom, el)
 }
 
+fn unfocusable_focused(page: &Rc<PageDom>) -> Option<NodeId> {
+    if page.is_disposed() {
+        return None;
+    }
+    let layout = page.layout();
+    let dom = page.dom.borrow();
+    let f = dom.focused(page.document()).ok().flatten()?;
+    let focusable = ((node_focusable(&layout, &dom, f) || is_keyboard_focusable_scroller(&layout, &dom, f))
+        && !layout.style().is_inert(&dom, f)
+        && layout.is_visible(&dom, f))
+        || default_summary_stop(&layout, &dom, f);
+    (!focusable).then_some(f)
+}
+
 /// Blurs the focused element when it is not a focusable area any more:
 /// disconnected, disabled, inert, or not being rendered.
 pub fn run_focus_fixup(page: &Rc<PageDom>) {
-    if page.is_disposed() {
-        return;
-    }
-    let lost = {
-        let layout = page.layout();
-        let dom = page.dom.borrow();
-        let Some(f) = dom.focused(page.document()).ok().flatten() else { return };
-        let focusable = ((node_focusable(&layout, &dom, f) || is_keyboard_focusable_scroller(&layout, &dom, f))
-            && !layout.style().is_inert(&dom, f)
-            && layout.is_visible(&dom, f))
-            || default_summary_stop(&layout, &dom, f);
-        (!focusable).then_some(f)
-    };
-    if lost.is_some() {
+    if unfocusable_focused(page).is_some() {
         schedule_focus_fixup(page);
+    }
+}
+
+/// Synchronously runs the HTML focus fixup rule (used by dialog focusing steps
+/// when the dialog is inert so `document.activeElement` updates at once).
+pub(crate) fn run_focus_fixup_now(page: &Rc<PageDom>) {
+    if let Some(f) = unfocusable_focused(page) {
+        page.pending_focus_fixup.set(false);
+        blur_element(page, f);
     }
 }
 
