@@ -681,6 +681,7 @@ pub mod spi {
             ctx: JSContextRef,
             object: JSObjectRef,
             property_name: JSStringRef,
+            is_accessor: bool,
             should_throw: bool,
             result: *mut bool,
             exception: *mut JSValueRef,
@@ -688,6 +689,10 @@ pub mod spi {
     >;
     pub type JSClassSetDefineOwnPropertyCallbackFn =
         unsafe extern "C" fn(js_class: JSClassRef, callback: JSClassDefineOwnPropertyCallback);
+    pub type JSClassSetIndexedWritableFn =
+        unsafe extern "C" fn(js_class: JSClassRef, writable: bool);
+    pub type JSClassSetNonEnumerablePropertyNamesCallbackFn =
+        unsafe extern "C" fn(js_class: JSClassRef, callback: JSObjectGetPropertyNamesCallback);
 
     /// Patch 0040: called whenever a VM's deferred work (the settling of WebAssembly.compile,
     /// instantiate and their streaming forms) is scheduled, from any thread and with JavaScriptCore
@@ -1101,8 +1106,12 @@ pub mod spi {
         pub refuse_delete_property: Option<JSObjectRefuseDeletePropertyFn>,
         /// Patch 0051: refuse private elements on a `ProxyObject`.
         pub refuse_private_elements: Option<JSObjectRefusePrivateElementsFn>,
-        /// Patch 0052: `[[DefineOwnProperty]]` callback for a `JSClass`.
+        /// Patch 0052/0054: `[[DefineOwnProperty]]` callback for a `JSClass`.
         pub class_set_define_own_property: Option<JSClassSetDefineOwnPropertyCallbackFn>,
+        /// Patch 0054: mark indexed properties as writable on a `JSClass`.
+        pub class_set_indexed_writable: Option<JSClassSetIndexedWritableFn>,
+        /// Patch 0054: non-enumerable property names callback for `Reflect.ownKeys` / `getOwnPropertyNames`.
+        pub class_set_non_enumerable_property_names: Option<JSClassSetNonEnumerablePropertyNamesCallbackFn>,
         pub set_fast_getter: Option<JSObjectSetFastGetterFn>,
         pub set_constant_accessor: Option<JSObjectSetConstantAccessorFn>,
         pub set_lazy_constant_accessor: Option<JSObjectSetLazyConstantAccessorFn>,
@@ -1333,6 +1342,8 @@ pub mod spi {
             refuse_delete_property: resolve!("JSObjectRefuseDeleteProperty"),
             refuse_private_elements: resolve!("JSObjectRefusePrivateElements"),
             class_set_define_own_property: resolve!("JSClassSetDefineOwnPropertyCallback"),
+            class_set_indexed_writable: resolve!("JSClassSetIndexedWritable"),
+            class_set_non_enumerable_property_names: resolve!("JSClassSetNonEnumerablePropertyNamesCallback"),
             #[cfg(not(any(pyro_jsc_refuse_delete, not(pyro_jsc_static))))]
             refuse_delete_property: None,
             set_fast_getter: resolve!("JSObjectSetFastGetter"),
