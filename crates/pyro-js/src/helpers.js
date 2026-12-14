@@ -907,7 +907,7 @@
     // handed to page code, and no list is made through page-observable
     // hooks (species, spreading, iteration). `coop` is the engine's shared flag array
     // (`[true]` while a document names a COOP reporting endpoint).
-    windowProxy(standIn, target, child, deny, coop) {
+    windowProxy(standIn, target, child, deny, coop, noPrivate) {
       const ALWAYS = { __proto__: null, closed: 1, close: 1, focus: 1, blur: 1, postMessage: 1 };
       const SELF = { __proto__: null, window: 1, self: 1, frames: 1, globalThis: 1, top: 1, parent: 1 };
       const CROSS_GETTERS = { __proto__: null, window: 1, self: 1, frames: 1, top: 1, parent: 1, location: 1, opener: 1, closed: 1, length: 1 };
@@ -1072,6 +1072,7 @@
             return l !== null ? reflectPreventExtensions(l) : false;
           },
         });
+        if (noPrivate) noPrivate(locProxy);
         return locProxy;
       });
       // The getter and setter pair kept per (origin, key), described afresh.
@@ -1253,7 +1254,7 @@
     // with only `href` (set) and `replace()`; `then` and the well-known symbols are undefined and
     // anything else throws a SecurityError. [[GetPrototypeOf]] is null, [[SetPrototypeOf]] fails
     // for anything but null and [[PreventExtensions]] fails. `standIn` is never handed out.
-    crossOriginWindow(standIn, coop) {
+    crossOriginWindow(standIn, coop, noPrivate) {
       const GETTERS = { __proto__: null, window: 1, self: 1, location: 1, closed: 1, frames: 1, length: 1, top: 1, opener: 1, parent: 1 };
       const METHODS = { __proto__: null, close: 0, focus: 0, blur: 0, postMessage: 1 };
       const NAMES = ['window', 'self', 'location', 'close', 'closed', 'focus', 'blur', 'frames', 'length', 'top', 'opener', 'parent', 'postMessage', 'then'];
@@ -1304,6 +1305,7 @@
           isExtensible() { return true; },
           preventExtensions() { return false; },
         });
+        if (noPrivate) noPrivate(locProxy);
         return locProxy;
       });
       const describe = (k) => {

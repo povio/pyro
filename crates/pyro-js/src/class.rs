@@ -338,6 +338,8 @@ pub struct ClassDef<C: JsClass> {
     pub(crate) exposed: bool,
     /// See [`ClassDef::immutable_prototype`].
     pub(crate) immutable_prototype: bool,
+    /// See [`ClassDef::masquerades_as_undefined`].
+    pub(crate) masquerades_as_undefined: bool,
     pub(crate) indexed_iterable: bool,
     pub(crate) indexed_iterator: bool,
     pub(crate) global_own_only: bool,
@@ -416,6 +418,7 @@ impl<C: JsClass> ClassDef<C> {
             call: None,
             exposed: true,
             immutable_prototype: false,
+            masquerades_as_undefined: false,
             indexed_iterable: false,
             indexed_iterator: false,
             global_own_only: false,
@@ -1109,6 +1112,14 @@ impl<C: JsClass> ClassDef<C> {
         self
     }
 
+    /// Gives wrappers the `[[IsHTMLDDA]]` internal slot (`MasqueradesAsUndefined`), as
+    /// HTML's `HTMLAllCollection` (`document.all`) has: `typeof` is `"undefined"`,
+    /// `Boolean(x)` is `false`, and `== undefined` / `== null` are `true`.
+    pub fn masquerades_as_undefined(&mut self) -> &mut Self {
+        self.masquerades_as_undefined = true;
+        self
+    }
+
     /// Gives instances a legacy caller (`[[Call]]`, e.g. `HTMLAllCollection`), without
     /// making them constructors.
     pub fn call(&mut self, f: MethodFn<C>) -> &mut Self {
@@ -1435,6 +1446,9 @@ fn shared_class<C: JsClass>(parent: Option<&'static ClassDefErased>) -> &'static
     if def.immutable_prototype {
         jsdef.attributes |= sys::kJSClassAttributeImmutablePrototype;
     }
+    if def.masquerades_as_undefined {
+        jsdef.attributes |= sys::kJSClassAttributeMasqueradesAsUndefined;
+    }
     jsdef.parentClass = root_classes().base;
     if has_named_hooks || (def.hooks.indexed.is_some() && indexed_callbacks.is_none()) {
         jsdef.getProperty = Some(get_property_hook);
@@ -1454,6 +1468,12 @@ fn shared_class<C: JsClass>(parent: Option<&'static ClassDefErased>) -> &'static
     if let Some(set) = indexed_callbacks {
         // SAFETY: the class was just created and has no objects yet.
         unsafe { set(instance_class, Some(get_by_index_hook), Some(set_by_index_hook)) };
+    }
+    if def.hooks.legacy && (has_named_hooks || def.hooks.indexed.is_some()) {
+        if let Some(set) = sys::spi::get().class_set_define_own_property {
+            // SAFETY: the class was just created and has no objects yet.
+            unsafe { set(instance_class, Some(define_own_property_hook)) };
+        }
     }
     if let (false, Some(set)) = (def.own_names.is_empty(), sys::spi::get().class_set_own_property_names) {
         let names: Vec<CString> =
@@ -3369,6 +3389,49 @@ pub(crate) unsafe extern "C" fn named_properties_get(
             }
             let value = named.resolve(scope, &String::from_utf16_lossy(utf16_of(name)))?;
             Ok(value.map_or(ptr::null(), |v| v.raw))
+        })
+    }
+}
+
+unsafe extern "C" fn define_own_property_hook(
+    ctx: sys::JSContextRef,
+    object: sys::JSObjectRef,
+    name: sys::JSStringRef,
+    _should_throw: bool,
+    result: *mut bool,
+    exc: *mut sys::JSValueRef,
+) -> bool {
+    if unsafe { ordinary_only_on(object) } {
+        return false;
+    }
+    unsafe {
+        guard_in(ctx, wrapper_realm(object), exc, false, |scope| {
+            let Some(hc) = hook_ctx(scope, object) else { return Ok(false) };
+            let units = utf16_of(name);
+            if hc.indexed.is_some() && array_index(units).is_some() && hc.named_set.is_none() {
+                // WebIDL LegacyPlatformObject [[DefineOwnProperty]]: an array index without an
+                // indexed setter cannot be defined as an own property (even past `length`).
+                *result = false;
+                return Ok(true);
+            }
+            if hc.named_set.is_none() {
+                if let Some(f) = hc.named {
+                    let visible = |scope: &Scope<'_>| -> JsResult<bool> {
+                        Ok((hc.override_builtins || !on_prototype_chain(scope.ctx, object, name))
+                            && f(scope, hc.header, units)?.is_some())
+                    };
+                    let visible = if let Some(realm) = hc.foreign_realm(scope) {
+                        in_receiver_realm(realm, visible)?
+                    } else {
+                        visible(scope)?
+                    };
+                    if visible && !has_ordinary_property(scope, object, name) {
+                        *result = false;
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
         })
     }
 }

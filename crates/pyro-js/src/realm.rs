@@ -1918,6 +1918,13 @@ impl<'s> Scope<'s> {
     /// (CrossOriginProperties and child windows cross origin, a cross-origin
     /// Location, what is handed out kept per origin). `stand_in` and the
     /// Window are never handed to page code through it.
+    pub fn refuse_private_elements(&self, object: Object<'_>) {
+        if let Some(refuse) = sys::spi::get().refuse_private_elements {
+            // SAFETY: `self.ctx` and `object.raw` are live in this scope.
+            unsafe { refuse(self.ctx, object.raw) };
+        }
+    }
+
     pub fn window_proxy(
         &self,
         stand_in: Object<'_>,
@@ -1926,9 +1933,18 @@ impl<'s> Scope<'s> {
         deny: Object<'_>,
     ) -> JsResult<Object<'s>> {
         let make = self.realm.cached_helper(self, "windowProxy")?;
-        make.call(None, &[stand_in.value(), target.value(), child.value(), deny.value(), self.coop_flag()])?
+        let no_private = self.function("", |s, _, a| {
+            if let Some(obj) = a.get(0).as_object() {
+                s.refuse_private_elements(obj);
+            }
+            Ok(s.undefined())
+        })?;
+        let proxy = make
+            .call(None, &[stand_in.value(), target.value(), child.value(), deny.value(), self.coop_flag(), no_private.value()])?
             .as_object()
-            .ok_or_else(|| JsError::Type("windowProxy made no object".into()))
+            .ok_or_else(|| JsError::Type("windowProxy made no object".into()))?;
+        self.refuse_private_elements(proxy);
+        Ok(proxy)
     }
 
     /// A WindowProxy of this realm for a Window of another origin it reaches through a frame
@@ -1938,9 +1954,18 @@ impl<'s> Scope<'s> {
     /// anything else. `stand_in` is never handed to page code through it.
     pub fn cross_origin_window(&self, stand_in: Object<'_>) -> JsResult<Object<'s>> {
         let make = self.realm.cached_helper(self, "crossOriginWindow")?;
-        make.call(None, &[stand_in.value(), self.coop_flag()])?
+        let no_private = self.function("", |s, _, a| {
+            if let Some(obj) = a.get(0).as_object() {
+                s.refuse_private_elements(obj);
+            }
+            Ok(s.undefined())
+        })?;
+        let proxy = make
+            .call(None, &[stand_in.value(), self.coop_flag(), no_private.value()])?
             .as_object()
-            .ok_or_else(|| JsError::Type("crossOriginWindow made no object".into()))
+            .ok_or_else(|| JsError::Type("crossOriginWindow made no object".into()))?;
+        self.refuse_private_elements(proxy);
+        Ok(proxy)
     }
 
     /// The engine's COOP reporting flag (an array `[on]` shared by every realm, see

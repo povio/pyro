@@ -710,6 +710,7 @@ impl JsClass for HtmlAllCollection {
         def.unenumerable_property_names(|_s, c| Ok(all_supported_names(c)));
         def.indexed_iterator();
         def.legacy_platform_object();
+        def.masquerades_as_undefined();
         def.call(all_item);
     }
 }

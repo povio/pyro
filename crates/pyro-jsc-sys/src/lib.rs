@@ -84,6 +84,9 @@ pub const kJSClassAttributeImmortal: JSClassAttributes = 1 << 29;
 /// wrappers keep their prototype (SetImmutablePrototype) and refuse [[PreventExtensions]], as
 /// HTML's Location and cross-origin objects do. `JSObjectSetPrototype` still sets it.
 pub const kJSClassAttributeImmutablePrototype: JSClassAttributes = 1 << 28;
+/// Patched JSC only (patch 0049, `JSForkPrivate.h`; other builds ignore the bit):
+/// wrappers masquerade as `undefined` (`[[IsHTMLDDA]]`, HTML's `HTMLAllCollection`).
+pub const kJSClassAttributeMasqueradesAsUndefined: JSClassAttributes = 1 << 27;
 
 pub type JSRelationCondition = c_uint;
 
@@ -669,6 +672,22 @@ pub mod spi {
     /// returns `false`, makes the delete fail (`false`, a `TypeError` in strict
     /// mode code) instead of running the ordinary `[[Delete]]`.
     pub type JSObjectRefuseDeletePropertyFn = unsafe extern "C" fn(ctx: JSContextRef);
+    /// Patch 0051: marks a `ProxyObject` (`WindowProxy` / cross-origin `Location`) as
+    /// refusing private elements (HTML `HostEnsureCanAddPrivateElement`).
+    pub type JSObjectRefusePrivateElementsFn = unsafe extern "C" fn(ctx: JSContextRef, object: JSObjectRef);
+    /// Patch 0052: `[[DefineOwnProperty]]` callback for a `JSClass`.
+    pub type JSClassDefineOwnPropertyCallback = Option<
+        unsafe extern "C" fn(
+            ctx: JSContextRef,
+            object: JSObjectRef,
+            property_name: JSStringRef,
+            should_throw: bool,
+            result: *mut bool,
+            exception: *mut JSValueRef,
+        ) -> bool,
+    >;
+    pub type JSClassSetDefineOwnPropertyCallbackFn =
+        unsafe extern "C" fn(js_class: JSClassRef, callback: JSClassDefineOwnPropertyCallback);
 
     /// Patch 0040: called whenever a VM's deferred work (the settling of WebAssembly.compile,
     /// instantiate and their streaming forms) is scheduled, from any thread and with JavaScriptCore
@@ -1080,6 +1099,10 @@ pub mod spi {
         pub run_deferred_work: Option<JSContextGroupRunDeferredWorkFn>,
         /// Patch 0042: a `deleteProperty` callback refuses the delete.
         pub refuse_delete_property: Option<JSObjectRefuseDeletePropertyFn>,
+        /// Patch 0051: refuse private elements on a `ProxyObject`.
+        pub refuse_private_elements: Option<JSObjectRefusePrivateElementsFn>,
+        /// Patch 0052: `[[DefineOwnProperty]]` callback for a `JSClass`.
+        pub class_set_define_own_property: Option<JSClassSetDefineOwnPropertyCallbackFn>,
         pub set_fast_getter: Option<JSObjectSetFastGetterFn>,
         pub set_constant_accessor: Option<JSObjectSetConstantAccessorFn>,
         pub set_lazy_constant_accessor: Option<JSObjectSetLazyConstantAccessorFn>,
@@ -1308,6 +1331,8 @@ pub mod spi {
             run_deferred_work: None,
             #[cfg(any(pyro_jsc_refuse_delete, not(pyro_jsc_static)))]
             refuse_delete_property: resolve!("JSObjectRefuseDeleteProperty"),
+            refuse_private_elements: resolve!("JSObjectRefusePrivateElements"),
+            class_set_define_own_property: resolve!("JSClassSetDefineOwnPropertyCallback"),
             #[cfg(not(any(pyro_jsc_refuse_delete, not(pyro_jsc_static))))]
             refuse_delete_property: None,
             set_fast_getter: resolve!("JSObjectSetFastGetter"),

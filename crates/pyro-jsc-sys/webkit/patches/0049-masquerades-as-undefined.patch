@@ -1,0 +1,134 @@
+Pyro patch 0049: kJSClassAttributeMasqueradesAsUndefined ([[IsHTMLDDA]] for HTMLAllCollection / document.all).
+
+diff --git a/Source/JavaScriptCore/API/JSCallbackObject.cpp b/Source/JavaScriptCore/API/JSCallbackObject.cpp
+index db77000d..5d835b0d 100644
+--- a/Source/JavaScriptCore/API/JSCallbackObject.cpp
++++ b/Source/JavaScriptCore/API/JSCallbackObject.cpp
+@@ -143,6 +143,12 @@ Structure* JSCallbackObject<JSNonFinalObject>::createImpureNamedStructure(VM& vm
+     return Structure::create(vm, globalObject, proto, TypeInfo(ObjectType, (StructureFlags & ~ProhibitsPropertyCaching) | GetOwnPropertySlotIsImpure | NewImpurePropertyFiresWatchpoints), info());
+ }
+ 
++template <>
++Structure* JSCallbackObject<JSNonFinalObject>::createMasqueradesAsUndefinedStructure(VM& vm, JSGlobalObject* globalObject, JSValue proto)
++{
++    return Structure::create(vm, globalObject, proto, TypeInfo(ObjectType, StructureFlags | MasqueradesAsUndefined), info());
++}
++
+ template <>
+ Structure* JSCallbackObject<JSGlobalObject>::createStructure(VM& vm, JSGlobalObject* globalObject, JSValue proto)
+ { 
+diff --git a/Source/JavaScriptCore/API/JSCallbackObject.h b/Source/JavaScriptCore/API/JSCallbackObject.h
+index 1e4b6de4..a64c965d 100644
+--- a/Source/JavaScriptCore/API/JSCallbackObject.h
++++ b/Source/JavaScriptCore/API/JSCallbackObject.h
+@@ -202,6 +202,7 @@ public:
+     // watching the names they remember, as WebCore's HTMLDocument does. What a hook answers is
+     // never cached.
+     static Structure* createImpureNamedStructure(VM&, JSGlobalObject*, JSValue);
++    static Structure* createMasqueradesAsUndefinedStructure(VM&, JSGlobalObject*, JSValue);
+     
+     JSValue getPrivateProperty(const Identifier& propertyName) const
+     {
+diff --git a/Source/JavaScriptCore/API/JSClassRef.cpp b/Source/JavaScriptCore/API/JSClassRef.cpp
+index 9e4a8e5b..18ac5ca4 100644
+--- a/Source/JavaScriptCore/API/JSClassRef.cpp
++++ b/Source/JavaScriptCore/API/JSClassRef.cpp
+@@ -86,6 +86,7 @@ OpaqueJSClass::OpaqueJSClass(const JSClassDefinition* definition, OpaqueJSClass*
+     impureNamedProperties = !wrappersAreCacheable && (definition->attributes & kJSClassAttributeImpureNamedProperties);
+     immortal = definition->attributes & kJSClassAttributeImmortal;
+     immutablePrototype = (definition->attributes & kJSClassAttributeImmutablePrototype) || (parentClass && parentClass->immutablePrototype);
++    masqueradesAsUndefined = (definition->attributes & kJSClassAttributeMasqueradesAsUndefined) || (parentClass && parentClass->masqueradesAsUndefined);
+     objectsNeedInit = initialize || convertToType || (parentClass && parentClass->objectsNeedInit);
+ }
+ 
+diff --git a/Source/JavaScriptCore/API/JSClassRef.h b/Source/JavaScriptCore/API/JSClassRef.h
+index 67d2a34b..15356bf1 100644
+--- a/Source/JavaScriptCore/API/JSClassRef.h
++++ b/Source/JavaScriptCore/API/JSClassRef.h
+@@ -150,6 +150,8 @@ struct OpaqueJSClass : public ThreadSafeRefCounted<OpaqueJSClass> {
+     bool immortal { false };
+     // kJSClassAttributeImmutablePrototype (JSForkPrivate.h), this class or a parent's.
+     bool immutablePrototype { false };
++    // kJSClassAttributeMasqueradesAsUndefined (JSForkPrivate.h), this class or a parent's.
++    bool masqueradesAsUndefined { false };
+     // Whether a new object of this class has anything to run or to get (an initialize
+     // callback or convertToType, here or in a parent class): JSCallbackObject::init walks the
+     // class chain to find out, per object; a tracked wrapper reads this instead.
+diff --git a/Source/JavaScriptCore/API/JSForkPrivate.h b/Source/JavaScriptCore/API/JSForkPrivate.h
+index 43034ae6..52fa389c 100644
+--- a/Source/JavaScriptCore/API/JSForkPrivate.h
++++ b/Source/JavaScriptCore/API/JSForkPrivate.h
+@@ -303,6 +303,8 @@ JS_EXPORT const void* JSValueGetStringCharacters(JSContextRef ctx, JSValueRef va
+    current prototype; Object.setPrototypeOf throws otherwise) and [[PreventExtensions]] returns
+    false (Object.preventExtensions throws). JSObjectSetPrototype still sets their prototype. */
+ #define kJSClassAttributeImmutablePrototype (1u << 28)
++/* Pyro: wrappers of this class masquerade as undefined ([[IsHTMLDDA]], HTML's HTMLAllCollection). */
++#define kJSClassAttributeMasqueradesAsUndefined (1u << 27)
+ 
+ /* Announces that a wrapper of a kJSClassAttributeImpureNamedProperties class may now answer
+    `propertyName`: inline caches and compiled code that assumed otherwise are dropped. Cheap
+diff --git a/Source/JavaScriptCore/API/JSObjectRef.cpp b/Source/JavaScriptCore/API/JSObjectRef.cpp
+index 32297520..20b62c3d 100644
+--- a/Source/JavaScriptCore/API/JSObjectRef.cpp
++++ b/Source/JavaScriptCore/API/JSObjectRef.cpp
+@@ -92,6 +92,15 @@ JSObjectRef JSObjectMake(JSContextRef ctx, JSClassRef jsClass, void* data)
+     if (!jsClass)
+         return toRef(constructEmptyObject(globalObject));
+ 
++    if (jsClass->masqueradesAsUndefined) {
++        JSValue prototype = jsClass->prototype(globalObject);
++        if (!prototype)
++            prototype = globalObject->objectPrototype();
++        globalObject->masqueradesAsUndefinedWatchpointSet().fireAll(vm, "Allocated masquerading object");
++        Structure* structure = JSCallbackObject<JSNonFinalObject>::createMasqueradesAsUndefinedStructure(vm, globalObject, prototype);
++        return toRef(JSCallbackObject<JSNonFinalObject>::create(globalObject, structure, jsClass, data));
++    }
++
+     Structure* structure = globalObject->callbackObjectStructure();
+     if (Options::cacheCallbackObjectLookups()) {
+         if (jsClass->wrappersAreCacheable)
+diff --git a/Source/JavaScriptCore/API/JSWeakPrivate.cpp b/Source/JavaScriptCore/API/JSWeakPrivate.cpp
+index 11111111..22222222 100644
+--- a/Source/JavaScriptCore/API/JSWeakPrivate.cpp
++++ b/Source/JavaScriptCore/API/JSWeakPrivate.cpp
+@@ -109,6 +109,11 @@ JSWrapperShapeRef JSWrapperShapeCreate(JSContextRef ctx, JSClassRef jsClass, JSO
+     VM& vm = globalObject->vm();
+     JSLockHolder locker(vm);
+     // The structure JSObjectMake starts its objects with.
++    if (jsClass->masqueradesAsUndefined) {
++        JSObject* prototype = toJS(prototypeRef);
++        prototype->didBecomePrototype(vm);
++        return new OpaqueJSWrapperShape(vm, JSCallbackObject<JSNonFinalObject>::createMasqueradesAsUndefinedStructure(vm, globalObject, prototype), jsClass);
++    }
+     Structure* structure = globalObject->callbackObjectStructure();
+     if (Options::cacheCallbackObjectLookups()) {
+         if (jsClass->wrappersAreCacheable)
+@@ -147,6 +152,8 @@ JSObjectRef JSObjectMakeWrapper(JSContextRef ctx, JSWrapperShapeRef shape, void*
+     // rest of setPrototypeDirect does nothing for a new object: it is no prototype yet (no
+     // structure chain to invalidate, no haveABadTime) and has no indexed storage (nothing to
+     // switch to slow-put storage).
++    if (shape->jsClass->masqueradesAsUndefined)
++        globalObject->masqueradesAsUndefinedWatchpointSet().fireAll(vm, "Allocated masquerading object");
+     JSCallbackObject<JSNonFinalObject>* object = JSCallbackObject<JSNonFinalObject>::create(globalObject, shape->structure.get(), shape->jsClass.get(), data);
+     if (keepAlive && weak)
+         *weak = new OpaqueJSWeak(object, &keptWhileOwner(), const_cast<unsigned char*>(keepAlive));
+@@ -160,6 +167,8 @@ JSObjectRef JSObjectMakeTrackedWrapper(JSContextRef ctx, JSWrapperShapeRef shape
+     JSLockIfNeeded locker(vm);
+     if (!jsClass->immortal) [[unlikely]]
+         return nullptr;
++    if (jsClass->masqueradesAsUndefined)
++        globalObject->masqueradesAsUndefinedWatchpointSet().fireAll(vm, "Allocated masquerading object");
+     JSCallbackObject<JSNonFinalObject>* object;
+     if (shape) [[likely]] {
+         // A shape serves the global object that made it only, as in JSObjectMakeWrapper.
+@@ -168,7 +177,9 @@ JSObjectRef JSObjectMakeTrackedWrapper(JSContextRef ctx, JSWrapperShapeRef shape
+         object = JSCallbackObject<JSNonFinalObject>::createTracked(globalObject, shape->structure.get(), jsClass, data);
+     } else {
+         Structure* structure = globalObject->callbackObjectStructure();
+-        if (Options::cacheCallbackObjectLookups()) {
++        if (jsClass->masqueradesAsUndefined) {
++            structure = JSCallbackObject<JSNonFinalObject>::createMasqueradesAsUndefinedStructure(vm, globalObject, globalObject->objectPrototype());
++        } else if (Options::cacheCallbackObjectLookups()) {
+             if (jsClass->wrappersAreCacheable)
+                 structure = globalObject->cacheableCallbackObjectStructure();
+             else if (jsClass->impureNamedProperties)
