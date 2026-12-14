@@ -577,6 +577,8 @@ pub enum PseudoArg {
     Element,
     /// A pseudo-element the engine styles.
     Pseudo(PseudoElement),
+    /// A nested pseudo-element (e.g. `::before::marker`, `::after::marker`).
+    NestedPseudo(PseudoElement, PseudoElement),
     /// Starts with a colon but is no supported pseudo-element: an empty
     /// style (CSSOM: `obj` is null).
     Invalid,
@@ -659,10 +661,20 @@ pub fn parse_pseudo_arg(text: &str) -> PseudoArg {
         other => (false, other),
     };
     let Some(cssparser::Token::Ident(name)) = ident else { return PseudoArg::Invalid };
-    if next().is_some() {
+    let name = name.to_ascii_lowercase();
+    if let Some(tok) = next() {
+        if matches!(name.as_str(), "before" | "after") && matches!(tok, cssparser::Token::Colon) {
+            if matches!(next(), Some(cssparser::Token::Colon)) {
+                if let Some(cssparser::Token::Ident(inner)) = next() {
+                    if next().is_none() && inner.eq_ignore_ascii_case("marker") {
+                        let outer = if name == "before" { PseudoElement::Before } else { PseudoElement::After };
+                        return PseudoArg::NestedPseudo(outer, PseudoElement::Marker);
+                    }
+                }
+            }
+        }
         return PseudoArg::Invalid;
     }
-    let name = name.to_ascii_lowercase();
     let pseudo = match name.as_str() {
         "before" => PseudoElement::Before,
         "after" => PseudoElement::After,

@@ -1975,6 +1975,10 @@ impl ComputedData {
                     crate::animation_events::observe(home, self.el.id);
                     home.layout().computed_pseudo_style_value(&home.dom.borrow(), self.el.id, pseudo, name)
                 }
+                PseudoArg::NestedPseudo(outer, inner) => {
+                    crate::animation_events::observe(home, self.el.id);
+                    home.layout().computed_nested_pseudo_style_value(&home.dom.borrow(), self.el.id, outer, inner, name)
+                }
                 PseudoArg::Invalid => String::new(),
             };
         }
@@ -1993,6 +1997,10 @@ impl ComputedData {
                 }
                 crate::animation_events::observe(&page, self.el.id);
                 page.layout().computed_pseudo_style_value(&page.dom.borrow(), self.el.id, pseudo, name)
+            }
+            PseudoArg::NestedPseudo(outer, inner) => {
+                crate::animation_events::observe(&page, self.el.id);
+                page.layout().computed_nested_pseudo_style_value(&page.dom.borrow(), self.el.id, outer, inner, name)
             }
             PseudoArg::Invalid => String::new(),
         }
