@@ -2946,8 +2946,8 @@ pub(crate) fn frames_same_origin(a: &Frame, b: &Frame) -> bool {
 /// both must have set it to the same value and share the same scheme; otherwise
 /// falls back to `frames_same_origin`.
 pub(crate) fn frames_same_origin_domain(a: &Frame, b: &Frame) -> bool {
-    let iso_a = isolation_of(a) != 0 || a.page_dom.as_ref().is_some_and(|p| p.is_cross_origin_isolated());
-    let iso_b = isolation_of(b) != 0 || b.page_dom.as_ref().is_some_and(|p| p.is_cross_origin_isolated());
+    let iso_a = isolation_of(a) != 0;
+    let iso_b = isolation_of(b) != 0;
     if iso_a != iso_b {
         return false;
     }
@@ -3459,7 +3459,7 @@ impl FrameHost {
             if cluster_isolated {
                 dom.set_origin_keyed(true);
             }
-            if let Some(key) = self.with_frame(page, |f| agent_cluster_key(self, f, isolation.max(u8::from(cross_origin_isolated)))) {
+            if let Some(key) = self.with_frame(page, |f| agent_cluster_key(self, f, isolation.max(u8::from(cluster_isolated)))) {
                 dom.set_window_agent_cluster(self.cluster_group.get(), key);
             }
         }
