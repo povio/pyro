@@ -269,6 +269,11 @@
     if (t === 'linear') return x;
     if (t === 'iec61966-2-1') return x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
     if (t === 'bt709' || t === 'smpte170m') return x < 0.081 ? x / 4.5 : ((x + 0.099) / 1.099) ** (1 / 0.45);
+    if (t === 'hlg') return x <= 0.5 ? (x * x) / 3 : (Math.exp((x - 0.55991073) / 0.17883277) + 0.28466892) / 12;
+    if (t === 'pq') {
+      const p = Math.pow(Math.max(0, x), 1 / 78.84375);
+      return Math.pow(Math.max(0, p - 0.8359375) / (18.8515625 - 18.6875 * p), 1 / 0.1593017578125);
+    }
     unsupported(); // HDR requires a tone mapping policy.
   }
   const gamma = (x) => 255 * (x <= 0.0031308 ? 12.92 * x : 1.055 * x ** (1 / 2.4) - 0.055);

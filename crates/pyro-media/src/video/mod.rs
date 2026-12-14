@@ -16,6 +16,7 @@ mod yuv;
 
 #[cfg(feature = "av1")]
 mod av1;
+pub mod avif;
 #[cfg(feature = "h264")]
 mod h264;
 #[cfg(feature = "h264")]

@@ -127,7 +127,7 @@
         // Progressive output is optional. Hold the request until this backend
         // has a complete frame, regardless of completeFramesOnly's value.
         const image = state.source.decode(state.mime, state.complete, req.index,
-                                    state.width, state.height, state.conversion);
+                                    state.width, state.height, state.conversion, !state.streaming);
         if (!image && !state.complete) continue;
         state.pending.delete(req);
         if (image) req.resolve({image, complete: true});
@@ -291,6 +291,7 @@
       // Current PNG, JPEG and GIF implementations have one track; the
       // preferAnimation hint matters only when a choice between tracks exists.
       const state = {type, mime: backendType(type), width, height, conversion, preferAnimation, source,
+                     streaming: stream,
                      complete: !stream, completed: deferred(true), ready: deferred(true), pending: new Set(),
                      tracks: [], selectedIndex: -1, closed: false, scheduled: false, reader: null};
       state.list = new ImageTrackList(token, state);
