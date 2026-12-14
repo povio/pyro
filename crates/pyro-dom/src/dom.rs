@@ -4566,6 +4566,13 @@ impl Dom {
                 // Inline `on*` handlers compile in the new document (a clone
                 // of template contents had none in its inert one).
                 self.note_inline_handlers(i);
+                // pyro: when an element with an attribute-parsed `style` moves to another
+                // document, relative `url(...)` values resolve against the new document's base URL.
+                if self.n(i).element().is_some_and(|el| {
+                    el.semantic_style().is_some_and(|s| s.semantic.is_none() && s.typed.is_none() && s.cascade.is_none())
+                }) {
+                    self.n_mut(i).element_mut().unwrap().set_semantic_style(None);
+                }
                 // pyro: and its `style` attribute is checked against the new document's CSP
                 // (Chrome re-runs the attribute's change steps on a document move).
                 self.note_inline_style(i);
