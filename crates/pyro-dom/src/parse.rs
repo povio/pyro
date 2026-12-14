@@ -775,11 +775,8 @@ impl<A: DomAccess> Sink<A> {
             // A constructor or script can move the anchor between tokens.
             // An anchor that is no longer a child of `parent` (script moved it): the end.
             let before = if before != NIL && d.n(before).parent != parent { NIL } else { before };
-            // HTML "insert an element at the adjusted insertion location": if the newly
-            // created custom element already has a parent (e.g. from its constructor or
-            // attributeChangedCallback), keep it where that callback placed it.
-            let already_parented = settled && matches!(child, NodeOrText::AppendNode(n) if d.n(n).parent != NIL);
-            if !already_parented && !cannot_insert(d, parent, &child) {
+            let _ = settled;
+            if !cannot_insert(d, parent, &child) {
                 insert_node(d, parent, before, child);
             }
             d.custom_reactions_queued() || d.has_upgrade_candidates()
