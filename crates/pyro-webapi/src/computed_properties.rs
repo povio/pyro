@@ -499,6 +499,7 @@ pub(crate) const COMPUTED_PROPERTIES: &[&str] = &[
     "letter-spacing",
     "lighting-color",
     "line-break",
+    "line-clamp",
     "line-gap-override",
     "line-height",
     "link-parameters",
