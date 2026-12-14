@@ -1673,7 +1673,8 @@ impl EngineHost {
         };
         let mut n = blank(node, "none");
         let tag = local(&dom, node);
-        let allow_unrendered = matches!(tag, Some("dialog" | "audio" | "rp"))
+        let allow_unrendered = (matches!(tag, Some("dialog" | "audio" | "rp"))
+            || attr(&dom, node, "popover").is_some())
             && attr(&dom, node, "hidden").is_none()
             && !aria_true(&dom, node, "aria-hidden")
             && attr(&dom, node, "inert").is_none();
