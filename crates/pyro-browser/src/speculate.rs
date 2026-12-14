@@ -458,7 +458,12 @@ impl Browser {
                     }
                     let dest = crate::loader::csp_dest(&request)?;
                     let parsed = url::Url::parse(&request.url).ok()?;
-                    if list.pre_request(&pyro_net::csp::CspRequest::new(parsed, dest)).blocked {
+                    let mut csp_req = pyro_net::csp::CspRequest::new(parsed, dest);
+                    csp_req.initiator = pyro_net::csp::ScriptInitiator::Element {
+                        nonce: String::new(),
+                        parser_inserted: request.kind != ResourceKind::ModuleScript,
+                    };
+                    if list.pre_request(&csp_req).blocked {
                         return None;
                     }
                 }
