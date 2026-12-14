@@ -4855,13 +4855,13 @@ fn focus_next_from_with(
                 }
                 cand
             } else if let Some((container, offset)) = start_point {
-                dom.sequential_focus_target_from_point(doc, container, offset, backward, &area, &layout)
+                dom.sequential_focus_target_from_point_with_tabindex(doc, container, offset, start_tabindex, backward, &area, &layout)
             } else {
                 step(current)
             }
         } else if current.is_none() {
             if let Some((container, offset)) = start_point {
-                dom.sequential_focus_target_from_point(doc, container, offset, backward, &area, &layout)
+                dom.sequential_focus_target_from_point_with_tabindex(doc, container, offset, start_tabindex, backward, &area, &layout)
             } else {
                 step(current)
             }

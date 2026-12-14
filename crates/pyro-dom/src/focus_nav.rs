@@ -146,7 +146,31 @@ impl Dom {
         area: &dyn Fn(NodeId) -> bool,
         layout: &crate::layout::Layout,
     ) -> Option<NodeId> {
-        FocusNavigation::new(self, Some(layout)).from_point(doc, container, offset, backward, area)
+        self.sequential_focus_target_from_point_with_tabindex(doc, container, offset, None, backward, area, layout)
+    }
+
+    /// Like [`Self::sequential_focus_target_from_point`], preserving the removed focused element's
+    /// positive `tabindex` so Tab continues in tabindex order rather than restarting from `tabindex=1`.
+    pub fn sequential_focus_target_from_point_with_tabindex(
+        &self,
+        doc: NodeId,
+        container: NodeId,
+        offset: u32,
+        start_tabindex: Option<i32>,
+        backward: bool,
+        area: &dyn Fn(NodeId) -> bool,
+        layout: &crate::layout::Layout,
+    ) -> Option<NodeId> {
+        let mut nav = FocusNavigation::new(self, Some(layout));
+        if let Some(t) = start_tabindex.filter(|&t| t > 0) {
+            if let Ok(c_idx) = self.check(container) {
+                if self.n(c_idx).is_element() {
+                    nav.start_tabindex = Some((c_idx, t));
+                    return nav.next_from_loop(c_idx, Some(c_idx), backward, area);
+                }
+            }
+        }
+        nav.from_point(doc, container, offset, backward, area)
     }
 }
 
