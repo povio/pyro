@@ -6092,6 +6092,12 @@ fn text_select_move(page: &Rc<PageDom>, target: NodeId, m: &MouseInput) {
     let focus = {
         let dom = page.dom.borrow();
         let layout = page.layout();
+        if !anchor_editable
+            && (layout.user_select_none(&dom, target) || layout.user_select_none(&dom, hit.0))
+            && crate::editing::selection(page).is_none_or(|(a, f)| a == f)
+        {
+            return;
+        }
         if !layout.user_select_none(&dom, hit.0) {
             Some(hit)
         } else {
@@ -6745,6 +6751,8 @@ fn dispatch_mouse_inner(
                                 page.control_drag.set(Some((target, off)));
                             }
                         }
+                    } else if ctl_drag.is_some() && page.dom.borrow().control_selection_generation(target) != focus_sel_gen {
+                        page.drag_candidate.set(None);
                     }
                 }
             }
