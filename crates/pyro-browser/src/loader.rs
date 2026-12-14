@@ -7360,6 +7360,7 @@ impl Browser {
         state.main_frame.loaded = false;
         state.written_deferred.clear();
         state.written_closed = false;
+        let mut sid = None;
         if let Some(load) = &mut state.load {
             load.dcl_queued = false;
             load.dcl_fired = false;
@@ -7368,8 +7369,15 @@ impl Browser {
             // never run (they would run in the new one, and fire its
             // DOMContentLoaded before close()).
             load.deferred.clear();
+            if load.parser.take().is_some() {
+                load.parsing_done = true;
+                sid = load.stream_id.take();
+            }
         }
         drop(state);
+        if let Some(sid) = sid {
+            self.streaming_docs.remove(&sid);
+        }
         if let Some(dom) = dom {
             pyro_webapi::lifecycle::stop_document_loads(&dom);
         }
