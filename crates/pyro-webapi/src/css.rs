@@ -1103,6 +1103,7 @@ fn expose_on_style_properties_prototype(property: &str) -> bool {
             property,
             "size"
                 | "page-orientation"
+                | "font-width"
                 | "scroll-snap-margin"
                 | "scroll-snap-margin-top"
                 | "scroll-snap-margin-right"
