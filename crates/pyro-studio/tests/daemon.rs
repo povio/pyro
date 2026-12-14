@@ -239,8 +239,9 @@ fn websocket_requires_the_token() {
     ws.send(json!({"type": "openFrame", "url": "data:text/html,x"}));
     assert!(matches!(ws.next(Duration::from_secs(3)), Some(In::Close(1008))));
     let mut ws = Ws::connect(d.port, "/ws", None).unwrap();
+    // No Origin counts as the desktop app (it strips the header): a wrong token is told to pair.
     ws.send(json!({"type": "hello", "token": "nope"}));
-    assert!(matches!(ws.next(Duration::from_secs(3)), Some(In::Close(1008))));
+    ws.wait_text("needsPairing", Duration::from_secs(3));
     let mut ws = Ws::connect(d.port, "/ws", Some("t3code://app")).unwrap();
     ws.send(json!({"type": "hello", "token": "sekrit", "encoding": "rle", "reqId": 1}));
     let w = ws.wait_text("welcome", Duration::from_secs(3));
@@ -1117,10 +1118,17 @@ mod service_tests {
         ws.send(json!({"type": "pair.request"}));
         let r = ws.wait_text("pairPrompt", Duration::from_secs(3));
         assert_eq!((r["dialog"].as_bool(), r["shown"].as_bool()), (Some(false), Some(false)));
-        // Not for a client without an Origin (a script) either: it has the daemon token or nothing.
+        // A client without an Origin is treated as the desktop app, which strips the header.
         let mut ws = Ws::connect(d.port, "/ws", None).unwrap();
         ws.send(json!({"type": "pair.request"}));
-        assert!(matches!(ws.next(Duration::from_secs(3)), Some(In::Close(1008))));
+        let r = ws.wait_text("pairPrompt", Duration::from_secs(3));
+        assert_eq!((r["dialog"].as_bool(), r["shown"].as_bool()), (Some(false), Some(false)));
+        // It pairs with the code like the desktop origin, and the token then works without an Origin.
+        ws.send(json!({"type": "pair", "code": d.pairing_code()}));
+        let token = ws.wait_text("paired", Duration::from_secs(3))["token"].as_str().unwrap().to_string();
+        let mut again = Ws::connect(d.port, "/ws", None).unwrap();
+        again.send(json!({"type": "hello", "token": token, "reqId": 1}));
+        again.wait_text("welcome", Duration::from_secs(3));
         d.shutdown();
     }
 

@@ -310,6 +310,7 @@ fn serve(mut stream: TcpStream, inner: Arc<Inner>) {
     let origin = head.header("origin");
     if let Some(o) = origin {
         if !origin_allowed_in(o, &inner.cfg.allow_origins) {
+            eprintln!("space-daemon refused origin {o}");
             return respond(&mut stream, "403 Forbidden", "text/plain", "", b"origin not allowed\n");
         }
     }
@@ -321,6 +322,21 @@ fn serve(mut stream: TcpStream, inner: Arc<Inner>) {
         return respond(&mut stream, "403 Forbidden", "text/plain", "", b"host not allowed\n");
     }
     let path_only = head.path.split('?').next().unwrap_or("");
+    {
+        // One line per origin, so the log shows who reaches the service.
+        static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let o = origin.unwrap_or("(no origin)").to_string();
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.contains(&o) && seen.len() < 64 {
+            eprintln!("space-daemon first request from origin {o}");
+            seen.push(o);
+        }
+    }
+    // The packaged T3 Code desktop app strips `Origin` (and `Sec-Fetch-*`) from its main window's
+    // requests, while its network stack still checks our CORS answer against `t3code://app`. A browser
+    // page cannot omit `Origin` on a cross-origin fetch or WebSocket, so a request without one is the
+    // desktop app or a local process; both still need the pairing code or a token.
+    let origin = origin.or(Some("t3code://app"));
     let cors_h = cors(origin, &head);
     if head.method == "OPTIONS" {
         let req_headers = head.header("access-control-request-headers").unwrap_or("content-type");
