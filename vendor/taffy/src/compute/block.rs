@@ -3356,12 +3356,6 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                 && (!is_collapsing_with_first_margin_set || !own_margins_collapse_with_children.start)
             {
                 y_margin_offset = active_collapsible_margin_set.collapse_with_set(top_margin_set).resolve();
-                #[cfg(feature = "float_layout")]
-                if block_ctx.has_exclusions() {
-                    if let Some(clear_end) = block_ctx.next_clear_exclusion_end_y(committed_y_offset + y_margin_offset, final_size.height) {
-                        y_margin_offset = y_margin_offset.max(clear_end - committed_y_offset);
-                    }
-                }
             };
 
             // Compute clearance (CSS2.2 9.5.2). Clearance is introduced if the hypothetical position of the

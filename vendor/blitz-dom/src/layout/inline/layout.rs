@@ -816,10 +816,11 @@ fn retry_line_slot(
         return None;
     }
     let narrowed_slot = block_ctx.find_content_slot(line_y, line_height, Clear::None, None);
-    let narrowed = narrowed_slot.x >= slot.x - FIT_TOLERANCE
-        && (narrowed_slot.x > slot.x + FIT_TOLERANCE
-            || narrowed_slot.width < slot.width - FIT_TOLERANCE);
-    narrowed.then_some(narrowed_slot)
+    let moved_or_narrowed = narrowed_slot.y > slot.y + FIT_TOLERANCE
+        || (narrowed_slot.x >= slot.x - FIT_TOLERANCE
+            && (narrowed_slot.x > slot.x + FIT_TOLERANCE
+                || narrowed_slot.width < slot.width - FIT_TOLERANCE));
+    moved_or_narrowed.then_some(narrowed_slot)
 }
 
 /// pyro: the slot to retry a line in that a retry narrowed for a taller attempt, when the
