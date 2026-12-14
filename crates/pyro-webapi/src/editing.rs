@@ -3786,7 +3786,17 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
         }
         if !is_text(dom, from.0) && from.1 > 0 && from.1 == len(dom, from.0) {
             if let Ok(Some(last)) = dom.child_at(from.0, from.1 - 1) {
-                if local(dom, last) == "br" && editing_host(dom, last) == Some(host) {
+                if local(dom, last) == "br"
+                    && editing_host(dom, last) == Some(host)
+                    && dom
+                        .prev_sibling(last)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|prev| local(dom, prev) != "br")
+                {
+                    let _ = dom.remove_node(last);
+                    from = deep_backward(dom, (from.0, from.1 - 1));
+                } else if local(dom, last) == "br" && editing_host(dom, last) == Some(host) {
                     from = deep_backward(dom, (from.0, from.1 - 1));
                 }
             }
