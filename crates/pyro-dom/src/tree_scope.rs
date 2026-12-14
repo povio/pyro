@@ -14,8 +14,9 @@ use std::borrow::Borrow;
 use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
 
+use indexmap::IndexSet;
 use markup5ever::{local_name, ns, LocalName};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use crate::dom::Dom;
 use crate::error::DomResult;
@@ -528,16 +529,18 @@ pub(crate) fn is_role_affecting_attr(local: &LocalName) -> bool {
 ///
 /// Costs **0 bytes and 0 ns** until the first semantic query (`nodes_with_role`,
 /// `nodes_with_testid`, `semantic_index_candidates`, etc.) is called on the scope.
+type SlotSet = IndexSet<u32, FxBuildHasher>;
+
 #[derive(Debug)]
 pub(crate) struct SemanticIndex {
-    /// Slot indices per [`RoleId`] (unordered; swap-removed in O(1)).
-    by_role: [Vec<u32>; RoleId::COUNT],
+    /// Slot indices per [`RoleId`] (O(1) insert/swap_remove via `IndexSet`).
+    by_role: [SlotSet; RoleId::COUNT],
     /// Whether `by_role[r]` is already sorted in DFS document order.
     role_sorted: [bool; RoleId::COUNT],
     /// Attribute local name indexed in `by_testid` (default: `data-testid`).
     testid_attr: LocalName,
     /// Exact attribute value -> slot indices for `testid_attr`.
-    by_testid: FxHashMap<Box<str>, Vec<u32>>,
+    by_testid: FxHashMap<Box<str>, SlotSet>,
     /// Slots carrying a valid explicit `role` attribute.
     explicit_roles: FxHashSet<u32>,
     /// Number of elements in this scope with explicit `role="grid"` or `role="treegrid"`.
@@ -547,7 +550,7 @@ pub(crate) struct SemanticIndex {
 impl SemanticIndex {
     fn new(testid_attr: LocalName) -> Self {
         SemanticIndex {
-            by_role: std::array::from_fn(|_| Vec::new()),
+            by_role: std::array::from_fn(|_| SlotSet::with_hasher(FxBuildHasher)),
             role_sorted: [false; RoleId::COUNT],
             testid_attr,
             by_testid: FxHashMap::default(),
@@ -566,7 +569,7 @@ impl SemanticIndex {
         }
         for r in roles.iter_buckets() {
             let idx = r.index();
-            self.by_role[idx].push(slot);
+            self.by_role[idx].insert(slot);
             self.role_sorted[idx] = false;
         }
     }
@@ -581,9 +584,7 @@ impl SemanticIndex {
         }
         for r in roles.iter_buckets() {
             let idx = r.index();
-            let bucket = &mut self.by_role[idx];
-            if let Some(pos) = bucket.iter().rposition(|&x| x == slot) {
-                bucket.swap_remove(pos);
+            if self.by_role[idx].swap_remove(&slot) {
                 self.role_sorted[idx] = false;
             }
         }
@@ -591,16 +592,17 @@ impl SemanticIndex {
 
     #[inline]
     fn add_testid(&mut self, slot: u32, val: &str) {
-        self.by_testid.entry(Box::<str>::from(val)).or_default().push(slot);
+        self.by_testid
+            .entry(Box::<str>::from(val))
+            .or_insert_with(|| SlotSet::with_hasher(FxBuildHasher))
+            .insert(slot);
     }
 
     #[inline]
     fn remove_testid(&mut self, slot: u32, val: &str) {
-        if let Some(vec) = self.by_testid.get_mut(val) {
-            if let Some(pos) = vec.iter().position(|&x| x == slot) {
-                vec.swap_remove(pos);
-            }
-            if vec.is_empty() {
+        if let Some(set) = self.by_testid.get_mut(val) {
+            set.swap_remove(&slot);
+            if set.is_empty() {
                 self.by_testid.remove(val);
             }
         }
@@ -1210,9 +1212,9 @@ impl Dom {
                     && sem.by_role[idx].len() > 1
             };
             if need_sort {
-                let mut slots = {
+                let mut slots: Vec<u32> = {
                     let guard = si.semantic.borrow();
-                    guard.as_deref().unwrap().by_role[role.index()].clone()
+                    guard.as_deref().unwrap().by_role[role.index()].iter().copied().collect()
                 };
                 if slots.len() <= 8 {
                     slots.sort_by(|&a, &b| {
@@ -1229,7 +1231,9 @@ impl Dom {
                 }
                 let mut guard = si.semantic.borrow_mut();
                 if let Some(sem) = guard.as_deref_mut() {
-                    sem.by_role[role.index()] = slots;
+                    let bucket = &mut sem.by_role[role.index()];
+                    bucket.clear();
+                    bucket.extend(slots);
                     sem.role_sorted[role.index()] = true;
                 }
             }
@@ -1246,8 +1250,8 @@ impl Dom {
             let primary = &sem.by_role[role.index()];
             if role == RoleId::Gridcell && sem.grid_role_count > 0 {
                 let cells = &sem.by_role[RoleId::Cell.index()];
-                let mut v = Vec::with_capacity(primary.len() + cells.len());
-                v.extend_from_slice(primary);
+                let mut v: Vec<u32> = Vec::with_capacity(primary.len() + cells.len());
+                v.extend(primary.iter().copied());
                 for &c in cells {
                     if !primary.contains(&c) {
                         v.push(c);
@@ -1255,7 +1259,7 @@ impl Dom {
                 }
                 v
             } else {
-                primary.clone()
+                primary.iter().copied().collect()
             }
         };
         Ok(self.finalize_semantic_slots(scope, r, raw_slots))
@@ -1294,7 +1298,7 @@ impl Dom {
             let si = self.scope_index(scope).unwrap();
             let guard = si.semantic.borrow();
             let sem = guard.as_deref().unwrap();
-            sem.by_testid.get(value).cloned().unwrap_or_default()
+            sem.by_testid.get(value).map(|s| s.iter().copied().collect()).unwrap_or_default()
         };
         Ok(self.finalize_semantic_slots(scope, r, raw_slots))
     }

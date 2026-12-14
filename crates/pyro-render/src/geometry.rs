@@ -401,6 +401,32 @@ pub(crate) struct Geometry {
     inline_cache: std::cell::RefCell<InlineCache>,
     transform_cache: std::cell::RefCell<TransformCache>,
     box_cache: std::cell::RefCell<BoxCache>,
+    table_row_cache: std::cell::RefCell<TableRowCache>,
+}
+
+#[derive(Default)]
+struct TableRowCache {
+    generation: u64,
+    by_table: FxHashMap<NodeId, FxHashMap<NodeId, usize>>,
+}
+
+impl TableRowCache {
+    fn row_index(
+        &mut self,
+        generation: u64,
+        table: NodeId,
+        row_id: NodeId,
+        rows: impl Iterator<Item = NodeId>,
+    ) -> Option<usize> {
+        if self.generation != generation {
+            self.generation = generation;
+            self.by_table.clear();
+        }
+        let map = self.by_table.entry(table).or_insert_with(|| {
+            rows.enumerate().map(|(idx, id)| (id, idx)).collect()
+        });
+        map.get(&row_id).copied()
+    }
 }
 
 /// An inline root's text at least this long (bytes) has the fragments of its elements indexed
@@ -1561,7 +1587,11 @@ impl Geometry {
         }
         let element = doc.get_node(table)?.element_data()?;
         let blitz_dom::node::SpecialElementData::TableRoot(context) = &element.special_data else { return None };
-        let index = context.rows.iter().position(|row| row.node_id == id)?;
+        let generation = doc.root_node().tree().geometry_generation();
+        let index = self
+            .table_row_cache
+            .borrow_mut()
+            .row_index(generation, table, id, context.rows.iter().map(|r| r.node_id))?;
         let info = context.computed_grid_info.try_borrow().ok()?;
         let info = info.as_ref()?;
         // Oversized rowspans can create grid tracks without corresponding DOM
@@ -1743,8 +1773,9 @@ impl Geometry {
         let has_anonymous_row = {
             let element = doc.get_node(table)?.element_data()?;
             let blitz_dom::node::SpecialElementData::TableRoot(context) = &element.special_data else { return None };
-            let node = doc.get_node(group)?;
-            context.rows.iter().any(|row| row.group == Some(group) && !node.children.contains(&row.node_id))
+            context.rows.iter().any(|row| {
+                row.group == Some(group) && doc.get_node(row.node_id).and_then(|r| r.parent) != Some(group)
+            })
         };
         if has_anonymous_row {
             let (table, local) = self.row_or_group_local(doc, group)?;

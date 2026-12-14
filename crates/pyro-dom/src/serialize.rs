@@ -394,9 +394,10 @@ impl Dom {
                         out.push('>');
                     }
                     NodeKind::Document(_) | NodeKind::Fragment(_) => {
-                        let kids: Vec<u32> = self.child_idx_iter(n).collect();
-                        for k in kids.into_iter().rev() {
+                        let mut k = self.n(n).last_child;
+                        while k != NIL {
                             stack.push(Step::Enter(k));
+                            k = self.n(k).prev;
                         }
                     }
                 },
@@ -426,8 +427,12 @@ impl Dom {
             }
             shadow = self.included_shadow(e, &opts);
         }
-        let kids: Vec<u32> = self.child_idx_iter(src).collect();
-        let mut stack: Vec<Step> = kids.into_iter().rev().map(Step::Enter).collect();
+        let mut stack = Vec::new();
+        let mut k = self.n(src).last_child;
+        while k != NIL {
+            stack.push(Step::Enter(k));
+            k = self.n(k).prev;
+        }
         stack.extend(shadow.map(Step::Shadow));
         self.serialize_steps(stack, &mut out, Some(&opts));
         Ok(out)
@@ -443,8 +448,14 @@ impl Dom {
     }
 
     fn serialize_children(&self, parent: u32, out: &mut String) {
-        for c in self.child_idx_iter(parent) {
-            self.serialize_node(c, out);
+        let mut stack = Vec::new();
+        let mut k = self.n(parent).last_child;
+        while k != NIL {
+            stack.push(Step::Enter(k));
+            k = self.n(k).prev;
+        }
+        if !stack.is_empty() {
+            self.serialize_steps(stack, out, None);
         }
     }
 
@@ -492,19 +503,21 @@ impl Dom {
                     }
                     out.push('>');
                     stack.push(Step::ShadowClose);
-                    let kids: Vec<u32> = self.child_idx_iter(sr).collect();
-                    stack.extend(kids.into_iter().rev().map(Step::Enter));
+                    let mut k = self.n(sr).last_child;
+                    while k != NIL {
+                        stack.push(Step::Enter(k));
+                        k = self.n(k).prev;
+                    }
                 }
                 Step::Close(e) => {
                     out.push_str("</");
-                    out.push_str(&self.serialized_tag(e));
+                    self.write_serialized_tag(e, out);
                     out.push('>');
                 }
                 Step::Enter(n) => match &self.n(n).kind {
                     NodeKind::Element(e) => {
-                        let tag = self.serialized_tag(n);
                         out.push('<');
-                        out.push_str(&tag);
+                        self.write_serialized_tag(n, out);
                         // HTML fragment serialization: an is value without an `is` attribute is
                         // written as one, before the other attributes (step 4 of "serializing HTML fragments" precedes the attribute loop).
                         if let Some(is) = &e.is_value {
@@ -543,9 +556,10 @@ impl Dom {
                         }
                         stack.push(Step::Close(n));
                         let src = if e.template_contents() != NIL { e.template_contents() } else { n };
-                        let kids: Vec<u32> = self.child_idx_iter(src).collect();
-                        for k in kids.into_iter().rev() {
+                        let mut k = self.n(src).last_child;
+                        while k != NIL {
                             stack.push(Step::Enter(k));
+                            k = self.n(k).prev;
                         }
                         if let Some(sr) = shadow.and_then(|o| self.included_shadow(e, o)) {
                             stack.push(Step::Shadow(sr));
@@ -591,9 +605,10 @@ impl Dom {
                         out.push('>');
                     }
                     NodeKind::Document(_) | NodeKind::Fragment(_) => {
-                        let kids: Vec<u32> = self.child_idx_iter(n).collect();
-                        for k in kids.into_iter().rev() {
+                        let mut k = self.n(n).last_child;
+                        while k != NIL {
                             stack.push(Step::Enter(k));
+                            k = self.n(k).prev;
                         }
                     }
                 },
@@ -601,15 +616,24 @@ impl Dom {
         }
     }
 
-    pub(crate) fn serialized_tag(&self, i: u32) -> String {
+    fn write_serialized_tag(&self, i: u32, out: &mut String) {
         let e = self.n(i).element().expect("element");
         if e.is_html() || e.name.ns == ns!(svg) || e.name.ns == ns!(mathml) {
-            e.name.local.to_string()
+            out.push_str(&e.name.local);
         } else {
-            match &e.name.prefix {
-                Some(p) if !p.is_empty() => format!("{}:{}", p, e.name.local),
-                _ => e.name.local.to_string(),
+            if let Some(p) = &e.name.prefix {
+                if !p.is_empty() {
+                    out.push_str(p);
+                    out.push(':');
+                }
             }
+            out.push_str(&e.name.local);
         }
+    }
+
+    pub(crate) fn serialized_tag(&self, i: u32) -> String {
+        let mut out = String::new();
+        self.write_serialized_tag(i, &mut out);
+        out
     }
 }

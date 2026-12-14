@@ -4791,11 +4791,11 @@ impl Dom {
         if matches!(&self.n(n).kind, NodeKind::Fragment(f) if f.shadow.is_some()) {
             return Err(DomError::new(DomErrorKind::NotSupported, "ShadowRoot nodes are not clonable."));
         }
-        let c = self.clone_idx(n, d, deep, fallback)?;
+        let c = self.clone_idx(n, d, deep, fallback, true)?;
         Ok(self.id_of(c))
     }
 
-    fn clone_idx(&mut self, n: u32, doc: u32, deep: bool, fallback: RegistryAssociation) -> DomResult<u32> {
+    fn clone_idx(&mut self, n: u32, doc: u32, deep: bool, fallback: RegistryAssociation, is_root: bool) -> DomResult<u32> {
         let copy = match &self.n(n).kind {
             NodeKind::Document(d) => {
                 let (kind, url, ct, q) = (d.kind, d.url.clone(), d.content_type.clone(), d.quirks);
@@ -4847,7 +4847,9 @@ impl Dom {
                     other => other,
                 };
                 let registry = if registry == RegistryAssociation::Default { self.registry_idx(doc).effective_global() } else { registry };
-                let id = self.create_element_raw(self.id_of(doc), name)?;
+                let owner = self.owner_for(self.id_of(doc))?;
+                let copy_idx = self.create_element_in_owner(owner, name, false);
+                let id = self.id_of(copy_idx);
                 self.set_registry_idx(id.idx, registry);
                 let el = self.n_mut(id.idx).element_mut().unwrap();
                 el.is_value = is_value;
@@ -4911,20 +4913,24 @@ impl Dom {
         // Cloned documents own their own clones.
         let child_doc = if matches!(self.n(copy).kind, NodeKind::Document(_)) { copy } else { doc };
         if deep {
-            let kids: Vec<u32> = self.child_idx_iter(n).collect();
-            for k in kids {
-                let kc = self.clone_idx(k, child_doc, true, fallback)?;
+            let mut k = self.n(n).first_child;
+            while k != NIL {
+                let next = self.n(k).next;
+                let kc = self.clone_idx(k, child_doc, true, fallback, false)?;
                 self.link(kc, copy, NIL);
+                k = next;
             }
             // Template contents are cloned too (HTML "cloning steps").
             let src_tc = self.n(n).element().map_or(NIL, |e| e.template_contents());
             let dst_tc = self.n(copy).element().map_or(NIL, |e| e.template_contents());
             if src_tc != NIL && dst_tc != NIL {
                 let inert = self.n(dst_tc).owner_doc;
-                let kids: Vec<u32> = self.child_idx_iter(src_tc).collect();
-                for k in kids {
-                    let kc = self.clone_idx(k, inert, true, RegistryAssociation::Null)?;
+                let mut k = self.n(src_tc).first_child;
+                while k != NIL {
+                    let next = self.n(k).next;
+                    let kc = self.clone_idx(k, inert, true, RegistryAssociation::Null, false)?;
                     self.link(kc, dst_tc, NIL);
+                    k = next;
                 }
             }
         }
@@ -4950,16 +4956,20 @@ impl Dom {
                     let registry = self.registry_idx(src_sr);
                     let registry = if registry == RegistryAssociation::Default { self.registry_idx(doc).effective_global() } else { registry };
                     self.set_registry_idx(dst_sr, registry);
-                    let kids: Vec<u32> = self.child_idx_iter(src_sr).collect();
-                    for k in kids {
-                        let kc = self.clone_idx(k, doc, true, RegistryAssociation::Null)?;
+                    let mut k = self.n(src_sr).first_child;
+                    while k != NIL {
+                        let next = self.n(k).next;
+                        let kc = self.clone_idx(k, doc, true, RegistryAssociation::Null, false)?;
                         self.link(kc, dst_sr, NIL);
+                        k = next;
                     }
                 }
             }
         }
-        // Fresh, parentless clone: collectable unless a wrapper takes it.
-        self.candidates.push(copy);
+        if is_root {
+            // Fresh, parentless clone: collectable unless a wrapper takes it.
+            self.candidates.push(copy);
+        }
         Ok(copy)
     }
 

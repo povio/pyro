@@ -11,27 +11,36 @@ use std::{
 pub(crate) struct ParamsState {
     pub(crate) pairs: RefCell<Vec<(String, String)>>,
     pub(crate) url: RefCell<Option<url::Url>>,
+    dirty: Cell<bool>,
 }
 #[derive(Clone, Default)]
 pub struct ParamsData(pub(crate) Rc<ParamsState>);
 impl ParamsData {
     fn from_pairs(pairs: Vec<(String, String)>) -> Self {
-        Self(Rc::new(ParamsState { pairs: RefCell::new(pairs), url: RefCell::new(None) }))
+        Self(Rc::new(ParamsState { pairs: RefCell::new(pairs), url: RefCell::new(None), dirty: Cell::new(false) }))
     }
     pub(crate) fn from_url(url: url::Url) -> Self {
         let pairs = url.query_pairs().into_owned().collect();
-        Self(Rc::new(ParamsState { pairs: RefCell::new(pairs), url: RefCell::new(Some(url)) }))
+        Self(Rc::new(ParamsState { pairs: RefCell::new(pairs), url: RefCell::new(Some(url)), dirty: Cell::new(false) }))
     }
     pub(crate) fn refresh_pairs(&self) {
+        self.0.dirty.set(false);
         let pairs = self.0.url.borrow().as_ref().unwrap().query_pairs().into_owned().collect();
         *self.0.pairs.borrow_mut() = pairs;
     }
-    fn update_url(&self) {
-        if self.0.url.borrow().is_none() {
+    pub(crate) fn flush_url(&self) {
+        if !self.0.dirty.replace(false) {
             return;
         }
-        let query = self.serialize();
-        self.0.url.borrow_mut().as_mut().unwrap().set_query((!query.is_empty()).then_some(&query));
+        if let Some(url) = self.0.url.borrow_mut().as_mut() {
+            let query = self.serialize();
+            url.set_query((!query.is_empty()).then_some(&query));
+        }
+    }
+    fn update_url(&self) {
+        if self.0.url.borrow().is_some() {
+            self.0.dirty.set(true);
+        }
     }
     pub(crate) fn serialize(&self) -> String {
         url::form_urlencoded::Serializer::new(String::new()).extend_pairs(self.0.pairs.borrow().iter()).finish()

@@ -117,6 +117,7 @@ pub struct UrlData {
 }
 impl UrlData {
     pub(crate) fn origin_url(&self) -> Option<Url> {
+        self.params.flush_url();
         self.params.0.url.borrow().clone()
     }
 }
@@ -225,7 +226,10 @@ impl JsClass for URL {
         def.getter("origin", |s, data| Ok(s.string(&quirks::origin(data.params.0.url.borrow().as_ref().unwrap()))));
         def.accessor(
             "href",
-            |s, data| Ok(s.string(data.params.0.url.borrow().as_ref().unwrap().as_str())),
+            |s, data| {
+                data.params.flush_url();
+                Ok(s.string(data.params.0.url.borrow().as_ref().unwrap().as_str()))
+            },
             |_, data, value| {
                 let value = dom_string(value)?;
                 quirks::set_href(data.params.0.url.borrow_mut().as_mut().unwrap(), &value)
@@ -251,7 +255,10 @@ impl JsClass for URL {
         );
         def.accessor(
             "search",
-            |s, data| Ok(s.string(quirks::search(data.params.0.url.borrow().as_ref().unwrap()))),
+            |s, data| {
+                data.params.flush_url();
+                Ok(s.string(quirks::search(data.params.0.url.borrow().as_ref().unwrap())))
+            },
             |_, data, value| {
                 let value = dom_string(value)?;
                 quirks::set_search(data.params.0.url.borrow_mut().as_mut().unwrap(), &value);
@@ -278,7 +285,10 @@ impl JsClass for URL {
             Ok(unsafe { Value::from_raw(s.ctx(), value.as_raw()) })
         });
         for name in ["toString", "toJSON"] {
-            def.method(name, 0, |s, data, _| Ok(s.string(data.params.0.url.borrow().as_ref().unwrap().as_str())));
+            def.method(name, 0, |s, data, _| {
+                data.params.flush_url();
+                Ok(s.string(data.params.0.url.borrow().as_ref().unwrap().as_str()))
+            });
         }
     }
 }

@@ -154,6 +154,52 @@ pub(crate) struct Mirror {
     /// Showing popovers whose implicit anchor is the `::interest-button` pseudo-element
     /// of `base_source` (which may not exist until `doc.resolve()` constructs it).
     pub(crate) interest_popover_anchors: Vec<(NodeId, NodeId)>,
+    /// Cached tree-order lists of `(generation, nodes_len, interest_button_owners, outside_list_markers)`
+    /// so `elementFromPoint` skips full-DOM DFS when unused.
+    pub(crate) hit_special_nodes: std::cell::RefCell<Option<(u64, usize, Vec<NodeId>, Vec<NodeId>)>>,
+}
+
+impl Mirror {
+    /// Returns cached tree-order lists of `(interest_button_owners, outside_list_markers)` for
+    /// the current layout geometry generation, refreshing in one DFS when stale.
+    pub(crate) fn hit_special_nodes(&self) -> std::cell::Ref<'_, (u64, usize, Vec<NodeId>, Vec<NodeId>)> {
+        let gen = self.doc.root_node().tree().geometry_generation();
+        let len = self.doc.root_node().tree().len();
+        let needs_rebuild = self
+            .hit_special_nodes
+            .borrow()
+            .as_ref()
+            .is_none_or(|(g, l, _, _)| *g != gen || *l != len);
+        if needs_rebuild {
+            let mut interest_buttons = Vec::new();
+            let mut outside_list_markers = Vec::new();
+            let mut stack: Vec<NodeId> = self.doc.try_root_element().map(|r| r.id).into_iter().collect();
+            while let Some(id) = stack.pop() {
+                let Some(node) = self.doc.get_node(id) else { continue };
+                if node.interest_button().is_some() {
+                    interest_buttons.push(id);
+                }
+                if node.element_data().is_some_and(|el| {
+                    el.list_item_data().is_some_and(|item| {
+                        matches!(item.position, blitz_dom::node::ListItemLayoutPosition::Outside(_))
+                    })
+                }) {
+                    outside_list_markers.push(id);
+                }
+                if let Some(after) = node.after() {
+                    stack.push(after);
+                }
+                for &child in node.children.iter().rev() {
+                    stack.push(child);
+                }
+                if let Some(before) = node.before() {
+                    stack.push(before);
+                }
+            }
+            *self.hit_special_nodes.borrow_mut() = Some((gen, len, interest_buttons, outside_list_markers));
+        }
+        std::cell::Ref::map(self.hit_special_nodes.borrow(), |opt| opt.as_ref().expect("populated"))
+    }
 }
 
 /// A bitmap given to an element, and the poster image it replaced (videos).
@@ -376,6 +422,7 @@ impl Mirror {
             scratch: DiffScratch::default(),
             has_system_fonts: true,
             interest_popover_anchors: Vec::new(),
+            hit_special_nodes: std::cell::RefCell::new(None),
         };
         mirror.debug_check_keys();
         Ok(mirror)
@@ -522,6 +569,7 @@ impl Mirror {
             scratch: DiffScratch::default(),
             has_system_fonts: true,
             interest_popover_anchors: Vec::new(),
+            hit_special_nodes: std::cell::RefCell::new(None),
         };
         mirror.debug_check_keys();
         Ok(mirror)
@@ -1077,6 +1125,7 @@ impl Mirror {
         drop(m);
         self.sheets.clone_from(sheets);
         self.tree = (tree.nodes.len() <= 256).then(|| tree.clone());
+        *self.hit_special_nodes.borrow_mut() = None;
         self.debug_check_keys();
         Ok(mutations)
     }
@@ -1193,6 +1242,7 @@ impl Mirror {
             }
         }
         drop(m);
+        *self.hit_special_nodes.borrow_mut() = None;
         self.debug_check_keys();
         Ok(mutations)
     }
@@ -1348,6 +1398,7 @@ impl Mirror {
         // The kept tree no longer describes the document: the next whole
         // tree is diffed in full.
         self.tree = None;
+        *self.hit_special_nodes.borrow_mut() = None;
         self.debug_check_keys();
         Ok(mutations)
     }

@@ -742,6 +742,194 @@ const SCENARIOS = [
     },
   },
   {
+    name: 'hotpath.elementFromPoint.2k',
+    group: 'hotpath',
+    what: '200 document.elementFromPoint(x, y) calls on a 2000-row document',
+    iterations: 30,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=2000`);
+      await evaluate(env.cdp, page.sessionId, `document.getElementById('i0').getBoundingClientRect().height`);
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const hits = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => { let c = 0; for (let k = 0; k < 200; k++) { if (document.elementFromPoint(20 + (k & 3), 20 + (k % 100))) c++; } return c; })()`,
+      );
+      assert(hits === 200, 'elementFromPoint hits');
+    },
+  },
+  {
+    name: 'hotpath.liveRange.insert2k',
+    group: 'hotpath',
+    what: '2000 insertBefore + back-to-front removeChild while an unrelated Range is alive',
+    iterations: 20,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/simple`);
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => { const p = document.createElement('p'); p.textContent = 'range-anchor'; document.body.appendChild(p); const ul = document.createElement('ul'); ul.id = 'range-list'; const s = document.createElement('li'); s.id = 'range-sentinel'; ul.appendChild(s); document.body.appendChild(ul); const r = document.createRange(); r.setStart(p.firstChild, 0); r.setEnd(p.firstChild, 5); window.__liveRange = r; return 1; })()`,
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const n = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => { const ul = document.getElementById('range-list'); const sentinel = document.getElementById('range-sentinel'); for (let k = 0; k < 2000; k++) { const li = document.createElement('li'); li.textContent = '' + k; ul.insertBefore(li, sentinel); } let removed = 0; while (sentinel.previousSibling) { ul.removeChild(sentinel.previousSibling); removed++; } return removed; })()`,
+      );
+      assert(n === 2000, 'liveRange removed count');
+    },
+  },
+  {
+    name: 'hotpath.table.rects500',
+    group: 'hotpath',
+    what: 'tbody + 500 tr getBoundingClientRect() calls after relayout',
+    iterations: 20,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/simple`);
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => { const t = document.createElement('table'); t.id = 'tbl'; const tb = document.createElement('tbody'); tb.id = 'tb'; for (let k = 0; k < 500; k++) { const tr = document.createElement('tr'); const td = document.createElement('td'); td.textContent = 'r' + k; tr.appendChild(td); tb.appendChild(tr); } t.appendChild(tb); document.body.appendChild(t); window.__rows = Array.from(tb.children); return tb.getBoundingClientRect().height; })()`,
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const h = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => { const t = document.getElementById('tbl'); t.style.paddingLeft = '${wrap(i, 2) === 0 ? '1px' : '2px'}'; const tb = document.getElementById('tb'); let sum = tb.getBoundingClientRect().height; const rows = window.__rows; for (let k = 0; k < rows.length; k++) sum += rows[k].getBoundingClientRect().height; return sum; })()`,
+      );
+      assert(h > 0, 'table rect sum');
+    },
+  },
+  {
+    name: 'hotpath.storage.500',
+    group: 'hotpath',
+    what: '500 localStorage setItem + 500 getItem + 500 removeItem calls',
+    iterations: 40,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/simple`);
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const hit = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => { for (let k = 0; k < 500; k++) localStorage.setItem('k' + k, 'v' + k); let hit = 0; for (let k = 0; k < 500; k++) if (localStorage.getItem('k' + k)) hit++; for (let k = 0; k < 500; k++) localStorage.removeItem('k' + k); return hit; })()`,
+      );
+      assert(hit === 500, 'storage hit count');
+    },
+  },
+  {
+    name: 'hotpath.raf.500',
+    group: 'hotpath',
+    what: 'Queue and dispatch 500 requestAnimationFrame callbacks in one frame',
+    iterations: 25,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/simple`);
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const n = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(async () => { let count = 0; await new Promise((resolve) => { for (let k = 0; k < 500; k++) requestAnimationFrame(() => { if (++count === 500) resolve(); }); }); return count; })()`,
+        { awaitPromise: true },
+      );
+      assert(n === 500, 'raf 500 callbacks');
+    },
+  },
+  {
+    name: 'hotpath.url.searchParams500',
+    group: 'hotpath',
+    what: 'Append 500 query params to URL.searchParams then read url.href',
+    iterations: 50,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/simple`);
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const len = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => { const u = new URL('https://example.com/path'); for (let k = 0; k < 500; k++) u.searchParams.append('k' + k, 'v' + k); return u.href.length; })()`,
+      );
+      assert(len > 1000, 'url href length');
+    },
+  },
+  {
+    name: 'hotpath.io.observe500',
+    group: 'hotpath',
+    what: 'IntersectionObserver observe and unobserve 500 elements',
+    iterations: 40,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=1000`);
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => { window.__ioEls = Array.from({ length: 500 }, (_, k) => document.getElementById('i' + k)).filter(Boolean); return window.__ioEls.length; })()`,
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const n = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => { const io = new IntersectionObserver(() => {}); const els = window.__ioEls; for (let k = 0; k < els.length; k++) io.observe(els[k]); for (let k = 0; k < els.length; k++) io.unobserve(els[k]); io.disconnect(); return els.length; })()`,
+      );
+      assert(n === 500, 'io observe count');
+    },
+  },
+  {
+    name: 'hotpath.serialize.2k',
+    group: 'hotpath',
+    what: 'Serialize 2000-row container via innerHTML',
+    iterations: 50,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=2000`);
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const len = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `document.getElementById('list').innerHTML.length`,
+      );
+      assert(len > 50000, 'serialize innerHTML length');
+    },
+  },
+  {
+    name: 'hotpath.cloneNode.2k',
+    group: 'hotpath',
+    what: 'Deep cloneNode(true) on a 2000-row container',
+    iterations: 40,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=2000`);
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const c = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `document.getElementById('list').cloneNode(true).childElementCount`,
+      );
+      assert(c === 2000, 'cloneNode childElementCount');
+    },
+  },
+  {
     name: 'ax.partialTree.2k',
     group: 'accessibility',
     what: 'Accessibility.getPartialAXTree with relatives on an element in a 2000-row document',
