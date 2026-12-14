@@ -3204,7 +3204,7 @@ fn cross_window<'s>(
                 host.document_tree_child_keys(dynamic_target).get(index).copied()
             } else {
                 host.named_child(dynamic_target, &name)
-                    .filter(|&c| host.same_origin_domain(source, c))
+                    .filter(|&c| host.same_origin_domain(dynamic_target, c))
             };
             match child {
                 Some(key) => host.window_value(s, source, key),
