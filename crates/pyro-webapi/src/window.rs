@@ -2464,11 +2464,7 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
         let stack = s.current_stack().ok();
         let bottom_url = stack.as_deref().and_then(bottom_js_stack_url);
         if let Some(u) = bottom_url {
-            if entry_url.as_deref().is_some_and(|e| !e.starts_with("about:"))
-                && !u.is_empty()
-                && !u.starts_with("about:")
-                && entry_url.as_deref() != Some(u)
-            {
+            if !u.is_empty() && !u.starts_with("about:") && entry_url.as_deref() != Some(u) {
                 entry_page = page.clone();
             }
         }

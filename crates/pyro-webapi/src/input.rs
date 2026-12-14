@@ -674,7 +674,17 @@ pub fn blur_before_removal(page: &Rc<PageDom>, node: NodeId, children_only: bool
 /// area, i.e. it landed in an inert or non-rendered subtree. As in Chromium
 /// the element then gets `blur` and `focusout` and the body is active.
 pub(crate) fn schedule_focus_fixup(page: &Rc<PageDom>) {
-    page.pending_focus_fixup.set(true);
+    if page.pending_focus_fixup.replace(true) {
+        return;
+    }
+    let weak = Rc::downgrade(page);
+    page.post_task(Box::new(move || {
+        if let Some(page) = weak.upgrade() {
+            if page.pending_focus_fixup.get() {
+                run_focus_fixup_now(&page);
+            }
+        }
+    }));
     if let Some(hooks) = page.hooks() {
         hooks.request_rendering_frame();
     }
@@ -848,7 +858,7 @@ pub fn run_rendering_focus_fixup(page: &Rc<PageDom>) {
     // empty-map test without any).
     crate::permission_element::observe(page);
     if page.pending_focus_fixup.replace(false) {
-        run_focus_fixup(page);
+        run_focus_fixup_now(page);
     }
     if page.dom.borrow().focused(page.document()).ok().flatten().is_none() {
         return;
