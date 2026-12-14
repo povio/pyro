@@ -2097,6 +2097,13 @@ impl Geometry {
                             r.y1 = r.y0;
                         }
                         let scaled = |r: Rect| Rect::new(r.x0 / scale, r.y0 / scale, r.x1 / scale, r.y1 / scale);
+                        let ancestor = match &item {
+                            parley::PositionedLayoutItem::InlineBox(b) if !b.kind.is_span_edge() && !phantom => {
+                                let (top, bottom) = line.span_box_area(b.style_index);
+                                Rect::new(r.x0, top as f64, r.x1, bottom as f64)
+                            }
+                            _ => r,
+                        };
                         let slot = items.len() as u32;
                         // The element the fragment starts in and its ancestors below the root.
                         let mut cur = start;
@@ -2108,7 +2115,7 @@ impl Geometry {
                             start,
                             origin: inline_item_origin(doc, root_id, start, text, t, origin),
                             line: index,
-                            rect: scaled(r),
+                            rect: scaled(ancestor),
                             own_rect: scaled(span_edge_box(doc, &item, r, scale)),
                         });
                     }
@@ -2184,6 +2191,14 @@ impl Geometry {
                     let origin = inline_item_origin(doc, root_id, start, text, t, origin);
                     if start == Some(id) {
                         r = span_edge_box(doc, &item, r, scale);
+                    } else if !phantom {
+                        if let parley::PositionedLayoutItem::InlineBox(b) = &item {
+                            if !b.kind.is_span_edge() {
+                                let (top, bottom) = line.span_box_area(b.style_index);
+                                r.y0 = top as f64;
+                                r.y1 = bottom as f64;
+                            }
+                        }
                     }
                     f(origin, first_line + index, Rect::new(r.x0 / scale, r.y0 / scale, r.x1 / scale, r.y1 / scale));
                 }
