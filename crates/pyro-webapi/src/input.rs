@@ -1452,6 +1452,13 @@ fn dispatch_click(page: &Rc<PageDom>, target: NodeId, ev: &EventData, handled: b
     let outer = TRUSTED_ACTIVATION.with(|flag| flag.replace(trusted));
     // Soft Navigations: what a followed link or a submitted form starts descends from the click.
     let interaction = if trusted && crate::perf::softnav::ENABLED { crate::perf::softnav::activation_begin(page, ev) } else { None };
+    {
+        let mut state = ev.state.borrow_mut();
+        state.target = None;
+        state.related_target = None;
+    }
+    ev.fields.borrow_mut().related_target = None;
+    ev.refresh_wrappers();
     match el {
         Some(el) if !link_from_start => {
             if !run_activation_behavior(page, el, legacy, target, ev, &rest) {
