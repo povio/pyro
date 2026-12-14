@@ -617,7 +617,7 @@ pub mod ${property.ident} {
         ) -> Result<(), ParseError> {
             #[allow(unused_imports)]
             use crate::properties::{NonCustomPropertyId, LonghandId};
-            % if not shorthand.kind and ("IS_LEGACY_SHORTHAND" not in shorthand.flags or len(shorthand.sub_properties) > 1):
+            % if not shorthand.kind and "IS_LEGACY_SHORTHAND" not in shorthand.flags:
             use crate::properties::shorthands::${shorthand.ident}::parse_value;
             % endif
             input.parse_entirely(|input| parse_value(context, input)).map(|longhands| {
@@ -658,7 +658,7 @@ pub mod ${property.ident} {
         % if shorthand.kind in ("single_border", "mirrored_border", "gap_rule"):
         ${self.single_border_shorthand(shorthand)}
         % endif
-        % if "IS_LEGACY_SHORTHAND" in shorthand.flags and len(shorthand.sub_properties) == 1:
+        % if "IS_LEGACY_SHORTHAND" in shorthand.flags:
         ${self.legacy_shorthand(shorthand)}
         % endif
     }

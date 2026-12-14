@@ -855,9 +855,8 @@ spec = "https://compat.spec.whatwg.org/#the-webkit-text-stroke"
 derive_serialize = true
 
 [-webkit-line-clamp]
-flags = "IS_LEGACY_SHORTHAND"
-servo_pref = "layout.css.line-clamp.enabled"
-sub_properties = ["line-clamp", "continue", "block-ellipsis", "max-lines"]
+flags = "IS_LEGACY_SHORTHAND ALLOWS_DISABLED_SUBPROPERTIES"
+sub_properties = ["line-clamp"]
 spec = "https://drafts.csswg.org/css-overflow-4/#webkit-line-clamp"
 
 [-moz-appearance]

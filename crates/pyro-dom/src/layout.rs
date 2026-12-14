@@ -1101,14 +1101,14 @@ impl Layout {
 
     /// pyro: whether the document's sheets declare a web font (`@font-face`).
     pub fn declares_web_fonts(&self, dom: &Dom) -> bool {
-        const FONT_FACE: &str = "@font-face";
+        let may_declare = |t: &str| t.contains("@font-face") || t.contains("@import");
         // Loaded sheets (`<link>`, `@import`ed texts), then `<style>` elements by their text.
-        if self.style.sheet_owners().into_iter().any(|owner| self.style.sheet_text(dom, owner).is_some_and(|t| t.contains(FONT_FACE))) {
+        if self.style.sheet_owners().into_iter().any(|owner| self.style.sheet_text(dom, owner).is_some_and(may_declare)) {
             return true;
         }
         let in_style = |id: NodeId| {
             dom.element(id).is_ok_and(|e| e.is_html() && &*e.name.local == "style")
-                && dom.child_text_content(id).contains(FONT_FACE)
+                && may_declare(&dom.child_text_content(id))
         };
         // pyro: a shadow tree's `<style>` inserted in this task has no registered sheet yet and
         // is not among the document's descendants; its `@font-face` is declared all the same
