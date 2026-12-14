@@ -3783,7 +3783,7 @@ struct Names<'a> {
     /// ASCII whitespace is white space (a no-break space belongs to the name), whitespace-only text between
     /// inline elements is kept, and the native sources Chromium has beyond Playwright's apply.
     chrome: bool,
-    aria_owns: std::cell::OnceCell<(HashMap<NodeId, Vec<NodeId>, std::hash::BuildHasherDefault<FxHasher>>, FxHashSet<NodeId>)>,
+    aria_owns: &'a AriaOwnsCache,
 }
 
 impl Names<'_> {
@@ -4357,6 +4357,11 @@ fn apply_text_transform(text: &str, transform: &str) -> String {
 /// the names).
 pub(super) type PseudoContent = std::cell::OnceCell<bool>;
 
+/// Shared document-wide `aria-owns` index (`owner -> children`, `relocated` set) cached
+/// across multiple accessible name computations on one immutable DOM state.
+pub(super) type AriaOwnsCache =
+    std::cell::OnceCell<(HashMap<NodeId, Vec<NodeId>, std::hash::BuildHasherDefault<FxHasher>>, FxHashSet<NodeId>)>;
+
 /// The accessible name of an element, whitespace-normalized.
 pub(super) fn accessible_name(dom: &Dom, layout: &Layout, doc: NodeId, id: NodeId) -> String {
     accessible_name_in(dom, layout, doc, id, &PseudoContent::new())
@@ -4371,21 +4376,21 @@ pub(super) fn accessible_name_in(
     id: NodeId,
     pseudo_content: &PseudoContent,
 ) -> String {
-    name_in(dom, layout, doc, id, pseudo_content, false)
+    name_in(dom, layout, doc, id, pseudo_content, &AriaOwnsCache::new(), false)
 }
 
 /// [`accessible_name_in`] as Chromium's accessibility tree names the element (`Accessibility.getPartialAXTree`,
 /// WebDriver's computed label): the name keeps no-break spaces (only ASCII white space collapses) and the
-/// native sources Chromium has beyond Playwright's apply. Playwright's own locators and `aria_snapshot` keep
-/// [`accessible_name_in`].
-pub(super) fn ax_name_in(
+/// native sources Chromium has beyond Playwright's apply, sharing `aria_owns` across an entire AX tree build.
+pub(super) fn ax_name_with_owns(
     dom: &Dom,
     layout: &Layout,
     doc: NodeId,
     id: NodeId,
     pseudo_content: &PseudoContent,
+    aria_owns: &AriaOwnsCache,
 ) -> String {
-    name_in(dom, layout, doc, id, pseudo_content, true)
+    name_in(dom, layout, doc, id, pseudo_content, aria_owns, true)
 }
 
 fn name_prohibited(role: Option<&str>, chrome: bool) -> bool {
@@ -4443,13 +4448,14 @@ fn name_in(
     doc: NodeId,
     id: NodeId,
     pseudo_content: &PseudoContent,
+    aria_owns: &AriaOwnsCache,
     chrome: bool,
 ) -> String {
     let role = role_of_str(dom, id);
     if name_prohibited(role, chrome) {
         return String::new();
     }
-    let names = Names { dom, layout, doc, visited: RefCell::new(FxHashSet::default()), pseudo_content, chrome, aria_owns: std::cell::OnceCell::new() };
+    let names = Names { dom, layout, doc, visited: RefCell::new(FxHashSet::default()), pseudo_content, chrome, aria_owns };
     names.name_for(id, role, false)
 }
 
@@ -5974,6 +5980,7 @@ impl Locator {
             let has_labels = std::cell::OnceCell::new();
             let mut layout_cell: Option<std::cell::Ref<'_, Layout>> = None;
             let pseudo_content = PseudoContent::new();
+            let aria_owns = AriaOwnsCache::new();
             let mut visited_set = FxHashSet::default();
             let mut hidden_memo: FxHashMap<NodeId, bool> = FxHashMap::default();
             for el in candidates {
@@ -6030,7 +6037,7 @@ impl Locator {
                             visited: RefCell::new(visited_set),
                             pseudo_content: &pseudo_content,
                             chrome: false,
-                            aria_owns: std::cell::OnceCell::new(),
+                            aria_owns: &aria_owns,
                         };
                         let got = names.name_for(el, Some(&role), !self.include_hidden);
                         visited_set = names.visited.into_inner();

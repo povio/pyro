@@ -162,6 +162,7 @@ pub fn install_with(fetchers: FetcherFactory) {
             base_url: RefCell::new(BaseUrl::new(BLANK)),
             snapshot_base: RefCell::new(Default::default()),
             snapshot_quirks: Default::default(),
+            snapshot_adopted_version: Default::default(),
             fetcher: RefCell::new(fetchers(None)),
             loader: RefCell::new(None),
             fetchers: fetchers.clone(),
@@ -249,6 +250,8 @@ pub struct BlitzGeometry {
     /// carries neither, so a changed mode (`document.open()` then a written doctype) takes a whole
     /// snapshot, which rebuilds the renderer's document in that mode.
     snapshot_quirks: std::cell::Cell<(bool, bool)>,
+    /// `StyleEngine::adopted_version` at the last whole snapshot.
+    snapshot_adopted_version: std::cell::Cell<u64>,
     /// Loads the document's sub-resources: made by `fetchers` from `loader`.
     fetcher: RefCell<Arc<dyn Fetcher>>,
     /// The document's network (`None` until the embedder gives it one).
@@ -466,6 +469,7 @@ impl BlitzGeometry {
         let limited_quirks_mode = dom.is_limited_quirks_mode(style.document());
         *self.snapshot_base.borrow_mut() = (base.text.clone(), location.to_owned());
         self.snapshot_quirks.set((quirks_mode, limited_quirks_mode));
+        self.snapshot_adopted_version.set(style.adopted_version());
         let v = style.viewport();
         let snap = Snapshot {
             raster_budget: dom.document_data(style.document()).ok()?.raster_budget.clone(),
@@ -549,6 +553,7 @@ impl BlitzGeometry {
         let limited_quirks_mode = dom.is_limited_quirks_mode(style.document());
         *self.snapshot_base.borrow_mut() = (base.text.clone(), location.to_owned());
         self.snapshot_quirks.set((quirks_mode, limited_quirks_mode));
+        self.snapshot_adopted_version.set(style.adopted_version());
         let sheets = RefCell::new(HashMap::new());
         let tree = {
             let (style_text, stylesheet_href) = Self::render_opts(dom, style, base.parsed.as_ref(), Some(&sheets));
@@ -751,13 +756,14 @@ impl BlitzGeometry {
                 && self.snapshot_quirks.get()
                     == (dom.is_quirks_mode(style.document()), dom.is_limited_quirks_mode(style.document()));
             let same_media = vp.5 == viewport.5 && vp.6 == viewport.6 && vp.7 == viewport.7;
-            if let (Some(restyled), true) = (restyled, same_media && same_base) {
+            let same_adopted = self.snapshot_adopted_version.get() == style.adopted_version();
+            if let (Some(restyled), true) = (restyled, same_media && same_base && same_adopted) {
                 let profiling = pyro_render::profiling::on();
                 let no_dom_changes = version == now.0 && restyled.is_empty();
                 // Zero-copy fast path for in-place text edits and plain-element attribute
                 // mutations: reads `&str` / `&[Attr]` straight from `Dom` without building
                 // `RenderDelta` / `DeltaOp` or cloning strings.
-                if !no_dom_changes && restyled.is_empty() && !style.has_adopted() {
+                if !no_dom_changes && restyled.is_empty() {
                     let t = profiling.then(Instant::now);
                     let fast = dom.fast_dom_changes(style.document(), version);
                     if let Some(t) = t {
@@ -2318,6 +2324,7 @@ mod tests {
             base_url: RefCell::new(super::BaseUrl::new(super::BLANK)),
             snapshot_base: RefCell::new(Default::default()),
             snapshot_quirks: Default::default(),
+            snapshot_adopted_version: Default::default(),
             fetcher: RefCell::new(std::sync::Arc::new(NoFetch)),
             loader: RefCell::new(None),
             fetchers: Rc::new(|_| std::sync::Arc::new(NoFetch)),

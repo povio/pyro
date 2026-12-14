@@ -15,6 +15,8 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { availableParallelism, tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
+import { Pyro } from '../index.js';
+import { playwrightServeEnv } from './browser.js';
 import type { FilePlan, ResolvedProject, RunPlan } from './config.js';
 
 type Args = {
@@ -429,6 +431,8 @@ export async function main(argv: string[]): Promise<number> {
       ...(args.grepInvert ? { PYRO_GREP_INVERT: args.grepInvert } : {}),
       ...(listing ? { PYRO_LIST: '1' } : {}),
       ...(args.update ? { PYRO_UPDATE_SNAPSHOTS: args.updateMode ?? 'changed' } : {}),
+      ...(!listing && sharedWs ? { PYRO_WS: sharedWs } : {}),
+      ...(!listing && !process.env.PYRO_BYTECODE_CACHE ? { PYRO_BYTECODE_CACHE: bytecodeCacheDir } : {}),
     });
     return new Promise((done) => {
       const child = spawn(process.execPath, ['test', '--preload', preload, ...p.order, '--timeout', '2147483647'], {
@@ -481,8 +485,13 @@ export async function main(argv: string[]): Promise<number> {
     );
   };
 
+  let sharedServer: Pyro | undefined;
+  let sharedWs: string | undefined;
+  const bytecodeCacheDir = process.env.PYRO_BYTECODE_CACHE ?? join(dir, 'bytecode-cache');
   let teardowns: (() => Promise<unknown>)[] = [];
   const end = async (code: number) => {
+    sharedServer?.close();
+    sharedServer = undefined;
     for (const t of teardowns.splice(0)) await t();
     stopWebServers();
     rmSync(dir, { recursive: true, force: true });
@@ -541,6 +550,29 @@ export async function main(argv: string[]): Promise<number> {
   }
 
   await startWebServers(l);
+  const pyroConfigs = runProjects.map((p) => ((p.use?.pyro ?? {}) as { wsEndpoint?: string; bin?: string; args?: string[] }));
+  const canShareServer =
+    !process.env.PYRO_WS &&
+    (workers > 1 || rounds(entries).length > 1 || phases.length > 1) &&
+    pyroConfigs.every((c) => !c.wsEndpoint) &&
+    new Set(pyroConfigs.map((c) => JSON.stringify([c.bin ?? null, c.args ?? null]))).size === 1;
+  if (canShareServer && pyroConfigs.length > 0) {
+    const first = pyroConfigs[0];
+    const baseArgs = first.args ?? [];
+    const maxConns = baseArgs.includes('--cdp-max-connections') ? [] : ['--cdp-max-connections', String(Math.max(64, workers * 4 + 8))];
+    const cacheArgs = baseArgs.includes('--bytecode-cache') ? [] : ['--bytecode-cache', bytecodeCacheDir];
+    try {
+      sharedServer = await Pyro.launch({
+        bin: first.bin,
+        args: [...baseArgs, ...maxConns, ...cacheArgs],
+        env: playwrightServeEnv(),
+        stderr: 'ignore',
+      });
+      sharedWs = sharedServer.wsEndpoint;
+    } catch {
+      // Workers will launch (or report a missing binary) only if tests use a browser.
+    }
+  }
   const full = fullConfig(l, {
     workers,
     shard,

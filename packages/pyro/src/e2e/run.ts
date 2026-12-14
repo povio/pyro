@@ -318,7 +318,10 @@ export class Executor {
     const lp = await Pyro.launch({
       bin,
       args: [...(fork ? ['--fork'] : []), ...connections, ...extra],
-      env: { PYRO_NAVIGATION_RATE_LIMIT: process.env.PYRO_NAVIGATION_RATE_LIMIT ?? 'off' },
+      env: {
+        PYRO_NAVIGATION_RATE_LIMIT: process.env.PYRO_NAVIGATION_RATE_LIMIT ?? 'off',
+        ...(fork ? { PYRO_FORK_SPARES: process.env.PYRO_FORK_SPARES ?? String(Math.min(this.o.concurrency, 8)) } : {}),
+      },
     });
     if (this.aborted) {
       lp.close();
