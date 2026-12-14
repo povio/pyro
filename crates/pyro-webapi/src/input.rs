@@ -618,9 +618,15 @@ pub fn blur_before_removal(page: &Rc<PageDom>, node: NodeId, children_only: bool
     let (focused, start_range, focused_tabindex) = {
         let mut dom = page.dom.borrow_mut();
         let Some(f) = dom.focused(page.document()).ok().flatten() else { return };
+        let in_own_shadow = children_only
+            && dom
+                .shadow_root(node)
+                .ok()
+                .flatten()
+                .is_some_and(|sr| dom.shadow_including_contains(sr, f));
         let inside = dom.is_connected(node).unwrap_or(false)
             && dom.shadow_including_contains(node, f)
-            && !(children_only && f == node);
+            && !(children_only && (f == node || in_own_shadow));
         if !inside {
             return;
         }
