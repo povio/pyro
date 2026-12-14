@@ -4569,6 +4569,7 @@ animation_type = "none"
 affects = "layout"
 type = "TextOrientation"
 initial = "computed::TextOrientation::Mixed"
+aliases = ["-webkit-text-orientation"]
 
 # pyro: for Servo too (blitz-dom and blitz-paint show an image turned back under `none`).
 [image-orientation]
