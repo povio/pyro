@@ -335,6 +335,7 @@ fn location_object<'s>(s: &Scope<'s>, w: &WindowData) -> JsResult<Object<'s>> {
         })?;
         let res = install.call(None, &[location.value(), check_origin.value(), deny.value()])?;
         if let Some(proxy) = res.as_object() {
+            s.refuse_private_elements(proxy);
             s.set_hidden(location, PROXY_SLOT, proxy.value())?;
             return Ok(proxy);
         }

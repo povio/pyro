@@ -7,7 +7,8 @@ mod jpeg_source;
 mod jxl;
 pub use jpeg_source::jpeg_source;
 pub use jxl::{
-    JxlTrack, decode_jxl_frame, is_avif, is_imageio_format, is_jxl, jxl_dimensions, jxl_geometry, jxl_track,
+    JxlTrack, avif_supported, avif_track, decode_avif_frame, decode_jxl_frame, is_avif, is_imageio_format, is_jxl,
+    jxl_dimensions, jxl_geometry, jxl_track,
 };
 pub use icc::to_srgb as apply_icc_to_srgb;
 mod webp;

@@ -2771,7 +2771,7 @@ fn build_inline_layout_with(
                                 node.parent,
                                 node_id,
                                 &element_data.name.local,
-                                style.map(|v| &***v),
+                                None,
                             ))
                             || annotations.is_ruby_annotation(&element_data.name.local, style.map(|v| &***v))
                         {

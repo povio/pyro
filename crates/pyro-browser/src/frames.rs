@@ -1476,6 +1476,7 @@ impl FrameHost {
                 pending_loader: None,
                 pending_frame_attributes: 0,
                 lazy_navigation: false,
+                unblocked_parent_load: false,
                 pending_cancel: None,
                 pending_script: None,
                 pending_planned: None,

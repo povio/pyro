@@ -13416,7 +13416,7 @@ new file mode 100644
 +                p.strip.x += layout.location.x;
 +                p.strip.y += layout.location.y;
 +            }
-+            if parent != container.id
++            if (parent != container.id || !current.is_out_of_flow())
 +                && let Some(columns) = self.nodes[parent].column_fragments()
 +            {
 +                let mut next = Vec::new();
@@ -13468,7 +13468,7 @@ new file mode 100644
 +                if !next.is_empty() {
 +                    pieces = next;
 +                }
-+            } else if parent != container.id
++            } else if (parent != container.id || !current.is_out_of_flow())
 +                && let Some((columns, rtl)) = self.nodes[parent].vertical_column_fragments()
 +            {
 +                let parent_w = self.anchor_physical_size(&self.nodes[parent]).width;
@@ -26470,7 +26470,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +                                node.parent,
 +                                node_id,
 +                                &element_data.name.local,
-+                                style.map(|v| &***v),
++                                None,
 +                            ))
 +                            || annotations.is_ruby_annotation(&element_data.name.local, style.map(|v| &***v))
 +                        {
@@ -55499,9 +55499,9 @@ diff --git a/packages/blitz-dom/src/layout/paint_tree.rs b/packages/blitz-dom/sr
 +            parent.primary_styles().is_some_and(|parent_style| {
 +                matches!(parent_style.clone_display().inside(), DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes)
 +            })
-+        })
-+    }
-+
+         })
+     }
+ 
 +    /// pyro: whether this `<fieldset>` paints in its painter's phases (its own box with block
 +    /// backgrounds, its legend and content with inline content after ancestor floats) when it
 +    /// is no layer root, stacking context, inline-level box, or flex/grid item.
@@ -55581,9 +55581,9 @@ diff --git a/packages/blitz-dom/src/layout/paint_tree.rs b/packages/blitz-dom/sr
 +            parent.primary_styles().is_some_and(|parent_style| {
 +                matches!(parent_style.clone_display().inside(), DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes)
 +            })
-         })
-     }
- 
++        })
++    }
++
 +    /// pyro: whether this box is a block-level flex or grid container that paints in the phases of
 +    /// an ancestor: its own box with the block backgrounds (CSS 2.1 Appendix E step 4) and its items,
 +    /// which paint as inline blocks do (css-flexbox-1 § 4.4, css-grid-1 § 9.4), whole with the inline
@@ -55773,7 +55773,7 @@ diff --git a/packages/blitz-dom/src/layout/paint_tree.rs b/packages/blitz-dom/sr
  #[inline(always)]
  fn position_to_order(pos: Position) -> i32 {
      match pos {
-@@ -539,3 +2018,182 @@
+@@ -539,3 +2018,191 @@
          )
      }
  }
@@ -55931,6 +55931,15 @@ diff --git a/packages/blitz-dom/src/layout/paint_tree.rs b/packages/blitz-dom/sr
 +    pub(crate) fn renders_in_top_layer(&self, id: NodeId) -> bool {
 +        self.nodes.get(id).and_then(|n| n.primary_styles()).is_none_or(|style| {
 +            style.get_box().overlay == style::values::computed::TopLayer::Auto
++        })
++    }
++
++    /// pyro: whether `id` is kept in the top layer only for its `overlay` exit transition.
++    pub fn is_leaving_top_layer_overlay(&self, id: NodeId) -> bool {
++        self.nodes.get(id).is_some_and(|n| {
++            let s = n.element_state();
++            s.contains(style_dom::ElementState::TOPMOST_MODAL)
++                && !s.intersects(style_dom::ElementState::MODAL | style_dom::ElementState::POPOVER_OPEN)
 +        })
 +    }
 +
@@ -90573,7 +90582,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
  
          // Re-resolve the hover node from the pointer position against the fresh
          // layout. This must run *after* the damage/dirty flags are cleared
-@@ -143,326 +459,4489 @@
+@@ -143,326 +459,4485 @@
  
          let mut subdoc_is_animating = false;
          for &node_id in &self.sub_document_nodes {
@@ -92351,16 +92360,12 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +                    }
 +                }
 +                if let Some(padding) = scroll_padding {
-+                    let has_transform = self.nodes[child_id].transform().is_some()
-+                        || self.nodes[child_id].plane_3d().is_some_and(|p| p.places_by_local || p.crosses_viewer);
-+                    if !has_transform {
-+                        let padded = self.padded_inflow_box(child_id, children, padding, scale);
-+                        // (A child empty in both axes adds nothing, before it is mapped into a column.)
-+                        if padded != Rect::ZERO {
-+                            let padded = if in_columns { self.nodes[node_id].column_fragments().unwrap().map_child_rect(Some(child_id), padded, scale) } else { padded };
-+                            if !is_wholly_unreachable(padded) {
-+                                overflow = unite_overflow(overflow, padded.union(scrollport));
-+                            }
++                    let padded = self.padded_inflow_box(child_id, children, padding, scale);
++                    // (A child empty in both axes adds nothing, before it is mapped into a column.)
++                    if padded != Rect::ZERO {
++                        let padded = if in_columns { self.nodes[node_id].column_fragments().unwrap().map_child_rect(Some(child_id), padded, scale) } else { padded };
++                        if !is_wholly_unreachable(padded) {
++                            overflow = unite_overflow(overflow, padded.union(scrollport));
 +                        }
 +                    }
 +                } else if is_self_padded && !in_columns && !in_vertical_columns && float_clip_bottom.is_none() {
@@ -108804,7 +108809,7 @@ diff --git a/packages/blitz-dom/src/view_transition.rs b/packages/blitz-dom/src/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/view_transition.rs
-@@ -0,0 +1,1269 @@
+@@ -0,0 +1,1271 @@
 +use crate::{BaseDocument, ElementData, NodeData, NodeId};
 +use markup5ever::{QualName, local_name, ns};
 +use style::context::CascadeInputs;
@@ -109374,7 +109379,9 @@ new file mode 100644
 +            let mut cur = Some(item.id);
 +            while let Some(nid) = cur {
 +                let Some(node) = self.nodes.get(nid) else { break };
-+                if node.primary_styles().is_some_and(|s| s.get_box().display.is_none()) {
++                if node.primary_styles().is_some_and(|s| s.get_box().display.is_none())
++                    && !(nid == item.id && !item.samples.is_empty())
++                {
 +                    hidden = true;
 +                    break;
 +                }

@@ -1015,7 +1015,9 @@ fn elevate_indent_groups(dom: &Dom, groups: &mut Vec<(NodeId, Vec<NodeId>)>) {
         for (owner, nodes) in groups.iter_mut() {
             let Some(&first) = nodes.first() else { continue };
             let Some(parent) = dom.parent_element(first).ok().flatten() else { continue };
-            if parent == *owner || !is_indent(dom, parent) || editing::editing_host(dom, parent) != Some(*owner) {
+            let list_elevate = list(dom, parent)
+                && (nodes.len() > 1 || dom.parent_element(parent).ok().flatten().is_some_and(|gp| list(dom, gp)));
+            if parent == *owner || (!is_indent(dom, parent) && !list_elevate) || editing::editing_host(dom, parent) != Some(*owner) {
                 continue;
             }
             if nodes.iter().all(|&n| dom.parent(n).ok().flatten() == Some(parent))

@@ -758,21 +758,30 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         )) * root.transform().as_deref().copied().unwrap_or_default());
         for &id in &self.top_layer {
             let node = &tree[id];
-            // An element whose ancestor is not rendered (`display: none`, or
-            // unstyled) has no backdrop either; its own `display: none` does
-            // not suppress its `::backdrop` (e.g. a popover kept in the top
-            // layer by an `overlay` transition without transitioning `display`).
-            if node.primary_styles().is_none() || node.parent.is_some_and(|p| !self.rendered(p)) {
-                continue;
+            // An element not rendered (its own or an ancestor's `display:
+            // none`, or inside a replaced / table-column ancestor that builds
+            // no child boxes) has no backdrop either, except when kept in the
+            // top layer for a discrete `overlay` transition without a `display`
+            // transition (leaving via `TOPMOST_MODAL` while no longer `:modal`
+            // or `:popover-open`).
+            let leaving_overlay = self.dom.is_leaving_top_layer_overlay(id);
+            if leaving_overlay
+                && node.primary_styles().is_some()
+                && node.parent.is_none_or(|p| self.rendered(p))
+            {
+                self.paint_backdrop(scene, id);
             }
-            self.paint_backdrop(scene, id);
             if matches!(node.taffy_display(), taffy::Display::None)
+                || node.primary_styles().is_none()
                 || !self.rendered(id)
                 || (id != root_id
                     && node.layout_parent.get().is_none()
                     && node.oof_containing_block().is_none())
             {
                 continue;
+            }
+            if !leaving_overlay {
+                self.paint_backdrop(scene, id);
             }
             // The root element paints where the document pass would have
             // put it (`render_element` applies its own location, transform

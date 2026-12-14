@@ -699,6 +699,9 @@ pub struct DocumentState {
     /// Current/pending navigation was deferred as `loading="lazy"`, so it does
     /// not delay the parent document's `load` event.
     pub(crate) lazy_navigation: bool,
+    /// A superseded initial child navigation unblocked the parent's `load` event
+    /// while a replacement navigation is still pending in the child.
+    pub(crate) unblocked_parent_load: bool,
     pub(crate) pending_cancel: Option<ResourceCancellation>,
     /// The loader and URL of `pending_loader` when the frame's scripts
     /// started it, which `document.open()` stops (HTML "stop loading").
@@ -1892,6 +1895,11 @@ impl Browser {
             let key = key.to_owned();
             let _ = part_handle.post(move |browser: &mut Browser| browser.clear_origin_storage(id, &key));
         })));
+        let exec_handle = self.loop_handle();
+        client.set_clear_execution_contexts_sink(Some(std::sync::Arc::new(move |origin: &str| {
+            let origin = origin.to_owned();
+            let _ = exec_handle.post(move |browser: &mut Browser| browser.reload_origin_contexts(id, &origin));
+        })));
         client.set_dbsc_keys(Some(pyro_webapi::dbsc_keys()));
         let dbsc_handle = self.loop_handle();
         client.set_dbsc_observer_sink(Some(std::sync::Arc::new(move |session| {
@@ -2383,6 +2391,7 @@ impl Browser {
                 pending_loader: None,
                 pending_frame_attributes: 0,
                 lazy_navigation: false,
+                unblocked_parent_load: false,
                 pending_cancel: None,
                 pending_script: None,
                 pending_planned: None,
@@ -3242,6 +3251,21 @@ impl Browser {
         }
         let loader_id = LoaderId(format!("{:032X}", self.next()));
         // Invalidate the previous fetch even for blank or failed navigation.
+        if page.child.is_some()
+            && self.doc(page).is_some_and(|d| d.nav.is_initial_blank() && d.pending_loader.is_some())
+        {
+            if let Some(mut d) = self.doc_mut(page) {
+                d.unblocked_parent_load = true;
+            }
+            if let Some(parent) = self
+                .page(page.page)
+                .and_then(|p| p.frames.frame(page))
+                .and_then(|f| f.parent)
+                .and_then(|id| self.page(page.page).and_then(|p| p.frames.key(&id)))
+            {
+                self.scheduler().post(pyro_runtime::TaskSource::Navigation, move |b| b.maybe_fire_load(parent));
+            }
+        }
         self.cancel_pending_document(page);
         if page.child.is_none()
             && opts.url.starts_with("data:")

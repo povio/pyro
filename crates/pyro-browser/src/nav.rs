@@ -2028,7 +2028,7 @@ impl PageNav {
         });
     }
 
-    fn navigate(&self, url: String, history: HistoryHandling) {
+    pub(crate) fn navigate(&self, url: String, history: HistoryHandling) {
         self.navigate_from(url, history, NavSource::default());
     }
 

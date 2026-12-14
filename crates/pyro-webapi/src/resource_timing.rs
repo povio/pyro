@@ -766,6 +766,11 @@ impl PageDom {
     /// Adds the entries of the fetches that ended on the I/O thread and are
     /// not in the timeline yet. Reads of the timeline call it first.
     pub fn add_finished_fetches(self: &Rc<Self>) {
+        // Defer draining until the document's time-origin clock is installed
+        // (e.g. Early Hints preloads finishing between commit and Window creation).
+        if !self.is_disposed() && self.clock_for_entries().is_none() {
+            return;
+        }
         let reports = {
             let mut inbox = self.resource_timings.inbox.lock().unwrap_or_else(|e| e.into_inner());
             if inbox.is_empty() {

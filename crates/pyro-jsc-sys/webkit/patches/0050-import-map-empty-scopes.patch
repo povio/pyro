@@ -1,0 +1,16 @@
+Pyro patch 0050: re-sort m_scopesVector after merging import maps so deeper scopes always match first.
+
+diff --git a/Source/JavaScriptCore/runtime/ImportMap.cpp b/Source/JavaScriptCore/runtime/ImportMap.cpp
+index ad77559d..556ed836 100644
+--- a/Source/JavaScriptCore/runtime/ImportMap.cpp
++++ b/Source/JavaScriptCore/runtime/ImportMap.cpp
+@@ -371,6 +371,9 @@ void ImportMap::mergeExistingAndNewImportMaps(Ref<ImportMap>&& newImportMap, con
+             m_scopesVector.append(scope.key);
+         }
+     }
++    std::ranges::sort(m_scopesVector, [](const auto& a, const auto& b) {
++        return codePointCompareLessThan(b.string(), a.string());
++    });
+ 
+     // 4. For each url → integrity of newImportMap's integrity:
+     for (auto& url : newImportMapIntegrity.keys()) {

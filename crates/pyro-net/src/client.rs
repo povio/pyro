@@ -476,6 +476,8 @@ struct Shared {
     clear_cookies: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
     /// Where cross-site partitioned `Clear-Site-Data: "storage"` goes (`origin^top-level-site`).
     clear_storage_partition: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+    /// Where `Clear-Site-Data: "executionContexts"` goes (called on the network thread with the serialized origin).
+    clear_execution_contexts: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
     /// Device Bound Session Credentials: this context's sessions and the key maker.
     dbsc: Mutex<crate::dbsc::State>,
     /// Whether `dbsc` holds a session: until then no request looks at it.
@@ -1050,6 +1052,7 @@ impl NetClient {
             clear_storage: Mutex::default(),
             clear_cookies: Mutex::default(),
             clear_storage_partition: Mutex::default(),
+            clear_execution_contexts: Mutex::default(),
             dbsc: Mutex::default(),
             dbsc_active: std::sync::atomic::AtomicBool::new(false),
             dbsc_observer: Mutex::default(),
@@ -1237,6 +1240,10 @@ impl NetClient {
     /// Where cross-site partitioned `Clear-Site-Data: "storage"` goes (`origin^top-level-site`).
     pub fn set_clear_storage_partition_sink(&self, sink: Option<Arc<dyn Fn(&str) + Send + Sync>>) {
         *self.inner.shared.clear_storage_partition.lock().unwrap() = sink;
+    }
+    /// Where the origin (serialized) of a response with `Clear-Site-Data: "executionContexts"` goes.
+    pub fn set_clear_execution_contexts_sink(&self, sink: Option<Arc<dyn Fn(&str) + Send + Sync>>) {
+        *self.inner.shared.clear_execution_contexts.lock().unwrap() = sink;
     }
     /// Where the key pairs of Device Bound Session Credentials come from; `None` (the default):
     /// `Secure-Session-Registration` is ignored.
@@ -4331,7 +4338,7 @@ impl Io {
             // clear-site-data/no-cors-fetch-window): so it removes the cookies partitioned under its top-level
             // site, and no storage at all (web storage here is not partitioned, so there is nothing of the
             // partition to clear without taking the first party's).
-            if (clear.cookies || clear.storage)
+            if (clear.cookies || clear.storage || clear.execution_contexts)
                 && !req.cross_site_prefetch
                 && !req.headers.contains_key(SEC_PURPOSE)
                 && crate::cookies::is_trustworthy(&url)
@@ -4375,6 +4382,12 @@ impl Io {
                         if let Some(sink) = sink {
                             sink(&format!("{origin}^{top}"));
                         }
+                    }
+                }
+                if clear.execution_contexts && req.defaults.ephemeral_cookies.is_none() {
+                    let sink = self.shared.clear_execution_contexts.lock().unwrap().clone();
+                    if let Some(sink) = sink {
+                        sink(&url.origin().ascii_serialization());
                     }
                 }
             }

@@ -4930,6 +4930,7 @@ impl Browser {
         let Some(frame_id) = self.doc(page).map(|p| p.main_frame.id.clone()) else { return };
         pyro_webapi::fail_client_navigate(&frame_id.0);
         // The activation this navigation carried dies with it: no later commit may take it.
+        let mut superseded = false;
         if let Some(mut state) = self.doc_mut(page) {
             if state.pending_loader.as_ref() == Some(&loader_id) {
                 state.pending_loader = None;
@@ -4937,6 +4938,8 @@ impl Browser {
                 state.pending_script = None;
                 state.pending_planned = None;
                 state.pending_post_dropped = None;
+            } else if state.pending_loader.is_some() {
+                superseded = true;
             }
             state.nav.directive_gesture.set(None);
             if abort_hooks {
@@ -4963,9 +4966,25 @@ impl Browser {
             },
         );
         // A failed initial child navigation leaves its initial empty document
-        // usable, but must release the parent's load-event blocker.
+        // usable, but must release the parent's load-event blocker. If a
+        // replacement navigation is already pending, unblock the parent's load
+        // event without firing the iframe's own `load` yet.
         if page.child.is_some() && !sw_failed {
-            self.finish_blank_document(page);
+            if superseded {
+                if let Some(mut state) = self.doc_mut(page) {
+                    state.unblocked_parent_load = true;
+                }
+                if let Some(parent) = self
+                    .page(page.page)
+                    .and_then(|p| p.frames.frame(page))
+                    .and_then(|f| f.parent)
+                    .and_then(|id| self.page(page.page).and_then(|p| p.frames.key(&id)))
+                {
+                    self.maybe_fire_load(parent);
+                }
+            } else {
+                self.finish_blank_document(page);
+            }
         }
     }
 
@@ -7576,7 +7595,13 @@ impl Browser {
         if host
             .child_keys(page)
             .iter()
-            .any(|k| self.doc(*k).is_some_and(|d| !d.lazy_navigation && (!d.main_frame.loaded || d.pending_loader.is_some() || d.pending_frame_attributes > 0)))
+            .any(|k| {
+                self.doc(*k).is_some_and(|d| {
+                    !d.lazy_navigation
+                        && !d.unblocked_parent_load
+                        && (!d.main_frame.loaded || d.pending_loader.is_some() || d.pending_frame_attributes > 0)
+                })
+            })
         {
             return;
         }

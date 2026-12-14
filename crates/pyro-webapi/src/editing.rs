@@ -4254,7 +4254,7 @@ fn exit_empty_list_item(page: &PageDom, dom: &mut Dom, host: NodeId, item: NodeI
     let list = dom.parent_element(item).ok()??;
     let list_element = |dom: &Dom, n| dom.element(n).is_ok_and(|el| el.is_html() && matches!(&**el.local_name(), "ol" | "ul"));
     let is_dl = item_tag != "li" && dom.element(list).is_ok_and(|el| el.is_html() && &**el.local_name() == "dl");
-    if list == host || (!is_dl && (item_tag != "li" || !list_element(dom, list))) { return None; }
+    if list == host || editable_attr(dom, list) == Some(true) || (!is_dl && (item_tag != "li" || !list_element(dom, list))) { return None; }
     let parent = dom.parent_element(list).ok()??;
     let nested_item = !is_dl && local(dom, parent) == "li";
     let nested_dl = is_dl && matches!(local(dom, parent).as_str(), "dt" | "dd");
@@ -4432,10 +4432,39 @@ fn split_after_host_break(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Po
     Some(initial_caret(page, dom, paragraph).unwrap_or((paragraph, 0)))
 }
 
+fn is_empty_item_in_editable_list(dom: &Dom, host: NodeId, item: NodeId) -> bool {
+    let item_tag = local(dom, item);
+    if !dom.element(item).is_ok_and(|el| el.is_html())
+        || !matches!(item_tag.as_str(), "li" | "dt" | "dd")
+        || item == host
+        || editing_host(dom, item) != Some(host)
+    {
+        return false;
+    }
+    let empty = match dom.child_count(item).ok() {
+        Some(0) => true,
+        Some(1) => dom.first_child(item).ok().flatten().is_some_and(|child| local(dom, child) == "br" && editing_host(dom, child) == Some(host)),
+        _ => false,
+    };
+    if !empty {
+        return false;
+    }
+    let Some(list) = dom.parent_element(item).ok().flatten() else { return false };
+    let is_list = if item_tag == "li" {
+        dom.element(list).is_ok_and(|el| el.is_html() && matches!(&**el.local_name(), "ol" | "ul"))
+    } else {
+        dom.element(list).is_ok_and(|el| el.is_html() && &**el.local_name() == "dl")
+    };
+    is_list && (list == host || editable_attr(dom, list) == Some(true))
+}
+
 fn split_block(page: &PageDom, dom: &mut Dom, host: NodeId, caret: Point) -> Point {
     // A DOM caret inside an inline void has no child insertion position.
     // Split at the rendered object's edge so it travels with the right line.
     if let Some(point) = exit_empty_list_item(page, dom, host, caret.0) { return point; }
+    if is_empty_item_in_editable_list(dom, host, caret.0) {
+        return placeholder_if_empty_in(Some(page), dom, caret.0).unwrap_or(caret);
+    }
     let void = caret.0;
     let kind = dom.element(void).ok().filter(|el| el.is_html() && pyro_dom::serialize::is_void(el.local_name()))
         .map(|el| el.local_name().to_string());
