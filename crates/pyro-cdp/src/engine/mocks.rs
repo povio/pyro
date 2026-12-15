@@ -169,17 +169,26 @@ impl Held {
 
 /// What a passed-through request's response is to get.
 struct PendingResponse {
+    rule_id: u64,
     hold: Option<String>,
     delay: Duration,
     patch: Option<ResponsePatch>,
+}
+
+/// A parked request or response waiting for `release` or its delay.
+struct HeldEntry {
+    name: Option<String>,
+    id: u64,
+    rule_id: u64,
+    held: Held,
 }
 
 #[derive(Default)]
 pub(super) struct DriverMocks {
     rules: Mutex<Vec<MockRule>>,
     next: AtomicU64,
-    /// Held replies: (hold name, hold id, reply).
-    holds: Mutex<Vec<(Option<String>, u64, Held)>>,
+    /// Held replies.
+    holds: Mutex<Vec<HeldEntry>>,
     /// Responses of passed-through requests still to arrive.
     pending: Mutex<HashMap<RequestId, PendingResponse>>,
 }
@@ -193,12 +202,39 @@ impl DriverMocks {
     }
 
     /// Removes the rules whose URL pattern equals `url` (all when `None`);
-    /// how many went.
+    /// how many went. Any in-flight passthrough requests matched by removed
+    /// rules continue unmodified instead of parking forever, and any replies
+    /// still held by removed rules are released.
     pub(super) fn remove(&self, url: Option<&Pattern>) -> usize {
-        let mut rules = self.rules.lock().unwrap();
-        let before = rules.len();
-        rules.retain(|r| url.is_some_and(|u| u.text != r.url.text));
-        before - rules.len()
+        let removed_ids: Vec<u64> = {
+            let mut rules = self.rules.lock().unwrap();
+            let mut ids = Vec::new();
+            rules.retain(|r| {
+                let keep = url.is_some_and(|u| u.text != r.url.text);
+                if !keep {
+                    ids.push(r.id);
+                }
+                keep
+            });
+            ids
+        };
+        if removed_ids.is_empty() {
+            return 0;
+        }
+        {
+            let mut pending = self.pending.lock().unwrap();
+            pending.retain(|_, p| !removed_ids.contains(&p.rule_id));
+        }
+        let released: Vec<HeldEntry> = {
+            let mut holds = self.holds.lock().unwrap();
+            let (out, keep) = std::mem::take(&mut *holds).into_iter().partition(|e| removed_ids.contains(&e.rule_id));
+            *holds = keep;
+            out
+        };
+        for entry in released {
+            entry.held.release(None);
+        }
+        removed_ids.len()
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -214,11 +250,11 @@ impl DriverMocks {
             .lock()
             .unwrap()
             .iter()
-            .filter_map(|(n, _, held)| {
-                if n.as_deref() != Some(name) {
+            .filter_map(|entry| {
+                if entry.name.as_deref() != Some(name) {
                     return None;
                 }
-                match held {
+                match &entry.held {
                     Held::Response(_, _, original) => {
                         let mut response = serde_json::json!({"status": original.status, "size": original.body.len()});
                         if original.body.len() <= 64 * 1024 {
@@ -240,27 +276,27 @@ impl DriverMocks {
     /// Releases every reply held under `name`: how many, and the requests
     /// among them whose response goes straight to the page ([`Held::delivers`]).
     pub(super) fn release(&self, name: &str, body: Option<&Bytes>) -> Result<(usize, Vec<RequestId>), String> {
-        let released: Vec<_> = {
+        let released: Vec<HeldEntry> = {
             let mut holds = self.holds.lock().unwrap();
             if body.is_some()
-                && holds.iter().any(|(n, _, held)| {
-                    n.as_deref() == Some(name)
+                && holds.iter().any(|entry| {
+                    entry.name.as_deref() == Some(name)
                         && !matches!(
-                            held,
+                            entry.held,
                             Held::Response(_, ResponseDecision::Continue | ResponseDecision::Fulfill { .. }, _)
                         )
                 })
             {
                 return Err("a replacement body requires a held successful passthrough response".into());
             }
-            let (out, keep) = std::mem::take(&mut *holds).into_iter().partition(|(n, ..)| n.as_deref() == Some(name));
+            let (out, keep) = std::mem::take(&mut *holds).into_iter().partition(|e| e.name.as_deref() == Some(name));
             *holds = keep;
             out
         };
         let count = released.len();
-        let delivered = released.iter().filter_map(|(_, _, held)| held.delivers()).collect();
-        for (_, _, held) in released {
-            held.release(body);
+        let delivered = released.iter().filter_map(|e| e.held.delivers()).collect();
+        for entry in released {
+            entry.held.release(body);
         }
         Ok((count, delivered))
     }
@@ -268,7 +304,7 @@ impl DriverMocks {
     fn release_one(&self, id: u64) {
         let held = {
             let mut holds = self.holds.lock().unwrap();
-            holds.iter().position(|(_, i, _)| *i == id).map(|i| holds.remove(i).2)
+            holds.iter().position(|e| e.id == id).map(|i| holds.remove(i).held)
         };
         if let Some(held) = held {
             held.release(None);
@@ -278,13 +314,13 @@ impl DriverMocks {
     /// Parks `held` under `name` until `release` or, with a delay, until it
     /// elapses. Without a name or a delay nothing would release it: it is
     /// released at once.
-    fn hold(self: &Arc<Self>, name: Option<String>, held: Held, delay: Duration) {
+    fn hold(self: &Arc<Self>, rule_id: u64, name: Option<String>, held: Held, delay: Duration) {
         if name.is_none() && delay.is_zero() {
             held.release(None);
             return;
         }
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
-        self.holds.lock().unwrap().push((name, id, held));
+        self.holds.lock().unwrap().push(HeldEntry { name, id, rule_id, held });
         if delay.is_zero() {
             return;
         }
@@ -345,7 +381,7 @@ impl Interceptor for ContextInterceptor {
                     let _ = reply.send(continue_unmodified());
                     return;
                 }
-                let pending = PendingResponse { hold: rule.hold, delay: rule.delay, patch: rule.patch };
+                let pending = PendingResponse { rule_id: rule.id, hold: rule.hold, delay: rule.delay, patch: rule.patch };
                 self.mocks.pending.lock().unwrap().insert(request.id, pending);
                 let _ = reply.send(InterceptDecision::PauseResponse);
                 return;
@@ -355,7 +391,7 @@ impl Interceptor for ContextInterceptor {
                 None if rule.hold.is_some() && !rule.responds => continue_unmodified(),
                 None => InterceptDecision::Fulfill { status: rule.status, headers: rule.headers, body: rule.body },
             };
-            self.mocks.hold(rule.hold, Held::Request(request.id, reply, decision), rule.delay);
+            self.mocks.hold(rule.id, rule.hold, Held::Request(request.id, reply, decision), rule.delay);
             return;
         }
         match &self.fetch {
@@ -387,7 +423,7 @@ impl Interceptor for ContextInterceptor {
             Some(patch) => patch.apply(&resp),
             None => ResponseDecision::Continue,
         };
-        self.mocks.hold(pending.hold, Held::Response(reply, decision, resp), pending.delay);
+        self.mocks.hold(pending.rule_id, pending.hold, Held::Response(reply, decision, resp), pending.delay);
     }
 
     fn handles_auth(&self) -> bool {

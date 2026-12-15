@@ -1366,7 +1366,7 @@ impl PageHooks for Hooks {
         Some(Arc::new(move |task| {
             let loader = loader.clone();
             let _ = handle.post(move |b| {
-                if b.has_live_or_bfcached_loader(page, &loader) {
+                if b.has_live_loader(page, &loader) {
                     task();
                 } else {
                     b.defer_bfcache_task_for_loader(page.page, &loader, task);

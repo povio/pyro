@@ -188,7 +188,10 @@ mod wake {
                     i32::try_from(w.as_millis() + u128::from(w.subsec_nanos() % 1_000_000 != 0)).unwrap_or(i32::MAX)
                 }
             };
-            let watched = watch.and_then(|w| {
+            // Not while the owner has yet to hear of the last wake: a readable
+            // descriptor (or one closed at the other end) stays ready and would
+            // spin poll(2) until `take_ready()`.
+            let watched = watch.filter(|w| !w.ready.get()).and_then(|w| {
                 let events =
                     (if w.read.get() { libc::POLLIN } else { 0 }) | (if w.write.get() { libc::POLLOUT } else { 0 });
                 (events != 0).then(|| libc::pollfd { fd: w.fd, events, revents: 0 })
@@ -1537,6 +1540,37 @@ mod tests {
         let r = lp.run_until(&mut st, Some(Instant::now() + Duration::from_millis(100)), false, |_| false);
         assert_eq!(r, RunOutcome::TimedOut);
         assert!(thread_cpu() - cpu < Duration::from_millis(30), "spun while the descriptor stayed ready");
+        assert!(watch.take_ready());
+    }
+
+    /// A primary watched descriptor wakes the loop once and does not spin
+    /// `poll(2)` while `ready` remains untaken (for example during nested
+    /// `Snapshot::command` runs in `fork.rs` while clients connect to `listener`).
+    #[cfg(unix)]
+    #[test]
+    fn a_primary_watched_descriptor_does_not_spin_while_ready_is_untaken() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let (mut tx, rx) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut lp = EventLoop::<St>::new();
+        let _handle = lp.handle();
+        let mut st = St::default();
+        let watch = FdWatch::new(rx.as_raw_fd());
+        watch.set_interest(true, false);
+        lp.watch_fd(Some(watch.clone()));
+        tx.write_all(b"x").unwrap();
+        let r = lp.run_until(&mut st, Some(Instant::now() + Duration::from_secs(5)), false, |_| watch.ready.get());
+        assert_eq!(r, RunOutcome::Done);
+        // Not taken yet: the loop must sleep instead of spinning on the readable fd.
+        let cpu = thread_cpu();
+        let mut polls = 0usize;
+        let r = lp.run_until(&mut st, Some(Instant::now() + Duration::from_millis(100)), false, |_| {
+            polls += 1;
+            false
+        });
+        assert_eq!(r, RunOutcome::TimedOut);
+        assert!(thread_cpu() - cpu < Duration::from_millis(30), "spun while the primary descriptor stayed ready");
+        assert!(polls < 10, "expected sleep without spinning, got {polls} polls");
         assert!(watch.take_ready());
     }
 

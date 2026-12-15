@@ -1967,7 +1967,14 @@ impl Waiter {
                 false
             }
             Phase::Try => match self.doc.upgrade() {
-                Some(doc) => doc.is_disposed() || doc.dom.borrow().version() != self.seen,
+                Some(doc) => {
+                    doc.is_disposed()
+                        || doc.dom.borrow().version() != self.seen
+                        || browser
+                            .page(self.job.pid)
+                            .and_then(|p| p.main_frame.page_dom.as_ref())
+                            .is_some_and(|active| !Rc::ptr_eq(active, &doc))
+                }
                 None => true,
             },
             Phase::Load { loader, dom_ready, navigation } => {
@@ -8776,7 +8783,11 @@ impl EngineHost {
                         let loader = self
                             .thread
                             .browser
-                            .navigate(pid, NavigateOpts::address_bar(url.as_str()))
+                            .navigate_with_handling(
+                                pid,
+                                NavigateOpts::address_bar(url.as_str()),
+                                pyro_browser::HistoryHandling::Reload,
+                            )
                             .map_err(|e| w.job.fail(CdpError::server(format!("reload failed: {e}"))))?;
                         self.thread.browser.checkpoint();
                         w.phase = Phase::Load { loader: loader.0, dom_ready: false, navigation: true };
@@ -9106,6 +9117,7 @@ impl EngineHost {
                         | Step::Route { settle: Settle::Navigation, .. }
                         | Step::Viewport { settle: Settle::Navigation, .. }
                         | Step::Media { settle: Settle::Navigation, .. }
+                        | Step::Eval { .. }
                 );
                 let pid = w.job.pid;
                 if check_nav && self.thread.browser.page_work(pid).is_some_and(|work| work.navigations > 0) {

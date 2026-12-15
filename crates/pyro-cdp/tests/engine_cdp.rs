@@ -13520,3 +13520,139 @@ fn click_and_hover_on_sticky_table_cells_do_not_scroll_container() {
     assert_eq!(r["result"]["reads"]["afterClick"], json!({"acts": 1, "scroll": 0}), "{r}");
     assert_eq!(r["result"]["reads"]["afterHover"], json!(200), "{r}");
 }
+
+#[test]
+fn unmock_releases_in_flight_passthrough_hold_without_parking() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (second_arrived_tx, second_arrived_rx) = std::sync::mpsc::channel::<()>();
+    let (allow_second_tx, allow_second_rx) = std::sync::mpsc::channel::<()>();
+    let allow_second_rx = Arc::new(Mutex::new(allow_second_rx));
+    let second_arrived_tx = Arc::new(Mutex::new(Some(second_arrived_tx)));
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let allow_second_rx = allow_second_rx.clone();
+            let second_arrived_tx = second_arrived_tx.clone();
+            thread::spawn(move || {
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+                if path == "/api?second" {
+                    if let Some(tx) = second_arrived_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = allow_second_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                    let body = r#"{"item":"second"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if path.starts_with("/api") {
+                    let body = r#"{"item":"first"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let html = r#"<!doctype html><div id="first"></div><div id="second"></div><script>
+                        window.loadBoth = () => {
+                            fetch('/api?first').then(r => r.json()).then(d => { document.getElementById('first').textContent = d.item; });
+                            fetch('/api?second').then(r => r.json()).then(d => { document.getElementById('second').textContent = d.item; });
+                        };
+                    </script>"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        html.len(),
+                        html
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+        }
+    });
+
+    let mut h = Harness::new();
+    let r = h.page(
+        "Pyro.run",
+        json!({"timeout": 5000, "steps": [
+            {"goto": {"url": format!("http://{address}/")}},
+            {"mock": {"url": "/api", "passthrough": true, "hold": "list"}},
+            {"eval": {"expression": "loadBoth(); 1"}},
+            {"held": {"hold": "list", "count": 1, "status": 200}},
+        ]}),
+    );
+    assert!(r.get("error").is_none(), "{r}");
+    second_arrived_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Release the 1st response and unmock while the 2nd passthrough response is still in flight.
+    let r = h.page(
+        "Pyro.run",
+        json!({"timeout": 5000, "steps": [
+            {"release": {"hold": "list"}},
+            {"unmock": {"url": "/api"}},
+            {"check": {"locator": {"css": "#first"}, "assert": "containsText", "expected": "first"}},
+        ]}),
+    );
+    assert!(r.get("error").is_none(), "{r}");
+    // Now let the backend finish the 2nd response: it must continue to the page, not park forever.
+    let _ = allow_second_tx.send(());
+    let r = h.page(
+        "Pyro.run",
+        json!({"timeout": 5000, "steps": [
+            {"check": {"locator": {"css": "#second"}, "assert": "containsText", "expected": "second"}},
+        ]}),
+    );
+    assert!(r.get("error").is_none(), "2nd passthrough response stayed parked after unmock: {r}");
+}
+
+#[test]
+fn reload_step_uses_reload_history_handling_and_eval_reload_waits_for_navigation() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let loads = Arc::new(AtomicUsize::new(0));
+    let loads_srv = loads.clone();
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let n = loads_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            let html = format!(r#"<!doctype html><div id="gen">load-{n}</div>"#);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                html.len(),
+                html
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let mut h = Harness::new();
+    let r = h.page(
+        "Pyro.run",
+        json!({"timeout": 5000, "steps": [
+            {"goto": {"url": format!("http://{address}/")}},
+            {"check": {"locator": {"css": "#gen"}, "assert": "containsText", "expected": "load-1"}},
+            {"reload": {}},
+            {"check": {"locator": {"css": "#gen"}, "assert": "containsText", "expected": "load-2"}},
+            {"eval": {"expression": "performance.getEntriesByType('navigation')[0].type", "as": "navType"}},
+            {"eval": {"expression": "location.reload()"}},
+            {"check": {"locator": {"css": "#gen"}, "assert": "containsText", "expected": "load-3"}},
+        ]}),
+    );
+    assert!(r.get("error").is_none(), "{r}");
+    assert_eq!(r["result"]["reads"]["navType"], json!("reload"), "{r}");
+}
