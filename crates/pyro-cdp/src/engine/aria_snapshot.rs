@@ -25,8 +25,8 @@ use serde::{Serialize, Serializer};
 use serde_json::Value;
 
 use super::driver::{
-    accessible_name_in, attr, hidden_for_aria, js_number, local, natively_disabled, role_of_str,
-    FxHashMap as HashMap, FxHashSet as HashSet, PseudoContent,
+    accessible_name_in_with_owns, attr, hidden_for_aria, js_number, local, natively_disabled, role_of_str,
+    AriaOwnsCache, FxHashMap as HashMap, FxHashSet as HashSet, PseudoContent,
 };
 
 /// Most nodes one snapshot holds; past it the read fails instead of
@@ -308,6 +308,8 @@ struct Walk<'a, 'p> {
     visited: HashSet<NodeId>,
     ai: Option<Ai<'p>>,
     pseudo_content: PseudoContent,
+    aria_owns: AriaOwnsCache,
+    option_selected: RefCell<pyro_dom::OptionSelectedCache>,
     has_shadows: bool,
     /// AI mode: whether the element being walked is shown (its text
     /// counts), and whether it is visible for ARIA (so its children need
@@ -428,6 +430,8 @@ impl<'a, 'p> Walk<'a, 'p> {
             visited: HashSet::default(),
             ai,
             pseudo_content: PseudoContent::new(),
+            aria_owns: AriaOwnsCache::new(),
+            option_selected: RefCell::new(Default::default()),
             has_shadows: dom.shadow_root_count() != 0,
             parent_visible: true,
             parent_aria_visible: true,
@@ -560,7 +564,7 @@ impl<'a, 'p> Walk<'a, 'p> {
         if r == "generic" && only_text_child(dom, id) && is_display_inline(style, dom, id) {
             return None;
         }
-        let name = squash(&accessible_name_in(dom, self.layout, self.doc, id, &self.pseudo_content));
+        let name = squash(&accessible_name_in_with_owns(dom, self.layout, self.doc, id, &self.pseudo_content, &self.aria_owns));
         let mut n = AriaNode::new(r, name);
         if self.ai.is_some() {
             let pointer_events = !style.has_pointer_events_none(dom, id);
@@ -588,7 +592,7 @@ impl<'a, 'p> Walk<'a, 'p> {
         }
         if is_selected_role(r) {
             let selected = if tag == Some("option") {
-                dom.option_selected(id).unwrap_or(false)
+                dom.option_selected_cached_id(id, &mut self.option_selected.borrow_mut())
             } else {
                 attr(dom, id, "aria-selected").is_some_and(|v| v.eq_ignore_ascii_case("true"))
             };

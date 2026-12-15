@@ -435,6 +435,7 @@ pub struct CollectionData {
     root: NodeHold,
     kind: CollectionKind,
     cache: RefCell<(u64, Rc<Vec<NodeId>>)>,
+    named_cache: RefCell<Option<(Rc<Vec<NodeId>>, rustc_hash::FxHashMap<String, (NodeId, bool)>)>>,
 }
 
 /// Most (root, kind) member lists kept per page.
@@ -476,7 +477,7 @@ fn watch(kind: &CollectionKind) -> Option<CollectionWatch> {
         CollectionKind::TableBodies | CollectionKind::SectionRows | CollectionKind::RowCells => {
             CollectionWatch { children_only: true, elements_only: true, ..CollectionWatch::default() }
         }
-        CollectionKind::TableRows => subtree(&[]),
+        CollectionKind::TableRows | CollectionKind::Options => subtree(&[]),
         _ => return None,
     })
 }
@@ -678,19 +679,65 @@ impl CollectionData {
         let members = self.cache.borrow().1.clone();
         f(&members)
     }
-    fn named(&self, name: &str) -> Option<NodeId> {
+    fn named_in_collection(&self, name: &str) -> Option<(NodeId, bool)> {
         if name.is_empty() {
             return None;
         }
         let dom = self.root.page.dom.borrow();
-        let items = {
-            drop(dom);
-            self.items()
-        };
-        let dom = self.root.page.dom.borrow();
-        items.into_iter().find(|&n| {
-            dom.element(n).is_ok_and(|e| e.id() == Some(name) || (e.is_html() && e.attr("name") == Some(name)))
-        })
+        self.refresh(&dom);
+        let members = self.cache.borrow().1.clone();
+        if members.len() <= 16 {
+            let mut first = None;
+            for &n in &*members {
+                if dom.element(n).is_ok_and(|e| e.id() == Some(name) || (e.is_html() && e.attr("name") == Some(name))) {
+                    if let Some(f) = first {
+                        return Some((f, true));
+                    }
+                    first = Some(n);
+                }
+            }
+            return first.map(|f| (f, false));
+        }
+        {
+            let cache = self.named_cache.borrow();
+            if let Some((cached_members, map)) = &*cache {
+                if Rc::ptr_eq(cached_members, &members) {
+                    return map.get(name).copied();
+                }
+            }
+        }
+        let mut map: rustc_hash::FxHashMap<String, (NodeId, bool)> = rustc_hash::FxHashMap::default();
+        for &n in &*members {
+            let Ok(e) = dom.element(n) else { continue };
+            let id = e.id().filter(|s| !s.is_empty());
+            let nm = if e.is_html() { e.attr("name").filter(|s| !s.is_empty()) } else { None };
+            if let Some(k) = id {
+                map.entry(k.to_owned())
+                    .and_modify(|entry| {
+                        if entry.0 != n {
+                            entry.1 = true;
+                        }
+                    })
+                    .or_insert((n, false));
+            }
+            if let Some(k) = nm {
+                if Some(k) != id {
+                    map.entry(k.to_owned())
+                        .and_modify(|entry| {
+                            if entry.0 != n {
+                                entry.1 = true;
+                            }
+                        })
+                        .or_insert((n, false));
+                }
+            }
+        }
+        let res = map.get(name).copied();
+        *self.named_cache.borrow_mut() = Some((members, map));
+        res
+    }
+    fn named(&self, name: &str) -> Option<NodeId> {
+        self.named_in_collection(name).map(|(first, _)| first)
     }
     /// The supported property names (DOM, HTMLCollection): of each element
     /// in tree order its non-empty `id`, then its non-empty `name` when it is
@@ -844,6 +891,7 @@ fn all_named<'s>(s: &Scope<'s>, c: &CollectionData, name: &str) -> JsResult<Opti
                 root: NodeHold::new(&page, c.root.id)?,
                 kind: CollectionKind::AllNamed(name.to_owned()),
                 cache: RefCell::new((u64::MAX, Rc::default())),
+                named_cache: RefCell::new(None),
             };
             Ok(Some(s.wrap::<HtmlCollection>(data, None)?.value()))
         }
@@ -977,23 +1025,11 @@ impl JsClass for HtmlFormControlsCollection {
 }
 
 fn controls_named<'s>(s: &Scope<'s>, c: &CollectionData, name: &str) -> JsResult<Option<Value<'s>>> {
-    if name.is_empty() {
-        return Ok(None);
-    }
-    let items = c.items();
-    let matches: Vec<NodeId> = {
-        let dom = c.root.page.dom.borrow();
-        items
-            .iter()
-            .copied()
-            .filter(|&n| dom.element(n).is_ok_and(|e| e.id() == Some(name) || (e.is_html() && e.attr("name") == Some(name))))
-            .collect()
-    };
-    match matches[..] {
-        [] => Ok(None),
-        [one] => Ok(Some(wrap_node(s, &c.root.page, one)?.value())),
+    match c.named_in_collection(name) {
+        None => Ok(None),
+        Some((one, false)) => Ok(Some(wrap_node(s, &c.root.page, one)?.value())),
         // The listed elements are non-empty: `form_named` gives their RadioNodeList.
-        _ => form_named(s, &c.root.page, c.root.id, name),
+        Some((_, true)) => form_named(s, &c.root.page, c.root.id, name),
     }
 }
 
@@ -1005,7 +1041,7 @@ impl JsClass for HtmlOptionsCollection {
     fn define(def: &mut ClassDef<Self>) {
         def.accessor(
             "length",
-            |s, c| Ok(s.number(c.root.page.dom.borrow().select_options(c.root.id).js()?.len() as f64)),
+            |s, c| Ok(s.number(c.with_items(|items| items.len()) as f64)),
             |_s, c, v| options_set_length(&c.root.page, c.root.id, v),
         );
         def.accessor(
@@ -1182,8 +1218,12 @@ pub fn collection<'s>(s: &Scope<'s>, page: &PageDom, root: NodeId, kind: Collect
         }
         kind => kind,
     };
-    let data =
-        CollectionData { root: NodeHold::new(&page, root)?, kind, cache: RefCell::new((u64::MAX, Rc::default())) };
+    let data = CollectionData {
+        root: NodeHold::new(&page, root)?,
+        kind,
+        cache: RefCell::new((u64::MAX, Rc::default())),
+        named_cache: RefCell::new(None),
+    };
     if options {
         s.wrap::<HtmlOptionsCollection>(data, key)
     } else if all {

@@ -11,6 +11,9 @@ use crate::dom::{utf16_len, utf16_range, Dom};
 use crate::error::{DomError, DomErrorKind, DomResult};
 use crate::node::{NodeId, NodeKind, NIL};
 
+/// Per-walk cache mapping a `<select>` slot index to its selected `<option>` slot indices.
+pub type OptionSelectedCache = rustc_hash::FxHashMap<u32, rustc_hash::FxHashSet<u32>>;
+
 /// Selection offsets and direction used by text-control editing history.
 #[derive(Clone, Copy)]
 pub struct ControlSelection {
@@ -1182,13 +1185,46 @@ impl Dom {
                 cur = self.following_in(cur, k);
             }
         }
-        for (k, &r) in radios.iter().enumerate() {
-            if connected || self.form_owner_idx(r) != NIL {
-                self.radio_joined_group(r, &radios[k + 1..]);
+        if !radios.is_empty() {
+            let mut winner_groups: rustc_hash::FxHashSet<(u32, u32, String)> = rustc_hash::FxHashSet::default();
+            for &r in radios.iter().rev() {
+                if !(connected || self.form_owner_idx(r) != NIL) || !self.checkedness_idx(r) {
+                    continue;
+                }
+                let Some(name) = self
+                    .n(r)
+                    .element()
+                    .and_then(|e| e.attr_local(&local_name!("name")))
+                    .filter(|n| !n.is_empty())
+                else {
+                    continue;
+                };
+                let key = (self.root_idx(r), self.form_owner_idx(r), name.to_owned());
+                if winner_groups.insert(key) {
+                    self.radio_joined_group(r, &[]);
+                }
             }
         }
-        for (k, &r) in menu_radios.iter().enumerate() {
-            self.menuitemradio_joined_group(r, &menu_radios[k + 1..]);
+        if menu_radios.len() <= 8 {
+            for (k, &r) in menu_radios.iter().enumerate() {
+                self.menuitemradio_joined_group(r, &menu_radios[k + 1..]);
+            }
+        } else {
+            let mut pending: rustc_hash::FxHashSet<u32> = menu_radios.iter().copied().collect();
+            for &r in &menu_radios {
+                pending.remove(&r);
+                if self.is_menuitemradio_idx(r) && self.checkedness_idx(r) {
+                    for other in self.menuitem_radio_group(r) {
+                        if other != r && !pending.contains(&other) && self.checkedness_idx(other) {
+                            let oid = self.id_of(other);
+                            if let Ok(c) = self.control_state_mut(oid) {
+                                c.checked = Some(false);
+                                c.dirty_checked = true;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1206,6 +1242,50 @@ impl Dom {
     /// joins a group when its type becomes radio or its name or form owner
     /// changes, and a `checked` attribute added while the checkedness is not
     /// dirty checks it; an email input's `multiple` sanitizes its value again.
+    pub(crate) fn radio_index_add(&mut self, i: u32) {
+        if !self.is_input(i) || self.input_type_idx(i) != InputType::Radio {
+            return;
+        }
+        let Some(name) = self
+            .n(i)
+            .element()
+            .and_then(|e| e.attr_local(&local_name!("name")))
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        self.radio_by_name.entry(name).or_default().insert(i);
+    }
+
+    fn radio_index_remove_name(&mut self, i: u32, name: &str) {
+        if self.radio_by_name.is_empty() || name.is_empty() {
+            return;
+        }
+        if let Some(bucket) = self.radio_by_name.get_mut(name) {
+            bucket.remove(&i);
+            if bucket.is_empty() {
+                self.radio_by_name.remove(name);
+            }
+        }
+    }
+
+    pub(crate) fn radio_index_remove_slot(&mut self, i: u32) {
+        if self.radio_by_name.is_empty() || !self.is_input(i) {
+            return;
+        }
+        let Some(name) = self
+            .n(i)
+            .element()
+            .and_then(|e| e.attr_local(&local_name!("name")))
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        self.radio_index_remove_name(i, &name);
+    }
+
     pub(crate) fn input_after_attr(&mut self, i: u32, local: &str, old: Option<&str>) {
         if self.is_menuitemradio_idx(i) {
             if local == "defaultchecked"
@@ -1218,6 +1298,20 @@ impl Dom {
         }
         if !self.is_input(i) {
             return;
+        }
+        if local == "type" {
+            let was_radio = InputType::parse(old) == InputType::Radio;
+            let is_radio = self.input_type_idx(i) == InputType::Radio;
+            if was_radio && !is_radio {
+                self.radio_index_remove_slot(i);
+            } else if !was_radio && is_radio {
+                self.radio_index_add(i);
+            }
+        } else if local == "name" && self.input_type_idx(i) == InputType::Radio {
+            if let Some(old_name) = old {
+                self.radio_index_remove_name(i, old_name);
+            }
+            self.radio_index_add(i);
         }
         if local == "multiple" {
             self.email_multiple_changed(i);
@@ -1315,21 +1409,20 @@ impl Dom {
         else {
             return vec![idx];
         };
+        let Some(bucket) = self.radio_by_name.get(name) else {
+            return if self.is_input(idx) && self.input_type_idx(idx) == InputType::Radio {
+                vec![idx]
+            } else {
+                Vec::new()
+            };
+        };
         let form = self.form_owner_idx(idx);
         let root = self.root_idx(idx);
-        let mut out = Vec::new();
-        let mut cur = root;
-        while cur != NIL {
-            if self.is_input(cur)
-                && self.input_type_idx(cur) == InputType::Radio
-                && self.n(cur).element().unwrap().attr_local(&local_name!("name")) == Some(name)
-                && self.form_owner_idx(cur) == form
-            {
-                out.push(cur);
-            }
-            cur = self.following_in(cur, root);
-        }
-        out
+        bucket
+            .iter()
+            .copied()
+            .filter(|&cur| self.slot_live(cur) && self.root_idx(cur) == root && self.form_owner_idx(cur) == form)
+            .collect()
     }
 
     pub(crate) fn option_selected_idx(&self, idx: u32) -> bool {
@@ -1338,6 +1431,9 @@ impl Dom {
         }
         let select = self.option_select(idx);
         if select != NIL {
+            if self.is_multiple(select) {
+                return self.option_explicit(idx);
+            }
             return self.selected_options_idx(select).contains(&idx);
         }
         self.option_explicit(idx)
@@ -1349,16 +1445,31 @@ impl Dom {
     pub(crate) fn option_selected_cached(
         &self,
         idx: u32,
-        cache: &mut rustc_hash::FxHashMap<u32, rustc_hash::FxHashSet<u32>>,
+        cache: &mut OptionSelectedCache,
     ) -> bool {
         if self.html_local(idx) != Some(&local_name!("option")) {
             return false;
         }
         let select = self.option_select(idx);
-        if select == NIL {
+        if select == NIL || self.is_multiple(select) {
             return self.option_explicit(idx);
         }
         cache.entry(select).or_insert_with(|| self.selected_options_idx(select).into_iter().collect()).contains(&idx)
+    }
+    pub fn option_selected_cached_id(
+        &self,
+        opt: NodeId,
+        cache: &mut OptionSelectedCache,
+    ) -> bool {
+        self.check(opt).ok().is_some_and(|idx| self.option_selected_cached(idx, cache))
+    }
+    pub fn option_single_select(&self, opt: NodeId) -> Option<NodeId> {
+        let idx = self.check(opt).ok()?;
+        if self.html_local(idx) != Some(&local_name!("option")) {
+            return None;
+        }
+        let select = self.option_select(idx);
+        (select != NIL && !self.is_multiple(select)).then(|| self.id_of(select))
     }
     fn option_explicit(&self, idx: u32) -> bool {
         let e = self.n(idx).element().unwrap();

@@ -41,8 +41,266 @@ struct Listener {
 pub type ListenerConnectedHook = std::rc::Rc<dyn Fn(NodeId, bool, &[ListenerHandle])>;
 
 #[derive(Default)]
+struct IndexedListeners {
+    slots: Vec<Option<Listener>>,
+    live: usize,
+    by_type: FxHashMap<LocalName, Vec<usize>>,
+    type_counts: FxHashMap<LocalName, usize>,
+    by_key: FxHashMap<(LocalName, ListenerHandle, bool), usize>,
+    by_id: FxHashMap<u32, usize>,
+    handle_counts: FxHashMap<ListenerHandle, u32>,
+}
+
+impl IndexedListeners {
+    fn from_small(small: Vec<Listener>) -> Self {
+        let mut idx = Self {
+            slots: small.into_iter().map(Some).collect(),
+            live: 0,
+            by_type: FxHashMap::default(),
+            type_counts: FxHashMap::default(),
+            by_key: FxHashMap::default(),
+            by_id: FxHashMap::default(),
+            handle_counts: FxHashMap::default(),
+        };
+        idx.rebuild_indices();
+        idx
+    }
+
+    fn rebuild_indices(&mut self) {
+        self.by_type.clear();
+        self.type_counts.clear();
+        self.by_key.clear();
+        self.by_id.clear();
+        self.handle_counts.clear();
+        let mut live = 0usize;
+        for (slot_idx, slot) in self.slots.iter().enumerate() {
+            let Some(l) = slot else { continue };
+            live += 1;
+            self.by_type.entry(l.ty.clone()).or_default().push(slot_idx);
+            *self.type_counts.entry(l.ty.clone()).or_insert(0) += 1;
+            self.by_key.insert((l.ty.clone(), l.callback, l.capture), slot_idx);
+            self.by_id.insert(l.id, slot_idx);
+            *self.handle_counts.entry(l.callback).or_insert(0) += 1;
+        }
+        self.live = live;
+    }
+
+    fn maybe_compact(&mut self) {
+        if self.slots.len() > 32 && self.live * 2 < self.slots.len() {
+            self.slots.retain(Option::is_some);
+            self.rebuild_indices();
+        }
+    }
+
+    fn push(&mut self, l: Listener) {
+        let slot_idx = self.slots.len();
+        self.by_type.entry(l.ty.clone()).or_default().push(slot_idx);
+        *self.type_counts.entry(l.ty.clone()).or_insert(0) += 1;
+        self.by_key.insert((l.ty.clone(), l.callback, l.capture), slot_idx);
+        self.by_id.insert(l.id, slot_idx);
+        *self.handle_counts.entry(l.callback).or_insert(0) += 1;
+        self.slots.push(Some(l));
+        self.live += 1;
+    }
+
+    fn remove_slot(&mut self, slot_idx: usize) -> Option<Listener> {
+        let l = self.slots[slot_idx].take()?;
+        self.live -= 1;
+        self.by_key.remove(&(l.ty.clone(), l.callback, l.capture));
+        self.by_id.remove(&l.id);
+        if let Some(n) = self.handle_counts.get_mut(&l.callback) {
+            *n -= 1;
+            if *n == 0 {
+                self.handle_counts.remove(&l.callback);
+            }
+        }
+        if let Some(n) = self.type_counts.get_mut(&l.ty) {
+            *n -= 1;
+            if *n == 0 {
+                self.type_counts.remove(&l.ty);
+                self.by_type.remove(&l.ty);
+            }
+        }
+        if let Some(list) = self.by_type.get_mut(&l.ty) {
+            let live_ty = self.type_counts.get(&l.ty).copied().unwrap_or(0);
+            if list.len() > live_ty * 2 + 16 {
+                let slots = &self.slots;
+                list.retain(|&idx| slots[idx].is_some());
+            }
+        }
+        self.maybe_compact();
+        Some(l)
+    }
+}
+
+enum TargetListeners {
+    Small(Vec<Listener>),
+    Indexed(IndexedListeners),
+}
+
+impl Default for TargetListeners {
+    fn default() -> Self {
+        Self::Small(Vec::new())
+    }
+}
+
+impl TargetListeners {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Small(v) => v.is_empty(),
+            Self::Indexed(i) => i.live == 0,
+        }
+    }
+
+    fn contains_key(&self, ty: &LocalName, callback: ListenerHandle, capture: bool) -> bool {
+        match self {
+            Self::Small(v) => v.iter().any(|l| l.callback == callback && l.capture == capture && l.ty == *ty),
+            Self::Indexed(i) => i.by_key.contains_key(&(ty.clone(), callback, capture)),
+        }
+    }
+
+    fn id_for_key(&self, ty: &LocalName, callback: ListenerHandle, capture: bool) -> Option<u32> {
+        match self {
+            Self::Small(v) => {
+                v.iter().find(|l| l.callback == callback && l.capture == capture && l.ty == *ty).map(|l| l.id)
+            }
+            Self::Indexed(i) => i
+                .by_key
+                .get(&(ty.clone(), callback, capture))
+                .and_then(|&slot| i.slots[slot].as_ref())
+                .map(|l| l.id),
+        }
+    }
+
+    fn push(&mut self, listener: Listener) {
+        match self {
+            Self::Small(v) => {
+                if v.len() >= 8 {
+                    let moved = std::mem::take(v);
+                    let mut idx = IndexedListeners::from_small(moved);
+                    idx.push(listener);
+                    *self = Self::Indexed(idx);
+                } else {
+                    v.push(listener);
+                }
+            }
+            Self::Indexed(i) => i.push(listener),
+        }
+    }
+
+    fn remove_by_key(&mut self, ty: &LocalName, callback: ListenerHandle, capture: bool) -> Option<Listener> {
+        match self {
+            Self::Small(v) => {
+                let pos = v.iter().position(|l| l.callback == callback && l.capture == capture && l.ty == *ty)?;
+                Some(v.remove(pos))
+            }
+            Self::Indexed(i) => {
+                let &slot = i.by_key.get(&(ty.clone(), callback, capture))?;
+                i.remove_slot(slot)
+            }
+        }
+    }
+
+    fn remove_by_id(&mut self, id: u32) -> Option<Listener> {
+        match self {
+            Self::Small(v) => {
+                let pos = v.iter().position(|l| l.id == id)?;
+                Some(v.remove(pos))
+            }
+            Self::Indexed(i) => {
+                let &slot = i.by_id.get(&id)?;
+                i.remove_slot(slot)
+            }
+        }
+    }
+
+    fn contains_id(&self, id: u32) -> bool {
+        match self {
+            Self::Small(v) => v.iter().any(|l| l.id == id),
+            Self::Indexed(i) => i.by_id.contains_key(&id),
+        }
+    }
+
+    fn contains_handle(&self, callback: ListenerHandle) -> bool {
+        match self {
+            Self::Small(v) => v.iter().any(|l| l.callback == callback),
+            Self::Indexed(i) => i.handle_counts.contains_key(&callback),
+        }
+    }
+
+    fn has_type(&self, ty: &LocalName) -> bool {
+        match self {
+            Self::Small(v) => v.iter().any(|l| l.ty == *ty),
+            Self::Indexed(i) => i.type_counts.contains_key(ty),
+        }
+    }
+
+    fn count_type(&self, ty: &LocalName) -> usize {
+        match self {
+            Self::Small(v) => v.iter().filter(|l| l.ty == *ty).count(),
+            Self::Indexed(i) => i.type_counts.get(ty).copied().unwrap_or(0),
+        }
+    }
+
+    fn has_non_passive(&self, ty: &LocalName) -> bool {
+        match self {
+            Self::Small(v) => v.iter().any(|l| !l.passive && l.ty == *ty),
+            Self::Indexed(i) => i
+                .by_type
+                .get(ty)
+                .is_some_and(|slots| slots.iter().any(|&s| i.slots[s].as_ref().is_some_and(|l| !l.passive))),
+        }
+    }
+
+    fn extend_for_type(&self, ty: &LocalName, out: &mut Vec<Listener>) {
+        match self {
+            Self::Small(v) => out.extend(v.iter().filter(|l| &l.ty == ty).cloned()),
+            Self::Indexed(i) => {
+                if let Some(slots) = i.by_type.get(ty) {
+                    out.reserve(i.type_counts.get(ty).copied().unwrap_or(0));
+                    for &slot in slots {
+                        if let Some(l) = &i.slots[slot] {
+                            out.push(l.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn extend_callbacks(&self, out: &mut Vec<ListenerHandle>) {
+        match self {
+            Self::Small(v) => out.extend(v.iter().map(|l| l.callback)),
+            Self::Indexed(i) => out.extend(i.slots.iter().flatten().map(|l| l.callback)),
+        }
+    }
+
+    fn drain_release(self, key: TargetKey, by_type: &mut FxHashMap<LocalName, u32>, released: &mut Vec<(TargetKey, ListenerHandle)>) {
+        match self {
+            Self::Small(v) => {
+                for l in &v {
+                    ListenerStore::uncount(by_type, &l.ty);
+                }
+                released.extend(v.into_iter().map(|l| (key, l.callback)));
+            }
+            Self::Indexed(i) => {
+                for (ty, count) in &i.type_counts {
+                    if let Some(n) = by_type.get_mut(ty) {
+                        *n -= *count as u32;
+                        if *n == 0 {
+                            by_type.remove(ty);
+                        }
+                    }
+                }
+                released.extend(i.slots.into_iter().flatten().map(|l| (key, l.callback)));
+            }
+        }
+    }
+}
+
+#[derive(Default)]
 pub struct ListenerStore {
-    map: FxHashMap<TargetKey, Vec<Listener>>,
+    map: FxHashMap<TargetKey, TargetListeners>,
     next_id: u32,
     next_key: u64,
     /// Listeners dropped natively (once, target freed), for bindings cleanup.
@@ -76,10 +334,7 @@ impl ListenerStore {
     /// Drops the target's listeners, keeping a document's window link.
     fn erase(&mut self, key: TargetKey) {
         if let Some(list) = self.map.remove(&key) {
-            for l in &list {
-                Self::uncount(&mut self.by_type, &l.ty);
-            }
-            self.released.extend(list.into_iter().map(|l| (key, l.callback)));
+            list.drain_release(key, &mut self.by_type, &mut self.released);
         }
     }
 
@@ -255,19 +510,19 @@ impl Dom {
     /// `addEventListener`. Returns false if an equivalent listener exists.
     pub fn add_listener(&mut self, target: TargetKey, ty: &str, callback: ListenerHandle, opts: AddOptions) -> bool {
         let st = &mut self.events;
+        let ty = LocalName::from(ty);
         let list = st.map.entry(target).or_default();
-        if list.iter().any(|l| l.callback == callback && l.capture == opts.capture && &*l.ty == ty) {
+        if list.contains_key(&ty, callback, opts.capture) {
             return false;
         }
         st.next_id = st.next_id.wrapping_add(1);
-        if !st.transition_listeners && is_animation_event_type(ty) {
+        if !st.transition_listeners && is_animation_event_type(&ty) {
             st.animation_listeners = true;
             st.transition_listeners = ty.contains("ransition");
         }
-        if !st.formdata_listeners && ty == "formdata" {
+        if !st.formdata_listeners && &*ty == "formdata" {
             st.formdata_listeners = true;
         }
-        let ty = LocalName::from(ty);
         *st.by_type.entry(ty.clone()).or_insert(0) += 1;
         list.push(Listener {
             id: st.next_id,
@@ -304,9 +559,9 @@ impl Dom {
         callback: ListenerHandle,
         capture: bool,
     ) -> Option<ListenerHandle> {
+        let ty = LocalName::from(ty);
         let list = self.events.map.get_mut(&target)?;
-        let pos = list.iter().position(|l| l.callback == callback && l.capture == capture && &*l.ty == ty)?;
-        let l = list.remove(pos);
+        let l = list.remove_by_key(&ty, callback, capture)?;
         if list.is_empty() {
             self.events.map.remove(&target);
         }
@@ -343,19 +598,14 @@ impl Dom {
         callback: ListenerHandle,
         capture: bool,
     ) -> Option<u32> {
-        self.events
-            .map
-            .get(&target)?
-            .iter()
-            .find(|l| l.callback == callback && l.capture == capture && &*l.ty == ty)
-            .map(|l| l.id)
+        let ty = LocalName::from(ty);
+        self.events.map.get(&target)?.id_for_key(&ty, callback, capture)
     }
 
     /// Removes only the registration originally attached to an AbortSignal.
     pub fn abort_listener(&mut self, target: TargetKey, registration: u32) {
         let Some(list) = self.events.map.get_mut(&target) else { return };
-        let Some(pos) = list.iter().position(|l| l.id == registration) else { return };
-        let listener = list.remove(pos);
+        let Some(listener) = list.remove_by_id(registration) else { return };
         if list.is_empty() {
             self.events.map.remove(&target);
         }
@@ -365,7 +615,7 @@ impl Dom {
 
     /// Whether any listener entry of `target` still uses `callback`.
     pub fn handle_in_use(&self, target: TargetKey, callback: ListenerHandle) -> bool {
-        self.events.map.get(&target).is_some_and(|l| l.iter().any(|x| x.callback == callback))
+        self.events.map.get(&target).is_some_and(|l| l.contains_handle(callback))
     }
 
     /// Nodes with listeners that became connected since the last call.
@@ -420,7 +670,9 @@ impl Dom {
                 });
                 if let Some(hook) = hook {
                     callbacks.clear();
-                    callbacks.extend(listeners.into_iter().flatten().map(|l| l.callback));
+                    if let Some(l) = listeners {
+                        l.extend_callbacks(&mut callbacks);
+                    }
                     hook(self.id_of(i), pin, &callbacks);
                 }
             }
@@ -445,12 +697,14 @@ impl Dom {
 
     /// Whether this target has a registered listener of the given type.
     pub fn has_listener_for(&self, target: TargetKey, ty: &str) -> bool {
-        self.events.map.get(&target).is_some_and(|list| list.iter().any(|listener| &*listener.ty == ty))
+        let ty = LocalName::from(ty);
+        self.events.map.get(&target).is_some_and(|list| list.has_type(&ty))
     }
 
     /// How many listeners of the given type this target has.
     pub fn listener_count_for(&self, target: TargetKey, ty: &str) -> usize {
-        self.events.map.get(&target).map_or(0, |list| list.iter().filter(|listener| &*listener.ty == ty).count())
+        let ty = LocalName::from(ty);
+        self.events.map.get(&target).map_or(0, |list| list.count_type(&ty))
     }
 
     pub fn has_listeners(&self, target: TargetKey) -> bool {
@@ -485,18 +739,20 @@ impl Dom {
     fn snapshot_into(&self, target: TargetKey, ty: &LocalName, out: &mut Vec<Listener>) {
         out.clear();
         if let Some(list) = self.events.map.get(&target) {
-            out.extend(list.iter().filter(|l| &l.ty == ty).cloned());
+            list.extend_for_type(ty, out);
         }
     }
     fn listener_live(&self, target: TargetKey, id: u32) -> bool {
-        self.events.map.get(&target).is_some_and(|l| l.iter().any(|x| x.id == id))
+        self.events.map.get(&target).is_some_and(|l| l.contains_id(id))
     }
     fn remove_listener_id(&mut self, target: TargetKey, id: u32) {
         let st = &mut self.events;
         if let Some(list) = st.map.get_mut(&target) {
-            if let Some(pos) = list.iter().position(|l| l.id == id) {
-                let l = list.remove(pos);
+            if let Some(l) = list.remove_by_id(id) {
                 ListenerStore::uncount(&mut st.by_type, &l.ty);
+                if list.is_empty() {
+                    st.map.remove(&target);
+                }
             }
         }
     }
@@ -776,9 +1032,10 @@ pub fn dispatch_on_path(
             if ev.is_trusted && ev.cancelable && matches!(&*ev.ty, "wheel" | "touchstart" | "touchmove") {
                 let ty = ev.ty.clone();
                 let wheel = &*ty == "wheel";
+                let mw = LocalName::from("mousewheel");
                 ev.cancelable = items.iter().any(|item| {
                     d.events.map.get(&item.invocation_target).is_some_and(|listeners| {
-                        listeners.iter().any(|l| !l.passive && if wheel { matches!(&*l.ty, "wheel" | "mousewheel") } else { l.ty == ty })
+                        listeners.has_non_passive(&ty) || (wheel && listeners.has_non_passive(&mw))
                     })
                 });
             }

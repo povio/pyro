@@ -3434,7 +3434,10 @@ simple_class!(HtmlSelectElement, "HTMLSelectElement", HtmlElement, |def| {
     });
     def.accessor(
         "length",
-        |s, n| Ok(s.number(n.page().dom.borrow().select_options(n.id).js()?.len() as f64)),
+        |s, n| {
+            let dom = n.page().dom.borrow();
+            Ok(s.number(collections::shared_members(n.page(), &dom, n.id, &CollectionKind::Options).len() as f64))
+        },
         |_s, n, v| collections::options_set_length(n.page(), n.id, v),
     );
     def.accessor(
@@ -3456,13 +3459,19 @@ simple_class!(HtmlSelectElement, "HTMLSelectElement", HtmlElement, |def| {
     def.pure_method("item", 1, |s, n, a| {
         a.require(1, "HTMLSelectElement.item")?;
         let i = to_u32(a.get(0))? as usize;
-        let o = n.page().dom.borrow().select_options(n.id).js()?.get(i).copied();
+        let o = {
+            let dom = n.page().dom.borrow();
+            collections::shared_members(n.page(), &dom, n.id, &CollectionKind::Options).get(i).copied()
+        };
         node_value(s, n.page(), o)
     });
     // Indexed properties make it iterable (Web IDL).
     def.indexed_iterator();
     def.indexed(|s, n, i| {
-        let o = n.page().dom.borrow().select_options(n.id).js()?.get(i as usize).copied();
+        let o = {
+            let dom = n.page().dom.borrow();
+            collections::shared_members(n.page(), &dom, n.id, &CollectionKind::Options).get(i as usize).copied()
+        };
         match o {
             Some(o) => Ok(Some(wrap_node(s, n.page(), o)?.value())),
             None => Ok(None),
@@ -3482,7 +3491,8 @@ simple_class!(HtmlSelectElement, "HTMLSelectElement", HtmlElement, |def| {
             return Ok(s.null());
         }
         let dom = n.page().dom.borrow();
-        let found = dom.select_options(n.id).js()?.into_iter().find(|&o| {
+        let opts = collections::shared_members(n.page(), &dom, n.id, &CollectionKind::Options);
+        let found = opts.iter().copied().find(|&o| {
             dom.element(o).is_ok_and(|e| e.id() == Some(name.as_str()) || e.attr("name") == Some(name.as_str()))
         });
         drop(dom);
@@ -3579,7 +3589,15 @@ simple_class!(HtmlOptionElement, "HTMLOptionElement", HtmlElement, |def| {
     );
     def.accessor(
         "selected",
-        |s, n| Ok(s.boolean(n.page().dom.borrow().option_selected(n.id).js()?)),
+        |s, n| {
+            let dom = n.page().dom.borrow();
+            let selected = if let Some(select) = dom.option_single_select(n.id) {
+                collections::shared_members(n.page(), &dom, select, &CollectionKind::SelectedOptions).contains(&n.id)
+            } else {
+                dom.option_selected(n.id).js()?
+            };
+            Ok(s.boolean(selected))
+        },
         |_s, n, v| n.page().dom.borrow_mut().set_option_selected(n.id, v.to_bool()).js(),
     );
     def.getter("index", |s, n| {
@@ -3587,8 +3605,8 @@ simple_class!(HtmlOptionElement, "HTMLOptionElement", HtmlElement, |def| {
         let mut p = dom.parent(n.id).js()?;
         while let Some(x) = p {
             if dom.element(x).is_ok_and(|e| &*e.name.local == "select") {
-                let opts = dom.select_options(x).js()?;
-                return Ok(s.number(opts.iter().position(|&o| o == n.id).unwrap_or(0) as f64));
+                let idx = collections::collection_member_index(n.page(), &dom, x, &CollectionKind::Options, n.id);
+                return Ok(s.number(idx.unwrap_or(0) as f64));
             }
             p = dom.parent(x).js()?;
         }

@@ -462,6 +462,8 @@ pub struct Dom {
     /// An `<input>` was created: radios joining a group by insertion uncheck
     /// the rest of it (`Dom::radio_joined_group`; none before).
     pub(crate) input_seen: bool,
+    /// Radio `<input>` slots indexed by non-empty `name` attribute for O(1) `radio_group` lookups.
+    pub(crate) radio_by_name: rustc_hash::FxHashMap<String, rustc_hash::FxHashSet<u32>>,
     /// `replace_all` is removing children whose options it already handled
     /// (`Dom::options_before_remove_children`).
     pub(crate) options_batch_removal: bool,
@@ -652,6 +654,7 @@ impl Dom {
             select_seen: false,
             dialog_seen: false,
             input_seen: false,
+            radio_by_name: Default::default(),
             options_batch_removal: false,
             selectedcontent_updating: false,
             selectedcontent_flushing: false,
@@ -1405,6 +1408,10 @@ impl Dom {
         let i = self.alloc(kind, owner_doc);
         if self.blob_hyperlinks.is_some() {
             self.capture_hyperlink_blob(i);
+        }
+        if matches!(&self.n(i).kind, NodeKind::Element(e) if e.is_html() && e.name.local == local_name!("input")) {
+            self.input_seen = true;
+            self.radio_index_add(i);
         }
         i
     }
@@ -4890,6 +4897,7 @@ impl Dom {
                 // A copy of an element whose nonce was hidden keeps that nonce in its slot (its
                 // attribute is the emptied one the clone copied).
                 self.copy_hidden_nonce(n, id);
+                self.radio_index_add(id.idx);
                 id.idx
             }
             NodeKind::Text(s) => {
@@ -6718,6 +6726,9 @@ impl Dom {
     }
 
     fn free_slot(&mut self, i: u32, component_root: u32) {
+        if !self.radio_by_name.is_empty() {
+            self.radio_index_remove_slot(i);
+        }
         self.forget_hyperlink_blob(i);
         if !self.value_ranges.is_empty() { self.disconnect_value_ranges(i); }
         if !self.invoker_targets.is_empty() {

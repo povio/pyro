@@ -1235,6 +1235,181 @@ const SCENARIOS = [
     },
   },
   {
+    name: 'hotpath.events.listeners500',
+    group: 'hotpath',
+    what: 'Add 500 listeners on document.body, dispatch 50 events, and remove all 500 listeners',
+    iterations: 30,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, 'about:blank');
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const ok = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => {
+          const b = document.body;
+          const fns = new Array(500);
+          let calls = 0;
+          for (let k = 0; k < 500; k++) {
+            const fn = () => { calls++; };
+            fns[k] = fn;
+            b.addEventListener('click', fn);
+          }
+          const ev = new Event('click');
+          for (let d = 0; d < 20; d++) b.dispatchEvent(ev);
+          for (let k = 0; k < 500; k++) b.removeEventListener('click', fns[k]);
+          return calls;
+        })()`,
+      );
+      assert(ok === 10000, 'events listeners500 calls');
+    },
+  },
+  {
+    name: 'hotpath.radio.group500',
+    group: 'hotpath',
+    what: 'Insert 200 checked radios in a 2000-row document and query :indeterminate',
+    iterations: 20,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=2000`);
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const n = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => {
+          const wrap = document.createElement('div');
+          wrap.id = 'rg';
+          for (let k = 0; k < 200; k++) {
+            const r = document.createElement('input');
+            r.type = 'radio';
+            r.name = 'grp';
+            r.checked = true;
+            wrap.appendChild(r);
+          }
+          document.body.prepend(wrap);
+          wrap.lastElementChild.checked = false;
+          const count = document.querySelectorAll('#rg input:indeterminate').length;
+          wrap.remove();
+          return count;
+        })()`,
+      );
+      assert(n === 200, 'radio group500 indeterminate count');
+    },
+  },
+  {
+    name: 'hotpath.select.options500',
+    group: 'hotpath',
+    what: 'Read length, item[i], .selected, and .index across 500 <option>s on a <select>',
+    iterations: 30,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, 'about:blank');
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => {
+          const sel = document.createElement('select');
+          sel.id = 'sel';
+          for (let k = 0; k < 500; k++) {
+            const o = document.createElement('option');
+            o.value = String(k);
+            o.textContent = 'Opt ' + k;
+            sel.appendChild(o);
+          }
+          document.body.appendChild(sel);
+          return sel.length;
+        })()`,
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const sum = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => {
+          const sel = document.getElementById('sel');
+          let idxSum = 0;
+          let selCount = 0;
+          for (let k = 0; k < sel.length; k++) {
+            const o = sel[k];
+            if (o.selected) selCount++;
+            idxSum += o.index;
+          }
+          return selCount === 1 && sel.options.length === 500 ? idxSum : -1;
+        })()`,
+      );
+      assert(sum === (500 * 499) / 2, 'select options500 index sum');
+    },
+  },
+  {
+    name: 'hotpath.form.elementsNamed500',
+    group: 'hotpath',
+    what: 'Look up 500 named inputs on form.elements[name]',
+    iterations: 30,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, 'about:blank');
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => {
+          const f = document.createElement('form');
+          f.id = 'frm';
+          for (let k = 0; k < 500; k++) {
+            const inp = document.createElement('input');
+            inp.name = 'f' + k;
+            f.appendChild(inp);
+          }
+          document.body.appendChild(f);
+          return f.elements.length;
+        })()`,
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const ok = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => {
+          const els = document.getElementById('frm').elements;
+          let hits = 0;
+          for (let k = 0; k < 500; k++) {
+            if (els['f' + k]) hits++;
+          }
+          return hits;
+        })()`,
+      );
+      assert(ok === 500, 'form elementsNamed500 hits');
+    },
+  },
+  {
+    name: 'hotpath.headers.append500',
+    group: 'hotpath',
+    what: 'Append 500 values to the same Headers key',
+    iterations: 40,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, 'about:blank');
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const len = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => {
+          const h = new Headers();
+          for (let k = 0; k < 500; k++) h.append('x-test', 'v' + k);
+          return h.get('x-test').length;
+        })()`,
+      );
+      assert(len > 2000, 'headers append500 length');
+    },
+  },
+  {
     name: 'ax.partialTree.2k',
     group: 'accessibility',
     what: 'Accessibility.getPartialAXTree with relatives on an element in a 2000-row document',

@@ -502,6 +502,7 @@ impl Dom {
         if track_href && old_href.as_deref() != crate::blob_hyperlinks::hyperlink_href(e) {
             self.capture_hyperlink_blob(i);
         }
+        self.radio_index_add(i);
         self.resummarize(i);
         self.note_inline_handlers(i);
         self.note_inline_style(i);
