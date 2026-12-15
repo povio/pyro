@@ -252,6 +252,29 @@ const KEY_LOCATION: u64 = 0x4c6f_6361_7469_6f6e;
 pub(crate) const KEY_HISTORY: u64 = 0x4869_7374_6f72_7900;
 const KEY_PERFORMANCE: u64 = 0x5065_7266_6f72_6d00;
 
+/// Realm helper-cache slots that strongly root the per-document `location` and `history`
+/// wrappers so GC (including `--fork` pre-fork GC) cannot collect them and drop expando
+/// properties such as `history.replaceState = ...`.
+const LOCATION_SLOT: &str = "pyroWindowLocation";
+const HISTORY_SLOT: &str = "pyroWindowHistory";
+
+/// The realm's `History` wrapper, strongly rooted for the lifetime of the current document.
+pub(crate) fn history_object<'s>(s: &Scope<'s>, nav: &Rc<PageNav>) -> JsResult<Object<'s>> {
+    let key = IdentityKey(KEY_HISTORY, 0);
+    if let Some(o) = s.lookup_identity(key) {
+        return Ok(o);
+    }
+    let history = s.wrap::<History>(nav.clone(), Some(key))?;
+    s.keep_value(HISTORY_SLOT, history.value());
+    Ok(history)
+}
+
+/// Drops the realm's cached `History` wrapper when a reused `Window` switches to a new document.
+pub(crate) fn reset_history(s: &Scope<'_>) {
+    s.forget_identity(IdentityKey(KEY_HISTORY, 0));
+    s.keep_value(HISTORY_SLOT, s.undefined());
+}
+
 impl pyro_webapi::WindowHost for WindowData {
     fn page(&self) -> &Rc<pyro_webapi::PageDom> {
         &self.target.page
@@ -273,6 +296,7 @@ fn location_object<'s>(s: &Scope<'s>, w: &WindowData) -> JsResult<Object<'s>> {
         return Ok(o);
     }
     let location = s.wrap::<Location>(w.nav.clone(), Some(key))?;
+    s.keep_value(LOCATION_SLOT, location.value());
     let install = s.kept_value(LOCATION_INSTALL);
     if let Some(install) = install.and_then(|v| v.as_object()) {
         let target_frame = w.frame;
@@ -487,7 +511,7 @@ impl JsClass for Window {
             },
         )
         .unforgeable_last_accessor();
-        def.getter("history", |s, w| Ok(s.wrap::<History>(w.nav.clone(), Some(IdentityKey(KEY_HISTORY, 0)))?.value()));
+        def.getter("history", |s, w| Ok(history_object(s, &w.nav)?.value()));
         // Navigation API, made on the realm's first use.
         def.accessor(
             "navigation",
