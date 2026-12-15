@@ -633,6 +633,12 @@ pub struct BaseDocument {
     /// (`NodeFlags::CV_DETERMINED`), those a query forced to render (`CV_FORCED`), and the scroll
     /// position relevance was last determined at (`update_content_visibility`).
     pub(crate) cv_auto: HashSet<NodeId>,
+    /// pyro: elements newly styled with `content-visibility: auto` in `RecalcStyle`
+    /// that have not yet had `CV_DETERMINED` set (`skip_new_content_visibility_auto`).
+    pub(crate) cv_auto_candidates: Vec<NodeId>,
+    /// pyro: elements styled with `overflow: auto`/`scroll` or `scrollbar-gutter: stable`
+    /// (or holding active classic scrollbar state) (`update_auto_scrollbars`).
+    pub(crate) auto_scrollbar_nodes: HashSet<NodeId>,
     /// pyro: the anchors each absolutely positioned box resolved at its last layout, with the
     /// layout pass (`cv_layout_pass`) that laid it out (`BaseDocument::record_cv_anchor_use`).
     pub(crate) cv_anchor_uses: RefCell<HashMap<NodeId, (u64, Vec<NodeId>)>>,
@@ -1199,6 +1205,8 @@ impl BaseDocument {
             has_canvas: false,
             sub_document_nodes: HashSet::new(),
             cv_auto: HashSet::new(),
+            cv_auto_candidates: Vec::new(),
+            auto_scrollbar_nodes: HashSet::new(),
             cv_anchor_uses: RefCell::new(HashMap::new()),
             cv_layout_pass: std::cell::Cell::new(0),
             cv_anchor_frame: HashSet::new(),

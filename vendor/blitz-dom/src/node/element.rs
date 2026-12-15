@@ -1908,7 +1908,7 @@ pub enum Marker {
 #[derive(Clone)]
 pub enum ListItemLayoutPosition {
     Inside,
-    Outside(Box<parley::Layout<TextBrush>>),
+    Outside(std::sync::Arc<parley::Layout<TextBrush>>),
 }
 
 impl std::fmt::Debug for ListItemLayout {

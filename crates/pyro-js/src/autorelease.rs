@@ -25,7 +25,11 @@ impl Pool {
 
 #[cfg(target_os = "macos")]
 impl Pool {
+    #[inline]
     pub(crate) fn new() -> Self {
+        if pyro_jsc_sys::SOURCE_BUILD {
+            return Self(std::ptr::null_mut());
+        }
         // SAFETY: paired with Drop on this thread; the raw pointer is !Send.
         Self(unsafe { pyro_jsc_sys::autorelease::objc_autoreleasePoolPush() })
     }
@@ -33,7 +37,11 @@ impl Pool {
 
 #[cfg(target_os = "macos")]
 impl Drop for Pool {
+    #[inline]
     fn drop(&mut self) {
+        if pyro_jsc_sys::SOURCE_BUILD {
+            return;
+        }
         // SAFETY: the private guard stays in the synchronous frame that pushed it.
         unsafe { pyro_jsc_sys::autorelease::objc_autoreleasePoolPop(self.0) };
     }

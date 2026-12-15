@@ -1104,6 +1104,39 @@ impl StyleEngine {
         })
     }
 
+    /// Zero-allocation check for whether `el`'s own box paints a background color/image
+    /// or visible border (used by `perf/shift.rs` instead of serializing 6+ CSS properties).
+    pub fn paints_own_box(&self, dom: &Dom, el: NodeId) -> Option<bool> {
+        let s = self.stylo_style(dom, el)?;
+        let color = s.slow_clone_color();
+        let bg = s.get_background();
+        if bg.background_color.resolve_to_absolute(&color).alpha > 0.0 {
+            return Some(true);
+        }
+        if bg.background_image.0.iter().any(|img| !matches!(img, style::values::computed::Image::None)) {
+            return Some(true);
+        }
+        let b = s.get_border();
+        let vis = |st: style::values::computed::BorderStyle, w: f32, c: &style::values::computed::Color| {
+            !matches!(st, style::values::computed::BorderStyle::None | style::values::computed::BorderStyle::Hidden)
+                && w > 0.0
+                && c.resolve_to_absolute(&color).alpha > 0.0
+        };
+        Some(
+            vis(b.border_top_style, b.border_top_width.0.to_f32_px(), &b.border_top_color)
+                || vis(b.border_right_style, b.border_right_width.0.to_f32_px(), &b.border_right_color)
+                || vis(b.border_bottom_style, b.border_bottom_width.0.to_f32_px(), &b.border_bottom_color)
+                || vis(b.border_left_style, b.border_left_width.0.to_f32_px(), &b.border_left_color),
+        )
+    }
+
+    /// Zero-allocation check for `direction: rtl` on `el`.
+    pub fn is_rtl(&self, dom: &Dom, el: NodeId) -> Option<bool> {
+        self.owns(dom, el)?;
+        let s = self.external_style(dom, el)?;
+        Some(s.get_inherited_box().direction == style::computed_values::direction::T::Rtl)
+    }
+
     pub fn registered_value_components(&self, dom: &Dom, el: NodeId, name: &str) -> Option<Vec<(&'static str, String)>> {
         use style::properties::PropertyId;
         use style::properties_and_values::value::ComputedValueComponent as C;

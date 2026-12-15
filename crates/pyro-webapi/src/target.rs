@@ -807,6 +807,10 @@ struct Invoker<'a> {
     /// was built (DOM "invocation-target-in-shadow-tree"); a listener that
     /// moves a node during dispatch does not change it.
     in_shadow: Vec<TargetKey>,
+    /// Cached `(target, dom_version)` confirmed to belong to `page.document()`.
+    last_target_same_doc: Option<(TargetKey, u64)>,
+    /// Cached `(realm_id, Realm)` to avoid `HashMap` lookup + `Weak::upgrade` per listener.
+    last_realm: Option<(RealmId, pyro_js::Realm)>,
 }
 
 /// ECMAScript IsArray throws for a revoked Proxy and runs no trap of a live
@@ -848,17 +852,45 @@ impl ListenerInvoker for Invoker<'_> {
         // ToggleEvent from hidePopover on an inactive document, where active
         // parent listeners still run; `cannot_run` below still checks the
         // callback's own realm).
-        if self.event.iface != crate::event::EventInterface::ToggleEvent
-            && !target_is_fully_active(self.page, target)
-        {
-            return;
+        if self.event.iface != crate::event::EventInterface::ToggleEvent {
+            let active = if matches!(target, TargetKey::Node(_)) {
+                let ver = self.page.dom.borrow().version();
+                if self.last_target_same_doc == Some((target, ver)) {
+                    self.page.is_fully_active()
+                } else {
+                    let same_doc = {
+                        let dom = self.page.dom.borrow();
+                        dom.key_node(target)
+                            .and_then(|id| dom.node_document(id).ok())
+                            .is_some_and(|doc| doc == self.page.document())
+                    };
+                    if same_doc {
+                        self.last_target_same_doc = Some((target, ver));
+                        self.page.is_fully_active()
+                    } else {
+                        target_is_fully_active(self.page, target)
+                    }
+                }
+            } else {
+                self.page.is_fully_active()
+            };
+            if !active {
+                return;
+            }
         }
         // The relatedTarget as this invocation target sees it (DOM "invoke").
         self.event.fields.borrow_mut().related_target = self.event.state.borrow().related_target;
         let realm_id = RealmId((callback.0 >> 32) as u32);
         let is_handler = callback.0 as u32 & HANDLER_SLOT != 0;
         let slot = callback.0 as u32 & !HANDLER_SLOT;
-        let Some(realm) = self.page.listener_realm(realm_id) else { return };
+        let realm = match &self.last_realm {
+            Some((id, r)) if *id == realm_id && !r.is_disposed() => r.clone(),
+            _ => {
+                let Some(r) = self.page.listener_realm(realm_id) else { return };
+                self.last_realm = Some((realm_id, r.clone()));
+                r
+            }
+        };
         // A lingering realm (e.g. an iframe that navigated away) still keeps its
         // wrappers alive so a cross-realm listener owned by an active parent can run;
         // `realm.scope()` rejects truly destroyed realms, and `cannot_run` below
@@ -892,7 +924,7 @@ impl ListenerInvoker for Invoker<'_> {
             Ok(None) => return,
             Err(e) => return s.report_exception(&e),
         };
-        let callback_realm = s.object_realm(owner).filter(|r| r.id() != realm_id && !r.is_disposed());
+        let callback_realm = s.other_object_realm(owner).filter(|r| !r.is_disposed());
         let callback_scope = callback_realm.as_ref().and_then(|r| r.scope().ok());
         // `cs`: the callback's realm, which is entered for the call, owns the
         // current event and reports the exception.
@@ -900,10 +932,14 @@ impl ListenerInvoker for Invoker<'_> {
         // HTML "check if we can run script" for the callback's realm: a listener or handler
         // function its embedder added to a document sandboxed without `allow-scripts` or to an
         // inactive child document still runs if the callback's own document is fully active.
-        let cannot_run = page_of(cs).map_or_else(
-            |_| !self.page.is_fully_active() || self.page.scripting_disabled(),
-            |p| !p.is_fully_active() || p.scripting_disabled(),
-        );
+        let cannot_run = if callback_scope.is_none() {
+            !self.page.is_fully_active() || self.page.scripting_disabled()
+        } else {
+            page_of(cs).map_or_else(
+                |_| !self.page.is_fully_active() || self.page.scripting_disabled(),
+                |p| !p.is_fully_active() || p.scripting_disabled(),
+            )
+        };
         if cannot_run {
             return;
         }
@@ -916,12 +952,16 @@ impl ListenerInvoker for Invoker<'_> {
         // back, past the call, its microtask checkpoint and the exception
         // report, which run script; the previous value is rooted the same way
         // by the listener call one level up.
-        let in_shadow = self.in_shadow.contains(&current);
+        let in_shadow = !self.in_shadow.is_empty() && self.in_shadow.contains(&current);
         let mut swapped: Option<Option<Value<'_>>> = None;
         let mut ev_root: Option<Value<'_>> = None;
         // Long Animation Frames' script entry of this listener (the call and the microtask
         // checkpoint it ends with; the exception report below is not part of it).
-        let listener_loc = self.page.listener_locations.borrow().get(&(current, callback.0)).cloned();
+        let listener_loc = if !pyro_js::in_script() {
+            self.page.listener_locations.borrow().get(&(current, callback.0)).cloned()
+        } else {
+            None
+        };
         let span = crate::perf::script::ScriptSpan::begin_with_location(
             self.page,
             &s,
@@ -964,13 +1004,17 @@ impl ListenerInvoker for Invoker<'_> {
             // HTML "callback context": if `addEventListener` was called from a different incumbent
             // realm (e.g. a parent frame registering a child's bound function or listener object),
             // invoke the callback through that incumbent realm's scope so `entry_realm()` sees it.
-            let incumbent_realm = self
-                .page
-                .listener_incumbents
-                .borrow()
-                .get(&(current, callback.0))
-                .and_then(|w| w.upgrade())
-                .filter(|r| !r.is_disposed() && r.id() != cs.realm().id());
+            let incumbent_realm = {
+                let incumbents = self.page.listener_incumbents.borrow();
+                if incumbents.is_empty() {
+                    None
+                } else {
+                    incumbents
+                        .get(&(current, callback.0))
+                        .and_then(|w| w.upgrade())
+                        .filter(|r| !r.is_disposed() && r.id() != cs.realm().id())
+                }
+            };
             let incumbent_scope = incumbent_realm.as_ref().and_then(|r| r.scope().ok());
             let call_s = incumbent_scope.as_ref().unwrap_or(cs);
             let (Some(fo), ev) = (call_s.rehome(fo.value()).as_object(), call_s.rehome(ev.value())) else { return Ok(()) };
@@ -1212,7 +1256,13 @@ fn dispatch_at(
             Vec::new()
         }
     };
-    let mut inv = Invoker { page, event, in_shadow };
+    let mut inv = Invoker {
+        page,
+        event,
+        in_shadow,
+        last_target_same_doc: None,
+        last_realm: None,
+    };
     // Event Timing and Soft Navigations see the listeners of trusted events run (`perf`).
     let perf_tokens = crate::perf::dispatch_begin(page, event);
     let result = dispatch_on_path(&page.dom, target, &path, &event.state, &mut inv, before_listeners);

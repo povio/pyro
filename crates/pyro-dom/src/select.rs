@@ -1104,9 +1104,7 @@ impl Dom {
                     crate::forms::InputType::Checkbox => {
                         e.attr_local(&local_name!("switch")).is_none() && e.control().is_some_and(|c| c.indeterminate)
                     }
-                    crate::forms::InputType::Radio => {
-                        self.radio_group(idx).into_iter().all(|r| !self.checkedness_idx(r))
-                    }
+                    crate::forms::InputType::Radio => !self.radio_group_has_checked(idx),
                     _ => false,
                 },
                 Some("progress") => e.attr_local(&local_name!("value")).is_none(),

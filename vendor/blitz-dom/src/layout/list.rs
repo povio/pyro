@@ -21,6 +21,40 @@ pub(super) fn collect_list_item_children(
     reversed: bool,
     node_id: NodeId,
 ) {
+    use style::selector_parser::PseudoElement;
+    use style::stylesheets::Origin;
+    let has_author_or_user_marker_rules = doc
+        .stylist
+        .cascade_data()
+        .borrow_for_origin(Origin::Author)
+        .has_rules_for_pseudo(&PseudoElement::Marker)
+        || doc
+            .stylist
+            .cascade_data()
+            .borrow_for_origin(Origin::User)
+            .has_rules_for_pseudo(&PseudoElement::Marker);
+    let mut symbol_cache = style::FxHashMap::default();
+    collect_list_item_children_inner(
+        doc,
+        index,
+        reversed,
+        node_id,
+        has_author_or_user_marker_rules,
+        &mut symbol_cache,
+    );
+}
+
+type SymbolMarkerCache =
+    style::FxHashMap<(usize, bool, Option<bool>), std::sync::Arc<parley::Layout<crate::node::TextBrush>>>;
+
+fn collect_list_item_children_inner(
+    doc: &mut BaseDocument,
+    index: &mut usize,
+    reversed: bool,
+    node_id: NodeId,
+    has_author_or_user_marker_rules: bool,
+    symbol_cache: &mut SymbolMarkerCache,
+) {
     let mut children = doc.nodes[node_id].children.clone();
     // pyro: a `::before` or `::after` box is a list item too (`display: list-item`).
     if let Some(before) = doc.nodes[node_id].before() {
@@ -47,7 +81,9 @@ pub(super) fn collect_list_item_children(
             };
             pseudo.copied().unwrap_or(*index as i32 + 1)
         };
-        if let Some(layout) = node_list_item_child(doc, child, number) {
+        if let Some(layout) =
+            node_list_item_child(doc, child, number, has_author_or_user_marker_rules, symbol_cache)
+        {
             let node = &mut doc.nodes[child];
             let element_data = node.element_data_mut().unwrap();
             let inside = matches!(layout.position, ListItemLayoutPosition::Inside);
@@ -63,7 +99,16 @@ pub(super) fn collect_list_item_children(
                 marker_changed(node);
             }
             *index += 1;
-            crate::util::ensure_stack(|| collect_list_item_children(doc, index, reversed, child));
+            crate::util::ensure_stack(|| {
+                collect_list_item_children_inner(
+                    doc,
+                    index,
+                    reversed,
+                    child,
+                    has_author_or_user_marker_rules,
+                    symbol_cache,
+                )
+            });
         } else {
             // Unset marker in case it was previously set
             let node = &mut doc.nodes[child];
@@ -85,10 +130,26 @@ pub(super) fn collect_list_item_children(
                         && display.inside() == style::values::specified::box_::DisplayInside::Flow)
             }) {
                 match list_numbering(doc, child) {
-                    Some((mut own, own_reversed)) => {
-                        crate::util::ensure_stack(|| collect_list_item_children(doc, &mut own, own_reversed, child))
-                    }
-                    None => crate::util::ensure_stack(|| collect_list_item_children(doc, index, reversed, child)),
+                    Some((mut own, own_reversed)) => crate::util::ensure_stack(|| {
+                        collect_list_item_children_inner(
+                            doc,
+                            &mut own,
+                            own_reversed,
+                            child,
+                            has_author_or_user_marker_rules,
+                            symbol_cache,
+                        )
+                    }),
+                    None => crate::util::ensure_stack(|| {
+                        collect_list_item_children_inner(
+                            doc,
+                            index,
+                            reversed,
+                            child,
+                            has_author_or_user_marker_rules,
+                            symbol_cache,
+                        )
+                    }),
                 }
             }
         }
@@ -122,6 +183,8 @@ fn node_list_item_child(
     doc: &mut BaseDocument,
     child_id: NodeId,
     number: i32,
+    has_author_or_user_marker_rules: bool,
+    symbol_cache: &mut SymbolMarkerCache,
 ) -> Option<ListItemLayout> {
     let node = &doc.nodes[child_id];
 
@@ -185,9 +248,37 @@ fn node_list_item_child(
         )
             .then(default_size),
     };
+    // pyro: when no author/user `::marker` rule exists (and the item is not in a shadow tree,
+    // has no `::marker` animations, no `text-combine-upright`, no `text-transform` override needed,
+    // and is not one of the UA-suppressed element tags), only the UA universal `::marker` rule
+    // applies (`unicode-bidi: isolate; font-variant-numeric: tabular-nums; text-transform: none;
+    // text-indent: 0`). Skipping Stylo pseudo-style cascade and `marker_style_node` slab
+    // allocation avoids O(N) cascades, slab nodes, and Parley marker builds on long lists.
+    let ua_only_marker = !has_author_or_user_marker_rules
+        && {
+            use style::dom::TElement;
+            let n = &doc.nodes[child_id];
+            n.containing_shadow().is_none()
+                && n.element_data().is_some_and(|e| {
+                    e.sampled_marker().is_none()
+                        && !matches!(
+                            e.name.local.as_ref(),
+                            "geolocation" | "install" | "usermedia" | "camera" | "microphone"
+                        )
+                })
+        }
+        && matches!(
+            styles.get_inherited_text().text_combine_upright,
+            style::values::computed::text::TextCombineUpright::None
+        )
+        && styles.get_inherited_text().text_transform.is_empty();
     // pyro: the item's `::marker` style, on a node of its own (the marker text's brush), and
     // the marker's `content`: `none` leaves no marker, strings replace it (CSS Lists 3 § 3.2).
-    let (marker_style, rule_style) = item_marker_style(doc, child_id, &styles);
+    let (marker_style, rule_style) = if ua_only_marker {
+        (None, None)
+    } else {
+        item_marker_style(doc, child_id, &styles)
+    };
     // pyro: content that reads other counters is evaluated with the document's counters
     // (`layout::counters`); the first such marker turns that evaluation on.
     let content = match rule_style.as_ref() {
@@ -287,74 +378,95 @@ fn node_list_item_child(
             ListItemLayoutPosition::Inside
         }
         ListStylePosition::Outside => {
-            let mut parley_style = stylo_to_parley::style(brush, text_style);
-            // pyro: an outside marker is `white-space: pre` whatever its style says, as Chrome's
-            // style adjuster makes it (the UA sheet leaves inside markers the item's white-space):
-            // its suffix space takes room, as a no-break space of a `content` string does, and
-            // it never wraps.
-            parley_style.white_space_collapse = parley::WhiteSpaceCollapse::Preserve;
-            parley_style.text_wrap_mode = parley::TextWrapMode::NoWrap;
-            match tabular_nums {
-                Some(true) => {
-                    parley_style.font_features = parley::FontFeatures::List(std::borrow::Cow::Owned(
-                        stylo_to_parley::with_tabular_nums(&parley_style.font_features),
-                    ));
-                }
-                Some(false) => {
-                    parley_style.font_features = parley::FontFeatures::List(std::borrow::Cow::Owned(
-                        stylo_to_parley::without_tabular_nums(&parley_style.font_features),
-                    ));
-                }
-                None => {}
-            }
-
             // pyro: blitz-paint paints a disc, circle or square as a shape sized from the item's
             // font (Blink's `ListMarker::RelativeSymbolMarkerRect`), so their layout is a line of
-            // that font.
+            // that font (always `"x"`). Items sharing the same `ComputedValues` reuse one `Arc`.
             let symbol = matches!(marker, Marker::Char('•' | '◦' | '▪') | Marker::Image { .. });
-            // (A `content` string is text in the marker's own font.)
-            if let Some(font_family) = font_for_bullet_style(list_style_type).filter(|_| !symbol && !from_content) {
-                parley_style.font_family = font_family;
+            let is_rtl = text_style.clone_direction() == style::computed_values::direction::T::Rtl;
+            let cache_key = if symbol && marker_style.is_none() {
+                Some((styles.raw_ptr().as_ptr() as usize, is_rtl, tabular_nums))
+            } else {
+                None
+            };
+            let layout = if let Some(cached) = cache_key.and_then(|k| symbol_cache.get(&k)) {
+                std::sync::Arc::clone(cached)
+            } else {
+                let mut parley_style = stylo_to_parley::style(brush, text_style);
+                // pyro: an outside marker is `white-space: pre` whatever its style says, as Chrome's
+                // style adjuster makes it (the UA sheet leaves inside markers the item's white-space):
+                // its suffix space takes room, as a no-break space of a `content` string does, and
+                // it never wraps.
+                parley_style.white_space_collapse = parley::WhiteSpaceCollapse::Preserve;
+                parley_style.text_wrap_mode = parley::TextWrapMode::NoWrap;
+                match tabular_nums {
+                    Some(true) => {
+                        parley_style.font_features = parley::FontFeatures::List(std::borrow::Cow::Owned(
+                            stylo_to_parley::with_tabular_nums(&parley_style.font_features),
+                        ));
+                    }
+                    Some(false) => {
+                        parley_style.font_features = parley::FontFeatures::List(std::borrow::Cow::Owned(
+                            stylo_to_parley::without_tabular_nums(&parley_style.font_features),
+                        ));
+                    }
+                    None => {}
+                }
+
+                // (A `content` string is text in the marker's own font.)
+                if let Some(font_family) = font_for_bullet_style(list_style_type).filter(|_| !symbol && !from_content) {
+                    parley_style.font_family = font_family;
+                }
+
+                // Create a parley tree builder
+                let mut font_ctx = doc.font_ctx.lock().unwrap();
+                let mut builder = doc.layout_ctx.tree_builder(
+                    &mut font_ctx,
+                    doc.viewport.scale(),
+                    true,
+                    &parley_style,
+                );
+                // pyro: the marker's text is a paragraph of the item's direction (an isolate).
+                builder.set_base_direction(if is_rtl {
+                    parley::BaseDirection::Rtl
+                } else {
+                    parley::BaseDirection::Ltr
+                });
+
+                match &marker {
+                    Marker::Char(_) | Marker::Image { .. } if symbol => builder.push_text("x"),
+                    Marker::Char(char) => {
+                        let mut buf = [0u8; 4];
+                        builder.push_text(char.encode_utf8(&mut buf));
+                    }
+                    Marker::String(str) => builder.push_text(str),
+                    Marker::Image { .. } => {}
+                };
+
+                let mut layout = builder.build().0;
+                let width = layout.calculate_content_widths().max;
+                layout.break_all_lines(Some(width));
+                let arc = std::sync::Arc::new(layout);
+                if let Some(k) = cache_key {
+                    symbol_cache.insert(k, std::sync::Arc::clone(&arc));
+                }
+                arc
+            };
+            // pyro: its emphasis marks (`text-emphasis`), drawn as over the item's text.
+            if !matches!(
+                text_style.get_inherited_text().text_emphasis_style,
+                style::values::computed::text::TextEmphasisStyle::None
+            ) {
+                let mut font_ctx = doc.font_ctx.lock().unwrap();
+                annotations.extend(super::inline::build::marker_emphasis(
+                    &doc.nodes,
+                    &mut doc.layout_ctx,
+                    &mut font_ctx,
+                    doc.viewport.scale(),
+                    brush,
+                ));
             }
 
-            // Create a parley tree builder
-            let mut font_ctx = doc.font_ctx.lock().unwrap();
-            let mut builder = doc.layout_ctx.tree_builder(
-                &mut font_ctx,
-                doc.viewport.scale(),
-                true,
-                &parley_style,
-            );
-            // pyro: the marker's text is a paragraph of the item's direction (an isolate).
-            builder.set_base_direction(if text_style.clone_direction() == style::computed_values::direction::T::Rtl {
-                parley::BaseDirection::Rtl
-            } else {
-                parley::BaseDirection::Ltr
-            });
-
-            match &marker {
-                Marker::Char(_) | Marker::Image { .. } if symbol => builder.push_text("x"),
-                Marker::Char(char) => {
-                    let mut buf = [0u8; 4];
-                    builder.push_text(char.encode_utf8(&mut buf));
-                }
-                Marker::String(str) => builder.push_text(str),
-                Marker::Image { .. } => {}
-            };
-
-            let mut layout = builder.build().0;
-            let width = layout.calculate_content_widths().max;
-            layout.break_all_lines(Some(width));
-            // pyro: its emphasis marks (`text-emphasis`), drawn as over the item's text.
-            annotations.extend(super::inline::build::marker_emphasis(
-                &doc.nodes,
-                &mut doc.layout_ctx,
-                &mut font_ctx,
-                doc.viewport.scale(),
-                brush,
-            ));
-
-            ListItemLayoutPosition::Outside(Box::new(layout))
+            ListItemLayoutPosition::Outside(layout)
         }
     };
 

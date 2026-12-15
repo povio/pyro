@@ -153,8 +153,9 @@ pub(crate) fn query_filtered(
 /// only) matching `list`, in tree order; at most one when `first`.
 #[allow(dead_code)]
 pub(crate) fn query(dom: &Dom, root: u32, list: &List, first: bool) -> Vec<u32> {
+    let filter = crate::select_query::fallback_filter(list);
     let mut out = Vec::new();
-    query_filtered(dom, root, list, None, first.then_some(1), &mut out);
+    query_filtered(dom, root, list, filter.as_ref(), first.then_some(1), &mut out);
     out
 }
 

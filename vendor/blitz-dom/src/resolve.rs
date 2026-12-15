@@ -653,11 +653,17 @@ impl BaseDocument {
     /// determined yet (`update_content_visibility` determines it after their first layout).
     fn skip_new_content_visibility_auto(&mut self) {
         use crate::node::NodeFlags;
-        let new: Vec<NodeId> = self
-            .nodes
-            .iter()
-            .filter(|(_, node)| !node.flags.contains(NodeFlags::CV_DETERMINED) && Self::is_cv_auto(&self.nodes, node))
-            .map(|(id, _)| id)
+        if self.cv_auto_candidates.is_empty() {
+            return;
+        }
+        let candidates = std::mem::take(&mut self.cv_auto_candidates);
+        let new: Vec<NodeId> = candidates
+            .into_iter()
+            .filter(|&id| {
+                self.nodes
+                    .get(id)
+                    .is_some_and(|node| !node.flags.contains(NodeFlags::CV_DETERMINED) && Self::is_cv_auto(&self.nodes, node))
+            })
             .collect();
         for id in new {
             let node = &mut self.nodes[id];
@@ -3434,8 +3440,6 @@ impl BaseDocument {
                     }
                 });
             drop(base_font_ctx);
-            self.thread_layout_contexts.clear();
-            self.thread_font_contexts.clear();
             result_slots.into_iter().map(Option::unwrap).collect()
         } else {
             let scale = self.viewport.scale();
@@ -4014,16 +4018,25 @@ impl BaseDocument {
     /// no longer overflows with it stops showing it. A box whose scrollbars changed is laid out again
     /// with its ancestors. Whether any changed.
     fn update_auto_scrollbars(&mut self, may_remove: bool) -> bool {
-        use style::values::computed::Overflow;
+        use style::values::computed::{Overflow, ScrollbarGutter};
         use style::values::computed::ui::ScrollbarWidth;
+        if self.auto_scrollbar_nodes.is_empty() {
+            return false;
+        }
         let scale = self.viewport.scale_f64();
         let mut changed = Vec::new();
-        for (id, node) in self.nodes.iter() {
+        let mut drop_ids = Vec::new();
+        for &id in &self.auto_scrollbar_nodes {
+            let Some(node) = self.nodes.get(id) else {
+                drop_ids.push(id);
+                continue;
+            };
             let had = node.flags & (NodeFlags::AUTO_SCROLLBAR_X | NodeFlags::AUTO_SCROLLBAR_Y);
             let Some(style) = node.primary_styles() else {
                 if !had.is_empty() {
                     changed.push((id, NodeFlags::empty(), None));
                 }
+                drop_ids.push(id);
                 continue;
             };
             let (x, y) = (style.clone_overflow_x(), style.clone_overflow_y());
@@ -4035,6 +4048,15 @@ impl BaseDocument {
                 (bounded != inputs.thickness).then_some(bounded)
             } else { None };
             if x != Overflow::Auto && y != Overflow::Auto && had.is_empty() && limit == old_limit {
+                let box_s = style.get_box();
+                let keep = matches!(x, Overflow::Scroll)
+                    || matches!(y, Overflow::Scroll)
+                    || (box_s.scrollbar_gutter.contains(ScrollbarGutter::STABLE)
+                        && (matches!(x, Overflow::Hidden) || matches!(y, Overflow::Hidden)))
+                    || old_limit.is_some();
+                if !keep {
+                    drop_ids.push(id);
+                }
                 continue;
             }
             let eligible = style.clone_scrollbar_width() != ScrollbarWidth::None
@@ -4078,6 +4100,9 @@ impl BaseDocument {
             if want != had || limit != old_limit {
                 changed.push((id, want, limit));
             }
+        }
+        for id in drop_ids {
+            self.auto_scrollbar_nodes.remove(&id);
         }
         // Each changed box and its ancestors are laid out again, each once: a walk up stops at an
         // ancestor an earlier walk cleared (nested scrollers that all change cost the tree's size,

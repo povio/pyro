@@ -2784,8 +2784,8 @@ diff -ruN a/invalidation/viewport_units.rs b/invalidation/viewport_units.rs
      if uses_viewport_units {
 diff -ruN a/matching.rs b/matching.rs
 --- a/matching.rs	2026-11-11 19:55:57
-+++ b/matching.rs	2026-11-23 07:02:59
-@@ -712,14 +712,14 @@
++++ b/matching.rs	2026-12-15 14:45:43
+@@ -712,29 +712,37 @@
              context,
              old_values.as_deref(),
              new_values,
@@ -2801,8 +2801,51 @@ diff -ruN a/matching.rs b/matching.rs
 +            pseudo_element.clone(),
          );
  
++        let shared_context = context.shared;
++        if !needs_animations_update && !might_need_transitions_update && shared_context.animations.is_empty_fast() {
++            return false;
++        }
++
          let mut after_change_style = None;
-@@ -1014,6 +1014,7 @@
+         if might_need_transitions_update {
+             after_change_style = self.after_change_style(context, new_values);
+         }
+ 
+         let key = AnimationSetKey::new(self.as_node().opaque(), pseudo_element);
+-        let shared_context = context.shared;
+-        let mut animation_set = shared_context
+-            .animations
+-            .sets
+-            .write()
+-            .remove(&key)
+-            .unwrap_or_default();
++        let mut animation_set = if shared_context.animations.is_empty_fast() {
++            Default::default()
++        } else {
++            shared_context
++                .animations
++                .sets
++                .write()
++                .remove(&key)
++                .unwrap_or_default()
++        };
+ 
+         // Starting animations is expensive, because we have to recalculate the style
+         // for all the keyframes. We only want to do this if we think that there's a
+@@ -778,11 +786,7 @@
+         if !animation_set.is_empty() {
+             animation_set.dirty = false;
+             self.set_may_have_animations();
+-            shared_context
+-                .animations
+-                .sets
+-                .write()
+-                .insert(key, animation_set);
++            shared_context.animations.insert(key, animation_set);
+         }
+ 
+         changed_animations
+@@ -1014,6 +1018,7 @@
  
          // First of all, update the styles.
          let old_styles = data.set_styles(new_styles);
@@ -2810,7 +2853,7 @@ diff -ruN a/matching.rs b/matching.rs
  
          let new_primary_style = data.styles.primary.as_ref().unwrap();
  
-@@ -1110,7 +1111,19 @@
+@@ -1110,7 +1115,19 @@
          }
  
          let old_container_type = *old_primary_style.get_container_type();
@@ -2831,7 +2874,7 @@ diff -ruN a/matching.rs b/matching.rs
          {
              // Stopped being a size container. Re-evaluate container queries and units on all our descendants.
              // Changes into and between different size containment is handled in `UpdateContainerQueryStyles`.
-@@ -1131,6 +1144,12 @@
+@@ -1131,6 +1148,12 @@
              new_primary_style,
              None,
          );
@@ -12985,6 +13028,106 @@ diff -ruN a/selector_map.rs b/selector_map.rs
                  )
              {
                  continue;
+diff -ruN a/servo/animation.rs b/servo/animation.rs
+--- a/servo/animation.rs	2026-11-11 19:55:57
++++ b/servo/animation.rs	2026-12-15 14:45:43
+@@ -1656,11 +1656,31 @@
+     /// The `ElementAnimationSet`s that this set contains.
+     #[ignore_malloc_size_of = "Arc is hard"]
+     pub sets: Arc<RwLock<FxHashMap<AnimationSetKey, ElementAnimationSet>>>,
++    /// Lock-free hint: `false` guarantees `sets` is empty, avoiding `RwLock`
++    /// contention across parallel style threads on documents with no animations.
++    #[ignore_malloc_size_of = "Arc is hard"]
++    has_any: Arc<std::sync::atomic::AtomicBool>,
+ }
+ 
+ impl DocumentAnimationSet {
++    /// Fast lock-free check that is `true` only when `sets` is definitely empty.
++    #[inline]
++    pub fn is_empty_fast(&self) -> bool {
++        !self.has_any.load(std::sync::atomic::Ordering::Acquire)
++    }
++
++    /// Inserts an `ElementAnimationSet` and records that `sets` may be non-empty.
++    #[inline]
++    pub fn insert(&self, key: AnimationSetKey, set: ElementAnimationSet) {
++        self.has_any.store(true, std::sync::atomic::Ordering::Release);
++        self.sets.write().insert(key, set);
++    }
++
+     /// Return whether or not the provided node has active CSS animations.
+     pub fn has_active_animations(&self, key: &AnimationSetKey) -> bool {
++        if self.is_empty_fast() {
++            return false;
++        }
+         self.sets
+             .read()
+             .get(key)
+@@ -1669,14 +1689,20 @@
+ 
+     /// Return whether or not the provided node has active CSS transitions.
+     pub fn has_active_transitions(&self, key: &AnimationSetKey) -> bool {
++        if self.is_empty_fast() {
++            return false;
++        }
+         self.sets
+             .read()
+             .get(key)
+             .map_or(false, |set| set.has_active_transition())
+     }
+ 
+-    /// Return whether or not the provided node has active CSS animations or transitions 
++    /// Return whether or not the provided node has active CSS animations or transitions
+     pub fn has_active_animations_or_transitions(&self, key: &AnimationSetKey) -> bool {
++        if self.is_empty_fast() {
++            return false;
++        }
+         self.sets
+             .read()
+             .get(key)
+@@ -1691,6 +1717,9 @@
+         time: f64,
+         shared_lock: &SharedRwLock,
+     ) -> Option<Arc<Locked<PropertyDeclarationBlock>>> {
++        if self.is_empty_fast() {
++            return None;
++        }
+         self.sets
+             .read()
+             .get(key)
+@@ -1709,6 +1738,9 @@
+         time: f64,
+         shared_lock: &SharedRwLock,
+     ) -> Option<Arc<Locked<PropertyDeclarationBlock>>> {
++        if self.is_empty_fast() {
++            return None;
++        }
+         self.sets
+             .read()
+             .get(key)
+@@ -1729,6 +1761,9 @@
+         time: f64,
+         shared_lock: &SharedRwLock,
+     ) -> AnimationDeclarations {
++        if self.is_empty_fast() {
++            return Default::default();
++        }
+         let sets = self.sets.read();
+         let set = match sets.get(key) {
+             Some(set) => set,
+@@ -1753,6 +1788,12 @@
+ 
+     /// Cancel all animations for set at the given key.
+     pub fn cancel_all_animations_for_key(&self, key: &AnimationSetKey) {
++        if self.is_empty_fast() {
++            return;
++        }
++        if !self.sets.read().contains_key(key) {
++            return;
++        }
+         if let Some(set) = self.sets.write().get_mut(key) {
+             set.cancel_all_animations();
+         }
 diff -ruN a/servo/media_features.rs b/servo/media_features.rs
 --- a/servo/media_features.rs	2026-11-11 19:55:57
 +++ b/servo/media_features.rs	2026-12-08 15:19:21
