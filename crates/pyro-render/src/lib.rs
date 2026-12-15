@@ -2412,6 +2412,12 @@ impl Renderer {
         self.mirrors.get(&page).map(|m| m.doc.referenced_images())
     }
 
+    /// pyro: `(image_owners_version, stylesheet_generation)` of `page`'s persistent document.
+    #[inline]
+    pub fn image_owners_stamp(&self, page: u64) -> Option<(u64, u64)> {
+        self.mirrors.get(&page).map(|m| m.doc.image_owners_stamp())
+    }
+
     /// [`Self::referenced_images`] without the `<img>` elements' own: those the document's image
     /// loader tracks, which a lazy one does not delay `load` for.
     pub fn referenced_non_element_images(&self, page: u64) -> Option<Vec<(String, FetchOptions)>> {

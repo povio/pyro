@@ -930,6 +930,140 @@ const SCENARIOS = [
     },
   },
   {
+    name: 'hotpath.images.mutateWithImgs',
+    group: 'hotpath',
+    what: 'Mutate text and read layout on a 2000-row document containing loaded <img> elements',
+    iterations: 30,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=2000`);
+      const loaded = await evaluate(
+        env.cdp,
+        page.sessionId,
+        `new Promise((resolve) => {
+          const img = document.createElement('img');
+          img.width = 16;
+          img.height = 16;
+          img.onload = () => resolve(true);
+          img.onerror = () => resolve(false);
+          img.src = '${env.site}/pixel.png';
+          document.body.prepend(img);
+        })`,
+        { awaitPromise: true },
+      );
+      assert(loaded === true, 'pixel.png loaded');
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const k = wrap(i, 2000);
+      const h = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => {
+          const el = document.getElementById('i${k}');
+          el.firstChild.data = 'v' + (${i});
+          return document.getElementById('list').getBoundingClientRect().height;
+        })()`,
+      );
+      assert(h > 0, 'list height with image');
+    },
+  },
+  {
+    name: 'hotpath.mutationObserver.observe500',
+    group: 'hotpath',
+    what: 'Register and disconnect 500 MutationObservers on the same DOM element',
+    iterations: 30,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=100`);
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const n = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => {
+          const el = document.getElementById('list');
+          const obs = new Array(500);
+          for (let k = 0; k < 500; k++) {
+            const m = new MutationObserver(() => {});
+            m.observe(el, { childList: true });
+            obs[k] = m;
+          }
+          for (let k = 0; k < 500; k++) obs[k].disconnect();
+          return obs.length;
+        })()`,
+      );
+      assert(n === 500, 'mutationObserver count');
+    },
+  },
+  {
+    name: 'hotpath.mirror.removeHalf2k',
+    group: 'hotpath',
+    what: 'Remove and re-append 1000 children out of 2000 in a laid-out container',
+    iterations: 20,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=2000`);
+      const count = await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => {
+          const list = document.getElementById('list');
+          window.__half = Array.from(list.children).slice(1000);
+          return list.getBoundingClientRect().height > 0 ? window.__half.length : 0;
+        })()`,
+      );
+      assert(count === 1000, 'half items');
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const count = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => {
+          const list = document.getElementById('list');
+          for (const el of window.__half) el.remove();
+          const h1 = list.getBoundingClientRect().height;
+          list.append(...window.__half);
+          const h2 = list.getBoundingClientRect().height;
+          return h2 > h1 ? list.childElementCount : 0;
+        })()`,
+      );
+      assert(count === 2000, 'removeHalf2k count');
+    },
+  },
+  {
+    name: 'hotpath.hover.idleTasks',
+    group: 'hotpath',
+    what: '25 requestAnimationFrame frames while stationary pointer hovers over 2000-row document',
+    iterations: 12,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=2000`);
+      const pt = await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => { const r = document.getElementById('i0').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`,
+      );
+      await env.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y }, page.sessionId);
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const frames = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `new Promise((resolve) => {
+          let n = 0;
+          const step = () => (++n < 25 ? requestAnimationFrame(step) : resolve(n));
+          requestAnimationFrame(step);
+        })`,
+        { awaitPromise: true },
+      );
+      assert(frames === 25, 'hover idle rAF count');
+    },
+  },
+  {
     name: 'ax.partialTree.2k',
     group: 'accessibility',
     what: 'Accessibility.getPartialAXTree with relatives on an element in a 2000-row document',

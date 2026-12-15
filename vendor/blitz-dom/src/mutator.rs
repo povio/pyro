@@ -539,6 +539,9 @@ impl DocumentMutator<'_> {
     }
 
     fn set_attribute_impl(&mut self, node_id: NodeId, name: QualName, value: &str) {
+        if self.doc.image_owner_nodes.contains(&node_id) {
+            self.doc.image_owners_version = self.doc.image_owners_version.wrapping_add(1);
+        }
         let engine = self.state_write;
         // pyro: what a link's visited state is decided against (`flush_link_visited`), for an
         // `href` change only.
@@ -886,6 +889,9 @@ impl DocumentMutator<'_> {
     }
 
     fn clear_attribute_impl(&mut self, node_id: NodeId, name: QualName) {
+        if self.doc.image_owner_nodes.contains(&node_id) {
+            self.doc.image_owners_version = self.doc.image_owners_version.wrapping_add(1);
+        }
         let engine = self.state_write;
         // pyro: what a link's visited state is decided against (`flush_link_visited`), for an
         // `href` change only.
@@ -1181,6 +1187,109 @@ impl DocumentMutator<'_> {
 
     pub fn remove_and_drop_node(&mut self, node_id: NodeId) -> Option<Node> {
         self.remove_and_drop_node_with(node_id, &mut |_| {})
+    }
+
+    /// Batch-detach multiple children of `parent_id` without dropping them, shrinking
+    /// `parent.children` in one pass and running child-list restyle once.
+    pub fn remove_nodes(&mut self, parent_id: NodeId, removing: &[NodeId]) {
+        if removing.len() <= 1 {
+            if let Some(&id) = removing.first() {
+                self.remove_node(id);
+            }
+            return;
+        }
+        self.batch_detach_from_parent(parent_id, removing, false);
+    }
+
+    /// Batch-detach and drop multiple children of `parent_id` in one pass.
+    pub fn remove_and_drop_children(&mut self, parent_id: NodeId, removing: &[NodeId]) {
+        if removing.len() <= 1 {
+            if let Some(&id) = removing.first() {
+                self.remove_and_drop_node(id);
+            }
+            return;
+        }
+        self.batch_detach_from_parent(parent_id, removing, true);
+    }
+
+    fn batch_detach_from_parent(&mut self, parent_id: NodeId, removing: &[NodeId], drop_nodes: bool) {
+        let mut set = style::FxHashSet::default();
+        set.reserve(removing.len());
+        let mut any_element = false;
+        let mut min_idx = usize::MAX;
+        let mut detached_count = 0usize;
+        for &node_id in removing {
+            if self.doc.nodes.get(node_id).and_then(|n| n.parent) != Some(parent_id) {
+                if drop_nodes {
+                    self.remove_and_drop_node(node_id);
+                } else {
+                    self.remove_node(node_id);
+                }
+                continue;
+            }
+            if !set.insert(node_id) {
+                continue;
+            }
+            any_element |= self.doc.nodes[node_id].is_element();
+            if let Some(hint) = self.doc.nodes[node_id].child_index() {
+                min_idx = min_idx.min(hint);
+            }
+            self.doc.invalidate_relative_selectors_for_removal(node_id);
+            self.process_removed_subtree(node_id);
+            self.doc.unlist_hoisted_leaving(node_id);
+            if drop_nodes {
+                let _ = self.doc.drop_node_ignoring_parent(node_id);
+            } else {
+                self.doc.nodes[node_id].parent = None;
+            }
+            detached_count += 1;
+        }
+        if detached_count == 0 {
+            return;
+        }
+        let parent_is_in_doc = self.doc.nodes[parent_id].flags.is_in_document();
+        self.mutations_occurred |= parent_is_in_doc;
+        let first_removed_idx = {
+            let parent = &mut self.doc.nodes[parent_id];
+            parent.insert_damage(CHILDREN_CHANGED);
+            let mut first = min_idx;
+            let mut write = 0usize;
+            for read in 0..parent.children.len() {
+                let cid = parent.children[read];
+                if set.contains(&cid) {
+                    if read < first {
+                        first = read;
+                    }
+                } else {
+                    if write != read {
+                        parent.children[write] = cid;
+                    }
+                    write += 1;
+                }
+            }
+            parent.children.truncate(write);
+            first.min(write)
+        };
+        for (idx, &cid) in self.doc.nodes[parent_id].children.iter().enumerate().skip(first_removed_idx) {
+            self.doc.nodes[cid]
+                .child_index_hint
+                .store(idx as u32, std::sync::atomic::Ordering::Relaxed);
+        }
+        if parent_is_in_doc {
+            self.restyle_for_child_list_change(parent_id, first_removed_idx..first_removed_idx, any_element);
+            if self.doc.nodes[parent_id].data.is_element_with_tag_name(&local_name!("slot")) {
+                self.doc.invalidate_slot_dependents(parent_id);
+            }
+            for &node_id in removing {
+                if set.contains(&node_id) {
+                    devtools!(
+                        self,
+                        MutationRecord::NodeRemoved(NodeRemoved { parent_id, node_id })
+                    );
+                }
+            }
+        }
+        self.maybe_record_node(parent_id);
     }
 
     /// Like [`Self::remove_and_drop_node`], but calls `on_drop` with the id of
@@ -1808,53 +1917,190 @@ impl DocumentMutator<'_> {
         // only their siblings changed, and `restyle_for_child_list_change` restyles them for
         // that; a move under a non-element parent keeps the subtree restyle.
         let parent_is_element = self.doc.nodes[parent_id].is_element();
-        let mut same_parent_moves: Vec<NodeId> = Vec::new();
-        for child_id in child_ids.iter().copied() {
-            if parent_is_element
-                && self.doc.nodes[child_id].parent == Some(parent_id)
-                && self.doc.nodes[child_id].flags.is_in_document()
-            {
-                same_parent_moves.push(child_id);
+        enum SameParentMoves {
+            Vec(Vec<NodeId>),
+            Set(style::FxHashSet<NodeId>),
+        }
+        impl SameParentMoves {
+            fn insert(&mut self, id: NodeId) {
+                match self {
+                    Self::Vec(v) => v.push(id),
+                    Self::Set(s) => {
+                        s.insert(id);
+                    }
+                }
             }
-            // pyro: a moved child leaves its old parent as
-            // `remove_node` does (`:has()` anchors, `:empty`), checked while
-            // it is still linked.
-            if self.doc.nodes[child_id].parent.is_some() {
-                self.doc.invalidate_relative_selectors_for_removal(child_id);
+            fn contains(&self, id: NodeId) -> bool {
+                match self {
+                    Self::Vec(v) => v.contains(&id),
+                    Self::Set(s) => s.contains(&id),
+                }
             }
-            let child = &self.doc.nodes[child_id];
-            if child.contains_focus() {
-                focus_within_old_chain = Some(self.doc.maybe_node_element_ancestors(child.parent));
-            }
+        }
+        let mut same_parent_moves = if child_ids.len() > 8 {
+            SameParentMoves::Set(style::FxHashSet::default())
+        } else {
+            SameParentMoves::Vec(Vec::new())
+        };
+        if child_ids.len() <= 1 {
+            for child_id in child_ids.iter().copied() {
+                if parent_is_element
+                    && self.doc.nodes[child_id].parent == Some(parent_id)
+                    && self.doc.nodes[child_id].flags.is_in_document()
+                {
+                    same_parent_moves.insert(child_id);
+                }
+                // pyro: a moved child leaves its old parent as
+                // `remove_node` does (`:has()` anchors, `:empty`), checked while
+                // it is still linked.
+                if self.doc.nodes[child_id].parent.is_some() {
+                    self.doc.invalidate_relative_selectors_for_removal(child_id);
+                }
+                let child = &self.doc.nodes[child_id];
+                if child.contains_focus() {
+                    focus_within_old_chain = Some(self.doc.maybe_node_element_ancestors(child.parent));
+                }
 
-            if self.doc.nodes[child_id].parent.is_some() {
-                self.doc.unlist_hoisted_leaving(child_id);
+                if self.doc.nodes[child_id].parent.is_some() {
+                    self.doc.unlist_hoisted_leaving(child_id);
+                }
+                let child = &mut self.doc.nodes[child_id];
+                let child_was_in_doc = child.flags.is_in_document();
+                self.mutations_occurred |= child_was_in_doc;
+                let Some(old_parent_id) = child.parent.take() else {
+                    continue;
+                };
+
+                let old_parent = &mut self.doc.nodes[old_parent_id];
+                old_parent.insert_damage(CHILDREN_CHANGED);
+                let index = old_parent.index_of_child(child_id).unwrap_or(0);
+                if old_parent.children.get(index) == Some(&child_id) {
+                    old_parent.children.remove(index);
+                } else {
+                    old_parent.children.retain(|id| *id != child_id);
+                }
+
+                if child_was_in_doc {
+                    let removed_element = self.doc.nodes[child_id].is_element();
+                    self.restyle_for_child_list_change(old_parent_id, index..index, removed_element);
+                    devtools!(
+                        self,
+                        MutationRecord::NodeRemoved(NodeRemoved {
+                            parent_id: old_parent_id,
+                            node_id: child_id,
+                        })
+                    );
+                }
+
+                self.maybe_record_node(old_parent_id);
             }
-            let child = &mut self.doc.nodes[child_id];
-            let child_was_in_doc = child.flags.is_in_document();
-            self.mutations_occurred |= child_was_in_doc;
-            let Some(old_parent_id) = child.parent.take() else {
-                continue;
-            };
-
-            let old_parent = &mut self.doc.nodes[old_parent_id];
-            old_parent.insert_damage(CHILDREN_CHANGED);
-            let index = old_parent.index_of_child(child_id).unwrap_or(0);
-            old_parent.children.retain(|id| *id != child_id);
-
-            if child_was_in_doc {
-                let removed_element = self.doc.nodes[child_id].is_element();
-                self.restyle_for_child_list_change(old_parent_id, index..index, removed_element);
-                devtools!(
-                    self,
-                    MutationRecord::NodeRemoved(NodeRemoved {
-                        parent_id: old_parent_id,
-                        node_id: child_id,
-                    })
-                );
+        } else {
+            struct DetachedFromParent {
+                any_in_doc_element: bool,
+                any_in_doc: bool,
+                nodes: Vec<(NodeId, bool, usize)>,
             }
-
-            self.maybe_record_node(old_parent_id);
+            let mut by_old_parent: style::FxHashMap<NodeId, DetachedFromParent> = style::FxHashMap::default();
+            let mut old_parent_order: Vec<NodeId> = Vec::new();
+            for child_id in child_ids.iter().copied() {
+                if parent_is_element
+                    && self.doc.nodes[child_id].parent == Some(parent_id)
+                    && self.doc.nodes[child_id].flags.is_in_document()
+                {
+                    same_parent_moves.insert(child_id);
+                }
+                if self.doc.nodes[child_id].parent.is_some() {
+                    self.doc.invalidate_relative_selectors_for_removal(child_id);
+                }
+                let child = &self.doc.nodes[child_id];
+                if child.contains_focus() {
+                    focus_within_old_chain = Some(self.doc.maybe_node_element_ancestors(child.parent));
+                }
+                if self.doc.nodes[child_id].parent.is_some() {
+                    self.doc.unlist_hoisted_leaving(child_id);
+                }
+                let is_el = self.doc.nodes[child_id].is_element();
+                let hint_idx = self.doc.nodes[child_id].child_index().unwrap_or(usize::MAX);
+                let child = &mut self.doc.nodes[child_id];
+                let child_was_in_doc = child.flags.is_in_document();
+                self.mutations_occurred |= child_was_in_doc;
+                let Some(old_parent_id) = child.parent.take() else {
+                    continue;
+                };
+                let entry = by_old_parent.entry(old_parent_id).or_insert_with(|| {
+                    old_parent_order.push(old_parent_id);
+                    DetachedFromParent {
+                        any_in_doc_element: false,
+                        any_in_doc: false,
+                        nodes: Vec::new(),
+                    }
+                });
+                entry.any_in_doc |= child_was_in_doc;
+                entry.any_in_doc_element |= child_was_in_doc && is_el;
+                entry.nodes.push((child_id, child_was_in_doc, hint_idx));
+            }
+            for old_parent_id in old_parent_order {
+                let detached = by_old_parent.remove(&old_parent_id).unwrap();
+                let first_idx = if detached.nodes.len() == 1 {
+                    let (cid, _, _) = detached.nodes[0];
+                    let old_parent = &mut self.doc.nodes[old_parent_id];
+                    old_parent.insert_damage(CHILDREN_CHANGED);
+                    let index = old_parent.index_of_child(cid).unwrap_or(0);
+                    if old_parent.children.get(index) == Some(&cid) {
+                        old_parent.children.remove(index);
+                    } else {
+                        old_parent.children.retain(|id| *id != cid);
+                    }
+                    index
+                } else {
+                    let remove_set: style::FxHashSet<NodeId> =
+                        detached.nodes.iter().map(|&(cid, _, _)| cid).collect();
+                    let old_parent = &mut self.doc.nodes[old_parent_id];
+                    old_parent.insert_damage(CHILDREN_CHANGED);
+                    let mut first = usize::MAX;
+                    let mut write = 0usize;
+                    for read in 0..old_parent.children.len() {
+                        let cid = old_parent.children[read];
+                        if remove_set.contains(&cid) {
+                            if read < first {
+                                first = read;
+                            }
+                        } else {
+                            if write != read {
+                                old_parent.children[write] = cid;
+                            }
+                            write += 1;
+                        }
+                    }
+                    old_parent.children.truncate(write);
+                    let first = first.min(write);
+                    first
+                };
+                for (idx, &cid) in self.doc.nodes[old_parent_id].children.iter().enumerate().skip(first_idx) {
+                    self.doc.nodes[cid]
+                        .child_index_hint
+                        .store(idx as u32, std::sync::atomic::Ordering::Relaxed);
+                }
+                if detached.any_in_doc {
+                    self.restyle_for_child_list_change(
+                        old_parent_id,
+                        first_idx..first_idx,
+                        detached.any_in_doc_element,
+                    );
+                    for (_child_id, child_was_in_doc, _) in detached.nodes {
+                        if child_was_in_doc {
+                            devtools!(
+                                self,
+                                MutationRecord::NodeRemoved(NodeRemoved {
+                                    parent_id: old_parent_id,
+                                    node_id: _child_id,
+                                })
+                            );
+                        }
+                    }
+                }
+                self.maybe_record_node(old_parent_id);
+            }
         }
 
         let new_parent = &mut self.doc.nodes[parent_id];
@@ -1882,7 +2128,7 @@ impl DocumentMutator<'_> {
             // pyro: a move within the same parent changed no ancestor (see `same_parent_moves`),
             // while a new wrapper parent (`primary_styles().is_none()`) may hold already-styled
             // moved descendants whose ancestors changed too.
-            if new_parent_is_in_document && !same_parent_moves.contains(&child_id) {
+            if new_parent_is_in_document && !same_parent_moves.contains(child_id) {
                 if child.primary_styles().is_some() {
                     child.set_restyle_hint(RestyleHint::restyle_subtree());
                 } else {
@@ -2250,6 +2496,13 @@ impl<'doc> DocumentMutator<'doc> {
                 doc.add_to_id_map(&id_attr, node_id);
             }
 
+            let is_potential_image = doc.nodes[node_id]
+                .element_data()
+                .is_some_and(crate::node::ElementData::is_potential_image_owner);
+            if is_potential_image {
+                doc.record_image_owner(node_id);
+            }
+
             let node = &mut doc.nodes[node_id];
             let NodeData::Element(ref mut element) = node.data else {
                 return;
@@ -2345,6 +2598,9 @@ impl<'doc> DocumentMutator<'doc> {
             doc.nodes[node_id]
                 .flags
                 .set(NodeFlags::IS_IN_DOCUMENT, false);
+            if doc.image_owner_nodes.remove(&node_id) {
+                doc.image_owners_version = doc.image_owners_version.wrapping_add(1);
+            }
 
             // Clear any interaction state that references this node, running
             // the usual teardown steps (unhover/unactive the surviving
@@ -2532,6 +2788,7 @@ impl<'doc> DocumentMutator<'doc> {
 
     fn load_image(&mut self, target_id: NodeId) {
         if let Some(previous) = self.doc.nodes[target_id].element_data_mut().and_then(|element| element.take_source_image_request()) {
+            self.doc.image_owners_version = self.doc.image_owners_version.wrapping_add(1);
             let (url, options) = *previous;
             if let Some(waiters) = self.doc.pending_images.get_mut(&options.cache_key(&url)) {
                 waiters.retain(|(id, kind)| *id != target_id || !matches!(kind, ImageType::Image));
@@ -2652,6 +2909,7 @@ impl<'doc> DocumentMutator<'doc> {
                 if matches!(src.scheme(), "http" | "https") {
                     self.doc.nodes[target_id].element_data_mut().unwrap().rare_mut().source_image_request =
                         Some(Box::new((src.to_string(), options.clone())));
+                    self.doc.record_image_owner(target_id);
                 }
                 let src_string = key.as_str();
 

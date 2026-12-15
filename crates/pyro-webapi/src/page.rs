@@ -629,6 +629,8 @@ pub struct PageDom {
     pub(crate) hover_update_queued: Cell<bool>,
     /// `moveBefore` moved a node while a pointer was hovering: refresh `:hover` at the next frame.
     pub(crate) hover_dirty_on_frame: Cell<bool>,
+    /// Observation stamp `(document, (obs_stamp), x_bits, y_bits)` at the last hover hit-test.
+    pub(crate) hover_check_stamp: Cell<Option<(NodeId, ((u64, u64, u32, u32), u64), u64, u64)>>,
     /// The hovered node's ancestor chain, for boundary events after it was removed.
     pub(crate) hover_trail: RefCell<crate::input::HoverTrail>,
     press_targets: Cell<[Option<NodeId>; 5]>,
@@ -2019,6 +2021,7 @@ impl PageDom {
             wheel_latch: Cell::new(None),
             hover_update_queued: Cell::new(false),
             hover_dirty_on_frame: Cell::new(false),
+            hover_check_stamp: Cell::new(None),
             hover_trail: RefCell::new(Default::default()),
             press_targets: Cell::new([None; 5]),
             pressed_pseudo: Cell::new(None),

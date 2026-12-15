@@ -952,6 +952,10 @@ pub struct BaseDocument {
     pub(crate) top_layer: crate::layout::paint_tree::TopLayer,
     /// pyro: active validation bubble `(anchor_node_id, message)` set by `validation-bubble=` token.
     pub(crate) validation_bubble: Option<(NodeId, String)>,
+    /// pyro: element and pseudo nodes that currently hold (or may hold via SVG `href`) image references.
+    pub(crate) image_owner_nodes: style::FxHashSet<NodeId>,
+    /// pyro: bumped whenever any potential image owner or image slot changes.
+    pub(crate) image_owners_version: u64,
 
     // Tracks in-flight "critical" resources (e.g. stylesheets linked from the `<head>`),
     // keyed by request id
@@ -1327,6 +1331,8 @@ impl BaseDocument {
             scroll_animation: ScrollAnimationState::None,
             text_selection: TextSelection::default(),
             scratch: DocumentScratch::default(),
+            image_owner_nodes: Default::default(),
+            image_owners_version: 0,
         };
 
         // Initialise document with root Document node
@@ -2201,6 +2207,9 @@ impl BaseDocument {
             if let Some(first_line) = node.element_data().and_then(|element| element.first_line()) {
                 self.remove_node_from_tree(first_line);
             }
+            if self.image_owner_nodes.remove(&node_id) {
+                self.image_owners_version = self.image_owners_version.wrapping_add(1);
+            }
 
             for &child in &node.children {
                 crate::util::ensure_stack(|| self.drop_node_ignoring_parent_with(child, on_drop));
@@ -2560,13 +2569,36 @@ impl BaseDocument {
         }
     }
 
+    #[inline]
+    pub(crate) fn record_image_owner(&mut self, id: NodeId) {
+        self.image_owner_nodes.insert(id);
+        self.image_owners_version = self.image_owners_version.wrapping_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn record_image_owner_with_parent(&mut self, id: NodeId) {
+        self.image_owner_nodes.insert(id);
+        if let Some(parent) = self.nodes.get(id).and_then(|n| n.parent) {
+            self.image_owner_nodes.insert(parent);
+        }
+        self.image_owners_version = self.image_owners_version.wrapping_add(1);
+    }
+
+    #[inline]
+    pub fn image_owners_stamp(&self) -> (u64, u64) {
+        (self.image_owners_version, self.stylesheet_generation)
+    }
+
     fn image_owners(&self) -> impl Iterator<Item = &ElementData> {
-        self.nodes.iter().filter_map(|(_, node)| {
-            node.flags.is_in_document().then(|| node.element_data()).flatten()
-        }).flat_map(|element| {
-            let styles = [element.first_letter, element.first_line(), element.marker_style];
-            std::iter::once(element).chain(styles.into_iter().flatten().filter_map(|id| self.nodes.get(id)?.element_data()))
-        })
+        self.image_owner_nodes
+            .iter()
+            .filter_map(|&id| self.nodes.get(id))
+            .filter(|node| node.flags.is_in_document())
+            .filter_map(|node| node.element_data())
+            .flat_map(|element| {
+                let styles = [element.first_letter, element.first_line(), element.marker_style];
+                std::iter::once(element).chain(styles.into_iter().flatten().filter_map(|id| self.nodes.get(id)?.element_data()))
+            })
     }
 
     /// pyro: the URLs of the images the document's elements reference now (their CSS image slots:

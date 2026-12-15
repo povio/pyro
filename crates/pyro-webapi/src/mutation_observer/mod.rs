@@ -20,10 +20,17 @@ const CALLBACK: &str = "__lpMutationCallback";
 const LINKS: &str = "__lpMutationObservers";
 
 #[derive(Default)]
+struct LinkSlots {
+    next: u32,
+    free: Vec<u32>,
+}
+
+#[derive(Default)]
 pub(crate) struct BindingState {
     owner: RefCell<Weak<PageDom>>,
     observers: RefCell<FxHashMap<ObserverId, Weak<Observer>>>,
     pins: RefCell<FxHashMap<(RealmId, NodeId), Persistent>>,
+    link_slots: RefCell<FxHashMap<(RealmId, NodeId), LinkSlots>>,
     /// Mirrors of `!observers.is_empty()` and `!pins.is_empty()` for
     /// borrow-free checks on every native callback.
     has_observers: Cell<bool>,
@@ -59,7 +66,7 @@ pub struct Observer {
     realm_id: RealmId,
     identity: IdentityKey,
     id: Cell<Option<ObserverId>>,
-    targets: RefCell<Vec<NodeId>>,
+    targets: RefCell<FxHashMap<NodeId, u32>>,
 }
 impl Drop for Observer {
     fn drop(&mut self) {
@@ -90,8 +97,8 @@ impl Observer {
         let targets = self.targets.take();
         if let Some(realm) = self.realm.upgrade() {
             let scope = realm.scope()?;
-            for node in targets {
-                unlink(&scope, &page, node, self.identity)?;
+            for (node, slot) in targets {
+                unlink(&scope, &page, node, slot)?;
             }
         }
         page.mutations.version.set(None);
@@ -123,7 +130,7 @@ impl JsClass for MutationObserver {
                 realm_id: s.realm_id(),
                 identity,
                 id: Cell::new(Some(id)),
-                targets: RefCell::new(Vec::new()),
+                targets: RefCell::new(FxHashMap::default()),
             });
             page.mutations.observers.borrow_mut().insert(id, Rc::downgrade(&observer));
             page.mutations.has_observers.set(true);
@@ -148,10 +155,9 @@ impl JsClass for MutationObserver {
             page.dom.borrow_mut().observe(observer.id.get().unwrap(), node.id, options).js()?;
             let realm = observer.realm.upgrade().ok_or(JsError::ContextDestroyed)?;
             let owner = realm.scope()?;
-            link(&owner, &page, node.id, observer.wrapper(&owner)?)?;
-            if !observer.targets.borrow().contains(&node.id) {
-                observer.targets.borrow_mut().push(node.id);
-            }
+            let existing = observer.targets.borrow().get(&node.id).copied();
+            let slot = link(&owner, &page, node.id, observer.wrapper(&owner)?, existing)?;
+            observer.targets.borrow_mut().insert(node.id, slot);
             page.mutations.version.set(None);
             pin_connected(&owner, &page, node.id)?;
             Ok(s.undefined())
@@ -178,31 +184,48 @@ fn links<'s>(s: &Scope<'s>, object: Object<'s>, create: bool) -> JsResult<Option
     s.set_hidden(object, LINKS, array.value())?;
     Ok(Some(array))
 }
-fn link(s: &Scope<'_>, page: &PageDom, node: NodeId, observer: Object<'_>) -> JsResult<()> {
-    let node = crate::node::wrap_node(s, page, node)?;
-    let array = links(s, node, true)?.unwrap();
-    let len = array.get_atom("length")?.to_number()? as u32;
-    let mut free = len;
-    for i in 0..len {
-        let value = array.get_index(i)?;
-        if value.strict_equals(observer.value()) {
-            return Ok(());
+fn link(
+    s: &Scope<'_>,
+    page: &PageDom,
+    node_id: NodeId,
+    observer: Object<'_>,
+    existing: Option<u32>,
+) -> JsResult<u32> {
+    let node = crate::node::wrap_node(s, page, node_id)?;
+    let key = (s.realm_id(), node_id);
+    if let Some(array) = links(s, node, false)? {
+        if let Some(slot) = existing {
+            return Ok(slot);
         }
-        if value.is_undefined() {
-            free = free.min(i);
-        }
+        let slot = {
+            let mut slots = page.mutations.link_slots.borrow_mut();
+            let entry = slots.entry(key).or_insert_with(|| LinkSlots {
+                next: array.get_atom("length").and_then(|v| v.to_number()).unwrap_or(0.0) as u32,
+                free: Vec::new(),
+            });
+            entry.free.pop().unwrap_or_else(|| {
+                let slot = entry.next;
+                entry.next = entry.next.saturating_add(1);
+                slot
+            })
+        };
+        array.set_index(slot, observer.value())?;
+        return Ok(slot);
     }
-    array.set_index(free, observer.value())
+    let array = links(s, node, true)?.unwrap();
+    page.mutations
+        .link_slots
+        .borrow_mut()
+        .insert(key, LinkSlots { next: 1, free: Vec::new() });
+    array.set_index(0, observer.value())?;
+    Ok(0)
 }
-fn unlink(s: &Scope<'_>, page: &PageDom, node: NodeId, identity: IdentityKey) -> JsResult<()> {
-    let Some(node) = page.node_wrapper(s, node) else { return Ok(()) };
+fn unlink(s: &Scope<'_>, page: &PageDom, node_id: NodeId, slot: u32) -> JsResult<()> {
+    let Some(node) = page.node_wrapper(s, node_id) else { return Ok(()) };
     let Some(array) = links(s, node, false)? else { return Ok(()) };
-    let Some(observer) = s.lookup_identity(identity) else { return Ok(()) };
-    let len = array.get_atom("length")?.to_number()? as u32;
-    for i in 0..len {
-        if array.get_index(i)?.strict_equals(observer.value()) {
-            array.set_index(i, s.undefined())?;
-        }
+    array.set_index(slot, s.undefined())?;
+    if let Some(entry) = page.mutations.link_slots.borrow_mut().get_mut(&(s.realm_id(), node_id)) {
+        entry.free.push(slot);
     }
     Ok(())
 }
@@ -339,7 +362,7 @@ pub fn checkpoint(page: &Rc<PageDom>) {
             let Some(realm) = observer.realm.upgrade() else { continue };
             let Ok(s) = realm.scope() else { continue };
             let targets = observer.targets.borrow().clone();
-            for node in targets {
+            for node in targets.keys().copied() {
                 if page.dom.borrow().is_in_active_document(node) {
                     needed.insert((realm.id(), node), ());
                     let _ = pin_connected(&s, page, node);
@@ -365,7 +388,7 @@ fn pins_out_of_date(page: &PageDom) -> bool {
     for observer in observers.values() {
         let Some(observer) = observer.upgrade() else { return true };
         let Ok(targets) = observer.targets.try_borrow() else { return true };
-        for &node in targets.iter() {
+        for &node in targets.keys() {
             let pinned = pins.contains_key(&(observer.realm_id, node));
             if pinned != dom.is_in_active_document(node) {
                 return true;
@@ -383,7 +406,7 @@ fn pins_out_of_date(page: &PageDom) -> bool {
     for observer in observers.values() {
         let Some(observer) = observer.upgrade() else { return true };
         let Ok(targets) = observer.targets.try_borrow() else { return true };
-        for &node in targets.iter() {
+        for &node in targets.keys() {
             if pins.contains_key(&(observer.realm_id, node)) {
                 distinct.insert((observer.realm_id, node));
             }
@@ -648,6 +671,7 @@ pub(crate) fn cancel_realm(page: &PageDom, realm: RealmId) {
         drop(old);
     }
     page.mutations.has_pins.set(!page.mutations.pins.borrow().is_empty());
+    page.mutations.link_slots.borrow_mut().retain(|(r, _), _| *r != realm);
     page.mutations.helpers.borrow_mut().remove(&realm);
 }
 pub(crate) fn dispose(page: &PageDom) {
@@ -657,6 +681,7 @@ pub(crate) fn dispose(page: &PageDom) {
     }
     drop(page.mutations.pending_roots.take());
     drop(page.mutations.pins.take());
+    drop(page.mutations.link_slots.take());
     page.mutations.has_pins.set(false);
 }
 pub(crate) fn register(engine: &pyro_js::Engine) {

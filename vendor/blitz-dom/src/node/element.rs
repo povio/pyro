@@ -303,7 +303,7 @@ pub(crate) static DEFAULT_NONE_BLOCK: Option<ServoArc<Locked<PropertyDeclaration
 
 impl ElementRareData {
     #[inline]
-    fn has_cloned_content(&self) -> bool {
+    pub(crate) fn has_any_image(&self) -> bool {
         !self.background_images.is_empty()
             || !self.mask_images.is_empty()
             || !self.border_images.is_empty()
@@ -313,8 +313,13 @@ impl ElementRareData {
             || !self.cursor_images.is_empty()
             || !self.content_cross_fade_images.is_empty()
             || self.content_image.is_some()
-            || self.content_image_options != Default::default()
             || self.source_image_request.is_some()
+    }
+
+    #[inline]
+    fn has_cloned_content(&self) -> bool {
+        self.has_any_image()
+            || self.content_image_options != Default::default()
             || self.template_contents.is_some()
             || self.style_attribute.is_some()
             || self.list_item_data.is_some()
@@ -1138,6 +1143,13 @@ impl ElementData {
     #[inline]
     pub(crate) fn take_source_image_request(&mut self) -> Option<Box<(String, blitz_traits::net::FetchOptions)>> {
         self.rare.as_deref_mut().and_then(|r| r.source_image_request.take())
+    }
+
+    #[inline]
+    pub(crate) fn is_potential_image_owner(&self) -> bool {
+        (self.name.ns == markup5ever::ns!(svg)
+            && matches!(&*self.name.local, "image" | "feImage" | "use"))
+            || self.rare().is_some_and(ElementRareData::has_any_image)
     }
 
     #[inline]

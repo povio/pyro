@@ -1144,12 +1144,16 @@ impl BaseDocument {
         let node = &mut self.nodes[node_id];
         let element = node.element_data_mut().unwrap();
         element.special_data = SpecialElementData::None;
+        let had_content_image = had;
         let rare = element.rare_mut();
         rare.content_image = wanted.clone();
         rare.content_image_options = wanted_options.clone();
         node.clear_layout_cache();
         node.insert_damage(ALL_DAMAGE);
         node.mark_damaged();
+        if wanted.is_some() || had_content_image {
+            self.record_image_owner_with_parent(node_id);
+        }
         if let Some((url, _)) = wanted {
             self.load_generated_image(node_id, &url, &wanted_options);
         }
@@ -1280,8 +1284,15 @@ impl BaseDocument {
             }
         }
         let loaded = new.iter().flatten().any(|data| !matches!(data.image, ImageData::None));
+        let has_refs = !new.is_empty();
+        let mut had_refs = false;
         if let Some(elem) = self.nodes.get_mut(node_id).and_then(|node| node.data.downcast_element_mut()) {
-            elem.rare_mut().reference_images = new;
+            let rare = elem.rare_mut();
+            had_refs = !rare.reference_images.is_empty();
+            rare.reference_images = new;
+        }
+        if has_refs || had_refs {
+            self.record_image_owner_with_parent(node_id);
         }
         // From the cache: an inline `<svg>` is written again with the document.
         if loaded {
@@ -1364,6 +1375,7 @@ impl BaseDocument {
             ImageLayerKind::Cursor => &mut rare.cursor_images,
             ImageLayerKind::ContentCrossFade => &mut rare.content_cross_fade_images,
         };
+        let prev_len = elem_images.len();
         elem_images.resize(len, None);
 
         for idx in 0..len {
@@ -1458,6 +1470,9 @@ impl BaseDocument {
 
             // Element will always exist due to resize_with above
             elem_images[idx] = new_image;
+        }
+        if len > 0 || prev_len > 0 {
+            self.record_image_owner_with_parent(node_id);
         }
     }
 }

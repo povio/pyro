@@ -1026,6 +1026,8 @@ impl Mirror {
 
         // 1. Drop removed subtrees, keeping the nodes in them that survive
         // (moved elsewhere): they are detached first and placed below.
+        let mut drop_by_parent: FxHashMap<Option<NodeId>, Vec<NodeId>> = FxHashMap::default();
+        let mut parent_order: Vec<Option<NodeId>> = Vec::new();
         for key in &scratch.removed {
             let Some(id) = lookup_node(dom_slots, extra_nodes, *key) else { continue };
             let Some(node) = m.doc.get_node(id) else { continue };
@@ -1036,6 +1038,7 @@ impl Mirror {
             if parent_removed {
                 continue;
             }
+            let parent_id = node.parent;
             let mut stack: Vec<NodeId> = node.children.iter().copied().collect();
             while let Some(cid) = stack.pop() {
                 if let Some(ckey) = key_of_in(keys, cid) {
@@ -1048,8 +1051,25 @@ impl Mirror {
                     }
                 }
             }
-            m.remove_and_drop_node(id);
+            drop_by_parent
+                .entry(parent_id)
+                .or_insert_with(|| {
+                    parent_order.push(parent_id);
+                    Vec::new()
+                })
+                .push(id);
             mutations += 1;
+        }
+        for parent_id in parent_order {
+            let ids = drop_by_parent.remove(&parent_id).unwrap();
+            match (parent_id, ids.len() > 1) {
+                (Some(pid), true) => m.remove_and_drop_children(pid, &ids),
+                _ => {
+                    for id in ids {
+                        m.remove_and_drop_node(id);
+                    }
+                }
+            }
         }
         for key in &scratch.removed {
             if let Some(id) = lookup_node(dom_slots, extra_nodes, *key) {
@@ -1651,8 +1671,12 @@ fn reorder(
     }
     if want.is_empty() {
         let ops = have.len() as u32;
-        for id in have.into_iter().rev() {
-            m.remove_node(id);
+        if have.len() > 1 {
+            m.remove_nodes(parent, &have);
+        } else {
+            for id in have.into_iter().rev() {
+                m.remove_node(id);
+            }
         }
         return ops;
     }
@@ -1702,9 +1726,14 @@ fn reorder(
             i = start;
         }
     }
-    for id in leaving.into_iter().rev() {
-        m.remove_node(id);
-        ops += 1;
+    if leaving.len() > 1 {
+        ops += leaving.len() as u32;
+        m.remove_nodes(parent, &leaving);
+    } else {
+        for id in leaving.into_iter().rev() {
+            m.remove_node(id);
+            ops += 1;
+        }
     }
     debug_assert_eq!(
         m.child_ids(parent).into_iter().filter(|&cid| key_of_in(keys, cid).is_some()).collect::<Vec<_>>(),
