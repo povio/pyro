@@ -681,6 +681,7 @@ pub mod spi {
             ctx: JSContextRef,
             object: JSObjectRef,
             property_name: JSStringRef,
+            is_accessor: bool,
             should_throw: bool,
             result: *mut bool,
             exception: *mut JSValueRef,
@@ -688,6 +689,33 @@ pub mod spi {
     >;
     pub type JSClassSetDefineOwnPropertyCallbackFn =
         unsafe extern "C" fn(js_class: JSClassRef, callback: JSClassDefineOwnPropertyCallback);
+    pub type JSClassSetIndexedWritableFn =
+        unsafe extern "C" fn(js_class: JSClassRef, writable: bool);
+    pub type JSClassSetNonEnumerablePropertyNamesCallbackFn =
+        unsafe extern "C" fn(js_class: JSClassRef, callback: JSObjectGetPropertyNamesCallback);
+    /// Patch 0056: thread-safe SharedArrayBuffer backing contents sharing.
+    pub type JSObjectCopySharedArrayBufferContentsFn =
+        unsafe extern "C" fn(ctx: JSContextRef, object: JSObjectRef) -> *mut c_void;
+    pub type JSReleaseSharedArrayBufferContentsFn = unsafe extern "C" fn(handle: *mut c_void);
+    pub type JSObjectMakeSharedArrayBufferWithContentsFn = unsafe extern "C" fn(
+        ctx: JSContextRef,
+        handle: *mut c_void,
+        exception: *mut JSValueRef,
+    ) -> JSObjectRef;
+    /// Patch 0057: cross-origin WindowProxy delegation when caller and target global are cross-origin.
+    pub type JSCrossOriginGlobalProxyDelegateCallback = unsafe extern "C" fn(
+        caller_ctx: JSContextRef,
+        proxy: JSObjectRef,
+        target_global: JSContextRef,
+        info: *mut c_void,
+    ) -> JSObjectRef;
+    pub type JSContextGroupSetCrossOriginGlobalProxyDelegateCallbackFn = unsafe extern "C" fn(
+        group: JSContextGroupRef,
+        callback: Option<JSCrossOriginGlobalProxyDelegateCallback>,
+        info: *mut c_void,
+    );
+    pub type JSGlobalContextSetMayBeCrossOriginFn =
+        unsafe extern "C" fn(ctx: JSContextRef, may_be_cross_origin: bool);
 
     /// Patch 0040: called whenever a VM's deferred work (the settling of WebAssembly.compile,
     /// instantiate and their streaming forms) is scheduled, from any thread and with JavaScriptCore
@@ -1101,8 +1129,20 @@ pub mod spi {
         pub refuse_delete_property: Option<JSObjectRefuseDeletePropertyFn>,
         /// Patch 0051: refuse private elements on a `ProxyObject`.
         pub refuse_private_elements: Option<JSObjectRefusePrivateElementsFn>,
-        /// Patch 0052: `[[DefineOwnProperty]]` callback for a `JSClass`.
+        /// Patch 0052/0054: `[[DefineOwnProperty]]` callback for a `JSClass`.
         pub class_set_define_own_property: Option<JSClassSetDefineOwnPropertyCallbackFn>,
+        /// Patch 0054: mark indexed properties as writable on a `JSClass`.
+        pub class_set_indexed_writable: Option<JSClassSetIndexedWritableFn>,
+        /// Patch 0054: non-enumerable property names callback for `Reflect.ownKeys` / `getOwnPropertyNames`.
+        pub class_set_non_enumerable_property_names: Option<JSClassSetNonEnumerablePropertyNamesCallbackFn>,
+        /// Patch 0056: thread-safe SharedArrayBuffer backing contents sharing.
+        pub copy_shared_array_buffer_contents: Option<JSObjectCopySharedArrayBufferContentsFn>,
+        pub release_shared_array_buffer_contents: Option<JSReleaseSharedArrayBufferContentsFn>,
+        pub make_shared_array_buffer_with_contents: Option<JSObjectMakeSharedArrayBufferWithContentsFn>,
+        /// Patch 0057: cross-origin WindowProxy delegation.
+        pub set_cross_origin_global_proxy_delegate_callback:
+            Option<JSContextGroupSetCrossOriginGlobalProxyDelegateCallbackFn>,
+        pub set_global_may_be_cross_origin: Option<JSGlobalContextSetMayBeCrossOriginFn>,
         pub set_fast_getter: Option<JSObjectSetFastGetterFn>,
         pub set_constant_accessor: Option<JSObjectSetConstantAccessorFn>,
         pub set_lazy_constant_accessor: Option<JSObjectSetLazyConstantAccessorFn>,
@@ -1333,6 +1373,15 @@ pub mod spi {
             refuse_delete_property: resolve!("JSObjectRefuseDeleteProperty"),
             refuse_private_elements: resolve!("JSObjectRefusePrivateElements"),
             class_set_define_own_property: resolve!("JSClassSetDefineOwnPropertyCallback"),
+            class_set_indexed_writable: resolve!("JSClassSetIndexedWritable"),
+            class_set_non_enumerable_property_names: resolve!("JSClassSetNonEnumerablePropertyNamesCallback"),
+            copy_shared_array_buffer_contents: resolve!("JSObjectCopySharedArrayBufferContents"),
+            release_shared_array_buffer_contents: resolve!("JSReleaseSharedArrayBufferContents"),
+            make_shared_array_buffer_with_contents: resolve!("JSObjectMakeSharedArrayBufferWithContents"),
+            set_cross_origin_global_proxy_delegate_callback: resolve!(
+                "JSContextGroupSetCrossOriginGlobalProxyDelegateCallback"
+            ),
+            set_global_may_be_cross_origin: resolve!("JSGlobalContextSetMayBeCrossOrigin"),
             #[cfg(not(any(pyro_jsc_refuse_delete, not(pyro_jsc_static))))]
             refuse_delete_property: None,
             set_fast_getter: resolve!("JSObjectSetFastGetter"),

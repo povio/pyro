@@ -23,8 +23,11 @@ fn highlight_pseudo_argument_may_be_left_open() {
     for text in ["::highlight(name)", "::highlight(name", "::highlight(name\t", "::highlight( name ", "::highlight(\nname", "::highlight( n\\61me )"] {
         assert!(matches!(parse_pseudo_arg(text), PseudoArg::Pseudo(_)), "{text:?}");
     }
-    for text in ["::highlight", "::highlight(", "::highlight()", "::highlight(1)", "::highlight($)", "::highlight (name)", "::highlight(name)a", ":highlight(name)"] {
+    for text in ["::highlight", "::highlight(", "::highlight()", "::highlight(1)", "::highlight($)", "::highlight (name)", "::highlight(name)a", ":highlight(name)", "::before::after", "::marker::before", "::before ::marker"] {
         assert_eq!(parse_pseudo_arg(text), PseudoArg::Invalid, "{text:?}");
+    }
+    for text in ["::before::marker", "::after::marker", ":before::marker", ":after::marker"] {
+        assert!(matches!(parse_pseudo_arg(text), PseudoArg::NestedPseudo(_, _)), "{text:?}");
     }
 }
 

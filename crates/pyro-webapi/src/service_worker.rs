@@ -2265,6 +2265,7 @@ fn query(version: &Rc<Version>, kind: QueryKind) -> Result<String, (String, Stri
                 form_entries: None,
                 replace: false,
                 user_initiated: false,
+                creator_base_url: None,
             });
             Ok(if same_origin { client_json(&c) } else { "null".into() })
         }
@@ -2390,6 +2391,7 @@ fn start_client_navigate(
         form_entries: None,
         replace: false,
         user_initiated: false,
+        creator_base_url: None,
     });
     Ok(())
 }

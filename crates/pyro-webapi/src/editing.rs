@@ -2680,7 +2680,31 @@ fn delete_content(
                         editable_edge(dom, start, false)
                     };
                     let right = if dom.is_connected(from.0).unwrap_or(false) && !backward {
-                        editable_edge(dom, from, true)
+                        let right_seed = if !is_text(dom, from.0) && from.1 == len(dom, from.0) && from.0 != host {
+                            let mut cur = from.0;
+                            loop {
+                                if cur == host {
+                                    break from;
+                                }
+                                if dom.next_sibling(cur).ok().flatten().is_some() {
+                                    if let (Ok(Some(p)), Ok(idx)) = (dom.parent(cur), dom.index_in_parent(cur)) {
+                                        break (p, idx + 1);
+                                    }
+                                    break from;
+                                }
+                                let Ok(Some(p)) = dom.parent(cur) else { break from };
+                                cur = p;
+                            }
+                        } else {
+                            from
+                        };
+                        editable_edge(dom, right_seed, true)
+                    } else if let Some(fb) = (!backward)
+                        .then_some(fallback_left_point)
+                        .flatten()
+                        .filter(|p| dom.is_connected(p.0).unwrap_or(false))
+                    {
+                        editable_edge(dom, fb, true)
                     } else {
                         editable_edge(dom, start, true)
                     };
@@ -3786,7 +3810,17 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
         }
         if !is_text(dom, from.0) && from.1 > 0 && from.1 == len(dom, from.0) {
             if let Ok(Some(last)) = dom.child_at(from.0, from.1 - 1) {
-                if local(dom, last) == "br" && editing_host(dom, last) == Some(host) {
+                if local(dom, last) == "br"
+                    && editing_host(dom, last) == Some(host)
+                    && dom
+                        .prev_sibling(last)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|prev| local(dom, prev) != "br")
+                {
+                    let _ = dom.remove_node(last);
+                    from = deep_backward(dom, (from.0, from.1 - 1));
+                } else if local(dom, last) == "br" && editing_host(dom, last) == Some(host) {
                     from = deep_backward(dom, (from.0, from.1 - 1));
                 }
             }

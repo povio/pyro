@@ -1620,7 +1620,8 @@ fn build_inline_layout_with(
     }
     // pyro: the annotations' own layouts, now that the builder has let go of the contexts. They
     // take room in their lines: the spans that hold them are built again with it.
-    let mut ruby_levels: std::collections::HashMap<NodeId, (Option<NodeId>, bool)> = std::collections::HashMap::new();
+    let mut ruby_levels: std::collections::HashMap<NodeId, (Option<NodeId>, std::ops::Range<usize>, bool)> =
+        std::collections::HashMap::new();
     let built: Vec<(TextAnnotation, NodeId, Option<usize>, Option<NodeId>)> = std::mem::take(&mut annotations.found)
         .into_iter()
         .filter_map(|(node_id, kind, holder, base_idx, base_node)| {
@@ -1628,9 +1629,9 @@ fn build_inline_layout_with(
                 TextAnnotationKind::Ruby { base } => annotations.first_line_style(holder, base.start),
                 _ => None,
             };
-            let base_text = match &kind {
-                TextAnnotationKind::Ruby { base } => text_layout.text.get(base.clone()),
-                _ => None,
+            let (base_text, ruby_base_range) = match &kind {
+                TextAnnotationKind::Ruby { base } => (text_layout.text.get(base.clone()), Some(base.clone())),
+                _ => (None, None),
             };
             let ruby_container = if matches!(kind, TextAnnotationKind::Ruby { .. }) {
                 let is_rtc = |id: NodeId| {
@@ -1646,7 +1647,13 @@ fn build_inline_layout_with(
                 None
             };
             let prev_ruby_under = ruby_container.and_then(|container| {
-                ruby_levels.get(&holder).map(|&(last_container, last_under)| (last_container == Some(container), last_under))
+                let base_range = ruby_base_range.as_ref()?;
+                ruby_levels.get(&holder).and_then(|(last_container, last_base, last_under)| {
+                    let same_container = *last_container == Some(container);
+                    let overlaps = (base_range.start == last_base.start && base_range.end == last_base.end)
+                        || (base_range.start < last_base.end && last_base.start < base_range.end);
+                    (same_container || overlaps).then_some((same_container, *last_under))
+                })
             });
             let annotation = build_annotation(
                 nodes,
@@ -1659,8 +1666,14 @@ fn build_inline_layout_with(
                 base_text,
                 prev_ruby_under,
             )?;
-            if let Some(container) = ruby_container {
-                ruby_levels.insert(holder, (Some(container), annotation.under));
+            if let (Some(container), Some(base_range)) = (ruby_container, ruby_base_range) {
+                let merged_range = match ruby_levels.get(&holder) {
+                    Some((last_c, last_b, _)) if *last_c == Some(container) => {
+                        last_b.start.min(base_range.start)..last_b.end.max(base_range.end)
+                    }
+                    _ => base_range,
+                };
+                ruby_levels.insert(holder, (Some(container), merged_range, annotation.under));
             }
             Some((
                 annotation,

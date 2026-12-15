@@ -1556,6 +1556,7 @@ impl BrowserThread {
         pyro_webapi::register(&engine);
         engine.register::<frames::CrossWindow>();
         engine.register::<frames::WindowShield>();
+        engine.set_cross_origin_proxy_delegate(frames::cross_origin_proxy_delegate);
         engine.register::<frames::CrossLocation>();
         engine.register::<Window>();
         engine.register::<Location>();
@@ -4623,7 +4624,9 @@ impl Browser {
         }
         let mut child_doms = Vec::with_capacity(cached.children.len());
         let mut child_realms = Vec::new();
+        let mut child_navs = Vec::with_capacity(cached.children.len());
         for child in cached.children.values() {
+            child_navs.push(child.nav.clone());
             if let Some(cd) = &child.main_frame.page_dom {
                 cd.bfcache_gate().exit();
                 child_doms.push(cd.clone());
@@ -4650,6 +4653,10 @@ impl Browser {
         pyro_webapi::lifecycle::restore_from_bfcache(&cached.page_dom);
         for cd in &child_doms {
             pyro_webapi::lifecycle::restore_from_bfcache(cd);
+        }
+        nav.notify_navigation_hooks("dispose");
+        for child_nav in &child_navs {
+            child_nav.notify_navigation_hooks("dispose");
         }
         for realm in &restored_realms {
             window::resume_frames(realm);

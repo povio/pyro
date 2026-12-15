@@ -2709,6 +2709,7 @@ impl JsClass for Document {
                 }
                 if !n.page().origin_keyed() {
                     n.page().set_document_domain(value.to_ascii_lowercase());
+                    s.realm().set_may_be_cross_origin(true);
                 }
                 Ok(())
             },

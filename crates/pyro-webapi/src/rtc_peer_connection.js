@@ -138,7 +138,6 @@
       errorInfo.set(this, {
         errorDetail: detail, sdpLineNumber: num(init.sdpLineNumber, 32, true), sctpCauseCode: num(init.sctpCauseCode, 32, true),
         receivedAlert: num(init.receivedAlert, 32, false), sentAlert: num(init.sentAlert, 32, false),
-        httpRequestStatusCode: num(init.httpRequestStatusCode, 32, true),
       });
     }
     get errorDetail() { return errInfo(this, 'errorDetail').errorDetail; }
@@ -146,7 +145,6 @@
     get sctpCauseCode() { return errInfo(this, 'sctpCauseCode').sctpCauseCode; }
     get receivedAlert() { return errInfo(this, 'receivedAlert').receivedAlert; }
     get sentAlert() { return errInfo(this, 'sentAlert').sentAlert; }
-    get httpRequestStatusCode() { return errInfo(this, 'httpRequestStatusCode').httpRequestStatusCode; }
   }
   const errInfo = (e, what) => {
     const i = errorInfo.get(e);

@@ -1455,6 +1455,16 @@ fn snapshot_driven(page: &Rc<PageDom>) {
 }
 
 pub(crate) fn before_render(page: &Rc<PageDom>) {
+    before_render_inner(page, true);
+}
+
+/// Same as [`before_render`], but runs during HTML "update the rendering" Step 11 so due events
+/// fire synchronously before `requestAnimationFrame` callbacks are snapshotted.
+pub(crate) fn before_render_in_frame(page: &Rc<PageDom>) {
+    before_render_inner(page, false);
+}
+
+fn before_render_inner(page: &Rc<PageDom>, defer: bool) {
     let state = &page.animation_events;
     if page.is_disposed() || page.scripting_disabled() {
         return;
@@ -1468,7 +1478,7 @@ pub(crate) fn before_render(page: &Rc<PageDom>) {
             return;
         }
     }
-    update(page, true);
+    update(page, defer);
     // Any newly created scroll-driven animation discovered during this rendering frame's own
     // pre-rAF update is also snapshotted for this frame.
     snapshot_driven(page);

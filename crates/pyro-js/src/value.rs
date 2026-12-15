@@ -793,6 +793,28 @@ impl<'s> Scope<'s> {
         check(self.ctx, exc)?;
         Ok(unsafe { Object::from_raw(self.ctx, o) })
     }
+    /// Copies a thread-safe reference to a `SharedArrayBuffer`'s backing
+    /// contents (`None` if `object` is not a `SharedArrayBuffer` or the SPI
+    /// is unavailable).
+    pub fn copy_shared_array_buffer_contents(&self, object: Object<'_>) -> Option<SharedSabContents> {
+        let copy_fn = sys::spi::get().copy_shared_array_buffer_contents?;
+        let handle = unsafe { copy_fn(self.ctx, object.as_raw()) };
+        std::ptr::NonNull::new(handle).map(SharedSabContents)
+    }
+    /// Creates a new `SharedArrayBuffer` in this realm sharing `contents`'s
+    /// underlying thread-safe backing store.
+    pub fn make_shared_array_buffer(&self, contents: &SharedSabContents) -> JsResult<Object<'s>> {
+        let make_fn = sys::spi::get()
+            .make_shared_array_buffer_with_contents
+            .ok_or_else(|| JsError::Unsupported(&"SharedArrayBuffer sharing SPI unavailable"))?;
+        let mut exc = ptr::null();
+        let o = unsafe { make_fn(self.ctx, contents.0.as_ptr(), &mut exc) };
+        check(self.ctx, exc)?;
+        if o.is_null() {
+            return Err(JsError::Type("failed to create SharedArrayBuffer".into()));
+        }
+        Ok(unsafe { Object::from_raw(self.ctx, o) })
+    }
     /// `JSON.parse`; `None` when `json` is not valid JSON.
     pub fn parse_json(&self, json: &str) -> Option<Value<'s>> {
         let v = unsafe { sys::JSValueMakeFromJSONString(self.ctx, JsString::new(json).as_raw()) };
@@ -847,5 +869,30 @@ impl std::fmt::Debug for Value<'_> {
 impl std::fmt::Debug for Object<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Object({:p})", self.raw)
+    }
+}
+
+/// Thread-safe handle to a `SharedArrayBuffer`'s underlying backing store.
+///
+/// Created via [`Scope::copy_shared_array_buffer_contents`] and materialized in
+/// any realm in the same agent cluster via [`Scope::make_shared_array_buffer`].
+pub struct SharedSabContents(std::ptr::NonNull<std::ffi::c_void>);
+
+// SAFETY: JSC's `ArrayBufferContents` wraps a `ThreadSafeRefCounted<SharedArrayBufferContents>`
+// and `ArrayBufferContents::shareWith` / `~ArrayBufferContents` only touch atomic refcounts.
+unsafe impl Send for SharedSabContents {}
+unsafe impl Sync for SharedSabContents {}
+
+impl Drop for SharedSabContents {
+    fn drop(&mut self) {
+        if let Some(release_fn) = sys::spi::get().release_shared_array_buffer_contents {
+            unsafe { release_fn(self.0.as_ptr()) };
+        }
+    }
+}
+
+impl std::fmt::Debug for SharedSabContents {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SharedSabContents({:p})", self.0)
     }
 }

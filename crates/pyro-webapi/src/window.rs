@@ -2453,18 +2453,10 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
         .and_then(|realm| realm.scope().ok().and_then(|scope| crate::target::page_of(&scope).ok()))
         .unwrap_or_else(|| page.clone());
     if !Rc::ptr_eq(&entry_page, page) {
-        let doc_url = |p: &PageDom| {
-            p.dom
-                .borrow()
-                .document_data(p.document())
-                .ok()
-                .map(|d| d.url.split(['#', '?']).next().unwrap_or_default().to_owned())
-        };
-        let entry_url = doc_url(&entry_page);
         let stack = s.current_stack().ok();
         let bottom_url = stack.as_deref().and_then(bottom_js_stack_url);
         if let Some(u) = bottom_url {
-            if !u.is_empty() && !u.starts_with("about:") && entry_url.as_deref() != Some(u) {
+            if !u.is_empty() && !u.starts_with("about:") && !entry_page.matches_script_url_base(u) {
                 entry_page = page.clone();
             }
         }
@@ -2514,6 +2506,7 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
                     form_entries: None,
                     replace: false,
                     user_initiated: false,
+                    creator_base_url: None,
                 });
             }
             return Ok(window);
@@ -2566,6 +2559,16 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
         (Some(ticket), Some(popup))
     };
     let opener = ticket.is_some();
+    let creator_base_url = (!Rc::ptr_eq(&entry_page, page))
+        .then(|| {
+            entry_page
+                .dom
+                .borrow()
+                .document_base_url(entry_page.document())
+                .ok()
+                .map(str::to_owned)
+        })
+        .flatten();
     let nav_source = if same_context { page } else { &entry_page };
     nav_source.navigate(crate::page::NavigationRequest {
         url,
@@ -2582,6 +2585,7 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
         form_entries: None,
         replace: false,
         user_initiated: false,
+        creator_base_url,
     });
     if sandboxed {
         return Ok(s.null());

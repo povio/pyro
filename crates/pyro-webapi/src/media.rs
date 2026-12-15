@@ -980,6 +980,10 @@ fn tick(page: &Rc<PageDom>, node: NodeId, serial: u32) {
                 internal_pause(page, node);
                 return;
             }
+            let generation = peek(page, node, |st| st.generation);
+            if !sync_video_size(page, node, generation) {
+                return;
+            }
             crate::input::fire_simple(page, node, "timeupdate", false, false);
             sync_clock(page, node);
         }
@@ -1004,6 +1008,9 @@ fn reached_end(page: &Rc<PageDom>, node: NodeId) {
         hooks.clear_media_timer(id);
     }
     if crate::text_tracks::playback(page, node, true) { internal_pause(page, node); }
+    if !sync_video_size(page, node, generation) {
+        return;
+    }
     if !fire(page, node, generation, "timeupdate") {
         return;
     }
@@ -2230,6 +2237,33 @@ pub(crate) fn current_frame(page: &PageDom, node: NodeId) -> Option<(pyro_media:
     let frames = st.frames.as_mut()?;
     let clean = frames.clean;
     frames.player()?.frame_at(position).map(|f| (f, clean))
+}
+
+/// Checks if the current decoded video frame changed dimensions during playback
+/// and updates `videoWidth`/`videoHeight` + fires `resize` per HTML.
+fn sync_video_size(page: &Rc<PageDom>, node: NodeId, generation: u32) -> bool {
+    if !is_video(page, node) {
+        return true;
+    }
+    let Some((frame, _)) = current_frame(page, node) else {
+        return true;
+    };
+    let size = (frame.width, frame.height);
+    if size == (0, 0) {
+        return true;
+    }
+    let changed = with(page, node, |st| {
+        if st.generation != generation || st.video == (0, 0) || st.video == size {
+            return false;
+        }
+        st.video = size;
+        true
+    });
+    if changed {
+        page.dom.borrow_mut().set_natural_size(node, Some((f64::from(size.0), f64::from(size.1))));
+        return fire(page, node, generation, "resize");
+    }
+    true
 }
 
 impl PageDom {

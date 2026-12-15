@@ -829,11 +829,13 @@ fn request_cookie_partition<'a>(request: &'a Request, url: &Url) -> Option<Cow<'
 /// origin taints `request.origin` to "null" for the later hops, which are still the same frame's).
 fn cache_partition(request: &Request, url: &Url, initiator_site: Option<&str>) -> Option<String> {
     let top = request_cookie_partition(request, url)?;
+    let is_nav = request.mode == RequestMode::Navigate;
     let frame = match request.destination {
-        Destination::Document | Destination::Iframe => crate::cookies::partition_key(url)?,
+        Destination::Document | Destination::Iframe if is_nav => crate::cookies::partition_key(url)?,
         _ => initiator_site?.to_owned(),
     };
-    let cross_ancestor = request.cross_site_ancestor || (request.destination != Destination::Document && top != frame);
+    let top_nav = request.destination == Destination::Document && is_nav;
+    let cross_ancestor = request.cross_site_ancestor || (!top_nav && top != frame);
     Some(if cross_ancestor { format!("{top}\n{frame}\nx") } else { format!("{top}\n{frame}") })
 }
 
@@ -854,7 +856,7 @@ fn cookies_blocked(request: &Request, url: &Url) -> bool {
 /// ancestor (the partition test): shared by the `Cookie` header and Device Bound Session
 /// Credentials' "is a bound cookie missing from this request".
 fn is_top_level_cookie_request(req: &Request) -> bool {
-    req.destination == Destination::Document || req.is_top_level_navigation
+    (req.destination == Destination::Document && req.mode == RequestMode::Navigate) || req.is_top_level_navigation
 }
 
 fn cookie_site_context(req: &Request, origin_url: Option<&Url>, site: FetchSite, redirected: bool) -> (SiteContext, bool) {

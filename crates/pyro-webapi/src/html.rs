@@ -6296,16 +6296,6 @@ fn html_document(page: &PageDom, doc: NodeId) -> JsResult<()> {
     Ok(())
 }
 
-fn network_parser_active(page: &PageDom, doc: NodeId) -> bool {
-    // An about:blank document (a new iframe's initial one, still "loading"
-    // until its load task) has no network parser: it can be opened at once,
-    // as in Chrome. Once the network parser stopped ("interactive": from
-    // DOMContentLoaded until load) the document can be opened too.
-    !page.script_parser_active.get()
-        && page.ready_state(doc) == "loading"
-        && !page.dom.borrow().document_data(doc).is_ok_and(|d| &*d.url == "about:blank")
-}
-
 /// A script the network parser reached is running and `doc` is that parser's.
 fn writes_to_network_parser(page: &PageDom, doc: NodeId) -> bool {
     page.network_parser_lent.get() && doc == page.document()
@@ -6392,12 +6382,6 @@ fn check_same_origin_for_open(s: &Scope<'_>, page: &Rc<PageDom>) -> JsResult<()>
 
 fn open_document(s: &Scope<'_>, page: &Rc<PageDom>, doc: NodeId) -> JsResult<()> {
     check_same_origin_for_open(s, page)?;
-    if network_parser_active(page, doc) {
-        return Err(JsError::dom(
-            "NotSupportedError",
-            "document.open/write outside a parser-run script while the document is still loading is not supported by pyro",
-        ));
-    }
     if let Some(mut old) = page.script_parser.borrow_mut().take() {
         old.end();
     }

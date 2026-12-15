@@ -1134,6 +1134,7 @@ impl StyleEngine {
         let computed = match pseudo {
             PseudoArg::Element => self.stylo_style(dom, el),
             PseudoArg::Pseudo(pseudo) => self.stylo_pseudo_style(dom, el, pseudo, false),
+            PseudoArg::NestedPseudo(outer, inner) => self.stylo_nested_pseudo_style(dom, el, outer, inner, false),
             PseudoArg::Invalid => None,
         };
         let Some(computed) = computed else { return Vec::new() };
@@ -1502,6 +1503,31 @@ impl StyleEngine {
         // The pseudo-element of a visited link (`a:visited::selection`) reports its unvisited
         // colours, as the element itself does (`stylo_style`; WPT css-pseudo highlight-cascade
         // `highlight-pseudos-visited-computed-001`).
+        Some(match style.pyro_unvisited_view() {
+            Some(view) => style::servo_arc::Arc::new(view),
+            None => style,
+        })
+    }
+
+    /// The layout engine's style of `el`'s nested pseudo-element `outer::inner`
+    /// (e.g. `::before::marker`), resolved via `outer`'s pseudo render key.
+    pub fn stylo_nested_pseudo_style(
+        &self,
+        dom: &Dom,
+        el: NodeId,
+        outer: &style::selector_parser::PseudoElement,
+        inner: &style::selector_parser::PseudoElement,
+        generated_only: bool,
+    ) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
+        self.owns(dom, el)?;
+        self.engine_styled(dom)?;
+        let key = match outer {
+            style::selector_parser::PseudoElement::Before => crate::snapshot::pseudo_render_key(el, 1),
+            style::selector_parser::PseudoElement::After => crate::snapshot::pseudo_render_key(el, 2),
+            _ => return None,
+        };
+        let external = self.external.borrow();
+        let style = external.as_ref()?.0.element_pseudo_style(key, inner, generated_only)?;
         Some(match style.pyro_unvisited_view() {
             Some(view) => style::servo_arc::Arc::new(view),
             None => style,

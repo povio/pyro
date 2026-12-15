@@ -1065,6 +1065,9 @@ pub struct NavigationRequest {
     /// The navigation is the activation behavior of a trusted click (a followed link, a
     /// submitted form): `NavigateEvent.userInitiated`.
     pub user_initiated: bool,
+    /// Creator document's base URL when the initiator (`window.open` entry realm)
+    /// differs from the page dispatching the request (e.g. `iframe[srcdoc]` calling `window.top.open`).
+    pub creator_base_url: Option<String>,
 }
 
 /// The navigable a form submission plans to navigate, for [`PageDom::plan_form_navigation`]:

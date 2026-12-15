@@ -7981,7 +7981,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              |scene| {
                  // If the element has a CSS `mask`, then push an isolation layer for the
                  // masked content. The mask is applied when the layer is popped below.
-@@ -608,861 +2359,10182 @@
+@@ -608,861 +2359,10179 @@
                  // Save it so that the mask can be drawn untransformed by scroll offsets.
                  let unscrolled_transform = cx.transform;
  
@@ -11252,14 +11252,11 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +                        || text.get(cluster.text_range()).is_some_and(|s| s == "\u{1680}")
 +                        || cluster.is_hard_line_break()
 +                        || advance <= 0.0;
-+                    // (Without soft wrapping, a `<wbr>` (U+200B) still is one, as Chromium has it;
-+                    // the wrapping of the cluster before the opportunity, the one the line would
-+                    // break after, decides: WPT css-overflow `line-clamp/block-ellipsis-027`.)
++                    // (The wrapping of the cluster before the opportunity, the one the line would
++                    // break after, decides: WPT css-overflow `line-clamp/block-ellipsis-027`, `-015`.)
 +                    let start = cluster.text_range().start;
 +                    let wraps_here = wraps && cluster.previous_logical().is_none_or(|before| before.wraps());
-+                    let opportunity = (cluster.is_soft_wrap_opportunity()
-+                        && (wraps_here || text.get(..start).is_some_and(|before| before.ends_with('\u{200B}'))))
-+                    .then_some(start);
++                    let opportunity = (cluster.is_soft_wrap_opportunity() && wraps_here).then_some(start);
 +                    atoms.push((start as f64, x, x + advance, space, opportunity, cluster.text_range().end));
 +                    x += advance;
 +                }

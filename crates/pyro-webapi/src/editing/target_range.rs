@@ -457,6 +457,43 @@ pub(super) fn deletion_plan(
                         }
                     }
                 }
+                if !backward
+                    && to == len(dom, p.0)
+                    && from + 1 == to
+                    && text.ends_with(' ')
+                    && collapses
+                {
+                    let same_block = layout_block_of(page, dom, p.0, host);
+                    let mut cur = p.0;
+                    let next_sib = loop {
+                        if let Ok(Some(sib)) = dom.next_sibling(cur) {
+                            break Some(sib);
+                        }
+                        let Ok(Some(parent)) = dom.parent(cur) else { break None };
+                        if cur == same_block || parent == host || layout_block_of(page, dom, parent, host) != same_block {
+                            break None;
+                        }
+                        cur = parent;
+                    };
+                    let next_text = next_sib.and_then(|sib| {
+                        if is_text(dom, sib) {
+                            Some(sib)
+                        } else {
+                            let edge = editable_edge(dom, (sib, 0), true);
+                            is_text(dom, edge.0).then_some(edge.0)
+                        }
+                    });
+                    if let Some(next) = next_text.filter(|&n| {
+                        editing_host(dom, n) == Some(host)
+                            && layout_block_of(page, dom, n, host) == same_block
+                            && rendered(page, dom, n)
+                            && dom.char_data(n).ok().is_some_and(|s| s.starts_with(' '))
+                            && super::whitespace::collapses(page, dom, n)
+                            && len(dom, n) > 0
+                    }) {
+                        return (normalized, Some(((p.0, from), (next, 1))));
+                    }
+                }
                 return (normalized, Some(((p.0, from), (p.0, to))));
             }
         }

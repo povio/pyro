@@ -406,7 +406,7 @@ pub fn javascript_url_script(s: &Scope<'_>, page: &Rc<PageDom>, source: &str) ->
             if script != source && !parses_as_javascript_url(&script) {
                 match sink_violation(s, page, "Location href", source) {
                     Ok(true) => return None,
-                    Ok(false) => {}
+                    Ok(false) => return Some(source.to_owned()),
                     Err(e) => {
                         s.report_exception(&e);
                         return None;

@@ -337,6 +337,7 @@
     }
     static {
       FF_internal.css = (face) => face.#css;
+      FF_internal.rawStatus = (face) => face.#status;
       FF_internal.hasData = (face) => face.#data !== null;
       // Only `local()` sources: no fetch to wait for, a set loads it when it is added.
       FF_internal.localOnly = (face) => face.#status === 'unloaded' && !!face.#sources && face.#sources.every(([kind]) => kind === 'local');
@@ -463,6 +464,10 @@
     #readyPending = false;
     #handlers = { loading: null, loadingdone: null, loadingerror: null };
     #listening = { loading: false, loadingdone: false, loadingerror: false };
+    #cssStates = new WeakMap();
+    #cssLoaded = [];
+    #cssFailed = [];
+    #watchingCss = false;
 
     // Not constructible by script (the constructor was removed from the spec): the realm makes
     // its one set.
@@ -696,15 +701,65 @@
       }
     }
 
+    #watchCssLoads() {
+      if (!this.#document || this.#watchingCss) return;
+      this.#watchingCss = true;
+      for (const face of this.#cssFaces()) {
+        if (!this.#cssStates.has(face)) this.#cssStates.set(face, face.status);
+      }
+      const until = Date.now() + 10000;
+      const tick = () => {
+        if (Date.now() >= until && !this.#environmentPending()) {
+          this.#watchingCss = false;
+          return;
+        }
+        let anyLoading = false;
+        let sawStart = false;
+        for (const face of this.#cssFaces()) {
+          if (FF_internal.rawStatus(face) !== 'unloaded') continue;
+          const prev = this.#cssStates.get(face) ?? 'unloaded';
+          const cur = face.status;
+          if (cur !== prev) {
+            this.#cssStates.set(face, cur);
+            if (cur === 'loading') sawStart = true;
+            else if (cur === 'loaded') this.#cssLoaded.push(face);
+            else if (cur === 'error') this.#cssFailed.push(face);
+          }
+          if (cur === 'loading') anyLoading = true;
+        }
+        if (sawStart) this.#fire('loading', []);
+        if (!anyLoading && !this.#environmentPending() && (this.#cssLoaded.length || this.#cssFailed.length)) {
+          const loaded = this.#cssLoaded;
+          const failed = this.#cssFailed;
+          this.#cssLoaded = [];
+          this.#cssFailed = [];
+          if (loaded.length) this.#fire('loadingdone', loaded);
+          if (failed.length) this.#fire('loadingerror', failed);
+        }
+        setTimer(tick, 10);
+      };
+      setTimer(tick, 5);
+    }
+
+    addEventListener(type, listener, options) {
+      if (type === 'loading' || type === 'loadingdone' || type === 'loadingerror') {
+        this.#watchCssLoads();
+      }
+      return super.addEventListener(type, listener, options);
+    }
+
     #setHandler(type, value) {
       const handler = typeof value === 'function' || (value !== null && typeof value === 'object') ? value : null;
       this.#handlers[type] = handler;
-      if (handler !== null && !this.#listening[type]) {
-        this.#listening[type] = true;
-        apply(addListener, this, [type, (event) => {
-          const h = this.#handlers[type];
-          if (typeof h === 'function') apply(h, this, [event]);
-        }]);
+      if (handler !== null) {
+        this.#watchCssLoads();
+        if (!this.#listening[type]) {
+          this.#listening[type] = true;
+          apply(addListener, this, [type, (event) => {
+            const h = this.#handlers[type];
+            if (typeof h === 'function') apply(h, this, [event]);
+          }]);
+        }
       }
     }
     get onloading() { FontFaceSet.#check(this); return this.#handlers.loading; }

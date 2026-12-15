@@ -156,6 +156,23 @@ fn create_source<'s>(s: &Scope<'s>, page: PageRasters) -> JsResult<Value<'s>> {
                 Some((args.get(3).to_number()? as u32, args.get(4).to_number()? as u32))
             };
             let convert = args.get(5).to_string()? != "none";
+            let allow_yuv = args.get(6).to_bool();
+            if allow_yuv && index == 0 && desired.is_none() && finished && matches!(kind, ImageType::Avif | ImageType::Webp) {
+                let yuv = {
+                    let guard = decoding.borrow();
+                    let bytes_ref = &guard.as_ref().ok_or_else(closed)?.bytes;
+                    match kind {
+                        ImageType::Avif => pyro_media::video::avif::decode_avif_yuv(bytes_ref),
+                        ImageType::Webp => pyro_media::video::avif::decode_webp_vp8_yuv(bytes_ref),
+                        _ => None,
+                    }
+                };
+                if let Some(yuv) = yuv {
+                    if let Ok(reservation) = page.reserve(yuv.data.len()) {
+                        return wrap_yuv_frame(s, &crate::target::page_of(s)?, &page, yuv, reservation);
+                    }
+                }
+            }
             let frame = image_decoder::decode(
                 kind,
                 &decoding.borrow().as_ref().ok_or_else(closed)?.bytes,
@@ -244,6 +261,54 @@ fn wrap_frame<'s>(s: &Scope<'s>, page: &Rc<PageDom>, budget: &PageRasters, frame
     let copy_charge = budget.reserve(bytes.len()).map_err(|_| budget_error())?;
     let data = crate::encoding::uint8_array(s, &bytes)?;
     drop(bytes);
+    drop(copy_charge);
+    let lease = image_lease(s, Rc::new(reservation))?;
+    match make.call(None, &[data, init.value(), lease.value()]) {
+        Ok(frame) => Ok(frame),
+        Err(error) => {
+            lease.call(None, &[s.boolean(false)])?;
+            Err(error)
+        }
+    }
+}
+
+fn wrap_yuv_frame<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    budget: &PageRasters,
+    yuv: pyro_media::video::avif::AvifYuvFrame,
+    reservation: Reservation,
+) -> JsResult<Value<'s>> {
+    let init = s.object();
+    init.set_prototype(s.null());
+    init.set_atom("codedWidth", s.number(f64::from(yuv.width)))?;
+    init.set_atom("codedHeight", s.number(f64::from(yuv.height)))?;
+    init.set_atom("format", s.string(yuv.format))?;
+    let cs = s.object();
+    cs.set_prototype(s.null());
+    if let Some(p) = yuv.color.primaries {
+        cs.set_atom("primaries", s.string(p))?;
+    }
+    if let Some(t) = yuv.color.transfer {
+        cs.set_atom("transfer", s.string(t))?;
+    }
+    if let Some(m) = yuv.color.matrix {
+        cs.set_atom("matrix", s.string(m))?;
+    }
+    if let Some(f) = yuv.color.full_range {
+        cs.set_atom("fullRange", s.boolean(f))?;
+    }
+    init.set_atom("colorSpace", cs.value())?;
+    init.set_atom("timestamp", s.number(0.0))?;
+    init.set_atom("rotation", s.number(0.0))?;
+    init.set_atom("flip", s.boolean(false))?;
+    let make = crate::canvas::VIDEO_FRAMES
+        .module(s, page)?
+        .get_atom("decodedImage")?
+        .as_object()
+        .ok_or_else(|| JsError::Type("VideoFrame image factory is unavailable".into()))?;
+    let copy_charge = budget.reserve(yuv.data.len()).map_err(|_| budget_error())?;
+    let data = crate::encoding::uint8_array(s, &yuv.data)?;
     drop(copy_charge);
     let lease = image_lease(s, Rc::new(reservation))?;
     match make.call(None, &[data, init.value(), lease.value()]) {

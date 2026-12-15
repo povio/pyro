@@ -242,6 +242,7 @@ fn open_window(task: &Rc<Task>, url: Url, idp_origin: String, cont: Box<dyn FnOn
         form_entries: None,
         replace: false,
         user_initiated: false,
+        creator_base_url: None,
     });
     Ok(())
 }

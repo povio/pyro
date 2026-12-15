@@ -224,10 +224,15 @@ fn proxy_key(f: &Frame) -> String {
 /// The global of a realm that stands behind a frame's shielded WindowProxy. It has nothing of the frame:
 /// the proxy reaches it, and what it does not have it takes from its prototype, the cross-origin stand-in
 /// (`CrossWindow`).
+pub(crate) struct WindowShieldData {
+    pub(crate) host: std::rc::Weak<FrameHost>,
+    pub(crate) target: FrameKey,
+}
+
 pub(crate) struct WindowShield;
 impl pyro_js::JsClass for WindowShield {
     const NAME: &'static str = "Object";
-    type Data = ();
+    type Data = Option<WindowShieldData>;
     type Parent = pyro_js::NoParent;
     fn define(def: &mut pyro_js::ClassDef<Self>) {
         def.not_exposed();
@@ -554,12 +559,14 @@ impl FrameHost {
         session: pyro_webapi::StorageNamespace,
         name: String,
         features: pyro_webapi::window_features::WindowFeatures,
+        creator_base_override: Option<&str>,
     ) -> Result<PrebuiltPopup, JsError> {
         let from = self.frame(opener).ok_or(JsError::ContextDestroyed)?;
-        let creator_base = self
-            .page_dom(opener)
-            .and_then(|d| d.dom.borrow().document_base_url(d.document()).ok().map(str::to_owned))
-            .unwrap_or_else(|| from.base_url.clone());
+        let creator_base = creator_base_override.map(str::to_owned).unwrap_or_else(|| {
+            self.page_dom(opener)
+                .and_then(|d| d.dom.borrow().document_base_url(d.document()).ok().map(str::to_owned))
+                .unwrap_or_else(|| from.base_url.clone())
+        });
         let creator_secure = crate::window::frame_chain_secure(self, opener, &from.url);
         let id = PageId(self.next() as u32);
         // The initial about:blank document has its creator's policy container, whose CSP `sandbox`
@@ -1090,7 +1097,11 @@ impl FrameHost {
             global_class: Some(self.shield_class.get()),
             origin: None,
         })?;
-        shield.set_global_data::<WindowShield>(())?;
+        shield.set_global_data::<WindowShield>(Some(WindowShieldData {
+            host: Rc::downgrade(self),
+            target: FrameKey { page: self.page, child: Some(child) },
+        }))?;
+        shield.set_may_be_cross_origin(true);
         // The shield lives as long as the proxy that reaches it: it lingers, and the stand-in in its global's chain
         // holds the realm's roots (a hidden property of it: not a property of the global, which a holder of the
         // proxy lists), so the engine disposes it after a collection finds both dead. (The realm lingers before the
@@ -1692,7 +1703,7 @@ impl FrameHost {
                 }
                 self.sched.post(pyro_runtime::TaskSource::Navigation, move |b| b.watch_network_idle(key, lid));
             } else {
-                self.queue_attributes(key, lid);
+                self.queue_attributes(key, Some(lid));
             }
             Ok(())
         })();
@@ -1780,14 +1791,14 @@ impl FrameHost {
     /// The lazy load check let the deferred iframe go: a queued attribute processing navigates it.
     pub(crate) fn approve_lazy_frame(&self, key: FrameKey, loader: LoaderId) {
         self.lazy_frames.borrow_mut().retain(|(k, _)| *k != key);
-        self.queue_attributes(key, loader);
+        self.queue_attributes(key, Some(loader));
         let ordinal = key
             .child
             .and_then(|id| self.children.borrow().get(&id).map(|c| c.nav.attributes_queued.get()))
             .unwrap_or(0);
         self.lazy_approved.borrow_mut().push((key, ordinal));
     }
-    pub fn queue_attributes(&self, key: FrameKey, loader: LoaderId) {
+    pub fn queue_attributes(&self, key: FrameKey, loader: Option<LoaderId>) {
         let Some(id) = key.child else { return };
         let parent = self.parent_key(key);
         let mut children = self.children.borrow_mut();
@@ -1832,7 +1843,7 @@ impl FrameHost {
                 doc.pending_frame_attributes -= 1;
                 doc.nav.attributes_run.set(doc.nav.attributes_run.get() + 1);
             }
-            b.process_iframe_attributes(key, &loader, stops, nav_seq, completely_loaded, queued_sandbox, queued_user_activated);
+            b.process_iframe_attributes(key, loader.as_ref(), stops, nav_seq, completely_loaded, queued_sandbox, queued_user_activated);
             b.maybe_fire_load(parent);
         });
     }
@@ -2761,6 +2772,14 @@ impl FrameHost {
                     return Ok(proxy);
                 }
             }
+            if domain_modified && self.was_handed(target) && self.same_origin(source, target) {
+                if let Ok(realm) = self.realm(target, None) {
+                    if let Ok(scope) = realm.scope() {
+                        let value = pyro_js::Persistent::new(&scope, scope.global().value());
+                        return Ok(value.get(s));
+                    }
+                }
+            }
         }
         let data = CrossWindowData {
             host: Rc::downgrade(self),
@@ -2944,8 +2963,8 @@ pub(crate) fn frames_same_origin(a: &Frame, b: &Frame) -> bool {
 /// both must have set it to the same value and share the same scheme; otherwise
 /// falls back to `frames_same_origin`.
 pub(crate) fn frames_same_origin_domain(a: &Frame, b: &Frame) -> bool {
-    let iso_a = isolation_of(a) != 0 || a.page_dom.as_ref().is_some_and(|p| p.is_cross_origin_isolated());
-    let iso_b = isolation_of(b) != 0 || b.page_dom.as_ref().is_some_and(|p| p.is_cross_origin_isolated());
+    let iso_a = isolation_of(a) != 0;
+    let iso_b = isolation_of(b) != 0;
     if iso_a != iso_b {
         return false;
     }
@@ -3148,6 +3167,67 @@ fn opener_proxy<'s>(
     };
     let data = CrossWindowData { host: Rc::downgrade(opener), source: None, from, target, foreign: false, dynamic: false, require_domain_modified: false, holder: None };
     cross_window(s, data, key)
+}
+
+pub(crate) fn cross_origin_proxy_delegate<'s>(
+    s: &pyro_js::Scope<'s>,
+    proxy: pyro_js::Object<'s>,
+    target_realm: &pyro_js::Realm,
+) -> Option<pyro_js::Object<'s>> {
+    if s.realm().is_shield() {
+        return None;
+    }
+    let caller_win = s.global_data::<crate::Window>()?;
+    let caller_host = caller_win.frame_host()?;
+    let caller_key = caller_win.frame_key()?;
+    let target_scope = target_realm.scope().ok()?;
+    let (target_host, target_key) = if let Some(Some(shield_data)) = target_scope.global_data::<WindowShield>() {
+        let th = shield_data.host.upgrade()?;
+        let tk = shield_data.target;
+        if caller_host.same_origin_domain(caller_key, tk) {
+            return th.realm(tk, None).ok().and_then(|r| r.global_target_object(s));
+        }
+        (th, tk)
+    } else if let Some(target_win) = target_scope.global_data::<crate::Window>() {
+        let th = target_win.frame_host()?;
+        let tk = target_win.frame_key()?;
+        if caller_host.same_origin_domain(caller_key, tk) {
+            return None;
+        }
+        (th, tk)
+    } else {
+        return None;
+    };
+    const CACHE_KEY: &str = "cross origin delegates";
+    let cache = match s.kept_value(CACHE_KEY).and_then(|v| v.as_object()) {
+        Some(wm) => wm,
+        None => {
+            let wm_ctor = s.global().get("WeakMap").ok()?.as_object()?;
+            let wm = wm_ctor.construct(&[]).ok()?;
+            s.keep_value(CACHE_KEY, wm.value());
+            wm
+        }
+    };
+    let get_fn = cache.get("get").ok()?.as_object()?;
+    if let Some(existing) = get_fn.call(Some(cache), &[proxy.value()]).ok().and_then(|v| v.as_object()) {
+        return Some(existing);
+    }
+    let data = CrossWindowData {
+        host: Rc::downgrade(&target_host),
+        source: Some(caller_key),
+        from: Some((Rc::downgrade(&caller_host), caller_key)),
+        target: target_key,
+        foreign: false,
+        dynamic: false,
+        require_domain_modified: false,
+        holder: None,
+    };
+    let stand_in = s.wrap::<CrossWindow>(data, None).ok()?;
+    let delegate = s.cross_origin_window_for(stand_in, proxy).ok()?;
+    if let Ok(Some(set_fn)) = cache.get("set").map(|v| v.as_object()) {
+        let _ = set_fn.call(Some(cache), &[proxy.value(), delegate.value()]);
+    }
+    Some(delegate)
 }
 
 /// The WindowProxy this realm sees for a cross-origin window: HTML's cross-origin object
@@ -3457,7 +3537,7 @@ impl FrameHost {
             if cluster_isolated {
                 dom.set_origin_keyed(true);
             }
-            if let Some(key) = self.with_frame(page, |f| agent_cluster_key(self, f, isolation.max(u8::from(cross_origin_isolated)))) {
+            if let Some(key) = self.with_frame(page, |f| agent_cluster_key(self, f, isolation.max(u8::from(cluster_isolated)))) {
                 dom.set_window_agent_cluster(self.cluster_group.get(), key);
             }
         }
@@ -3793,7 +3873,7 @@ fn cross_window_named<'s>(s: &pyro_js::Scope<'s>, w: &CrossWindowData, name: &st
         let value = match (name, source) {
             // `then` reads undefined, so that a cross-origin window can resolve a promise.
             // (HTML CrossOriginGetOwnPropertyHelper: unless a child window is named `then`.)
-            ("then", _) if w.holder.is_some() => match host.named_child(w.target, "then") {
+            ("then", _) => match host.named_child(w.target, "then") {
                 Some(child) => host.window_value(s, source.ok_or(JsError::ContextDestroyed)?, child)?,
                 None => s.undefined(),
             },
@@ -3868,7 +3948,11 @@ fn cross_window_named<'s>(s: &pyro_js::Scope<'s>, w: &CrossWindowData, name: &st
                 .value()
             }
             ("location", _) => cross_location(s, w, &host)?,
-            _ => return Err(JsError::dom("SecurityError", "Blocked cross-origin frame access")),
+            _ => match (host.named_child(w.target, name), source) {
+                (Some(child), Some(source)) => host.window_value(s, source, child)?,
+                (Some(child), None) => opener_proxy(s, &host, child, w.from.clone())?,
+                _ => return Err(JsError::dom("SecurityError", "Blocked cross-origin frame access")),
+            },
         };
         Ok(Some(value))
 }
@@ -4138,7 +4222,7 @@ impl Browser {
         );
         self.maybe_fire_load(key);
     }
-    pub(crate) fn process_iframe_attributes(&mut self, key: FrameKey, loader: &LoaderId, stops: u64, queued_nav_seq: Option<u64>, queued_completely_loaded: bool, queued_sandbox: Option<Sandbox>, queued_user_activated: bool) {
+    pub(crate) fn process_iframe_attributes(&mut self, key: FrameKey, loader: Option<&LoaderId>, stops: u64, queued_nav_seq: Option<u64>, queued_completely_loaded: bool, queued_sandbox: Option<Sandbox>, queued_user_activated: bool) {
         let Some(host) = self.page(key.page).map(|p| p.frames.clone()) else { return };
         // The cancel marker belongs to this queued processing: taken before any early return, so
         // a stale one cannot swallow a later lazy navigation of the frame.
@@ -4149,7 +4233,7 @@ impl Browser {
             (from_list || from_fragment, from_fragment)
         };
         let Some(frame) = host.frame(key).filter(|f| {
-            &f.loader_id == loader
+            loader.is_none_or(|l| &f.loader_id == l)
                 || f.unreachable.is_some()
                 || host.lazy_approved.borrow().iter().any(|(k, _)| *k == key)
         }) else {
@@ -4338,7 +4422,7 @@ impl Browser {
                 // frame stayed on that document).
                 if parent.origin != frame.origin {
                     if let Some(parent_dom) = parent.page_dom.clone() {
-                        let loader = loader.clone();
+                        let loader = frame.loader_id.clone();
                         self.sched.post(pyro_runtime::TaskSource::DomManipulation, move |b| {
                             // Not for a container removed since, or whose frame has begun
                             // another navigation (that one fires the load).

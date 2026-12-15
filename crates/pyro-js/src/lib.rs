@@ -46,7 +46,7 @@ pub use sampling::{
     sampling_profiler_prepare_on_thread,
 };
 pub use string::{atom, JsString};
-pub use value::{Args, JsType, Object, StringUnits, Value};
+pub use value::{Args, JsType, Object, SharedSabContents, StringUnits, Value};
 
 /// Raw FFI, for code that needs an entry point not wrapped here.
 pub use pyro_jsc_sys as sys;

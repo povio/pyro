@@ -346,7 +346,14 @@ pub(crate) fn build_overlay(
         adjust_regions(&mut doc, &region_defs, video_height as f32, font_size_px as f32);
     }
     if !free_cues.is_empty() {
-        adjust_cues(&mut doc, &free_cues, &cue_base_styles, video_height as f32, font_size_px as f32);
+        adjust_cues(
+            &mut doc,
+            &free_cues,
+            &cue_base_styles,
+            video_width as f32,
+            video_height as f32,
+            font_size_px as f32,
+        );
     }
     doc.ensure_paint_tree();
     Some(Box::new(doc))
@@ -431,6 +438,7 @@ fn adjust_cues(
     doc: &mut BaseDocument,
     free_cues: &[&Cue],
     base_styles: &[String],
+    video_width: f32,
     video_height: f32,
     fallback_step: f32,
 ) {
@@ -445,32 +453,34 @@ fn adjust_cues(
             continue;
         };
         let layout = *node.final_layout();
-        let x = layout.location.x;
+        let orig_x = layout.location.x;
         let orig_y = layout.location.y;
         let w = layout.size.width;
         let h = layout.size.height;
 
         let is_vertical = cue.vertical == "rl" || cue.vertical == "lr";
         if is_vertical || h <= 0.0 {
-            placed.push((x, orig_y, w, h));
+            placed.push((orig_x, orig_y, w, h));
             continue;
         }
 
-        if h > video_height + 0.5 {
+        if h > video_height + 0.5 || w > video_width + 0.5 {
             let mut style = base_styles[idx].clone();
             style.push_str("display:none;");
             updates.push((node_id, style));
             continue;
         }
 
-        let fits = |cy: f32| cy >= -0.5 && cy + h <= video_height + 0.5;
-        let overlaps = |cy: f32| {
+        let fits = |cx: f32, cy: f32| {
+            cx >= -0.5 && cx + w <= video_width + 0.5 && cy >= -0.5 && cy + h <= video_height + 0.5
+        };
+        let overlaps = |cx: f32, cy: f32| {
             placed.iter().any(|&(px, py, pw, ph)| {
-                x < px + pw - 0.5 && x + w > px + 0.5 && cy < py + ph - 0.5 && cy + h > py + 0.5
+                cx < px + pw - 0.5 && cx + w > px + 0.5 && cy < py + ph - 0.5 && cy + h > py + 0.5
             })
         };
 
-        let (init_y, step_dir) = if cue.snap_to_lines {
+        let chosen: Option<(f32, f32)> = if cue.snap_to_lines {
             let first_line_h = node
                 .element_data()
                 .and_then(|e| e.inline_layout_data.as_ref())
@@ -479,11 +489,37 @@ fn adjust_cues(
                 .filter(|&lh| lh > 0.0)
                 .unwrap_or(if h > 0.0 { h } else { fallback_step });
             let step = first_line_h.max(1.0);
-            match cue.line.as_f64() {
+            let (init_y, step_dir) = match cue.line.as_f64() {
                 Some(n) if n >= 0.0 => ((n as f32) * step, step),
                 Some(n) => (video_height - h - ((-1.0 - n) as f32) * step, -step),
                 None => (video_height - h, -step),
+            };
+            let mut found = None;
+            let mut cy = init_y;
+            for _ in 0..256 {
+                if fits(orig_x, cy) && !overlaps(orig_x, cy) {
+                    found = Some((orig_x, cy));
+                    break;
+                }
+                if (step_dir < 0.0 && cy < -0.5) || (step_dir > 0.0 && cy + h > video_height + 0.5) {
+                    break;
+                }
+                cy += step_dir;
             }
+            if found.is_none() {
+                let mut cy = init_y - step_dir;
+                for _ in 0..256 {
+                    if (step_dir < 0.0 && cy + h > video_height + 0.5) || (step_dir > 0.0 && cy < -0.5) {
+                        break;
+                    }
+                    if fits(orig_x, cy) && !overlaps(orig_x, cy) {
+                        found = Some((orig_x, cy));
+                        break;
+                    }
+                    cy -= step_dir;
+                }
+            }
+            found
         } else {
             let pct = cue.line.as_f64().unwrap_or(100.0).clamp(0.0, 100.0) as f32;
             let raw_y = match cue.line_align.as_str() {
@@ -491,42 +527,47 @@ fn adjust_cues(
                 "end" => (pct / 100.0) * video_height - h,
                 _ => (pct / 100.0) * video_height,
             };
-            let clamped = raw_y.clamp(0.0, (video_height - h).max(0.0));
-            let step = (video_height / 100.0).max(1.0);
-            (clamped, step)
+            let init_y = raw_y.clamp(0.0, (video_height - h).max(0.0));
+            let init_x = orig_x.clamp(0.0, (video_width - w).max(0.0));
+            let mut xs = vec![init_x, 0.0, (video_width - w).max(0.0)];
+            let mut ys = vec![init_y, 0.0, (video_height - h).max(0.0)];
+            for &(px, py, pw, ph) in &placed {
+                xs.push((px - w).clamp(0.0, (video_width - w).max(0.0)));
+                xs.push((px + pw).clamp(0.0, (video_width - w).max(0.0)));
+                ys.push((py - h).clamp(0.0, (video_height - h).max(0.0)));
+                ys.push((py + ph).clamp(0.0, (video_height - h).max(0.0)));
+            }
+            let mut best: Option<(f32, f32, f32)> = None;
+            for &cy in &ys {
+                for &cx in &xs {
+                    if !fits(cx, cy) || overlaps(cx, cy) {
+                        continue;
+                    }
+                    let d2 = (cx - init_x).powi(2) + (cy - init_y).powi(2);
+                    let better = match best {
+                        None => true,
+                        Some((bd2, bx, by)) => {
+                            d2 < bd2 - 0.01
+                                || ((d2 - bd2).abs() <= 0.01
+                                    && (cy < by - 0.01 || ((cy - by).abs() <= 0.01 && cx < bx - 0.01)))
+                        }
+                    };
+                    if better {
+                        best = Some((d2, cx, cy));
+                    }
+                }
+            }
+            best.map(|(_, cx, cy)| (cx, cy))
         };
 
-        let mut chosen: Option<f32> = None;
-        let mut cy = init_y;
-        for _ in 0..256 {
-            if fits(cy) && !overlaps(cy) {
-                chosen = Some(cy);
-                break;
-            }
-            if (step_dir < 0.0 && cy < -0.5) || (step_dir > 0.0 && cy + h > video_height + 0.5) {
-                break;
-            }
-            cy += step_dir;
-        }
-        if chosen.is_none() {
-            let mut cy = init_y - step_dir;
-            for _ in 0..256 {
-                if (step_dir < 0.0 && cy + h > video_height + 0.5) || (step_dir > 0.0 && cy < -0.5) {
-                    break;
-                }
-                if fits(cy) && !overlaps(cy) {
-                    chosen = Some(cy);
-                    break;
-                }
-                cy -= step_dir;
-            }
-        }
-
         match chosen {
-            Some(y) => {
+            Some((x, y)) => {
                 placed.push((x, y, w, h));
-                if (y - orig_y).abs() > 0.5 {
+                if (x - orig_x).abs() > 0.5 || (y - orig_y).abs() > 0.5 {
                     let mut style = base_styles[idx].clone();
+                    if (x - orig_x).abs() > 0.5 {
+                        style.push_str(&format!("left:{x:.4}px;"));
+                    }
                     style.push_str(&format!("top:{y:.4}px;"));
                     updates.push((node_id, style));
                 }

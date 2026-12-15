@@ -70,6 +70,13 @@ where
     );
 }
 
+pub(crate) fn define_legacy_generator_global<W: JsClass>(def: &mut ClassDef<W>)
+where
+    W::Data: WindowHost,
+{
+    lazy_globals!(def, MODULE, "MediaStreamTrackGenerator");
+}
+
 #[derive(Clone, Copy)]
 enum SourceEvent {
     Muted(bool),

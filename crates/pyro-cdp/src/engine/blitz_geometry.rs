@@ -231,6 +231,21 @@ impl LocalFiles {
                 return;
             }
         }
+        if destination == pyro_render::Destination::Font {
+            if let Some(loader) = self.loader.as_ref() {
+                let document = client.map_or_else(|| loader.document(), str::to_owned);
+                let kind = subresource_kind(options, destination);
+                let bodies = loader.bodies();
+                let key = bodies.effective_key(LayoutBodyKey::new(&document, &url, options, kind));
+                loader.font_asked(&key);
+                if let Some(generation) = bodies.start_request(&key) {
+                    match &body {
+                        Some(b) => bodies.finish_request(key, (**b).clone(), Some(generation)),
+                        None => bodies.fail_request(&key, Some(generation)),
+                    }
+                }
+            }
+        }
         done(
             body.map(|body| pyro_render::Fetched {
                 body: body.bytes.clone(),

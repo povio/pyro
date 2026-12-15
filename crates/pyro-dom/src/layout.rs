@@ -9346,6 +9346,27 @@ impl Layout {
     /// engine). A `::before` / `::after` no rule generates reads `content:
     /// none`, as in Chromium. Lengths are the computed values: pseudo boxes
     /// have no resolved geometry here. "" where the element has no style.
+    pub fn computed_nested_pseudo_style_value(
+        &self,
+        dom: &Dom,
+        el: NodeId,
+        outer: &style::selector_parser::PseudoElement,
+        inner: &style::selector_parser::PseudoElement,
+        name: &str,
+    ) -> String {
+        if self.owned(dom, el).is_none() || !dom.is_connected(el).unwrap_or(false) || !dom.in_flat_tree(el) {
+            return String::new();
+        }
+        if !self.style.style_overridden() {
+            let _ = self.synced_geometry_source(dom);
+        }
+        let Some(style) = self.style.stylo_nested_pseudo_style(dom, el, outer, inner, false) else {
+            return String::new();
+        };
+        let name = resolved_property_name(name);
+        crate::stylo::serialize(&style, &name).unwrap_or_default()
+    }
+
     pub fn computed_pseudo_style_value(
         &self,
         dom: &Dom,

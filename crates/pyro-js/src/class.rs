@@ -1468,11 +1468,21 @@ fn shared_class<C: JsClass>(parent: Option<&'static ClassDefErased>) -> &'static
     if let Some(set) = indexed_callbacks {
         // SAFETY: the class was just created and has no objects yet.
         unsafe { set(instance_class, Some(get_by_index_hook), Some(set_by_index_hook)) };
+        if def.hooks.named_set.is_some() {
+            if let Some(set_writable) = sys::spi::get().class_set_indexed_writable {
+                unsafe { set_writable(instance_class, true) };
+            }
+        }
     }
     if def.hooks.legacy && (has_named_hooks || def.hooks.indexed.is_some()) {
         if let Some(set) = sys::spi::get().class_set_define_own_property {
             // SAFETY: the class was just created and has no objects yet.
             unsafe { set(instance_class, Some(define_own_property_hook)) };
+        }
+    }
+    if def.hooks.unenumerable_names.is_some() {
+        if let Some(set_non_enum) = sys::spi::get().class_set_non_enumerable_property_names {
+            unsafe { set_non_enum(instance_class, Some(non_enumerable_property_names_hook)) };
         }
     }
     if let (false, Some(set)) = (def.own_names.is_empty(), sys::spi::get().class_set_own_property_names) {
@@ -2295,13 +2305,51 @@ pub(crate) unsafe extern "C" fn member_finalize(object: sys::JSObjectRef) {
     }
 }
 
+unsafe fn reject_if_cross_origin_window_proxy(scope: &Scope<'_>, this: sys::JSObjectRef) -> JsResult<()> {
+    if unsafe { is_cross_origin_window_proxy(scope, this) } {
+        return Err(JsError::dom("SecurityError", "Blocked a frame from accessing a cross-origin frame."));
+    }
+    Ok(())
+}
+
+unsafe fn check_cross_realm_proxy(
+    scope: &Scope<'_>,
+    this: sys::JSObjectRef,
+    realm: &Option<&std::rc::Weak<crate::realm::RealmInner>>,
+) -> JsResult<()> {
+    if let Some(inner) = realm.and_then(|w| w.upgrade()) {
+        let realm = crate::Realm { inner };
+        let obj = unsafe { Object::from_raw(scope.ctx, this) };
+        if scope.engine_inner().has_cross_origin_delegate(scope, obj, &realm) {
+            return Err(JsError::dom("SecurityError", "Blocked a frame from accessing a cross-origin frame."));
+        }
+    }
+    Ok(())
+}
+
+unsafe fn this_data_checked<'a, C: JsClass>(
+    scope: &'a Scope<'a>,
+    this: sys::JSObjectRef,
+) -> JsResult<(&'a C::Data, Option<&'a std::rc::Weak<crate::realm::RealmInner>>)> {
+    let (data, realm) = match unsafe { this_data::<C>(scope, this) } {
+        Ok(pair) => pair,
+        Err(JsError::Type(msg)) => {
+            unsafe { reject_if_cross_origin_window_proxy(scope, this) }?;
+            return Err(JsError::Type(msg));
+        }
+        Err(e) => return Err(e),
+    };
+    unsafe { check_cross_realm_proxy(scope, this, &realm) }?;
+    Ok((data, realm))
+}
+
 unsafe fn method_invoke<C: JsClass>(
     scope: &Scope<'_>,
     this: sys::JSObjectRef,
     args: Args<'_>,
     f: *const (),
 ) -> JsResult<sys::JSValueRef> {
-    let (data, realm) = unsafe { this_data::<C>(scope, this) }?;
+    let (data, realm) = unsafe { this_data_checked::<C>(scope, this) }?;
     // SAFETY: stored by `ClassDef::method` from exactly this fn-pointer type.
     let f: MethodFn<C> = unsafe { std::mem::transmute(f) };
     if let Some(realm) = realm {
@@ -2317,7 +2365,7 @@ unsafe fn current_realm_method_invoke<C: JsClass>(
     args: Args<'_>,
     f: *const (),
 ) -> JsResult<sys::JSValueRef> {
-    let (data, _realm) = unsafe { this_data::<C>(scope, this) }?;
+    let (data, _realm) = unsafe { this_data_checked::<C>(scope, this) }?;
     // SAFETY: stored by `ClassDef::current_realm_method` from exactly this fn-pointer type.
     let f: MethodFn<C> = unsafe { std::mem::transmute(f) };
     f(scope, data, args).map(|v| v.raw)
@@ -2470,7 +2518,7 @@ unsafe fn method_this_invoke<C: JsClass>(
     args: Args<'_>,
     f: *const (),
 ) -> JsResult<sys::JSValueRef> {
-    let (data, realm) = unsafe { this_data::<C>(scope, this) }?;
+    let (data, realm) = unsafe { this_data_checked::<C>(scope, this) }?;
     // SAFETY: stored by `ClassDef::method_this` from exactly this fn-pointer type.
     let f: MethodThisFn<C> = unsafe { std::mem::transmute(f) };
     let receiver = receiver_object(scope, this);
@@ -2524,7 +2572,7 @@ unsafe fn getter_invoke<C: JsClass>(
     _args: Args<'_>,
     f: *const (),
 ) -> JsResult<sys::JSValueRef> {
-    let (data, realm) = unsafe { this_data::<C>(scope, this) }?;
+    let (data, realm) = unsafe { this_data_checked::<C>(scope, this) }?;
     // SAFETY: stored by `ClassDef::getter`/`accessor` from this fn-pointer type.
     let f: GetterFn<C> = unsafe { std::mem::transmute(f) };
     if let Some(realm) = realm {
@@ -2617,7 +2665,7 @@ unsafe fn setter_invoke<C: JsClass>(
     Ok(unsafe { sys::JSValueMakeUndefined(scope.ctx) })
 }
 
-unsafe fn is_cross_origin_window_proxy(scope: &Scope<'_>, this: sys::JSObjectRef) -> bool {
+pub(crate) unsafe fn is_cross_origin_window_proxy(scope: &Scope<'_>, this: sys::JSObjectRef) -> bool {
     let obj = unsafe { Object::from_raw(scope.ctx, this) };
     let Some(realm) = scope.object_realm(obj) else { return false };
     if realm.id() == scope.realm_id() {
@@ -2627,7 +2675,7 @@ unsafe fn is_cross_origin_window_proxy(scope: &Scope<'_>, this: sys::JSObjectRef
     let Ok(target) = realm.scope() else { return true };
     target.is_cross_origin_window(obj)
         || (target.is_popup_window_proxy(obj) && target.accessible_popup_window(obj).ok().flatten().is_none())
-        || realm.is_shield()
+        || scope.engine_inner().has_cross_origin_delegate(scope, obj, &realm)
 }
 
 unsafe fn lenient_getter_invoke<C: JsClass>(
@@ -2636,12 +2684,12 @@ unsafe fn lenient_getter_invoke<C: JsClass>(
     args: Args<'_>,
     f: *const (),
 ) -> JsResult<sys::JSValueRef> {
+    if unsafe { is_cross_origin_window_proxy(scope, this) } {
+        return Err(JsError::dom("SecurityError", "Blocked a frame from accessing a cross-origin frame."));
+    }
     match unsafe { getter_invoke::<C>(scope, this, args, f) } {
         Ok(v) => Ok(v),
         Err(JsError::Type(_)) if unsafe { this_data::<C>(scope, this) }.is_err() => {
-            if unsafe { is_cross_origin_window_proxy(scope, this) } {
-                return Err(JsError::dom("SecurityError", "Blocked a frame from accessing a cross-origin frame."));
-            }
             Ok(unsafe { sys::JSValueMakeUndefined(scope.ctx) })
         }
         Err(e) => Err(e),
@@ -2654,10 +2702,10 @@ unsafe fn lenient_setter_invoke<C: JsClass>(
     args: Args<'_>,
     f: *const (),
 ) -> JsResult<sys::JSValueRef> {
+    if unsafe { is_cross_origin_window_proxy(scope, this) } {
+        return Err(JsError::dom("SecurityError", "Blocked a frame from accessing a cross-origin frame."));
+    }
     if unsafe { this_data::<C>(scope, this) }.is_err() {
-        if unsafe { is_cross_origin_window_proxy(scope, this) } {
-            return Err(JsError::dom("SecurityError", "Blocked a frame from accessing a cross-origin frame."));
-        }
         return Ok(unsafe { sys::JSValueMakeUndefined(scope.ctx) });
     }
     unsafe { setter_invoke::<C>(scope, this, args, f) }
@@ -3397,6 +3445,7 @@ unsafe extern "C" fn define_own_property_hook(
     ctx: sys::JSContextRef,
     object: sys::JSObjectRef,
     name: sys::JSStringRef,
+    is_accessor: bool,
     _should_throw: bool,
     result: *mut bool,
     exc: *mut sys::JSValueRef,
@@ -3408,28 +3457,37 @@ unsafe extern "C" fn define_own_property_hook(
         guard_in(ctx, wrapper_realm(object), exc, false, |scope| {
             let Some(hc) = hook_ctx(scope, object) else { return Ok(false) };
             let units = utf16_of(name);
-            if hc.indexed.is_some() && array_index(units).is_some() && hc.named_set.is_none() {
-                // WebIDL LegacyPlatformObject [[DefineOwnProperty]]: an array index without an
-                // indexed setter cannot be defined as an own property (even past `length`).
-                *result = false;
-                return Ok(true);
+            if hc.indexed.is_some() && array_index(units).is_some() {
+                if hc.named_set.is_none() || is_accessor {
+                    // WebIDL LegacyPlatformObject [[DefineOwnProperty]]: an array index without an
+                    // indexed setter cannot be defined, and with a setter an accessor descriptor
+                    // cannot be defined.
+                    *result = false;
+                    return Ok(true);
+                }
             }
-            if hc.named_set.is_none() {
-                if let Some(f) = hc.named {
-                    let visible = |scope: &Scope<'_>| -> JsResult<bool> {
-                        Ok((hc.override_builtins || !on_prototype_chain(scope.ctx, object, name))
-                            && f(scope, hc.header, units)?.is_some())
-                    };
-                    let visible = if let Some(realm) = hc.foreign_realm(scope) {
-                        in_receiver_realm(realm, visible)?
-                    } else {
-                        visible(scope)?
-                    };
+            if let Some(f) = hc.named {
+                let visible = |scope: &Scope<'_>| -> JsResult<bool> {
+                    Ok((hc.override_builtins || !on_prototype_chain(scope.ctx, object, name))
+                        && f(scope, hc.header, units)?.is_some())
+                };
+                let visible = if let Some(realm) = hc.foreign_realm(scope) {
+                    in_receiver_realm(realm, visible)?
+                } else {
+                    visible(scope)?
+                };
+                if hc.named_set.is_none() {
                     if visible && !has_ordinary_property(scope, object, name) {
                         *result = false;
                         return Ok(true);
                     }
+                } else if is_accessor {
+                    *result = false;
+                    return Ok(true);
                 }
+            } else if hc.named_set.is_some() && is_accessor {
+                *result = false;
+                return Ok(true);
             }
             Ok(false)
         })
@@ -3615,26 +3673,61 @@ unsafe extern "C" fn property_names_hook(
                     sys::JSPropertyNameAccumulatorAddName(acc, n.as_raw());
                 }
             }
-            if let Some(f) = hc.unenumerable_names {
-                let names = if let Some(realm) = hc.foreign_realm(scope) {
-                    let mut names = Vec::new();
-                    in_receiver_realm(realm, |s| {
-                        names = f(s, hc.header)?;
-                        Ok(())
-                    })?;
-                    names
-                } else {
-                    f(scope, hc.header)?
-                };
-                // Listed by JavaScriptCore itself, from the wrapper's real
-                // properties, when the caller wants non-enumerable keys too.
-                for n in &names {
-                    let visible = !(hc.indexed.is_some() && array_index(n.utf16()).is_some())
-                        && (hc.override_builtins || !on_prototype_chain(scope.ctx, object, n.as_raw()))
-                        && !has_ordinary_property(scope, object, n.as_raw());
-                    if visible {
-                        leave_placeholder(scope, object, n.as_raw());
+            if hc.unenumerable_names.is_some() && sys::spi::get().class_set_non_enumerable_property_names.is_none() {
+                if let Some(f) = hc.unenumerable_names {
+                    let names = if let Some(realm) = hc.foreign_realm(scope) {
+                        let mut names = Vec::new();
+                        in_receiver_realm(realm, |s| {
+                            names = f(s, hc.header)?;
+                            Ok(())
+                        })?;
+                        names
+                    } else {
+                        f(scope, hc.header)?
+                    };
+                    for n in &names {
+                        let visible = !(hc.indexed.is_some() && array_index(n.utf16()).is_some())
+                            && (hc.override_builtins || !on_prototype_chain(scope.ctx, object, n.as_raw()))
+                            && !has_ordinary_property(scope, object, n.as_raw());
+                        if visible {
+                            leave_placeholder(scope, object, n.as_raw());
+                        }
                     }
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+unsafe extern "C" fn non_enumerable_property_names_hook(
+    ctx: sys::JSContextRef,
+    object: sys::JSObjectRef,
+    acc: sys::JSPropertyNameAccumulatorRef,
+) {
+    if unsafe { ordinary_only_on(object) } {
+        return;
+    }
+    unsafe {
+        guard_in(ctx, wrapper_realm(object), ptr::null_mut(), (), |scope| {
+            let Some(hc) = hook_ctx(scope, object) else { return Ok(()) };
+            let Some(f) = hc.unenumerable_names else { return Ok(()) };
+            let names = if let Some(realm) = hc.foreign_realm(scope) {
+                let mut names = Vec::new();
+                in_receiver_realm(realm, |s| {
+                    names = f(s, hc.header)?;
+                    Ok(())
+                })?;
+                names
+            } else {
+                f(scope, hc.header)?
+            };
+            for n in &names {
+                let visible = !(hc.indexed.is_some() && array_index(n.utf16()).is_some())
+                    && (hc.override_builtins || !on_prototype_chain(scope.ctx, object, n.as_raw()))
+                    && !has_ordinary_property(scope, object, n.as_raw());
+                if visible {
+                    sys::JSPropertyNameAccumulatorAddName(acc, n.as_raw());
                 }
             }
             Ok(())

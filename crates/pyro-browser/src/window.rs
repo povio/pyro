@@ -1926,7 +1926,12 @@ pub(crate) fn refresh_frame_indices(
     }
     for i in 0..count {
         let host = Rc::downgrade(host);
-        let get = scope.function("get frame", move |s, _, _| {
+        let get = scope.function("get frame", move |s, this, _| {
+            if let Some(obj) = this.as_object() {
+                if s.is_cross_origin_window_proxy(obj) {
+                    return Err(JsError::dom("SecurityError", "Blocked a frame from accessing a cross-origin frame."));
+                }
+            }
             let Some(host) = host.upgrade() else { return Ok(s.undefined()) };
             let Some(target) = host.document_tree_child_keys(key).get(i).copied() else { return Ok(s.undefined()) };
             host.window_value_for_incumbent(s, key, target)
