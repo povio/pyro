@@ -7356,6 +7356,68 @@ fn keep_ranges(pages: Vec<PdfPage>, ranges: &[(usize, usize)]) -> Result<Vec<Pdf
     Ok(kept)
 }
 
+/// Applies `@page { size; margin }` declarations from `style_sheets` to `opts` for the
+/// paper-cut printing path, matching Chrome's `Page.printToPDF` geometry.
+fn resolve_css_page(
+    opts: &PdfOptions,
+    style_sheets: &[String],
+) -> ((f64, f64), [f64; 4], Option<PageArea>) {
+    if style_sheets.is_empty() {
+        return (opts.paper, opts.margins, opts.page_area);
+    }
+    let css_size = if !opts.place_on_paper {
+        page_box::fixed_page_size(style_sheets.iter().map(String::as_str), None, opts.print_media)
+    } else {
+        None
+    };
+    let css_margins = page_box::page_margins(style_sheets.iter().map(String::as_str), None, opts.print_media);
+    if css_size.is_none() && css_margins.iter().all(Option::is_none) {
+        return (opts.paper, opts.margins, opts.page_area);
+    }
+    let to_px = |pt: f64| pt / pdf::PX_TO_PT;
+    // Chrome snaps CSS @page sizes to a 300-dpi dot grid (`floor(px * 300/96 + 0.5) * 96/300`).
+    let snap_300dpi = |px: f64| (px * (300.0 / 96.0) + 0.5).floor() * (96.0 / 300.0);
+    let (paper, paper_pt) = match css_size {
+        Some((w_px, h_px)) => {
+            let p = (snap_300dpi(w_px), snap_300dpi(h_px));
+            (p, (w_px * pdf::PX_TO_PT, h_px * pdf::PX_TO_PT))
+        }
+        None => {
+            let pt = match opts.page_area {
+                Some(area) => (area.paper.0 as f64, area.paper.1 as f64),
+                None => ((opts.paper.0 * pdf::PX_TO_PT).round(), (opts.paper.1 * pdf::PX_TO_PT).round()),
+            };
+            (opts.paper, pt)
+        }
+    };
+    let mut margins_pt = match opts.page_area {
+        Some(area) => area.margins.map(f64::from),
+        None => opts.margins.map(|m| (m * pdf::PX_TO_PT).floor()),
+    };
+    for (i, m) in css_margins.into_iter().enumerate() {
+        if let Some(px) = m {
+            // Keep exact CSS @page margin points for content-box width/height, matching Chrome's layout.
+            margins_pt[i] = px.max(0.0) * pdf::PX_TO_PT;
+        }
+    }
+    let content_pt = (
+        (paper_pt.0 - margins_pt[3] - margins_pt[1]).max(1.0),
+        (paper_pt.1 - margins_pt[0] - margins_pt[2]).max(1.0),
+    );
+    let (origin_top, origin_left) = (to_px(margins_pt[0]).round(), to_px(margins_pt[3]).round());
+    let margins = [
+        origin_top,
+        (paper.0 - origin_left - to_px(content_pt.0)).max(0.0),
+        (paper.1 - origin_top - to_px(content_pt.1)).max(0.0),
+        origin_left,
+    ];
+    let page_area = Some(PageArea {
+        paper: (paper_pt.0 as f32, paper_pt.1 as f32),
+        margins: margins_pt.map(|m| m as f32),
+    });
+    (paper, margins, page_area)
+}
+
 /// [`paint_document`] without page boxes: the document cut into the paper's
 /// content box. When the content box is not the viewport's width, the
 /// document is styled and laid out once at that width for printing (and back
@@ -7370,15 +7432,17 @@ fn paint_paper(
     mut timings: Timings,
     t: Instant,
 ) -> Result<PdfPaint, RenderError> {
-    let [top, right, bottom, left] = opts.margins;
+    let style_sheets = page_rule_texts(doc);
+    let (paper, margins, page_area) = resolve_css_page(opts, &style_sheets);
+    let [top, right, bottom, left] = margins;
     let scale = opts.scale.clamp(0.1, 2.0);
-    let content = ((opts.paper.0 - left - right).max(1.0), (opts.paper.1 - top - bottom).max(1.0));
+    let content = ((paper.0 - left - right).max(1.0), (paper.1 - top - bottom).max(1.0));
     // The print layout's viewport (CSS px).
     let (cw, ch) = (content.0 / scale, content.1 / scale);
     let mut saved = None;
     // What layout gets at a scale: the content fills the page area rounded up, and
     // viewport units and the initial containing block see it rounded down.
-    let sizes = |factor: f32| match opts.page_area {
+    let sizes = |factor: f32| match page_area {
         Some(area) => area.layout_sizes(factor),
         None => {
             let (w, h) = (content.0 * factor as f64, content.1 * factor as f64);
@@ -7456,7 +7520,7 @@ fn paint_paper(
     });
     let mut extras = pdf_extras(doc, &runs, dpr, opts.tagged);
     extras.slice_height = ph;
-    extras.shown_height = match opts.page_area {
+    extras.shown_height = match page_area {
         Some(area) => area.shown_height(if shrink < 1.0 { shrunk_factor } else { factor }) * dpr,
         None => ch * dpr,
     };
@@ -7469,7 +7533,7 @@ fn paint_paper(
     }
     timings.scene = t.elapsed();
     let placement = pdf::Placement {
-        paper: (opts.paper.0 * pdf::PX_TO_PT, opts.paper.1 * pdf::PX_TO_PT),
+        paper: (paper.0 * pdf::PX_TO_PT, paper.1 * pdf::PX_TO_PT),
         offset: (left * pdf::PX_TO_PT, top * pdf::PX_TO_PT),
         scale: scale * shrink,
     };
