@@ -952,6 +952,18 @@ pub struct BaseDocument {
     pub(crate) top_layer: crate::layout::paint_tree::TopLayer,
     /// pyro: active validation bubble `(anchor_node_id, message)` set by `validation-bubble=` token.
     pub(crate) validation_bubble: Option<(NodeId, String)>,
+    /// pyro: element and pseudo nodes that currently hold (or may hold via SVG `href`) image references.
+    pub(crate) image_owner_nodes: style::FxHashSet<NodeId>,
+    /// pyro: bumped whenever any potential image owner or image slot changes.
+    pub(crate) image_owners_version: u64,
+    /// pyro: bumped whenever any text node or form text attribute changes or a pending webfont arrives.
+    pub(crate) text_content_version: u64,
+    /// pyro: `text_content_version` at which `start_pending_fonts` last found nothing to start.
+    pub(crate) pending_fonts_version: Option<u64>,
+    /// pyro: sticky flag set once any element styles with `display: run-in`.
+    pub(crate) has_run_in_styles: bool,
+    /// pyro: sticky flag set once any inline root has non-empty ruby annotations (`il.annotations`).
+    pub(crate) has_ruby_annotations: bool,
 
     // Tracks in-flight "critical" resources (e.g. stylesheets linked from the `<head>`),
     // keyed by request id
@@ -1294,6 +1306,8 @@ impl BaseDocument {
             generated_counters: false,
             text_box_trim_styles: false,
             column_span_styles: false,
+            has_run_in_styles: false,
+            has_ruby_annotations: false,
             scroll_snap_styles: false,
             scroll_initial_target_styles: false,
             generated_text: HashMap::new(),
@@ -1327,6 +1341,10 @@ impl BaseDocument {
             scroll_animation: ScrollAnimationState::None,
             text_selection: TextSelection::default(),
             scratch: DocumentScratch::default(),
+            image_owner_nodes: Default::default(),
+            image_owners_version: 0,
+            text_content_version: 0,
+            pending_fonts_version: None,
         };
 
         // Initialise document with root Document node
@@ -2201,6 +2219,9 @@ impl BaseDocument {
             if let Some(first_line) = node.element_data().and_then(|element| element.first_line()) {
                 self.remove_node_from_tree(first_line);
             }
+            if self.image_owner_nodes.remove(&node_id) {
+                self.image_owners_version = self.image_owners_version.wrapping_add(1);
+            }
 
             for &child in &node.children {
                 crate::util::ensure_stack(|| self.drop_node_ignoring_parent_with(child, on_drop));
@@ -2560,13 +2581,36 @@ impl BaseDocument {
         }
     }
 
+    #[inline]
+    pub(crate) fn record_image_owner(&mut self, id: NodeId) {
+        self.image_owner_nodes.insert(id);
+        self.image_owners_version = self.image_owners_version.wrapping_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn record_image_owner_with_parent(&mut self, id: NodeId) {
+        self.image_owner_nodes.insert(id);
+        if let Some(parent) = self.nodes.get(id).and_then(|n| n.parent) {
+            self.image_owner_nodes.insert(parent);
+        }
+        self.image_owners_version = self.image_owners_version.wrapping_add(1);
+    }
+
+    #[inline]
+    pub fn image_owners_stamp(&self) -> (u64, u64) {
+        (self.image_owners_version, self.stylesheet_generation)
+    }
+
     fn image_owners(&self) -> impl Iterator<Item = &ElementData> {
-        self.nodes.iter().filter_map(|(_, node)| {
-            node.flags.is_in_document().then(|| node.element_data()).flatten()
-        }).flat_map(|element| {
-            let styles = [element.first_letter, element.first_line(), element.marker_style];
-            std::iter::once(element).chain(styles.into_iter().flatten().filter_map(|id| self.nodes.get(id)?.element_data()))
-        })
+        self.image_owner_nodes
+            .iter()
+            .filter_map(|&id| self.nodes.get(id))
+            .filter(|node| node.flags.is_in_document())
+            .filter_map(|node| node.element_data())
+            .flat_map(|element| {
+                let styles = [element.first_letter, element.first_line(), element.marker_style];
+                std::iter::once(element).chain(styles.into_iter().flatten().filter_map(|id| self.nodes.get(id)?.element_data()))
+            })
     }
 
     /// pyro: the URLs of the images the document's elements reference now (their CSS image slots:
@@ -3225,7 +3269,7 @@ impl BaseDocument {
         self.sticky_nodes
             .iter()
             .copied()
-            .filter(|id| self.nodes.get(*id).is_some_and(crate::stylo::is_sticky))
+            .filter(|id| self.nodes.get(*id).is_some_and(|n| n.flags.is_in_document() && crate::stylo::is_sticky(n)))
     }
 
     /// pyro: the nodes whose primary style has a non-empty `backdrop-filter` or
@@ -3331,20 +3375,37 @@ impl BaseDocument {
     /// text is that of the document's text nodes, those of its generated content boxes included, less
     /// the sources of `<style>`, `<script>` and `<title>`, and the values of text fields; white space counts as the code point it is drawn as (`U+0020` for an ASCII space); a node
     /// removed from the tree and not yet dropped counts too (a face is then fetched that need not be).
+    #[inline]
+    pub(crate) fn bump_text_content_version(&mut self) {
+        self.text_content_version = self.text_content_version.wrapping_add(1);
+    }
+
     pub fn start_pending_fonts(&mut self) {
         if self.pending_fonts.is_empty() {
             return;
         }
-        let mut seen = std::collections::HashSet::<u32>::new();
+        if self.pending_fonts_version == Some(self.text_content_version) {
+            return;
+        }
+        let mut ascii_bits: [u64; 2] = [0; 2];
+        let mut non_ascii = style::FxHashSet::default();
         let mut fresh: Vec<u32> = Vec::new();
         // White space is a code point of the text too: `U+00A0` and the other non-ASCII spaces as they are,
         // a collapsible ASCII space, tab or line feed as the `U+0020` it is drawn as (a node of only such
         // white space may be drawn too, in `white-space: pre` or an inline-block, so it counts).
-        let note = |text: &str, seen: &mut std::collections::HashSet<u32>, fresh: &mut Vec<u32>| {
+        let note = |text: &str, ascii: &mut [u64; 2], seen: &mut style::FxHashSet<u32>, fresh: &mut Vec<u32>| {
             for c in text.chars() {
                 let c = if c.is_ascii_whitespace() { ' ' } else { c };
-                if seen.insert(c as u32) {
-                    fresh.push(c as u32);
+                let cp = c as u32;
+                if cp < 128 {
+                    let word = (cp >> 6) as usize;
+                    let bit = 1u64 << (cp & 63);
+                    if (ascii[word] & bit) == 0 {
+                        ascii[word] |= bit;
+                        fresh.push(cp);
+                    }
+                } else if seen.insert(cp) {
+                    fresh.push(cp);
                 }
             }
         };
@@ -3356,18 +3417,19 @@ impl BaseDocument {
                     })
                 });
                 if !source {
-                    note(&text.content, &mut seen, &mut fresh);
+                    note(&text.content, &mut ascii_bits, &mut non_ascii, &mut fresh);
                 }
             } else if let Some(element) = node.element_data() {
                 if matches!(&*element.name.local, "input" | "textarea" | "option") {
                     for name in ["value", "placeholder", "label"] {
                         if let Some(value) = element.attr(LocalName::from(name)) {
-                            note(value, &mut seen, &mut fresh);
+                            note(value, &mut ascii_bits, &mut non_ascii, &mut fresh);
                         }
                     }
                 }
             }
         }
+        self.pending_fonts_version = Some(self.text_content_version);
         if fresh.is_empty() {
             return;
         }
@@ -3586,6 +3648,7 @@ impl BaseDocument {
                                     overrides,
                                     res.node_id,
                                 ));
+                                self.pending_fonts_version = None;
                                 return;
                             }
                             crate::net::fetch_font(
@@ -4760,15 +4823,16 @@ impl BaseDocument {
         fn any_layer(layers: &[Option<crate::node::ImageResourceData>]) -> bool {
             layers.iter().flatten().any(|res| is_animated(&res.image))
         }
-        self.nodes.iter().any(|(_, node)| {
-            node.element_data().is_some_and(|el| {
-                el.image_data().is_some_and(is_animated)
-                    || any_layer(el.background_images())
-                    || any_layer(el.mask_images())
-                    || any_layer(el.border_images())
-                    || any_layer(el.list_style_images())
-                    || any_layer(el.content_cross_fade_images())
-            })
+        self.image_owner_nodes.iter().filter_map(|&id| self.nodes.get(id)).any(|node| {
+            node.flags.is_in_document()
+                && node.element_data().is_some_and(|el| {
+                    el.image_data().is_some_and(is_animated)
+                        || any_layer(el.background_images())
+                        || any_layer(el.mask_images())
+                        || any_layer(el.border_images())
+                        || any_layer(el.list_style_images())
+                        || any_layer(el.content_cross_fade_images())
+                })
         })
     }
 

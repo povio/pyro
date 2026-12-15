@@ -391,6 +391,7 @@ struct Builder<'a> {
     /// Shared by every name the tree computes.
     pseudo_content: super::driver::PseudoContent,
     aria_owns: AriaOwnsCache,
+    option_selected: std::cell::RefCell<pyro_dom::OptionSelectedCache>,
     describe_mode: DescribeMode,
     /// When set, only walk DOM nodes along this ancestor path (non-relative partial AX queries).
     only_path: Option<Vec<NodeId>>,
@@ -423,6 +424,7 @@ impl<'a> Builder<'a> {
             over_budget: false,
             pseudo_content: Default::default(),
             aria_owns: Default::default(),
+            option_selected: Default::default(),
             describe_mode,
             only_path,
         }
@@ -1277,7 +1279,10 @@ impl<'a> Builder<'a> {
             }
         }
         if tag == Some("option") && role == "option" && self.focusable(el, tag) {
-            props.push(("selected", boolean_or_undefined(dom.option_selected(el).unwrap_or(false))));
+            props.push((
+                "selected",
+                boolean_or_undefined(dom.option_selected_cached_id(el, &mut self.option_selected.borrow_mut())),
+            ));
         } else if let Some(s) = attr(dom, el, "aria-selected").map(|v| v.trim().to_ascii_lowercase()) {
             if matches!(s.as_str(), "true" | "false") {
                 props.push(("selected", boolean_or_undefined(s == "true")));
@@ -1345,6 +1350,7 @@ fn describe_pending(
         over_budget: false,
         pseudo_content: std::mem::take(&mut built.pseudo_content),
         aria_owns: std::mem::take(&mut built.aria_owns),
+        option_selected: Default::default(),
         describe_mode: DescribeMode::All,
         only_path: None,
     };

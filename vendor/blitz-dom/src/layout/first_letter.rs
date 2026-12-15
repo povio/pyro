@@ -654,6 +654,7 @@ fn set_letter_text(doc: &mut BaseDocument, root: NodeId, box_id: NodeId, letter:
                 && data.content != letter
             {
                 data.content = letter.to_string();
+                doc.bump_text_content_version();
             }
             text_id
         }

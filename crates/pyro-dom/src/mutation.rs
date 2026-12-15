@@ -3,7 +3,7 @@
 //! registered anywhere, queueing is a single map-emptiness check.
 
 use markup5ever::{LocalName, Namespace, QualName};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::dom::Dom;
 use crate::error::{DomError, DomResult};
@@ -66,11 +66,12 @@ struct Registration {
 #[derive(Default)]
 struct Observer {
     alive: bool,
+    pending: bool,
     /// Creation order (ids are reused): "notify mutation observers" runs the callbacks in it.
     seq: u64,
     records: Vec<MutationRecord>,
     /// Nodes holding (non-transient or transient) registrations for us.
-    nodes: Vec<u32>,
+    nodes: FxHashSet<u32>,
 }
 
 #[derive(Default)]
@@ -113,7 +114,7 @@ impl MutationState {
         if let Some(regs) = self.regs.remove(&idx) {
             for r in regs {
                 if let Some(o) = self.observers.get_mut(r.observer as usize) {
-                    o.nodes.retain(|&n| n != idx);
+                    o.nodes.remove(&idx);
                 }
             }
         }
@@ -212,7 +213,7 @@ impl Dom {
             m.regs.retain(|_, list| !list.is_empty());
         } else {
             regs.push(Registration { observer: obs.0, opts, transient_source: NIL });
-            o.nodes.push(t);
+            o.nodes.insert(t);
         }
         Ok(())
     }
@@ -244,7 +245,10 @@ impl Dom {
         if let Some(o) = m.observers.get_mut(obs.0 as usize) {
             if o.alive {
                 o.alive = false;
-                m.pending.retain(|&p| p != obs.0);
+                if o.pending {
+                    o.pending = false;
+                    m.pending.retain(|&p| p != obs.0);
+                }
                 m.free.push(obs.0);
             }
         }
@@ -268,7 +272,12 @@ impl Dom {
         // "Notify mutation observers": the observers are notified in the order they were created,
         // not the order in which they got their first record.
         let mut pending = std::mem::take(&mut self.mutation.pending);
-        let observers = &self.mutation.observers;
+        let observers = &mut self.mutation.observers;
+        for &id in &pending {
+            if let Some(o) = observers.get_mut(id as usize) {
+                o.pending = false;
+            }
+        }
         pending.sort_by_key(|&id| observers.get(id as usize).map_or(u64::MAX, |o| o.seq));
         pending.into_iter().map(ObserverId).collect()
     }
@@ -346,14 +355,13 @@ impl Dom {
         let m = &mut self.mutation;
         for r in &add {
             if let Some(o) = m.observers.get_mut(r.observer as usize) {
-                if !o.nodes.contains(&node) {
-                    o.nodes.push(node);
+                o.nodes.insert(node);
+                // "Remove": the mutation observer microtask is queued, so that the notify step
+                // drops this observer's transient registrations even if no record is queued.
+                if !o.pending {
+                    o.pending = true;
+                    m.pending.push(r.observer);
                 }
-            }
-            // "Remove": the mutation observer microtask is queued, so that the notify step
-            // drops this observer's transient registrations even if no record is queued.
-            if !m.pending.contains(&r.observer) {
-                m.pending.push(r.observer);
             }
         }
         m.regs.entry(node).or_default().extend(add);
@@ -409,7 +417,8 @@ impl Dom {
             }
             if let Some(o) = m.observers.get_mut(obs as usize) {
                 o.records.push(rec);
-                if !m.pending.contains(&obs) {
+                if !o.pending {
+                    o.pending = true;
                     m.pending.push(obs);
                     self.touch_hook();
                 }

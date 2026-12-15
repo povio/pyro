@@ -2529,8 +2529,19 @@ impl Node {
     }
 
     // Get the index of the current node in the parents child list
+    #[inline]
     pub fn index_of_child(&self, child_id: NodeId) -> Option<usize> {
-        self.children.iter().position(|id| *id == child_id)
+        if let Some(child) = self.tree().get(child_id) {
+            let hint = child.child_index_hint.load(Ordering::Relaxed) as usize;
+            if self.children.get(hint) == Some(&child_id) {
+                return Some(hint);
+            }
+            let idx = self.children.iter().position(|id| *id == child_id)?;
+            child.child_index_hint.store(idx as u32, Ordering::Relaxed);
+            Some(idx)
+        } else {
+            self.children.iter().position(|id| *id == child_id)
+        }
     }
 
     // Get the index of the current node in the parents child list

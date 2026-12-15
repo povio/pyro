@@ -679,10 +679,15 @@ impl<'a> FocusNavigation<'a> {
         if let Some(target) = self.radio_targets.borrow().get(&i) {
             return *target == Some(i);
         }
-        let group = self.radio_group(i);
+        let mut group = self.radio_group(i);
         if group.len() <= 1 {
             return true;
         }
+        group.sort_by(|a, b| match (a == b, self.tree_order_before(*a, *b)) {
+            (true, _) => std::cmp::Ordering::Equal,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => std::cmp::Ordering::Greater,
+        });
         let focusable = |r: u32| area(self.id_of(r));
         let checked = group.iter().copied().find(|&r| self.checkedness_idx(r)).filter(|&r| focusable(r));
         let target = checked.or_else(|| group.iter().copied().find(|&r| focusable(r)));

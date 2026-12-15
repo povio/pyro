@@ -176,6 +176,11 @@ const json = (res, status, body) => {
   res.end(JSON.stringify(body));
 };
 
+const TINY_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+  'base64',
+);
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
@@ -196,6 +201,7 @@ const server = http.createServer((req, res) => {
     return send(res, 'application/json', JSON.stringify({ greeting: `Hello, ${url.searchParams.get('name') ?? ''}` }));
   }
   if (p === '/api/routed.json') return send(res, 'application/json', JSON.stringify({ source: 'server' }));
+  if (p === '/pixel.png') return send(res, 'image/png', TINY_PNG);
   if (p === '/tos/app.js') return send(res, 'text/javascript', TOS_APP);
   if (p.startsWith('/tos/')) return send(res, 'text/html; charset=utf-8', TOS_SHELL);
   if (p.startsWith('/tos-api/')) return tosApi(req, res, p);

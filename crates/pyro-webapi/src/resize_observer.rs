@@ -66,7 +66,7 @@ fn combined_stamp(page: &PageDom, own_dom: Option<&pyro_dom::Dom>) -> Option<u64
     let observers: Vec<_> = page.resizes.observers.borrow().iter().filter_map(Weak::upgrade).collect();
     let mut seen_pages = Vec::new();
     for obs in observers {
-        for t in obs.targets.borrow().iter() {
+        for t in obs.targets.borrow().iter().flatten() {
             let Some(tp) = t.node.page.upgrade() else { continue };
             let tid = tp.id();
             if tid == page.id() || seen_pages.contains(&tid) {
@@ -328,7 +328,8 @@ pub struct Observer {
     identity: IdentityKey,
     id: u64,
     live: Cell<bool>,
-    targets: RefCell<Vec<Observation>>,
+    targets: RefCell<Vec<Option<Observation>>>,
+    target_index: RefCell<FxHashMap<(u64, NodeId), usize>>,
     records: RefCell<Vec<Pending>>,
 }
 
@@ -337,7 +338,7 @@ impl Observer {
         self.page.upgrade().filter(|p| !p.is_disposed() && self.live.get()).ok_or(JsError::ContextDestroyed)
     }
     fn reconcile(&self, page: &PageDom) -> JsResult<()> {
-        if self.targets.borrow().is_empty() && self.records.borrow().is_empty() {
+        if self.target_index.borrow().is_empty() && self.records.borrow().is_empty() {
             let old = page.resizes.pins.borrow_mut().remove(&self.id);
             drop(old);
         } else if !page.resizes.pins.borrow().contains_key(&self.id) {
@@ -531,6 +532,7 @@ impl JsClass for ResizeObserver {
                 id,
                 live: Cell::new(true),
                 targets: RefCell::new(Vec::new()),
+                target_index: RefCell::new(FxHashMap::default()),
                 records: RefCell::new(Vec::new()),
             });
             let wrapper = s.wrap_new::<Self>(observer.clone(), nt, Some(identity))?;
@@ -559,14 +561,32 @@ impl JsClass for ResizeObserver {
                 }
             }
             let page = o.page()?;
-            let same_target = |t: &Observation| {
-                t.node.id == id && t.node.page.upgrade().is_some_and(|p| p.id() == target_page.id())
-            };
+            let key = (target_page.id(), id);
+            let existing = o.target_index.borrow().get(&key).copied();
             // Observing again with another box starts a new observation.
-            if !o.targets.borrow().iter().any(|t| same_target(t) && t.observed == observed) {
-                o.targets.borrow_mut().retain(|t| !same_target(t));
-                let node = NodeLease::new(&target_page, id)?;
-                o.targets.borrow_mut().push(Observation { node, observed, last: None, last_fragments: Vec::new() });
+            let changed = match existing {
+                Some(slot) => {
+                    let mut targets = o.targets.borrow_mut();
+                    let matches_box = targets[slot].as_ref().is_some_and(|t| t.observed == observed);
+                    if matches_box {
+                        false
+                    } else {
+                        let node = NodeLease::new(&target_page, id)?;
+                        targets[slot] = Some(Observation { node, observed, last: None, last_fragments: Vec::new() });
+                        true
+                    }
+                }
+                None => {
+                    let node = NodeLease::new(&target_page, id)?;
+                    let mut targets = o.targets.borrow_mut();
+                    let slot = targets.len();
+                    targets.push(Some(Observation { node, observed, last: None, last_fragments: Vec::new() }));
+                    drop(targets);
+                    o.target_index.borrow_mut().insert(key, slot);
+                    true
+                }
+            };
+            if changed {
                 if target_page.id() != page.id() {
                     let mut linked = target_page.resizes.linked_owners.borrow_mut();
                     linked.retain(|w| w.strong_count() > 0);
@@ -583,15 +603,32 @@ impl JsClass for ResizeObserver {
             args.require(1, "ResizeObserver.unobserve")?;
             let (target_page, id) = o.element(s, args.get(0))?;
             let page = o.page()?;
-            o.targets.borrow_mut().retain(|t| {
-                !(t.node.id == id && t.node.page.upgrade().is_some_and(|p| p.id() == target_page.id()))
-            });
+            let key = (target_page.id(), id);
+            let removed = o.target_index.borrow_mut().remove(&key);
+            if let Some(slot) = removed {
+                let mut targets = o.targets.borrow_mut();
+                targets[slot] = None;
+                let live_len = o.target_index.borrow().len();
+                if targets.len() > 64 && live_len.saturating_mul(2) <= targets.len() {
+                    let mut compacted = Vec::with_capacity(live_len);
+                    let mut index = o.target_index.borrow_mut();
+                    index.clear();
+                    for obs in targets.drain(..).flatten() {
+                        if let Some(tp) = obs.node.page.upgrade() {
+                            index.insert((tp.id(), obs.node.id), compacted.len());
+                        }
+                        compacted.push(Some(obs));
+                    }
+                    *targets = compacted;
+                }
+            }
             o.reconcile(&page)?;
             Ok(s.undefined())
         });
         def.method("disconnect", 0, |s, o, _| {
             let page = o.page()?;
             o.targets.borrow_mut().clear();
+            o.target_index.borrow_mut().clear();
             o.records.borrow_mut().clear();
             o.reconcile(&page)?;
             Ok(s.undefined())
@@ -844,10 +881,11 @@ fn gather(page: &PageDom, _owner: &Rc<PageDom>, limit: Option<usize>) -> bool {
         if !observer.live.get() {
             continue;
         }
-        for target in observer.targets.borrow_mut().iter_mut() {
+        let mut pushed: Vec<Pending> = Vec::new();
+        for target in observer.targets.borrow_mut().iter_mut().flatten() {
             let Some(tpage) = target.node.page.upgrade() else { continue };
-            let (sizes, depth) = if tpage.is_disposed() {
-                (Sizes::default(), 0)
+            let sizes = if tpage.is_disposed() {
+                Sizes::default()
             } else {
                 // Contents `content-visibility` skips are not rendered, so their targets are not
                 // observed until they are again: what they had last stays the size to compare (CSS
@@ -855,25 +893,41 @@ fn gather(page: &PageDom, _owner: &Rc<PageDom>, limit: Option<usize>) -> bool {
                 if tpage.layout().style().in_ancestors_skipped_contents(&tpage.dom.borrow(), target.node.id) {
                     continue;
                 }
-                (measure(&tpage, target.node.id), target_depth(&tpage, target.node.id))
+                measure(&tpage, target.node.id)
             };
             let size = sizes.of(target.observed);
             let frags = sizes.fragments_of(target.observed);
             if target.last == Some(size) && target.last_fragments == frags {
                 continue;
             }
-            if limit.is_some_and(|limit| depth <= limit) {
-                skipped = true;
-                continue;
+            if let Some(limit) = limit {
+                let depth = target_depth(&tpage, target.node.id);
+                if depth <= limit {
+                    skipped = true;
+                    continue;
+                }
             }
             target.last = Some(size);
             target.last_fragments = frags;
             if let Ok(node) = NodeLease::new(&tpage, target.node.id) {
-                let mut records = observer.records.borrow_mut();
-                // Only the latest size per target is reported.
-                records.retain(|r| !(r.target.id == target.node.id && r.target.page.as_ptr() == node.page.as_ptr()));
-                records.push(Pending { target: node, sizes });
+                pushed.push(Pending { target: node, sizes });
             }
+        }
+        if !pushed.is_empty() {
+            // Only the latest size per target is reported, preserving last-push delivery order.
+            let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(pushed.len(), Default::default());
+            let mut deduped = Vec::with_capacity(pushed.len());
+            for r in pushed.into_iter().rev() {
+                if seen.insert((r.target.id, r.target.page.as_ptr() as usize)) {
+                    deduped.push(r);
+                }
+            }
+            deduped.reverse();
+            let mut records = observer.records.borrow_mut();
+            if !records.is_empty() {
+                records.retain(|r| !seen.contains(&(r.target.id, r.target.page.as_ptr() as usize)));
+            }
+            records.extend(deduped);
         }
     }
     page.resizes.observers.borrow_mut().retain(|o| o.strong_count() > 0);
@@ -1011,6 +1065,7 @@ pub(crate) fn cancel_realm(page: &PageDom, realm: RealmId) {
     for observer in observers {
         observer.live.set(false);
         observer.targets.borrow_mut().clear();
+        observer.target_index.borrow_mut().clear();
         observer.records.borrow_mut().clear();
         let old = page.resizes.pins.borrow_mut().remove(&observer.id);
         drop(old);
@@ -1022,6 +1077,7 @@ pub(crate) fn dispose(page: &PageDom) {
     for observer in observers {
         observer.live.set(false);
         observer.targets.borrow_mut().clear();
+        observer.target_index.borrow_mut().clear();
         observer.records.borrow_mut().clear();
     }
     let pins = std::mem::take(&mut *page.resizes.pins.borrow_mut());

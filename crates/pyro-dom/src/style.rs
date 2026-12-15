@@ -1165,6 +1165,10 @@ impl StyleEngine {
         self.animation_laid_out.set(None);
     }
 
+    pub fn has_animation_source(&self) -> bool {
+        self.animation_source.try_borrow().is_ok_and(|s| s.is_some())
+    }
+
     /// The animated values' stamp now (`None`: no animation source).
     pub fn animation_stamp(&self) -> Option<u64> {
         let source = self.animation_source.try_borrow().ok()?;

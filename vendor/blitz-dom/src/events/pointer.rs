@@ -800,6 +800,7 @@ pub(crate) fn handle_click(
                         .text_data_mut()
                         .expect("Text data not found");
                     text_data.content = text_content;
+                    doc.bump_text_content_version();
                 }
                 _ => {}
             }

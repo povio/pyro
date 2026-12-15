@@ -5587,6 +5587,7 @@ fn dispatch_boundary_events_phase(
     let doc = page.document();
     let _ = page.dom.borrow_mut().set_hovered(doc, Some(target));
     page.set_hovered(Some(target));
+    page.hover_check_stamp.set(current_hover_stamp(page, m));
     // pyro: speculation rules' hover eagerness (a hook that only posts a task).
     if let Some(hooks) = page.hooks().filter(|hooks| hooks.wants_link_hover()) {
         hooks.link_hover(closest_link(page, target));
@@ -5687,6 +5688,7 @@ pub fn pointer_left_document(page: &Rc<PageDom>, fallback: &MouseInput) {
     let doc = page.document();
     let _ = page.dom.borrow_mut().set_hovered(doc, None);
     page.set_hovered(None);
+    page.hover_check_stamp.set(None);
     *page.hover_trail.borrow_mut() = HoverTrail::default();
     page.layout().set_pointer(None);
     let connected = |n: NodeId| page.dom.borrow().is_connected(n).unwrap_or(false);
@@ -5750,11 +5752,41 @@ pub(crate) fn hover_under_pointer(page: &Rc<PageDom>, m: &MouseInput) {
 /// static-to-live handoff in TOS needs this onMouseEnter).
 const HOVER_UPDATE_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
 
+#[inline]
+fn current_hover_stamp(
+    page: &PageDom,
+    m: &MouseInput,
+) -> Option<(NodeId, ((u64, u64, u32, u32), u64), u64, u64)> {
+    if page.has_dirty_cssom_sheets.get() {
+        return None;
+    }
+    let dom = page.dom.try_borrow().ok()?;
+    let layout = page.try_layout()?;
+    Some((page.document(), layout.observation_stamp(&dom), m.x.to_bits(), m.y.to_bits()))
+}
+
+#[inline]
+fn hover_state_unchanged(page: &PageDom, m: &MouseInput) -> bool {
+    !page.pointer_from_touch.get()
+        && !page.hover_dirty_on_frame.get()
+        && page.moving_animation_frame_interval().is_none()
+        && page
+            .dom
+            .try_borrow()
+            .ok()
+            .is_some_and(|dom| page.hover_trail.borrow().mark == dom.removal_count())
+        && current_hover_stamp(page, m).is_some_and(|s| page.hover_check_stamp.get() == Some(s))
+}
+
 /// After a task changes the document, re-hit-test the stationary pointer.
 /// An overlay can cover a still-connected trigger just as removal can expose
 /// another element. Boundary events run after passive effects, without a move.
 pub(crate) fn update_hover_after_task(page: &Rc<PageDom>) {
-    if page.hover_update_queued.get() || page.hovered_raw().is_none() || page.pointer.borrow().is_none() {
+    if page.hover_update_queued.get() || page.hovered_raw().is_none() {
+        return;
+    }
+    let Some(m) = page.pointer.borrow().clone() else { return };
+    if hover_state_unchanged(page, &m) {
         return;
     }
     let Some(hooks) = page.hooks() else { return };
@@ -5812,9 +5844,13 @@ fn update_hover_now(page: &Rc<PageDom>) {
     }
     let Some(prev) = page.hovered_raw() else { return };
     let Some(m) = page.pointer.borrow().clone() else { return };
+    if hover_state_unchanged(page, &m) {
+        return;
+    }
     let Some(target) = pointer_target(page, m.x, m.y, true) else { return };
     if target == prev {
         if !refresh_hover_trail(page) {
+            page.hover_check_stamp.set(current_hover_stamp(page, &m));
             return;
         }
         // Temporary removal and immediate re-insertion under the same surviving ancestor chain
@@ -5840,6 +5876,7 @@ fn update_hover_now(page: &Rc<PageDom>) {
                 removed: false,
                 prev_removed: false,
             };
+            page.hover_check_stamp.set(current_hover_stamp(page, &m));
             return;
         }
     }

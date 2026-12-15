@@ -167,6 +167,7 @@ pub fn install_with(fetchers: FetcherFactory) {
             loader: RefCell::new(None),
             fetchers: fetchers.clone(),
             referenced_images: Default::default(),
+            last_image_owners_stamp: Default::default(),
         }) as Rc<dyn GeometrySource>
     })));
 }
@@ -284,7 +285,8 @@ pub struct BlitzGeometry {
     /// pyro: the image requests its document referenced at the last sync, by body key (each as
     /// requested and as stored, `SubresourceBodies::effective_key`): what a later sync no longer
     /// references is released ([`BlitzGeometry::retain_referenced_images`]).
-    referenced_images: RefCell<std::collections::HashSet<pyro_dom::layout::LayoutBodyKey>>,
+    referenced_images: RefCell<rustc_hash::FxHashSet<pyro_dom::layout::LayoutBodyKey>>,
+    last_image_owners_stamp: std::cell::Cell<Option<(u64, u64)>>,
 }
 
 impl Drop for BlitzGeometry {
@@ -692,9 +694,14 @@ impl BlitzGeometry {
         if !bodies.has_images() && self.referenced_images.borrow().is_empty() {
             return;
         }
+        let stamp = RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.image_owners_stamp(self.page));
+        if stamp.is_some() && self.last_image_owners_stamp.get() == stamp {
+            return;
+        }
         let Some(images) = RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.referenced_images(self.page)) else { return };
         let document = loader.document();
-        let mut current = std::collections::HashSet::new();
+        let mut current = rustc_hash::FxHashSet::default();
+        current.reserve(images.len().saturating_mul(2));
         for (url, options) in images {
             let key = pyro_dom::layout::LayoutBodyKey::new(&document, &url, &request_options(&options), pyro_dom::layout::SubresourceKind::Image);
             current.insert(bodies.effective_key(key.clone()));
@@ -702,10 +709,11 @@ impl BlitzGeometry {
         }
         let previous = std::mem::replace(&mut *self.referenced_images.borrow_mut(), current);
         let current = self.referenced_images.borrow();
-        let released: std::collections::HashSet<_> = previous.difference(&current).collect();
+        let released: rustc_hash::FxHashSet<_> = previous.difference(&current).collect();
         if !released.is_empty() && bodies.has_images() {
             bodies.retain_images(&document, |key| !released.contains(key));
         }
+        self.last_image_owners_stamp.set(stamp);
     }
 
     fn sync_document(&self, dom: &Dom, style: &StyleEngine, style_only: bool) {
@@ -811,7 +819,7 @@ impl BlitzGeometry {
                             mark: None,
                             adopted: style.has_adopted().then_some(&adopted as _),
                         };
-                        dom.render_delta(style.document(), version, &opts).map(|mut delta| {
+                        dom.render_delta_light(style.document(), version, &opts).map(|mut delta| {
                             delta.ops.extend(restyled.iter().filter_map(|&owner| dom.render_style_text(owner, &opts)));
                             delta
                         })
@@ -910,6 +918,7 @@ impl BlitzGeometry {
             })
         };
         if let Some(t) = timings {
+            self.last_image_owners_stamp.set(None);
             self.retain_referenced_images();
             CALLS.fetch_add(1, Ordering::Relaxed);
             TOTAL_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -1142,6 +1151,7 @@ impl GeometrySource for BlitzGeometry {
         // next query builds the document again (no count of arrivals
         // reaches this one).
         self.resources.set(u64::MAX);
+        self.last_image_owners_stamp.set(None);
     }
 
     fn stale(&self) -> bool {
@@ -2329,6 +2339,7 @@ mod tests {
             loader: RefCell::new(None),
             fetchers: Rc::new(|_| std::sync::Arc::new(NoFetch)),
             referenced_images: Default::default(),
+            last_image_owners_stamp: Default::default(),
         };
         assert_eq!(g.base_url.borrow().text, "about:blank");
         assert_eq!(g.base_url.borrow().parsed.as_ref().map(|u| u.as_str()), Some("about:blank"));

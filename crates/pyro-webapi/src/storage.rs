@@ -62,7 +62,9 @@ const DEFAULT_QUOTA: usize = 10 * 1024 * 1024;
 
 struct Area {
     id: u64,
-    entries: Vec<(Wtf16, Wtf16)>,
+    entries: Vec<Option<(Wtf16, Wtf16)>>,
+    index: FxHashMap<Wtf16, usize>,
+    count: usize,
     bytes: usize,
     quota: usize,
     /// Set when an opaque-origin document's area is discarded: contents are
@@ -71,8 +73,52 @@ struct Area {
 }
 
 impl Area {
+    fn len(&self) -> usize {
+        self.count
+    }
+
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    fn key_at(&self, index: usize) -> Option<&[u16]> {
+        if self.entries.len() == self.count {
+            self.entries.get(index).and_then(|e| e.as_ref()).map(|(k, _)| k.as_slice())
+        } else {
+            self.entries.iter().flatten().nth(index).map(|(k, _)| k.as_slice())
+        }
+    }
+
+    fn clear_entries(&mut self) {
+        self.entries.clear();
+        self.index.clear();
+        self.count = 0;
+        self.bytes = 0;
+    }
+
+    fn reset_entries(&mut self) {
+        self.entries = Vec::new();
+        self.index = FxHashMap::default();
+        self.count = 0;
+        self.bytes = 0;
+    }
+
+    fn compact_if_sparse(&mut self) {
+        if self.entries.len() > 64 && self.count.saturating_mul(2) <= self.entries.len() {
+            let mut entries = Vec::with_capacity(self.count);
+            self.index.clear();
+            for entry in self.entries.drain(..).flatten() {
+                let slot = entries.len();
+                self.index.insert(entry.0.clone(), slot);
+                entries.push(Some(entry));
+            }
+            self.entries = entries;
+        }
+    }
+
     fn get(&self, key: &[u16]) -> Option<&[u16]> {
-        self.entries.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_slice())
+        let &slot = self.index.get(key)?;
+        self.entries.get(slot)?.as_ref().map(|(_, v)| v.as_slice())
     }
 
     fn set(&mut self, key: Wtf16, value: Wtf16) -> JsResult<()> {
@@ -82,24 +128,52 @@ impl Area {
                 "This storage area was discarded with its opaque-origin document.",
             ));
         }
-        let index = self.entries.iter().position(|(k, _)| k == &key);
-        let old_bytes = index.map_or(0, |i| entry_bytes(&self.entries[i].0, &self.entries[i].1));
+        let existing = self.index.get(&key).copied();
+        let old_bytes = existing.and_then(|i| self.entries[i].as_ref()).map_or(0, |(k, v)| entry_bytes(k, v));
         let bytes = self.bytes.saturating_sub(old_bytes).saturating_add(entry_bytes(&key, &value));
         if bytes > self.quota {
             return Err(JsError::dom("QuotaExceededError", "The storage quota has been exceeded."));
         }
-        match index {
-            Some(i) => self.entries[i].1 = value,
-            None => self.entries.push((key, value)),
+        match existing {
+            Some(i) => {
+                if let Some(entry) = self.entries[i].as_mut() {
+                    entry.1 = value;
+                }
+            }
+            None => {
+                let slot = self.entries.len();
+                self.index.insert(key.clone(), slot);
+                self.entries.push(Some((key, value)));
+                self.count += 1;
+            }
         }
         self.bytes = bytes;
         Ok(())
     }
 
+    fn seed_entry(&mut self, key: Wtf16, value: Wtf16) {
+        if let Some(&i) = self.index.get(&key) {
+            if let Some(entry) = self.entries[i].as_mut() {
+                self.bytes = self.bytes.saturating_sub(entry_bytes(&entry.0, &entry.1));
+                entry.1 = value.clone();
+                self.bytes = self.bytes.saturating_add(entry_bytes(&key, &value));
+            }
+            return;
+        }
+        let slot = self.entries.len();
+        self.bytes = self.bytes.saturating_add(entry_bytes(&key, &value));
+        self.index.insert(key.clone(), slot);
+        self.entries.push(Some((key, value)));
+        self.count += 1;
+    }
+
     fn remove(&mut self, key: &[u16]) {
-        if let Some(i) = self.entries.iter().position(|(k, _)| k == key) {
-            let (key, value) = self.entries.remove(i);
-            self.bytes -= entry_bytes(&key, &value);
+        if let Some(slot) = self.index.remove(key) {
+            if let Some((k, v)) = self.entries[slot].take() {
+                self.count -= 1;
+                self.bytes -= entry_bytes(&k, &v);
+                self.compact_if_sparse();
+            }
         }
     }
 }
@@ -238,6 +312,8 @@ impl StorageNamespace {
                     Rc::new(RefCell::new(Area {
                         id: NEXT_AREA.fetch_add(1, Ordering::Relaxed),
                         entries: src.entries.clone(),
+                        index: src.index.clone(),
+                        count: src.count,
                         bytes: src.bytes,
                         quota: src.quota,
                         retired: src.retired,
@@ -266,15 +342,7 @@ impl StorageNamespace {
             let area = self.area(origin.clone());
             let mut area = area.borrow_mut();
             for (key, value) in entries {
-                let (key, value) = (wtf16(key), wtf16(value));
-                match area.entries.iter().position(|(k, _)| *k == key) {
-                    Some(i) => {
-                        area.bytes = area.bytes.saturating_sub(entry_bytes(&key, &area.entries[i].1));
-                        area.entries[i].1 = value.clone();
-                    }
-                    None => area.entries.push((key.clone(), value.clone())),
-                }
-                area.bytes = area.bytes.saturating_add(entry_bytes(&key, &value));
+                area.seed_entry(wtf16(key), wtf16(value));
             }
         }
     }
@@ -328,9 +396,8 @@ impl StorageNamespace {
             }
             // (An area script is reading right now is left: the run is a task of its own, so none is.)
             if let Ok(mut area) = area.try_borrow_mut() {
-                cleared |= !area.entries.is_empty();
-                area.entries = Vec::new();
-                area.bytes = 0;
+                cleared |= !area.is_empty();
+                area.reset_entries();
             }
         }
         cleared |= backends(&*self.0);
@@ -385,6 +452,8 @@ impl StorageNamespace {
         Rc::new(RefCell::new(Area {
             id: NEXT_AREA.fetch_add(1, Ordering::Relaxed),
             entries: Vec::new(),
+            index: FxHashMap::default(),
+            count: 0,
             bytes: 0,
             quota: self.0.quota,
             retired: false,
@@ -518,11 +587,11 @@ impl JsClass for Storage {
     type Parent = NoParent;
 
     fn define(def: &mut ClassDef<Self>) {
-        def.getter("length", |s, data| Ok(s.number(data.area().borrow().entries.len() as f64)));
+        def.getter("length", |s, data| Ok(s.number(data.area().borrow().len() as f64)));
         def.pure_method("key", 1, |s, data, args| {
             args.require(1, "Storage.key")?;
             let index = to_u32(args.get(0))? as usize;
-            Ok(data.area().borrow().entries.get(index).map_or(s.null(), |(key, _)| js_wtf16(s, key)))
+            Ok(data.area().borrow().key_at(index).map_or(s.null(), |key| js_wtf16(s, key)))
         });
         def.pure_method("getItem", 1, |s, data, args| {
             args.require(1, "Storage.getItem")?;
@@ -547,9 +616,8 @@ impl JsClass for Storage {
             let area_rc = data.area();
             let had = {
                 let mut area = area_rc.borrow_mut();
-                let had = !area.entries.is_empty();
-                area.entries.clear();
-                area.bytes = 0;
+                let had = !area.is_empty();
+                area.clear_entries();
                 had
             };
             if had {
@@ -609,7 +677,8 @@ pub(crate) fn install<'s>(s: &Scope<'s>, hooks: Value<'s>) -> JsResult<()> {
             let Some(data) = s.unwrap::<Storage>(a.get(0)) else {
                 return Err(JsError::Type("Illegal invocation".into()));
             };
-            let list: Vec<Value<'_>> = data.area().borrow().entries.iter().map(|(k, _)| js_wtf16(s, k)).collect();
+            let list: Vec<Value<'_>> =
+                data.area().borrow().entries.iter().flatten().map(|(k, _)| js_wtf16(s, k)).collect();
             let arr = s.array(&list)?;
             Ok(arr.value())
         })?
@@ -730,8 +799,7 @@ impl OpaqueStorage {
         let Some((_, local, session)) = self.0.take() else { return };
         for area in [local, session] {
             let mut area = area.borrow_mut();
-            area.entries = Vec::new();
-            area.bytes = 0;
+            area.reset_entries();
             area.retired = true;
         }
     }

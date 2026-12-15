@@ -301,6 +301,9 @@ pub struct Dom {
     version: u64,
     /// See `tree_version()`.
     tree_version: u64,
+    /// Bumped when a node connects to / disconnects from an active document tree
+    /// or when a document's active flag changes.
+    connectivity_version: u64,
     /// See `style_text_revision()`.
     style_text_revision: u64,
     /// Bumped whenever one of the queues the embedder's post-callback hook
@@ -459,6 +462,8 @@ pub struct Dom {
     /// An `<input>` was created: radios joining a group by insertion uncheck
     /// the rest of it (`Dom::radio_joined_group`; none before).
     pub(crate) input_seen: bool,
+    /// Radio `<input>` slots indexed by non-empty `name` attribute for O(1) `radio_group` lookups.
+    pub(crate) radio_by_name: rustc_hash::FxHashMap<String, rustc_hash::FxHashSet<u32>>,
     /// `replace_all` is removing children whose options it already handled
     /// (`Dom::options_before_remove_children`).
     pub(crate) options_batch_removal: bool,
@@ -582,6 +587,7 @@ impl Dom {
             tool_forms_seen: false,
             version: 0,
             tree_version: 0,
+            connectivity_version: 0,
             style_text_revision: 0,
             hook_epoch: 0,
             named_item_hook: None,
@@ -648,6 +654,7 @@ impl Dom {
             select_seen: false,
             dialog_seen: false,
             input_seen: false,
+            radio_by_name: Default::default(),
             options_batch_removal: false,
             selectedcontent_updating: false,
             selectedcontent_flushing: false,
@@ -1089,6 +1096,12 @@ impl Dom {
         self.tree_version
     }
 
+    /// Monotonic counter bumped only when active-document connectivity changes.
+    #[inline]
+    pub fn connectivity_version(&self) -> u64 {
+        self.connectivity_version
+    }
+
     /// Elements with recorded attribute snapshots (tests).
     #[doc(hidden)]
     pub fn style_snapshot_count(&self) -> usize {
@@ -1396,6 +1409,10 @@ impl Dom {
         if self.blob_hyperlinks.is_some() {
             self.capture_hyperlink_blob(i);
         }
+        if matches!(&self.n(i).kind, NodeKind::Element(e) if e.is_html() && e.name.local == local_name!("input")) {
+            self.input_seen = true;
+            self.radio_index_add(i);
+        }
         i
     }
     pub(crate) fn link_raw(&mut self, node: u32, parent: u32, before: u32) {
@@ -1571,9 +1588,17 @@ impl Dom {
     /// and everything reachable from them are never collected.
     pub fn set_document_active(&mut self, doc: NodeId, active: bool) -> DomResult<()> {
         let i = self.check(doc)?;
-        match &mut self.n_mut(i).kind {
-            NodeKind::Document(d) => { d.active = active; d.has_global_registry |= active; }
+        let active_changed = match &mut self.n_mut(i).kind {
+            NodeKind::Document(d) => {
+                let changed = d.active != active;
+                d.active = active;
+                d.has_global_registry |= active;
+                changed
+            }
             _ => return Err(DomError::Type("not a document")),
+        };
+        if active_changed {
+            self.connectivity_version = self.connectivity_version.wrapping_add(1);
         }
         if active {
             self.note_inert_realm(i);
@@ -4316,6 +4341,9 @@ impl Dom {
         }
         self.n_mut(parent).add_child_count();
         self.tree_linked(node);
+        if self.is_connected_idx(node) {
+            self.connectivity_version = self.connectivity_version.wrapping_add(1);
+        }
         self.update_tracked_textarea(old_value);
         if !self.registry_associations.is_empty() && self.is_connected_idx(node) && !self.is_fragment_parse_host(self.n(node).owner_doc) {
             let mut i = node;
@@ -4332,7 +4360,11 @@ impl Dom {
     /// through `link`, which keep `tree_scope`'s flags and id maps.
     fn unlink(&mut self, node: u32) {
         let old_value = self.tracked_textarea_value(self.n(node).parent);
+        let was_connected = self.is_connected_idx(node);
         let base_doc = self.tree_unlinking(node);
+        if was_connected {
+            self.connectivity_version = self.connectivity_version.wrapping_add(1);
+        }
         let (parent, prev, next) = {
             let n = self.n(node);
             (n.parent, n.prev, n.next)
@@ -4791,11 +4823,11 @@ impl Dom {
         if matches!(&self.n(n).kind, NodeKind::Fragment(f) if f.shadow.is_some()) {
             return Err(DomError::new(DomErrorKind::NotSupported, "ShadowRoot nodes are not clonable."));
         }
-        let c = self.clone_idx(n, d, deep, fallback)?;
+        let c = self.clone_idx(n, d, deep, fallback, true)?;
         Ok(self.id_of(c))
     }
 
-    fn clone_idx(&mut self, n: u32, doc: u32, deep: bool, fallback: RegistryAssociation) -> DomResult<u32> {
+    fn clone_idx(&mut self, n: u32, doc: u32, deep: bool, fallback: RegistryAssociation, is_root: bool) -> DomResult<u32> {
         let copy = match &self.n(n).kind {
             NodeKind::Document(d) => {
                 let (kind, url, ct, q) = (d.kind, d.url.clone(), d.content_type.clone(), d.quirks);
@@ -4847,7 +4879,9 @@ impl Dom {
                     other => other,
                 };
                 let registry = if registry == RegistryAssociation::Default { self.registry_idx(doc).effective_global() } else { registry };
-                let id = self.create_element_raw(self.id_of(doc), name)?;
+                let owner = self.owner_for(self.id_of(doc))?;
+                let copy_idx = self.create_element_in_owner(owner, name, false);
+                let id = self.id_of(copy_idx);
                 self.set_registry_idx(id.idx, registry);
                 let el = self.n_mut(id.idx).element_mut().unwrap();
                 el.is_value = is_value;
@@ -4863,6 +4897,7 @@ impl Dom {
                 // A copy of an element whose nonce was hidden keeps that nonce in its slot (its
                 // attribute is the emptied one the clone copied).
                 self.copy_hidden_nonce(n, id);
+                self.radio_index_add(id.idx);
                 id.idx
             }
             NodeKind::Text(s) => {
@@ -4911,20 +4946,24 @@ impl Dom {
         // Cloned documents own their own clones.
         let child_doc = if matches!(self.n(copy).kind, NodeKind::Document(_)) { copy } else { doc };
         if deep {
-            let kids: Vec<u32> = self.child_idx_iter(n).collect();
-            for k in kids {
-                let kc = self.clone_idx(k, child_doc, true, fallback)?;
+            let mut k = self.n(n).first_child;
+            while k != NIL {
+                let next = self.n(k).next;
+                let kc = self.clone_idx(k, child_doc, true, fallback, false)?;
                 self.link(kc, copy, NIL);
+                k = next;
             }
             // Template contents are cloned too (HTML "cloning steps").
             let src_tc = self.n(n).element().map_or(NIL, |e| e.template_contents());
             let dst_tc = self.n(copy).element().map_or(NIL, |e| e.template_contents());
             if src_tc != NIL && dst_tc != NIL {
                 let inert = self.n(dst_tc).owner_doc;
-                let kids: Vec<u32> = self.child_idx_iter(src_tc).collect();
-                for k in kids {
-                    let kc = self.clone_idx(k, inert, true, RegistryAssociation::Null)?;
+                let mut k = self.n(src_tc).first_child;
+                while k != NIL {
+                    let next = self.n(k).next;
+                    let kc = self.clone_idx(k, inert, true, RegistryAssociation::Null, false)?;
                     self.link(kc, dst_tc, NIL);
+                    k = next;
                 }
             }
         }
@@ -4950,16 +4989,20 @@ impl Dom {
                     let registry = self.registry_idx(src_sr);
                     let registry = if registry == RegistryAssociation::Default { self.registry_idx(doc).effective_global() } else { registry };
                     self.set_registry_idx(dst_sr, registry);
-                    let kids: Vec<u32> = self.child_idx_iter(src_sr).collect();
-                    for k in kids {
-                        let kc = self.clone_idx(k, doc, true, RegistryAssociation::Null)?;
+                    let mut k = self.n(src_sr).first_child;
+                    while k != NIL {
+                        let next = self.n(k).next;
+                        let kc = self.clone_idx(k, doc, true, RegistryAssociation::Null, false)?;
                         self.link(kc, dst_sr, NIL);
+                        k = next;
                     }
                 }
             }
         }
-        // Fresh, parentless clone: collectable unless a wrapper takes it.
-        self.candidates.push(copy);
+        if is_root {
+            // Fresh, parentless clone: collectable unless a wrapper takes it.
+            self.candidates.push(copy);
+        }
         Ok(copy)
     }
 
@@ -6683,6 +6726,9 @@ impl Dom {
     }
 
     fn free_slot(&mut self, i: u32, component_root: u32) {
+        if !self.radio_by_name.is_empty() {
+            self.radio_index_remove_slot(i);
+        }
         self.forget_hyperlink_blob(i);
         if !self.value_ranges.is_empty() { self.disconnect_value_ranges(i); }
         if !self.invoker_targets.is_empty() {

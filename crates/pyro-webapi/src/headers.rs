@@ -215,12 +215,17 @@ impl JsClass for Headers {
             let name = validate_name(name)?;
             let value = validate_value(value)?;
             data.check_mutable()?;
-            // A no-cors guard judges the combined value.
-            let combined = match data.0.borrow().values.get(&name) {
-                Some(existing) if !existing.is_empty() => format!("{}, {value}", existing.join(", ")),
-                _ => value.clone(),
+            // A request guard inspects the combined value.
+            let allowed = if data.0.borrow().request_guard.is_some() {
+                let combined = match data.0.borrow().values.get(&name) {
+                    Some(existing) if !existing.is_empty() => format!("{}, {value}", existing.join(", ")),
+                    _ => value.clone(),
+                };
+                data.guard_allows(&name, Some(&combined))
+            } else {
+                data.guard_allows(&name, None)
             };
-            if data.guard_allows(&name, Some(&combined)) {
+            if allowed {
                 let mut list = data.0.borrow_mut();
                 list.spell(&spelling, &name);
                 if list.request_guard == Some(true) && name != "range" {

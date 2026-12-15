@@ -175,6 +175,7 @@ impl Locator {
         n: NodeId,
         disabled_memo: &mut FxHashMap<NodeId, bool>,
         chain: &mut Vec<NodeId>,
+        selected_cache: &mut pyro_dom::OptionSelectedCache,
     ) -> bool {
         let tri = |want: &Value, have: Option<&str>| match want {
             Value::Bool(true) => have == Some("true"),
@@ -210,7 +211,7 @@ impl Locator {
         }
         if let Some(want) = self.selected {
             let selected = attr(dom, n, "aria-selected") == Some("true")
-                || (local(dom, n) == Some("option") && dom.option_selected(n).unwrap_or(false));
+                || (local(dom, n) == Some("option") && dom.option_selected_cached_id(n, selected_cache));
             if selected != want {
                 return false;
             }
@@ -4386,6 +4387,18 @@ pub(super) fn accessible_name_in(
     name_in(dom, layout, doc, id, pseudo_content, &AriaOwnsCache::new(), false)
 }
 
+/// [`accessible_name_in`] sharing a prebuilt/lazy document `AriaOwnsCache` across an ARIA tree walk.
+pub(super) fn accessible_name_in_with_owns(
+    dom: &Dom,
+    layout: &Layout,
+    doc: NodeId,
+    id: NodeId,
+    pseudo_content: &PseudoContent,
+    aria_owns: &AriaOwnsCache,
+) -> String {
+    name_in(dom, layout, doc, id, pseudo_content, aria_owns, false)
+}
+
 /// [`accessible_name_in`] as Chromium's accessibility tree names the element (`Accessibility.getPartialAXTree`,
 /// WebDriver's computed label): the name keeps no-break spaces (only ASCII white space collapses) and the
 /// native sources Chromium has beyond Playwright's apply, sharing `aria_owns` across an entire AX tree build.
@@ -5593,11 +5606,27 @@ impl Locator {
                             let dom = page.dom.borrow();
                             let scope_root = dom.root_node(base, false).unwrap_or_else(|_| page.document());
                             let walk = dom.euler_walk(scope_root).ok();
+                            let merged_roots = walk.as_ref().map(|w| {
+                                let mut ivals: Vec<(u32, u32)> = roots
+                                    .iter()
+                                    .filter_map(|&r| w.entry(r).map(|e| (e.enter, e.exit)))
+                                    .collect();
+                                ivals.sort_unstable_by_key(|&(enter, exit)| (enter, std::cmp::Reverse(exit)));
+                                let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ivals.len());
+                                for (enter, exit) in ivals {
+                                    if merged.last().is_none_or(|&(_, prev_exit)| exit > prev_exit) {
+                                        merged.push((enter, exit));
+                                    }
+                                }
+                                merged
+                            });
                             for cand in cands {
-                                let ok = if let Some(ref w) = walk {
-                                    roots.iter().any(|&r| w.is_ancestor(r, cand))
-                                } else {
-                                    roots.iter().any(|&r| r != cand && contains(&dom, r, cand))
+                                let ok = match (&walk, &merged_roots) {
+                                    (Some(w), Some(merged)) => w.entry(cand).is_some_and(|ce| {
+                                        let idx = merged.partition_point(|&(enter, _)| enter < ce.enter);
+                                        idx > 0 && ce.exit <= merged[idx - 1].1
+                                    }),
+                                    _ => roots.iter().any(|&r| r != cand && contains(&dom, r, cand)),
                                 };
                                 if ok {
                                     found.push(cand);
@@ -5969,10 +5998,18 @@ impl Locator {
             let has_states = self.has_role_states();
             let mut disabled_memo: FxHashMap<NodeId, bool> = FxHashMap::default();
             let mut hidden_chain: Vec<NodeId> = Vec::with_capacity(8);
+            let mut selected_cache = pyro_dom::OptionSelectedCache::default();
             if self.include_hidden && self.name.is_none() {
                 for el in candidates {
                     if role_of_str(&dom, el) == Some(&*role)
-                        && (!has_states || self.role_states_hold(&dom, el, &mut disabled_memo, &mut hidden_chain))
+                        && (!has_states
+                            || self.role_states_hold(
+                                &dom,
+                                el,
+                                &mut disabled_memo,
+                                &mut hidden_chain,
+                                &mut selected_cache,
+                            ))
                     {
                         found.push(el);
                         if limit.is_some_and(|lim| found.len() >= lim) {
@@ -5994,7 +6031,9 @@ impl Locator {
                 if role_of_str(&dom, el) != Some(&*role) {
                     continue;
                 }
-                if has_states && !self.role_states_hold(&dom, el, &mut disabled_memo, &mut hidden_chain) {
+                if has_states
+                    && !self.role_states_hold(&dom, el, &mut disabled_memo, &mut hidden_chain, &mut selected_cache)
+                {
                     continue;
                 }
                 let layout = layout_cell.get_or_insert_with(|| page.layout());

@@ -700,15 +700,15 @@ impl EngineHost {
                             let layout = dom.layout();
                             let style = layout.style();
                             let fast_ops = if restyled.is_empty() && !style.has_adopted() {
-                                d.fast_dom_changes(dom.document(), l.stamp.1).map(|changes| {
+                                d.fast_dom_changes(dom.document(), l.stamp.1).and_then(|changes| {
                                     use pyro_dom::snapshot::FastDomChange;
                                     changes
                                         .into_iter()
                                         .map(|c| match c {
                                             FastDomChange::Text { key, text } => {
-                                                DeltaOp::Node { key, kind: TreeKind::Text(text.to_owned()) }
+                                                Some(DeltaOp::Node { key, kind: TreeKind::Text(text.to_owned()) })
                                             }
-                                            FastDomChange::PlainElementAttrs { key, name, attrs } => DeltaOp::Node {
+                                            FastDomChange::PlainElementAttrs { key, name, attrs } => Some(DeltaOp::Node {
                                                 key,
                                                 kind: TreeKind::Element {
                                                     name: name.clone(),
@@ -717,9 +717,10 @@ impl EngineHost {
                                                         .map(|a| (a.name.clone(), a.value.to_string()))
                                                         .collect(),
                                                 },
-                                            },
+                                            }),
+                                            FastDomChange::ReplaceSingleText { .. } => None,
                                         })
-                                        .collect::<Vec<_>>()
+                                        .collect::<Option<Vec<_>>>()
                                 })
                             } else {
                                 None
@@ -737,7 +738,7 @@ impl EngineHost {
                                     mark: None,
                                     adopted: style.has_adopted().then_some(&adopted as _),
                                 };
-                                d.render_delta(dom.document(), l.stamp.1, &opts).map(|mut delta| {
+                                d.render_delta_light(dom.document(), l.stamp.1, &opts).map(|mut delta| {
                                     delta.ops.extend(restyled.iter().filter_map(|&owner| d.render_style_text(owner, &opts)));
                                     delta.ops
                                 })

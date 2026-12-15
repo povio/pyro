@@ -3434,7 +3434,10 @@ simple_class!(HtmlSelectElement, "HTMLSelectElement", HtmlElement, |def| {
     });
     def.accessor(
         "length",
-        |s, n| Ok(s.number(n.page().dom.borrow().select_options(n.id).js()?.len() as f64)),
+        |s, n| {
+            let dom = n.page().dom.borrow();
+            Ok(s.number(collections::shared_members(n.page(), &dom, n.id, &CollectionKind::Options).len() as f64))
+        },
         |_s, n, v| collections::options_set_length(n.page(), n.id, v),
     );
     def.accessor(
@@ -3456,13 +3459,19 @@ simple_class!(HtmlSelectElement, "HTMLSelectElement", HtmlElement, |def| {
     def.pure_method("item", 1, |s, n, a| {
         a.require(1, "HTMLSelectElement.item")?;
         let i = to_u32(a.get(0))? as usize;
-        let o = n.page().dom.borrow().select_options(n.id).js()?.get(i).copied();
+        let o = {
+            let dom = n.page().dom.borrow();
+            collections::shared_members(n.page(), &dom, n.id, &CollectionKind::Options).get(i).copied()
+        };
         node_value(s, n.page(), o)
     });
     // Indexed properties make it iterable (Web IDL).
     def.indexed_iterator();
     def.indexed(|s, n, i| {
-        let o = n.page().dom.borrow().select_options(n.id).js()?.get(i as usize).copied();
+        let o = {
+            let dom = n.page().dom.borrow();
+            collections::shared_members(n.page(), &dom, n.id, &CollectionKind::Options).get(i as usize).copied()
+        };
         match o {
             Some(o) => Ok(Some(wrap_node(s, n.page(), o)?.value())),
             None => Ok(None),
@@ -3482,7 +3491,8 @@ simple_class!(HtmlSelectElement, "HTMLSelectElement", HtmlElement, |def| {
             return Ok(s.null());
         }
         let dom = n.page().dom.borrow();
-        let found = dom.select_options(n.id).js()?.into_iter().find(|&o| {
+        let opts = collections::shared_members(n.page(), &dom, n.id, &CollectionKind::Options);
+        let found = opts.iter().copied().find(|&o| {
             dom.element(o).is_ok_and(|e| e.id() == Some(name.as_str()) || e.attr("name") == Some(name.as_str()))
         });
         drop(dom);
@@ -3579,7 +3589,15 @@ simple_class!(HtmlOptionElement, "HTMLOptionElement", HtmlElement, |def| {
     );
     def.accessor(
         "selected",
-        |s, n| Ok(s.boolean(n.page().dom.borrow().option_selected(n.id).js()?)),
+        |s, n| {
+            let dom = n.page().dom.borrow();
+            let selected = if let Some(select) = dom.option_single_select(n.id) {
+                collections::shared_members(n.page(), &dom, select, &CollectionKind::SelectedOptions).contains(&n.id)
+            } else {
+                dom.option_selected(n.id).js()?
+            };
+            Ok(s.boolean(selected))
+        },
         |_s, n, v| n.page().dom.borrow_mut().set_option_selected(n.id, v.to_bool()).js(),
     );
     def.getter("index", |s, n| {
@@ -3587,8 +3605,8 @@ simple_class!(HtmlOptionElement, "HTMLOptionElement", HtmlElement, |def| {
         let mut p = dom.parent(n.id).js()?;
         while let Some(x) = p {
             if dom.element(x).is_ok_and(|e| &*e.name.local == "select") {
-                let opts = dom.select_options(x).js()?;
-                return Ok(s.number(opts.iter().position(|&o| o == n.id).unwrap_or(0) as f64));
+                let idx = collections::collection_member_index(n.page(), &dom, x, &CollectionKind::Options, n.id);
+                return Ok(s.number(idx.unwrap_or(0) as f64));
             }
             p = dom.parent(x).js()?;
         }
@@ -3882,17 +3900,38 @@ fn table_delete_child(n: &NodeData, tag: &str) -> JsResult<()> {
     Ok(())
 }
 
-/// The `index` argument of `insertRow` / `insertCell` (default -1) against a
-/// collection of `len` members: the member to insert before (`None`: at the
-/// end), or an "IndexSizeError".
-fn insertion_index(a: &Args<'_>, len: usize, what: &str) -> JsResult<Option<usize>> {
-    let index = if a.get(0).is_undefined() { -1 } else { to_i32(a.get(0))? };
-    match usize::try_from(index) {
-        Ok(i) if i < len => Ok(Some(i)),
-        Ok(i) if i == len => Ok(None),
-        Err(_) if index == -1 => Ok(None),
-        _ => Err(index_size_error(what)),
+fn last_matching_child(dom: &Dom, parent: NodeId, names: &[&str]) -> Option<NodeId> {
+    let mut cur = dom.last_child(parent).ok().flatten();
+    while let Some(c) = cur {
+        if is_html(dom, c, names) {
+            return Some(c);
+        }
+        cur = dom.prev_sibling(c).ok().flatten();
     }
+    None
+}
+
+fn last_table_row(dom: &Dom, table: NodeId) -> Option<NodeId> {
+    let mut last_tbody_or_row = None;
+    let mut last_thead_row = None;
+    let mut cur = dom.last_child(table).ok().flatten();
+    while let Some(c) = cur {
+        if is_html(dom, c, &["tfoot"]) {
+            if let Some(tr) = last_matching_child(dom, c, &["tr"]) {
+                return Some(tr);
+            }
+        } else if last_tbody_or_row.is_none() {
+            if is_html(dom, c, &["tbody"]) {
+                last_tbody_or_row = last_matching_child(dom, c, &["tr"]);
+            } else if is_html(dom, c, &["tr"]) {
+                last_tbody_or_row = Some(c);
+            }
+        } else if last_thead_row.is_none() && is_html(dom, c, &["thead"]) {
+            last_thead_row = last_matching_child(dom, c, &["tr"]);
+        }
+        cur = dom.prev_sibling(c).ok().flatten();
+    }
+    last_tbody_or_row.or(last_thead_row)
 }
 
 /// `deleteRow(index)` / `deleteCell(index)` over `members`: -1 removes the
@@ -3901,12 +3940,20 @@ fn insertion_index(a: &Args<'_>, len: usize, what: &str) -> JsResult<Option<usiz
 fn delete_member(n: &NodeData, a: &Args<'_>, kind: &CollectionKind, operation: &str) -> JsResult<()> {
     a.require(1, operation)?;
     let index = to_i32(a.get(0))?;
+    if index < -1 {
+        return Err(index_size_error("index"));
+    }
     let mut dom = n.page().dom.borrow_mut();
-    let members = table_collection(&dom, n.id, kind);
-    let member = match usize::try_from(index) {
-        Ok(i) => Some(*members.get(i).ok_or_else(|| index_size_error("index"))?),
-        Err(_) if index == -1 => members.last().copied(),
-        Err(_) => return Err(index_size_error("index")),
+    let member = if index == -1 {
+        match kind {
+            CollectionKind::TableRows => last_table_row(&dom, n.id),
+            CollectionKind::SectionRows => last_matching_child(&dom, n.id, &["tr"]),
+            CollectionKind::RowCells => last_matching_child(&dom, n.id, &["td", "th"]),
+            _ => table_collection(&dom, n.id, kind).last().copied(),
+        }
+    } else {
+        let members = table_collection(&dom, n.id, kind);
+        Some(*members.get(index as usize).ok_or_else(|| index_size_error("index"))?)
     };
     if let Some(member) = member {
         dom.remove_node(member).js()?;
@@ -3924,9 +3971,19 @@ fn insert_member<'s>(
     tag: &str,
     what: &str,
 ) -> JsResult<Value<'s>> {
+    let raw_index = if a.get(0).is_undefined() { -1 } else { to_i32(a.get(0))? };
     let mut dom = n.page().dom.borrow_mut();
-    let members = table_collection(&dom, n.id, kind);
-    let before = insertion_index(a, members.len(), what)?.map(|i| members[i]);
+    let before = if raw_index == -1 {
+        None
+    } else {
+        let members = table_collection(&dom, n.id, kind);
+        let len = members.len();
+        match usize::try_from(raw_index) {
+            Ok(i) if i < len => Some(members[i]),
+            Ok(i) if i == len => None,
+            _ => return Err(index_size_error(what)),
+        }
+    };
     let el = table_created(&mut dom, n.id, tag)?;
     dom.insert_before(n.id, el, before).js()?;
     drop(dom);
@@ -3959,24 +4016,34 @@ simple_class!(HtmlTableElement, "HTMLTableElement", HtmlElement, |def| {
         Ok(wrap_node(s, n.page(), body)?.value())
     });
     def.method("insertRow", 0, |s, n, a| {
+        let raw_index = if a.get(0).is_undefined() { -1 } else { to_i32(a.get(0))? };
         let mut dom = n.page().dom.borrow_mut();
-        let rows = table_collection(&dom, n.id, &CollectionKind::TableRows);
-        let before = insertion_index(&a, rows.len(), "index")?.map(|i| rows[i]);
+        let (before, last) = if raw_index == -1 {
+            (None, last_table_row(&dom, n.id))
+        } else {
+            let rows = table_collection(&dom, n.id, &CollectionKind::TableRows);
+            let before = match usize::try_from(raw_index) {
+                Ok(i) if i < rows.len() => Some(rows[i]),
+                Ok(i) if i == rows.len() => None,
+                _ => return Err(index_size_error("index")),
+            };
+            (before, rows.last().copied())
+        };
         let row = table_created(&mut dom, n.id, "tr")?;
-        match (before, rows.last()) {
+        match (before, last) {
             // Before the row at that index, in that row's parent.
             (Some(before), _) => {
                 let parent = dom.parent(before).js()?.unwrap_or(n.id);
                 dom.insert_before(parent, row, Some(before)).js()?;
             }
             // At the end of the parent of the last row.
-            (None, Some(&last)) => {
+            (None, Some(last)) => {
                 let parent = dom.parent(last).js()?.unwrap_or(n.id);
                 dom.insert_before(parent, row, None).js()?;
             }
             // No rows: into the last tbody, creating one when there is none.
             (None, None) => {
-                let last_body = dom.element_children(n.id).js()?.filter(|&c| is_html(&dom, c, &["tbody"])).last();
+                let last_body = last_matching_child(&dom, n.id, &["tbody"]);
                 let body = match last_body {
                     Some(body) => body,
                     None => {
@@ -4034,8 +4101,8 @@ simple_class!(HtmlTableRowElement, "HTMLTableRowElement", HtmlElement, |def| {
         let mut p = dom.parent(n.id).js()?;
         while let Some(x) = p {
             if is_html(&dom, x, &["table"]) {
-                let rows = table_collection(&dom, x, &CollectionKind::TableRows);
-                return Ok(s.number(rows.iter().position(|&r| r == n.id).map_or(-1.0, |i| i as f64)));
+                let idx = collections::collection_member_index(n.page(), &dom, x, &CollectionKind::TableRows, n.id);
+                return Ok(s.number(idx.map_or(-1.0, |i| i as f64)));
             }
             p = dom.parent(x).js()?;
         }
@@ -4053,8 +4120,8 @@ simple_class!(HtmlTableRowElement, "HTMLTableRowElement", HtmlElement, |def| {
         } else {
             return Ok(s.number(-1.0));
         };
-        let rows = table_collection(&dom, p, &kind);
-        Ok(s.number(rows.iter().position(|&r| r == n.id).map_or(-1.0, |i| i as f64)))
+        let idx = collections::collection_member_index(n.page(), &dom, p, &kind, n.id);
+        Ok(s.number(idx.map_or(-1.0, |i| i as f64)))
     });
 });
 simple_class!(HtmlTableCellElement, "HTMLTableCellElement", HtmlElement, |def| {
@@ -4075,8 +4142,8 @@ simple_class!(HtmlTableCellElement, "HTMLTableCellElement", HtmlElement, |def| {
         if !is_html(&dom, p, &["tr"]) {
             return Ok(s.number(-1.0));
         }
-        let cells = table_collection(&dom, p, &CollectionKind::RowCells);
-        Ok(s.number(cells.iter().position(|&c| c == n.id).map_or(-1.0, |i| i as f64)))
+        let idx = collections::collection_member_index(n.page(), &dom, p, &CollectionKind::RowCells, n.id);
+        Ok(s.number(idx.map_or(-1.0, |i| i as f64)))
     });
 });
 simple_class!(HtmlTableCaptionElement, "HTMLTableCaptionElement", HtmlElement, |def| {

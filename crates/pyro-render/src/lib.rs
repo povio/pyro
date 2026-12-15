@@ -2050,44 +2050,36 @@ impl Renderer {
     pub fn interest_button_owner_at(&self, page: u64, x: f64, y: f64) -> Option<u64> {
         use style::computed_values::{pointer_events::T as PointerEvents, visibility::T as Visibility};
         let m = self.mirrors.get(&page)?;
+        let special = m.hit_special_nodes();
+        if special.2.is_empty() {
+            return None;
+        }
         let g = &m.geometry;
         let mut hit = None;
-        let mut stack: Vec<_> = m.doc.try_root_element().map(|r| r.id).into_iter().collect();
-        while let Some(id) = stack.pop() {
+        for &id in &special.2 {
             let Some(node) = m.doc.get_node(id) else { continue };
-            if let Some(ib) = node.interest_button() {
-                if let Some(ib_node) = m.doc.get_node(ib) {
-                    let ib_visible = !ib_node.hidden_by_anchor()
-                        && !geometry::hidden_by_clamp(&m.doc, ib)
-                        && ib_node.primary_styles().is_some_and(|s| {
-                            !s.clone_display().is_none()
-                                && s.clone_visibility() == Visibility::Visible
-                                && s.clone_pointer_events() != PointerEvents::None
-                        });
-                    if ib_visible {
-                        if let Some(b) = g.element_box(&m.doc, ib) {
-                            if (b.width > 0.0 || b.height > 0.0)
-                                && x >= b.x
-                                && x < b.x + b.width
-                                && y >= b.y
-                                && y < b.y + b.height
-                            {
-                                if let Some(key) = m.key_of(id) {
-                                    hit = Some(key);
-                                }
-                            }
+            let Some(ib) = node.interest_button() else { continue };
+            let Some(ib_node) = m.doc.get_node(ib) else { continue };
+            let ib_visible = !ib_node.hidden_by_anchor()
+                && !geometry::hidden_by_clamp(&m.doc, ib)
+                && ib_node.primary_styles().is_some_and(|s| {
+                    !s.clone_display().is_none()
+                        && s.clone_visibility() == Visibility::Visible
+                        && s.clone_pointer_events() != PointerEvents::None
+                });
+            if ib_visible {
+                if let Some(b) = g.element_box(&m.doc, ib) {
+                    if (b.width > 0.0 || b.height > 0.0)
+                        && x >= b.x
+                        && x < b.x + b.width
+                        && y >= b.y
+                        && y < b.y + b.height
+                    {
+                        if let Some(key) = m.key_of(id) {
+                            hit = Some(key);
                         }
                     }
                 }
-            }
-            if let Some(after) = node.after() {
-                stack.push(after);
-            }
-            for &child in node.children.iter().rev() {
-                stack.push(child);
-            }
-            if let Some(before) = node.before() {
-                stack.push(before);
             }
         }
         hit
@@ -2100,21 +2092,14 @@ impl Renderer {
         use blitz_dom::node::{ListItemLayoutPosition, Marker};
         use style::computed_values::{pointer_events::T as PointerEvents, visibility::T as Visibility};
         let m = self.mirrors.get(&page)?;
+        let special = m.hit_special_nodes();
+        if special.3.is_empty() {
+            return None;
+        }
         let g = &m.geometry;
         let mut hit = None;
-        let mut stack: Vec<_> = m.doc.try_root_element().map(|r| r.id).into_iter().collect();
-        while let Some(id) = stack.pop() {
+        for &id in &special.3 {
             let Some(node) = m.doc.get_node(id) else { continue };
-            // Push children in reverse so tree order is preserved.
-            if let Some(after) = node.after() {
-                stack.push(after);
-            }
-            for &child in node.children.iter().rev() {
-                stack.push(child);
-            }
-            if let Some(before) = node.before() {
-                stack.push(before);
-            }
             let Some(el) = node.element_data() else { continue };
             let Some(item) = el.list_item_data() else { continue };
             let ListItemLayoutPosition::Outside(ref layout) = item.position else { continue };
@@ -2425,6 +2410,12 @@ impl Renderer {
     /// pyro: the image requests (URL and options) `page`'s persistent document references now.
     pub fn referenced_images(&self, page: u64) -> Option<Vec<(String, FetchOptions)>> {
         self.mirrors.get(&page).map(|m| m.doc.referenced_images())
+    }
+
+    /// pyro: `(image_owners_version, stylesheet_generation)` of `page`'s persistent document.
+    #[inline]
+    pub fn image_owners_stamp(&self, page: u64) -> Option<(u64, u64)> {
+        self.mirrors.get(&page).map(|m| m.doc.image_owners_stamp())
     }
 
     /// [`Self::referenced_images`] without the `<img>` elements' own: those the document's image
@@ -6029,6 +6020,20 @@ impl Renderer {
         for change in changes {
             let target_id = match *change {
                 pyro_dom::snapshot::FastDomChange::Text { key, .. } => {
+                    let text_id = m.node(key)?;
+                    let text_node = m.doc.get_node(text_id)?;
+                    if text_node.text_data().is_none_or(|t| t.content.is_empty()) {
+                        return None;
+                    }
+                    find_safe_inline_root(&m.doc, text_id)?
+                }
+                pyro_dom::snapshot::FastDomChange::ReplaceSingleText {
+                    old_text_key, new_text_key, text, ..
+                } => {
+                    if text.is_empty() {
+                        return None;
+                    }
+                    let key = if already_style_synced { new_text_key } else { old_text_key };
                     let text_id = m.node(key)?;
                     let text_node = m.doc.get_node(text_id)?;
                     if text_node.text_data().is_none_or(|t| t.content.is_empty()) {

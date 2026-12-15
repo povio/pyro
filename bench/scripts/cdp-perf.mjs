@@ -586,6 +586,830 @@ const SCENARIOS = [
     },
   },
   {
+    name: 'hotpath.cssom.insertRule250',
+    group: 'hotpath',
+    what: 'Insert 250 rules into a <style> sheet and flush getComputedStyle',
+    iterations: 30,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=100`);
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const c = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => { let el = document.getElementById('cssom-bench'); if (el) el.remove(); el = document.createElement('style'); el.id = 'cssom-bench'; document.head.appendChild(el); const sh = el.sheet; for (let k = 0; k < 250; k++) sh.insertRule('.r' + k + ' { color: rgb(' + (k & 255) + ', 10, ${wrap(i, 250)}); }', k); return getComputedStyle(document.body).color; })()`,
+      );
+      assert(typeof c === 'string' && c.length > 0, 'cssom insertRule color');
+    },
+  },
+  {
+    name: 'hotpath.cssom.constructed250',
+    group: 'hotpath',
+    what: 'Insert 250 rules into an adopted CSSStyleSheet and flush getComputedStyle',
+    iterations: 30,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=100`);
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const n = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => { const sh = new CSSStyleSheet(); document.adoptedStyleSheets = [sh]; for (let k = 0; k < 250; k++) sh.insertRule('.c' + k + ' { margin-top: ' + ((k + ${i}) & 15) + 'px; }', k); return sh.cssRules.length + parseInt(getComputedStyle(document.body).marginTop, 10); })()`,
+      );
+      assert(n >= 250, 'cssom constructed rule count');
+    },
+  },
+  {
+    name: 'hotpath.mirror.replace2k',
+    group: 'hotpath',
+    what: 'Populate 2000 rows, sync layout, then clear via innerHTML and sync layout',
+    iterations: 20,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/simple`);
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => { const ul = document.createElement('ul'); ul.id = 'mirror-list'; document.body.appendChild(ul); return 1; })()`,
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const h = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => { const ul = document.getElementById('mirror-list'); const f = document.createDocumentFragment(); for (let k = 0; k < 2000; k++) { const li = document.createElement('li'); li.textContent = 'row ' + k; f.appendChild(li); } ul.appendChild(f); const h1 = ul.getBoundingClientRect().height; ul.innerHTML = ''; const h2 = ul.getBoundingClientRect().height; return h1 + h2; })()`,
+      );
+      assert(h > 0, 'mirror replace height');
+    },
+  },
+  {
+    name: 'hotpath.mutation.remove2k',
+    group: 'hotpath',
+    what: 'MutationObserver subtree childList while clearing 2000 elements',
+    iterations: 30,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/simple`);
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => { window.__mutBox = document.createElement('div'); document.body.appendChild(__mutBox); window.__mutCount = 0; window.__mo = new MutationObserver((recs) => { __mutCount += recs.length; }); __mo.observe(__mutBox, { childList: true, subtree: true }); return 1; })()`,
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const n = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(async () => { window.__mutCount = 0; const f = document.createDocumentFragment(); for (let k = 0; k < 2000; k++) { const d = document.createElement('div'); d.textContent = '' + k; f.appendChild(d); } window.__mutBox.appendChild(f); await Promise.resolve(); window.__mutBox.innerHTML = ''; await Promise.resolve(); return window.__mutCount; })()`,
+        { awaitPromise: true },
+      );
+      assert(n >= 1, 'mutation records');
+    },
+  },
+  {
+    name: 'hotpath.resizeObserver.500',
+    group: 'hotpath',
+    what: 'ResizeObserver gather/deliver across 500 resized children',
+    iterations: 25,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/simple`);
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(async () => { const st = document.createElement('div'); st.id = 'ro-stage'; st.style.width = '400px'; document.body.appendChild(st); window.__roHits = 0; window.__roResolve = null; const ro = new ResizeObserver((entries) => { window.__roHits += entries.length; if (window.__roHits >= 500 && window.__roResolve) { const done = window.__roResolve; window.__roResolve = null; done(window.__roHits); } }); const p = new Promise(r => { window.__roResolve = r; }); for (let k = 0; k < 500; k++) { const d = document.createElement('div'); d.style.height = '10px'; st.appendChild(d); ro.observe(d); } window.__ro = ro; return await p; })()`,
+        { awaitPromise: true },
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const hits = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(async () => { window.__roHits = 0; const p = new Promise(r => { window.__roResolve = r; }); document.getElementById('ro-stage').style.width = '${wrap(i, 2) === 0 ? 320 : 480}px'; return await p; })()`,
+        { awaitPromise: true },
+      );
+      assert(hits >= 500, 'resizeObserver 500 entries');
+    },
+  },
+  {
+    name: 'hotpath.qsa.id.2k',
+    group: 'hotpath',
+    what: '200 document.querySelectorAll(#id) lookups across a 2000-row document',
+    iterations: 50,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=2000`);
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const total = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => { let sum = 0; for (let k = 0; k < 200; k++) sum += document.querySelectorAll('#i' + ((k * 17 + ${wrap(i, 2000)}) % 2000)).length; return sum; })()`,
+      );
+      assert(total === 200, 'qsa id count');
+    },
+  },
+  {
+    name: 'hotpath.matches.2k',
+    group: 'hotpath',
+    what: 'Element.matches() called 2000 times with a compound class selector',
+    iterations: 50,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=2000`);
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => { window.__els = Array.from({ length: 2000 }, (_, k) => { const el = document.getElementById('i' + k); if (el) el.className = 'row item'; return el; }).filter(Boolean); return window.__els.length; })()`,
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const n = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => { let c = 0; const els = window.__els; for (let k = 0; k < els.length; k++) if (els[k].matches('div.row.item')) c++; return c; })()`,
+      );
+      assert(n === 2000, 'matches count');
+    },
+  },
+  {
+    name: 'hotpath.elementFromPoint.2k',
+    group: 'hotpath',
+    what: '200 document.elementFromPoint(x, y) calls on a 2000-row document',
+    iterations: 30,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=2000`);
+      await evaluate(env.cdp, page.sessionId, `document.getElementById('i0').getBoundingClientRect().height`);
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const hits = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => { let c = 0; for (let k = 0; k < 200; k++) { if (document.elementFromPoint(20 + (k & 3), 20 + (k % 100))) c++; } return c; })()`,
+      );
+      assert(hits === 200, 'elementFromPoint hits');
+    },
+  },
+  {
+    name: 'hotpath.liveRange.insert2k',
+    group: 'hotpath',
+    what: '2000 insertBefore + back-to-front removeChild while an unrelated Range is alive',
+    iterations: 20,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/simple`);
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => { const p = document.createElement('p'); p.textContent = 'range-anchor'; document.body.appendChild(p); const ul = document.createElement('ul'); ul.id = 'range-list'; const s = document.createElement('li'); s.id = 'range-sentinel'; ul.appendChild(s); document.body.appendChild(ul); const r = document.createRange(); r.setStart(p.firstChild, 0); r.setEnd(p.firstChild, 5); window.__liveRange = r; return 1; })()`,
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const n = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => { const ul = document.getElementById('range-list'); const sentinel = document.getElementById('range-sentinel'); for (let k = 0; k < 2000; k++) { const li = document.createElement('li'); li.textContent = '' + k; ul.insertBefore(li, sentinel); } let removed = 0; while (sentinel.previousSibling) { ul.removeChild(sentinel.previousSibling); removed++; } return removed; })()`,
+      );
+      assert(n === 2000, 'liveRange removed count');
+    },
+  },
+  {
+    name: 'hotpath.table.rects500',
+    group: 'hotpath',
+    what: 'tbody + 500 tr getBoundingClientRect() calls after relayout',
+    iterations: 20,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/simple`);
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => { const t = document.createElement('table'); t.id = 'tbl'; const tb = document.createElement('tbody'); tb.id = 'tb'; for (let k = 0; k < 500; k++) { const tr = document.createElement('tr'); const td = document.createElement('td'); td.textContent = 'r' + k; tr.appendChild(td); tb.appendChild(tr); } t.appendChild(tb); document.body.appendChild(t); window.__rows = Array.from(tb.children); return tb.getBoundingClientRect().height; })()`,
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const h = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => { const t = document.getElementById('tbl'); t.style.paddingLeft = '${wrap(i, 2) === 0 ? '1px' : '2px'}'; const tb = document.getElementById('tb'); let sum = tb.getBoundingClientRect().height; const rows = window.__rows; for (let k = 0; k < rows.length; k++) sum += rows[k].getBoundingClientRect().height; return sum; })()`,
+      );
+      assert(h > 0, 'table rect sum');
+    },
+  },
+  {
+    name: 'hotpath.storage.500',
+    group: 'hotpath',
+    what: '500 localStorage setItem + 500 getItem + 500 removeItem calls',
+    iterations: 40,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/simple`);
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const hit = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => { for (let k = 0; k < 500; k++) localStorage.setItem('k' + k, 'v' + k); let hit = 0; for (let k = 0; k < 500; k++) if (localStorage.getItem('k' + k)) hit++; for (let k = 0; k < 500; k++) localStorage.removeItem('k' + k); return hit; })()`,
+      );
+      assert(hit === 500, 'storage hit count');
+    },
+  },
+  {
+    name: 'hotpath.raf.500',
+    group: 'hotpath',
+    what: 'Queue and dispatch 500 requestAnimationFrame callbacks in one frame',
+    iterations: 25,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/simple`);
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const n = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(async () => { let count = 0; await new Promise((resolve) => { for (let k = 0; k < 500; k++) requestAnimationFrame(() => { if (++count === 500) resolve(); }); }); return count; })()`,
+        { awaitPromise: true },
+      );
+      assert(n === 500, 'raf 500 callbacks');
+    },
+  },
+  {
+    name: 'hotpath.url.searchParams500',
+    group: 'hotpath',
+    what: 'Append 500 query params to URL.searchParams then read url.href',
+    iterations: 50,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/simple`);
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const len = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => { const u = new URL('https://example.com/path'); for (let k = 0; k < 500; k++) u.searchParams.append('k' + k, 'v' + k); return u.href.length; })()`,
+      );
+      assert(len > 1000, 'url href length');
+    },
+  },
+  {
+    name: 'hotpath.io.observe500',
+    group: 'hotpath',
+    what: 'IntersectionObserver observe and unobserve 500 elements',
+    iterations: 40,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=1000`);
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => { window.__ioEls = Array.from({ length: 500 }, (_, k) => document.getElementById('i' + k)).filter(Boolean); return window.__ioEls.length; })()`,
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const n = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => { const io = new IntersectionObserver(() => {}); const els = window.__ioEls; for (let k = 0; k < els.length; k++) io.observe(els[k]); for (let k = 0; k < els.length; k++) io.unobserve(els[k]); io.disconnect(); return els.length; })()`,
+      );
+      assert(n === 500, 'io observe count');
+    },
+  },
+  {
+    name: 'hotpath.serialize.2k',
+    group: 'hotpath',
+    what: 'Serialize 2000-row container via innerHTML',
+    iterations: 50,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=2000`);
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const len = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `document.getElementById('list').innerHTML.length`,
+      );
+      assert(len > 50000, 'serialize innerHTML length');
+    },
+  },
+  {
+    name: 'hotpath.cloneNode.2k',
+    group: 'hotpath',
+    what: 'Deep cloneNode(true) on a 2000-row container',
+    iterations: 40,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=2000`);
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const c = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `document.getElementById('list').cloneNode(true).childElementCount`,
+      );
+      assert(c === 2000, 'cloneNode childElementCount');
+    },
+  },
+  {
+    name: 'hotpath.images.mutateWithImgs',
+    group: 'hotpath',
+    what: 'Mutate text and read layout on a 2000-row document containing loaded <img> elements',
+    iterations: 30,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=2000`);
+      const loaded = await evaluate(
+        env.cdp,
+        page.sessionId,
+        `new Promise((resolve) => {
+          const img = document.createElement('img');
+          img.width = 16;
+          img.height = 16;
+          img.onload = () => resolve(true);
+          img.onerror = () => resolve(false);
+          img.src = '${env.site}/pixel.png';
+          document.body.prepend(img);
+        })`,
+        { awaitPromise: true },
+      );
+      assert(loaded === true, 'pixel.png loaded');
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const k = wrap(i, 2000);
+      const h = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => {
+          const el = document.getElementById('i${k}');
+          el.firstChild.data = 'v' + (${i});
+          return document.getElementById('list').getBoundingClientRect().height;
+        })()`,
+      );
+      assert(h > 0, 'list height with image');
+    },
+  },
+  {
+    name: 'hotpath.mutationObserver.observe500',
+    group: 'hotpath',
+    what: 'Register and disconnect 500 MutationObservers on the same DOM element',
+    iterations: 30,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=100`);
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const n = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => {
+          const el = document.getElementById('list');
+          const obs = new Array(500);
+          for (let k = 0; k < 500; k++) {
+            const m = new MutationObserver(() => {});
+            m.observe(el, { childList: true });
+            obs[k] = m;
+          }
+          for (let k = 0; k < 500; k++) obs[k].disconnect();
+          return obs.length;
+        })()`,
+      );
+      assert(n === 500, 'mutationObserver count');
+    },
+  },
+  {
+    name: 'hotpath.mirror.removeHalf2k',
+    group: 'hotpath',
+    what: 'Remove and re-append 1000 children out of 2000 in a laid-out container',
+    iterations: 20,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=2000`);
+      const count = await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => {
+          const list = document.getElementById('list');
+          window.__half = Array.from(list.children).slice(1000);
+          return list.getBoundingClientRect().height > 0 ? window.__half.length : 0;
+        })()`,
+      );
+      assert(count === 1000, 'half items');
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const count = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => {
+          const list = document.getElementById('list');
+          for (const el of window.__half) el.remove();
+          const h1 = list.getBoundingClientRect().height;
+          list.append(...window.__half);
+          const h2 = list.getBoundingClientRect().height;
+          return h2 > h1 ? list.childElementCount : 0;
+        })()`,
+      );
+      assert(count === 2000, 'removeHalf2k count');
+    },
+  },
+  {
+    name: 'hotpath.hover.idleTasks',
+    group: 'hotpath',
+    what: '25 requestAnimationFrame frames while stationary pointer hovers over 2000-row document',
+    iterations: 12,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=2000`);
+      const pt = await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => { const r = document.getElementById('i0').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`,
+      );
+      await env.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y }, page.sessionId);
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const frames = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `new Promise((resolve) => {
+          let n = 0;
+          const step = () => (++n < 25 ? requestAnimationFrame(step) : resolve(n));
+          requestAnimationFrame(step);
+        })`,
+        { awaitPromise: true },
+      );
+      assert(frames === 25, 'hover idle rAF count');
+    },
+  },
+  {
+    name: 'hotpath.form.props500',
+    group: 'hotpath',
+    what: 'Access 500 builtin and missing named properties on an HTMLFormElement in a 2000-row document',
+    iterations: 30,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=2000`);
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => {
+          const f = document.createElement('form');
+          f.id = 'perfForm';
+          for (let k = 0; k < 20; k++) {
+            const inp = document.createElement('input');
+            inp.name = 'field' + k;
+            f.appendChild(inp);
+          }
+          document.body.prepend(f);
+          return f.elements.length;
+        })()`,
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const count = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => {
+          const f = document.getElementById('perfForm');
+          let ok = 0;
+          for (let k = 0; k < 250; k++) {
+            if (f.method !== undefined && f.field0) ok++;
+            if (f.missingProp === undefined) ok++;
+          }
+          return ok;
+        })()`,
+      );
+      assert(count === 500, 'form props count');
+    },
+  },
+  {
+    name: 'hotpath.mutationObserver.attrMutate2k',
+    group: 'hotpath',
+    what: 'Perform 2000 setAttribute mutations while 50 elements are observed by MutationObservers',
+    iterations: 20,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=100`);
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => {
+          window.__moTargets = Array.from({ length: 50 }, (_, k) => document.getElementById('i' + k));
+          window.__mo = new MutationObserver(() => {});
+          for (const el of window.__moTargets) window.__mo.observe(el, { attributes: true, attributeFilter: ['data-watch'] });
+          return window.__moTargets.length;
+        })()`,
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const count = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => {
+          const els = window.__moTargets;
+          for (let k = 0; k < 2000; k++) els[k % 50].setAttribute('data-other', String(${i} + k));
+          window.__mo.takeRecords();
+          return 2000;
+        })()`,
+      );
+      assert(count === 2000, 'mo attrMutate2k count');
+    },
+  },
+  {
+    name: 'hotpath.resizeObserver.observe500',
+    group: 'hotpath',
+    what: 'Observe and unobserve 500 elements on a single ResizeObserver',
+    iterations: 30,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=1000`);
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => { window.__roEls = Array.from({ length: 500 }, (_, k) => document.getElementById('i' + k)).filter(Boolean); return window.__roEls.length; })()`,
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const n = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => {
+          const ro = new ResizeObserver(() => {});
+          const els = window.__roEls;
+          for (let k = 0; k < els.length; k++) ro.observe(els[k]);
+          for (let k = 0; k < els.length; k++) ro.unobserve(els[k]);
+          ro.disconnect();
+          return els.length;
+        })()`,
+      );
+      assert(n === 500, 'ro observe count');
+    },
+  },
+  {
+    name: 'hotpath.table.build500',
+    group: 'hotpath',
+    what: 'Build 500 table rows/cells with insertRow/insertCell and read rowIndex/cellIndex',
+    iterations: 20,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, 'about:blank');
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `document.body.innerHTML = '<table id="tbl"><tbody id="tb"></tbody></table>'`,
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const sum = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => {
+          const tb = document.getElementById('tb');
+          tb.textContent = '';
+          for (let r = 0; r < 500; r++) {
+            const row = tb.insertRow();
+            row.insertCell();
+          }
+          let idxSum = 0;
+          const rows = tb.rows;
+          for (let r = 0; r < 500; r++) {
+            const row = rows[r];
+            idxSum += row.rowIndex + row.cells[0].cellIndex;
+          }
+          return idxSum;
+        })()`,
+      );
+      assert(sum === (500 * 499) / 2, 'table build500 index sum');
+    },
+  },
+  {
+    name: 'hotpath.formData.500',
+    group: 'hotpath',
+    what: 'Perform 500 set, has, get, and delete operations on FormData',
+    iterations: 30,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, 'about:blank');
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const ok = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => {
+          const fd = new FormData();
+          for (let k = 0; k < 500; k++) fd.set('k' + k, 'v' + k);
+          let hits = 0;
+          for (let k = 0; k < 500; k++) if (fd.has('k' + k) && fd.get('k' + k) === 'v' + k) hits++;
+          for (let k = 0; k < 500; k++) fd.delete('k' + k);
+          return hits;
+        })()`,
+      );
+      assert(ok === 500, 'formData 500 hits');
+    },
+  },
+  {
+    name: 'hotpath.events.listeners500',
+    group: 'hotpath',
+    what: 'Add 500 listeners on document.body, dispatch 50 events, and remove all 500 listeners',
+    iterations: 30,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, 'about:blank');
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const ok = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => {
+          const b = document.body;
+          const fns = new Array(500);
+          let calls = 0;
+          for (let k = 0; k < 500; k++) {
+            const fn = () => { calls++; };
+            fns[k] = fn;
+            b.addEventListener('click', fn);
+          }
+          const ev = new Event('click');
+          for (let d = 0; d < 20; d++) b.dispatchEvent(ev);
+          for (let k = 0; k < 500; k++) b.removeEventListener('click', fns[k]);
+          return calls;
+        })()`,
+      );
+      assert(ok === 10000, 'events listeners500 calls');
+    },
+  },
+  {
+    name: 'hotpath.radio.group500',
+    group: 'hotpath',
+    what: 'Insert 200 checked radios in a 2000-row document and query :indeterminate',
+    iterations: 20,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=2000`);
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const n = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => {
+          const wrap = document.createElement('div');
+          wrap.id = 'rg';
+          for (let k = 0; k < 200; k++) {
+            const r = document.createElement('input');
+            r.type = 'radio';
+            r.name = 'grp';
+            r.checked = true;
+            wrap.appendChild(r);
+          }
+          document.body.prepend(wrap);
+          wrap.lastElementChild.checked = false;
+          const count = document.querySelectorAll('#rg input:indeterminate').length;
+          wrap.remove();
+          return count;
+        })()`,
+      );
+      assert(n === 200, 'radio group500 indeterminate count');
+    },
+  },
+  {
+    name: 'hotpath.select.options500',
+    group: 'hotpath',
+    what: 'Read length, item[i], .selected, and .index across 500 <option>s on a <select>',
+    iterations: 30,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, 'about:blank');
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => {
+          const sel = document.createElement('select');
+          sel.id = 'sel';
+          for (let k = 0; k < 500; k++) {
+            const o = document.createElement('option');
+            o.value = String(k);
+            o.textContent = 'Opt ' + k;
+            sel.appendChild(o);
+          }
+          document.body.appendChild(sel);
+          return sel.length;
+        })()`,
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const sum = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => {
+          const sel = document.getElementById('sel');
+          let idxSum = 0;
+          let selCount = 0;
+          for (let k = 0; k < sel.length; k++) {
+            const o = sel[k];
+            if (o.selected) selCount++;
+            idxSum += o.index;
+          }
+          return selCount === 1 && sel.options.length === 500 ? idxSum : -1;
+        })()`,
+      );
+      assert(sum === (500 * 499) / 2, 'select options500 index sum');
+    },
+  },
+  {
+    name: 'hotpath.form.elementsNamed500',
+    group: 'hotpath',
+    what: 'Look up 500 named inputs on form.elements[name]',
+    iterations: 30,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, 'about:blank');
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => {
+          const f = document.createElement('form');
+          f.id = 'frm';
+          for (let k = 0; k < 500; k++) {
+            const inp = document.createElement('input');
+            inp.name = 'f' + k;
+            f.appendChild(inp);
+          }
+          document.body.appendChild(f);
+          return f.elements.length;
+        })()`,
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const ok = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => {
+          const els = document.getElementById('frm').elements;
+          let hits = 0;
+          for (let k = 0; k < 500; k++) {
+            if (els['f' + k]) hits++;
+          }
+          return hits;
+        })()`,
+      );
+      assert(ok === 500, 'form elementsNamed500 hits');
+    },
+  },
+  {
+    name: 'hotpath.headers.append500',
+    group: 'hotpath',
+    what: 'Append 500 values to the same Headers key',
+    iterations: 40,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, 'about:blank');
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const len = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => {
+          const h = new Headers();
+          for (let k = 0; k < 500; k++) h.append('x-test', 'v' + k);
+          return h.get('x-test').length;
+        })()`,
+      );
+      assert(len > 2000, 'headers append500 length');
+    },
+  },
+  {
     name: 'ax.partialTree.2k',
     group: 'accessibility',
     what: 'Accessibility.getPartialAXTree with relatives on an element in a 2000-row document',

@@ -30,6 +30,8 @@ pub(crate) struct WindowNames {
     built: usize,
     /// Answers since the last change of any element's id, name or position.
     exact: FxHashMap<String, Vec<u32>>,
+    /// Full name -> slots index lazily built once at a DOM version after >= 2 lookups.
+    all_exact: Option<FxHashMap<String, Vec<u32>>>,
 }
 
 /// What `Dom::window_name_may_exist` takes: FNV-1a over a name's UTF-16 code
@@ -163,8 +165,40 @@ impl Dom {
         }
         let mut all = self.window_names.borrow_mut();
         let names = self.current_window_names(&mut all, r);
+        if !names.hashes.contains(&window_name_hash(name.encode_utf16())) {
+            return Ok(Vec::new());
+        }
+        if let Some(map) = &names.all_exact {
+            return Ok(map.get(name).map_or_else(Vec::new, |v| v.iter().map(|&i| self.id_of(i)).collect()));
+        }
         if let Some(found) = names.exact.get(name) {
             return Ok(found.iter().map(|&i| self.id_of(i)).collect());
+        }
+        if names.exact.len() >= 2 {
+            let mut map: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+            let mut cur = self.n(r).first_child;
+            while cur != NIL {
+                if let Some(e) = self.n(cur).element() {
+                    let id = e.id().filter(|v| !v.is_empty());
+                    let nm = if named_by_name(e) {
+                        e.attr_local(&markup5ever::local_name!("name")).filter(|v| !v.is_empty())
+                    } else {
+                        None
+                    };
+                    if let Some(k) = id {
+                        map.entry(k.to_owned()).or_default().push(cur);
+                    }
+                    if let Some(k) = nm {
+                        if Some(k) != id {
+                            map.entry(k.to_owned()).or_default().push(cur);
+                        }
+                    }
+                }
+                cur = self.following_in(cur, r);
+            }
+            let ids = map.get(name).map_or_else(Vec::new, |v| v.iter().map(|&i| self.id_of(i)).collect());
+            names.all_exact = Some(map);
+            return Ok(ids);
         }
         let mut found = Vec::new();
         let mut cur = self.n(r).first_child;
@@ -209,7 +243,7 @@ impl Dom {
             cur = self.following_in(cur, r);
         }
         let built = hashes.len();
-        WindowNames { gen, version: self.version(), walked, hashes, built, exact: FxHashMap::default() }
+        WindowNames { gen, version: self.version(), walked, hashes, built, exact: FxHashMap::default(), all_exact: None }
     }
 
     fn element_has_window_name(&self, node: u32) -> bool {
@@ -261,6 +295,7 @@ impl Dom {
                         continue;
                     }
                     names.exact.clear();
+                    names.all_exact = None;
                     (node, false)
                 }
                 Change::Removed(_, node, _) => {
@@ -269,6 +304,7 @@ impl Dom {
                         || self.element_has_window_name(node)
                     {
                         names.exact.clear();
+                        names.all_exact = None;
                     }
                     continue;
                 }
@@ -276,6 +312,7 @@ impl Dom {
             };
             if !self.slot_live(node) {
                 names.exact.clear();
+                names.all_exact = None;
                 continue;
             }
             let mut cur = node;
@@ -290,6 +327,7 @@ impl Dom {
             }
             if any_named {
                 names.exact.clear();
+                names.all_exact = None;
             }
         }
         if names.hashes.len() > 2 * names.built + 1024 {

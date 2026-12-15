@@ -63,16 +63,20 @@ pub const TIMER_HORIZON: Duration = Duration::from_millis(50);
 /// still counts.
 const LOOP_DEPTH: u32 = 2;
 
+struct RafEntry {
+    cb: Persistent,
+    depth: u32,
+    attribution: u64,
+    initiator_url: Option<String>,
+    callback_loc: Option<pyro_webapi::perf::script::CallbackLocation>,
+}
+
 #[derive(Default)]
 struct AnimationFrame {
-    /// Handle, callback, and how many frame callbacks it was requested
-    /// from in a chain (0: from outside a frame).
-    callbacks: Vec<(u32, Persistent, u32)>,
-    /// The `pyro_runtime::ambient` attribution (Soft Navigations' user interaction) each callback
-    /// was requested under: only those requested under one have an entry.
-    attribution: Vec<(u32, u64)>,
-    initiator_urls: Vec<(u32, String)>,
-    callback_locs: Vec<(u32, pyro_webapi::perf::script::CallbackLocation)>,
+    /// Queued animation frame callbacks keyed by handle.
+    callbacks: rustc_hash::FxHashMap<u32, RafEntry>,
+    /// FIFO registration order of handles.
+    order: Vec<u32>,
     native_callbacks: Vec<Rc<Cell<bool>>>,
     timer: Option<TimerId>,
     /// With an eager frame (an idle timer, run when nothing else is ready): the frame interval's
@@ -223,7 +227,7 @@ impl WindowData {
         let horizon = now + TIMER_HORIZON;
         let timers = self.timers.borrow().values().filter(|t| t.due.is_some_and(|d| d <= horizon)).count();
         let animation = self.animation.borrow();
-        let frames = animation.callbacks.iter().filter(|(_, _, depth)| *depth < LOOP_DEPTH).count()
+        let frames = animation.callbacks.values().filter(|entry| entry.depth < LOOP_DEPTH).count()
             + animation.native_callbacks.len();
         (timers, frames)
     }
@@ -1119,17 +1123,11 @@ fn request_animation_frame<'s>(s: &Scope<'s>, w: &WindowData, cb: Persistent) ->
     w.next_frame_handle.set(handle.wrapping_add(1).max(1));
     let mut frame = w.animation.borrow_mut();
     let depth = frame.running.map_or(0, |d| d.saturating_add(1));
-    frame.callbacks.push((handle, cb, depth));
     let attribution = pyro_runtime::ambient();
-    if attribution != 0 {
-        frame.attribution.push((handle, attribution));
-    }
-    if let Some(initiator_url) = pyro_webapi::resource_timing::current_initiator_url(Some(s)) {
-        frame.initiator_urls.push((handle, initiator_url));
-    }
-    if let Some(callback_loc) = pyro_webapi::perf::script::capture_callback_location(&w.target.page, s) {
-        frame.callback_locs.push((handle, callback_loc));
-    }
+    let initiator_url = pyro_webapi::resource_timing::current_initiator_url(Some(s));
+    let callback_loc = pyro_webapi::perf::script::capture_callback_location(&w.target.page, s);
+    frame.callbacks.insert(handle, RafEntry { cb, depth, attribution, initiator_url, callback_loc });
+    frame.order.push(handle);
     schedule_animation_frame(s, w, &mut frame);
     Ok(s.number(handle as f64))
 }
@@ -1535,7 +1533,7 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     // so a parent callback requesting a frame on a child schedules for the *next* rendering update.
     let (root_handles, root_native): (Vec<u32>, _) = {
         let mut frame = w.animation.borrow_mut();
-        (frame.callbacks.iter().map(|(h, _, _)| *h).collect(), std::mem::take(&mut frame.native_callbacks))
+        (std::mem::take(&mut frame.order), std::mem::take(&mut frame.native_callbacks))
     };
     let mut child_queues: Vec<(Realm, Vec<u32>, Vec<Rc<Cell<bool>>>)> = Vec::new();
     for (_, _, realm) in &tree_realms {
@@ -1544,7 +1542,7 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
                 if let Some(cw) = cs.global_data::<Window>() {
                     clear_frame_timers(cw);
                     let mut cf = cw.animation.borrow_mut();
-                    let hs: Vec<u32> = cf.callbacks.iter().map(|(h, _, _)| *h).collect();
+                    let hs = std::mem::take(&mut cf.order);
                     let nat = std::mem::take(&mut cf.native_callbacks);
                     if !hs.is_empty() || !nat.is_empty() {
                         child_queues.push((realm.clone(), hs, nat));
@@ -1557,31 +1555,30 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
         let now = win_scope.number(now_ms);
         let mut suppressed = false;
         let outer_attribution = pyro_runtime::ambient();
-        for handle in handles {
+        for (idx, &handle) in handles.iter().enumerate() {
             // A callback that began a view transition's rendering suppression (the update callback runs
             // after its old state was captured, at the start of this frame's callbacks): the callbacks
             // after it stay queued for the first frame after the suppression.
             if win_data.target.page.view_transition_suppressed() {
+                let mut frame = win_data.animation.borrow_mut();
+                let mut rest = handles[idx..].to_vec();
+                rest.extend(frame.order.drain(..));
+                frame.order = rest;
                 suppressed = true;
                 break;
             }
             // A callback may cancel a later one of the same frame.
-            let (cb, attribution, initiator_url, callback_loc) = {
+            let Some(entry) = ({
                 let mut frame = win_data.animation.borrow_mut();
-                let Some(i) = frame.callbacks.iter().position(|(h, _, _)| *h == handle) else { continue };
-                let (_, cb, depth) = frame.callbacks.remove(i);
-                frame.running = Some(depth);
-                let at = frame.attribution.iter().position(|(h, _)| *h == handle);
-                let attribution = match at {
-                    Some(at) => frame.attribution.swap_remove(at).1,
-                    None => 0,
-                };
-                let init_at = frame.initiator_urls.iter().position(|(h, _)| *h == handle);
-                let initiator_url = init_at.map(|pos| frame.initiator_urls.swap_remove(pos).1);
-                let loc_at = frame.callback_locs.iter().position(|(h, _)| *h == handle);
-                let callback_loc = loc_at.map(|pos| frame.callback_locs.swap_remove(pos).1);
-                (cb, attribution, initiator_url, callback_loc)
+                let entry = frame.callbacks.remove(&handle);
+                if let Some(ref e) = entry {
+                    frame.running = Some(e.depth);
+                }
+                entry
+            }) else {
+                continue;
             };
+            let RafEntry { cb, attribution, initiator_url, callback_loc, .. } = entry;
             let Some(f) = cb.get(win_scope).as_object() else { continue };
             // The callback (and the microtasks its return runs) descends from what requested it.
             pyro_runtime::set_ambient(attribution);
@@ -1799,15 +1796,13 @@ fn cancel_animation_frame<'s>(s: &Scope<'s>, w: &WindowData, a: Args<'s>) -> JsR
     if n.is_finite() && n >= 1.0 && n <= u32::MAX as f64 {
         let handle = n as u32;
         let mut frame = w.animation.borrow_mut();
-        if let Some(i) = frame.callbacks.iter().position(|(h, _, _)| *h == handle) {
-            frame.callbacks.remove(i);
-            frame.attribution.retain(|(h, _)| *h != handle);
-            frame.initiator_urls.retain(|(h, _)| *h != handle);
-            frame.callback_locs.retain(|(h, _)| *h != handle);
-            if frame.callbacks.is_empty() && frame.native_callbacks.is_empty() {
-                for id in [frame.timer.take(), frame.backup.take()].into_iter().flatten() {
-                    w.sched.clear_timer(id);
-                }
+        if frame.callbacks.remove(&handle).is_some()
+            && frame.callbacks.is_empty()
+            && frame.native_callbacks.is_empty()
+        {
+            frame.order.clear();
+            for id in [frame.timer.take(), frame.backup.take()].into_iter().flatten() {
+                w.sched.clear_timer(id);
             }
         }
     }
@@ -1866,7 +1861,7 @@ pub(crate) fn cancel_timers(realm: &Realm) {
         w.paused_timers.borrow_mut().clear();
         let mut frame = w.animation.borrow_mut();
         frame.callbacks.clear();
-        frame.attribution.clear();
+        frame.order.clear();
         for ready in frame.native_callbacks.drain(..) {
             ready.set(true);
         }
