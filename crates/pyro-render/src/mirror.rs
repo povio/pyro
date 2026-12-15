@@ -157,6 +157,40 @@ pub(crate) struct Mirror {
     /// Cached tree-order lists of `(generation, nodes_len, interest_button_owners, outside_list_markers)`
     /// so `elementFromPoint` skips full-DOM DFS when unused.
     pub(crate) hit_special_nodes: std::cell::RefCell<Option<(u64, usize, Vec<NodeId>, Vec<NodeId>)>>,
+    /// Detached Blitz subtrees kept parked across `apply_delta` calls so temporary remove/re-append
+    /// preserves Stylo computed values, Taffy caches, and Parley inline layouts.
+    parked: std::collections::VecDeque<(NodeId, usize)>,
+    parked_count: usize,
+}
+
+const PARK_CAP: usize = 8192;
+
+fn parkable_subtree(doc: &BaseDocument, root: NodeId) -> (usize, bool) {
+    let mut stack = vec![root];
+    let mut count = 0usize;
+    let mut parkable = true;
+    while let Some(id) = stack.pop() {
+        count += 1;
+        if count > PARK_CAP {
+            parkable = false;
+            break;
+        }
+        let Some(node) = doc.get_node(id) else {
+            parkable = false;
+            break;
+        };
+        if let Some(el) = node.element_data() {
+            if matches!(
+                el.name.local.as_ref(),
+                "iframe" | "frame" | "style" | "link" | "object" | "embed" | "canvas" | "video" | "audio" | "svg"
+            ) {
+                parkable = false;
+                break;
+            }
+        }
+        stack.extend(node.children.iter().copied());
+    }
+    (count, parkable)
 }
 
 impl Mirror {
@@ -423,6 +457,8 @@ impl Mirror {
             has_system_fonts: true,
             interest_popover_anchors: Vec::new(),
             hit_special_nodes: std::cell::RefCell::new(None),
+            parked: std::collections::VecDeque::new(),
+            parked_count: 0,
         };
         mirror.debug_check_keys();
         Ok(mirror)
@@ -570,6 +606,8 @@ impl Mirror {
             has_system_fonts: true,
             interest_popover_anchors: Vec::new(),
             hit_special_nodes: std::cell::RefCell::new(None),
+            parked: std::collections::VecDeque::new(),
+            parked_count: 0,
         };
         mirror.debug_check_keys();
         Ok(mirror)
@@ -769,7 +807,7 @@ impl Mirror {
     #[inline]
     pub(crate) fn node(&self, key: u64) -> Option<NodeId> {
         if let Some(id) = lookup_node(&self.dom_slots, &self.extra_nodes, key) {
-            return Some(id);
+            return self.doc.get_node(id).is_some_and(|n| n.flags.is_in_document()).then_some(id);
         }
         if (key >> 54) == 0 {
             return None;
@@ -921,6 +959,22 @@ impl Mirror {
         }
     }
 
+    fn evict_all_parked(&mut self) {
+        if self.parked.is_empty() {
+            return;
+        }
+        let Mirror { doc, keys, dom_slots, extra_nodes, parked, parked_count, .. } = self;
+        *parked_count = 0;
+        let mut m = doc.mutate();
+        while let Some((old_id, _)) = parked.pop_front() {
+            if m.doc.get_node(old_id).is_some_and(|n| n.parent.is_none() && !n.flags.is_in_document()) {
+                m.remove_and_drop_node_with(old_id, &mut |dropped_id| {
+                    set_key(keys, dom_slots, extra_nodes, dropped_id, None);
+                });
+            }
+        }
+    }
+
     /// Applies `tree` (the page now) and `sheets` (linked sheet texts by
     /// URL). Returns the number of mutations, or why the document must be
     /// built anew instead.
@@ -933,6 +987,7 @@ impl Mirror {
         {
             return Ok(0);
         }
+        self.evict_all_parked();
         let new = &tree.nodes;
         let Mirror { doc, keys, dom_slots, extra_nodes, top: old_top, scratch, .. } = self;
 
@@ -1170,13 +1225,14 @@ impl Mirror {
             match *change {
                 FastDomChange::Text { key, .. } => {
                     let id = lookup_node(&self.dom_slots, &self.extra_nodes, key).ok_or(Rebuild::Changes)?;
-                    if !self.doc.get_node(id).is_some_and(|n| n.text_data().is_some()) {
+                    if !self.doc.get_node(id).is_some_and(|n| n.flags.is_in_document() && n.text_data().is_some()) {
                         return Err(Rebuild::Changes);
                     }
                 }
                 FastDomChange::PlainElementAttrs { key, attrs, .. } => {
                     let id = lookup_node(&self.dom_slots, &self.extra_nodes, key).ok_or(Rebuild::Changes)?;
-                    let el = self.doc.get_node(id).and_then(|n| n.element_data()).ok_or(Rebuild::Changes)?;
+                    let node = self.doc.get_node(id).filter(|n| n.flags.is_in_document()).ok_or(Rebuild::Changes)?;
+                    let el = node.element_data().ok_or(Rebuild::Changes)?;
                     if !el.attrs.reserved_slice().is_empty() {
                         return Err(Rebuild::Changes);
                     }
@@ -1193,14 +1249,14 @@ impl Mirror {
                     if !self
                         .doc
                         .get_node(old_text_id)
-                        .is_some_and(|n| n.text_data().is_some() && n.parent == Some(parent_id))
+                        .is_some_and(|n| n.flags.is_in_document() && n.text_data().is_some() && n.parent == Some(parent_id))
                     {
                         return Err(Rebuild::Changes);
                     }
                     if !self
                         .doc
                         .get_node(parent_id)
-                        .is_some_and(|p| p.children.len() == 1 && p.children[0] == old_text_id)
+                        .is_some_and(|p| p.flags.is_in_document() && p.children.len() == 1 && p.children[0] == old_text_id)
                     {
                         return Err(Rebuild::Changes);
                     }
@@ -1282,12 +1338,19 @@ impl Mirror {
             match op {
                 DeltaOp::Node { key, kind } => {
                     let id = lookup_node(&self.dom_slots, &self.extra_nodes, *key).ok_or(Rebuild::Changes)?;
-                    if !same_kind(&self.doc, id, kind) || self.needs_replacing(id, kind) {
+                    if !self.doc.get_node(id).is_some_and(|n| n.flags.is_in_document())
+                        || !same_kind(&self.doc, id, kind)
+                        || self.needs_replacing(id, kind)
+                    {
                         return Err(Rebuild::Changes);
                     }
                 }
                 DeltaOp::Children { parent, nodes, kids } => {
-                    if parent.is_some_and(|p| lookup_node(&self.dom_slots, &self.extra_nodes, p).is_none()) {
+                    if parent.is_some_and(|p| {
+                        lookup_node(&self.dom_slots, &self.extra_nodes, p)
+                            .and_then(|id| self.doc.get_node(id))
+                            .is_none_or(|n| !n.flags.is_in_document())
+                    }) {
                         return Err(Rebuild::Changes);
                     }
                     // Every kid is a node already mirrored or created by
@@ -1314,7 +1377,7 @@ impl Mirror {
             }
         }
         let mut mutations = 0u32;
-        let Mirror { doc, keys, dom_slots, extra_nodes, top, .. } = self;
+        let Mirror { doc, keys, dom_slots, extra_nodes, top, parked, parked_count, .. } = self;
         let mut m = doc.mutate();
         let mut dropped: Vec<(u64, Option<u64>)> = Vec::new();
         for op in ops {
@@ -1350,7 +1413,7 @@ impl Mirror {
                         for old in missing_from(&old_kids, &want) {
                             dropped.push((old, Some(n.key)));
                         }
-                        if old_kids != want || !want.is_empty() {
+                        if old_kids != want {
                             mutations += reorder(&mut m, id, &want, keys, dom_slots, extra_nodes);
                         }
                     }
@@ -1379,39 +1442,31 @@ impl Mirror {
                 }
             }
         }
-        // Children dropped from a list and not placed in another: removed
-        // with their subtrees.
+        // Children dropped from a list and not placed in another: park small
+        // subtrees or drop them immediately if oversized or resource-bearing.
         for (key, _from) in dropped {
             let Some(e_id) = lookup_node(dom_slots, extra_nodes, key) else { continue };
             if m.doc.get_node(e_id).is_some_and(|n| n.parent.is_some()) || top.contains(&key) {
                 continue;
             }
-            // Collect the subtree to drop while the nodes are still in `m.doc`.
-            // A detached parent's child list can still name subtrees moved earlier
-            // in this delta; their new parent now owns their key mappings.
-            let mut to_drop = vec![key];
-            let mut i = 0;
-            while i < to_drop.len() {
-                let k = to_drop[i];
-                i += 1;
-                if let Some(id) = lookup_node(dom_slots, extra_nodes, k) {
-                    if let Some(node) = m.doc.get_node(id) {
-                        for &cid in &node.children {
-                            if let Some(child_key) = key_of_in(keys, cid) {
-                                if m.doc.get_node(cid).is_some_and(|cn| cn.parent == Some(id)) {
-                                    to_drop.push(child_key);
-                                }
-                            }
-                        }
+            let (count, parkable) = parkable_subtree(m.doc, e_id);
+            if parkable {
+                parked.push_back((e_id, count));
+                *parked_count += count;
+                while *parked_count > PARK_CAP {
+                    let Some((old_id, old_count)) = parked.pop_front() else { break };
+                    *parked_count = parked_count.saturating_sub(old_count);
+                    if m.doc.get_node(old_id).is_some_and(|n| n.parent.is_none() && !n.flags.is_in_document()) {
+                        m.remove_and_drop_node_with(old_id, &mut |dropped_id| {
+                            set_key(keys, dom_slots, extra_nodes, dropped_id, None);
+                        });
                     }
                 }
-            }
-            m.remove_and_drop_node(e_id);
-            mutations += 1;
-            for k in to_drop {
-                if let Some(id) = lookup_node(dom_slots, extra_nodes, k) {
-                    set_key(keys, dom_slots, extra_nodes, id, None);
-                }
+            } else {
+                m.remove_and_drop_node_with(e_id, &mut |dropped_id| {
+                    set_key(keys, dom_slots, extra_nodes, dropped_id, None);
+                });
+                mutations += 1;
             }
         }
         drop(m);

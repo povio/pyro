@@ -3269,7 +3269,7 @@ impl BaseDocument {
         self.sticky_nodes
             .iter()
             .copied()
-            .filter(|id| self.nodes.get(*id).is_some_and(crate::stylo::is_sticky))
+            .filter(|id| self.nodes.get(*id).is_some_and(|n| n.flags.is_in_document() && crate::stylo::is_sticky(n)))
     }
 
     /// pyro: the nodes whose primary style has a non-empty `backdrop-filter` or

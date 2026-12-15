@@ -370,29 +370,30 @@ impl crate::document::BaseDocument {
         if !self.sticky_nodes.is_empty() {
             let nodes = &self.nodes;
             self.sticky_nodes
-                .retain(|id| nodes.get(*id).is_some_and(|node| is_sticky(node)));
+                .retain(|id| nodes.get(*id).is_some_and(|node| node.flags.is_in_document() && is_sticky(node)));
         }
         if !self.effect_nodes.is_empty() {
             let nodes = &self.nodes;
             self.effect_nodes.retain(|id| {
                 nodes
                     .get(*id)
-                    .is_some_and(|node| node.primary_styles().is_some_and(|s| has_document_effects(&s)))
+                    .is_some_and(|node| node.flags.is_in_document() && node.primary_styles().is_some_and(|s| has_document_effects(&s)))
             });
         }
         if !self.container_unit_nodes.is_empty() {
             let nodes = &self.nodes;
             self.container_unit_nodes.retain(|id| {
                 nodes.get(*id).is_some_and(|node| {
-                    node.primary_styles().is_some_and(|s| uses_container_units(&s))
-                        || node.borrow_data().is_some_and(|d| {
-                            d.styles
-                                .pseudos
-                                .as_array()
-                                .iter()
-                                .flatten()
-                                .any(|s| uses_container_units(s))
-                        })
+                    node.flags.is_in_document()
+                        && (node.primary_styles().is_some_and(|s| uses_container_units(&s))
+                            || node.borrow_data().is_some_and(|d| {
+                                d.styles
+                                    .pseudos
+                                    .as_array()
+                                    .iter()
+                                    .flatten()
+                                    .any(|s| uses_container_units(s))
+                            }))
                 })
             });
         }

@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::mem;
 use std::ops::{Deref, DerefMut, Range};
 
-use crate::layout::damage::{ALL_DAMAGE, CHILDREN_CHANGED};
+use crate::layout::damage::{ALL_DAMAGE, BOX_DAMAGE, CHILDREN_CHANGED};
 use crate::net::{ImageHandler, ResourceHandler, StylesheetHandler};
 use crate::node::{CanvasData, NodeFlags, SpecialElementData};
 use crate::stylo_device::DeviceChanges;
@@ -1307,12 +1307,15 @@ impl DocumentMutator<'_> {
         node_id: NodeId,
         on_drop: &mut dyn FnMut(NodeId),
     ) -> Option<Node> {
-        // pyro: a dropped element inside a `:has()` argument
-        // changes its anchors, as in `remove_node`.
-        self.doc.invalidate_relative_selectors_for_removal(node_id);
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
-        self.process_removed_subtree(node_id);
-        self.doc.unlist_hoisted_leaving(node_id);
+        let has_parent = self.doc.nodes[node_id].parent.is_some();
+        if node_is_in_document || has_parent {
+            // pyro: a dropped element inside a `:has()` argument
+            // changes its anchors, as in `remove_node`.
+            self.doc.invalidate_relative_selectors_for_removal(node_id);
+            self.process_removed_subtree(node_id);
+            self.doc.unlist_hoisted_leaving(node_id);
+        }
 
         let node = self.doc.drop_node_ignoring_parent_with(node_id, on_drop);
         self.mutations_occurred |= node_is_in_document;
@@ -2115,6 +2118,15 @@ impl DocumentMutator<'_> {
         let new_parent = &mut self.doc.nodes[parent_id];
         new_parent.insert_damage(CHILDREN_CHANGED);
         let index = insert_children_fn(new_parent, child_ids);
+        let tail_start = index + child_ids.len();
+        if tail_start < self.doc.nodes[parent_id].children.len() {
+            for idx in tail_start..self.doc.nodes[parent_id].children.len() {
+                let cid = self.doc.nodes[parent_id].children[idx];
+                self.doc.nodes[cid]
+                    .child_index_hint
+                    .store(idx as u32, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
 
         if new_parent_is_in_document {
             self.restyle_for_child_list_change(parent_id, index..index + child_ids.len(), false);
@@ -2495,10 +2507,21 @@ impl<'doc> DocumentMutator<'doc> {
     }
 
     fn process_added_subtree(&mut self, node_id: NodeId) {
-        self.doc.iter_subtree_mut(node_id, |node_id, doc| {
-            let node = &mut doc.nodes[node_id];
+        let preserve_inline = self.doc.nodes[node_id].primary_styles().is_some();
+        self.doc.iter_subtree_mut(node_id, |id, doc| {
+            let node = &mut doc.nodes[id];
             node.flags.set(NodeFlags::IS_IN_DOCUMENT, true);
-            node.insert_damage(ALL_DAMAGE);
+            if preserve_inline {
+                if id == node_id {
+                    node.insert_damage(BOX_DAMAGE);
+                } else if node.is_element() && node.primary_styles().is_none() {
+                    node.insert_damage(ALL_DAMAGE);
+                }
+            } else {
+                node.insert_damage(ALL_DAMAGE);
+            }
+
+            let node_id = id;
 
             // If the node has an "id" attribute, store it in the ID map.
             if let Some(id_attr) = node.attr(local_name!("id")).map(ToString::to_string) {
@@ -2615,6 +2638,15 @@ impl<'doc> DocumentMutator<'doc> {
                 .set(NodeFlags::IS_IN_DOCUMENT, false);
             if doc.image_owner_nodes.remove(&node_id) {
                 doc.image_owners_version = doc.image_owners_version.wrapping_add(1);
+            }
+            if !doc.sticky_nodes.is_empty() {
+                doc.sticky_nodes.remove(&node_id);
+            }
+            if !doc.effect_nodes.is_empty() {
+                doc.effect_nodes.remove(&node_id);
+            }
+            if !doc.container_unit_nodes.is_empty() {
+                doc.container_unit_nodes.remove(&node_id);
             }
 
             // Clear any interaction state that references this node, running
