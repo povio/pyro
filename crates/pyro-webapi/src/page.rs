@@ -5230,13 +5230,17 @@ impl PageDom {
     pub fn note_claimable_preload(&self) {
         self.has_claimable_preload.set(true);
     }
+    /// Whether this document may have a claimable preload entry (fast path before building a claim request).
+    pub(crate) fn has_claimable_preload(&self) -> bool {
+        self.has_claimable_preload.get() || !self.dom.borrow().peek_preload_events(self.document()).is_empty()
+    }
     /// [`PageHooks::claim_preload_resource`].
     pub(crate) fn claim_preload_resource(
         &self,
         request: PreloadClaimRequest,
         done: Box<dyn FnOnce(Option<Result<PreloadClaimResponse, String>>)>,
     ) -> bool {
-        if !self.has_claimable_preload.get() && self.dom.borrow().peek_preload_events(self.document()).is_empty() {
+        if !self.has_claimable_preload() {
             return false;
         }
         self.hooks().is_some_and(|h| h.claim_preload_resource(request, done))

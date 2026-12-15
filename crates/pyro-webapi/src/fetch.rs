@@ -1355,7 +1355,9 @@ fn fetch_call<'s>(
             }
             let no_integrity = job.integrity.is_none() && job.signature_keys.is_empty();
             page.fetch_state.jobs.borrow_mut().insert(id, job);
-            let initiator_url = crate::resource_timing::current_initiator_url(Some(s));
+            let initiator_url = Some(
+                crate::resource_timing::current_initiator_url(Some(s)).unwrap_or_else(|| page.document_url()),
+            );
             let page_id = page.id();
             PAGES.with(|pages| pages.borrow_mut().insert(page_id, Rc::downgrade(&page)));
             let start_fetch = move |page: Rc<PageDom>,
@@ -1395,7 +1397,7 @@ fn fetch_call<'s>(
                 && !page.sw_controlled.get()
                 && crate::service_worker::subresource_route(&page, &request).is_none();
             let keepalive = extras.keepalive;
-            if can_claim {
+            if can_claim && page.has_claimable_preload() {
                 let same_origin = request
                     .origin
                     .as_deref()

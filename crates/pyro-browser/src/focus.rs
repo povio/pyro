@@ -162,6 +162,15 @@ impl FrameHost {
         if matches!(target, FocusTarget::Blur(_)) {
             return token.is_current();
         }
+        // Fast path: single-frame page already focused — no other frames to blur
+        // and no ancestor frames to focus.
+        if previous_target == destination && chain.len() == 1 && self.children.borrow().is_empty() {
+            let seq = pyro_webapi::next_focus_seq();
+            if let Some(p) = &chain[0].page_dom {
+                p.set_sw_focus_seq(seq);
+            }
+            return token.is_current();
+        }
         // Reentry can interrupt a previous chain halfway through. Reconcile all
         // currently focused documents, deepest first; this scan clears stale
         // flags and never chooses the destination frame.

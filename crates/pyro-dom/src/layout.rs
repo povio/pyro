@@ -476,6 +476,8 @@ pub struct Layout {
     external_synced: std::cell::Cell<Option<SyncedAt>>,
     /// Syncs so far (the whole document's geometry is read again after one).
     syncs: std::cell::Cell<u64>,
+    /// Last `element_from_point` result keyed by `(syncs, scroll_generation, x.to_bits(), y.to_bits())`.
+    last_hit: std::cell::Cell<Option<(u64, u64, u64, u64, Option<NodeId>)>>,
     /// The whole document's boxes, with the sync they were read at.
     result: RefCell<Option<(u64, Rc<LayoutResult>)>>,
     /// The whole document's words, with the sync they were read at.
@@ -824,6 +826,7 @@ impl Layout {
             text_cells: None,
             external_synced: std::cell::Cell::new(None),
             syncs: std::cell::Cell::new(0),
+            last_hit: std::cell::Cell::new(None),
             result: RefCell::new(None),
             text: RefCell::new(None),
             sticky: RefCell::new(None),
@@ -4486,9 +4489,37 @@ impl Layout {
             // A whole row of the page: nothing a point index narrows.
             return self.hit_test_descent(dom, x, y, true, false, None);
         }
+        let synced = self.synced_geometry_source(dom);
+        let cacheable = synced.is_some() && dom.open_select_pickers_empty();
+        let hit_gen = |src: Option<&Rc<dyn GeometrySource>>| {
+            let g = src.map_or(0, |s| s.geometry_generation());
+            if g != 0 { g } else { self.syncs.get() }
+        };
+        let sync_gen = hit_gen(synced);
+        if cacheable {
+            if let Some((sg, scg, lx, ly, cached)) = self.last_hit.get() {
+                if sg == sync_gen && scg == self.scroll_generation && lx == x.to_bits() && ly == y.to_bits() {
+                    return cached;
+                }
+            }
+        }
+        let result = self.element_from_point_uncached(dom, synced, x, y);
+        if cacheable {
+            self.last_hit.set(Some((hit_gen(synced), self.scroll_generation, x.to_bits(), y.to_bits(), result)));
+        }
+        result
+    }
+
+    fn element_from_point_uncached(
+        &self,
+        dom: &Dom,
+        synced: Option<&Rc<dyn GeometrySource>>,
+        x: f64,
+        y: f64,
+    ) -> Option<NodeId> {
         // pyro: classic scrollbars: a point in the viewport's scrollbar gutters (outside its
         // scrollport) hits the root element (Chrome).
-        if let Some([left, top, right, bottom]) = self.synced_geometry_source(dom).and_then(|s| s.viewport_gutters()) {
+        if let Some([left, top, right, bottom]) = synced.and_then(|s| s.viewport_gutters()) {
             let (vw, vh) = (self.viewport().width as f64, self.viewport().height as f64);
             let in_viewport = x >= 0.0 && y >= 0.0 && x < vw && y < vh;
             if in_viewport && (x < left || y < top || x >= vw - right || y >= vh - bottom) {

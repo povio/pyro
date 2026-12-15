@@ -124,7 +124,7 @@ impl Observer {
         }
     }
 
-    fn send(self: &Arc<Self>, event: &NetEvent, bytes: usize) {
+    fn send(self: &Arc<Self>, event: NetEvent, bytes: usize) {
         let (notify, pressure) = {
             let mut state = self.state.lock().unwrap();
             if state.terminal.is_some() {
@@ -139,7 +139,7 @@ impl Observer {
             } else {
                 let was_empty = state.queue.is_empty();
                 let before = state.bytes;
-                state.queue.push_back((event.clone(), bytes));
+                state.queue.push_back((event, bytes));
                 state.bytes += bytes;
                 // Each time the queue grows by another sixteenth of either
                 // cap (64 events / 512 KB by default).
@@ -258,14 +258,20 @@ impl Subscriptions {
     }
 
     pub(crate) fn emit(&self, event: NetEvent) {
-        let active = self.active();
+        let mut active = self.active();
         if active.is_empty() {
             return;
         }
         let bytes = event_bytes(&event);
-        for observer in active {
-            observer.send(&event, bytes);
+        if active.len() == 1 {
+            active.pop().unwrap().send(event, bytes);
+            return;
         }
+        let last = active.pop().unwrap();
+        for observer in active {
+            observer.send(event.clone(), bytes);
+        }
+        last.send(event, bytes);
     }
 
     pub(crate) fn close(&self) {

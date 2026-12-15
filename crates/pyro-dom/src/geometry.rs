@@ -1137,6 +1137,10 @@ pub trait GeometrySource {
     fn layout_stale(&self) -> bool {
         self.stale()
     }
+    /// Monotonic counter bumped only when laid-out box geometry changed (0 if unsupported).
+    fn geometry_generation(&self) -> u64 {
+        0
+    }
     /// pyro: whether a web font the engine asked its network for has not arrived yet
     /// (`document.fonts`: `status`, `ready`).
     fn fonts_pending(&self) -> bool {

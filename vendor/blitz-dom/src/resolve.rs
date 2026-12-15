@@ -236,7 +236,13 @@ impl BaseDocument {
         // with no pass count). A cycle that never settles stops here.
         const MAX_CONTAINER_PASSES: usize = 64;
         let mut paint_only = false;
+        if self.try_resolve_text_only_in_flush(root_node_id) {
+            paint_only = true;
+        }
         for pass in 0..MAX_CONTAINER_PASSES {
+            if paint_only {
+                break;
+            }
             // we need to resolve stylist first since it will need to drive our layout bits
             self.resolve_stylist(current_time_for_animations);
             if self.nodes.quirks_mode && self.sync_quirks_body_text_color() {
@@ -3079,6 +3085,151 @@ impl BaseDocument {
             rules.extend(data.font_feature_values.iter().map(|(rule, _layer)| rule.clone()));
         }
         crate::stylo_to_parley::set_font_feature_values(rules);
+    }
+
+    /// pyro: localized fast path when the only mutation since the last layout
+    /// resolve is a non-emptiness-flipping text edit inside a single normal
+    /// block inline-root whose reshaped single-line Parley height and width fit
+    /// inside its existing laid-out box. Avoids Stylo, Taffy root layout,
+    /// transform propagation, and `geometry_generation` invalidation while
+    /// keeping `paint_tree_dirty` set for rendering.
+    fn try_resolve_text_only_in_flush(&mut self, root_node_id: NodeId) -> bool {
+        let candidate = self.text_only_dirty_parent.take();
+        let disqualified = std::mem::replace(&mut self.text_only_disqualified, false);
+        if disqualified || !self.incremental_layout || self.nodes.geometry_generation() == 0 {
+            return false;
+        }
+        let Some(pid) = candidate else { return false };
+        if self.nodes.get(pid).is_none() || self.nodes.get(root_node_id).is_none() {
+            return false;
+        }
+        let size = self.stylist.device().au_viewport_size();
+        let available_space = match self.layout_available {
+            Some((width, height)) => taffy::Size {
+                width: AvailableSpace::Definite(width),
+                height: AvailableSpace::Definite(height),
+            },
+            None => taffy::Size {
+                width: AvailableSpace::Definite(size.width.to_f32_px()),
+                height: AvailableSpace::Definite(size.height.to_f32_px()),
+            },
+        };
+        if self.last_layout_space != Some(available_space) {
+            return false;
+        }
+        let root = &self.nodes[root_node_id];
+        if root.has_dirty_descendants()
+            || root.damage().is_some_and(|d| !d.is_empty())
+            || self.flags.contains(DocumentFlags::RESOLVE_ALL_TRANSFORMS)
+            || self.scroll_markers_dirty
+            || self.uses_scroll_markers()
+            || self.marker_counters_pending
+            || self.has_container_queries()
+            || self.has_queried_container_units()
+            || !self.cv_auto.is_empty()
+            || !self.pending_style_image_nodes.is_empty()
+            || !self.nodes.scroll_state_queries.lock().unwrap().is_empty()
+            || !self.animations.sets.read().is_empty()
+        {
+            return false;
+        }
+        let (child_id, content_w_px, scale) = {
+            let node = &self.nodes[pid];
+            if !node.flags.contains(NodeFlags::IS_INLINE_ROOT)
+                || node.children.len() != 1
+                || node.before().is_some()
+                || node.after().is_some()
+                || node.final_layout().size.width <= 0.0
+            {
+                return false;
+            }
+            let child_id = node.children[0];
+            if !self.nodes.get(child_id).is_some_and(|c| c.is_text_node()) {
+                return false;
+            }
+            let Some(gp) = node.parent.and_then(|id| self.nodes.get(id)) else {
+                return false;
+            };
+            let Some(gp_styles) = gp.primary_styles() else {
+                return false;
+            };
+            let gp_display = gp_styles.clone_display();
+            if gp_display.outside() != style::values::specified::box_::DisplayOutside::Block
+                || gp_display.inside() != style::values::specified::box_::DisplayInside::Flow
+            {
+                return false;
+            }
+            let Some(styles) = node.primary_styles() else {
+                return false;
+            };
+            let display = styles.clone_display();
+            if display.outside() != style::values::specified::box_::DisplayOutside::Block
+                || display.inside() != style::values::specified::box_::DisplayInside::Flow
+                || styles.clone_position().is_absolutely_positioned()
+                || styles.clone_float() != style::values::computed::Float::None
+                || styles.writing_mode.is_vertical()
+                || !matches!(
+                    styles.get_inherited_text().text_align,
+                    style::values::computed::TextAlign::Start | style::values::computed::TextAlign::Left
+                )
+            {
+                return false;
+            }
+            let Some(el) = node.element_data() else { return false };
+            let Some(il) = el.inline_layout_data.as_deref() else { return false };
+            if il.first_letter.is_some() || il.first_line.is_some() || il.first_line_layout {
+                return false;
+            }
+            let fl = node.final_layout();
+            let content_w = (fl.size.width
+                - fl.padding.left
+                - fl.padding.right
+                - fl.border.left
+                - fl.border.right)
+                .max(0.0);
+            (child_id, content_w, self.viewport.scale())
+        };
+        let Some(mut layout) = self.nodes[pid]
+            .element_data_mut()
+            .and_then(|el| el.inline_layout_data.take())
+        else {
+            return false;
+        };
+        let old_h = layout.layout.height();
+        let mut rebuilt = TextLayout {
+            layout: std::mem::take(&mut layout.layout),
+            ..TextLayout::new()
+        };
+        {
+            let BaseDocument { nodes, layout_ctx, font_ctx, .. } = self;
+            let mut font_ctx = font_ctx.lock().unwrap();
+            build_inline_layout_into(nodes, layout_ctx, &mut font_ctx, &mut rebuilt, scale, pid);
+        }
+        prebreak_unwrapped_inline_layout(&self.nodes, pid, &mut rebuilt);
+        let fits = rebuilt
+            .last_break_nowrap
+            .is_some_and(|(_, req_w)| req_w <= content_w_px * scale)
+            && (rebuilt.layout.height() - old_h).abs() < 0.05;
+        if fits {
+            rebuilt.layout.align(
+                parley::Alignment::Start,
+                parley::AlignmentOptions::default(),
+            );
+            *layout = rebuilt;
+            if let Some(el) = self.nodes[pid].element_data_mut() {
+                el.inline_layout_data = Some(layout);
+            }
+            self.nodes[pid].set_damage(style::selector_parser::RestyleDamage::empty());
+            self.nodes[child_id].set_damage(style::selector_parser::RestyleDamage::empty());
+            self.paint_tree_dirty = true;
+            true
+        } else {
+            *layout = rebuilt;
+            if let Some(el) = self.nodes[pid].element_data_mut() {
+                el.inline_layout_data = Some(layout);
+            }
+            false
+        }
     }
 
     pub fn resolve_layout_children(&mut self) {

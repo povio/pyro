@@ -1162,6 +1162,15 @@ impl GeometrySource for BlitzGeometry {
         self.stale() || self.scroll_layout_stale.get()
     }
 
+    fn geometry_generation(&self) -> u64 {
+        RENDERER.with(|r| {
+            r.try_borrow()
+                .ok()
+                .and_then(|r| r.as_ref().map(|r| r.geometry_generation(self.page)))
+                .unwrap_or(0)
+        })
+    }
+
     fn fonts_pending(&self) -> bool {
         let loader = self.loader.borrow();
         let Some(loader) = loader.as_ref() else { return false };

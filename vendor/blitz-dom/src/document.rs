@@ -765,6 +765,12 @@ pub struct BaseDocument {
     /// to date: `ensure_hit_overflow` computes the boxes flagged
     /// `LayoutData::hit_stale` again before the next hit test.
     pub(crate) hit_overflow_dirty: bool,
+    /// pyro: single inline-root parent whose only pending mutation since the last
+    /// resolve is a non-emptiness-flipping `set_node_text` on its text child.
+    pub(crate) text_only_dirty_parent: Option<NodeId>,
+    /// pyro: set if more than one parent or an emptiness-flipping text edit
+    /// occurred since the last resolve, disabling the localized text-only fast path.
+    pub(crate) text_only_disqualified: bool,
     /// pyro: a multi-column container has been laid out in this document (`layout::multicol`;
     /// never cleared): geometry queries look for columns only then.
     pub(crate) has_multicol: bool,
@@ -1252,6 +1258,8 @@ impl BaseDocument {
             has_svg_image_documents: false,
             paint_tree_dirty: true,
             hit_overflow_dirty: true,
+            text_only_dirty_parent: None,
+            text_only_disqualified: false,
             has_multicol: false,
             image_cache: HashMap::default(),
             pending_images: HashMap::default(),

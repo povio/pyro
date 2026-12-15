@@ -2,10 +2,9 @@
 // before page script can replace them (lib.rs `install`, worker_scope.rs
 // `install`): one evaluation per realm instead of one per module, as the
 // fixed cost of an evaluation (source string, code cache lookup, program
-// code block, VM entry) was what each of them cost. A factory taking the
-// structured clone factory (structured_clone.js, spliced in by install.rs)
-// and returning the pieces by name; each piece is documented at its module.
-(structuredCloneFactory) => {
+// code block, VM entry) was what each of them cost. Returning the pieces by
+// name; each piece is documented at its module.
+(() => {
   const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor, defineProperty = Object.defineProperty;
   const create = Object.create, setPrototypeOf = Object.setPrototypeOf, getPrototypeOf = Object.getPrototypeOf;
   const freeze = Object.freeze, ownKeys = Reflect.ownKeys, apply = Reflect.apply, reflectConstruct = Reflect.construct;
@@ -1476,7 +1475,12 @@
         });
       };
     },
-    structuredClone: (guard, fail, domException) => structuredCloneFactory(guard, fail, domException, tracker),
+    structuredClone: [
+      (invoke) => function structuredClone(value, options = undefined) {
+        return apply(invoke, this, arguments);
+      },
+      tracker,
+    ],
     wasmStreaming,
     // Element's own [Unscopable] `slot` (DOM) joins ChildNode's and ParentNode's.
     unscopables: [unscopable([...child, ...parent, 'slot']), unscopable(child), unscopable(child), unscopable([...parent, 'fullscreen']), unscopable(parent)],
@@ -1529,4 +1533,4 @@
     },
     customStateSet,
   };
-}
+})()

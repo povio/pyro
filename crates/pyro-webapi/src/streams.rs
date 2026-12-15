@@ -210,6 +210,9 @@ pub(crate) fn helper<'s>(s: &Scope<'s>, page: &Rc<PageDom>, name: &str, args: &[
 /// that never made their streams never read `init.body` here (a getter would
 /// run twice), so they do not take a stream of another window as a streaming body.
 pub(crate) fn fetch_stream_body<'s>(s: &Scope<'s>, input: Value<'s>, init: Value<'s>) -> JsResult<Option<Value<'s>>> {
+    if !init.is_object() && !input.is_object() {
+        return Ok(None);
+    }
     let page = crate::target::page_of(s)?;
     if existing(s, &page, s.undefined())?.is_none() && !origin_has_streams(s, &page)? {
         return Ok(None);
