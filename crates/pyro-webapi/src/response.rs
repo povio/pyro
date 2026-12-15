@@ -141,7 +141,7 @@ impl JsClass for Response {
         def.getter("redirected", |s, d| Ok(s.boolean(redirected_of(d))));
         def.getter("type", |s, d| Ok(s.string(type_of(d))));
         def.getter("body", |s, d| body_stream(s, d));
-        def.getter("headers", |s, d| hidden(s, d, HEADERS));
+        def.getter("headers", |s, d| ensure_headers(s, d));
         def.getter("bodyUsed", |s, d| Ok(s.boolean(d.used.get() || stream_state(s, d)?.1)));
         def.promise_method("text", 0, |s, d, _| consume(s, d, ReadKind::Text));
         def.promise_method("json", 0, |s, d, _| consume(s, d, ReadKind::Json));
@@ -452,7 +452,7 @@ fn consume<'s>(s: &Scope<'s>, data: &ResponseData, kind: ReadKind) -> JsResult<V
     let headers = if matches!(kind, ReadKind::Blob | ReadKind::FormData) {
         // As they are now: a Blob's type and FormData's MIME type come from the headers when the
         // method is called (Chrome), not from changes made while the body is read.
-        hidden(s, data, HEADERS).ok().and_then(|v| s.unwrap::<Headers>(v).map(|h| HeadersData::from_pairs(h.pairs(), true)))
+        ensure_headers(s, data).ok().and_then(|v| s.unwrap::<Headers>(v).map(|h| HeadersData::from_pairs(h.pairs(), true)))
     } else {
         None
     };
@@ -507,12 +507,25 @@ pub(crate) fn wrap<'s>(
         first_url: first_url.map(str::to_owned),
     };
     let wrapper = s.wrap::<Response>(data, Some(id))?;
-    let headers = s.wrap::<Headers>(filtered_headers(head, credentials), None)?;
-    s.set_hidden(wrapper, HEADERS, headers.value())?;
     if let Some(signal) = signal {
         s.set_hidden(wrapper, SIGNAL, signal)?;
     }
     Ok(wrapper.value())
+}
+
+/// Lazily builds and caches the JS `Headers` wrapper for a network `Response`
+/// on first access (avoiding `Headers` allocation when only `r.json()`/`r.text()` is used).
+fn ensure_headers<'s>(s: &Scope<'s>, d: &ResponseData) -> JsResult<Value<'s>> {
+    let existing = hidden(s, d, HEADERS)?;
+    if !existing.is_undefined() {
+        return Ok(existing);
+    }
+    let realm = d.realm.upgrade().ok_or(JsError::ContextDestroyed)?;
+    let owner = realm.scope()?;
+    let wrapper = owner.lookup_identity(d.id).ok_or(JsError::ContextDestroyed)?;
+    let headers = owner.wrap::<Headers>(filtered_headers(&d.head, d.credentials), None)?;
+    owner.set_hidden(wrapper, HEADERS, headers.value())?;
+    Ok(s.rehome(headers.value()))
 }
 
 /// What a native consumer is told of a Response's body: its pieces as the network delivered them
@@ -560,7 +573,7 @@ fn vary_names_all<'a>(values: impl Iterator<Item = &'a str>) -> bool {
 pub(crate) fn snapshot(s: &Scope<'_>, response: Value<'_>) -> Option<Snapshot> {
     let d = s.unwrap::<Response>(response)?;
     // A header list that cannot be read is not an empty one: no Snapshot.
-    let headers = hidden(s, &d, HEADERS).ok().and_then(|v| s.unwrap::<Headers>(v).map(|h| h.pairs()))?;
+    let headers = ensure_headers(s, &d).ok().and_then(|v| s.unwrap::<Headers>(v).map(|h| h.pairs()))?;
     let (inner_status, inner_vary_all) = if d.origin == Origin::Network && !opaque(d.head.kind) {
         (
             d.head.status.as_u16(),
@@ -645,7 +658,7 @@ pub(crate) fn respond_check(s: &Scope<'_>, value: Value<'_>) -> &'static str {
 /// opaque-redirect response's own redirect status and headers stand in for what script sees.
 pub(crate) fn respond_info(s: &Scope<'_>, response: Value<'_>) -> Option<RespondInfo> {
     let d = s.unwrap::<Response>(response)?;
-    let headers = hidden(s, &d, HEADERS).ok().and_then(|v| s.unwrap::<Headers>(v).map(|h| h.pairs()))?;
+    let headers = ensure_headers(s, &d).ok().and_then(|v| s.unwrap::<Headers>(v).map(|h| h.pairs()))?;
     let mut info = RespondInfo {
         kind: d.head.kind,
         status: status_of(&d),
@@ -770,7 +783,7 @@ pub(crate) fn read_for_wasm<'s>(s: &Scope<'s>, response: Value<'_>, method: Valu
     let method = method.to_string()?;
     let fail = |reason: &str| JsError::Type(format!("Failed to execute '{method}' on 'WebAssembly': {reason}").into());
     let data = s.unwrap::<Response>(response).ok_or_else(|| fail("Argument 0 must be a Response or a promise of one"))?;
-    let headers = hidden(s, &data, HEADERS).ok().and_then(|v| s.unwrap::<Headers>(v).map(|h| h.clone()));
+    let headers = ensure_headers(s, &data).ok().and_then(|v| s.unwrap::<Headers>(v).map(|h| h.clone()));
     let content_type = headers
         .and_then(|h| h.pairs().into_iter().find(|(name, _)| name == "content-type"))
         .map(|(_, value)| value);

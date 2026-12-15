@@ -2,24 +2,55 @@
 //! reject proxies and host wrappers without consulting user properties.
 use pyro_js::{JsError, JsResult, Persistent, Scope};
 
-/// `factory` is structured_clone.js (install.js `structuredClone`).
-pub(crate) fn install(s: &Scope<'_>, page: &crate::page::PageDom, factory: pyro_js::Value<'_>) -> JsResult<()> {
-    install_with_global(s, page, factory, true)
+/// `setup` is `[makeStub, wasmTracker]` from install.js `structuredClone`.
+/// Defers evaluating `structured_clone.js` (34 KB) until the realm actually
+/// invokes `structuredClone`, `postMessage`, `MessagePort`, or IndexedDB.
+pub(crate) fn install(s: &Scope<'_>, _page: &crate::page::PageDom, setup: pyro_js::Value<'_>) -> JsResult<()> {
+    let pair = setup.as_object().ok_or(JsError::ContextDestroyed)?;
+    let make_stub = pair.get_index(0)?.as_object().ok_or(JsError::ContextDestroyed)?;
+    let tracker = pair.get_index(1)?;
+    s.keep_value("structured clone tracker", tracker);
+    if s.global_data::<crate::worker_scope::DedicatedWorkerGlobalScope>().is_some()
+        || s.global_data::<crate::worker_scope::SharedWorkerGlobalScope>().is_some()
+        || s.global_data::<crate::worker_scope::ServiceWorkerGlobalScope>().is_some()
+    {
+        return Ok(());
+    }
+    let invoke = s.function("structuredCloneInvoke", |s, this, args| {
+        invoke_public_with_this(s, this, &args)
+    })?;
+    let stub = make_stub.call(None, &[invoke.value()])?;
+    s.global().set_atom("structuredClone", stub)
 }
 
 /// Installs only the internal clone function (used by `MessagePort` / `clone_into`) in realms
 /// like `AudioWorkletGlobalScope` that do not expose `globalThis.structuredClone`.
 pub(crate) fn install_internal(s: &Scope<'_>, page: &crate::page::PageDom) -> JsResult<()> {
-    let factory = s.eval(include_str!("structured_clone.js"), Some("pyro://internal/structured_clone.js"), 1)?;
-    install_with_global(s, page, factory, false)
+    ensure_installed(s, page, false).map(|_| ())
 }
 
-fn install_with_global(
-    s: &Scope<'_>,
+fn ensure_installed<'s>(
+    s: &Scope<'s>,
     page: &crate::page::PageDom,
-    factory: pyro_js::Value<'_>,
-    expose_global: bool,
-) -> JsResult<()> {
+    cache_public: bool,
+) -> JsResult<pyro_js::Object<'s>> {
+    if let Some(clone) = page.structured_clones.borrow().get(&s.realm_id()).map(|p| p.get(s)) {
+        if let Some(obj) = clone.as_object() {
+            return Ok(obj);
+        }
+    }
+    let factory = s.eval(include_str!("structured_clone.js"), Some("pyro://internal/structured_clone.js"), 1)?;
+    let tracker = s.kept_value("structured clone tracker").unwrap_or_else(|| s.undefined());
+    install_with_global(s, page, factory, tracker, cache_public)
+}
+
+fn install_with_global<'s>(
+    s: &Scope<'s>,
+    page: &crate::page::PageDom,
+    factory: pyro_js::Value<'s>,
+    tracker: pyro_js::Value<'s>,
+    cache_public: bool,
+) -> JsResult<pyro_js::Object<'s>> {
     // One native function serves the JS clone: `guard(value)` says whether
     // `value` is an ordinary object (no proxy, no host wrapper); with a mode
     // it is structured_clone.js's `host` (serializable/transferable hosts).
@@ -256,40 +287,44 @@ fn install_with_global(
     let pair = factory
         .as_object()
         .expect("clone factory")
-        .call(None, &[guard_root.get(s), fail_root.get(s), dom_exception.value()])?;
+        .call(None, &[guard_root.get(s), fail_root.get(s), dom_exception.value(), tracker])?;
     let pair = pair.as_object().expect("clone pair");
     let (public, internal) = (pair.get_index(0)?, pair.get_index(1)?);
     // Native users (MessagePort, postMessage) keep the original, unaffected
     // by page reassignment of `structuredClone`; released with the realm/page.
     page.structured_clones.borrow_mut().insert(s.realm_id(), Persistent::new(s, internal));
-    if !expose_global {
-        return Ok(());
-    }
-    if s.global_data::<crate::worker_scope::DedicatedWorkerGlobalScope>().is_some()
-        || s.global_data::<crate::worker_scope::SharedWorkerGlobalScope>().is_some()
-        || s.global_data::<crate::worker_scope::ServiceWorkerGlobalScope>().is_some()
-    {
+    if cache_public {
         s.keep_value("structured clone public", public);
-        return Ok(());
     }
-    s.global().set_atom("structuredClone", public)
+    internal.as_object().ok_or_else(|| JsError::dom("NotSupportedError", "structuredClone is unavailable in this realm"))
+}
+
+fn invoke_public_with_this<'s>(
+    s: &Scope<'s>,
+    this: pyro_js::Value<'s>,
+    args: &pyro_js::Args<'s>,
+) -> JsResult<pyro_js::Value<'s>> {
+    let page = crate::target::page_of(s)?;
+    let f = match s.kept_value("structured clone public").and_then(|v| v.as_object()) {
+        Some(f) => f,
+        None => {
+            ensure_installed(s, &page, true)?;
+            s.kept_value("structured clone public")
+                .and_then(|v| v.as_object())
+                .ok_or_else(|| JsError::dom("NotSupportedError", "structuredClone is unavailable in this realm"))?
+        }
+    };
+    let argv: Vec<_> = (0..args.len()).map(|i| args.get(i)).collect();
+    f.call(this.as_object(), &argv)
 }
 
 pub(crate) fn invoke_public<'s>(s: &Scope<'s>, args: &pyro_js::Args<'s>) -> JsResult<pyro_js::Value<'s>> {
-    let f = s
-        .kept_value("structured clone public")
-        .and_then(|v| v.as_object())
-        .ok_or_else(|| JsError::dom("NotSupportedError", "structuredClone is unavailable in this realm"))?;
-    let argv: Vec<_> = (0..args.len()).map(|i| args.get(i)).collect();
-    f.call(None, &argv)
+    invoke_public_with_this(s, s.undefined(), args)
 }
 
 pub(crate) fn realm_clone<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
     let page = crate::target::page_of(s)?;
-    let clone = page.structured_clones.borrow().get(&s.realm_id()).map(|p| p.get(s));
-    clone
-        .and_then(|v| v.as_object())
-        .ok_or_else(|| JsError::dom("NotSupportedError", "structured clone is unavailable in this realm"))
+    ensure_installed(s, &page, true)
 }
 
 /// StructuredSerializeWithTransfer + deserialize into `s`'s realm, with
@@ -407,10 +442,9 @@ fn clone_in_receiver_realm<'s>(
 fn module_bytes_of_other_realm<'s>(s: &Scope<'s>, value: pyro_js::Value<'s>) -> JsResult<pyro_js::Value<'s>> {
     let Some(realm) = value.as_object().and_then(|object| s.object_realm(object)) else { return Ok(s.undefined()) };
     let scope = realm.scope()?;
-    let page = crate::target::page_of(&scope)?;
-    let clone = page.structured_clones.borrow().get(&scope.realm_id()).map(|p| p.get(&scope));
-    let Some(clone) = clone.and_then(|c| c.as_object()) else { return Ok(s.undefined()) };
-    let Some(modules) = clone.get_atom("wasmModules")?.as_object() else { return Ok(s.undefined()) };
+    let Some(modules) = scope.kept_value("structured clone tracker").and_then(|v| v.as_object()) else {
+        return Ok(s.undefined());
+    };
     let Some(bytes_of) = modules.get_atom("bytesOf")?.as_object() else { return Ok(s.undefined()) };
     let bytes = bytes_of.call(None, &[scope.rehome(value)])?;
     Ok(Persistent::new(&scope, bytes).get(s))
@@ -1205,12 +1239,8 @@ fn wire_functions<'s>(s: &Scope<'s>) -> JsResult<(pyro_js::Object<'s>, pyro_js::
             let dom_exception = s.dom_exception().ok_or(JsError::ContextDestroyed)?;
             let factory =
                 s.eval(include_str!("worker_wire.js"), Some("pyro://internal/worker-wire.js"), 1)?;
-            // The realm's recorded WebAssembly modules (install.js), which the clone function carries.
-            let clone = page.structured_clones.borrow().get(&s.realm_id()).map(|p| p.get(s)).and_then(|f| f.as_object());
-            let modules = match clone {
-                Some(clone) => clone.get_atom("wasmModules")?,
-                None => s.undefined(),
-            };
+            // The realm's recorded WebAssembly modules (install.js).
+            let modules = s.kept_value("structured clone tracker").unwrap_or_else(|| s.undefined());
             let pair = factory
                 .as_object()
                 .expect("wire factory")
@@ -1246,8 +1276,7 @@ fn encode<'s>(
     for_storage: bool,
 ) -> JsResult<WireMessage> {
     let page = crate::target::page_of(s)?;
-    let clone = page.structured_clones.borrow().get(&s.realm_id()).map(|p| p.get(s));
-    let clone = clone.ok_or_else(|| JsError::dom("NotSupportedError", "structured clone is unavailable"))?;
+    let clone = ensure_installed(s, &page, true)?.value();
     let (encode, _) = wire_functions(s)?;
     let saved = WIRE_BLOBS.with(|b| b.take());
     let saved_canvases = WIRE_CANVASES.with(|c| c.take());

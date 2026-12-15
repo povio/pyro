@@ -300,9 +300,13 @@ impl DocumentMutator<'_> {
                     MutationRecord::CharacterDataChanged(CharacterDataChanged { node_id })
                 );
             }
-            // Mark ancestors dirty so the style traversal visits this subtree.
-            // Without this, the traversal may skip nodes with pending damage.
-            node.mark_ancestors_dirty();
+            // Text content changes cannot match CSS selectors unless `:empty`
+            // flipped; only mark ancestors dirty for Stylo when emptiness
+            // changed (layout damage is still propagated via CHILDREN_CHANGED
+            // on the parent below).
+            if emptiness_flipped {
+                node.mark_ancestors_dirty();
+            }
             let parent_id = node.parent;
 
             // Also insert damage on the parent element, since text content changes
@@ -312,7 +316,14 @@ impl DocumentMutator<'_> {
                 parent.insert_damage(CHILDREN_CHANGED);
                 self.respace_operators(parent_id);
                 if emptiness_flipped {
+                    self.doc.text_only_disqualified = true;
                     self.restyle_for_text_emptiness_change(parent_id);
+                } else if !self.doc.text_only_disqualified {
+                    match self.doc.text_only_dirty_parent {
+                        None => self.doc.text_only_dirty_parent = Some(parent_id),
+                        Some(existing) if existing == parent_id => {}
+                        Some(_) => self.doc.text_only_disqualified = true,
+                    }
                 }
             }
 

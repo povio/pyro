@@ -352,9 +352,9 @@ pub fn register(engine: &pyro_js::Engine) {
 }
 
 /// The JavaScript the bindings of a realm capture before page script runs
-/// (install.js, with structured_clone.js as its argument): one script, one
-/// evaluation per realm.
-const INSTALL_JS: &str = concat!("(", include_str!("install.js"), ")(", include_str!("structured_clone.js"), ")");
+/// (install.js): one script, one evaluation per realm. `structured_clone.js`
+/// is evaluated lazily on first use.
+const INSTALL_JS: &str = include_str!("install.js");
 
 /// Evaluates install.js in the realm: its pieces by name.
 pub(crate) fn install_helpers<'s>(scope: &Scope<'s>) -> JsResult<Object<'s>> {

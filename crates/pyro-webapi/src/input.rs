@@ -4145,14 +4145,21 @@ fn resize_drag_press(page: &Rc<PageDom>, target: NodeId, m: &MouseInput) {
     let layout = page.layout.borrow();
     let cs = |prop: &str| layout.computed_style_value(&dom, target, prop);
     let resize = cs("resize");
-    let wm = cs("writing-mode");
-    let vertical_wm = wm.starts_with("vertical") || wm.starts_with("sideways");
     let (can_h, can_v) = match resize.as_str() {
         "both" => (true, true),
         "horizontal" => (true, false),
         "vertical" => (false, true),
-        "block" => if vertical_wm { (true, false) } else { (false, true) },
-        "inline" => if vertical_wm { (false, true) } else { (true, false) },
+        "block" | "inline" => {
+            let wm = cs("writing-mode");
+            let vertical_wm = wm.starts_with("vertical") || wm.starts_with("sideways");
+            if resize == "block" {
+                if vertical_wm { (true, false) } else { (false, true) }
+            } else if vertical_wm {
+                (false, true)
+            } else {
+                (true, false)
+            }
+        }
         _ => return,
     };
     let is_textarea = local(&dom, target).as_deref() == Some("textarea");

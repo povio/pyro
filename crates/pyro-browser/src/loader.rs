@@ -6067,6 +6067,11 @@ impl Browser {
                 if !self.doc(page).is_some_and(|d| d.main_frame.sandbox.scripts_disabled) {
                     self.speculate_script(page, node);
                     self.speculate_ahead(page);
+                    // Overlap deferred main-world realm materialization with the
+                    // stylesheet and script fetches now in flight on the I/O thread.
+                    if let Some(realm) = self.main_realm(page) {
+                        let _ = realm.scope();
+                    }
                 }
                 return;
             }

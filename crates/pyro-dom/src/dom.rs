@@ -6044,6 +6044,46 @@ impl Dom {
                 }
                 Ok(())
             }
+            NodeKind::Element(e)
+                if !value.is_empty()
+                    && self.n(i).first_child != NIL
+                    && self.n(self.n(i).first_child).next == NIL
+                    && self.n(self.n(i).first_child).ext_refs == 0
+                    && matches!(self.n(self.n(i).first_child).kind, NodeKind::Text(_))
+                    && !self.mutation.any_registration()
+                    && self.live_ranges.is_empty()
+                    && self.shadow_root_count() == 0
+                    && self.internals.faces == 0
+                    && !self.char_wtf16.contains_key(&self.n(i).first_child)
+                    && !e.name.local.contains('-')
+                    && !matches!(
+                        e.name.local,
+                        local_name!("script")
+                            | local_name!("style")
+                            | local_name!("textarea")
+                            | local_name!("option")
+                            | local_name!("title")
+                    ) =>
+            {
+                // Fast path: unobservable single-Text-child replacement. Nobody
+                // holds a JS reference to the existing Text node, there are no
+                // MutationObservers or LiveRanges, and the element has no
+                // text-sensitive behavior, so mutating the Text node in place
+                // is indistinguishable from string-replace-all while avoiding
+                // node allocation, removal_count bumps, and after_task GC.
+                let t = self.n(i).first_child;
+                if let NodeKind::Text(ref mut s) = self.n_mut(t).kind {
+                    if s.as_str() != value {
+                        s.clear();
+                        s.push_str(value);
+                        self.bump_tree();
+                        self.note(Change::Text(t));
+                    } else {
+                        self.tree_version = self.tree_version.wrapping_add(1);
+                    }
+                }
+                Ok(())
+            }
             _ => {
                 // "String replace all": an element whose one text child holds this text already gets a
                 // new text node and the records for it, as in Chrome.

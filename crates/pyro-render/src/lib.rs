@@ -2188,6 +2188,10 @@ impl Renderer {
         self.mirrors.get(&page).is_some_and(|m| m.doc.uses_scroll_markers())
     }
 
+    pub fn geometry_generation(&self, page: u64) -> u64 {
+        self.mirrors.get(&page).map_or(0, |m| m.doc.root_node().tree().geometry_generation())
+    }
+
     /// pyro: the pointer's client position on `page` (`None`: it left): whether the scroll
     /// pseudo-element boxes it is over may change with it, which the caller syncs for.
     pub fn set_pointer(&mut self, page: u64, point: Option<(f64, f64)>) -> bool {

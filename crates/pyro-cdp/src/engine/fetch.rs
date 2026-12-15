@@ -347,10 +347,19 @@ impl EngineHost {
     }
 
     pub(super) fn flush_fetch(&mut self) {
-        if !self.contexts.values().any(|c| c.fetch.is_some()) {
+        if !self.contexts.values().any(|c| {
+            c.fetch.as_ref().is_some_and(|q| !q.state.lock().unwrap().items.is_empty())
+        }) {
             return;
         }
-        let queues: Vec<_> = self.contexts.iter().filter_map(|(key, c)| c.fetch.clone().map(|q| (*key, q))).collect();
+        let queues: Vec<_> = self
+            .contexts
+            .iter()
+            .filter_map(|(key, c)| {
+                let q = c.fetch.as_ref()?;
+                (!q.state.lock().unwrap().items.is_empty()).then(|| (*key, q.clone()))
+            })
+            .collect();
         for (context, queue) in queues {
             for _ in 0..256 {
                 let Some(item) = queue.pop() else { break };

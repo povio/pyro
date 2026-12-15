@@ -820,8 +820,23 @@ impl EngineHost {
         // One ready task or due timer first: `run_until` checks `wake` before
         // running anything, and with a client that always has a command
         // waiting (pipelined or concurrent requests) it would return at once
-        // every time, so no timer ever ran between commands.
-        thread.event_loop.run_one(&mut thread.browser);
+        // every time, so no timer ever ran between commands. When a burst of
+        // already-ready tasks is queued (e.g. parallel fetch completions or an
+        // intercept wake followed by its pump task), drain up to 16 before
+        // returning to flush so their CDP events and replies batch together.
+        if thread.event_loop.run_one(&mut thread.browser) {
+            for _ in 0..7 {
+                if renders.ready()
+                    || waiters.ready(&mut thread.browser)
+                    || screencasts.due(&mut thread.browser)
+                {
+                    break;
+                }
+                if !thread.event_loop.run_one(&mut thread.browser) {
+                    break;
+                }
+            }
+        }
         let mut ready = |b: &mut pyro_browser::Browser| {
             wake()
                 || !collector.is_empty()
