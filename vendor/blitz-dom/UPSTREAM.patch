@@ -6393,7 +6393,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      /// Whether there is a `<canvas>` element in the DOM (so we should re-render every frame)
      pub(crate) has_canvas: bool,
      /// Whether there are subdocuments that are animating (so we should re-render every frame)
-@@ -389,14 +609,74 @@
+@@ -389,14 +609,80 @@
      pub(crate) nodes_to_id: HashMap<String, SmallVec<[NodeId; 1]>>,
      /// Map of `<style>` and `<link>` node IDs to their associated stylesheet
      pub(crate) nodes_to_stylesheet: BTreeMap<NodeId, DocumentStyleSheet>,
@@ -6421,6 +6421,12 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
 +    /// (`NodeFlags::CV_DETERMINED`), those a query forced to render (`CV_FORCED`), and the scroll
 +    /// position relevance was last determined at (`update_content_visibility`).
 +    pub(crate) cv_auto: HashSet<NodeId>,
++    /// pyro: elements newly styled with `content-visibility: auto` in `RecalcStyle`
++    /// that have not yet had `CV_DETERMINED` set (`skip_new_content_visibility_auto`).
++    pub(crate) cv_auto_candidates: Vec<NodeId>,
++    /// pyro: elements styled with `overflow: auto`/`scroll` or `scrollbar-gutter: stable`
++    /// (or holding active classic scrollbar state) (`update_auto_scrollbars`).
++    pub(crate) auto_scrollbar_nodes: HashSet<NodeId>,
 +    /// pyro: the anchors each absolutely positioned box resolved at its last layout, with the
 +    /// layout pass (`cv_layout_pass`) that laid it out (`BaseDocument::record_cv_anchor_use`).
 +    pub(crate) cv_anchor_uses: RefCell<HashMap<NodeId, (u64, Vec<NodeId>)>>,
@@ -6468,7 +6474,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      /// Load state (abort controller and in-flight request id) for each
      /// `<iframe>` element whose sub-document is loaded automatically
      pub(crate) iframe_loads: HashMap<NodeId, crate::iframe::IframeLoad>,
-@@ -404,6 +684,84 @@
+@@ -404,6 +690,84 @@
      pub(crate) has_changes: bool,
      /// Set of changed nodes for updating the accessibility tree
      pub(crate) deferred_construction_nodes: Vec<ConstructionTask>,
@@ -6553,7 +6559,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  
      /// Nodes that contain custom widgets
      #[cfg(feature = "custom-widget")]
-@@ -414,18 +772,199 @@
+@@ -414,18 +778,199 @@
  
      /// Cache of loaded images, keyed by URL. Allows reusing images across multiple
      /// elements without re-fetching from the network.
@@ -6755,7 +6761,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      // Tracks in-flight "critical" resources (e.g. stylesheets linked from the `<head>`),
      // keyed by request id
      pub(crate) pending_critical_resources: HashSet<usize>,
-@@ -477,14 +1016,35 @@
+@@ -477,14 +1022,35 @@
      }
  }
  
@@ -6791,7 +6797,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  
          let font_ctx = config
              .font_ctx
-@@ -514,17 +1074,37 @@
+@@ -514,17 +1080,37 @@
  
          let viewport = config.viewport.unwrap_or_default();
          let media_type = config.media_type.unwrap_or_else(MediaType::screen);
@@ -6833,7 +6839,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  
          let net_provider = config
              .net_provider
-@@ -555,31 +1135,85 @@
+@@ -555,31 +1141,87 @@
              nodes_to_id,
              viewport,
              media_type,
@@ -6903,6 +6909,8 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
              has_canvas: false,
              sub_document_nodes: HashSet::new(),
 +            cv_auto: HashSet::new(),
++            cv_auto_candidates: Vec::new(),
++            auto_scrollbar_nodes: HashSet::new(),
 +            cv_anchor_uses: RefCell::new(HashMap::new()),
 +            cv_layout_pass: std::cell::Cell::new(0),
 +            cv_anchor_frame: HashSet::new(),
@@ -6921,7 +6929,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
              iframe_loads: HashMap::new(),
  
              #[cfg(feature = "custom-widget")]
-@@ -589,9 +1223,104 @@
+@@ -589,9 +1231,104 @@
  
              has_changes: false,
              deferred_construction_nodes: Vec::new(),
@@ -7028,7 +7036,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
              pending_critical_resources: HashSet::new(),
              controls_to_form: HashMap::new(),
              net_provider,
-@@ -612,6 +1341,10 @@
+@@ -612,6 +1349,10 @@
              scroll_animation: ScrollAnimationState::None,
              text_selection: TextSelection::default(),
              scratch: DocumentScratch::default(),
@@ -7039,7 +7047,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          };
  
          // Initialise document with root Document node
-@@ -621,6 +1354,9 @@
+@@ -621,6 +1362,9 @@
          for sheet in config.ua_stylesheets {
              doc.add_user_agent_stylesheet(sheet);
          }
@@ -7049,7 +7057,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  
          // Stylo data on the root node container is needed to render the node
          let stylo_element_data = StyloElementData {
-@@ -686,6 +1422,10 @@
+@@ -686,6 +1430,10 @@
      /// Set base url for resolving linked resources (stylesheets, images, fonts, etc)
      pub fn set_base_url(&mut self, url: &str) {
          self.url = DocumentUrl::from(Url::parse(url).unwrap());
@@ -7060,7 +7068,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      }
  
      /// The base url used for resolving linked resources (stylesheets, images, fonts, etc)
-@@ -701,6 +1441,10 @@
+@@ -701,6 +1449,10 @@
          &self.nodes
      }
  
@@ -7071,7 +7079,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub fn id(&self) -> usize {
          self.id
      }
-@@ -732,6 +1476,43 @@
+@@ -732,6 +1484,43 @@
          self.nodes.get(node_id)
      }
  
@@ -7115,7 +7123,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub fn get_node_mut(&mut self, node_id: NodeId) -> Option<&mut Node> {
          self.nodes.get_mut(node_id)
      }
-@@ -741,6 +1522,12 @@
+@@ -741,6 +1530,12 @@
              .or(self.try_root_element().map(|el| el.id))
      }
  
@@ -7128,7 +7136,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub fn mutate<'doc>(&'doc mut self) -> DocumentMutator<'doc> {
          DocumentMutator::new(self)
      }
-@@ -865,6 +1652,10 @@
+@@ -865,6 +1660,10 @@
          );
          if did_change {
              node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
@@ -7139,7 +7147,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          }
      }
  
-@@ -877,6 +1668,10 @@
+@@ -877,6 +1676,10 @@
          );
          if did_change {
              node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
@@ -7150,7 +7158,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          }
      }
  
-@@ -990,10 +1785,288 @@
+@@ -990,10 +1793,288 @@
      /// (hover/active/focus/mousedown/selection/drag/scrollbar) that references
      /// it so that stale NodeIds are never dereferenced after the slot is freed.
      pub(crate) fn remove_node_from_tree(&mut self, node_id: NodeId) -> Option<Node> {
@@ -7439,7 +7447,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      /// The nearest element ancestor of `node_id` that is still in the
      /// document. Used to retarget hover/active state when the node they
      /// reference is removed. Tolerates already-removed ancestors (subtree
-@@ -1105,14 +2178,53 @@
+@@ -1105,14 +2186,53 @@
          if let Some(node) = &mut node {
              on_drop(node_id);
              if let Some(before) = node.before() {
@@ -7496,7 +7504,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
              }
  
              // Anonymous blocks live only in the slab, so deallocate the ones this
-@@ -1136,12 +2248,93 @@
+@@ -1136,12 +2256,93 @@
          // Free any anonymous blocks that this block owns before removing it.
          let nested = std::mem::take(&mut self.nodes[anon_id].anonymous_blocks);
          for nested_id in nested {
@@ -7591,7 +7599,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      /// Whether the DOM or focus changed since the last [`Self::clear_changes`]
      /// (i.e. whether the accessibility tree is out of date)
      pub fn has_changes(&self) -> bool {
-@@ -1166,7 +2359,7 @@
+@@ -1166,7 +2367,7 @@
  
          match &mut data {
              NodeData::Element(elem) | NodeData::AnonymousBlock(elem) => {
@@ -7600,7 +7608,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
                      let read_guard = self.guard().read();
                      let block = arc.read_with(&read_guard);
                      *arc = ServoArc::new(self.guard().wrap(block.clone()));
-@@ -1198,7 +2391,7 @@
+@@ -1198,7 +2399,7 @@
              let mut node = doc.remove_node_from_tree(node_id);
              if let Some(node) = &mut node {
                  for &child in &node.children {
@@ -7609,7 +7617,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
                  }
                  for &anon_id in &node.anonymous_blocks {
                      doc.deallocate_anonymous_block(anon_id);
-@@ -1218,8 +2411,13 @@
+@@ -1218,8 +2419,13 @@
          node
      }
  
@@ -7624,7 +7632,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      }
  
      pub fn print_tree(&self) {
-@@ -1243,9 +2441,14 @@
+@@ -1243,9 +2449,14 @@
                      if href == href_to_reload
                          && let Some(resolved_href) = self.resolve_url(href)
                      {
@@ -7640,7 +7648,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
                              ResourceHandler::boxed(
                                  self.tx.clone(),
                                  self.id,
-@@ -1256,6 +2459,13 @@
+@@ -1256,6 +2467,13 @@
                                      guard: self.guard.clone(),
                                      net_provider: self.net_provider.clone(),
                                      abort_signal: self.abort_signal.clone(),
@@ -7654,7 +7662,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
                                  },
                              ),
                          );
-@@ -1266,12 +2476,104 @@
+@@ -1266,12 +2484,104 @@
      }
  
      pub fn process_style_element(&mut self, target_id: NodeId) {
@@ -7761,7 +7769,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub fn remove_user_agent_stylesheet(&mut self, sheet: &UserAgentStylesheet) {
          if self.useragent_stylesheets().any(|s| *s == sheet.0) {
              self.stylist
-@@ -1279,9 +2581,215 @@
+@@ -1279,9 +2589,215 @@
          }
      }
  
@@ -7979,7 +7987,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      }
  
      /// Iterate over the author stylesheets (from `<style>` and `<link>` nodes)
-@@ -1305,35 +2813,119 @@
+@@ -1305,35 +2821,119 @@
      }
  
      pub fn make_stylesheet(&self, css: impl AsRef<str>, origin: Origin) -> DocumentStyleSheet {
@@ -8111,7 +8119,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          let old = self.nodes_to_stylesheet.insert(node_id, stylesheet.clone());
          self.stylesheet_generation += 1;
  
-@@ -1351,18 +2943,18 @@
+@@ -1351,18 +2951,18 @@
              &self.shell_provider,
              &self.guard.read(),
              self.abort_signal.as_ref(),
@@ -8136,7 +8144,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  
          if let Some(insertion_point) = insertion_point {
              self.stylist.insert_stylesheet_before(
-@@ -1376,6 +2968,50 @@
+@@ -1376,6 +2976,50 @@
          }
      }
  
@@ -8187,7 +8195,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub fn handle_messages(&mut self) {
          // Remove event Reciever from the Document so that we can process events
          // without holding a borrow to the Document
-@@ -1396,6 +3032,415 @@
+@@ -1396,6 +3040,415 @@
          }
      }
  
@@ -8603,7 +8611,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      /// Whether the Document has pending requests for "critical" resources (that should block rendering)
      pub fn has_pending_critical_resources(&self) -> bool {
          !self.pending_critical_resources.is_empty()
-@@ -1407,8 +3452,51 @@
+@@ -1407,8 +3460,51 @@
          let resource = match res.result {
              Ok(resource) => resource,
              Err(err) => {
@@ -8655,7 +8663,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
                      #[cfg(feature = "tracing")]
                      tracing::warn!(
                          url = url.as_str(),
-@@ -1429,9 +3517,40 @@
+@@ -1429,9 +3525,40 @@
          };
  
          match resource {
@@ -8698,7 +8706,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
              }
              Resource::ImportedCss(import_rule, sheet) => {
                  let mut guard = self.guard.write();
-@@ -1441,9 +3560,10 @@
+@@ -1441,9 +3568,10 @@
                  self.stylist
                      .force_stylesheet_origins_dirty(style::stylesheets::OriginSet::all());
              }
@@ -8711,7 +8719,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  
                  let Some(url) = res.resolved_url.as_ref() else {
                      return;
-@@ -1453,6 +3573,8 @@
+@@ -1453,6 +3581,8 @@
              }
              #[cfg(feature = "svg")]
              Resource::Svg(_kind, svg) => {
@@ -8720,7 +8728,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
                  // Create the ImageData and cache it
                  let image = ImageData::Svg(svg);
  
-@@ -1468,44 +3590,93 @@
+@@ -1468,44 +3598,93 @@
                  };
                  self.apply_iframe_html(node_id, res.request_id, res.resolved_url, &html);
              }
@@ -8850,7 +8858,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
              }
              Resource::None => {
                  // Do nothing
-@@ -1513,6 +3684,225 @@
+@@ -1513,6 +3692,225 @@
          }
      }
  
@@ -9076,7 +9084,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      /// Cache a loaded image and apply it to all nodes waiting on it
      /// (`<img>` elements, `background-image` layers and `mask-image` layers).
      fn apply_loaded_image(&mut self, url: &str, image: ImageData) {
-@@ -1541,25 +3931,108 @@
+@@ -1541,25 +3939,108 @@
                      if element.custom_widget_data().is_some() {
                          continue;
                      }
@@ -9194,7 +9202,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
                  }
              }
          }
-@@ -1580,7 +4053,75 @@
+@@ -1580,7 +4061,75 @@
          self.snapshot_node_impl(node_id, None)
      }
  
@@ -9270,7 +9278,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          let node = &mut self.nodes[node_id];
  
          // Do not snapshot nodes that have never been styled. A snapshot records an element's
-@@ -1623,13 +4164,13 @@
+@@ -1623,13 +4172,13 @@
  
                          let value = if attr.name.local == local_name!("id") {
                              AttrValue::Atom(Atom::from(&*attr.value))
@@ -9287,7 +9295,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
                          } else {
                              AttrValue::String(attr.value.clone())
                          };
-@@ -1691,6 +4232,13 @@
+@@ -1691,6 +4240,13 @@
          })
      }
  
@@ -9301,7 +9309,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      /// Apply a state change (hover/focus/active/etc affecting the given [`ElementState`]
      /// bits) to a node, taking a state-only snapshot beforehand if any style rule
      /// depends on those bits.
-@@ -1700,14 +4248,24 @@
+@@ -1700,14 +4256,24 @@
          state: ElementState,
          cb: impl FnOnce(&mut Node),
      ) {
@@ -9329,7 +9337,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          self.hit_with_scrollbar(x, y).0
      }
  
-@@ -1718,7 +4276,7 @@
+@@ -1718,7 +4284,7 @@
      /// This implements the hit-testing semantics of `document.elementFromPoint()`.
      /// Hit testing consults layout, so [`resolve`](Self::resolve) should be called
      /// before this method to ensure layout is up to date.
@@ -9338,7 +9346,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          let viewport = self.viewport();
          let scale = viewport.scale();
          let (viewport_width, viewport_height) = (
-@@ -1753,7 +4311,7 @@
+@@ -1753,7 +4319,7 @@
      /// by its ancestor elements (which is correct for non-overlapping content).
      /// As with [`element_from_point`](Self::element_from_point), layout should be
      /// resolved before calling this method.
@@ -9347,7 +9355,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          let mut element_ids = Vec::new();
          let mut current = self.element_from_point(x, y);
          while let Some(node_id) = current {
-@@ -1813,9 +4371,36 @@
+@@ -1813,9 +4379,36 @@
          Some(id)
      }
  
@@ -9384,7 +9392,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
              let shell_provider = self.shell_provider.clone();
              self.snapshot_node_and(id, ElementState::FOCUS | ElementState::FOCUSRING, |node| {
                  node.blur(shell_provider)
-@@ -1853,17 +4438,25 @@
+@@ -1853,17 +4446,25 @@
  
          // Remove focus from the old node
          if let Some(id) = self.focus_node_id {
@@ -9411,7 +9419,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  
          // Update :focus-within on the ancestor chains (shared prefix stays)
          let old_node_path = self.maybe_node_element_ancestors(self.focus_node_id);
-@@ -1895,6 +4488,48 @@
+@@ -1895,6 +4496,48 @@
          true
      }
  
@@ -9460,7 +9468,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub fn active_node(&mut self) -> bool {
          let Some(hover_node_id) = self.get_hover_node_id() else {
              return false;
-@@ -1991,10 +4626,14 @@
+@@ -1991,10 +4634,14 @@
      /// thumb under the point (shares the traversal, so it costs nothing
      /// extra).
      pub(crate) fn hit_with_scrollbar(
@@ -9476,7 +9484,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          if TDocument::as_node(&self.root_node())
              .first_element_child()
              .is_none()
-@@ -2003,13 +4642,81 @@
+@@ -2003,13 +4650,81 @@
              tracing::warn!("No DOM - not resolving hit test");
              return (None, None);
          }
@@ -9559,7 +9567,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub fn set_hover_to(&mut self, x: f32, y: f32) -> bool {
          // Record the pointer position in client (unscrolled) coordinates so
          // that `refresh_hover` can re-resolve hover state after layout or
-@@ -2038,43 +4745,163 @@
+@@ -2038,43 +4753,163 @@
                  self.show_scrollbars(scrollbar.node_id);
              }
          }
@@ -9752,7 +9760,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          true
      }
  
-@@ -2083,6 +4910,16 @@
+@@ -2083,6 +4918,16 @@
          // hover state against it.
          self.last_client_pointer_position = None;
          self.hover_hit_node_id = None;
@@ -9769,7 +9777,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  
          let Some(hover_node_id) = self.hover_node_id else {
              return false;
-@@ -2147,10 +4984,414 @@
+@@ -2147,10 +4992,414 @@
          self.mousedown_node_id
      }
  
@@ -10184,7 +10192,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      }
  
      /// Returns the current CSS media type used to evaluate `@media` rules.
-@@ -2168,6 +5409,33 @@
+@@ -2168,6 +5417,33 @@
          self.queue_device_changes(DeviceChanges::MEDIA_TYPE);
      }
  
@@ -10218,7 +10226,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub fn viewport(&self) -> &Viewport {
          &self.viewport
      }
-@@ -2188,6 +5456,12 @@
+@@ -2188,6 +5464,12 @@
          self.viewport.clone()
      }
  
@@ -10231,7 +10239,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      /// Returns whether incremental layout is currently enabled for this document.
      ///
      /// Both modes run the same style → damage → box construction → layout
-@@ -2248,6 +5522,111 @@
+@@ -2248,6 +5530,111 @@
  
      /// Record pending [`DeviceChanges`] and request a redraw so that they are
      /// flushed (via [`Self::flush_pending_device_changes`]) on the next resolve.
@@ -10343,7 +10351,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub(crate) fn queue_device_changes(&mut self, changes: DeviceChanges) {
          if changes.is_empty() {
              return;
-@@ -2264,12 +5643,15 @@
+@@ -2264,12 +5651,15 @@
              return;
          }
  
@@ -10364,7 +10372,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  
          // Text is shaped at a specific scale factor, so cached inline layouts
          // must be invalidated when the scale changes, as must every node's
-@@ -2282,13 +5664,18 @@
+@@ -2282,13 +5672,18 @@
          // Color-scheme changes affect values that are resolved at cascade time
          // (`light-dark()`, system colors) without necessarily flipping any
          // media query result, so conservatively recascade the whole tree.
@@ -10384,7 +10392,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      /// Update the device and reset the stylist to process the new size
      pub fn set_stylist_device(&mut self, device: Device) {
          // Seed the new device with the root element's current style and font-relative
-@@ -2314,9 +5701,26 @@
+@@ -2314,9 +5709,26 @@
          drop(root_styles);
  
          let old_device = self.stylist.device();
@@ -10412,7 +10420,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          let origins = {
              let guard = &self.guard;
              let guards = StylesheetGuards {
-@@ -2338,7 +5742,9 @@
+@@ -2338,7 +5750,9 @@
          // when the viewport size changes, even if no media query results
          // changed. Invalidate just the elements whose styles use viewport
          // units (tracked via per-element computed value flags).
@@ -10423,7 +10431,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
              if self
                  .stylist
                  .get_custom_property_initial_values_flags()
-@@ -2460,10 +5866,19 @@
+@@ -2460,10 +5874,19 @@
              pos.x += node.unrounded_layout().location.x - node.scroll_offset().x as f32;
              pos.y += node.unrounded_layout().location.y - node.scroll_offset().y as f32;
              current = node.containing_block();
@@ -10443,7 +10451,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      /// Computes the size and position of the `Node` relative to the viewport
      pub fn get_client_bounding_rect(&self, node_id: NodeId) -> Option<BoundingRect> {
          // Non-atomic inline elements have no layout box of their own: return
-@@ -2620,6 +6035,35 @@
+@@ -2620,6 +6043,35 @@
          self.find_element_by_tag_name(&local_name!("title"))
      }
  
@@ -10479,7 +10487,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub fn with_text_input(
          &mut self,
          node_id: NodeId,
-@@ -2643,12 +6087,22 @@
+@@ -2643,12 +6095,22 @@
      /// Recompute the scroll offset of the text input at `node_id` (if any) so that its caret
      /// remains visible within the input's content box.
      pub(crate) fn clamp_text_input_scroll(&mut self, node_id: NodeId) {
@@ -10507,7 +10515,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  
          if let Some(text_input) = node
              .element_data_mut()
-@@ -2677,7 +6131,7 @@
+@@ -2677,7 +6139,7 @@
      /// Find the text position (inline_root_id, byte_offset) at a given point.
      /// Uses hit() for proper coordinate transformation, then finds the inline root
      /// and byte offset.
@@ -10516,7 +10524,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          let hit = self.hit(x, y)?;
          let hit_node = self.get_node(hit.node_id)?;
          let inline_root = hit_node.inline_root_ancestor()?;
-@@ -2835,6 +6289,10 @@
+@@ -2835,6 +6297,10 @@
      /// Get all selection ranges as Vec<(node_id, start_offset, end_offset)>.
      /// Returns empty vec if no selection.
      pub fn get_text_selection_ranges(&self) -> Vec<(NodeId, usize, usize)> {
@@ -10527,7 +10535,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          let lookup = |parent_id, idx| self.find_anonymous_block_by_index(parent_id, idx);
  
          let anchor_node = match self.text_selection.anchor.resolve_node_id(lookup) {
-@@ -3463,7 +6921,7 @@
+@@ -3463,7 +6929,7 @@
  
          let background_image_url = |doc: &BaseDocument, id: NodeId| -> Option<String> {
              let elem = doc.nodes[id].data.downcast_element().unwrap();
@@ -10536,7 +10544,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
                  .first()
                  .and_then(|img| img.as_ref())
                  .map(|img| img.url.as_str().to_string())
-@@ -3782,6 +7240,7 @@
+@@ -3782,6 +7248,7 @@
                      family_name: Some(String::from(ALIAS)),
                      weight: Some(800.0),
                      style: Some(parley::fontique::FontStyle::Italic),
@@ -10544,7 +10552,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
                  },
              )),
          };
-@@ -3804,6 +7263,52 @@
+@@ -3804,6 +7271,52 @@
               not the font file's internal `name` table entry",
          );
      }
@@ -10597,7 +10605,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  }
  
  #[cfg(test)]
-@@ -3846,3 +7351,192 @@
+@@ -3846,3 +7359,192 @@
          assert!(doc.has_changes());
      }
  }
@@ -26762,7 +26770,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
                          }
                          builder.push_inline_box(InlineBox {
                              id: node_id.as_u64(),
-@@ -284,22 +2963,1802 @@
+@@ -284,22 +2963,1803 @@
                                  .primary_styles()
                                  .map(|s| stylo_to_parley::vertical_align(&s))
                                  .unwrap_or_default(),
@@ -28570,6 +28578,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +    node_id: NodeId,
 +) -> Option<TextAnnotation> {
 +    let style = nodes[node_id].primary_styles()?;
++    emphasis_mark(&style.get_inherited_text().text_emphasis_style)?;
 +    let parley_style = stylo_to_parley::style(node_id, &style);
 +    let (mut layout, under) = emphasis_layout(layout_ctx, font_ctx, scale, &style, parley_style)?;
 +    layout.break_all_lines(None);
@@ -34107,8 +34116,44 @@ new file mode 100644
 diff --git a/packages/blitz-dom/src/layout/list.rs b/packages/blitz-dom/src/layout/list.rs
 --- a/packages/blitz-dom/src/layout/list.rs
 +++ b/packages/blitz-dom/src/layout/list.rs
-@@ -22,37 +22,116 @@
+@@ -20,39 +20,181 @@
+     index: &mut usize,
+     reversed: bool,
      node_id: NodeId,
++) {
++    use style::selector_parser::PseudoElement;
++    use style::stylesheets::Origin;
++    let has_author_or_user_marker_rules = doc
++        .stylist
++        .cascade_data()
++        .borrow_for_origin(Origin::Author)
++        .has_rules_for_pseudo(&PseudoElement::Marker)
++        || doc
++            .stylist
++            .cascade_data()
++            .borrow_for_origin(Origin::User)
++            .has_rules_for_pseudo(&PseudoElement::Marker);
++    let mut symbol_cache = style::FxHashMap::default();
++    collect_list_item_children_inner(
++        doc,
++        index,
++        reversed,
++        node_id,
++        has_author_or_user_marker_rules,
++        &mut symbol_cache,
++    );
++}
++
++type SymbolMarkerCache =
++    style::FxHashMap<(usize, bool, Option<bool>), std::sync::Arc<parley::Layout<crate::node::TextBrush>>>;
++
++fn collect_list_item_children_inner(
++    doc: &mut BaseDocument,
++    index: &mut usize,
++    reversed: bool,
++    node_id: NodeId,
++    has_author_or_user_marker_rules: bool,
++    symbol_cache: &mut SymbolMarkerCache,
  ) {
      let mut children = doc.nodes[node_id].children.clone();
 +    // pyro: a `::before` or `::after` box is a list item too (`display: list-item`).
@@ -34137,7 +34182,9 @@ diff --git a/packages/blitz-dom/src/layout/list.rs b/packages/blitz-dom/src/layo
 +            };
 +            pseudo.copied().unwrap_or(*index as i32 + 1)
 +        };
-+        if let Some(layout) = node_list_item_child(doc, child, number) {
++        if let Some(layout) =
++            node_list_item_child(doc, child, number, has_author_or_user_marker_rules, symbol_cache)
++        {
              let node = &mut doc.nodes[child];
 -            node.element_data_mut().unwrap().list_item_data = Some(Box::new(layout));
 +            let element_data = node.element_data_mut().unwrap();
@@ -34155,7 +34202,16 @@ diff --git a/packages/blitz-dom/src/layout/list.rs b/packages/blitz-dom/src/layo
 +            }
              *index += 1;
 -            collect_list_item_children(doc, index, reversed, child);
-+            crate::util::ensure_stack(|| collect_list_item_children(doc, index, reversed, child));
++            crate::util::ensure_stack(|| {
++                collect_list_item_children_inner(
++                    doc,
++                    index,
++                    reversed,
++                    child,
++                    has_author_or_user_marker_rules,
++                    symbol_cache,
++                )
++            });
          } else {
              // Unset marker in case it was previously set
              let node = &mut doc.nodes[child];
@@ -34178,10 +34234,26 @@ diff --git a/packages/blitz-dom/src/layout/list.rs b/packages/blitz-dom/src/layo
 +                        && display.inside() == style::values::specified::box_::DisplayInside::Flow)
 +            }) {
 +                match list_numbering(doc, child) {
-+                    Some((mut own, own_reversed)) => {
-+                        crate::util::ensure_stack(|| collect_list_item_children(doc, &mut own, own_reversed, child))
-+                    }
-+                    None => crate::util::ensure_stack(|| collect_list_item_children(doc, index, reversed, child)),
++                    Some((mut own, own_reversed)) => crate::util::ensure_stack(|| {
++                        collect_list_item_children_inner(
++                            doc,
++                            &mut own,
++                            own_reversed,
++                            child,
++                            has_author_or_user_marker_rules,
++                            symbol_cache,
++                        )
++                    }),
++                    None => crate::util::ensure_stack(|| {
++                        collect_list_item_children_inner(
++                            doc,
++                            index,
++                            reversed,
++                            child,
++                            has_author_or_user_marker_rules,
++                            symbol_cache,
++                        )
++                    }),
 +                }
              }
          }
@@ -34216,6 +34288,8 @@ diff --git a/packages/blitz-dom/src/layout/list.rs b/packages/blitz-dom/src/layo
      child_id: NodeId,
 -    index: usize,
 +    number: i32,
++    has_author_or_user_marker_rules: bool,
++    symbol_cache: &mut SymbolMarkerCache,
  ) -> Option<ListItemLayout> {
      let node = &doc.nodes[child_id];
  
@@ -34232,7 +34306,7 @@ diff --git a/packages/blitz-dom/src/layout/list.rs b/packages/blitz-dom/src/layo
      {
          return None;
      }
-@@ -71,17 +150,170 @@
+@@ -71,55 +213,538 @@
          return None;
      };
  
@@ -34274,9 +34348,37 @@ diff --git a/packages/blitz-dom/src/layout/list.rs b/packages/blitz-dom/src/layo
 +        )
 +            .then(default_size),
 +    };
++    // pyro: when no author/user `::marker` rule exists (and the item is not in a shadow tree,
++    // has no `::marker` animations, no `text-combine-upright`, no `text-transform` override needed,
++    // and is not one of the UA-suppressed element tags), only the UA universal `::marker` rule
++    // applies (`unicode-bidi: isolate; font-variant-numeric: tabular-nums; text-transform: none;
++    // text-indent: 0`). Skipping Stylo pseudo-style cascade and `marker_style_node` slab
++    // allocation avoids O(N) cascades, slab nodes, and Parley marker builds on long lists.
++    let ua_only_marker = !has_author_or_user_marker_rules
++        && {
++            use style::dom::TElement;
++            let n = &doc.nodes[child_id];
++            n.containing_shadow().is_none()
++                && n.element_data().is_some_and(|e| {
++                    e.sampled_marker().is_none()
++                        && !matches!(
++                            e.name.local.as_ref(),
++                            "geolocation" | "install" | "usermedia" | "camera" | "microphone"
++                        )
++                })
++        }
++        && matches!(
++            styles.get_inherited_text().text_combine_upright,
++            style::values::computed::text::TextCombineUpright::None
++        )
++        && styles.get_inherited_text().text_transform.is_empty();
 +    // pyro: the item's `::marker` style, on a node of its own (the marker text's brush), and
 +    // the marker's `content`: `none` leaves no marker, strings replace it (CSS Lists 3 § 3.2).
-+    let (marker_style, rule_style) = item_marker_style(doc, child_id, &styles);
++    let (marker_style, rule_style) = if ua_only_marker {
++        (None, None)
++    } else {
++        item_marker_style(doc, child_id, &styles)
++    };
 +    // pyro: content that reads other counters is evaluated with the document's counters
 +    // (`layout::counters`); the first such marker turns that evaluation on.
 +    let content = match rule_style.as_ref() {
@@ -34378,73 +34480,119 @@ diff --git a/packages/blitz-dom/src/layout/list.rs b/packages/blitz-dom/src/layo
 +        }
          ListStylePosition::Outside => {
 -            let mut parley_style = stylo_to_parley::style(child_id, &styles);
-+            let mut parley_style = stylo_to_parley::style(brush, text_style);
-+            // pyro: an outside marker is `white-space: pre` whatever its style says, as Chrome's
-+            // style adjuster makes it (the UA sheet leaves inside markers the item's white-space):
-+            // its suffix space takes room, as a no-break space of a `content` string does, and
-+            // it never wraps.
-+            parley_style.white_space_collapse = parley::WhiteSpaceCollapse::Preserve;
-+            parley_style.text_wrap_mode = parley::TextWrapMode::NoWrap;
-+            match tabular_nums {
-+                Some(true) => {
-+                    parley_style.font_features = parley::FontFeatures::List(std::borrow::Cow::Owned(
-+                        stylo_to_parley::with_tabular_nums(&parley_style.font_features),
-+                    ));
-+                }
-+                Some(false) => {
-+                    parley_style.font_features = parley::FontFeatures::List(std::borrow::Cow::Owned(
-+                        stylo_to_parley::without_tabular_nums(&parley_style.font_features),
-+                    ));
-+                }
-+                None => {}
-+            }
- 
--            if let Some(font_family) = font_for_bullet_style(list_style_type) {
 +            // pyro: blitz-paint paints a disc, circle or square as a shape sized from the item's
 +            // font (Blink's `ListMarker::RelativeSymbolMarkerRect`), so their layout is a line of
-+            // that font.
++            // that font (always `"x"`). Items sharing the same `ComputedValues` reuse one `Arc`.
 +            let symbol = matches!(marker, Marker::Char('•' | '◦' | '▪') | Marker::Image { .. });
-+            // (A `content` string is text in the marker's own font.)
-+            if let Some(font_family) = font_for_bullet_style(list_style_type).filter(|_| !symbol && !from_content) {
-                 parley_style.font_family = font_family;
-             }
- 
-@@ -93,18 +325,34 @@
-                 true,
-                 &parley_style,
-             );
-+            // pyro: the marker's text is a paragraph of the item's direction (an isolate).
-+            builder.set_base_direction(if text_style.clone_direction() == style::computed_values::direction::T::Rtl {
-+                parley::BaseDirection::Rtl
++            let is_rtl = text_style.clone_direction() == style::computed_values::direction::T::Rtl;
++            let cache_key = if symbol && marker_style.is_none() {
++                Some((styles.raw_ptr().as_ptr() as usize, is_rtl, tabular_nums))
 +            } else {
-+                parley::BaseDirection::Ltr
-+            });
++                None
++            };
++            let layout = if let Some(cached) = cache_key.and_then(|k| symbol_cache.get(&k)) {
++                std::sync::Arc::clone(cached)
++            } else {
++                let mut parley_style = stylo_to_parley::style(brush, text_style);
++                // pyro: an outside marker is `white-space: pre` whatever its style says, as Chrome's
++                // style adjuster makes it (the UA sheet leaves inside markers the item's white-space):
++                // its suffix space takes room, as a no-break space of a `content` string does, and
++                // it never wraps.
++                parley_style.white_space_collapse = parley::WhiteSpaceCollapse::Preserve;
++                parley_style.text_wrap_mode = parley::TextWrapMode::NoWrap;
++                match tabular_nums {
++                    Some(true) => {
++                        parley_style.font_features = parley::FontFeatures::List(std::borrow::Cow::Owned(
++                            stylo_to_parley::with_tabular_nums(&parley_style.font_features),
++                        ));
++                    }
++                    Some(false) => {
++                        parley_style.font_features = parley::FontFeatures::List(std::borrow::Cow::Owned(
++                            stylo_to_parley::without_tabular_nums(&parley_style.font_features),
++                        ));
++                    }
++                    None => {}
++                }
  
-             match &marker {
-+                Marker::Char(_) | Marker::Image { .. } if symbol => builder.push_text("x"),
-                 Marker::Char(char) => {
-                     let mut buf = [0u8; 4];
-                     builder.push_text(char.encode_utf8(&mut buf));
+-            if let Some(font_family) = font_for_bullet_style(list_style_type) {
+-                parley_style.font_family = font_family;
+-            }
++                // (A `content` string is text in the marker's own font.)
++                if let Some(font_family) = font_for_bullet_style(list_style_type).filter(|_| !symbol && !from_content) {
++                    parley_style.font_family = font_family;
++                }
++
++                // Create a parley tree builder
++                let mut font_ctx = doc.font_ctx.lock().unwrap();
++                let mut builder = doc.layout_ctx.tree_builder(
++                    &mut font_ctx,
++                    doc.viewport.scale(),
++                    true,
++                    &parley_style,
++                );
++                // pyro: the marker's text is a paragraph of the item's direction (an isolate).
++                builder.set_base_direction(if is_rtl {
++                    parley::BaseDirection::Rtl
++                } else {
++                    parley::BaseDirection::Ltr
++                });
++
++                match &marker {
++                    Marker::Char(_) | Marker::Image { .. } if symbol => builder.push_text("x"),
++                    Marker::Char(char) => {
++                        let mut buf = [0u8; 4];
++                        builder.push_text(char.encode_utf8(&mut buf));
++                    }
++                    Marker::String(str) => builder.push_text(str),
++                    Marker::Image { .. } => {}
++                };
+ 
+-            // Create a parley tree builder
+-            let mut font_ctx = doc.font_ctx.lock().unwrap();
+-            let mut builder = doc.layout_ctx.tree_builder(
+-                &mut font_ctx,
+-                doc.viewport.scale(),
+-                true,
+-                &parley_style,
+-            );
+-
+-            match &marker {
+-                Marker::Char(char) => {
+-                    let mut buf = [0u8; 4];
+-                    builder.push_text(char.encode_utf8(&mut buf));
++                let mut layout = builder.build().0;
++                let width = layout.calculate_content_widths().max;
++                layout.break_all_lines(Some(width));
++                let arc = std::sync::Arc::new(layout);
++                if let Some(k) = cache_key {
++                    symbol_cache.insert(k, std::sync::Arc::clone(&arc));
                  }
-                 Marker::String(str) => builder.push_text(str),
-+                Marker::Image { .. } => {}
+-                Marker::String(str) => builder.push_text(str),
++                arc
              };
- 
-             let mut layout = builder.build().0;
-             let width = layout.calculate_content_widths().max;
-             layout.break_all_lines(Some(width));
 +            // pyro: its emphasis marks (`text-emphasis`), drawn as over the item's text.
-+            annotations.extend(super::inline::build::marker_emphasis(
-+                &doc.nodes,
-+                &mut doc.layout_ctx,
-+                &mut font_ctx,
-+                doc.viewport.scale(),
-+                brush,
-+            ));
++            if !matches!(
++                text_style.get_inherited_text().text_emphasis_style,
++                style::values::computed::text::TextEmphasisStyle::None
++            ) {
++                let mut font_ctx = doc.font_ctx.lock().unwrap();
++                annotations.extend(super::inline::build::marker_emphasis(
++                    &doc.nodes,
++                    &mut doc.layout_ctx,
++                    &mut font_ctx,
++                    doc.viewport.scale(),
++                    brush,
++                ));
++            }
  
-             ListItemLayoutPosition::Outside(Box::new(layout))
+-            let mut layout = builder.build().0;
+-            let width = layout.calculate_content_widths().max;
+-            layout.break_all_lines(Some(width));
+-
+-            ListItemLayoutPosition::Outside(Box::new(layout))
++            ListItemLayoutPosition::Outside(layout)
          }
-@@ -112,14 +360,279 @@
+     };
  
      Some(ListItemLayout {
          marker,
@@ -34726,7 +34874,7 @@ diff --git a/packages/blitz-dom/src/layout/list.rs b/packages/blitz-dom/src/layo
          CounterStyle::None => return None,
          CounterStyle::Name(name) => match &*name.0 {
              "lower-alpha" => {
-@@ -132,45 +645,98 @@
+@@ -132,45 +757,98 @@
                  build_alpha_marker(index, &mut marker);
                  Marker::String(format!("{}. ", marker.to_ascii_uppercase()))
              }
@@ -34845,7 +34993,7 @@ diff --git a/packages/blitz-dom/src/layout/list.rs b/packages/blitz-dom/src/layo
  const ALPHABET: [char; 26] = [
      'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's',
      't', 'u', 'v', 'w', 'x', 'y', 'z',
-@@ -199,29 +765,31 @@
+@@ -199,29 +877,31 @@
      use super::marker_for_style;
  
      fn list_style(s: &str) -> ListStyleType {
@@ -34885,7 +35033,7 @@ diff --git a/packages/blitz-dom/src/layout/list.rs b/packages/blitz-dom/src/layo
          assert_eq!(result_1, Some(Marker::String("a. ".to_string())));
          assert_eq!(result_2, Some(Marker::String("b. ".to_string())));
          assert_eq!(result_extended_1, Some(Marker::String("aa. ".to_string())));
-@@ -230,10 +798,10 @@
+@@ -230,10 +910,10 @@
  
      #[test]
      fn test_marker_for_upper_alpha() {
@@ -76179,7 +76327,7 @@ diff --git a/packages/blitz-dom/src/node/element.rs b/packages/blitz-dom/src/nod
  }
  
  //We seperate chars from strings in order to optimise rendering - ie not needing to
-@@ -966,6 +1899,9 @@
+@@ -966,13 +1899,16 @@
  pub enum Marker {
      Char(char),
      String(String),
@@ -76189,6 +76337,14 @@ diff --git a/packages/blitz-dom/src/node/element.rs b/packages/blitz-dom/src/nod
  }
  
  //Value depends on list-style-position, determining whether a seperate layout is created for it
+ #[derive(Clone)]
+ pub enum ListItemLayoutPosition {
+     Inside,
+-    Outside(Box<parley::Layout<TextBrush>>),
++    Outside(std::sync::Arc<parley::Layout<TextBrush>>),
+ }
+ 
+ impl std::fmt::Debug for ListItemLayout {
 @@ -1054,9 +1990,10 @@
                  data.scroll_offset > 0.0,
                  "expected horizontal scroll for overflowing single-line input"
@@ -76620,16 +76776,16 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
  impl NodeFlags {
      #[inline(always)]
      pub fn is_inline_root(&self) -> bool {
-@@ -84,6 +415,38 @@
+@@ -84,9 +415,56 @@
          self.remove(Self::IS_INLINE_ROOT);
          self.remove(Self::IS_TABLE_ROOT);
          self.remove(Self::IS_INLINE_WITH_ONLY_BLOCK_CHILDREN);
 +        self.remove(Self::IS_SPLIT_INLINE);
 +        self.remove(Self::IS_MATH_FRACTION);
 +        self.remove(Self::IS_MATH_BOX);
-+    }
-+}
-+
+     }
+ }
+ 
 +/// Cold per-node layout/anchor state, allocated lazily behind [`Node::rare`].
 +pub struct NodeRareData {
 +    /// pyro: the anonymous inline table a table part of an inline box is wrapped in
@@ -76656,10 +76812,28 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
 +            anchor_invalid: Cell::new(false),
 +            oof_containing_block: Cell::new(None),
 +        }
-     }
- }
- 
-@@ -101,15 +464,16 @@
++    }
++}
++
++/// pyro: lazy vertical hit-test index for containers with many `paint_children` (> 32),
++/// keyed on `NodeTree::geometry_generation()`, `scale`, and `paint_children` endpoints.
++pub(crate) struct HitYIndex {
++    pub(crate) epoch: u64,
++    pub(crate) scale: f64,
++    pub(crate) len: usize,
++    pub(crate) first_id: NodeId,
++    pub(crate) last_id: NodeId,
++    pub(crate) has_items: bool,
++    /// When `Some`, every child in `paint_children` is an in-flow, non-transformed,
++    /// non-ink-overflow, non-stacking-context box with monotonically non-decreasing
++    /// `y_top`; each entry is `(y_top, prefix_max_y_bottom)` in this node's local coords.
++    pub(crate) vertical_bands: Option<Vec<(f32, f32)>>,
++}
++
+ pub struct Node {
+     // The actual tree we belong to. This is unsafe!!
+     tree: *mut crate::NodeTree,
+@@ -101,15 +479,16 @@
      pub layout_parent: Cell<Option<NodeId>>,
      /// A separate child list that includes anonymous collections of inline elements
      pub layout_children: RefCell<Option<ThinVec<NodeId>>>,
@@ -76681,7 +76855,16 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      /// Anonymous block boxes created for this node during layout construction.
      ///
      /// Anonymous blocks live only in the slab (they are not part of the DOM
-@@ -130,6 +494,10 @@
+@@ -118,6 +497,8 @@
+     pub anonymous_blocks: ThinVec<NodeId>,
+     /// The same as layout_children, but sorted by z-index
+     pub paint_children: RefCell<Option<ThinVec<NodeId>>>,
++    /// pyro: lazy vertical hit-test index for containers with many `paint_children`.
++    pub(crate) hit_y_index: RefCell<Option<Box<HitYIndex>>>,
+     pub stacking_context: Option<Box<StackingContext>>,
+     /// The hoisted entries this node's subtree pushed into the enclosing
+     /// stacking context on its last (non-skipped) paint-tree build. Replayed
+@@ -130,6 +511,10 @@
      /// Written by the style traversal from the node's new primary style, so that layout
      /// passes can test it without reading styles.
      pub out_of_flow: AtomicBool,
@@ -76692,7 +76875,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
  
      /// Node type (Element, TextNode, etc) specific data.
      ///
-@@ -143,11 +511,32 @@
+@@ -143,11 +528,32 @@
  unsafe impl Send for Node {}
  unsafe impl Sync for Node {}
  
@@ -76726,7 +76909,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
              $(
                  $(#[$meta])*
                  #[inline]
-@@ -236,19 +625,7 @@
+@@ -236,19 +642,7 @@
      pub fn clear_layout_cache(&mut self) {
          if let Some(layout_data) = self.try_layout_data_mut() {
              layout_data.cache.clear();
@@ -76747,7 +76930,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
          }
      }
  
-@@ -267,9 +644,23 @@
+@@ -267,9 +661,23 @@
          &self.layout_data().unrounded_layout
      }
  
@@ -76774,7 +76957,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      }
  
      #[inline]
-@@ -289,9 +680,187 @@
+@@ -289,9 +697,187 @@
  
      #[inline]
      pub fn scroll_offset_mut(&mut self) -> &mut crate::Point<f64> {
@@ -76962,7 +77145,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      #[inline]
      pub fn scrollable_overflow(&self) -> &KurboRect {
          &self.layout_data().scrollable_overflow
-@@ -302,6 +871,28 @@
+@@ -302,6 +888,28 @@
          &mut self.layout_data_mut().scrollable_overflow
      }
  
@@ -76991,7 +77174,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      /// Style data from stylo, if this node kind carries it (element or document
      /// nodes). Returns `None` for text/comment nodes.
      #[inline]
-@@ -367,7 +958,7 @@
+@@ -367,7 +975,7 @@
      #[inline]
      pub fn has_snapshot(&self) -> bool {
          match &self.data {
@@ -77000,7 +77183,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
              NodeData::Document(data) => data.has_snapshot,
              _ => false,
          }
-@@ -376,7 +967,7 @@
+@@ -376,7 +984,7 @@
      #[inline]
      pub fn set_has_snapshot(&mut self, value: bool) {
          match &mut self.data {
@@ -77009,7 +77192,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
              NodeData::Document(data) => data.has_snapshot = value,
              _ => {}
          }
-@@ -417,7 +1008,8 @@
+@@ -417,38 +1025,490 @@
              parent: None,
              children: ThinVec::new(),
              layout_parent: Cell::new(None),
@@ -77019,7 +77202,8 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
              layout_children: RefCell::new(None),
              hoisted_children: RefCell::new(ThinVec::new()),
              anonymous_blocks: ThinVec::new(),
-@@ -425,30 +1017,480 @@
+             paint_children: RefCell::new(None),
++            hit_y_index: RefCell::new(None),
              stacking_context: None,
              sc_contribution_cache: RefCell::new(ThinVec::new()),
  
@@ -77516,7 +77700,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
  
          let slot = self.transform_mut();
          match (slot.as_deref_mut(), transform) {
-@@ -456,7 +1498,45 @@
+@@ -456,7 +1516,45 @@
              (None, Some(new)) => *slot = Some(Box::new(new)),
              (_, None) => *slot = None,
          }
@@ -77563,7 +77747,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      }
  
      pub fn pe_by_index(&self, index: usize) -> Option<NodeId> {
-@@ -467,6 +1547,33 @@
+@@ -467,6 +1565,33 @@
          }
      }
  
@@ -77597,7 +77781,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      pub fn set_pe_by_index(&mut self, index: usize, value: Option<NodeId>) {
          let Some(data) = self.element_data_mut() else {
              return;
-@@ -478,18 +1585,109 @@
+@@ -478,18 +1603,109 @@
          }
      }
  
@@ -77708,7 +77892,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
          let style = self.primary_styles();
          let style = style.as_ref();
  
-@@ -514,14 +1712,35 @@
+@@ -514,14 +1730,35 @@
          }
          let display = self.display_style().unwrap_or(StyloDisplay::inline());
          match display.outside() {
@@ -77748,7 +77932,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
                  } else {
                      false
                  }
-@@ -537,6 +1756,32 @@
+@@ -537,6 +1774,32 @@
              .contains(NodeFlags::IS_INLINE_WITH_ONLY_BLOCK_CHILDREN)
      }
  
@@ -77781,7 +77965,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      pub fn is_whitespace_node(&self) -> bool {
          match &self.data {
              NodeData::Text(data) => data.content.chars().all(|c| c.is_ascii_whitespace()),
-@@ -567,14 +1812,143 @@
+@@ -567,14 +1830,143 @@
                  | WhiteSpaceCollapse::PreserveSpaces,
              ) => false,
              Some(WhiteSpaceCollapse::PreserveBreaks) => !data.content.contains('\n'),
@@ -77927,7 +78111,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
              .unwrap_or(false)
      }
  
-@@ -633,6 +2007,56 @@
+@@ -633,6 +2025,56 @@
              .is_some_and(|flag| flag.load(Ordering::Relaxed))
      }
  
@@ -77984,7 +78168,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      /// Clears the damaged_descendants flag on this node.
      pub fn unset_damaged_descendants(&self) {
          if let Some(flag) = self.damaged_descendants_flag() {
-@@ -646,9 +2070,20 @@
+@@ -646,9 +2088,20 @@
      /// The invariant is: if a node carries damage (or needs damage-phase
      /// processing such as pseudo-element style syncing), then it and all of
      /// its ancestors have `damaged_descendants` set.
@@ -78006,7 +78190,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
                  return;
              }
          }
-@@ -658,11 +2093,64 @@
+@@ -658,7 +2111,11 @@
              // If this ancestor already has damaged_descendants set, we can stop
              // because all further ancestors must also have it set
              if let Some(flag) = parent.damaged_descendants_flag() {
@@ -78019,11 +78203,10 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
                      break;
                  }
              }
--            current_id = parent.parent;
-+            current_id = parent.parent;
-+        }
-+    }
-+
+@@ -666,6 +2123,55 @@
+         }
+     }
+ 
 +    /// [`Self::mark_damaged`], from `from`: marks it and its ancestors as having damaged
 +    /// descendants (a layout change: `update_unrounded_layout`, a rounded size a transform
 +    /// resolves against).
@@ -78070,10 +78253,13 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
 +                );
 +            }
 +            current = ancestor.parent;
-         }
-     }
- 
-@@ -761,8 +2249,8 @@
++        }
++    }
++
+     // pub fn damage_mut(&mut self) -> Option<&mut RestyleDamage> {
+     //     self.stylo_element_data
+     //         .get_mut()
+@@ -761,8 +2267,8 @@
  
      pub fn focus(&mut self, shell_provider: Arc<dyn ShellProvider>) {
          if let Some(data) = self.element_data_mut() {
@@ -78084,7 +78270,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
          }
          self.mark_ancestors_dirty();
  
-@@ -856,20 +2344,29 @@
+@@ -856,20 +2362,29 @@
      }
  
      pub fn text_input_v_centering_offset(&self, scale: f64) -> f64 {
@@ -78123,7 +78309,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
          }
  
          0.0
-@@ -945,6 +2442,11 @@
+@@ -945,6 +2460,11 @@
          self.downcast_element()?.attr(name)
      }
  
@@ -78135,7 +78321,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      pub fn has_attr(&self, name: impl PartialEq<LocalName>) -> bool {
          self.downcast_element()
              .is_some_and(|elem| elem.has_attr(name))
-@@ -965,11 +2467,14 @@
+@@ -965,11 +2485,14 @@
  pub struct TextNodeData {
      /// The textual content of the text node
      pub content: String,
@@ -78151,7 +78337,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      }
  }
  
-@@ -1024,16 +2529,32 @@
+@@ -1024,16 +2547,32 @@
      }
  
      // Get the index of the current node in the parents child list
@@ -78189,7 +78375,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      }
  
      // Get the nth node in the parents child list
-@@ -1061,6 +2582,11 @@
+@@ -1061,6 +2600,11 @@
          matches!(self.data, NodeData::Element { .. })
      }
  
@@ -78201,7 +78387,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      pub fn is_anonymous(&self) -> bool {
          matches!(self.data, NodeData::AnonymousBlock { .. })
      }
-@@ -1148,6 +2674,11 @@
+@@ -1148,6 +2692,11 @@
          Some(&attr.value)
      }
  
@@ -78213,7 +78399,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      pub fn primary_styles(&self) -> Option<impl Deref<Target = ServoArc<ComputedValues>>> {
          self.try_stylo_element_data()
              .and_then(|stylo| stylo.primary_styles())
-@@ -1161,35 +2692,294 @@
+@@ -1161,35 +2710,294 @@
      pub fn layout_style(&self) -> stylo_taffy::TaffyStyloStyle<ComputedStyleRef<'_>> {
          let styles = self
              .try_stylo_element_data()
@@ -78515,7 +78701,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      }
  
      /// The node's style for Taffy, expressed in the axes of the writing mode `layout_wm` (the writing
-@@ -1234,12 +3024,24 @@
+@@ -1234,12 +3042,24 @@
              .unwrap_or(stylo_taffy::WritingMode::empty())
      }
  
@@ -78543,7 +78729,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
                  if self.element_data().is_some_and(|el| el.is_button_input())
                      && !matches!(
                          display.inside(),
-@@ -1290,7 +3092,7 @@
+@@ -1290,7 +3110,7 @@
              }
              NodeData::Element(..) | NodeData::AnonymousBlock(..) => {
                  for child_id in self.children.iter() {
@@ -78552,7 +78738,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
                  }
              }
              _ => {}
-@@ -1327,8 +3129,47 @@
+@@ -1327,8 +3147,47 @@
              .unwrap_or(0)
      }
  
@@ -78601,7 +78787,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
          let Some(style) = self.primary_styles() else {
              return false;
          };
-@@ -1336,7 +3177,10 @@
+@@ -1336,7 +3195,10 @@
          let position = style.clone_position();
          let has_z_index = !style.clone_z_index().is_auto();
  
@@ -78613,7 +78799,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
              return true;
          }
  
-@@ -1358,10 +3202,37 @@
+@@ -1358,10 +3220,37 @@
              return true;
          }
  
@@ -78651,7 +78837,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
          if style.get_box().isolation == Isolation::Isolate {
              return true;
          }
-@@ -1369,7 +3240,48 @@
+@@ -1369,7 +3258,48 @@
          if style.get_effects().mix_blend_mode != style::computed_values::mix_blend_mode::T::Normal {
              return true;
          }
@@ -78701,7 +78887,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
  
          false
      }
-@@ -1397,12 +3309,14 @@
+@@ -1397,12 +3327,14 @@
              return true;
          }
  
@@ -78722,12 +78908,71 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      }
  
      /// Takes an (x, y) position (relative to the *parent's* top-left corner) and returns:
-@@ -1431,9 +3345,32 @@
+@@ -1431,9 +3363,91 @@
          y: f32,
          scale: f64,
          scrollbar: &mut Option<crate::node::ScrollbarRef>,
 +    ) -> Option<HitResult> {
 +        self.hit_inner_in_run(x, y, scale, scrollbar, None)
++    }
++
++    fn build_hit_y_index(&self, children: &[NodeId], epoch: u64, scale: f64) -> HitYIndex {
++        let tree = self.tree();
++        let mut has_items = false;
++        let mut monotonic = true;
++        let mut bands: Vec<(f32, f32)> = Vec::with_capacity(children.len());
++        let mut prev_top = f32::NEG_INFINITY;
++        let mut max_bot = f32::NEG_INFINITY;
++        for &cid in children {
++            let Some(child) = tree.get(cid) else {
++                monotonic = false;
++                continue;
++            };
++            let oof = child.taffy_position().is_out_of_flow();
++            if !oof && child.items_in_phases() {
++                has_items = true;
++                monotonic = false;
++            }
++            if !monotonic {
++                continue;
++            }
++            if oof
++                || child.transform().is_some()
++                || child.flags.contains(NodeFlags::HAS_INK_OVERFLOW)
++                || child.stacking_context.is_some()
++                || child.column_fragments().is_some()
++                || child.scroll_offset().y != 0.0
++                || child.paint_children.borrow().iter().flatten().any(|&gc| {
++                    tree.get(gc).is_some_and(|n| n.taffy_position().is_out_of_flow())
++                })
++            {
++                monotonic = false;
++                continue;
++            }
++            let layout = child.final_layout();
++            let loc_y = layout.location.y;
++            let ov_rect = layout.scrollable_overflow_rect;
++            let client_y = layout.border.top + layout.scrollbar_size.height;
++            let ov = child.scrollable_overflow().union(*child.hit_overflow());
++            let y_top = loc_y + 0.0_f32.min(ov_rect.top()).min((ov.y0 / scale) as f32);
++            let y_bot = loc_y + layout.size.height.max(ov_rect.bottom() + client_y).max((ov.y1 / scale) as f32);
++            if y_top < prev_top || !y_top.is_finite() || !y_bot.is_finite() {
++                monotonic = false;
++                continue;
++            }
++            prev_top = y_top;
++            max_bot = max_bot.max(y_bot);
++            bands.push((y_top, max_bot));
++        }
++        HitYIndex {
++            epoch,
++            scale,
++            len: children.len(),
++            first_id: children[0],
++            last_id: children[children.len() - 1],
++            has_items,
++            vertical_bands: (monotonic && !has_items).then_some(bands),
++        }
 +    }
 +
 +    fn hit_inner_in_run(
@@ -78755,7 +79000,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
  
          // Don't hit on visbility:hidden elements
          if let Some(style) = self.primary_styles() {
-@@ -1500,26 +3437,56 @@
+@@ -1500,26 +3514,56 @@
              || y < overflow_rect.top() + client_y
              || y > overflow_rect.bottom() + client_y);
  
@@ -78816,7 +79061,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
              return None;
          }
  
-@@ -1533,6 +3500,8 @@
+@@ -1533,6 +3577,8 @@
          {
              *scrollbar = Some(sb);
          }
@@ -78825,7 +79070,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
  
          // Text clusters and callers of the returned coordinates work in the
          // inline root's content box, but embedded boxes store border-box
-@@ -1541,10 +3510,7 @@
+@@ -1541,10 +3587,7 @@
          // padded inline root are hit one padding down and right of where
          // they are painted.
          let content_box_offset = if self.flags.is_inline_root() {
@@ -78837,7 +79082,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
          } else {
              taffy::Point { x: 0.0, y: 0.0 }
          };
-@@ -1556,30 +3522,46 @@
+@@ -1556,30 +3599,46 @@
                      let Some(child) = self.tree().get(hoisted_child.node_id) else {
                          continue;
                      };
@@ -78896,17 +79141,63 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
                      child_x -= self.scroll_offset().x as f32;
                      child_y -= self.scroll_offset().y as f32;
                      let viewport_scroll = self.tree().viewport_scroll();
-@@ -1590,25 +3572,93 @@
+@@ -1590,27 +3649,148 @@
                  child_x -= offset.x;
                  child_y -= offset.y;
              }
 -            if let Some(hit) = child.hit_inner(child_x, child_y, scale, scrollbar) {
 -                return Some(hit);
--            }
--        }
 +            let run = run.filter(|(columns, _)| columns.run_wrappers.contains(&child.id));
 +            crate::util::ensure_stack(|| child.hit_inner_in_run(child_x, child_y, scale, scrollbar, run))
 +        };
++
++        // Fast path for large containers (> 32 paint children): lazily build a
++        // `HitYIndex` keyed on `geometry_generation` + `scale` so repeated hit
++        // tests skip the O(N) `has_items()` scan and binary-search monotonic
++        // vertical block lists in O(log N) instead of scanning all N children.
++        let mut fast_children_checked = false;
++        let mut cached_has_items: Option<bool> = None;
++        if !items_only && !no_items && self.column_fragments().is_none() && !self.flags.is_inline_root() {
++            let paint_guard = self.paint_children.borrow();
++            if let Some(children) = paint_guard.as_deref() {
++                if children.len() > 32 {
++                    let epoch = self.tree().geometry_generation();
++                    let first_id = children[0];
++                    let last_id = children[children.len() - 1];
++                    let mut idx_slot = self.hit_y_index.borrow_mut();
++                    let valid = idx_slot.as_deref().is_some_and(|idx| {
++                        idx.epoch == epoch
++                            && idx.scale == scale
++                            && idx.len == children.len()
++                            && idx.first_id == first_id
++                            && idx.last_id == last_id
++                    });
++                    if !valid {
++                        *idx_slot = Some(Box::new(self.build_hit_y_index(children, epoch, scale)));
++                    }
++                    if let Some(idx) = idx_slot.as_deref() {
++                        cached_has_items = Some(idx.has_items);
++                        if let Some(bands) = idx.vertical_bands.as_deref() {
++                            let hi = bands.partition_point(|&(top, _)| top <= y);
++                            for i in (0..hi).rev() {
++                                if bands[i].1 < y {
++                                    break;
++                                }
++                                let Some(child) = self.tree().get(children[i]) else {
++                                    continue;
++                                };
++                                #[cfg(test)]
++                                crate::util::HIT_STEPS.with(|steps| steps.set(steps.get() + 1));
++                                if let Some(hit) = hit_child(child, scrollbar) {
++                                    return Some(hit);
++                                }
++                            }
++                            fast_children_checked = true;
++                        }
++                    }
++                }
+             }
+         }
  
 -        // Negative z_index hoisted children
 -        if matches_hoisted_content {
@@ -78919,6 +79210,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
 -                    let x = x - pos.x;
 -                    let y = y - pos.y;
 -                    if let Some(hit) = child.hit_inner(x, y, scale, scrollbar) {
++        if !fast_children_checked {
 +        // pyro: the items of a flex or grid child painted with the inline content of this box's
 +        // painter (`Node::items_in_phases`) lie over every child's own box painted with the block
 +        // backgrounds: they are hit first, as they paint (a later empty block's background does not
@@ -78926,6 +79218,9 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
 +        // (The positioned-level children painted after that content, a positioned sibling over
 +        // an item, go before the items: hit in reverse paint order with them.)
 +        let has_items = || {
++            if let Some(v) = cached_has_items {
++                return v;
++            }
 +            self.paint_children.borrow().iter().flatten().any(|&id| {
 +                self.tree().get(id).is_some_and(|c| !c.taffy_position().is_out_of_flow() && c.items_in_phases())
 +            })
@@ -78955,16 +79250,16 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
 +                if let Some(offset) = child.lifted_paint_offset(self.id) {
 +                    child_x -= offset.x;
 +                    child_y -= offset.y;
-                 }
++                }
 +                ITEMS_ONLY.set(true);
 +                let hit = crate::util::ensure_stack(|| child.hit_inner(child_x, child_y, scale, scrollbar));
 +                ITEMS_ONLY.set(false);
 +                if let Some(hit) = hit {
 +                    return Some(hit);
-+                }
+                 }
 +                items_done.insert(*child_id);
-+            }
-+        }
+             }
+         }
 +        // pyro: hit for its items alone (see above): its own box and content come in their turn.
 +        if items_only {
 +            for child_id in self.paint_children.borrow().iter().flatten().rev() {
@@ -79002,10 +79297,13 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
 +            NO_ITEMS.set(false);
 +            if let Some(hit) = hit {
 +                return Some(hit);
-             }
-         }
++            }
++        }
++        }
  
-@@ -1642,6 +3692,24 @@
+         // Inline children
+         if self.flags.is_inline_root() {
+@@ -1642,6 +3822,24 @@
              }
          }
  
@@ -79030,7 +79328,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
          // Self (this node)
          if matches_self && !pointer_events_none {
              return Some(HitResult {
-@@ -1716,7 +3784,7 @@
+@@ -1716,7 +3914,7 @@
              return false;
          };
          if self.flags.is_inline_root()
@@ -79039,7 +79337,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
          {
              return false;
          }
-@@ -1730,8 +3798,7 @@
+@@ -1730,8 +3928,7 @@
      /// `oof_containing_block` for a hoisted out-of-flow box, otherwise the
      /// `layout_parent`.
      pub fn containing_block(&self) -> Option<NodeId> {
@@ -79049,7 +79347,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
              .or_else(|| self.layout_parent.get())
      }
  
-@@ -1741,8 +3808,13 @@
+@@ -1741,8 +3938,13 @@
          let y = y + self.final_layout().location.y - self.scroll_offset().y as f32;
  
          // Recurse up the positioning hierarchy
@@ -79064,7 +79362,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
              .unwrap_or(crate::util::Point { x, y })
      }
  
-@@ -1787,13 +3859,45 @@
+@@ -1787,13 +3989,45 @@
      ///
      /// Returns `None` for nodes that have their own layout box.
      pub fn inline_fragment_boxes(&self) -> Option<impl Iterator<Item = taffy::Rect<f32>> + '_> {
@@ -79112,7 +79410,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
          let inline_layout = inline_root.element_data()?.inline_layout_data.as_ref()?;
          let layout = &inline_layout.layout;
          let scale = layout.scale();
-@@ -1818,8 +3922,37 @@
+@@ -1818,8 +4052,37 @@
  
          let root_layout = inline_root.unrounded_layout();
          let content_box_inset = root_layout.padding + root_layout.border;
@@ -79152,7 +79450,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
  
          fn union(acc: &mut Option<taffy::Rect<f32>>, left: f32, top: f32, right: f32, bottom: f32) {
              *acc = Some(match *acc {
-@@ -1856,8 +3989,11 @@
+@@ -1856,8 +4119,11 @@
                          // typographic metrics would otherwise produce rects
                          // that clip the rendered glyphs. This matches the
                          // geometry used for text selection highlights.
@@ -79166,7 +79464,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
                          union(&mut line_rect, x0, y0, x1, y1);
                      }
                      PositionedLayoutItem::InlineBox(inline_box) => {
-@@ -1877,11 +4013,46 @@
+@@ -1877,11 +4143,46 @@
                  }
              }
  
@@ -79218,7 +79516,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
              })
          }))
      }
-@@ -1938,14 +4109,14 @@
+@@ -1938,14 +4239,14 @@
      /// borders and scrollbar)
      pub fn client_width(&self) -> f32 {
          let layout = self.final_layout();
@@ -91136,7 +91434,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
  
          // Re-resolve the hover node from the pointer position against the fresh
          // layout. This must run *after* the damage/dirty flags are cleared
-@@ -143,326 +458,4500 @@
+@@ -143,326 +458,4525 @@
  
          let mut subdoc_is_animating = false;
          for &node_id in &self.sub_document_nodes {
@@ -91364,11 +91662,17 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +    /// determined yet (`update_content_visibility` determines it after their first layout).
 +    fn skip_new_content_visibility_auto(&mut self) {
 +        use crate::node::NodeFlags;
-+        let new: Vec<NodeId> = self
-+            .nodes
-+            .iter()
-+            .filter(|(_, node)| !node.flags.contains(NodeFlags::CV_DETERMINED) && Self::is_cv_auto(&self.nodes, node))
-+            .map(|(id, _)| id)
++        if self.cv_auto_candidates.is_empty() {
++            return;
++        }
++        let candidates = std::mem::take(&mut self.cv_auto_candidates);
++        let new: Vec<NodeId> = candidates
++            .into_iter()
++            .filter(|&id| {
++                self.nodes
++                    .get(id)
++                    .is_some_and(|node| !node.flags.contains(NodeFlags::CV_DETERMINED) && Self::is_cv_auto(&self.nodes, node))
++            })
 +            .collect();
 +        for id in new {
 +            let node = &mut self.nodes[id];
@@ -91522,12 +91826,12 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +                chain.push(n);
 +                steps.set(steps.get() + 1);
 +                at = nodes[n].parent;
++            }
++            for n in chain {
++                skipped_memo.insert(n, result);
              }
 -            let child_rect_in_self = self.resolve_transforms(pseudo, resolve_all);
 -            overflow = overflow.union(child_rect_in_self);
-+            for n in chain {
-+                skipped_memo.insert(n, result);
-+            }
 +            result
 +        };
 +        // A node's box to the document (CSS px) up its containing blocks as paint places it
@@ -91932,10 +92236,6 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
  
 -    pub fn resolve_deferred_tasks(&mut self) {
 -        let mut deferred_construction_nodes = std::mem::take(&mut self.deferred_construction_nodes);
--
--        // Deduplicate deferred tasks by node_id to avoid redundant work
--        deferred_construction_nodes.sort_unstable_by_key(|task| task.node_id);
--        deferred_construction_nodes.dedup_by_key(|task| task.node_id);
 +    /// pyro: whether some element may remember a size (`contain-intrinsic-size: auto` in an axis,
 +    /// or `content-visibility: auto`), as of the last style traversal.
 +    pub fn has_remembered_size_candidates(&self) -> bool {
@@ -91948,6 +92248,44 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +                .and_then(|node| node.subdoc())
 +                .is_some_and(|doc| doc.inner().has_remembered_size_candidates())
 +        })
++    }
+ 
+-        // Deduplicate deferred tasks by node_id to avoid redundant work
+-        deferred_construction_nodes.sort_unstable_by_key(|task| task.node_id);
+-        deferred_construction_nodes.dedup_by_key(|task| task.node_id);
++    /// pyro: after a style traversal (`stylo.rs`), each element that may remember a size forgets
++    /// it in each logical axis whose `contain-intrinsic-size` lost `auto`, at once (WPT css-sizing
++    /// `contain-intrinsic-size/auto-006`, "Losing cis:auto removes last remembered size
++    /// immediately"); one with `auto` in neither axis, or removed, leaves the set. One not styled
++    /// (in a `display: none` subtree) keeps its sizes: they survive its box (`auto-006`).
++    pub(crate) fn retain_contain_intrinsic_auto(&mut self) {
++        if self.cis_auto.is_empty() {
++            return;
++        }
++        // (As `sticky_nodes`: one lookup per element of the set.)
++        let nodes = &mut self.nodes;
++        self.cis_auto.retain(|&id| {
++            let Some(node) = nodes.get_mut(id) else { return false };
++            // pyro: a disconnected element keeps its sizes until the next rendering update, which
++            // forgets them (`record_remembered_size`): one put back before it still has them (WPT
++            // css-sizing `auto-006`, "Disconnected element can briefly keep last remembered size").
++            if !node.flags.is_in_document() {
++                return true;
++            }
++            let Some(styles) = node.primary_styles() else { return true };
++            let (width, height) = contain_intrinsic_auto(&styles);
++            let vertical = styles.writing_mode.is_vertical();
++            drop(styles);
++            let (inline, block) = if vertical { (height, width) } else { (width, height) };
++            let remembered = &mut node.layout_data_mut().remembered_size;
++            if !inline {
++                remembered[0] = None;
++            }
++            if !block {
++                remembered[1] = None;
++            }
++            inline || block
++        });
 +    }
  
 -        #[cfg(feature = "parallel-construct")]
@@ -91987,45 +92325,6 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 -                        self.viewport.scale(),
 -                        task.node_id,
 -                    );
-+    /// pyro: after a style traversal (`stylo.rs`), each element that may remember a size forgets
-+    /// it in each logical axis whose `contain-intrinsic-size` lost `auto`, at once (WPT css-sizing
-+    /// `contain-intrinsic-size/auto-006`, "Losing cis:auto removes last remembered size
-+    /// immediately"); one with `auto` in neither axis, or removed, leaves the set. One not styled
-+    /// (in a `display: none` subtree) keeps its sizes: they survive its box (`auto-006`).
-+    pub(crate) fn retain_contain_intrinsic_auto(&mut self) {
-+        if self.cis_auto.is_empty() {
-+            return;
-+        }
-+        // (As `sticky_nodes`: one lookup per element of the set.)
-+        let nodes = &mut self.nodes;
-+        self.cis_auto.retain(|&id| {
-+            let Some(node) = nodes.get_mut(id) else { return false };
-+            // pyro: a disconnected element keeps its sizes until the next rendering update, which
-+            // forgets them (`record_remembered_size`): one put back before it still has them (WPT
-+            // css-sizing `auto-006`, "Disconnected element can briefly keep last remembered size").
-+            if !node.flags.is_in_document() {
-+                return true;
-+            }
-+            let Some(styles) = node.primary_styles() else { return true };
-+            let (width, height) = contain_intrinsic_auto(&styles);
-+            let vertical = styles.writing_mode.is_vertical();
-+            drop(styles);
-+            let (inline, block) = if vertical { (height, width) } else { (width, height) };
-+            let remembered = &mut node.layout_data_mut().remembered_size;
-+            if !inline {
-+                remembered[0] = None;
-+            }
-+            if !block {
-+                remembered[1] = None;
-+            }
-+            inline || block
-+        });
-+    }
- 
--                    #[cfg(feature = "parallel-construct")]
--                    {
--                        LAYOUT_CTX.set(Some(layout_ctx));
--                    }
 +    /// pyro: the last remembered sizes (CSS Sizing 4 § 5.1), at a rendering update, after its
 +    /// animation frame callbacks and immediately before its ResizeObserver callbacks (WPT
 +    /// css-sizing `contain-intrinsic-size/auto-008`), never at a layout alone (`auto-006`: sized
@@ -92054,7 +92353,10 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +            }
 +        }
 +    }
-+
+ 
+-                    #[cfg(feature = "parallel-construct")]
+-                    {
+-                        LAYOUT_CTX.set(Some(layout_ctx));
 +    /// pyro: the rendering update's ResizeObserver step found this document's layout stale: the
 +    /// sizes are remembered at the end of its next layout (`resolve`), not by laying it out now
 +    /// (an idle page lays nothing out for them).
@@ -92120,7 +92422,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +                        .is_some_and(|el| crate::layout::replaced::is_replaced(el) || crate::layout::replaced::is_inline_box(el));
 +                    if display.outside() == DisplayOutside::Inline && display.inside() == DisplayInside::Flow && !atomic {
 +                        return work;
-+                    }
+                     }
 +                }
 +            }
 +            at = node.parent;
@@ -92192,7 +92494,12 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +    pub fn force_hidden_contents(&mut self, node: NodeId) -> bool {
 +        self.force_hidden_contents_at(node, false)
 +    }
-+
+ 
+-                    // If layout doesn't contain any inline boxes, then it is safe to populate the content_widths
+-                    // cache during this parallelized stage.
+-                    // if layout.layout.inline_boxes().is_empty() {
+-                    //     layout.content_widths();
+-                    // }
 +    /// [`Self::force_hidden_contents`], with `include_self` also the contents of `node` itself
 +    /// when it is `hidden`: a query of its scrolling area (`scrollWidth`, `scrollLeft = ...`)
 +    /// needs them laid out (WPT css-contain `content-visibility-090`), where its border box does
@@ -92254,12 +92561,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +        });
 +        cleared
 +    }
- 
--                    // If layout doesn't contain any inline boxes, then it is safe to populate the content_widths
--                    // cache during this parallelized stage.
--                    // if layout.layout.inline_boxes().is_empty() {
--                    //     layout.content_widths();
--                    // }
++
 +    /// pyro: renders the contents of the `content-visibility: auto` ancestors of `node` that skip
 +    /// them, for a query that needs its layout (a geometry read, `scrollIntoView`): they are
 +    /// relevant at the next determination (CSS Contain 2 § 4.1, as Chromium forces them).
@@ -92517,13 +92819,14 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +            for id in &dropped {
 +                queries.remove(id);
 +            }
-+        }
+         }
 +        for id in &changed {
 +            self.nodes[*id].set_restyle_hint(style::invalidation::element::restyle_hints::RestyleHint::restyle_subtree());
-         }
++        }
 +        !changed.is_empty()
 +    }
-+
+ 
+-        self.deferred_construction_nodes.clear();
 +    fn refresh_container_query_sizes(&self) -> Vec<NodeId> {
 +        use style::values::specified::ContainerType;
 +        let mut changed_ids = Vec::new();
@@ -92604,9 +92907,9 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +            true
 +        });
 +        changed_ids
-+    }
+     }
  
--        self.deferred_construction_nodes.clear();
+-    /// Walk the nodes now that they're properly styled and transfer their styles to the taffy style system
 +    /// The layout `resolve_transforms` and `resolve_hit_overflow` place
 +    /// `node_id` by: its unrounded box, physical when it or its containing
 +    /// block is in a vertical writing mode.
@@ -92621,9 +92924,8 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +                .containing_block()
 +                .is_some_and(|parent| self.nodes[parent].layout_data().writing_mode.is_vertical());
 +        if vertical { self.physical_unrounded_geometry(node_id).1 } else { *node.unrounded_layout() }
-     }
- 
--    /// Walk the nodes now that they're properly styled and transfer their styles to the taffy style system
++    }
++
 +    /// The transforms and overflow of `node_id`'s subtree: what it adds to its
 +    /// parent's scrollable overflow, in the parent's coordinates.
      ///
@@ -93409,14 +93711,14 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +            .get()
 +            .and_then(|parent| self.nodes[parent].primary_styles().map(|p| p.writing_mode))
 +            .is_some_and(|wm| wm.is_vertical() && !wm.is_sideways())
-+    }
+     }
 +
 +    /// pyro: whether `node_id` is `position: fixed`.
 +    fn is_fixed(&self, node_id: NodeId) -> bool {
 +        self.nodes[node_id]
 +            .primary_styles()
 +            .is_some_and(|s| s.clone_position() == style::computed_values::position::T::Fixed)
-     }
++    }
 +
 +    /// pyro: the box of the lines of `node_id`'s inline formatting
 +    /// context or text control (its own coordinates, device px; a scroll
@@ -94353,8 +94655,6 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +                    }
 +                });
 +            drop(base_font_ctx);
-+            self.thread_layout_contexts.clear();
-+            self.thread_font_contexts.clear();
 +            result_slots.into_iter().map(Option::unwrap).collect()
 +        } else {
 +            let scale = self.viewport.scale();
@@ -94933,16 +95233,25 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +    /// no longer overflows with it stops showing it. A box whose scrollbars changed is laid out again
 +    /// with its ancestors. Whether any changed.
 +    fn update_auto_scrollbars(&mut self, may_remove: bool) -> bool {
-+        use style::values::computed::Overflow;
++        use style::values::computed::{Overflow, ScrollbarGutter};
 +        use style::values::computed::ui::ScrollbarWidth;
++        if self.auto_scrollbar_nodes.is_empty() {
++            return false;
++        }
 +        let scale = self.viewport.scale_f64();
 +        let mut changed = Vec::new();
-+        for (id, node) in self.nodes.iter() {
++        let mut drop_ids = Vec::new();
++        for &id in &self.auto_scrollbar_nodes {
++            let Some(node) = self.nodes.get(id) else {
++                drop_ids.push(id);
++                continue;
++            };
 +            let had = node.flags & (NodeFlags::AUTO_SCROLLBAR_X | NodeFlags::AUTO_SCROLLBAR_Y);
 +            let Some(style) = node.primary_styles() else {
 +                if !had.is_empty() {
 +                    changed.push((id, NodeFlags::empty(), None));
 +                }
++                drop_ids.push(id);
 +                continue;
 +            };
 +            let (x, y) = (style.clone_overflow_x(), style.clone_overflow_y());
@@ -94954,6 +95263,15 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +                (bounded != inputs.thickness).then_some(bounded)
 +            } else { None };
 +            if x != Overflow::Auto && y != Overflow::Auto && had.is_empty() && limit == old_limit {
++                let box_s = style.get_box();
++                let keep = matches!(x, Overflow::Scroll)
++                    || matches!(y, Overflow::Scroll)
++                    || (box_s.scrollbar_gutter.contains(ScrollbarGutter::STABLE)
++                        && (matches!(x, Overflow::Hidden) || matches!(y, Overflow::Hidden)))
++                    || old_limit.is_some();
++                if !keep {
++                    drop_ids.push(id);
++                }
 +                continue;
 +            }
 +            let eligible = style.clone_scrollbar_width() != ScrollbarWidth::None
@@ -94997,6 +95315,9 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +            if want != had || limit != old_limit {
 +                changed.push((id, want, limit));
 +            }
++        }
++        for id in drop_ids {
++            self.auto_scrollbar_nodes.remove(&id);
 +        }
 +        // Each changed box and its ancestors are laid out again, each once: a walk up stops at an
 +        // ancestor an earlier walk cleared (nested scrollers that all change cost the tree's size,
@@ -99023,7 +99344,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              animations: self.animations.clone(),
              current_time_for_animations: now,
              snapshot_map: &self.snapshots,
-@@ -150,24 +258,167 @@
+@@ -150,24 +258,171 @@
          let token = RecalcStyle::pre_traverse(root, &context);
  
          let mut nodes_needing_style_image_flush = Vec::new();
@@ -99082,6 +99403,10 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +            }
 +            self.cis_auto
 +                .extend(std::mem::take(traverser.cis_auto_nodes.get_mut().unwrap()));
++            self.cv_auto_candidates
++                .extend(std::mem::take(traverser.cv_auto_candidates.get_mut().unwrap()));
++            self.auto_scrollbar_nodes
++                .extend(std::mem::take(traverser.auto_scrollbar_nodes.get_mut().unwrap()));
 +            style_changes = std::mem::take(traverser.style_changes.get_mut().unwrap());
 +            first_styled = std::mem::take(traverser.first_styled.get_mut().unwrap());
 +            let mut first_letter_changed =
@@ -99198,7 +99523,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  
          for opaque in self.snapshots.keys() {
              let id = NodeId::from_u64(opaque.id() as u64);
-@@ -210,8 +461,263 @@
+@@ -210,8 +465,263 @@
  
          // Maybe run garbage collection. Stylo has internal to determine whether to run or not.
          self.stylist.rule_tree().maybe_gc();
@@ -99463,7 +99788,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      /// Compute the style of an element which the regular style traversal
-@@ -223,97 +729,852 @@
+@@ -223,97 +733,852 @@
      /// (styling any unstyled ancestors along the way) without storing it on the
      /// node. Returns `None` for non-elements and elements outside the document.
      pub fn resolve_undisplayed_style(&self, node_id: NodeId) -> Option<Arc<ComputedValues>> {
@@ -100384,7 +100709,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  }
  
-@@ -408,25 +1669,56 @@
+@@ -408,25 +1673,56 @@
          OpaqueElement::from_ptr(non_null)
      }
  
@@ -100445,7 +100770,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          let mut n = 1;
          while let Some(node) = self.backward(n) {
              if node.is_element() {
-@@ -439,6 +1731,9 @@
+@@ -439,6 +1735,9 @@
      }
  
      fn next_sibling_element(&self) -> Option<Self> {
@@ -100455,7 +100780,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          let mut n = 1;
          while let Some(node) = self.forward(n) {
              if node.is_element() {
-@@ -456,7 +1751,11 @@
+@@ -456,7 +1755,11 @@
      }
  
      fn is_html_element_in_html_document(&self) -> bool {
@@ -100468,7 +100793,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn has_local_name(&self, local_name: &LocalName) -> bool {
-@@ -493,7 +1792,7 @@
+@@ -493,7 +1796,7 @@
      fn match_non_ts_pseudo_class(
          &self,
          pseudo_class: &<Self::Impl as selectors::SelectorImpl>::NonTSPseudoClass,
@@ -100477,7 +100802,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      ) -> bool {
          match *pseudo_class {
              NonTSPseudoClass::Active => self.element_state().contains(ElementState::ACTIVE),
-@@ -501,44 +1800,230 @@
+@@ -501,44 +1804,230 @@
                  .element_state()
                  .intersects(ElementState::VISITED_OR_UNVISITED),
              NonTSPseudoClass::Checked => self.element_state().contains(ElementState::CHECKED),
@@ -100737,7 +101062,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          }
      }
  
-@@ -547,6 +2032,26 @@
+@@ -547,6 +2036,26 @@
          pe: &PseudoElement,
          _context: &mut MatchingContext<Self::Impl>,
      ) -> bool {
@@ -100764,7 +101089,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          let pseudo = match self.try_stylo_element_data().and_then(|s| s.get()) {
              Some(el) => el
                  .styles
-@@ -581,12 +2086,15 @@
+@@ -581,12 +2090,15 @@
          }
      }
  
@@ -100781,7 +101106,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn has_id(
-@@ -600,6 +2108,10 @@
+@@ -600,6 +2112,10 @@
              .unwrap_or(false)
      }
  
@@ -100792,7 +101117,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      fn has_class(
          &self,
          search_name: &<Self::Impl as selectors::SelectorImpl>::Identifier,
-@@ -612,19 +2124,32 @@
+@@ -612,19 +2128,32 @@
          })
      }
  
@@ -100830,7 +101155,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn is_root(&self) -> bool {
-@@ -641,6 +2166,16 @@
+@@ -641,6 +2170,16 @@
      }
  
      fn add_element_unique_hashes(&self, filter: &mut selectors::bloom::BloomFilter) -> bool {
@@ -100847,7 +101172,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          each_relevant_element_hash(*self, |hash| filter.insert_hash(hash & BLOOM_HASH_MASK));
          true
      }
-@@ -651,19 +2186,100 @@
+@@ -651,19 +2190,100 @@
  
      type TraversalChildrenIterator = Traverser<'a>;
  
@@ -100952,7 +101277,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn traversal_children(&self) -> style::dom::LayoutIterator<Self::TraversalChildrenIterator> {
-@@ -674,25 +2290,28 @@
+@@ -674,25 +2294,28 @@
          })
      }
  
@@ -100988,7 +101313,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              .map(|f| f.borrow_arc())
      }
  
-@@ -701,11 +2320,35 @@
+@@ -701,11 +2324,35 @@
      }
  
      fn has_part_attr(&self) -> bool {
@@ -101026,7 +101351,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn id(&self) -> Option<&style::Atom> {
-@@ -803,9 +2446,15 @@
+@@ -803,9 +2450,15 @@
          false
      }
  
@@ -101042,7 +101367,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn set_may_have_animations(&self) {
-@@ -818,6 +2467,10 @@
+@@ -818,6 +2471,10 @@
          if !self.may_have_animations() {
              return false;
          }
@@ -101053,7 +101378,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          let key = AnimationSetKey::new_for_non_pseudo(TNode::opaque(&TElement::as_node(self)));
          context
              .animations
-@@ -852,6 +2505,10 @@
+@@ -852,6 +2509,10 @@
          &self,
          context: &SharedStyleContext,
      ) -> Option<Arc<Locked<PropertyDeclarationBlock>>> {
@@ -101064,7 +101389,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          let opaque = TNode::opaque(&TElement::as_node(self));
          context.animations.get_animation_declarations(
              &AnimationSetKey::new_for_non_pseudo(opaque),
-@@ -864,6 +2521,9 @@
+@@ -864,6 +2525,9 @@
          &self,
          context: &SharedStyleContext,
      ) -> Option<Arc<Locked<PropertyDeclarationBlock>>> {
@@ -101074,7 +101399,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          let opaque = TNode::opaque(&TElement::as_node(self));
          context.animations.get_transition_declarations(
              &AnimationSetKey::new_for_non_pseudo(opaque),
-@@ -873,31 +2533,97 @@
+@@ -873,31 +2537,97 @@
      }
  
      fn shadow_root(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {
@@ -101180,7 +101505,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      }
  
      fn is_html_document_body_element(&self) -> bool {
-@@ -909,35 +2635,298 @@
+@@ -909,35 +2639,298 @@
              return false;
          }
  
@@ -101491,7 +101816,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              ));
          };
  
-@@ -1054,52 +3043,542 @@
+@@ -1054,52 +3047,542 @@
              Some(size.clamp(1, 7) as u8)
          }
  
@@ -101768,25 +102093,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +                LengthPercentage::Length(NoCalcLength::from_em(1.0)),
 +            )));
 +        }
- 
--            let property = PropertyId::parse_enabled_for_all_content("font-family").ok()?;
--            let mut declarations = SourcePropertyDeclaration::default();
--            parse_one_declaration_into(
--                &mut declarations,
--                property,
--                value,
--                Origin::Author,
--                &crate::url::DocumentUrl::default().url_extra_data(),
--                None,
--                ParsingMode::DEFAULT,
--                style::context::QuirksMode::NoQuirks,
--                CssRuleType::Style,
--            )
--            .ok()?;
--            declarations
--                .drain()
--                .declarations
--                .find(|declaration| matches!(declaration, PropertyDeclaration::FontFamily(_)))
++
 +        // pyro: HTML § 15.3.2 "tables inherit font and text properties" quirk (quirks mode):
 +        // `table { font-weight/-style/-variant/-size, line-height, white-space, text-align:
 +        // initial }`, so a table does not take these from its ancestors (WPT css-tables
@@ -101807,16 +102114,26 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +                    push_style(declaration);
 +                }
 +            }
-         }
++        }
  
--        // `<input type=image>` is the only input type that is replaced
--        // content, and it is the only one that takes the embedded-content
--        // presentational attributes. The type attribute is matched ASCII
--        // case-insensitively, as attribute keywords always are.
--        let is_image_input = *tag == local_name!("input")
--            && elem.attrs().iter().any(|attr| {
--                attr.name.local == local_name!("type") && attr.value.eq_ignore_ascii_case("image")
--            });
+-            let property = PropertyId::parse_enabled_for_all_content("font-family").ok()?;
+-            let mut declarations = SourcePropertyDeclaration::default();
+-            parse_one_declaration_into(
+-                &mut declarations,
+-                property,
+-                value,
+-                Origin::Author,
+-                &crate::url::DocumentUrl::default().url_extra_data(),
+-                None,
+-                ParsingMode::DEFAULT,
+-                style::context::QuirksMode::NoQuirks,
+-                CssRuleType::Style,
+-            )
+-            .ok()?;
+-            declarations
+-                .drain()
+-                .declarations
+-                .find(|declaration| matches!(declaration, PropertyDeclaration::FontFamily(_)))
 +        // pyro: HTML § 15.3.1 ("The page"): `body` legacy margin attributes and container
 +        // `<iframe>`/`<frame>` `marginwidth`/`marginheight`. Horizontal margins come from
 +        // `marginwidth`, else `leftmargin`, else container `marginwidth`; vertical margins come
@@ -101857,8 +102174,16 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +                push_style(PropertyDeclaration::MarginTop(margin.clone()));
 +                push_style(PropertyDeclaration::MarginBottom(margin));
 +            }
-+        }
-+
+         }
+ 
+-        // `<input type=image>` is the only input type that is replaced
+-        // content, and it is the only one that takes the embedded-content
+-        // presentational attributes. The type attribute is matched ASCII
+-        // case-insensitively, as attribute keywords always are.
+-        let is_image_input = *tag == local_name!("input")
+-            && elem.attrs().iter().any(|attr| {
+-                attr.name.local == local_name!("type") && attr.value.eq_ignore_ascii_case("image")
+-            });
 +        // pyro: HTML § 15.5.2 ("Frames and framesets"): map `<frameset cols/rows>` to CSS grid
 +        // track definitions, clamping huge numbers safely in f64 and scaling percentages > 100%.
 +        if *tag == local_name!("frameset") && elem.name.ns == ns!(html) {
@@ -102069,7 +102394,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              if *name == local_name!("lang") {
                  if attr.name.ns == ns!(xml) {
                      lang = Some(value);
-@@ -1125,12 +3604,56 @@
+@@ -1125,12 +3608,56 @@
                  }
              }
  
@@ -102130,7 +102455,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
                      _ => None,
                  };
  
-@@ -1139,6 +3662,92 @@
+@@ -1139,6 +3666,92 @@
                  }
              }
  
@@ -102223,7 +102548,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              // `valign` on HTML table row groups, rows and cells maps to
              // `vertical-align`, matched ASCII case-insensitively. `vertical-align`
              // is a shorthand in Stylo, so push the three longhands each keyword
-@@ -1164,7 +3773,7 @@
+@@ -1164,7 +3777,7 @@
                          BaselineShift::Keyword(BaselineShiftKeyword::Top),
                      ))
                  } else if value.eq_ignore_ascii_case("middle") {
@@ -102232,7 +102557,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
                  } else if value.eq_ignore_ascii_case("bottom") {
                      Some((
                          AlignmentBaseline::Baseline,
-@@ -1220,7 +3829,7 @@
+@@ -1220,7 +3833,7 @@
              } else {
                  false
              };
@@ -102241,7 +102566,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
                  // Three of these use the "(ignoring zero)" variant of the
                  // mapping, where a zero is dropped instead of honoured:
                  // `table width`, and `td`/`th` in both axes.
-@@ -1270,7 +3879,13 @@
+@@ -1270,7 +3883,13 @@
              // presentation attributes that map to the CSS `width`/`height`
              // properties, so e.g. `width="1em"` must resolve against the
              // element's font-size like any other CSS length.
@@ -102256,7 +102581,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
                  && (*name == local_name!("width") || *name == local_name!("height"))
              {
                  if let Some(size) = parse_svg_size_attr(value) {
-@@ -1307,45 +3922,56 @@
+@@ -1307,45 +3926,56 @@
                  }
              }
  
@@ -102349,7 +102674,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              // https://html.spec.whatwg.org/multipage/rendering.html#tables-2
              if *name == local_name!("cellspacing") && *tag == local_name!("table") {
                  if let Ok(px) = style::servo::attr::parse_unsigned_integer(value.chars()) {
-@@ -1358,163 +3984,230 @@
+@@ -1358,163 +3988,230 @@
                  }
              }
  
@@ -102537,11 +102862,28 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 -                push_style(PropertyDeclaration::PaddingRight(padding.clone()));
 -                push_style(PropertyDeclaration::PaddingBottom(padding.clone()));
 -                push_style(PropertyDeclaration::PaddingLeft(padding));
--            }
--        }
--
--        if let Some(lang) = lang {
--            push_style(PropertyDeclaration::XLang(XLang(Atom::from(lang))));
++        }
++
++        if *tag == local_name!("ol") && elem.name.ns == ns!(html) {
++            let start = elem
++                .attr(local_name!("start"))
++                .and_then(crate::layout::counters::parse_integer);
++            let reversed = elem.attr(local_name!("reversed")).is_some();
++            let css = match (reversed, start) {
++                (true, Some(n)) => Some(format!("reversed(list-item) {}", n.saturating_add(1))),
++                (true, None) => Some("reversed(list-item)".to_owned()),
++                (false, Some(n)) => Some(format!("list-item {}", n.saturating_sub(1))),
++                (false, None) => None,
++            };
++            if let Some(css) = css {
++                for decl in parse_css_declaration("counter-reset", &css) {
++                    push_style(decl);
++                }
+             }
+         }
+ 
+         if let Some(lang) = lang {
+             push_style(PropertyDeclaration::XLang(XLang(Atom::from(lang))));
          }
 -    }
 -
@@ -102560,7 +102902,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 -        // FIXME: Implement container queries. For now this effectively disables them without panicking.
 -        Default::default()
 -    }
- 
+-
 -    fn each_custom_state<F>(&self, _callback: F)
 -    where
 -        F: FnMut(&AtomIdent),
@@ -102584,23 +102926,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 -            ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING
 -        } else {
 -            ElementSelectorFlags::empty()
-+        if *tag == local_name!("ol") && elem.name.ns == ns!(html) {
-+            let start = elem
-+                .attr(local_name!("start"))
-+                .and_then(crate::layout::counters::parse_integer);
-+            let reversed = elem.attr(local_name!("reversed")).is_some();
-+            let css = match (reversed, start) {
-+                (true, Some(n)) => Some(format!("reversed(list-item) {}", n.saturating_add(1))),
-+                (true, None) => Some("reversed(list-item)".to_owned()),
-+                (false, Some(n)) => Some(format!("list-item {}", n.saturating_sub(1))),
-+                (false, None) => None,
-+            };
-+            if let Some(css) = css {
-+                for decl in parse_css_declaration("counter-reset", &css) {
-+                    push_style(decl);
-+                }
-+            }
-         }
+-        }
 -    }
 -
 -    fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues) -> RestyleDamage {
@@ -102641,22 +102967,20 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 -    fn next(&mut self) -> Option<Self::Item> {
 -        let node_id = self.parent.children.get(self.child_index)?;
 -        let node = self.parent.with(*node_id);
- 
+-
 -        self.child_index += 1;
-+        if let Some(lang) = lang {
-+            push_style(PropertyDeclaration::XLang(XLang(Atom::from(lang))));
-+        }
- 
+-
 -        Some(node)
 -    }
 -}
-+        // pyro: operator spacing (`lspace`/`rspace`) is applied during row layout
-+        // (`layout::math::row::layout_row_with_spacing`) rather than as CSS margins so author
-+        // margins add to it and out-of-flow / display:none siblings are excluded.
  
 -impl std::hash::Hash for BlitzNode<'_> {
 -    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
 -        state.write_u64(self.id.as_u64())
++        // pyro: operator spacing (`lspace`/`rspace`) is applied during row layout
++        // (`layout::math::row::layout_row_with_spacing`) rather than as CSS margins so author
++        // margins add to it and out-of-flow / display:none siblings are excluded.
++
 +        // A table's `cellpadding` attribute maps to the padding of its cells (not
 +        // those of nested tables), as a pixel length. The table owns the
 +        // declarations and its cells borrow them.
@@ -102716,7 +103040,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          None
      }
  }
-@@ -1527,6 +4220,66 @@
+@@ -1527,6 +4224,72 @@
      /// dedicated storage on the node (see `flush_image_layers_from_style`)
      /// because their style changed during this traversal.
      nodes_needing_style_image_flush: Mutex<Vec<NodeId>>,
@@ -102737,6 +103061,12 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +    /// pyro: elements styled with `contain-intrinsic-size: auto` in an axis (or
 +    /// `content-visibility: auto`) in this traversal (`BaseDocument::cis_auto`).
 +    cis_auto_nodes: Mutex<Vec<NodeId>>,
++    /// pyro: elements styled with `content-visibility: auto` without `CV_DETERMINED`
++    /// in this traversal (`BaseDocument::cv_auto_candidates`).
++    cv_auto_candidates: Mutex<Vec<NodeId>>,
++    /// pyro: elements styled with `overflow: auto`/`scroll` or `scrollbar-gutter: stable`
++    /// in this traversal (`BaseDocument::auto_scrollbar_nodes`).
++    auto_scrollbar_nodes: Mutex<Vec<NodeId>>,
 +    /// pyro: the elements whose primary style this traversal replaced, with the old
 +    /// and new style, when `track_style_changes` (`BaseDocument::style_changes`).
 +    style_changes: Mutex<Vec<crate::StyleChange>>,
@@ -102783,7 +103113,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  }
  
  impl<'a> RecalcStyle<'a> {
-@@ -1534,11 +4287,232 @@
+@@ -1534,11 +4297,234 @@
          RecalcStyle {
              context,
              nodes_needing_style_image_flush: Mutex::new(Vec::new()),
@@ -102793,6 +103123,8 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +            container_unit_nodes: Mutex::new(Vec::new()),
 +            has_layout_damage: std::sync::atomic::AtomicBool::new(false),
 +            cis_auto_nodes: Mutex::new(Vec::new()),
++            cv_auto_candidates: Mutex::new(Vec::new()),
++            auto_scrollbar_nodes: Mutex::new(Vec::new()),
 +            style_changes: Mutex::new(Vec::new()),
 +            first_styled: Mutex::new(Vec::new()),
 +            track_style_changes: false,
@@ -103016,7 +103348,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
      fn process_preorder<F: FnMut(BlitzNode<'dom>)>(
          &self,
-@@ -1546,14 +4520,329 @@
+@@ -1546,14 +4532,345 @@
          node: BlitzNode<'dom>,
          note_child: F,
      ) {
@@ -103263,11 +103595,27 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +                self.sticky_nodes.lock().unwrap().push(el.id);
 +            }
 +
-+            if data.styles.get_primary().is_some_and(|style| {
++            if let Some(style) = data.styles.get_primary() {
 +                let (width, height) = crate::resolve::contain_intrinsic_auto(style);
-+                width || height
-+            }) {
-+                self.cis_auto_nodes.lock().unwrap().push(el.id);
++                if width || height {
++                    self.cis_auto_nodes.lock().unwrap().push(el.id);
++                }
++                let box_s = style.get_box();
++                if !node.flags.contains(crate::node::NodeFlags::CV_DETERMINED)
++                    && box_s.slow_clone_content_visibility()
++                        == style::values::specified::box_::ContentVisibility::Auto
++                {
++                    self.cv_auto_candidates.lock().unwrap().push(el.id);
++                }
++                use style::values::computed::{Overflow, ScrollbarGutter};
++                let (ox, oy) = (box_s.overflow_x, box_s.overflow_y);
++                if matches!(ox, Overflow::Auto | Overflow::Scroll)
++                    || matches!(oy, Overflow::Auto | Overflow::Scroll)
++                    || (box_s.scrollbar_gutter.contains(ScrollbarGutter::STABLE)
++                        && (matches!(ox, Overflow::Hidden) || matches!(oy, Overflow::Hidden)))
++                {
++                    self.auto_scrollbar_nodes.lock().unwrap().push(el.id);
++                }
 +            }
 +
 +            if el.element_data().is_some_and(|element| element.marker_style.is_some()) {
@@ -103348,7 +103696,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              }
  
              if !data.damage.is_empty() {
-@@ -1597,6 +4886,28 @@
+@@ -1597,6 +4914,28 @@
      }
  }
  
@@ -103377,7 +103725,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  /// Flush updated pseudo-element (`::before`/`::after`) styles from the owning
  /// element's freshly-computed stylo data to the pseudo-element's anonymous node.
  ///
-@@ -1623,6 +4934,9 @@
+@@ -1623,6 +4962,9 @@
      el: &Node,
      data: &style::data::ElementData,
      nodes_needing_style_image_flush: &Mutex<Vec<NodeId>>,
@@ -103387,7 +103735,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  ) {
      let before_node_id = el.before();
      let after_node_id = el.after();
-@@ -1669,12 +4983,50 @@
+@@ -1669,12 +5011,50 @@
                      .push(pe_node_id);
              }
          }
@@ -103438,7 +103786,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  /// Whether a node's `background-image`/`mask-image` layers need flushing to
  /// dedicated storage on the node: the URLs referenced by the new style differ
  /// from the image data currently stored on the node.
-@@ -1689,24 +5041,51 @@
+@@ -1689,24 +5069,51 @@
              // (a style list of `none` layers and empty storage are in sync).
              return style_images
                  .iter()
@@ -103498,7 +103846,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      })
  }
  
-@@ -1737,3 +5116,842 @@
+@@ -1737,3 +5144,842 @@
  
      // let val = CSSInlineStyleDeclaration();
  }
