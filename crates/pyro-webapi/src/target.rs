@@ -40,31 +40,138 @@ pub struct EventTargetData {
 /// wrapper, so a wrapper made anew for the same target starts empty, like its
 /// array. Unallocated until the first listener.
 #[derive(Default)]
-struct ListenerFns(std::cell::RefCell<Option<Box<Vec<usize>>>>);
+pub(crate) struct ListenerFns(std::cell::RefCell<Option<Box<ListenerMirror>>>);
+
+#[derive(Default)]
+struct ListenerMirror {
+    slots: Vec<usize>,
+    /// Populated once `slots.len() > 16` for O(1) lookup by raw `JSObjectRef`.
+    index: Option<rustc_hash::FxHashMap<usize, u32>>,
+    /// Vacant slot indices (`< slots.len()`) tracked once `index` is active.
+    vacant: std::collections::BTreeSet<u32>,
+}
+
+impl ListenerMirror {
+    fn set(&mut self, slot: u32, raw: usize) {
+        let idx_usize = slot as usize;
+        if raw == 0 {
+            if idx_usize < self.slots.len() {
+                let prev = std::mem::replace(&mut self.slots[idx_usize], 0);
+                if prev != 0 {
+                    if let Some(ref mut index) = self.index {
+                        if index.get(&prev) == Some(&slot) {
+                            index.remove(&prev);
+                        }
+                        self.vacant.insert(slot);
+                    }
+                }
+            }
+            return;
+        }
+        let old_len = self.slots.len();
+        if old_len <= idx_usize {
+            self.slots.resize(idx_usize + 1, 0);
+            if self.index.is_some() {
+                for i in old_len..idx_usize {
+                    self.vacant.insert(i as u32);
+                }
+            }
+        }
+        let prev = std::mem::replace(&mut self.slots[idx_usize], raw);
+        if self.index.is_none() && self.slots.len() > 16 {
+            let mut index = rustc_hash::FxHashMap::default();
+            index.reserve(self.slots.len());
+            for (i, &ptr) in self.slots.iter().enumerate() {
+                if ptr == 0 {
+                    self.vacant.insert(i as u32);
+                } else {
+                    index.insert(ptr, i as u32);
+                }
+            }
+            self.index = Some(index);
+        } else if let Some(ref mut index) = self.index {
+            if prev != 0 && prev != raw && index.get(&prev) == Some(&slot) {
+                index.remove(&prev);
+            }
+            index.insert(raw, slot);
+            self.vacant.remove(&slot);
+        }
+    }
+
+    fn find_or_vacant(&self, raw: usize) -> (Option<u32>, Option<u32>, u32) {
+        let len = self.slots.len() as u32;
+        if let Some(ref index) = self.index {
+            return (index.get(&raw).copied(), self.vacant.first().copied(), len);
+        }
+        let mut vacant = None;
+        for (i, &ptr) in self.slots.iter().enumerate() {
+            if ptr == 0 && vacant.is_none() {
+                vacant = Some(i as u32);
+            }
+            if ptr == raw {
+                return (Some(i as u32), vacant, len);
+            }
+        }
+        (None, vacant, len)
+    }
+
+    fn find(&self, raw: usize) -> Option<u32> {
+        if let Some(ref index) = self.index {
+            return index.get(&raw).copied();
+        }
+        self.slots.iter().position(|&ptr| ptr == raw).map(|i| i as u32)
+    }
+
+    fn first_vacant(&self) -> u32 {
+        if self.index.is_some() {
+            return self.vacant.first().copied().unwrap_or(self.slots.len() as u32);
+        }
+        self.slots.iter().position(|&ptr| ptr == 0).unwrap_or(self.slots.len()) as u32
+    }
+}
 
 impl ListenerFns {
     fn get(&self, slot: u32) -> Option<usize> {
-        self.0.borrow().as_ref()?.get(slot as usize).copied().filter(|&raw| raw != 0)
+        self.0.borrow().as_ref()?.slots.get(slot as usize).copied().filter(|&raw| raw != 0)
     }
     fn set(&self, slot: u32, raw: usize) {
         let mut fns = self.0.borrow_mut();
-        let fns = fns.get_or_insert_with(Default::default);
-        if fns.len() <= slot as usize {
-            fns.resize(slot as usize + 1, 0);
+        if raw == 0 && fns.is_none() {
+            return;
         }
-        fns[slot as usize] = raw;
+        fns.get_or_insert_with(Default::default).set(slot, raw);
+    }
+    fn find_or_vacant(&self, raw: usize) -> (Option<u32>, Option<u32>, u32) {
+        let fns = self.0.borrow();
+        match fns.as_ref() {
+            Some(m) => m.find_or_vacant(raw),
+            None => (None, None, 0),
+        }
+    }
+    fn find(&self, raw: usize) -> Option<u32> {
+        self.0.borrow().as_ref()?.find(raw)
+    }
+    fn first_vacant(&self) -> u32 {
+        self.0.borrow().as_ref().map_or(0, |m| m.first_vacant())
     }
 }
 
 /// Writes slot `slot` of `holder`'s listener array `array`, and of the
-/// mirror in `holder`'s payload (the Window has no such payload: its array
-/// is read directly). Every write of a listener array goes through here.
+/// Rust mirror in `holder`'s payload (or `PageDom::window_listeners` for `Window`).
+/// Every write of a listener array goes through here.
 fn set_listener_slot(s: &Scope<'_>, holder: Object<'_>, array: Object<'_>, slot: u32, value: Value<'_>) -> JsResult<()> {
     array.set_index(slot, value)?;
+    let raw = value.as_object().map_or(0, |o| o.as_raw() as usize);
+    if holder.as_raw() == s.global().as_raw() {
+        if let Ok(page) = page_of(s) {
+            page.window_listeners.borrow_mut().entry(s.realm_id()).or_default().set(slot, raw);
+        }
+        return Ok(());
+    }
     // SAFETY: `holder` is the receiver or a wrapper found live by the
     // caller, which keeps it for this call.
     if let Some(t) = unsafe { s.unwrap_rooted::<EventTarget>(holder.value()) } {
-        t.listeners.set(slot, value.as_object().map_or(0, |o| o.as_raw() as usize));
+        t.listeners.set(slot, raw);
     }
     Ok(())
 }
@@ -403,20 +510,40 @@ fn add_listener<'s>(s: &Scope<'s>, t: &EventTargetData, obj: Object<'s>, a: Args
     let obj = listener_holder(s, t, obj)?.ok_or_else(|| JsError::Type("Illegal invocation".into()))?;
     let arr = listener_array(s, obj, true)?.expect("created");
     // Reuse the slot of an identical callback so native de-duplication by
-    // handle matches JS identity.
-    let len = arr.get_atom("length")?.to_number()? as u32;
-    let mut slot = None;
-    let mut vacant = None;
-    for i in 0..len {
-        let value = arr.get_index(i)?;
-        if value.is_undefined() && vacant.is_none() {
-            vacant = Some(i);
+    // handle matches JS identity. Use the Rust-side mirror when available to
+    // avoid O(N) FFI reads across the JS array.
+    let raw = cb_obj.as_raw() as usize;
+    let mirror_result = if obj.as_raw() == s.global().as_raw() {
+        Some(
+            t.page
+                .window_listeners
+                .borrow()
+                .get(&s.realm_id())
+                .map_or((None, None, 0), |m| m.find_or_vacant(raw)),
+        )
+    } else {
+        // SAFETY: `obj` is a live wrapper kept by the caller for this call.
+        unsafe { s.unwrap_rooted::<EventTarget>(obj.value()) }.map(|holder| holder.listeners.find_or_vacant(raw))
+    };
+    let (slot, vacant, len) = match mirror_result {
+        Some(res) => res,
+        None => {
+            let len = arr.get_atom("length")?.to_number()? as u32;
+            let mut slot = None;
+            let mut vacant = None;
+            for i in 0..len {
+                let value = arr.get_index(i)?;
+                if value.is_undefined() && vacant.is_none() {
+                    vacant = Some(i);
+                }
+                if value.strict_equals(cb) {
+                    slot = Some(i);
+                    break;
+                }
+            }
+            (slot, vacant, len)
         }
-        if value.strict_equals(cb) {
-            slot = Some(i);
-            break;
-        }
-    }
+    };
     let slot = match slot {
         Some(i) => i,
         None => {
@@ -459,22 +586,43 @@ fn remove_listener<'s>(s: &Scope<'s>, t: &EventTargetData, obj: Object<'s>, a: A
     let ty = str_of(&ty)?;
     let cb = a.get(1);
     let capture = parse_capture(a.get(2))?;
-    if !cb.is_object() {
-        return Ok(());
-    }
+    let Some(cb_obj) = cb.as_object() else { return Ok(()) };
     let Some(obj) = listener_holder(s, t, obj)? else { return Ok(()) };
     let Some(arr) = listener_array(s, obj, false)? else { return Ok(()) };
-    let len = arr.get_atom("length")?.to_number()? as u32;
-    for i in 0..len {
-        if arr.get_index(i)?.strict_equals(cb) {
-            let handle = handle_for(s.realm_id(), i);
-            let mut dom = t.page.dom.borrow_mut();
-            if dom.remove_listener(t.key, &ty, handle, capture).is_some() && !dom.handle_in_use(t.key, handle) {
-                drop(dom);
-                t.page.listener_locations.borrow_mut().remove(&(t.key, handle.0));
-                set_listener_slot(s, obj, arr, i, s.undefined())?;
+    let raw = cb_obj.as_raw() as usize;
+    let matched = if obj.as_raw() == s.global().as_raw() {
+        Some(
+            t.page
+                .window_listeners
+                .borrow()
+                .get(&s.realm_id())
+                .and_then(|m| m.find(raw)),
+        )
+    } else {
+        // SAFETY: `obj` is a live wrapper kept by the caller for this call.
+        unsafe { s.unwrap_rooted::<EventTarget>(obj.value()) }.map(|holder| holder.listeners.find(raw))
+    };
+    let found_slot = match matched {
+        Some(slot) => slot,
+        None => {
+            let len = arr.get_atom("length")?.to_number()? as u32;
+            let mut found = None;
+            for i in 0..len {
+                if arr.get_index(i)?.strict_equals(cb) {
+                    found = Some(i);
+                    break;
+                }
             }
-            break;
+            found
+        }
+    };
+    if let Some(i) = found_slot {
+        let handle = handle_for(s.realm_id(), i);
+        let mut dom = t.page.dom.borrow_mut();
+        if dom.remove_listener(t.key, &ty, handle, capture).is_some() && !dom.handle_in_use(t.key, handle) {
+            drop(dom);
+            t.page.listener_locations.borrow_mut().remove(&(t.key, handle.0));
+            set_listener_slot(s, obj, arr, i, s.undefined())?;
         }
     }
     if &*ty == "prioritychange" { crate::task_signal::sync_listener(s, obj)?; }
@@ -875,6 +1023,13 @@ impl ListenerInvoker for Invoker<'_> {
 /// mirror in `holder`'s payload ([`ListenerFns`]), or, for the Window (whose
 /// array is the realm's holder, with no wrapper payload), from the array.
 fn listener_function<'s>(s: &Scope<'s>, holder: Object<'s>, slot: u32) -> JsResult<Option<Object<'s>>> {
+    if holder.as_raw() == s.global().as_raw() {
+        if let Ok(page) = page_of(s) {
+            if let Some(raw) = page.window_listeners.borrow().get(&s.realm_id()).and_then(|m| m.get(slot)) {
+                return Ok(Some(unsafe { Object::from_raw(s.ctx(), raw as pyro_js::sys::JSObjectRef) }));
+            }
+        }
+    }
     // SAFETY: `holder` is a live wrapper the caller keeps for this call.
     if let Some(t) = unsafe { s.unwrap_rooted::<EventTarget>(holder.value()) } {
         return Ok(t.listeners.get(slot).map(|raw| {
@@ -1353,14 +1508,26 @@ fn store_event_handler(
         Ok(s.undefined())
     })?;
     let array = listener_array(s, object, true)?.expect("created listener array");
-    let len = array.get_atom("length")?.to_number()? as u32;
-    let mut slot = len;
-    for i in 0..len {
-        if array.get_index(i)?.is_undefined() {
-            slot = i;
-            break;
+    let slot = if object.as_raw() == s.global().as_raw() {
+        target
+            .page
+            .window_listeners
+            .borrow()
+            .get(&s.realm_id())
+            .map_or(0, |m| m.first_vacant())
+    } else if let Some(holder) = unsafe { s.unwrap_rooted::<EventTarget>(object.value()) } {
+        holder.listeners.first_vacant()
+    } else {
+        let len = array.get_atom("length")?.to_number()? as u32;
+        let mut slot = len;
+        for i in 0..len {
+            if array.get_index(i)?.is_undefined() {
+                slot = i;
+                break;
+            }
         }
-    }
+        slot
+    };
     set_listener_slot(s, object, array, slot, callback.value())?;
     handler_set(s, object, &slot_key, s.number(slot as f64))?;
     let handle = handler_handle_for(s.realm_id(), slot);

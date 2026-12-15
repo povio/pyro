@@ -984,6 +984,8 @@ pub struct StyleEngine {
     /// The `@font-face` rules of the faces scripts added to `document.fonts` (CSS Font Loading),
     /// applied as a sheet the document adopts ahead of its own adopted sheets.
     script_fonts: Option<Rc<str>>,
+    /// Bumped whenever `adopted`, `constructed`, or `script_fonts` changes.
+    adopted_version: u64,
     /// The document's `CSS.registerProperty()` registrations, in order.
     registered_properties: Vec<RegisteredProperty>,
 }
@@ -1059,6 +1061,7 @@ impl StyleEngine {
             adopted: Default::default(),
             constructed: Default::default(),
             script_fonts: None,
+            adopted_version: 0,
             recalc_hook: RefCell::new(None),
             recalc_hooked_at: Cell::new(None),
         }
@@ -2261,6 +2264,7 @@ impl StyleEngine {
     pub fn set_script_fonts(&mut self, text: Option<Rc<str>>) {
         if self.script_fonts != text {
             self.script_fonts = text;
+            self.adopted_version = self.adopted_version.wrapping_add(1);
             // Rendered as an adopted sheet, which the render delta does not track: a whole sync.
             self.invalidate();
         }
@@ -2284,6 +2288,7 @@ impl StyleEngine {
             }
         }
         // Rendered as elements the render delta does not track: a whole sync.
+        self.adopted_version = self.adopted_version.wrapping_add(1);
         self.invalidate();
     }
 
@@ -2292,8 +2297,14 @@ impl StyleEngine {
         let Some(old) = self.constructed.get_mut(&id) else { return };
         if **old != *text {
             *old = text.into();
+            self.adopted_version = self.adopted_version.wrapping_add(1);
             self.invalidate();
         }
+    }
+
+    /// Revision bumped whenever adopted stylesheets or script-added fonts change.
+    pub fn adopted_version(&self) -> u64 {
+        self.adopted_version
     }
 
     /// The constructed sheets (id and text) `scope` adopts, in order.

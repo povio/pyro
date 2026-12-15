@@ -1338,6 +1338,9 @@ impl Dom {
         {
             return false;
         }
+        if e.shadow_root != NIL {
+            return false;
+        }
         !(e.has_inline_style_backing()
             || self.style_attribute_blocked_idx(idx)
             || self.render_states(idx).is_some()
@@ -1356,10 +1359,16 @@ impl Dom {
             if cur == doc_idx {
                 return Some(true);
             }
+            if matches!(self.n(cur).kind, NodeKind::Fragment(ref f) if f.shadow.is_some()) {
+                return None;
+            }
             if self.has_auto_directionality(cur) {
                 return None;
             }
             if let NodeKind::Element(e) = &self.n(cur).kind {
+                if e.shadow_root != NIL {
+                    return None;
+                }
                 let local: &str = &e.name.local;
                 if e.is_html()
                     && matches!(
@@ -1396,9 +1405,6 @@ impl Dom {
 
     pub fn fast_dom_changes(&self, doc: NodeId, since: u64) -> Option<Vec<FastDomChange<'_>>> {
         let d = self.check(doc).ok()?;
-        if self.shadow_root_count() != 0 {
-            return None;
-        }
         if self.child_idx_iter(d).any(|c| self.is_xml_stylesheet_pi(c)) {
             return None;
         }
@@ -1463,7 +1469,7 @@ impl Dom {
     pub fn render_delta(&self, doc: NodeId, since: u64, opts: &RenderHtml<'_>) -> Option<RenderDelta> {
         let d = self.check(doc).ok()?;
         // (User-agent shadow trees too: their nodes are not in the render tree.)
-        if self.shadow_root_count() != 0 || opts.mark.is_some() || opts.adopted.is_some() {
+        if self.shadow_root_count() != 0 || opts.mark.is_some() {
             return None;
         }
         // The sheets of `xml-stylesheet` instructions are rendered as `<style>`s in the document
@@ -1602,6 +1608,11 @@ impl Dom {
         };
         parents.sort_unstable();
         parents.dedup();
+        if opts.adopted.is_some()
+            && parents.iter().any(|&p| p == d || self.n(p).parent == d)
+        {
+            return None;
+        }
         let mut ops = Vec::with_capacity(parents.len() + changed.len());
         let mut seen = rustc_hash::FxHashSet::default();
         for &p in &parents {

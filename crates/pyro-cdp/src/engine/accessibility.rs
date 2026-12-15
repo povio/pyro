@@ -27,8 +27,8 @@ use serde_json::{json, Value};
 
 use super::dom::NodeParams;
 use super::driver::{
-    ax_name_in, aria_attr, aria_true, attr, has_aria_labelledby, has_explicit_name, has_minimum_group_attr, id_refs,
-    implicit_role, labels, local, normalize, role_of, role_of_str, text_of,
+    ax_name_with_owns, aria_attr, aria_true, attr, has_aria_labelledby, has_explicit_name, has_minimum_group_attr,
+    id_refs, implicit_role, labels, local, normalize, role_of, role_of_str, text_of, AriaOwnsCache,
 };
 use super::{EngineHost, Queued};
 use crate::msg::{self, CdpError, CdpResult};
@@ -74,6 +74,7 @@ struct AxNode {
     description: Option<String>,
     value: Option<Value>,
     props: Vec<(&'static str, Prop)>,
+    pending_ctx: Option<Ctx>,
 }
 
 impl AxNode {
@@ -365,7 +366,15 @@ fn blank(node: NodeId, role: &'static str) -> AxNode {
         description: None,
         value: None,
         props: Vec::new(),
+        pending_ctx: None,
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DescribeMode {
+    All,
+    Only(NodeId),
+    Deferred,
 }
 
 struct Builder<'a> {
@@ -381,8 +390,8 @@ struct Builder<'a> {
     over_budget: bool,
     /// Shared by every name the tree computes.
     pseudo_content: super::driver::PseudoContent,
-    /// When set, only compute `describe()` for this DOM node (partial AX queries).
-    describe_target: Option<NodeId>,
+    aria_owns: AriaOwnsCache,
+    describe_mode: DescribeMode,
     /// When set, only walk DOM nodes along this ancestor path (non-relative partial AX queries).
     only_path: Option<Vec<NodeId>>,
 }
@@ -399,7 +408,7 @@ impl<'a> Builder<'a> {
         layout: &'a Layout,
         doc: NodeId,
         track: bool,
-        describe_target: Option<NodeId>,
+        describe_mode: DescribeMode,
         only_path: Option<Vec<NodeId>>,
     ) -> Self {
         let focused = dom.focused(doc).ok().flatten();
@@ -413,7 +422,8 @@ impl<'a> Builder<'a> {
             stack: Vec::new(),
             over_budget: false,
             pseudo_content: Default::default(),
-            describe_target,
+            aria_owns: Default::default(),
+            describe_mode,
             only_path,
         }
     }
@@ -683,8 +693,13 @@ impl<'a> Builder<'a> {
         n.internal = internal_role;
         n.custom_role = custom;
         n.ignored = why;
-        if why.is_none() && self.describe_target.is_none_or(|t| t == el) {
-            self.describe(&mut n, tag, ctx);
+        if why.is_none() {
+            match self.describe_mode {
+                DescribeMode::All => self.describe(&mut n, tag, ctx),
+                DescribeMode::Only(t) if t == el => self.describe(&mut n, tag, ctx),
+                DescribeMode::Only(_) => {}
+                DescribeMode::Deferred => n.pending_ctx = Some(ctx),
+            }
         }
         let idx = self.push(Some(parent), n);
         let editable = attr(dom, el, "contenteditable").map(|v| v.trim().to_ascii_lowercase());
@@ -1018,7 +1033,7 @@ impl<'a> Builder<'a> {
                     || aria_attr(dom, el, "aria-labelledby").is_some()
                     || attr(dom, el, "title").is_some()
                 {
-                    ax_name_in(dom, self.layout, self.doc, el, &self.pseudo_content)
+                    ax_name_with_owns(dom, self.layout, self.doc, el, &self.pseudo_content, &self.aria_owns)
                 } else {
                     "\n".into()
                 }
@@ -1043,7 +1058,7 @@ impl<'a> Builder<'a> {
             {
                 attr(dom, el, "title").map(normalize).unwrap_or_default()
             }
-            _ => ax_name_in(dom, self.layout, self.doc, el, &self.pseudo_content),
+            _ => ax_name_with_owns(dom, self.layout, self.doc, el, &self.pseudo_content, &self.aria_owns),
         };
         let input_type = (tag == Some("input")).then(|| dom.input_type(el).unwrap_or(InputType::Text));
         let text_field =
@@ -1301,8 +1316,47 @@ impl<'a> Builder<'a> {
     }
 }
 
-/// A document's nodes, its flattened elements (when tracked) and its frame id.
-type BuiltTree = (Vec<AxNode>, Option<HashMap<NodeId, usize>>, Option<String>);
+/// A document's nodes, its flattened elements (when tracked), its frame id,
+/// and cached state for deferred `describe()` calls.
+struct BuiltTree {
+    nodes: Vec<AxNode>,
+    flattened: Option<HashMap<NodeId, usize>>,
+    frame: Option<String>,
+    focused: Option<NodeId>,
+    pseudo_content: super::driver::PseudoContent,
+    aria_owns: AriaOwnsCache,
+}
+
+fn describe_pending(
+    dom: &Dom,
+    layout: &Layout,
+    doc: NodeId,
+    built: &mut BuiltTree,
+    indices: &[usize],
+) {
+    let b = Builder {
+        dom,
+        layout,
+        doc,
+        focused: built.focused,
+        nodes: Vec::new(),
+        flattened: None,
+        stack: Vec::new(),
+        over_budget: false,
+        pseudo_content: std::mem::take(&mut built.pseudo_content),
+        aria_owns: std::mem::take(&mut built.aria_owns),
+        describe_mode: DescribeMode::All,
+        only_path: None,
+    };
+    for &i in indices {
+        if let Some(ctx) = built.nodes[i].pending_ctx.take() {
+            let tag = local(dom, built.nodes[i].node);
+            b.describe(&mut built.nodes[i], tag, ctx);
+        }
+    }
+    built.pseudo_content = b.pseudo_content;
+    built.aria_owns = b.aria_owns;
+}
 
 /// Serialization of built nodes with backend ids.
 struct Out<'h> {
@@ -1588,7 +1642,8 @@ impl EngineHost {
         cmd: &PageCommand<'_, '_>,
         page: &Rc<PageDom>,
         track: bool,
-        describe_target: Option<NodeId>,
+        describe_mode: DescribeMode,
+        only_target: Option<NodeId>,
     ) -> CdpResult<BuiltTree> {
         let (frame_id, frame_url) = self
             .with_frame_of_document(cmd.page, page, |f| (f.id.0.clone(), f.url.clone()))
@@ -1597,7 +1652,7 @@ impl EngineHost {
         let dom = page.dom.borrow();
         let layout = page.layout();
         layout.sync_before_rect_query(&dom);
-        let only_path = describe_target.and_then(|t| {
+        let only_path = only_target.and_then(|t| {
             let mut path = Vec::new();
             let mut cur = Some(t);
             while let Some(c) = cur {
@@ -1610,12 +1665,19 @@ impl EngineHost {
             }
             None
         });
-        let mut b = Builder::new(&dom, &layout, page.document(), track, describe_target, only_path);
+        let mut b = Builder::new(&dom, &layout, page.document(), track, describe_mode, only_path);
         b.build(title, Some(frame_url).filter(|u| !u.is_empty()));
         if b.over_budget {
             return Err(CdpError::server("Accessibility tree exceeds node budget"));
         }
-        Ok((b.nodes, b.flattened, Some(frame_id)))
+        Ok(BuiltTree {
+            nodes: b.nodes,
+            flattened: b.flattened,
+            frame: Some(frame_id),
+            focused: b.focused,
+            pseudo_content: b.pseudo_content,
+            aria_owns: b.aria_owns,
+        })
     }
 
     fn full_ax_tree(&mut self, cmd: &PageCommand<'_, '_>) -> CdpResult<()> {
@@ -1633,11 +1695,14 @@ impl EngineHost {
         }
         .ok_or_else(|| CdpError::invalid_params("Frame with the given frameId is not found."))?;
         let page = frame.page_dom.ok_or_else(|| CdpError::invalid_params("No document for given frame found"))?;
-        let (tree, _, frame) = self.build_ax(cmd, &page, false, None)?;
-        let order = walk_to_depth(&tree, p.depth.map(|d| d.clamp(0, u32::MAX as i64) as u32));
+        let built = self.build_ax(cmd, &page, false, DescribeMode::All, None)?;
+        let order = walk_to_depth(&built.nodes, p.depth.map(|d| d.clamp(0, u32::MAX as i64) as u32));
         let nodes = {
             let mut out = Out::new(self, cmd.page, page);
-            order.into_iter().map(|i| out.node(&tree, i, frame.as_deref(), false)).collect::<CdpResult<Vec<_>>>()?
+            order
+                .into_iter()
+                .map(|i| out.node(&built.nodes, i, built.frame.as_deref(), false))
+                .collect::<CdpResult<Vec<_>>>()?
         };
         self.collector.push(Queued::Frame(msg::result_frame(
             cmd.command.id,
@@ -1732,28 +1797,39 @@ impl EngineHost {
             cmd,
             &NodeParams { node_id: p.node_id, backend_node_id: p.backend_node_id, object_id: p.object_id },
         )?;
-        let describe_target = (!p.fetch_relatives.unwrap_or(true)).then_some(node);
-        let (mut tree, flattened, frame) = self.build_ax(cmd, &page, true, describe_target)?;
-        let flattened = flattened.unwrap_or_default();
-        let idx = self.ax_target(&page, &mut tree, &flattened, node);
+        let fetch_relatives = p.fetch_relatives.unwrap_or(true);
+        let (describe_mode, only_target) = if fetch_relatives {
+            (DescribeMode::Deferred, None)
+        } else {
+            (DescribeMode::Only(node), Some(node))
+        };
+        let mut built = self.build_ax(cmd, &page, true, describe_mode, only_target)?;
+        let flattened = built.flattened.take().unwrap_or_default();
+        let idx = self.ax_target(&page, &mut built.nodes, &flattened, node);
         let mut order = vec![idx];
-        if p.fetch_relatives.unwrap_or(true) {
-            let mut stack: Vec<usize> = tree[idx].children.iter().rev().copied().collect();
+        if fetch_relatives {
+            let mut stack: Vec<usize> = built.nodes[idx].children.iter().rev().copied().collect();
             while let Some(c) = stack.pop() {
                 order.push(c);
-                if tree[c].ignored.is_some() {
-                    stack.extend(tree[c].children.iter().rev().copied());
+                if built.nodes[c].ignored.is_some() {
+                    stack.extend(built.nodes[c].children.iter().rev().copied());
                 }
             }
-            let mut cur = tree[idx].parent;
+            let mut cur = built.nodes[idx].parent;
             while let Some(a) = cur {
                 order.push(a);
-                cur = tree[a].parent;
+                cur = built.nodes[a].parent;
             }
+            let dom = page.dom.borrow();
+            let layout = page.layout();
+            describe_pending(&dom, &layout, page.document(), &mut built, &order);
         }
         let nodes = {
             let mut out = Out::new(self, cmd.page, page);
-            order.into_iter().map(|i| out.node(&tree, i, frame.as_deref(), false)).collect::<CdpResult<Vec<_>>>()?
+            order
+                .into_iter()
+                .map(|i| out.node(&built.nodes, i, built.frame.as_deref(), false))
+                .collect::<CdpResult<Vec<_>>>()?
         };
         self.collector.push(Queued::Frame(msg::result_frame(
             cmd.command.id,
@@ -1784,30 +1860,35 @@ impl EngineHost {
             cmd,
             &NodeParams { node_id: p.node_id, backend_node_id: p.backend_node_id, object_id: p.object_id },
         )?;
-        let (tree, _, frame) = self.build_ax(cmd, &page, false, None)?;
+        let mut built = self.build_ax(cmd, &page, false, DescribeMode::Deferred, None)?;
         let want_name = p.accessible_name.as_deref().map(normalize);
         let matches: Vec<usize> = {
             let dom = page.dom.borrow();
+            let layout = page.layout();
             // Tree order is document order: a pre-order walk from the root.
-            let mut order = Vec::with_capacity(tree.len());
+            let mut candidates = Vec::with_capacity(built.nodes.len());
             let mut stack = vec![0usize];
             while let Some(i) = stack.pop() {
-                order.push(i);
-                stack.extend(tree[i].children.iter().rev().copied());
+                let n = &built.nodes[i];
+                if (n.node == root || dom.contains(root, n.node).unwrap_or(false))
+                    && p.role.as_deref().is_none_or(|r| r == n.role())
+                {
+                    candidates.push(i);
+                }
+                stack.extend(n.children.iter().rev().copied());
             }
-            order
+            describe_pending(&dom, &layout, page.document(), &mut built, &candidates);
+            candidates
                 .into_iter()
-                .filter(|&i| {
-                    let n = &tree[i];
-                    (n.node == root || dom.contains(root, n.node).unwrap_or(false))
-                        && p.role.as_deref().is_none_or(|r| r == n.role())
-                        && want_name.as_deref().is_none_or(|name| *name == normalize(&n.name))
-                })
+                .filter(|&i| want_name.as_deref().is_none_or(|name| *name == normalize(&built.nodes[i].name)))
                 .collect()
         };
         let nodes = {
             let mut out = Out::new(self, cmd.page, page);
-            matches.into_iter().map(|i| out.node(&tree, i, frame.as_deref(), true)).collect::<CdpResult<Vec<_>>>()?
+            matches
+                .into_iter()
+                .map(|i| out.node(&built.nodes, i, built.frame.as_deref(), true))
+                .collect::<CdpResult<Vec<_>>>()?
         };
         self.collector.push(Queued::Frame(msg::result_frame(
             cmd.command.id,

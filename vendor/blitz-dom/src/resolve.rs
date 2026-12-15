@@ -389,9 +389,8 @@ impl BaseDocument {
             self.sampled_animations.invalidate_bases();
             self.restyle_container_subtrees(&changed_containers);
         }
-        self.nodes.bump_geometry_generation();
-
         if !paint_only {
+            self.nodes.bump_geometry_generation();
             // Resolve transforms
             let resolve_all = self.flags.contains(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
             self.flags.remove(DocumentFlags::RESOLVE_ALL_TRANSFORMS);

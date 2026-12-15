@@ -1836,6 +1836,7 @@ fn http_client(
         .pool_idle_timeout(Duration::from_secs(30))
         .http1_title_case_headers(true)
         .http1_max_headers(1024)
+        .http2_adaptive_window(true)
         .build(connector.clone());
     (client, connector)
 }

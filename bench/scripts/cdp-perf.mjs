@@ -490,6 +490,142 @@ const SCENARIOS = [
     },
   },
   {
+    name: 'hotpath.restyle.paintOnly',
+    group: 'hotpath',
+    what: 'Paint-only class toggle across 2000 elements followed by layout rect reads (preserves box cache)',
+    iterations: 100,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=2000`);
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => { const s = document.createElement('style'); s.textContent = '.lit { color: #c00; background-color: #fee; }'; document.head.appendChild(s); return 1; })()`,
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const h = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => { document.getElementById('i${wrap(i, 2000)}').classList.toggle('lit'); let sum = 0; for (let j = 0; j < 50; j++) sum += document.getElementById('i' + j).getBoundingClientRect().height; return sum; })()`,
+      );
+      assert(h > 0, 'paintOnly rect sum');
+    },
+  },
+  {
+    name: 'hotpath.listeners.500',
+    group: 'hotpath',
+    what: 'Add and remove 500 event listeners on window',
+    iterations: 40,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/simple`);
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => { window.__cbs = Array.from({ length: 500 }, (_, k) => () => k); return window.__cbs.length; })()`,
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const n = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => { const cbs = window.__cbs; for (let k = 0; k < cbs.length; k++) window.addEventListener('custom-bench', cbs[k]); for (let k = 0; k < cbs.length; k++) window.removeEventListener('custom-bench', cbs[k]); return cbs.length; })()`,
+      );
+      assert(n === 500, 'listener count');
+    },
+  },
+  {
+    name: 'hotpath.shadow.mutate',
+    group: 'hotpath',
+    what: 'In-place text mutation on a 2000-row document that hosts a shadow root, then rect read',
+    iterations: 100,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=2000`);
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => { const sh = document.createElement('div'); sh.id = 'sh'; sh.attachShadow({ mode: 'open' }).innerHTML = '<span>shadow</span>'; document.body.appendChild(sh); return 1; })()`,
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const h = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => { const el = document.getElementById('i${wrap(i, 2000)}'); el.textContent = 'row ${i}'; return el.getBoundingClientRect().height; })()`,
+      );
+      assert(h >= 0, 'shadow mutate height');
+    },
+  },
+  {
+    name: 'hotpath.adopted.mutate',
+    group: 'hotpath',
+    what: 'Attribute mutation + layout read on a 2000-row document with adoptedStyleSheets',
+    iterations: 100,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=2000`);
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => { const sh = new CSSStyleSheet(); sh.replaceSync('.adopted-mark { opacity: 0.9; }'); document.adoptedStyleSheets = [sh]; return document.adoptedStyleSheets.length; })()`,
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const h = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => { const el = document.getElementById('i${wrap(i, 2000)}'); el.setAttribute('data-n', '${i}'); return el.getBoundingClientRect().height; })()`,
+      );
+      assert(h >= 0, 'adopted mutate height');
+    },
+  },
+  {
+    name: 'ax.partialTree.2k',
+    group: 'accessibility',
+    what: 'Accessibility.getPartialAXTree with relatives on an element in a 2000-row document',
+    iterations: 50,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await env.cdp.send('Accessibility.enable', {}, page.sessionId);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=2000`);
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const sid = s.page.sessionId;
+      const id = await objectId(env.cdp, sid, `document.getElementById('i${wrap(i, 2000)}')`);
+      const r = await env.cdp.send('Accessibility.getPartialAXTree', { objectId: id, fetchRelatives: true }, sid);
+      assert(r.nodes?.length > 0, 'partial ax nodes');
+      await env.cdp.send('Runtime.releaseObject', { objectId: id }, sid);
+    },
+  },
+  {
+    name: 'ax.queryTree.2k',
+    group: 'accessibility',
+    what: 'Accessibility.queryAXTree by role on a 2000-row document body',
+    iterations: 30,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await env.cdp.send('Accessibility.enable', {}, page.sessionId);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=2000`);
+      const bodyId = await objectId(env.cdp, page.sessionId, 'document.body');
+      return { page, bodyId };
+    },
+    run: async (s, i, env) => {
+      const r = await env.cdp.send(
+        'Accessibility.queryAXTree',
+        { objectId: s.bodyId, role: 'link' },
+        s.page.sessionId,
+      );
+      assert(Array.isArray(r.nodes), 'queryAXTree nodes');
+    },
+  },
+  {
     name: 'page.navigate.about:blank',
     group: 'navigation',
     what: 'Navigate to about:blank and wait for load (document + realm rebuild, no network)',

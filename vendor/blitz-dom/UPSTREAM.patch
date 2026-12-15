@@ -90309,7 +90309,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
              #[cfg(feature = "tracing")]
              tracing::warn!("No DOM - not resolving");
              return;
-@@ -63,74 +203,250 @@
+@@ -63,74 +203,249 @@
              return;
          }
  
@@ -90459,6 +90459,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 -        // Next we resolve layout with the data resolved by stlist
 -        self.resolve_layout();
 -        timer.record_time("layout");
+-        self.nodes.bump_geometry_generation();
 +            self.resolve_deferred_tasks();
 +            // Flush background/mask images from style to dedicated storage on the
 +            // nodes whose style changed (queued by the style traversal and by
@@ -90466,7 +90467,11 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +            self.flush_pending_style_images();
 +            timer.record_time("pconstruct");
 +            phase_profile::mark(3, &mut phase_t);
-+
+ 
+-        // Resolve transforms
+-        let resolve_all = self.flags.contains(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
+-        self.flags.remove(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
+-        self.resolve_transforms(root_node_id, resolve_all);
 +            // Next we resolve layout with the data resolved by stlist
 +            self.resolve_layout_in_flush();
 +            // pyro: boxes gone in this layout keep no used `anchor()` px to transition from.
@@ -90528,13 +90533,8 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +            self.sampled_animations.invalidate_bases();
 +            self.restyle_container_subtrees(&changed_containers);
 +        }
-         self.nodes.bump_geometry_generation();
- 
--        // Resolve transforms
--        let resolve_all = self.flags.contains(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
--        self.flags.remove(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
--        self.resolve_transforms(root_node_id, resolve_all);
 +        if !paint_only {
++            self.nodes.bump_geometry_generation();
 +            // Resolve transforms
 +            let resolve_all = self.flags.contains(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
 +            self.flags.remove(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
@@ -90597,7 +90597,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
  
          // Re-resolve the hover node from the pointer position against the fresh
          // layout. This must run *after* the damage/dirty flags are cleared
-@@ -143,326 +459,4491 @@
+@@ -143,326 +458,4491 @@
  
          let mut subdoc_is_animating = false;
          for &node_id in &self.sub_document_nodes {
