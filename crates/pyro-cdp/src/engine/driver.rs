@@ -5593,11 +5593,27 @@ impl Locator {
                             let dom = page.dom.borrow();
                             let scope_root = dom.root_node(base, false).unwrap_or_else(|_| page.document());
                             let walk = dom.euler_walk(scope_root).ok();
+                            let merged_roots = walk.as_ref().map(|w| {
+                                let mut ivals: Vec<(u32, u32)> = roots
+                                    .iter()
+                                    .filter_map(|&r| w.entry(r).map(|e| (e.enter, e.exit)))
+                                    .collect();
+                                ivals.sort_unstable_by_key(|&(enter, exit)| (enter, std::cmp::Reverse(exit)));
+                                let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ivals.len());
+                                for (enter, exit) in ivals {
+                                    if merged.last().is_none_or(|&(_, prev_exit)| exit > prev_exit) {
+                                        merged.push((enter, exit));
+                                    }
+                                }
+                                merged
+                            });
                             for cand in cands {
-                                let ok = if let Some(ref w) = walk {
-                                    roots.iter().any(|&r| w.is_ancestor(r, cand))
-                                } else {
-                                    roots.iter().any(|&r| r != cand && contains(&dom, r, cand))
+                                let ok = match (&walk, &merged_roots) {
+                                    (Some(w), Some(merged)) => w.entry(cand).is_some_and(|ce| {
+                                        let idx = merged.partition_point(|&(enter, _)| enter < ce.enter);
+                                        idx > 0 && ce.exit <= merged[idx - 1].1
+                                    }),
+                                    _ => roots.iter().any(|&r| r != cand && contains(&dom, r, cand)),
                                 };
                                 if ok {
                                     found.push(cand);

@@ -317,6 +317,7 @@ impl DocumentMutator<'_> {
             }
 
             self.maybe_record_node(parent_id);
+            self.doc.bump_text_content_version();
         }
     }
 
@@ -348,6 +349,7 @@ impl DocumentMutator<'_> {
                         self.restyle_for_text_emptiness_change(parent_id);
                     }
                 }
+                self.doc.bump_text_content_version();
                 Ok(())
             }
             None => Err(AppendTextErr::NotTextNode),
@@ -541,6 +543,11 @@ impl DocumentMutator<'_> {
     fn set_attribute_impl(&mut self, node_id: NodeId, name: QualName, value: &str) {
         if self.doc.image_owner_nodes.contains(&node_id) {
             self.doc.image_owners_version = self.doc.image_owners_version.wrapping_add(1);
+        }
+        if matches!(&*name.local, "value" | "placeholder" | "label")
+            && self.doc.nodes[node_id].element_data().is_some_and(|e| matches!(&*e.name.local, "input" | "textarea" | "option"))
+        {
+            self.doc.bump_text_content_version();
         }
         let engine = self.state_write;
         // pyro: what a link's visited state is decided against (`flush_link_visited`), for an
@@ -1182,6 +1189,7 @@ impl DocumentMutator<'_> {
                 );
             }
             self.maybe_record_node(parent_id);
+            self.doc.bump_text_content_version();
         }
     }
 
@@ -1327,6 +1335,7 @@ impl DocumentMutator<'_> {
             }
 
             self.maybe_record_node(parent_id);
+            self.doc.bump_text_content_version();
         }
 
         node
@@ -2504,6 +2513,12 @@ impl<'doc> DocumentMutator<'doc> {
             }
 
             let node = &mut doc.nodes[node_id];
+            if node.text_data().is_some()
+                || node.element_data().is_some_and(|e| matches!(&*e.name.local, "input" | "textarea" | "option"))
+            {
+                doc.bump_text_content_version();
+            }
+            let node = &mut doc.nodes[node_id];
             let NodeData::Element(ref mut element) = node.data else {
                 return;
             };
@@ -2630,6 +2645,12 @@ impl<'doc> DocumentMutator<'doc> {
                 doc.remove_from_id_map(&id_attr, node_id);
             }
 
+            let node = &mut doc.nodes[node_id];
+            if node.text_data().is_some()
+                || node.element_data().is_some_and(|e| matches!(&*e.name.local, "input" | "textarea" | "option"))
+            {
+                doc.bump_text_content_version();
+            }
             let node = &mut doc.nodes[node_id];
             let NodeData::Element(ref mut element) = node.data else {
                 return;

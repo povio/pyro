@@ -301,6 +301,9 @@ pub struct Dom {
     version: u64,
     /// See `tree_version()`.
     tree_version: u64,
+    /// Bumped when a node connects to / disconnects from an active document tree
+    /// or when a document's active flag changes.
+    connectivity_version: u64,
     /// See `style_text_revision()`.
     style_text_revision: u64,
     /// Bumped whenever one of the queues the embedder's post-callback hook
@@ -582,6 +585,7 @@ impl Dom {
             tool_forms_seen: false,
             version: 0,
             tree_version: 0,
+            connectivity_version: 0,
             style_text_revision: 0,
             hook_epoch: 0,
             named_item_hook: None,
@@ -1089,6 +1093,12 @@ impl Dom {
         self.tree_version
     }
 
+    /// Monotonic counter bumped only when active-document connectivity changes.
+    #[inline]
+    pub fn connectivity_version(&self) -> u64 {
+        self.connectivity_version
+    }
+
     /// Elements with recorded attribute snapshots (tests).
     #[doc(hidden)]
     pub fn style_snapshot_count(&self) -> usize {
@@ -1571,9 +1581,17 @@ impl Dom {
     /// and everything reachable from them are never collected.
     pub fn set_document_active(&mut self, doc: NodeId, active: bool) -> DomResult<()> {
         let i = self.check(doc)?;
-        match &mut self.n_mut(i).kind {
-            NodeKind::Document(d) => { d.active = active; d.has_global_registry |= active; }
+        let active_changed = match &mut self.n_mut(i).kind {
+            NodeKind::Document(d) => {
+                let changed = d.active != active;
+                d.active = active;
+                d.has_global_registry |= active;
+                changed
+            }
             _ => return Err(DomError::Type("not a document")),
+        };
+        if active_changed {
+            self.connectivity_version = self.connectivity_version.wrapping_add(1);
         }
         if active {
             self.note_inert_realm(i);
@@ -4316,6 +4334,9 @@ impl Dom {
         }
         self.n_mut(parent).add_child_count();
         self.tree_linked(node);
+        if self.is_connected_idx(node) {
+            self.connectivity_version = self.connectivity_version.wrapping_add(1);
+        }
         self.update_tracked_textarea(old_value);
         if !self.registry_associations.is_empty() && self.is_connected_idx(node) && !self.is_fragment_parse_host(self.n(node).owner_doc) {
             let mut i = node;
@@ -4332,7 +4353,11 @@ impl Dom {
     /// through `link`, which keep `tree_scope`'s flags and id maps.
     fn unlink(&mut self, node: u32) {
         let old_value = self.tracked_textarea_value(self.n(node).parent);
+        let was_connected = self.is_connected_idx(node);
         let base_doc = self.tree_unlinking(node);
+        if was_connected {
+            self.connectivity_version = self.connectivity_version.wrapping_add(1);
+        }
         let (parent, prev, next) = {
             let n = self.n(node);
             (n.parent, n.prev, n.next)

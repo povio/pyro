@@ -331,6 +331,9 @@ impl BaseDocument {
     /// `InFlow` atomic inline boxes inside ruby annotations (`<rt>`), which are laid out
     /// inside `inline_layout_data.annotations` rather than their inline root's `layout_children`.
     fn annotation_in_flow_roots(&self) -> Vec<NodeId> {
+        if !self.has_ruby_annotations {
+            return Vec::new();
+        }
         let mut roots = Vec::new();
         for (_, node) in self.nodes.iter() {
             if !node.flags.is_in_document() || !node.flags.is_inline_root() {

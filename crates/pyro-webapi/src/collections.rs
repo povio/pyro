@@ -215,23 +215,73 @@ fn is_radio(dom: &Dom, id: NodeId) -> bool {
     })
 }
 
-/// HTML "named elements" of a form: listed controls with this id or name, else
-/// `<img>`s. Reuses the page's member lists, since a named getter that overrides
-/// builtins runs on every property read of a form.
-fn form_candidates(page: &PageDom, dom: &Dom, form: NodeId, name: &str) -> Vec<NodeId> {
-    let named = |n: &NodeId| {
-        dom.element(*n).is_ok_and(|e| e.id() == Some(name) || (e.is_html() && e.attr("name") == Some(name)))
-    };
-    let listed: Vec<NodeId> =
-        shared_members(page, dom, form, &CollectionKind::FormElements).iter().copied().filter(named).collect();
-    if !listed.is_empty() {
-        return listed;
+pub(crate) struct FormNamedIndex {
+    listed: Rc<Vec<NodeId>>,
+    by_name: rustc_hash::FxHashMap<String, Vec<NodeId>>,
+    all_owned: rustc_hash::FxHashSet<NodeId>,
+}
+
+fn push_named(
+    map: &mut rustc_hash::FxHashMap<String, Vec<NodeId>>,
+    key: Option<&str>,
+    node: NodeId,
+) {
+    if let Some(k) = key.filter(|s| !s.is_empty()) {
+        let entry = map.entry(k.to_owned()).or_default();
+        if entry.last() != Some(&node) {
+            entry.push(node);
+        }
+    }
+}
+
+fn form_named_index(page: &PageDom, dom: &Dom, form: NodeId) -> Rc<FormNamedIndex> {
+    let version = dom.version();
+    if let Some((v, cached)) = page.form_named_cache.borrow().get(&form) {
+        if *v == version {
+            return cached.clone();
+        }
     }
     let owned = dom.owned_form_elements(form).unwrap_or_default();
-    owned
-        .into_iter()
-        .filter(|n| dom.element(*n).is_ok_and(|e| e.is_html() && &*e.name.local == "img") && named(n))
-        .collect()
+    let mut listed = Vec::new();
+    let mut by_name: rustc_hash::FxHashMap<String, Vec<NodeId>> = rustc_hash::FxHashMap::default();
+    let mut img_by_name: rustc_hash::FxHashMap<String, Vec<NodeId>> = rustc_hash::FxHashMap::default();
+    let mut all_owned = rustc_hash::FxHashSet::default();
+    for n in owned {
+        let Ok(e) = dom.element(n) else { continue };
+        if matches_kind(dom, form, n, &CollectionKind::FormElements) {
+            listed.push(n);
+            all_owned.insert(n);
+            push_named(&mut by_name, e.id(), n);
+            if e.is_html() {
+                push_named(&mut by_name, e.attr("name"), n);
+            }
+        } else if e.is_html() && &*e.name.local == "img" {
+            all_owned.insert(n);
+            push_named(&mut img_by_name, e.id(), n);
+            push_named(&mut img_by_name, e.attr("name"), n);
+        }
+    }
+    for (k, v) in img_by_name {
+        by_name.entry(k).or_insert(v);
+    }
+    let index = Rc::new(FormNamedIndex { listed: Rc::new(listed), by_name, all_owned });
+    let mut cache = page.form_named_cache.borrow_mut();
+    if cache.len() >= 32 {
+        cache.clear();
+    }
+    cache.insert(form, (version, index.clone()));
+    index
+}
+
+/// HTML "named elements" of a form: listed controls with this id or name, else
+/// `<img>`s. Reuses the page's per-version named index, since a named getter that
+/// overrides builtins runs on every property read of a form.
+fn form_candidates(page: &PageDom, dom: &Dom, form: NodeId, name: &str) -> Vec<NodeId> {
+    form_named_index(page, dom, form)
+        .by_name
+        .get(name)
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// `HTMLFormElement`'s named getter: nothing, the one element, or a live
@@ -241,14 +291,13 @@ pub(crate) fn form_named<'s>(s: &Scope<'s>, page: &PageDom, form: NodeId, name: 
         return Ok(None);
     }
     let dom = page.dom.borrow();
-    let candidates = form_candidates(page, &dom, form, name);
+    let index = form_named_index(page, &dom, form);
+    let candidates = index.by_name.get(name).map(Vec::as_slice).unwrap_or(&[]);
     match candidates[..] {
         [] => {
             let past = page.form_past_names.borrow().get(&form).and_then(|m| m.get(name).copied());
             let Some(el) = past else { return Ok(None) };
-            let still_in_form = shared_members(page, &dom, form, &CollectionKind::FormElements).contains(&el)
-                || (dom.element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "img")
-                    && dom.form_owner(el).ok().flatten() == Some(form));
+            let still_in_form = index.all_owned.contains(&el);
             if still_in_form {
                 drop(dom);
                 Ok(Some(wrap_node(s, page, el)?.value()))
@@ -388,16 +437,19 @@ pub struct CollectionData {
     cache: RefCell<(u64, Rc<Vec<NodeId>>)>,
 }
 
+/// Most (root, kind) member lists kept per page.
+const MEMBER_CACHE_SIZE: usize = 256;
+
 /// Member lists of live collections by (root, kind) with the DOM version
 /// they were computed at (`PageDom::collection_members`).
 #[derive(Default)]
-pub struct MemberCache(HashMap<(NodeId, CollectionKind), Members>);
+pub struct MemberCache(
+    HashMap<(NodeId, CollectionKind), Members>,
+    rustc_hash::FxHashMap<(NodeId, CollectionKind), (Rc<Vec<NodeId>>, rustc_hash::FxHashMap<NodeId, usize>)>,
+);
 
 /// A member list and the DOM version it was computed at.
 type Members = (u64, Rc<Vec<NodeId>>);
-
-/// Most (root, kind) member lists kept per page.
-const MEMBER_CACHE_SIZE: usize = 256;
 
 /// What decides membership, for kinds whose members the change journal can
 /// vouch for; `None`: recomputed after any DOM change.
@@ -421,6 +473,10 @@ fn watch(kind: &CollectionKind) -> Option<CollectionWatch> {
         CollectionKind::MapAreas => subtree(&[]),
         CollectionKind::All => subtree(&[]),
         CollectionKind::AllNamed(_) => subtree(&["id", "name"]),
+        CollectionKind::TableBodies | CollectionKind::SectionRows | CollectionKind::RowCells => {
+            CollectionWatch { children_only: true, elements_only: true, ..CollectionWatch::default() }
+        }
+        CollectionKind::TableRows => subtree(&[]),
         _ => return None,
     })
 }
@@ -530,7 +586,10 @@ fn compute(dom: &Dom, root: NodeId, kind: &CollectionKind) -> Vec<NodeId> {
 }
 
 /// The page's shared member list for (root, kind) at the DOM's version.
-fn shared_members(page: &PageDom, dom: &Dom, root: NodeId, kind: &CollectionKind) -> Rc<Vec<NodeId>> {
+pub(crate) fn shared_members(page: &PageDom, dom: &Dom, root: NodeId, kind: &CollectionKind) -> Rc<Vec<NodeId>> {
+    if matches!(kind, CollectionKind::FormElements) && !is_fieldset(dom, root) {
+        return form_named_index(page, dom, root).listed.clone();
+    }
     let version = dom.version();
     let watch = watch(kind);
     let still = |since: u64| {
@@ -552,6 +611,34 @@ fn shared_members(page: &PageDom, dom: &Dom, root: NodeId, kind: &CollectionKind
             members
         }
     }
+}
+
+pub(crate) fn collection_member_index(
+    page: &PageDom,
+    dom: &Dom,
+    root: NodeId,
+    kind: &CollectionKind,
+    target: NodeId,
+) -> Option<usize> {
+    let members = shared_members(page, dom, root, kind);
+    let mut cache = page.collection_members.borrow_mut();
+    let key = (root, kind.clone());
+    if let Some((cached_members, index)) = cache.1.get(&key) {
+        if Rc::ptr_eq(cached_members, &members) {
+            return index.get(&target).copied();
+        }
+    }
+    if members.len() <= 16 {
+        return members.iter().position(|&m| m == target);
+    }
+    let map: rustc_hash::FxHashMap<NodeId, usize> =
+        members.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    let res = map.get(&target).copied();
+    if cache.1.len() >= MEMBER_CACHE_SIZE {
+        cache.1.clear();
+    }
+    cache.1.insert(key, (members, map));
+    res
 }
 
 impl CollectionData {

@@ -956,6 +956,14 @@ pub struct BaseDocument {
     pub(crate) image_owner_nodes: style::FxHashSet<NodeId>,
     /// pyro: bumped whenever any potential image owner or image slot changes.
     pub(crate) image_owners_version: u64,
+    /// pyro: bumped whenever any text node or form text attribute changes or a pending webfont arrives.
+    pub(crate) text_content_version: u64,
+    /// pyro: `text_content_version` at which `start_pending_fonts` last found nothing to start.
+    pub(crate) pending_fonts_version: Option<u64>,
+    /// pyro: sticky flag set once any element styles with `display: run-in`.
+    pub(crate) has_run_in_styles: bool,
+    /// pyro: sticky flag set once any inline root has non-empty ruby annotations (`il.annotations`).
+    pub(crate) has_ruby_annotations: bool,
 
     // Tracks in-flight "critical" resources (e.g. stylesheets linked from the `<head>`),
     // keyed by request id
@@ -1298,6 +1306,8 @@ impl BaseDocument {
             generated_counters: false,
             text_box_trim_styles: false,
             column_span_styles: false,
+            has_run_in_styles: false,
+            has_ruby_annotations: false,
             scroll_snap_styles: false,
             scroll_initial_target_styles: false,
             generated_text: HashMap::new(),
@@ -1333,6 +1343,8 @@ impl BaseDocument {
             scratch: DocumentScratch::default(),
             image_owner_nodes: Default::default(),
             image_owners_version: 0,
+            text_content_version: 0,
+            pending_fonts_version: None,
         };
 
         // Initialise document with root Document node
@@ -3363,20 +3375,37 @@ impl BaseDocument {
     /// text is that of the document's text nodes, those of its generated content boxes included, less
     /// the sources of `<style>`, `<script>` and `<title>`, and the values of text fields; white space counts as the code point it is drawn as (`U+0020` for an ASCII space); a node
     /// removed from the tree and not yet dropped counts too (a face is then fetched that need not be).
+    #[inline]
+    pub(crate) fn bump_text_content_version(&mut self) {
+        self.text_content_version = self.text_content_version.wrapping_add(1);
+    }
+
     pub fn start_pending_fonts(&mut self) {
         if self.pending_fonts.is_empty() {
             return;
         }
-        let mut seen = std::collections::HashSet::<u32>::new();
+        if self.pending_fonts_version == Some(self.text_content_version) {
+            return;
+        }
+        let mut ascii_bits: [u64; 2] = [0; 2];
+        let mut non_ascii = style::FxHashSet::default();
         let mut fresh: Vec<u32> = Vec::new();
         // White space is a code point of the text too: `U+00A0` and the other non-ASCII spaces as they are,
         // a collapsible ASCII space, tab or line feed as the `U+0020` it is drawn as (a node of only such
         // white space may be drawn too, in `white-space: pre` or an inline-block, so it counts).
-        let note = |text: &str, seen: &mut std::collections::HashSet<u32>, fresh: &mut Vec<u32>| {
+        let note = |text: &str, ascii: &mut [u64; 2], seen: &mut style::FxHashSet<u32>, fresh: &mut Vec<u32>| {
             for c in text.chars() {
                 let c = if c.is_ascii_whitespace() { ' ' } else { c };
-                if seen.insert(c as u32) {
-                    fresh.push(c as u32);
+                let cp = c as u32;
+                if cp < 128 {
+                    let word = (cp >> 6) as usize;
+                    let bit = 1u64 << (cp & 63);
+                    if (ascii[word] & bit) == 0 {
+                        ascii[word] |= bit;
+                        fresh.push(cp);
+                    }
+                } else if seen.insert(cp) {
+                    fresh.push(cp);
                 }
             }
         };
@@ -3388,18 +3417,19 @@ impl BaseDocument {
                     })
                 });
                 if !source {
-                    note(&text.content, &mut seen, &mut fresh);
+                    note(&text.content, &mut ascii_bits, &mut non_ascii, &mut fresh);
                 }
             } else if let Some(element) = node.element_data() {
                 if matches!(&*element.name.local, "input" | "textarea" | "option") {
                     for name in ["value", "placeholder", "label"] {
                         if let Some(value) = element.attr(LocalName::from(name)) {
-                            note(value, &mut seen, &mut fresh);
+                            note(value, &mut ascii_bits, &mut non_ascii, &mut fresh);
                         }
                     }
                 }
             }
         }
+        self.pending_fonts_version = Some(self.text_content_version);
         if fresh.is_empty() {
             return;
         }
@@ -3618,6 +3648,7 @@ impl BaseDocument {
                                     overrides,
                                     res.node_id,
                                 ));
+                                self.pending_fonts_version = None;
                                 return;
                             }
                             crate::net::fetch_font(
@@ -4792,15 +4823,16 @@ impl BaseDocument {
         fn any_layer(layers: &[Option<crate::node::ImageResourceData>]) -> bool {
             layers.iter().flatten().any(|res| is_animated(&res.image))
         }
-        self.nodes.iter().any(|(_, node)| {
-            node.element_data().is_some_and(|el| {
-                el.image_data().is_some_and(is_animated)
-                    || any_layer(el.background_images())
-                    || any_layer(el.mask_images())
-                    || any_layer(el.border_images())
-                    || any_layer(el.list_style_images())
-                    || any_layer(el.content_cross_fade_images())
-            })
+        self.image_owner_nodes.iter().filter_map(|&id| self.nodes.get(id)).any(|node| {
+            node.flags.is_in_document()
+                && node.element_data().is_some_and(|el| {
+                    el.image_data().is_some_and(is_animated)
+                        || any_layer(el.background_images())
+                        || any_layer(el.mask_images())
+                        || any_layer(el.border_images())
+                        || any_layer(el.list_style_images())
+                        || any_layer(el.content_cross_fade_images())
+                })
         })
     }
 

@@ -1064,6 +1064,177 @@ const SCENARIOS = [
     },
   },
   {
+    name: 'hotpath.form.props500',
+    group: 'hotpath',
+    what: 'Access 500 builtin and missing named properties on an HTMLFormElement in a 2000-row document',
+    iterations: 30,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=2000`);
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => {
+          const f = document.createElement('form');
+          f.id = 'perfForm';
+          for (let k = 0; k < 20; k++) {
+            const inp = document.createElement('input');
+            inp.name = 'field' + k;
+            f.appendChild(inp);
+          }
+          document.body.prepend(f);
+          return f.elements.length;
+        })()`,
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const count = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => {
+          const f = document.getElementById('perfForm');
+          let ok = 0;
+          for (let k = 0; k < 250; k++) {
+            if (f.method !== undefined && f.field0) ok++;
+            if (f.missingProp === undefined) ok++;
+          }
+          return ok;
+        })()`,
+      );
+      assert(count === 500, 'form props count');
+    },
+  },
+  {
+    name: 'hotpath.mutationObserver.attrMutate2k',
+    group: 'hotpath',
+    what: 'Perform 2000 setAttribute mutations while 50 elements are observed by MutationObservers',
+    iterations: 20,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=100`);
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => {
+          window.__moTargets = Array.from({ length: 50 }, (_, k) => document.getElementById('i' + k));
+          window.__mo = new MutationObserver(() => {});
+          for (const el of window.__moTargets) window.__mo.observe(el, { attributes: true, attributeFilter: ['data-watch'] });
+          return window.__moTargets.length;
+        })()`,
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const count = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => {
+          const els = window.__moTargets;
+          for (let k = 0; k < 2000; k++) els[k % 50].setAttribute('data-other', String(${i} + k));
+          window.__mo.takeRecords();
+          return 2000;
+        })()`,
+      );
+      assert(count === 2000, 'mo attrMutate2k count');
+    },
+  },
+  {
+    name: 'hotpath.resizeObserver.observe500',
+    group: 'hotpath',
+    what: 'Observe and unobserve 500 elements on a single ResizeObserver',
+    iterations: 30,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, `${env.site}/dom?n=1000`);
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `(() => { window.__roEls = Array.from({ length: 500 }, (_, k) => document.getElementById('i' + k)).filter(Boolean); return window.__roEls.length; })()`,
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const n = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => {
+          const ro = new ResizeObserver(() => {});
+          const els = window.__roEls;
+          for (let k = 0; k < els.length; k++) ro.observe(els[k]);
+          for (let k = 0; k < els.length; k++) ro.unobserve(els[k]);
+          ro.disconnect();
+          return els.length;
+        })()`,
+      );
+      assert(n === 500, 'ro observe count');
+    },
+  },
+  {
+    name: 'hotpath.table.build500',
+    group: 'hotpath',
+    what: 'Build 500 table rows/cells with insertRow/insertCell and read rowIndex/cellIndex',
+    iterations: 20,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, 'about:blank');
+      await evaluate(
+        env.cdp,
+        page.sessionId,
+        `document.body.innerHTML = '<table id="tbl"><tbody id="tb"></tbody></table>'`,
+      );
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const sum = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => {
+          const tb = document.getElementById('tb');
+          tb.textContent = '';
+          for (let r = 0; r < 500; r++) {
+            const row = tb.insertRow();
+            row.insertCell();
+          }
+          let idxSum = 0;
+          const rows = tb.rows;
+          for (let r = 0; r < 500; r++) {
+            const row = rows[r];
+            idxSum += row.rowIndex + row.cells[0].cellIndex;
+          }
+          return idxSum;
+        })()`,
+      );
+      assert(sum === (500 * 499) / 2, 'table build500 index sum');
+    },
+  },
+  {
+    name: 'hotpath.formData.500',
+    group: 'hotpath',
+    what: 'Perform 500 set, has, get, and delete operations on FormData',
+    iterations: 30,
+    setup: async (env) => {
+      const page = await newPage(env.cdp);
+      await navigate(env.cdp, page.sessionId, 'about:blank');
+      return { page };
+    },
+    run: async (s, i, env) => {
+      const ok = await evaluate(
+        env.cdp,
+        s.page.sessionId,
+        `(() => {
+          const fd = new FormData();
+          for (let k = 0; k < 500; k++) fd.set('k' + k, 'v' + k);
+          let hits = 0;
+          for (let k = 0; k < 500; k++) if (fd.has('k' + k) && fd.get('k' + k) === 'v' + k) hits++;
+          for (let k = 0; k < 500; k++) fd.delete('k' + k);
+          return hits;
+        })()`,
+      );
+      assert(ok === 500, 'formData 500 hits');
+    },
+  },
+  {
     name: 'ax.partialTree.2k',
     group: 'accessibility',
     what: 'Accessibility.getPartialAXTree with relatives on an element in a 2000-row document',

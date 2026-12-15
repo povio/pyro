@@ -845,15 +845,24 @@ fn v8_functions(script: &ScriptCoverage, length: usize, source: &str) -> Vec<Val
     // function of the same name, ending where the wrapper ends; V8 has one.
     // Fold it into the wrapper (its blocks then count for the wrapper).
     let mut folded = vec![false; functions.len()];
+    let mut open_fold: Vec<usize> = Vec::new();
     for i in 0..functions.len() {
-        let enclosing = (0..i)
+        while open_fold.last().is_some_and(|&j| functions[j].end < functions[i].start) {
+            open_fold.pop();
+        }
+        let enclosing = open_fold
+            .iter()
             .rev()
-            .find(|&j| !folded[j] && functions[j].start <= functions[i].start && functions[j].end >= functions[i].end);
+            .copied()
+            .find(|&j| functions[j].end >= functions[i].end);
         if let Some(j) = enclosing {
             if functions[j].end == functions[i].end && functions[j].name == functions[i].name {
                 folded[i] = true;
                 functions[j].executed |= functions[i].executed;
             }
+        }
+        if !folded[i] {
+            open_fold.push(i);
         }
     }
     let mut index = 0;
@@ -900,48 +909,72 @@ fn v8_functions(script: &ScriptCoverage, length: usize, source: &str) -> Vec<Val
         }
     }
 
-    // A concise arrow (`() => expr`) that ran also ran its body expression,
-    // though JSC leaves that block uncounted: drop the false 0 range.
+    // Encode UTF-16 once for arrow / implicit-return / class-constructor source checks.
     if !source.is_empty() {
         let text: Vec<u16> = source.encode_utf16().collect();
+        let is_u16_ws = |u: u16| -> bool {
+            match u {
+                0x0009 | 0x000A | 0x000B | 0x000C | 0x000D | 0x0020 | 0x00A0 | 0x1680 | 0x2000..=0x200A
+                | 0x2028 | 0x2029 | 0x202F | 0x205F | 0x3000 | 0xFEFF => true,
+                _ => false,
+            }
+        };
+        let has_arrow = |slice: &[u16]| -> Option<usize> {
+            slice.windows(2).position(|w| w[0] == u16::from(b'=') && w[1] == u16::from(b'>'))
+        };
+        // A concise arrow (`() => expr`) that ran also ran its body expression,
+        // though JSC leaves that block uncounted: drop the false 0 range.
         for f in &mut functions {
             if !f.executed || f.unexecuted.is_empty() || f.end as usize >= text.len() {
                 continue;
             }
-            let own = String::from_utf16_lossy(&text[f.start as usize..=f.end as usize]);
-            let Some(arrow) = own.find("=>") else { continue };
-            let after = &own[arrow + 2..];
-            let body = after.trim_start();
-            if body.starts_with('{') {
+            let slice = &text[f.start as usize..=f.end as usize];
+            let Some(arrow) = has_arrow(slice) else { continue };
+            let mut offset = arrow + 2;
+            while offset < slice.len() && is_u16_ws(slice[offset]) {
+                offset += 1;
+            }
+            if offset < slice.len() && slice[offset] == u16::from(b'{') {
                 continue;
             }
-            let body_start = f.start + own[..arrow + 2 + (after.len() - body.len())].encode_utf16().count() as u32;
+            let body_start = f.start + offset as u32;
             f.unexecuted.retain(|&(s, e)| !(s <= body_start + 1 && e >= f.end.saturating_sub(1)));
         }
         // JSC's block for the implicit return after a `return` covers only
         // the closing brace: nothing that could run, and V8 has no range there.
-        let only_brace = |s: u32, e: u32| {
-            (e as usize) < text.len()
-                && String::from_utf16_lossy(&text[s as usize..=e as usize])
-                    .trim_matches(|c: char| c.is_whitespace() || c == ';')
-                    == "}"
+        let only_brace = |s: u32, e: u32| -> bool {
+            if (e as usize) >= text.len() || s > e {
+                return false;
+            }
+            let mut slice = &text[s as usize..=e as usize];
+            while let Some(&first) = slice.first() {
+                if first == u16::from(b';') || is_u16_ws(first) {
+                    slice = &slice[1..];
+                } else {
+                    break;
+                }
+            }
+            while let Some(&last) = slice.last() {
+                if last == u16::from(b';') || is_u16_ws(last) {
+                    slice = &slice[..slice.len() - 1];
+                } else {
+                    break;
+                }
+            }
+            slice == [u16::from(b'}')]
         };
         for f in &mut functions {
             f.unexecuted.retain(|&(s, e)| !(e == f.end && only_brace(s, e)));
         }
-    }
-
-    // A class's implicit constructor comes with the range of JSC's own
-    // source for it (`(function (...args) { super(...args); })`), not the
-    // page's; V8 has no function for it. Every function in the source ends
-    // with `}` or is an arrow.
-    if !source.is_empty() {
-        let text: Vec<u16> = source.encode_utf16().collect();
+        // A class's implicit constructor comes with the range of JSC's own
+        // source for it (`(function (...args) { super(...args); })`), not the
+        // page's; V8 has no function for it. Every function in the source ends
+        // with `}` or is an arrow.
         functions.retain(|f| {
             let (s, e) = (f.start as usize, f.end as usize);
             e < text.len()
                 && s <= e
-                && (text[e] == u16::from(b'}') || String::from_utf16_lossy(&text[s..=e]).contains("=>"))
+                && (text[e] == u16::from(b'}') || has_arrow(&text[s..=e]).is_some())
         });
     }
 

@@ -1105,8 +1105,11 @@ impl BaseDocument {
         if !self.cis_auto.is_empty() {
             return true;
         }
-        self.nodes.iter().any(|(_, node)| {
-            node.subdoc().is_some_and(|doc| doc.inner().has_remembered_size_candidates())
+        self.sub_document_nodes.iter().any(|&id| {
+            self.nodes
+                .get(id)
+                .and_then(|node| node.subdoc())
+                .is_some_and(|doc| doc.inner().has_remembered_size_candidates())
         })
     }
 
@@ -3264,6 +3267,9 @@ impl BaseDocument {
                 ids
             })
             .unwrap_or_default();
+        if !ann_boxes.is_empty() {
+            doc.has_ruby_annotations = true;
+        }
         for child_id in ann_boxes {
             crate::util::ensure_stack(|| Self::resolve_layout_children_recursive(doc, child_id));
             doc.nodes[child_id].layout_parent.set(Some(node_id));
@@ -3471,6 +3477,9 @@ impl BaseDocument {
         for result in results {
             match result.data {
                 ConstructionTaskResultData::InlineLayout(layout) => {
+                    if !layout.annotations.is_empty() {
+                        self.has_ruby_annotations = true;
+                    }
                     self.nodes[result.node_id].clear_layout_cache();
                     self.nodes[result.node_id].element_data_mut().unwrap().inline_layout_data = Some(layout);
                     Self::resolve_annotation_in_flow_children(self, result.node_id);

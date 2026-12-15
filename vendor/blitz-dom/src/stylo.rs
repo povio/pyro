@@ -343,6 +343,9 @@ impl crate::document::BaseDocument {
             if traverser.column_span_styles.into_inner() {
                 self.column_span_styles = true;
             }
+            if traverser.run_in_styles.into_inner() {
+                self.has_run_in_styles = true;
+            }
             if traverser.scroll_marker_groups.into_inner() {
                 self.scroll_marker_groups = true;
             }
@@ -4259,6 +4262,7 @@ pub struct RecalcStyle<'a> {
     text_box_trim_styles: std::sync::atomic::AtomicBool,
     /// pyro: an element was styled `column-span: all` (`BaseDocument::column_span_styles`).
     column_span_styles: std::sync::atomic::AtomicBool,
+    run_in_styles: std::sync::atomic::AtomicBool,
     /// pyro: an element was styled with a `scroll-snap-type` (`BaseDocument::scroll_snap_styles`).
     scroll_snap_styles: std::sync::atomic::AtomicBool,
     /// pyro: an element was styled `scroll-initial-target: nearest`
@@ -4300,6 +4304,7 @@ impl<'a> RecalcStyle<'a> {
             generated_counters: std::sync::atomic::AtomicBool::new(false),
             text_box_trim_styles: std::sync::atomic::AtomicBool::new(false),
             column_span_styles: std::sync::atomic::AtomicBool::new(false),
+            run_in_styles: std::sync::atomic::AtomicBool::new(false),
             scroll_snap_styles: std::sync::atomic::AtomicBool::new(false),
             scroll_initial_target_styles: std::sync::atomic::AtomicBool::new(false),
             track_counters: false,
@@ -4344,6 +4349,9 @@ impl crate::BaseDocument {
         let mut inherited = ElementSelectorFlags::empty();
         if let Some(parent) = <BlitzNode<'_> as TNode>::parent_element(&node) {
             inherited |= parent.relative_selector_search_direction();
+        }
+        if inherited.is_empty() && !self.uses_relative_selectors() {
+            return;
         }
         if let Some(prev) = node.prev_sibling_element() {
             inherited |= prev.relative_selector_search_direction();
@@ -4729,6 +4737,9 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
                 }
                 if style.get_column().column_span == style::values::computed::ColumnSpan::All {
                     self.column_span_styles.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                if style.get_box().original_display.is_run_in() {
+                    self.run_in_styles.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 if style.get_box().scroll_snap_type != style::values::computed::ScrollSnapType::none() {
                     self.scroll_snap_styles.store(true, std::sync::atomic::Ordering::Relaxed);

@@ -736,6 +736,9 @@ pub(crate) fn collect_layout_children(
 /// (`NodeFlags::RUNS_IN`). Any other run-in box is the block box its style says.
 fn resolve_run_ins(doc: &mut BaseDocument, container: NodeId) {
     use style::values::specified::box_::Display as StyloDisplay;
+    if !doc.has_run_in_styles && doc.run_in_targets.is_empty() {
+        return;
+    }
     // (An anonymous block holds other boxes' children: the run-in it may hold is decided by its
     // own parent.)
     if doc.nodes[container].is_anonymous() {
@@ -1924,6 +1927,7 @@ fn sync_generated_children(
     if let Some((text, child)) = single {
         if let Some(data) = doc.nodes[child].text_data_mut() {
             data.content = text;
+            doc.bump_text_content_version();
             return true;
         }
     }

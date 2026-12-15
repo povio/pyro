@@ -116,6 +116,7 @@ pub struct PageDom {
     pub(crate) use_hosts: RefCell<Vec<(NodeId, u64)>>,
     /// HTML `<form>` past names map: `(form -> (name -> element))`.
     pub(crate) form_past_names: RefCell<rustc_hash::FxHashMap<NodeId, rustc_hash::FxHashMap<String, NodeId>>>,
+    pub(crate) form_named_cache: RefCell<rustc_hash::FxHashMap<NodeId, (u64, std::rc::Rc<crate::collections::FormNamedIndex>)>>,
     /// [`PageDom::detach`] ran (`dispose` sets it too).
     detached: Cell<bool>,
     /// The document is a child frame's initial about:blank one, whose Window
@@ -1814,6 +1815,7 @@ impl PageDom {
             has_claimable_preload: Cell::new(false),
             use_hosts: RefCell::new(Vec::new()),
             form_past_names: RefCell::default(),
+            form_named_cache: RefCell::default(),
             detached: Cell::new(false),
             reusable_window: Cell::new(false),
             blank_requested: Cell::new(false),
