@@ -40,10 +40,38 @@ export interface TableRow {
   note?: string;
 }
 
+export interface VisualParityCase {
+  id: string;
+  kind: 'page' | 'pdf';
+  shortTitle: string;
+  title: string;
+  description: string;
+  width: number;
+  height: number;
+  dpi?: number;
+  ssim: number;
+  pixelMatchPct: number;
+  mad: number;
+  pyroMs: number;
+  chromeMs: number;
+  pyroSizeKb: number;
+  chromeSizeKb: number;
+  pyroPages?: number;
+  chromePages?: number;
+  pyroImg: string;
+  chromeImg: string;
+  diffImg: string;
+}
+
 export interface ModeData {
   id: string;
   label: string;
   charts: ChartCard[];
+  visualParity?: {
+    kind: 'page' | 'pdf';
+    cases: VisualParityCase[];
+    repro: string;
+  };
   tableTitle: string;
   headers: string[];
   rows: TableRow[];
@@ -321,6 +349,164 @@ const LOCATORS_3WAY_ROWS: TableRow[] = [
   loc3Row('dom.mutate.2k', 'dom', 0.72, 0.90, 10.42),
 ];
 
+// Visual 1:1 parity captures (Pyro vs Chrome) from bench/competitors/bench-visual-parity.ts (2026-12-15)
+export const VISUAL_PAGE_CASES: VisualParityCase[] = [
+  {
+    id: 'page-login',
+    kind: 'page',
+    shortTitle: 'Login Card',
+    title: 'Login Card (Flexbox, Gradient & Shadow)',
+    description: 'Centered card with linear-gradient backdrop, border-radius, box-shadow, form inputs, and Lato webfont.',
+    width: 1280,
+    height: 720,
+    ssim: 0.9972,
+    pixelMatchPct: 99.71,
+    mad: 0.48,
+    pyroMs: 0.23,
+    chromeMs: 62.82,
+    pyroSizeKb: 190.4,
+    chromeSizeKb: 228.9,
+    pyroImg: '/benchmark-visuals/page-login-pyro.png',
+    chromeImg: '/benchmark-visuals/page-login-chrome.png',
+    diffImg: '/benchmark-visuals/page-login-diff.png',
+  },
+  {
+    id: 'page-dashboard',
+    kind: 'page',
+    shortTitle: 'SaaS Dashboard',
+    title: 'SaaS Dashboard (4-Column Grid & 300-Row Table)',
+    description: 'Flex header, 4-column metric grid, status pills, and 300-row data table at 1280×720.',
+    width: 1280,
+    height: 720,
+    ssim: 0.9946,
+    pixelMatchPct: 98.24,
+    mad: 0.81,
+    pyroMs: 0.28,
+    chromeMs: 34.69,
+    pyroSizeKb: 196.7,
+    chromeSizeKb: 96.9,
+    pyroImg: '/benchmark-visuals/page-dashboard-pyro.png',
+    chromeImg: '/benchmark-visuals/page-dashboard-chrome.png',
+    diffImg: '/benchmark-visuals/page-dashboard-diff.png',
+  },
+  {
+    id: 'page-article',
+    kind: 'page',
+    shortTitle: 'Editorial Article',
+    title: 'Editorial Article (Long-Form Typography)',
+    description: 'Multi-section article with headings, paragraphs, inline styles, and Lato webfont shaping.',
+    width: 1280,
+    height: 720,
+    ssim: 0.9785,
+    pixelMatchPct: 95.89,
+    mad: 2.28,
+    pyroMs: 0.39,
+    chromeMs: 44.86,
+    pyroSizeKb: 347.6,
+    chromeSizeKb: 132.9,
+    pyroImg: '/benchmark-visuals/page-article-pyro.png',
+    chromeImg: '/benchmark-visuals/page-article-chrome.png',
+    diffImg: '/benchmark-visuals/page-article-diff.png',
+  },
+];
+
+export const VISUAL_PDF_CASES: VisualParityCase[] = [
+  {
+    id: 'pdf-invoice',
+    kind: 'pdf',
+    shortTitle: '25-Row Invoice',
+    title: '25-Row HTML Invoice (A4 · Page.printToPDF)',
+    description: 'The exact 25-row HTML/CSS invoice from bench-pdf.mjs — @page { size: A4; margin: 16mm } with preferCSSPageSize: true.',
+    width: 1190,
+    height: 1684,
+    dpi: 144,
+    ssim: 1.0,
+    pixelMatchPct: 100.0,
+    mad: 0.01,
+    pyroMs: 1.26,
+    chromeMs: 4.56,
+    pyroSizeKb: 27.4,
+    chromeSizeKb: 72.7,
+    pyroPages: 1,
+    chromePages: 1,
+    pyroImg: '/benchmark-visuals/pdf-invoice-pyro.png',
+    chromeImg: '/benchmark-visuals/pdf-invoice-chrome.png',
+    diffImg: '/benchmark-visuals/pdf-invoice-diff.png',
+  },
+  {
+    id: 'pdf-report',
+    kind: 'pdf',
+    shortTitle: 'Fleet Report',
+    title: 'Executive Fleet Report (CSS Grid, Bars & Badges)',
+    description: 'Modern A4 report with @page { size: A4; margin: 14mm }, dark banner, 4-column CSS Grid KPIs, progress bars, table, and callout.',
+    width: 1190,
+    height: 1684,
+    dpi: 144,
+    ssim: 0.9997,
+    pixelMatchPct: 99.91,
+    mad: 0.04,
+    pyroMs: 1.63,
+    chromeMs: 7.27,
+    pyroSizeKb: 40.8,
+    chromeSizeKb: 98.8,
+    pyroPages: 1,
+    chromePages: 1,
+    pyroImg: '/benchmark-visuals/pdf-report-pyro.png',
+    chromeImg: '/benchmark-visuals/pdf-report-chrome.png',
+    diffImg: '/benchmark-visuals/pdf-report-diff.png',
+  },
+  {
+    id: 'pdf-paginate',
+    kind: 'pdf',
+    shortTitle: 'Multi-Page Audit',
+    title: 'Multi-Page Audit (break-inside: avoid Pagination)',
+    description: '24 avoid-break cards paginated across 3 A4 pages via @page { size: A4; margin: 14mm } — matching page count, margins, and layout.',
+    width: 1190,
+    height: 1684,
+    dpi: 144,
+    ssim: 0.9996,
+    pixelMatchPct: 99.87,
+    mad: 0.06,
+    pyroMs: 1.65,
+    chromeMs: 5.83,
+    pyroSizeKb: 29.0,
+    chromeSizeKb: 58.6,
+    pyroPages: 3,
+    chromePages: 3,
+    pyroImg: '/benchmark-visuals/pdf-paginate-pyro.png',
+    chromeImg: '/benchmark-visuals/pdf-paginate-chrome.png',
+    diffImg: '/benchmark-visuals/pdf-paginate-diff.png',
+  },
+];
+
+const VISUAL_PAGE_ROWS: TableRow[] = VISUAL_PAGE_CASES.map((c) => ({
+  id: c.id,
+  group: 'visual-page',
+  cells: [
+    c.title,
+    `${c.pixelMatchPct.toFixed(2)}% (SSIM ${c.ssim.toFixed(4)})`,
+    `${c.pyroMs.toFixed(2)} ms`,
+    vsPyro(c.pyroMs, c.chromeMs),
+  ],
+  verdict: 'faster',
+}));
+
+const VISUAL_PDF_ROWS: TableRow[] = VISUAL_PDF_CASES.map((c) => ({
+  id: c.id,
+  group: 'visual-pdf',
+  cells: [
+    c.title,
+    `${c.pixelMatchPct.toFixed(2)}% · ${c.pyroPages}/${c.chromePages}p`,
+    `${c.pyroMs.toFixed(2)} ms · ${c.pyroSizeKb.toFixed(1)} KB`,
+    {
+      text: `${c.chromeMs.toFixed(2)} ms · ${c.chromeSizeKb.toFixed(1)} KB`,
+      diff: `${(c.chromeMs / c.pyroMs).toFixed(1)}× slower · ${(c.chromeSizeKb / c.pyroSizeKb).toFixed(1)}× larger`,
+      diffTone: 'pass',
+    },
+  ],
+  verdict: 'faster',
+}));
+
 export const TOPICS: Record<TopicId, TopicData> = {
   browser: {
     id: 'browser',
@@ -392,6 +578,19 @@ export const TOPICS: Record<TopicId, TopicData> = {
         tableTitle: '3-Way HTTP Wall/CPU, Peak RSS & 7 Fresh CPU Render Scenarios',
         headers: ['Benchmark', 'Pyro', 'Lightpanda (vs Pyro)', 'Chrome (vs Pyro)'],
         rows: HTTP_AND_RENDER_ROWS,
+      },
+      {
+        id: 'visual-pages',
+        label: 'Visual 1:1 (Pyro vs Chrome)',
+        charts: [],
+        visualParity: {
+          kind: 'page',
+          cases: VISUAL_PAGE_CASES,
+          repro: 'bun bench/competitors/bench-visual-parity.ts',
+        },
+        tableTitle: 'Web Page Visual Parity Summary (1280×720 · Page.captureScreenshot)',
+        headers: ['Page Fixture', 'Pixel Match (SSIM)', 'Pyro', 'Chrome (vs Pyro)'],
+        rows: VISUAL_PAGE_ROWS,
       },
     ],
   },
@@ -504,6 +703,19 @@ export const TOPICS: Record<TopicId, TopicData> = {
         tableTitle: 'All 6 PDF Image-Embedding Workloads (Pyro vs Chrome vs pdf-lib vs PDFKit)',
         headers: ['Workload', 'Pyro (Cold / Warm · Size)', 'Chrome (vs Pyro)', 'pdf-lib (vs Pyro)', 'PDFKit (vs Pyro)'],
         rows: PDF_IMAGE_ROWS,
+      },
+      {
+        id: 'visual-pdf',
+        label: 'Visual 1:1 (Pyro vs Chrome)',
+        charts: [],
+        visualParity: {
+          kind: 'pdf',
+          cases: VISUAL_PDF_CASES,
+          repro: 'bun bench/competitors/bench-visual-parity.ts',
+        },
+        tableTitle: 'PDF Visual Parity Summary (A4 · Page.printToPDF rasterized at 144 DPI)',
+        headers: ['PDF Fixture', 'Pixel Match · Pages', 'Pyro (ms · size)', 'Chrome (vs Pyro)'],
+        rows: VISUAL_PDF_ROWS,
       },
     ],
   },

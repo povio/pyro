@@ -1807,7 +1807,8 @@ impl Replay<'_, '_> {
         if c.normalized_coords.iter().any(|&c| c != 0) {
             self.stats.variable_runs += 1;
         }
-        if c.embolden != kurbo::Vec2::ZERO {
+        let embolden_w = (c.embolden.x.abs().max(c.embolden.y.abs()) * 2.0) as f32;
+        if embolden_w > 0.0 && !matches!(c.style, Style::Fill(_)) {
             self.stats.embolden_skipped += 1;
         }
         // Clipped glyphs and outlined bullets: only a paper-cut page.
@@ -1907,8 +1908,21 @@ impl Replay<'_, '_> {
             let tag = leaves.as_deref_mut().map(|l| (l, s.start_tagged(span)));
             match &style {
                 Style::Fill(f) => {
-                    s.set_stroke(None);
-                    s.set_fill(Some(KFill { paint, opacity, rule: rule(*f) }));
+                    if embolden_w > 0.0 {
+                        s.set_fill(Some(KFill { paint: paint.clone(), opacity, rule: rule(*f) }));
+                        s.set_stroke(Some(KStroke {
+                            paint,
+                            width: embolden_w,
+                            miter_limit: 4.0,
+                            line_cap: LineCap::Butt,
+                            line_join: LineJoin::Round,
+                            opacity,
+                            dash: None,
+                        }));
+                    } else {
+                        s.set_stroke(None);
+                        s.set_fill(Some(KFill { paint, opacity, rule: rule(*f) }));
+                    }
                 }
                 Style::Stroke(st) => {
                     s.set_fill(None);

@@ -2403,13 +2403,13 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
                             })
                         }
                         None => skew_angle
-                            .map(|angle| Affine::skew(angle.to_radians().tan() as f64, 0.0)),
+                            .map(|angle| Affine::skew(-angle.to_radians().tan() as f64, 0.0)),
                     };
                     (transform * shift, glyph_xform)
                 }
                 None => (
                     transform,
-                    skew_angle.map(|angle| Affine::skew(angle.to_radians().tan() as f64, 0.0)),
+                    skew_angle.map(|angle| Affine::skew(-angle.to_radians().tan() as f64, 0.0)),
                 ),
             };
             let transform = if relative {
@@ -3312,7 +3312,7 @@ fn draw_glyph_run_slice<S: PaintScene>(
     let synthesis = run.synthesis();
     let glyph_xform = synthesis
         .skew()
-        .map(|angle| Affine::skew(angle.to_radians().tan() as f64, 0.0));
+        .map(|angle| Affine::skew(-angle.to_radians().tan() as f64, 0.0));
     let embolden = if FONT_EMBOLDEN_ENABLED {
         font_embolden(font_size as f64, color, transform)
     } else {
@@ -3392,7 +3392,7 @@ fn draw_glyph_run_spaced<S: PaintScene>(
     let synthesis = run.synthesis();
     let glyph_xform = synthesis
         .skew()
-        .map(|angle| Affine::skew(angle.to_radians().tan() as f64, 0.0));
+        .map(|angle| Affine::skew(-angle.to_radians().tan() as f64, 0.0));
     let embolden = if FONT_EMBOLDEN_ENABLED {
         font_embolden(font_size as f64, color, transform)
     } else {

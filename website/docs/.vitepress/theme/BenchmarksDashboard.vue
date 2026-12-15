@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import VisualParityGallery from './VisualParityGallery.vue';
 import {
   BENCHMARK_META,
   HERO_KPIS,
@@ -88,9 +89,11 @@ const currentUseCase = computed(
   () => USE_CASES.find((u) => u.id === activeUseCase.value) ?? USE_CASES[0],
 );
 
+const activeRepro = computed(() => mode.value.visualParity?.repro ?? topic.value.repro);
+
 async function copyRepro() {
   try {
-    await navigator.clipboard.writeText(topic.value.repro);
+    await navigator.clipboard.writeText(activeRepro.value);
     copied.value = true;
     setTimeout(() => {
       copied.value = false;
@@ -196,8 +199,15 @@ watch(activeTopic, () => {
         </div>
       </div>
 
+      <!-- Visual 1:1 Parity Gallery (when active mode provides visual comparisons) -->
+      <VisualParityGallery
+        v-if="mode.visualParity"
+        :cases="mode.visualParity.cases"
+        :kind="mode.visualParity.kind"
+      />
+
       <!-- Paired Horizontal Comparison Bars -->
-      <div class="charts-grid">
+      <div v-if="mode.charts.length" class="charts-grid">
         <div v-for="chart in mode.charts" :key="chart.id" class="chart-card">
           <div class="chart-head">
             <div>
@@ -326,7 +336,7 @@ watch(activeTopic, () => {
         <div class="repro-bar">
           <div class="repro-label">Reproduce locally</div>
           <div class="repro-cmd-row">
-            <pre><code>{{ topic.repro }}</code></pre>
+            <pre><code>{{ activeRepro }}</code></pre>
             <button type="button" class="copy-btn" @click="copyRepro">
               {{ copied ? 'Copied' : 'Copy' }}
             </button>
