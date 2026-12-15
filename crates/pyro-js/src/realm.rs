@@ -3001,6 +3001,23 @@ impl<'s> Scope<'s> {
         self.realm.engine.realm_for_global(context).map(|inner| Realm { inner })
     }
 
+    /// Like [`Self::object_realm`], but returns `None` when `object` belongs to
+    /// `self`'s own realm — avoiding `Rc` clone/drop and `JSContextGetGroup` on
+    /// the common same-realm fast path.
+    pub fn other_object_realm(&self, object: Object<'_>) -> Option<Realm> {
+        let get_context = sys::spi::get().get_object_global_context?;
+        let self_ctx = self.realm.ctx.get();
+        if object.ctx != self_ctx && unsafe { sys::JSContextGetGroup(object.ctx) } != self.realm.engine.group() {
+            return None;
+        }
+        // SAFETY: object is live in this VM; reading its global runs no script.
+        let context = unsafe { get_context(object.raw) };
+        if context.is_null() || context == self_ctx {
+            return None;
+        }
+        self.realm.engine.realm_for_global(context).map(|inner| Realm { inner })
+    }
+
     /// Whether `object` was created in a realm of this engine that is gone for
     /// its embedder: disposed (calls into its functions throw "Execution
     /// context was destroyed.") or lingering (its document is not fully
@@ -3526,7 +3543,7 @@ impl<'s> Scope<'s> {
     /// `function@url:line:column` per line, innermost first, the helper's
     /// own frame included).
     pub fn current_stack(&self) -> JsResult<String> {
-        self.realm.helper(self, "stack")?.call(None, &[])?.to_string()
+        self.realm.cached_helper(self, "stack")?.call(None, &[])?.to_string()
     }
 
     /// Sets a JS function's `.name` and `Function.prototype.toString` source text

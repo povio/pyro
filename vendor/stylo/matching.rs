@@ -722,19 +722,27 @@ trait PrivateMatchMethods: TElement {
             pseudo_element.clone(),
         );
 
+        let shared_context = context.shared;
+        if !needs_animations_update && !might_need_transitions_update && shared_context.animations.is_empty_fast() {
+            return false;
+        }
+
         let mut after_change_style = None;
         if might_need_transitions_update {
             after_change_style = self.after_change_style(context, new_values);
         }
 
         let key = AnimationSetKey::new(self.as_node().opaque(), pseudo_element);
-        let shared_context = context.shared;
-        let mut animation_set = shared_context
-            .animations
-            .sets
-            .write()
-            .remove(&key)
-            .unwrap_or_default();
+        let mut animation_set = if shared_context.animations.is_empty_fast() {
+            Default::default()
+        } else {
+            shared_context
+                .animations
+                .sets
+                .write()
+                .remove(&key)
+                .unwrap_or_default()
+        };
 
         // Starting animations is expensive, because we have to recalculate the style
         // for all the keyframes. We only want to do this if we think that there's a
@@ -778,11 +786,7 @@ trait PrivateMatchMethods: TElement {
         if !animation_set.is_empty() {
             animation_set.dirty = false;
             self.set_may_have_animations();
-            shared_context
-                .animations
-                .sets
-                .write()
-                .insert(key, animation_set);
+            shared_context.animations.insert(key, animation_set);
         }
 
         changed_animations

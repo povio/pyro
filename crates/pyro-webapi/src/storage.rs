@@ -831,7 +831,28 @@ pub(crate) fn handle_storage<'s>(s: &Scope<'s>, page: &Rc<PageDom>, session: boo
 }
 
 pub(crate) fn window_storage<'s>(s: &Scope<'s>, page: &Rc<PageDom>, session: bool) -> JsResult<Value<'s>> {
-    let (area, source) = match tuple_origin(s, page) {
+    let (proxy_slot, url_slot) = if session {
+        ("sessionStorage proxy", "sessionStorage url")
+    } else {
+        ("localStorage proxy", "localStorage url")
+    };
+    let current_url = s.realm().origin().unwrap_or_else(|| {
+        page.dom.borrow().document_data(page.document()).map(|d| d.url.to_string()).unwrap_or_default()
+    });
+    let opaque = page.has_opaque_origin();
+    if !opaque && !page.is_disposed() {
+        if let (Some(cached_url), Some(proxy)) = (s.kept_value(url_slot), s.kept_value(proxy_slot)) {
+            if cached_url.to_string().ok().as_deref() == Some(current_url.as_str()) {
+                return Ok(proxy);
+            }
+        }
+    }
+    let parsed_origin = url::Url::parse(&current_url)
+        .ok()
+        .map(|url| url.origin())
+        .filter(|origin| matches!(origin, url::Origin::Tuple(..)))
+        .map(|origin| origin.ascii_serialization());
+    let (area, source) = match parsed_origin {
         Some(origin) => {
             let origin = partitioned_key(page, &origin);
             let namespace = if session { &page.session_storage } else { &page.local_storage };
@@ -841,7 +862,7 @@ pub(crate) fn window_storage<'s>(s: &Scope<'s>, page: &Rc<PageDom>, session: boo
         None if page.is_disposed() => return Err(JsError::ContextDestroyed),
         // A sandboxed document (opaque origin, no `allow-same-origin`) has no storage, as in
         // Chromium (HTML "obtain a storage bottle map" fails for an opaque origin).
-        None if page.has_opaque_origin() => {
+        None if opaque => {
             return Err(JsError::dom(
                 "SecurityError",
                 format!(
@@ -853,10 +874,16 @@ pub(crate) fn window_storage<'s>(s: &Scope<'s>, page: &Rc<PageDom>, session: boo
         // Opaque-origin areas belong to one document: no other document sees them.
         None => (page.opaque_storage.area(page, session), None),
     };
-    let key = IdentityKey(page.id() | (1 << 56), area.borrow().id);
+    let area_id = area.borrow().id;
+    let key = IdentityKey(page.id() | (1 << 56), area_id);
     let raw = match s.lookup_identity(key) {
         Some(object) => object,
         None => s.wrap::<Storage>(StorageData(area, source), Some(key))?,
     };
-    wrap_proxy(s, raw)
+    let proxy = wrap_proxy(s, raw)?;
+    if !opaque {
+        s.keep_value(proxy_slot, proxy);
+        s.keep_value(url_slot, s.string(&current_url));
+    }
+    Ok(proxy)
 }

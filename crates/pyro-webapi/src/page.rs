@@ -4000,6 +4000,38 @@ impl PageDom {
         }
     }
 
+    /// Coalesces post-load layout-dependent resource discovery onto the next
+    /// rendering frame instead of forcing a synchronous style+layout pass after
+    /// every DOM-mutating task (`run_animation_frame` calls `sync_frame_resources`).
+    fn schedule_frame_resources(&self) {
+        let Some(hooks) = self.hooks() else {
+            self.sync_frame_resources();
+            return;
+        };
+        let needs_frame = if let (Ok(dom), Some(layout)) = (self.dom.try_borrow(), self.try_layout()) {
+            let stamp = { let s = layout.style().observation_stamp(&dom); (s.0, s.1) };
+            if stamp == self.load_layout_version.get() && self.load_layout_version.get() != (0, 0) {
+                false
+            } else if layout.style().engine_current(&dom) {
+                // Layout is already synced with the current DOM/styles (e.g. script read
+                // geometry or computed style during the task); no frame needed.
+                self.load_layout_version.set(stamp);
+                false
+            } else if self.may_have_layout_resources(&dom, &layout) {
+                true
+            } else {
+                self.load_layout_version.set(stamp);
+                false
+            }
+        } else {
+            self.dom.try_borrow().is_ok_and(|dom| dom.inline_url_seen())
+                || !self.images.borrow().is_empty()
+        };
+        if needs_frame {
+            hooks.request_animation_frame();
+        }
+    }
+
     /// Whether a face of the document's sheets that the layout engine is still fetching has a
     /// family some element's `font-family` names.
     fn used_face_loading(&self) -> bool {
@@ -5083,7 +5115,7 @@ impl PageDom {
         // before the observers gather.
         self.sync_responsive_frames();
         if self.load_complete.get() {
-            self.sync_frame_resources();
+            self.schedule_frame_resources();
         }
         // HTML "update the rendering": the ResizeObserver step comes before the IntersectionObserver
         // one, so its notification task is queued first (WPT resize-observer `ordering`).

@@ -91,6 +91,17 @@ pub(crate) struct CachedSceneHash {
     pub hash: u64,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ListMarkerHitBox {
+    pub(crate) x0: f64,
+    pub(crate) y0: f64,
+    pub(crate) x1: f64,
+    pub(crate) y1: f64,
+    pub(crate) prefix_max_y1: f64,
+    pub(crate) key: u64,
+    pub(crate) order: u32,
+}
+
 pub(crate) struct Mirror {
     pub(crate) doc: BaseDocument,
     pub(crate) bridge: crate::net::Bridge,
@@ -156,7 +167,7 @@ pub(crate) struct Mirror {
     pub(crate) interest_popover_anchors: Vec<(NodeId, NodeId)>,
     /// Cached tree-order lists of `(generation, nodes_len, interest_button_owners, outside_list_markers)`
     /// so `elementFromPoint` skips full-DOM DFS when unused.
-    pub(crate) hit_special_nodes: std::cell::RefCell<Option<(u64, usize, Vec<NodeId>, Vec<NodeId>)>>,
+    pub(crate) hit_special_nodes: std::cell::RefCell<Option<(u64, usize, Vec<NodeId>, Vec<ListMarkerHitBox>)>>,
     /// Detached Blitz subtrees kept parked across `apply_delta` calls so temporary remove/re-append
     /// preserves Stylo computed values, Taffy caches, and Parley inline layouts.
     parked: std::collections::VecDeque<(NodeId, usize)>,
@@ -194,9 +205,12 @@ fn parkable_subtree(doc: &BaseDocument, root: NodeId) -> (usize, bool) {
 }
 
 impl Mirror {
-    /// Returns cached tree-order lists of `(interest_button_owners, outside_list_markers)` for
+    /// Returns cached `(interest_button_owners, outside_list_marker_hit_boxes)` for
     /// the current layout geometry generation, refreshing in one DFS when stale.
-    pub(crate) fn hit_special_nodes(&self) -> std::cell::Ref<'_, (u64, usize, Vec<NodeId>, Vec<NodeId>)> {
+    /// `outside_list_marker_hit_boxes` is sorted by `y0` with `prefix_max_y1` for O(log N) queries.
+    pub(crate) fn hit_special_nodes(&self) -> std::cell::Ref<'_, (u64, usize, Vec<NodeId>, Vec<ListMarkerHitBox>)> {
+        use blitz_dom::node::{ListItemLayoutPosition, Marker};
+        use style::computed_values::{pointer_events::T as PointerEvents, visibility::T as Visibility};
         let gen = self.doc.root_node().tree().geometry_generation();
         let len = self.doc.root_node().tree().len();
         let needs_rebuild = self
@@ -206,19 +220,63 @@ impl Mirror {
             .is_none_or(|(g, l, _, _)| *g != gen || *l != len);
         if needs_rebuild {
             let mut interest_buttons = Vec::new();
-            let mut outside_list_markers = Vec::new();
+            let mut outside_list_markers: Vec<ListMarkerHitBox> = Vec::new();
             let mut stack: Vec<NodeId> = self.doc.try_root_element().map(|r| r.id).into_iter().collect();
+            let mut order: u32 = 0;
             while let Some(id) = stack.pop() {
                 let Some(node) = self.doc.get_node(id) else { continue };
                 if node.interest_button().is_some() {
                     interest_buttons.push(id);
                 }
-                if node.element_data().is_some_and(|el| {
-                    el.list_item_data().is_some_and(|item| {
-                        matches!(item.position, blitz_dom::node::ListItemLayoutPosition::Outside(_))
-                    })
-                }) {
-                    outside_list_markers.push(id);
+                if let Some(el) = node.element_data() {
+                    if let Some(item) = el.list_item_data() {
+                        if let ListItemLayoutPosition::Outside(ref layout) = item.position {
+                            if let Some(style) = node.primary_styles() {
+                                if style.get_inherited_ui().pointer_events != PointerEvents::None
+                                    && style.get_inherited_box().visibility == Visibility::Visible
+                                {
+                                    if let Some(b) = self.geometry.element_box(&self.doc, id) {
+                                        let scale = layout.scale().max(1e-6);
+                                        let mh = f64::from((layout.height() / scale).max(b.height as f32));
+                                        let mw = match item.marker {
+                                            Marker::Image { width, .. } => f64::from(width + item.image_gap),
+                                            Marker::Char(_) => (f64::from(layout.full_width() / scale) + 8.0).max(20.0),
+                                            Marker::String(_) => f64::from(layout.full_width() / scale),
+                                        };
+                                        if mw > 0.0 && mh > 0.0 {
+                                            let rtl = !style.writing_mode.is_bidi_ltr();
+                                            let (x0, x1) = if rtl {
+                                                (b.x + b.width, b.x + b.width + mw)
+                                            } else {
+                                                (b.x - mw, b.x)
+                                            };
+                                            let mut cur = Some(id);
+                                            let mut key = None;
+                                            while let Some(cid) = cur {
+                                                if let Some(k) = self.key_of(cid) {
+                                                    key = Some(k);
+                                                    break;
+                                                }
+                                                cur = self.doc.get_node(cid).and_then(|n| n.parent);
+                                            }
+                                            if let Some(key) = key {
+                                                outside_list_markers.push(ListMarkerHitBox {
+                                                    x0,
+                                                    y0: b.y,
+                                                    x1,
+                                                    y1: b.y + mh,
+                                                    prefix_max_y1: 0.0,
+                                                    key,
+                                                    order,
+                                                });
+                                                order += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 if let Some(after) = node.after() {
                     stack.push(after);
@@ -229,6 +287,12 @@ impl Mirror {
                 if let Some(before) = node.before() {
                     stack.push(before);
                 }
+            }
+            outside_list_markers.sort_unstable_by(|a, b| a.y0.total_cmp(&b.y0).then_with(|| a.order.cmp(&b.order)));
+            let mut max_y1 = f64::NEG_INFINITY;
+            for b in &mut outside_list_markers {
+                max_y1 = max_y1.max(b.y1);
+                b.prefix_max_y1 = max_y1;
             }
             *self.hit_special_nodes.borrow_mut() = Some((gen, len, interest_buttons, outside_list_markers));
         }

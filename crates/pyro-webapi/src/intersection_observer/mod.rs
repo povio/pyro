@@ -10,7 +10,7 @@ use rustc_hash::FxHashMap;
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const CALLBACK: &str = "__lpIntersectionCallback";
@@ -33,6 +33,8 @@ pub(crate) struct BindingState {
     stamp: Cell<Option<Stamp>>,
     queued: Cell<bool>,
     origin: Cell<Option<Instant>>,
+    next_measure: Cell<Option<Instant>>,
+    wake_queued: Cell<bool>,
 }
 impl BindingState {
     pub(crate) fn has_observers(&self) -> bool {
@@ -42,6 +44,9 @@ impl BindingState {
     pub(crate) fn is_quiet(&self, page: &PageDom, dom: &pyro_dom::Dom) -> bool {
         if !self.has_observers() {
             return true;
+        }
+        if self.wake_queued.get() {
+            return false;
         }
         if !matches!(page.container(), crate::page::FrameContainer::Top) {
             return false;
@@ -345,6 +350,13 @@ pub(crate) fn has_observers(page: &PageDom) -> bool {
     !page.intersections.observers.borrow().is_empty()
 }
 
+/// Runs intersection observation at a rendering opportunity (`run_animation_frame`),
+/// bypassing inter-task throttling so rAF-driven observers always see current geometry.
+pub fn after_frame(page: &PageDom) {
+    page.intersections.next_measure.set(None);
+    after_task(page);
+}
+
 pub fn after_task(page: &PageDom) {
     if page.is_disposed() {
         return;
@@ -365,7 +377,30 @@ pub fn after_task(page: &PageDom) {
         || page.intersections.observers.borrow().iter().filter_map(Weak::upgrade).any(|o| {
             o.targets.borrow().iter().flatten().any(|t| !std::ptr::eq(t.node.page.as_ptr(), page))
         });
-    if page.intersections.stamp.replace(Some(stamp)) != Some(stamp) || across || animating {
+    let needs_measure = page.intersections.stamp.get() != Some(stamp) || across || animating;
+    if needs_measure {
+        // Like `resize_observer::after_task`, throttle repeated inter-task layout
+        // measurements to at most once per `max(16 ms, 2 * last_cost)` and schedule
+        // a wake so the final state is still delivered.
+        let now = Instant::now();
+        if let Some(next) = page.intersections.next_measure.get().filter(|&n| n > now) {
+            if !page.intersections.wake_queued.replace(true) {
+                let weak = Rc::downgrade(&owner);
+                page.post_delayed_task(
+                    next - now,
+                    Box::new(move || {
+                        if let Some(page) = weak.upgrade() {
+                            page.intersections.wake_queued.set(false);
+                            page.intersections.next_measure.set(None);
+                            after_task(&page);
+                        }
+                    }),
+                );
+            }
+            return;
+        }
+        let started = now;
+        page.intersections.stamp.set(Some(stamp));
         let observers: Vec<_> = page.intersections.observers.borrow().iter().filter_map(Weak::upgrade).collect();
         for observer in observers {
             if !observer.live.get() {
@@ -420,6 +455,10 @@ pub fn after_task(page: &PageDom) {
             }
         }
         page.intersections.observers.borrow_mut().retain(|o| o.strong_count() > 0);
+        let cost = started.elapsed();
+        page.intersections
+            .next_measure
+            .set(Some(Instant::now() + (cost * 2).max(Duration::from_millis(16))));
         if animating {
             if let Some(hooks) = page.hooks() {
                 hooks.request_animation_frame();

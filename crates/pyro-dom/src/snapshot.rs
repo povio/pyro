@@ -1563,6 +1563,7 @@ impl Dom {
             |i| self.slot_live(i) && self.n(i).element().is_some_and(|e| e.is_html() && &*e.name.local == "textarea");
         let mut parents: Vec<u32> = Vec::with_capacity(cap.min(64));
         let mut inserted: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
+        let mut radio_removed_roots: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
         for c in changes {
             match c {
                 Change::Attr(i, hash, _) => {
@@ -1593,38 +1594,45 @@ impl Dom {
                 Change::Removed(p, n, _) => {
                     parents.push(p);
                     // A removed radio leaves its group (the radios still in
-                    // the document revalidate).
+                    // the document revalidate). Deduplicate per root so batch
+                    // removal of R radios walks the root at most once.
                     if self.slot_live(n) && self.slot_live(p) {
-                        let is_radio = |k: u32| {
-                            self.n(k).element().is_some_and(|e| {
-                                e.is_html()
-                                    && &*e.name.local == "input"
-                                    && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("radio"))
-                            })
-                        };
-                        // The removed node or anything inside it.
-                        let mut radio = false;
-                        let mut k = n;
-                        while k != NIL && !radio {
-                            radio = is_radio(k);
-                            k = self.following_in(k, n);
-                        }
-                        if radio {
-                            let mut first = Vec::new();
-                            let root = self.root_idx(p);
-                            let mut k = root;
-                            while k != NIL {
-                                if is_radio(k) {
-                                    first.push(k);
-                                }
-                                k = self.following_in(k, root);
+                        let root = self.root_idx(p);
+                        if !radio_removed_roots.contains(&root) {
+                            let is_radio = |k: u32| {
+                                self.n(k).element().is_some_and(|e| {
+                                    e.is_html()
+                                        && &*e.name.local == "input"
+                                        && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("radio"))
+                                })
+                            };
+                            let mut radio = false;
+                            let mut k = n;
+                            while k != NIL && !radio {
+                                radio = is_radio(k);
+                                k = self.following_in(k, n);
                             }
-                            changed.extend(first);
+                            if radio {
+                                radio_removed_roots.insert(root);
+                            }
                         }
                     }
                 }
                 Change::Pseudo => {}
                 Change::Unknown(_) => return None,
+            }
+        }
+        for root in radio_removed_roots {
+            let mut k = root;
+            while k != NIL {
+                if self.n(k).element().is_some_and(|e| {
+                    e.is_html()
+                        && &*e.name.local == "input"
+                        && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("radio"))
+                }) {
+                    changed.push(k);
+                }
+                k = self.following_in(k, root);
             }
         }
         // Where a node is rendered: connected to `doc`, outside elements whose

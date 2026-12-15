@@ -1668,6 +1668,10 @@ pub(crate) struct HitTestData {
     /// The overflow clips that apply to an element: (ancestor, its clipped
     /// axes), nearest first.
     pub(crate) clips: FxHashMap<NodeId, Rc<[(NodeId, crate::style::ScrollAxes)]>>,
+    /// Cached `(has_first_line_bg, non_whitespace_text_children, inline_in_flow_children)`
+    /// for `inline_text_paint_key`; `None` when an element has neither non-whitespace text
+    /// children nor a `::first-line` background.
+    pub(crate) inline_text: FxHashMap<NodeId, Option<(bool, Rc<[NodeId]>, Rc<[NodeId]>)>>,
 }
 
 /// The node `key` names, when it is still in `dom`.

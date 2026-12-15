@@ -1654,9 +1654,9 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     // HTML "update the rendering": the focus fixup rule runs after ResizeObserver.
     pyro_webapi::input::run_rendering_focus_fixup(&w.target.page);
     // HTML "update the rendering": update intersection observations after ResizeObserver.
-    pyro_webapi::intersection_observer::after_task(&w.target.page);
+    pyro_webapi::intersection_observer::after_frame(&w.target.page);
     for frame in &frame_tree_extra {
-        pyro_webapi::intersection_observer::after_task(frame);
+        pyro_webapi::intersection_observer::after_frame(frame);
     }
     // Layout is final from here: the frame's paint time.
     let paint_time = w.now_ms();
@@ -1700,7 +1700,10 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     // frozen page clock (virtual time policy) never moves: the bounded wait then falls back to
     // the next grid value.
     let mut presented = w.now_ms();
-    if presented <= paint_time {
+    let needs_tick = presented <= paint_time
+        && (pyro_webapi::perf::needs_presentation_tick(&w.target.page)
+            || tree_realms.iter().any(|(_, frame, _)| pyro_webapi::perf::needs_presentation_tick(frame)));
+    if needs_tick {
         let waited_from = std::time::Instant::now();
         while presented <= paint_time && waited_from.elapsed() < std::time::Duration::from_micros(500) {
             std::hint::spin_loop();

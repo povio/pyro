@@ -246,6 +246,9 @@ impl Dom {
                 }
             }
         }
+        if self.is_input(i) && self.input_type_idx(i) == InputType::Radio {
+            self.radio_checked_sync(i);
+        }
         Ok(())
     }
 }
@@ -1108,26 +1111,63 @@ impl Dom {
             c.checked = Some(v);
             c.dirty_checked = true;
         }
-        if v {
-            let group = if self.is_input(i) && self.input_type_idx(i) == InputType::Radio {
-                Some(self.radio_group(i))
-            } else if self.is_menuitemradio_idx(i) {
-                Some(self.menuitem_radio_group(i))
-            } else {
-                None
-            };
-            if let Some(group) = group {
-                for other in group {
-                    if other != i {
-                        let oid = self.id_of(other);
-                        let c = self.control_state_mut(oid)?;
-                        c.checked = Some(false);
-                        c.dirty_checked = true;
-                    }
+        if self.is_input(i) && self.input_type_idx(i) == InputType::Radio {
+            if v {
+                self.uncheck_other_radios_in_group(i, &[]);
+            }
+            self.radio_checked_sync(i);
+        } else if v && self.is_menuitemradio_idx(i) {
+            for other in self.menuitem_radio_group(i) {
+                if other != i {
+                    let oid = self.id_of(other);
+                    let c = self.control_state_mut(oid)?;
+                    c.checked = Some(false);
+                    c.dirty_checked = true;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Unchecks any other checked radio in `i`'s `(name, root, form)` group using
+    /// `checked_radios_by_name` in O(1) instead of scanning every radio with the same name.
+    fn uncheck_other_radios_in_group(&mut self, i: u32, pending: &[u32]) {
+        let Some(name) = self
+            .n(i)
+            .element()
+            .and_then(|e| e.attr_local(&local_name!("name")))
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let Some(bucket) = self.checked_radios_by_name.get(&name) else {
+            return;
+        };
+        let form = self.form_owner_idx(i);
+        let root = self.root_idx(i);
+        let to_uncheck: Vec<u32> = bucket
+            .iter()
+            .copied()
+            .filter(|&other| {
+                other != i
+                    && !pending.contains(&other)
+                    && self.slot_live(other)
+                    && self.is_input(other)
+                    && self.input_type_idx(other) == InputType::Radio
+                    && self.checkedness_idx(other)
+                    && self.root_idx(other) == root
+                    && self.form_owner_idx(other) == form
+            })
+            .collect();
+        for other in to_uncheck {
+            let oid = self.id_of(other);
+            if let Ok(c) = self.control_state_mut(oid) {
+                c.checked = Some(false);
+                c.dirty_checked = true;
+            }
+            self.radio_checked_remove_name(other, &name);
+        }
     }
 
     /// HTML radio button state: when `i` is a radio whose checkedness is true
@@ -1141,15 +1181,8 @@ impl Dom {
         if !self.is_input(i) || self.input_type_idx(i) != InputType::Radio || !self.checkedness_idx(i) {
             return;
         }
-        for other in self.radio_group(i) {
-            if other != i && !pending.contains(&other) && self.checkedness_idx(other) {
-                let oid = self.id_of(other);
-                if let Ok(c) = self.control_state_mut(oid) {
-                    c.checked = Some(false);
-                    c.dirty_checked = true;
-                }
-            }
-        }
+        self.uncheck_other_radios_in_group(i, pending);
+        self.radio_checked_sync(i);
     }
 
     fn menuitemradio_joined_group(&mut self, i: u32, pending: &[u32]) {
@@ -1255,10 +1288,47 @@ impl Dom {
         else {
             return;
         };
-        self.radio_by_name.entry(name).or_default().insert(i);
+        let checked = self.checkedness_idx(i);
+        self.radio_by_name.entry(name.clone()).or_default().insert(i);
+        if checked {
+            self.checked_radios_by_name.entry(name).or_default().insert(i);
+        }
+    }
+
+    fn radio_checked_remove_name(&mut self, i: u32, name: &str) {
+        if self.checked_radios_by_name.is_empty() || name.is_empty() {
+            return;
+        }
+        if let Some(bucket) = self.checked_radios_by_name.get_mut(name) {
+            bucket.remove(&i);
+            if bucket.is_empty() {
+                self.checked_radios_by_name.remove(name);
+            }
+        }
+    }
+
+    fn radio_checked_sync(&mut self, i: u32) {
+        if !self.is_input(i) || self.input_type_idx(i) != InputType::Radio {
+            return;
+        }
+        let Some(name) = self
+            .n(i)
+            .element()
+            .and_then(|e| e.attr_local(&local_name!("name")))
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        if self.checkedness_idx(i) {
+            self.checked_radios_by_name.entry(name).or_default().insert(i);
+        } else {
+            self.radio_checked_remove_name(i, &name);
+        }
     }
 
     fn radio_index_remove_name(&mut self, i: u32, name: &str) {
+        self.radio_checked_remove_name(i, name);
         if self.radio_by_name.is_empty() || name.is_empty() {
             return;
         }
@@ -1325,6 +1395,9 @@ impl Dom {
             }
             _ => false,
         };
+        if local == "checked" && self.input_type_idx(i) == InputType::Radio {
+            self.radio_checked_sync(i);
+        }
         if join {
             self.radio_joined_group(i, &[]);
         }
@@ -1401,6 +1474,31 @@ impl Dom {
             node = if cross_scope { self.next_shadow_including(node, root) } else { self.following_in(node, root) };
         }
         Ok(out)
+    }
+
+    /// Whether any radio in `idx`'s radio button group is checked (O(1) via `checked_radios_by_name`).
+    pub(crate) fn radio_group_has_checked(&self, idx: u32) -> bool {
+        if self.checkedness_idx(idx) {
+            return true;
+        }
+        let Some(name) =
+            self.n(idx).element().and_then(|e| e.attr_local(&local_name!("name"))).filter(|n| !n.is_empty())
+        else {
+            return false;
+        };
+        let Some(bucket) = self.checked_radios_by_name.get(name) else {
+            return false;
+        };
+        let form = self.form_owner_idx(idx);
+        let root = self.root_idx(idx);
+        bucket.iter().copied().any(|cur| {
+            self.slot_live(cur)
+                && self.is_input(cur)
+                && self.input_type_idx(cur) == InputType::Radio
+                && self.checkedness_idx(cur)
+                && self.root_idx(cur) == root
+                && self.form_owner_idx(cur) == form
+        })
     }
 
     pub(crate) fn radio_group(&self, idx: u32) -> Vec<u32> {

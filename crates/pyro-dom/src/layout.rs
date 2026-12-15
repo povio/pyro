@@ -4175,51 +4175,72 @@ impl Layout {
         y: f64,
         ignore_x: bool,
     ) -> Option<Rc<[PaintEntry]>> {
+        let cached = result.hit.borrow().inline_text.get(&el).cloned();
+        let entry = match cached {
+            Some(v) => v,
+            None => {
+                let has_first_line_bg = self
+                    .style
+                    .stylo_pseudo_style(dom, el, &style::selector_parser::PseudoElement::FirstLine, false)
+                    .is_some_and(|fl| {
+                        let bg = fl.get_background();
+                        bg.background_color.resolve_to_absolute(&fl.slow_clone_color()).alpha > 0.0
+                            || bg.background_image.0.iter().any(|img| !matches!(img, style::values::computed::Image::None))
+                    });
+                let mut texts = Vec::new();
+                let mut inlines = Vec::new();
+                let mut child = dom.first_child(el).ok().flatten();
+                while let Some(id) = child {
+                    child = dom.next_sibling(id).ok().flatten();
+                    if dom.node_type(id) == Ok(crate::NodeType::Text) {
+                        if dom.char_data(id).is_ok_and(|d| !d.trim().is_empty()) {
+                            texts.push(id);
+                        }
+                    } else if has_first_line_bg && dom.node_type(id) == Ok(crate::NodeType::Element) {
+                        let inline_in_flow = self.style.stylo_style(dom, id).is_some_and(|s| {
+                            let b = s.get_box();
+                            !b.display.is_none()
+                                && b.display.outside() == style::values::specified::box_::DisplayOutside::Inline
+                                && !b.position.is_absolutely_positioned()
+                                && !b.float.is_floating()
+                        });
+                        if inline_in_flow && result.get(id).is_some() {
+                            inlines.push(id);
+                        }
+                    }
+                }
+                let computed = if !has_first_line_bg && texts.is_empty() {
+                    None
+                } else {
+                    Some((has_first_line_bg, texts.into(), inlines.into()))
+                };
+                result.hit.borrow_mut().inline_text.insert(el, computed.clone());
+                computed
+            }
+        };
+        let (has_first_line_bg, texts, inlines) = entry?;
         let contains_pt = |r: &Rect| (ignore_x || (x >= r.x && x < r.x + r.width)) && y >= r.y && y < r.y + r.height;
-        let mut child = dom.first_child(el).ok().flatten();
         let mut hit_text = false;
         let mut first_line_rects: Vec<Rect> = Vec::new();
         let mut min_y = f64::INFINITY;
-        let has_first_line_bg = self
-            .style
-            .stylo_pseudo_style(dom, el, &style::selector_parser::PseudoElement::FirstLine, false)
-            .is_some_and(|fl| {
-                let bg = fl.get_background();
-                bg.background_color.resolve_to_absolute(&fl.slow_clone_color()).alpha > 0.0
-                    || bg.background_image.0.iter().any(|img| !matches!(img, style::values::computed::Image::None))
-            });
-        while let Some(id) = child {
-            child = dom.next_sibling(id).ok().flatten();
-            if dom.node_type(id) == Ok(crate::NodeType::Text) {
-                if !dom.char_data(id).is_ok_and(|d| !d.trim().is_empty()) {
-                    continue;
+        for &id in texts.iter() {
+            if let Some(tr) = self.text_rect(dom, id) {
+                if contains_pt(&tr) {
+                    hit_text = true;
+                    break;
                 }
-                if let Some(tr) = self.text_rect(dom, id) {
-                    if contains_pt(&tr) {
-                        hit_text = true;
-                        break;
-                    }
-                    min_y = min_y.min(tr.y);
-                    if has_first_line_bg {
-                        first_line_rects.push(tr);
-                    }
-                }
-            } else if has_first_line_bg && dom.node_type(id) == Ok(crate::NodeType::Element) {
-                let inline_in_flow = self.style.stylo_style(dom, id).is_some_and(|s| {
-                    let b = s.get_box();
-                    !b.display.is_none()
-                        && b.display.outside() == style::values::specified::box_::DisplayOutside::Inline
-                        && !b.position.is_absolutely_positioned()
-                        && !b.float.is_floating()
-                });
-                if inline_in_flow && result.get(id).is_some() {
-                    let cr = self.hit_test_client_rect(dom, result, id, geometry);
-                    min_y = min_y.min(cr.y);
-                    first_line_rects.push(cr);
+                min_y = min_y.min(tr.y);
+                if has_first_line_bg {
+                    first_line_rects.push(tr);
                 }
             }
         }
         if !hit_text && has_first_line_bg {
+            for &id in inlines.iter() {
+                let cr = self.hit_test_client_rect(dom, result, id, geometry);
+                min_y = min_y.min(cr.y);
+                first_line_rects.push(cr);
+            }
             hit_text = first_line_rects.iter().any(|r| r.y <= min_y + 1.0 && contains_pt(r));
         }
         if !hit_text {

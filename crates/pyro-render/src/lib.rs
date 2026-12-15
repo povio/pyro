@@ -2089,59 +2089,25 @@ impl Renderer {
     /// `(x, y)` (CSS Pseudo-Elements 4 § 3.2; WPT cssom-view `elementFromPoint-list-001`,
     /// css-pseudo `marker-hit-testing`).
     pub fn list_marker_owner_at(&self, page: u64, x: f64, y: f64) -> Option<u64> {
-        use blitz_dom::node::{ListItemLayoutPosition, Marker};
-        use style::computed_values::{pointer_events::T as PointerEvents, visibility::T as Visibility};
         let m = self.mirrors.get(&page)?;
         let special = m.hit_special_nodes();
-        if special.3.is_empty() {
+        let markers = &special.3;
+        if markers.is_empty() {
             return None;
         }
-        let g = &m.geometry;
-        let mut hit = None;
-        for &id in &special.3 {
-            let Some(node) = m.doc.get_node(id) else { continue };
-            let Some(el) = node.element_data() else { continue };
-            let Some(item) = el.list_item_data() else { continue };
-            let ListItemLayoutPosition::Outside(ref layout) = item.position else { continue };
-            let Some(style) = node.primary_styles() else { continue };
-            if style.get_inherited_ui().pointer_events == PointerEvents::None
-                || style.get_inherited_box().visibility != Visibility::Visible
-            {
-                continue;
+        let hi = markers.partition_point(|b| b.y0 <= y);
+        let mut hit: Option<(u32, u64)> = None;
+        for b in markers[..hi].iter().rev() {
+            if b.prefix_max_y1 <= y {
+                break;
             }
-            let Some(b) = g.element_box(&m.doc, id) else { continue };
-            let scale = layout.scale().max(1e-6);
-            let mh = f64::from((layout.height() / scale).max(b.height as f32));
-            if y < b.y || y >= b.y + mh {
-                continue;
-            }
-            let mw = match item.marker {
-                Marker::Image { width, .. } => f64::from(width + item.image_gap),
-                Marker::Char(_) => (f64::from(layout.full_width() / scale) + 8.0).max(20.0),
-                Marker::String(_) => f64::from(layout.full_width() / scale),
-            };
-            if mw <= 0.0 {
-                continue;
-            }
-            let rtl = !style.writing_mode.is_bidi_ltr();
-            let in_x = if rtl {
-                x >= b.x + b.width && x < b.x + b.width + mw
-            } else {
-                x >= b.x - mw && x < b.x
-            };
-            if !in_x {
-                continue;
-            }
-            let mut cur = Some(id);
-            while let Some(cid) = cur {
-                if let Some(key) = m.key_of(cid) {
-                    hit = Some(key);
-                    break;
+            if y < b.y1 && x >= b.x0 && x < b.x1 {
+                if hit.is_none_or(|(ord, _)| b.order > ord) {
+                    hit = Some((b.order, b.key));
                 }
-                cur = m.doc.get_node(cid).and_then(|n| n.parent);
             }
         }
-        hit
+        hit.map(|(_, key)| key)
     }
 
     /// pyro: the `::scroll-button()` of the element `owner` that the painted hit test finds at the

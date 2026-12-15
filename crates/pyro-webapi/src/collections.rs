@@ -136,8 +136,19 @@ impl NodeListData {
                         return c.1.get(i).map(|&id| (&h.page, id));
                     }
                 }
-                self.items(&dom);
-                self.cache.borrow().1.get(i).map(|&id| (&h.page, id))
+                if i == 0 {
+                    return dom.first_child(h.id).ok().flatten().map(|id| (&h.page, id));
+                }
+                let mut c = self.cache.borrow_mut();
+                if c.0 != dom.version() {
+                    if c.0 != u64::MAX && dom.collection_unchanged_since(h.id, c.0, &child_nodes_watch()) {
+                        c.0 = dom.version();
+                    } else {
+                        c.1 = dom.children(h.id).map(|it| it.collect()).unwrap_or_default();
+                        c.0 = dom.version();
+                    }
+                }
+                c.1.get(i).map(|&id| (&h.page, id))
             }
             NodeListSource::FormNamed(h, _) => {
                 let items = self.items(&h.page.dom.borrow());
@@ -679,6 +690,22 @@ impl CollectionData {
         let members = self.cache.borrow().1.clone();
         f(&members)
     }
+    fn get_index(&self, i: usize) -> Option<NodeId> {
+        if i == 0 && matches!(self.kind, CollectionKind::Children) {
+            let dom = self.root.page.dom.borrow();
+            {
+                let c = self.cache.borrow();
+                if c.0 == dom.version() {
+                    return c.1.first().copied();
+                }
+            }
+            if let Ok(mut it) = dom.children(self.root.id) {
+                return it.find(|&id| dom.element(id).is_ok());
+            }
+            return None;
+        }
+        self.with_items(|v| v.get(i).copied())
+    }
     fn named_in_collection(&self, name: &str) -> Option<(NodeId, bool)> {
         if name.is_empty() {
             return None;
@@ -772,7 +799,7 @@ impl JsClass for HtmlCollection {
         def.pure_method("item", 1, |s, c, a| {
             a.require(1, "HTMLCollection.item")?;
             let i = to_u32(a.get(0))? as usize;
-            let id = c.with_items(|v| v.get(i).copied());
+            let id = c.get_index(i);
             match id {
                 Some(id) => Ok(wrap_node(s, &c.root.page, id)?.value()),
                 None => Ok(s.null()),
@@ -786,7 +813,7 @@ impl JsClass for HtmlCollection {
                 None => Ok(s.null()),
             }
         });
-        def.indexed(|s, c, i| match c.with_items(|v| v.get(i as usize).copied()) {
+        def.indexed(|s, c, i| match c.get_index(i as usize) {
             Some(id) => Ok(Some(wrap_node(s, &c.root.page, id)?.value())),
             None => Ok(None),
         });

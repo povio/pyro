@@ -4757,6 +4757,7 @@ pub(crate) fn marker_emphasis(
     node_id: NodeId,
 ) -> Option<TextAnnotation> {
     let style = nodes[node_id].primary_styles()?;
+    emphasis_mark(&style.get_inherited_text().text_emphasis_style)?;
     let parley_style = stylo_to_parley::style(node_id, &style);
     let (mut layout, under) = emphasis_layout(layout_ctx, font_ctx, scale, &style, parley_style)?;
     layout.break_all_lines(None);

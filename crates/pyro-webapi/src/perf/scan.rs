@@ -773,11 +773,19 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> Fram
                 candidates.push(Candidate { node: el, kind: Kind::Canvas, url: None, natural: None, border_box, visible, area: visible.width * visible.height, load_time: None, first_painted: 0.0 });
             }
             Found::Text(text) => {
+                let Some(line_box) = layout.text_rect(&dom, text) else { continue };
+                if !(line_box.width > 0.0 && line_box.height > 0.0)
+                    || line_box.right() <= view.left()
+                    || line_box.left() >= view.right()
+                    || line_box.bottom() <= view.top()
+                    || line_box.top() >= view.bottom()
+                {
+                    continue;
+                }
                 let Some(parent) = dom.parent_element(text).ok().flatten() else { continue };
                 if !visible_el(parent) || first_letter_hidden(&dom, &layout, text, parent) {
                     continue;
                 }
-                let Some(line_box) = layout.text_rect(&dom, text) else { continue };
                 let Some(visible) = visible_rect_from(&dom, &layout, Some(parent), line_box, view) else { continue };
                 let block = *blocks.entry(parent).or_insert_with(|| block_container(&dom, &layout, parent));
                 texts.push((block, line_box, visible));

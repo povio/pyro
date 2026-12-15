@@ -306,6 +306,10 @@ impl crate::document::BaseDocument {
             }
             self.cis_auto
                 .extend(std::mem::take(traverser.cis_auto_nodes.get_mut().unwrap()));
+            self.cv_auto_candidates
+                .extend(std::mem::take(traverser.cv_auto_candidates.get_mut().unwrap()));
+            self.auto_scrollbar_nodes
+                .extend(std::mem::take(traverser.auto_scrollbar_nodes.get_mut().unwrap()));
             style_changes = std::mem::take(traverser.style_changes.get_mut().unwrap());
             first_styled = std::mem::take(traverser.first_styled.get_mut().unwrap());
             let mut first_letter_changed =
@@ -4237,6 +4241,12 @@ pub struct RecalcStyle<'a> {
     /// pyro: elements styled with `contain-intrinsic-size: auto` in an axis (or
     /// `content-visibility: auto`) in this traversal (`BaseDocument::cis_auto`).
     cis_auto_nodes: Mutex<Vec<NodeId>>,
+    /// pyro: elements styled with `content-visibility: auto` without `CV_DETERMINED`
+    /// in this traversal (`BaseDocument::cv_auto_candidates`).
+    cv_auto_candidates: Mutex<Vec<NodeId>>,
+    /// pyro: elements styled with `overflow: auto`/`scroll` or `scrollbar-gutter: stable`
+    /// in this traversal (`BaseDocument::auto_scrollbar_nodes`).
+    auto_scrollbar_nodes: Mutex<Vec<NodeId>>,
     /// pyro: the elements whose primary style this traversal replaced, with the old
     /// and new style, when `track_style_changes` (`BaseDocument::style_changes`).
     style_changes: Mutex<Vec<crate::StyleChange>>,
@@ -4293,6 +4303,8 @@ impl<'a> RecalcStyle<'a> {
             container_unit_nodes: Mutex::new(Vec::new()),
             has_layout_damage: std::sync::atomic::AtomicBool::new(false),
             cis_auto_nodes: Mutex::new(Vec::new()),
+            cv_auto_candidates: Mutex::new(Vec::new()),
+            auto_scrollbar_nodes: Mutex::new(Vec::new()),
             style_changes: Mutex::new(Vec::new()),
             first_styled: Mutex::new(Vec::new()),
             track_style_changes: false,
@@ -4761,11 +4773,27 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
                 self.sticky_nodes.lock().unwrap().push(el.id);
             }
 
-            if data.styles.get_primary().is_some_and(|style| {
+            if let Some(style) = data.styles.get_primary() {
                 let (width, height) = crate::resolve::contain_intrinsic_auto(style);
-                width || height
-            }) {
-                self.cis_auto_nodes.lock().unwrap().push(el.id);
+                if width || height {
+                    self.cis_auto_nodes.lock().unwrap().push(el.id);
+                }
+                let box_s = style.get_box();
+                if !node.flags.contains(crate::node::NodeFlags::CV_DETERMINED)
+                    && box_s.slow_clone_content_visibility()
+                        == style::values::specified::box_::ContentVisibility::Auto
+                {
+                    self.cv_auto_candidates.lock().unwrap().push(el.id);
+                }
+                use style::values::computed::{Overflow, ScrollbarGutter};
+                let (ox, oy) = (box_s.overflow_x, box_s.overflow_y);
+                if matches!(ox, Overflow::Auto | Overflow::Scroll)
+                    || matches!(oy, Overflow::Auto | Overflow::Scroll)
+                    || (box_s.scrollbar_gutter.contains(ScrollbarGutter::STABLE)
+                        && (matches!(ox, Overflow::Hidden) || matches!(oy, Overflow::Hidden)))
+                {
+                    self.auto_scrollbar_nodes.lock().unwrap().push(el.id);
+                }
             }
 
             if el.element_data().is_some_and(|element| element.marker_style.is_some()) {

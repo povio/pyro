@@ -464,6 +464,9 @@ pub struct Dom {
     pub(crate) input_seen: bool,
     /// Radio `<input>` slots indexed by non-empty `name` attribute for O(1) `radio_group` lookups.
     pub(crate) radio_by_name: rustc_hash::FxHashMap<String, rustc_hash::FxHashSet<u32>>,
+    /// Checked radio `<input>` slots indexed by non-empty `name` attribute (at most one per `(root, form)` group)
+    /// for O(1) radio-group exclusivity and `:indeterminate` checks.
+    pub(crate) checked_radios_by_name: rustc_hash::FxHashMap<String, rustc_hash::FxHashSet<u32>>,
     /// `replace_all` is removing children whose options it already handled
     /// (`Dom::options_before_remove_children`).
     pub(crate) options_batch_removal: bool,
@@ -655,6 +658,7 @@ impl Dom {
             dialog_seen: false,
             input_seen: false,
             radio_by_name: Default::default(),
+            checked_radios_by_name: Default::default(),
             options_batch_removal: false,
             selectedcontent_updating: false,
             selectedcontent_flushing: false,
@@ -4471,6 +4475,15 @@ impl Dom {
 
     fn disconnect_animated_nodes(&self, removed: u32) {
         let mut map = self.animated_nodes.borrow_mut();
+        // Fast path: a leaf node without a shadow root can only match itself.
+        let n = self.n(removed);
+        let has_shadow = n.element().is_some_and(|e| e.shadow_root != NIL);
+        if n.first_child == NIL && !has_shadow {
+            if let Some(gen) = map.get_mut(&self.id_of(removed)) {
+                *gen += 1;
+            }
+            return;
+        }
         for (&el, gen) in map.iter_mut() {
             if let Ok((el_idx, _)) = self.live(el) {
                 if self.is_inclusive_descendant_idx(el_idx, removed) {
