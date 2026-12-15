@@ -587,7 +587,9 @@ fn fallback_env() -> Vec<(String, String)> {
 /// HTTP with HTML win over others; those started right in the folder over those started below it. Never signals anything.
 pub(crate) fn find_running(root: &Path) -> Option<String> {
     let me = std::process::id();
-    let listeners: Vec<_> = tcp_listeners(None).into_iter().filter(|l| l.pid != me).collect();
+    // Not this service, and not another one (the Design page starts one per window, whatever folder its terminal opened in).
+    let services = service_pids();
+    let listeners: Vec<_> = tcp_listeners(None).into_iter().filter(|l| l.pid != me && !services.contains(&l.pid)).collect();
     if listeners.is_empty() {
         return None;
     }
@@ -626,6 +628,18 @@ pub(crate) fn find_running(root: &Path) -> Option<String> {
     }
     hits.sort();
     hits.into_iter().next().map(|h| h.3)
+}
+
+/// Pids of running `space-daemon`s.
+fn service_pids() -> Vec<u32> {
+    let Ok(out) = Command::new("ps").args(["-axo", "pid=,comm="]).stdin(Stdio::null()).stderr(Stdio::null()).output() else { return Vec::new() };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let (pid, comm) = l.trim().split_once(char::is_whitespace)?;
+            (comm.trim().rsplit('/').next() == Some("space-daemon")).then(|| pid.parse().ok()).flatten()
+        })
+        .collect()
 }
 
 /// Pids of interactive shells and terminal multiplexers: never treated as "the app's parent".

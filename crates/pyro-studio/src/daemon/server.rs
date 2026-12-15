@@ -47,11 +47,13 @@ pub struct Config {
     pub pairing_prompt: Option<PairingPrompt>,
     /// The shell whose login environment dev servers start in (`--login-shell`); `None`: `$SHELL`, else `/bin/zsh`.
     pub login_shell: Option<PathBuf>,
+    /// Stop (see `Daemon::idle_expired`) once no WebSocket client has been connected for this long, counted from the start (`--idle-exit SECONDS`). `None`: never.
+    pub idle_exit: Option<Duration>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { port: 47600, data_dir: PathBuf::from("."), max_unacked: 2, encoding: Encoding::Raw, token: None, auto_encoding: true, allow_origins: Vec::new(), print_pairing: false, project: None, pyro: None, pairing_prompt: None, login_shell: None }
+        Config { port: 47600, data_dir: PathBuf::from("."), max_unacked: 2, encoding: Encoding::Raw, token: None, auto_encoding: true, allow_origins: Vec::new(), print_pairing: false, project: None, pyro: None, pairing_prompt: None, login_shell: None, idle_exit: None }
     }
 }
 
@@ -79,6 +81,10 @@ pub(super) struct Inner {
     last_edit: Mutex<Instant>,
     committing: AtomicBool,
     next_conn: AtomicU64,
+    /// WebSocket sessions open now, and when the last one ended (the start, while none came yet): `Config::idle_exit` counts from there.
+    clients: AtomicU32,
+    idle_since: Mutex<Instant>,
+    idle_expired: AtomicBool,
 }
 
 #[derive(Clone, Debug)]
@@ -183,6 +189,9 @@ impl Daemon {
             last_edit: Mutex::new(Instant::now() - Duration::from_secs(60)),
             committing: AtomicBool::new(false),
             next_conn: AtomicU64::new(1),
+            clients: AtomicU32::new(0),
+            idle_since: Mutex::new(Instant::now()),
+            idle_expired: AtomicBool::new(false),
         });
         write_daemon_json(&cfg.data_dir, port, &token)?;
         super::dev::reap_orphans(&cfg.data_dir);
@@ -215,6 +224,11 @@ impl Daemon {
             .spawn(move || accept_loop(listener, i2))
             .map_err(|e| e.to_string())?;
         Ok(Daemon { port, token, inner, accept: Some(accept) })
+    }
+
+    /// True once `Config::idle_exit` passed with no client connected: the owner should `shutdown` (the binary does).
+    pub fn idle_expired(&self) -> bool {
+        self.inner.idle_expired.load(Ordering::SeqCst)
     }
 
     /// Stops accepting, closes every connection and the frames, joins the threads.
@@ -455,6 +469,17 @@ fn close_frame(code: u16, reason: &str) -> Vec<u8> {
     v
 }
 
+/// Counts a WebSocket session for the idle timer, however `ws_session` ends.
+struct ClientGuard<'a>(&'a Inner);
+
+impl Drop for ClientGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.clients.fetch_sub(1, Ordering::SeqCst) == 1 {
+            *self.0.idle_since.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        }
+    }
+}
+
 fn ws_session(stream: TcpStream, inner: Arc<Inner>, leftover: Vec<u8>, authed: bool, origin: Option<String>) {
     let conn = Conn::new(inner.cfg.encoding, inner.cfg.max_unacked);
     {
@@ -463,6 +488,8 @@ fn ws_session(stream: TcpStream, inner: Arc<Inner>, leftover: Vec<u8>, authed: b
         st.authed = authed;
     }
     let conn_id = inner.next_conn.fetch_add(1, Ordering::Relaxed);
+    inner.clients.fetch_add(1, Ordering::SeqCst);
+    let _client = ClientGuard(&inner);
     inner.hub.attach(&conn);
     let Ok(write_half) = stream.try_clone() else { return };
     let w_conn = conn.clone();
@@ -1141,6 +1168,11 @@ fn monitor_loop(inner: Arc<Inner>) {
     while !inner.stop.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(250));
         tick = tick.wrapping_add(1);
+        if let Some(limit) = inner.cfg.idle_exit {
+            if inner.clients.load(Ordering::SeqCst) == 0 && inner.idle_since.lock().unwrap_or_else(|e| e.into_inner()).elapsed() >= limit {
+                inner.idle_expired.store(true, Ordering::SeqCst);
+            }
+        }
         if tick % 8 == 0 {
             // States changed on disk (git, an agent): the core tells its listener, which tells the clients.
             super::states::rescan(&inner);

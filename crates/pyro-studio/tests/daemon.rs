@@ -398,6 +398,34 @@ fn event(ws: &mut Ws, kind: &str) -> Value {
 }
 
 #[test]
+fn idle_exit_counts_from_the_last_client_and_never_fires_while_one_is_connected() {
+    let dir = tempdir::Dir::new();
+    let d = Daemon::start(Config { port: 0, data_dir: dir.path.clone(), token: Some("sekrit".into()), idle_exit: Some(Duration::from_millis(1500)), ..Config::default() }).unwrap();
+    assert!(!d.idle_expired(), "the timer starts at the start, not at zero");
+    // A health probe is not a client.
+    let _ = http(d.port, &format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", d.port));
+    let mut ws = connect(&d);
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(!d.idle_expired(), "a connected client keeps it alive");
+    ws.send(json!({"type": "ping"}));
+    drop(ws);
+    let t = Instant::now();
+    while !d.idle_expired() {
+        assert!(t.elapsed() < Duration::from_secs(10), "idle never expired after the client left");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(t.elapsed() >= Duration::from_millis(1000), "expired too early: {:?}", t.elapsed());
+    d.shutdown();
+}
+
+#[test]
+fn without_idle_exit_it_never_expires() {
+    let (d, _dir) = start();
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(!d.idle_expired());
+}
+
+#[test]
 fn pairing_gives_a_page_a_token_for_its_origin_only() {
     let (d, dir) = start();
     let code = d.pairing_code();

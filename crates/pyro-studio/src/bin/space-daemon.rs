@@ -1,5 +1,5 @@
 //! `space-daemon [--port 47600] [--data-dir DIR] [--max-unacked 2] [--encoding auto|raw|rle|png|deflate]
-//!   [--dev-token T] [--pyro PATH] [--login-shell PATH] [--allow-origin ORIGIN]... [--project DIR] [--dev-url URL] [--pairing-prompt]`
+//!   [--dev-token T] [--pyro PATH] [--login-shell PATH] [--allow-origin ORIGIN]... [--idle-exit SECONDS] [--remove-data-dir] [--project DIR] [--dev-url URL] [--pairing-prompt]`
 //! `space-daemon install|uninstall|status|code [--data-dir DIR] [--port N] [--launch-agents-dir DIR] [--no-launchctl]`
 //!   (`install` also takes `--pyro PATH` and `--allow-origin ORIGIN`): the per-user LaunchAgent. Serves Pyro Space's frames to a browser canvas over a loopback WebSocket.
 
@@ -30,6 +30,7 @@ fn main() {
     let mut cfg = Config::default();
     cfg.print_pairing = true;
     cfg.data_dir = service::default_data_dir();
+    let mut remove_data_dir = false;
     let mut args = argv.into_iter();
     while let Some(a) = args.next() {
         let mut val = |name: &str| args.next().unwrap_or_else(|| panic!("{name} needs a value"));
@@ -52,6 +53,8 @@ fn main() {
                 cfg.print_pairing = false;
             }
             "--pyro" => cfg.pyro = Some(val("--pyro").into()),
+            "--remove-data-dir" => remove_data_dir = true,
+            "--idle-exit" => cfg.idle_exit = Some(std::time::Duration::from_secs_f64(val("--idle-exit").parse().expect("seconds"))),
             "--login-shell" => cfg.login_shell = Some(val("--login-shell").into()),
             "--project" => {
                 let p = val("--project").into();
@@ -72,7 +75,7 @@ fn main() {
         std::process::exit(1);
     });
     println!("space-daemon listening on 127.0.0.1:{} token {} data-dir {}", d.port, d.token, cfg.data_dir.display());
-    // Runs until SIGTERM (launchd stopping the agent) or SIGINT: then the frames close and the dev servers this service started
+    // Runs until SIGTERM (launchd stopping the agent), SIGINT or SIGHUP, or `--idle-exit` seconds without a client: then the frames close and the dev servers this service started
     // are stopped, so none is left behind. SIGKILL cannot be caught: the next start reaps those (`dev-pids.json`).
     static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     extern "C" fn on_signal(_: libc::c_int) {
@@ -82,9 +85,15 @@ fn main() {
     unsafe {
         libc::signal(libc::SIGTERM, on_signal as libc::sighandler_t);
         libc::signal(libc::SIGINT, on_signal as libc::sighandler_t);
+        // The terminal that started it closed: stop like for SIGTERM, so the page's "close the terminal" leaves nothing behind.
+        libc::signal(libc::SIGHUP, on_signal as libc::sighandler_t);
     }
-    while !STOP.load(std::sync::atomic::Ordering::SeqCst) {
+    while !STOP.load(std::sync::atomic::Ordering::SeqCst) && !d.idle_expired() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     d.shutdown();
+    // A start that made its own data directory (the Design page does, one per start) leaves nothing behind.
+    if remove_data_dir {
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+    }
 }

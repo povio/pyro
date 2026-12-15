@@ -17,6 +17,26 @@ space-daemon install|uninstall|status|code [--data-dir DIR] [--port N] [--launch
 
 `--project` and `--dev-url` are optional: without them the service starts, serves `/health` and waits for a page to send `project.open`. `--project` without `--dev-url` makes the service find or start the dev server (see "The dev server"). `--login-shell` names the shell whose environment dev servers get (default `$SHELL`, else `/bin/zsh`; tests pass a stub).
 
+### Started by the Design page (no install, no pairing)
+
+The fork's Design page starts the daemon itself, through T3 Code's own terminal RPCs, and hands it a token on the command line:
+
+```
+cd "${TMPDIR:-/tmp}" && exec <command> --port 0 --dev-token <random 128 bit hex> --data-dir "${TMPDIR:-/tmp}/pyro-space-<id>" \
+    --remove-data-dir --allow-origin <the page's origin> --idle-exit 300
+```
+
+* `--port 0` picks a free port; the daemon prints `space-daemon listening on 127.0.0.1:<port> token ...` and the page reads the port
+  from that line (and confirms with `/health`). The page connects with `hello {token}`, so no pairing happens.
+* `--idle-exit SECONDS`: once no WebSocket client has been connected for this long (counted from the start, so a page that never
+  connects does not leave it running), the process stops the way SIGTERM does: frames close, the dev servers it started are stopped.
+  A `/health` probe is not a client. Unset: never.
+* `--remove-data-dir`: removes `--data-dir` after the orderly shutdown. The page gives every start its own directory, because two
+  daemons sharing one would reap each other's dev servers at start (`dev-pids.json`).
+* SIGHUP stops it like SIGTERM, so closing the terminal it runs in ends it (`exec` replaces the shell with the daemon).
+* The dev-server finder (`find_running`) ignores every `space-daemon` listener, not only its own: another window's daemon must not
+  pass for the app.
+
 ### Running it as a service (macOS)
 
 ```
