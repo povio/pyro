@@ -112,6 +112,8 @@ runs:
         fi
 
         echo "FORGE_HOME=$forge_home" >> "$GITHUB_ENV"
+        # wptiter/test-fast keep lto = "off" for fastest Forge builds; silence v0.2.1's LTO warning.
+        echo "FORGE_LTO=0" >> "$GITHUB_ENV"
         echo "$forge_home/bin" >> "$GITHUB_PATH"
     - name: Isolate and configure the macOS sccache server
       if: inputs.sccache == 'true' && inputs.forge != 'true' && runner.os == 'macOS'
