@@ -183,7 +183,7 @@ index eea8bb23..bb6be2bb 100644
 +    size_t available = m_unreachableOperandStack.size() - frame.stackBase;
 +    WASM_VALIDATOR_FAIL_IF(!frame.unreachable && available < arity, "branch target arity exceeds stack size in unreachable block"_s);
 +    for (unsigned i = 0; i < arity; ++i) {
-+        ssize_t offset = static_cast<ssize_t>(available) - static_cast<ssize_t>(arity) + static_cast<ssize_t>(i);
++        ptrdiff_t offset = static_cast<ptrdiff_t>(available) - static_cast<ptrdiff_t>(arity) + static_cast<ptrdiff_t>(i);
 +        if (offset >= 0) {
 +            if (auto actual = m_unreachableOperandStack[frame.stackBase + offset])
 +                WASM_VALIDATOR_FAIL_IF(!isSubtype(*actual, unreachableBranchTargetType(target, i)), "branch target type mismatch in unreachable block"_s);
