@@ -321,7 +321,7 @@ export class Executor {
     if (!cacheDisabled) {
       if (process.env.PYRO_BYTECODE_CACHE) {
         bytecodeCacheDir = process.env.PYRO_BYTECODE_CACHE;
-      } else if (process.platform !== 'win32') {
+      } else if (fork && process.platform !== 'win32' && !(process.platform === 'darwin' && process.arch === 'x64')) {
         const base = process.env.XDG_CACHE_HOME || join(homedir(), process.platform === 'darwin' ? 'Library/Caches' : '.cache');
         const dir = join(base, 'pyro', 'bytecode-cache');
         try {

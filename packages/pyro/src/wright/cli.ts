@@ -495,7 +495,7 @@ export async function main(argv: string[]): Promise<number> {
   if (!cacheDisabled) {
     if (process.env.PYRO_BYTECODE_CACHE) {
       bytecodeCacheDir = process.env.PYRO_BYTECODE_CACHE;
-    } else if (process.platform !== 'win32') {
+    } else if (process.platform !== 'win32' && !(process.platform === 'darwin' && process.arch === 'x64')) {
       const base = process.env.XDG_CACHE_HOME || join(homedir(), process.platform === 'darwin' ? 'Library/Caches' : '.cache');
       const candidate = join(base, 'pyro', 'bytecode-cache');
       try {
