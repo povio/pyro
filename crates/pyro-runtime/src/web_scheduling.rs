@@ -41,57 +41,155 @@ impl WebPrioritySource {
             Self::Signal(cell) => cell.get(),
         }
     }
+
+    #[inline]
+    fn fixed_index(&self, continuation: bool) -> Option<usize> {
+        match self {
+            Self::Fixed(p) => Some((*p as usize) * 2 + usize::from(continuation)),
+            Self::Signal(_) => None,
+        }
+    }
 }
 
 struct Entry<S> {
-    id: u64,
     ready: Instant,
     order: u64,
+    ambient: u64,
     task: Task<S>,
 }
-struct Queue<S> {
+
+struct Slot<S> {
+    generation: u32,
+    entry: Option<Entry<S>>,
+}
+
+struct Queue {
     source: WebPrioritySource,
     continuation: bool,
-    entries: VecDeque<Entry<S>>,
+    /// Slot indices into `WebQueues::slots`. Canceled entries become tombstones
+    /// (`slot.entry.is_none()`) and are skipped lazily from the front.
+    entries: VecDeque<u32>,
+    live_count: usize,
 }
+
+impl Queue {
+    fn trim_front<'a, S>(&mut self, slots: &'a [Slot<S>]) -> Option<&'a Entry<S>> {
+        while let Some(&idx) = self.entries.front() {
+            if slots[idx as usize].entry.is_some() {
+                return slots[idx as usize].entry.as_ref();
+            }
+            self.entries.pop_front();
+        }
+        None
+    }
+}
+
 pub(super) struct WebQueues<S> {
-    queues: HashMap<QueueKey, Queue<S>>,
+    slots: Vec<Slot<S>>,
+    free: Vec<u32>,
+    live_count: usize,
+    fixed: [Option<Queue>; 6],
+    signals: HashMap<QueueKey, Queue>,
     next_order: u64,
 }
 
 impl<S> Default for WebQueues<S> {
     fn default() -> Self {
-        Self { queues: HashMap::new(), next_order: 0 }
+        Self {
+            slots: Vec::new(),
+            free: Vec::new(),
+            live_count: 0,
+            fixed: [None, None, None, None, None, None],
+            signals: HashMap::new(),
+            next_order: 0,
+        }
     }
 }
 
 impl<S> WebQueues<S> {
-    fn push(&mut self, source: WebPrioritySource, continuation: bool, id: u64, task: Task<S>) {
+    fn push(
+        &mut self,
+        source: WebPrioritySource,
+        continuation: bool,
+        ambient: u64,
+        task: Task<S>,
+        now: Instant,
+    ) -> (u32, u32) {
         let order = self.next_order;
         self.next_order = order.wrapping_add(1);
-        self.queues
-            .entry((source.key(), continuation))
-            .or_insert_with(|| Queue { source, continuation, entries: VecDeque::new() })
-            .entries
-            .push_back(Entry { id, ready: Instant::now(), order, task });
+        let entry = Entry { ready: now, order, ambient, task };
+        let (slot_idx, generation) = match self.free.pop() {
+            Some(idx) => {
+                let slot = &mut self.slots[idx as usize];
+                slot.entry = Some(entry);
+                (idx, slot.generation)
+            }
+            None => {
+                let idx = u32::try_from(self.slots.len()).expect("web task slot overflow");
+                self.slots.push(Slot { generation: 0, entry: Some(entry) });
+                (idx, 0)
+            }
+        };
+        self.live_count += 1;
+        if let Some(fixed_idx) = source.fixed_index(continuation) {
+            let q = self.fixed[fixed_idx].get_or_insert_with(|| Queue {
+                source,
+                continuation,
+                entries: VecDeque::new(),
+                live_count: 0,
+            });
+            q.live_count += 1;
+            q.entries.push_back(slot_idx);
+        } else {
+            let key = (source.key(), continuation);
+            let q = self.signals.entry(key).or_insert_with(|| Queue {
+                source,
+                continuation,
+                entries: VecDeque::new(),
+                live_count: 0,
+            });
+            q.live_count += 1;
+            q.entries.push_back(slot_idx);
+        }
+        (slot_idx, generation)
     }
 
-    fn remove(&mut self, key: QueueKey, id: u64) {
-        if let Some(q) = self.queues.get_mut(&key) {
-            if let Some(i) = q.entries.iter().position(|j| j.id == id) {
-                q.entries.remove(i);
+    fn remove(&mut self, key: QueueKey, slot_idx: u32, generation: u32) {
+        let Some(slot) = self.slots.get_mut(slot_idx as usize) else {
+            return;
+        };
+        if slot.generation != generation || slot.entry.is_none() {
+            return;
+        }
+        slot.entry = None;
+        slot.generation = slot.generation.wrapping_add(1);
+        self.free.push(slot_idx);
+        self.live_count -= 1;
+
+        match key.0 {
+            SourceKey::Fixed(p) => {
+                let fixed_idx = (p as usize) * 2 + usize::from(key.1);
+                if let Some(q) = &mut self.fixed[fixed_idx] {
+                    q.live_count -= 1;
+                    if q.live_count == 0 {
+                        self.fixed[fixed_idx] = None;
+                    }
+                }
             }
-            if q.entries.is_empty() {
-                self.queues.remove(&key);
+            SourceKey::Signal(_) => {
+                if let Some(q) = self.signals.get_mut(&key) {
+                    q.live_count -= 1;
+                    if q.live_count == 0 {
+                        self.signals.remove(&key);
+                    }
+                }
             }
         }
     }
 
+    #[inline]
     pub(super) fn len(&self) -> usize {
-        self.queues.values().map(|q| q.entries.len()).sum()
-    }
-    pub(super) fn is_empty(&self) -> bool {
-        self.queues.is_empty()
+        self.live_count
     }
 
     /// Compare the actual selected entry's readiness against ordinary
@@ -100,20 +198,87 @@ impl<S> WebQueues<S> {
     /// continuation of user-visible or higher priority resumes the task that
     /// yielded before ordinary work (Chrome: `yield()` from a timer resumes
     /// before the next ready timer).
-    pub(super) fn take_ready(&mut self, ordinary: Option<Instant>) -> Option<Task<S>> {
-        let (&key, best) = self.queues.iter().max_by_key(|(_, q)| {
-            (q.source.priority(), q.continuation, std::cmp::Reverse(q.entries.front().expect("nonempty web queue").order))
-        })?;
-        let resumes = best.continuation && best.source.priority() >= WebTaskPriority::UserVisible;
-        if !resumes && ordinary.is_some_and(|at| at <= best.entries.front().expect("nonempty web queue").ready) {
+    pub(super) fn take_ready(&mut self, ordinary: Option<Instant>) -> Option<(u64, Task<S>)> {
+        if self.live_count == 0 {
             return None;
         }
-        let q = self.queues.get_mut(&key)?;
-        let task = q.entries.pop_front()?.task;
-        if q.entries.is_empty() {
-            self.queues.remove(&key);
+        #[derive(Clone, Copy)]
+        enum Best {
+            Fixed(usize),
+            Signal(QueueKey),
         }
-        Some(task)
+
+        let mut best_key: Option<(WebTaskPriority, bool, std::cmp::Reverse<u64>, Instant, Best)> = None;
+
+        for (i, slot) in self.fixed.iter_mut().enumerate() {
+            let Some(q) = slot.as_mut() else { continue };
+            let Some(front) = q.trim_front(&self.slots) else {
+                *slot = None;
+                continue;
+            };
+            let cand_prio = q.source.priority();
+            let cand_cont = q.continuation;
+            let cand_order = std::cmp::Reverse(front.order);
+            let replace = match best_key {
+                None => true,
+                Some((bp, bc, bo, _, _)) => (cand_prio, cand_cont, cand_order) > (bp, bc, bo),
+            };
+            if replace {
+                best_key = Some((cand_prio, cand_cont, cand_order, front.ready, Best::Fixed(i)));
+            }
+        }
+
+        if !self.signals.is_empty() {
+            for (&key, q) in self.signals.iter_mut() {
+                let Some(front) = q.trim_front(&self.slots) else {
+                    continue;
+                };
+                let cand_prio = q.source.priority();
+                let cand_cont = q.continuation;
+                let cand_order = std::cmp::Reverse(front.order);
+                let replace = match best_key {
+                    None => true,
+                    Some((bp, bc, bo, _, _)) => (cand_prio, cand_cont, cand_order) > (bp, bc, bo),
+                };
+                if replace {
+                    best_key = Some((cand_prio, cand_cont, cand_order, front.ready, Best::Signal(key)));
+                }
+            }
+        }
+
+        let (prio, cont, _, front_ready, which) = best_key?;
+        let resumes = cont && prio >= WebTaskPriority::UserVisible;
+        if !resumes && ordinary.is_some_and(|at| at <= front_ready) {
+            return None;
+        }
+
+        let slot_idx = match which {
+            Best::Fixed(i) => {
+                let q = self.fixed[i].as_mut()?;
+                let idx = q.entries.pop_front()?;
+                q.live_count -= 1;
+                if q.live_count == 0 {
+                    self.fixed[i] = None;
+                }
+                idx
+            }
+            Best::Signal(key) => {
+                let q = self.signals.get_mut(&key)?;
+                let idx = q.entries.pop_front()?;
+                q.live_count -= 1;
+                if q.live_count == 0 {
+                    self.signals.remove(&key);
+                }
+                idx
+            }
+        };
+
+        let slot = &mut self.slots[slot_idx as usize];
+        let entry = slot.entry.take()?;
+        slot.generation = slot.generation.wrapping_add(1);
+        self.free.push(slot_idx);
+        self.live_count -= 1;
+        Some((entry.ambient, entry.task))
     }
 }
 
@@ -129,37 +294,56 @@ impl<S: 'static> Scheduler<S> {
     }
 
     fn post_web(&self, source: WebPrioritySource, continuation: bool, delay: Duration, task: Task<S>) -> Box<dyn FnOnce()> {
-        if self.inner.virtual_now.get().unwrap_or_else(Instant::now).checked_add(delay).is_none() {
+        let now = Instant::now();
+        if self.inner.virtual_now.get().unwrap_or(now).checked_add(delay).is_none() {
             // A valid WebIDL duration beyond this platform's clock range
             // cannot become ready. The owner can still abort the task.
             return Box::new(|| {});
         }
-        let task = super::attribute_once::<S>(task);
+        let ambient = super::ambient();
         let key = (source.key(), continuation);
-        let id = self.inner.seq.get();
-        self.inner.seq.set(id.wrapping_add(1));
         let weak = Rc::downgrade(&self.inner);
-        let timer = if delay.is_zero() {
+        if delay.is_zero() {
             self.inner.scheduled.set(self.inner.scheduled.get() + 1);
-            self.inner.web.borrow_mut().push(source, continuation, id, task);
-            None
+            let slot = {
+                let mut web = self.inner.web.borrow_mut();
+                let slot = web.push(source, continuation, ambient, task, now);
+                self.inner.web_len.set(web.len());
+                slot
+            };
+            Box::new(move || {
+                if let Some(inner) = weak.upgrade() {
+                    let mut web = inner.web.borrow_mut();
+                    web.remove(key, slot.0, slot.1);
+                    inner.web_len.set(web.len());
+                }
+            })
         } else {
             let inner = weak.clone();
             let task = RefCell::new(Some(task));
-            Some(self.set_timer(delay, false, true, move |_| {
-                if let (Some(inner), Some(task)) = (inner.upgrade(), task.take()) {
-                    inner.web.borrow_mut().push(source.clone(), continuation, id, task);
-                }
-            }))
-        };
-        Box::new(move || {
-            if let Some(inner) = weak.upgrade() {
-                if let Some(timer) = timer {
+            let slot = Rc::new(Cell::new(None));
+            let slot2 = slot.clone();
+            let timer = self
+                .set_timer_at(delay, false, true, false, move |_| {
+                    if let (Some(inner), Some(task)) = (inner.upgrade(), task.take()) {
+                        let mut web = inner.web.borrow_mut();
+                        let s = web.push(source.clone(), continuation, ambient, task, Instant::now());
+                        inner.web_len.set(web.len());
+                        slot2.set(Some(s));
+                    }
+                })
+                .0;
+            Box::new(move || {
+                if let Some(inner) = weak.upgrade() {
                     inner.remove_timer(timer);
                     inner.maybe_compact();
+                    if let Some((slot_idx, generation)) = slot.get() {
+                        let mut web = inner.web.borrow_mut();
+                        web.remove(key, slot_idx, generation);
+                        inner.web_len.set(web.len());
+                    }
                 }
-                inner.web.borrow_mut().remove(key, id);
-            }
-        })
+            })
+        }
     }
 }
