@@ -394,6 +394,8 @@ struct ActivityMap {
     /// its `order`, so one reading splits the requests in flight into those
     /// started before it and those started after ([`NetClient::request_mark`]).
     started: u64,
+    /// Invoked outside the lock when a loader's `inflight` count drops to 0.
+    on_idle: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 struct LoaderActivity {
@@ -426,23 +428,31 @@ struct ActivityGuard {
 
 impl Drop for ActivityGuard {
     fn drop(&mut self) {
-        let mut map = self.map.lock().unwrap();
-        if let Some(l) = map.loaders.get_mut(&self.loader) {
-            if l.generation == self.generation {
-                l.inflight.retain(|r| r.order != self.order);
-                let a = &mut l.counts;
-                a.inflight = a.inflight.saturating_sub(1);
-                if self.event_stream {
-                    a.event_streams = a.event_streams.saturating_sub(1);
-                }
-                let now = Instant::now();
-                if a.inflight == 0 && a.idle_since.is_none() {
-                    a.idle_since = Some(now);
-                }
-                if a.inflight <= 2 && a.almost_idle_since.is_none() {
-                    a.almost_idle_since = Some(now);
+        let wake = {
+            let mut map = self.map.lock().unwrap();
+            let mut became_idle = false;
+            if let Some(l) = map.loaders.get_mut(&self.loader) {
+                if l.generation == self.generation {
+                    l.inflight.retain(|r| r.order != self.order);
+                    let a = &mut l.counts;
+                    a.inflight = a.inflight.saturating_sub(1);
+                    if self.event_stream {
+                        a.event_streams = a.event_streams.saturating_sub(1);
+                    }
+                    let now = Instant::now();
+                    if a.inflight == 0 && a.idle_since.is_none() {
+                        a.idle_since = Some(now);
+                        became_idle = true;
+                    }
+                    if a.inflight <= 2 && a.almost_idle_since.is_none() {
+                        a.almost_idle_since = Some(now);
+                    }
                 }
             }
+            if became_idle { map.on_idle.clone() } else { None }
+        };
+        if let Some(wake) = wake {
+            wake();
         }
     }
 }
@@ -1262,6 +1272,10 @@ impl NetClient {
     /// `Secure-Session-Registration` is ignored.
     pub fn set_dbsc_keys(&self, keys: Option<Arc<dyn crate::dbsc::KeyFactory>>) {
         self.inner.shared.dbsc.lock().unwrap_or_else(|e| e.into_inner()).keys = keys;
+    }
+    /// Sets a callback invoked when a loader's in-flight request count drops to 0.
+    pub fn set_activity_idle_waker(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.inner.activity.lock().unwrap_or_else(|e| e.into_inner()).on_idle = waker;
     }
     /// Sets the callback invoked when a new DBSC session is registered.
     pub fn set_dbsc_observer_sink(&self, sink: Option<Arc<dyn Fn(crate::dbsc::DbscObservedSession) + Send + Sync>>) {

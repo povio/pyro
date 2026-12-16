@@ -1936,6 +1936,17 @@ impl Browser {
         client.set_dbsc_observer_sink(Some(std::sync::Arc::new(move |session| {
             let _ = dbsc_handle.post(move |browser: &mut Browser| browser.dispatch_dbsc_registration(id, session));
         })));
+        let idle_handle = self.loop_handle();
+        let idle_queued = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        client.set_activity_idle_waker(Some(std::sync::Arc::new(move || {
+            if idle_queued.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                return;
+            }
+            let idle_queued = idle_queued.clone();
+            let _ = idle_handle.post(move |_: &mut Browser| {
+                idle_queued.store(false, std::sync::atomic::Ordering::Release);
+            });
+        })));
         if let Some(c) = self.contexts.iter_mut().find(|c| c.id == id) {
             c.loader = Some(Rc::new(NetLoader::new(client.clone())));
             c.net = Some(client);

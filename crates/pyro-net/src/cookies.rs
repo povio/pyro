@@ -531,7 +531,7 @@ fn canonical_domain(domain: &str) -> Option<(String, bool)> {
         }
     }
     let host = parsed.to_string();
-    if !host_only && !is_ip(&host) && pyro_psl::suffix_str(&host) == Some(host.as_str()) {
+    if !host_only && !is_ip(&host) && pyro_psl::is_public_suffix(&host) {
         return None;
     }
     Some((host, host_only))
@@ -607,13 +607,14 @@ impl CookieJar {
                     return Err("Cookie domains must not begin with a dot.");
                 }
                 let (domain, _) = canonical_domain(raw).ok_or("Invalid cookie domain.")?;
+                let ip = is_ip(&domain);
+                let public_suffix = !ip && pyro_psl::is_public_suffix(&domain);
                 if domain.len() > MAX_COOKIE_ATTRIBUTE_BYTES
                     || !domain_matches(&host, &domain)
-                    || domain != host && (is_ip(&domain) || pyro_psl::suffix_str(&domain) == Some(domain.as_str()))
+                    || domain != host && (ip || public_suffix)
                 {
                     return Err("The cookie domain does not match the current host.");
                 }
-                let public_suffix = !is_ip(&domain) && pyro_psl::suffix_str(&domain) == Some(domain.as_str());
                 (domain, public_suffix)
             }
             None => (host.into_owned(), true),
@@ -692,7 +693,7 @@ impl CookieJar {
                     return false;
                 }
                 let d = d.to_ascii_lowercase();
-                let public_suffix = !is_ip(&d) && pyro_psl::suffix_str(&d) == Some(d.as_str());
+                let public_suffix = !is_ip(&d) && pyro_psl::is_public_suffix(&d);
                 if public_suffix && d != host {
                     return false;
                 }

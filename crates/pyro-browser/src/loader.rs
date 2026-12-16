@@ -1627,8 +1627,7 @@ impl ResourceLoader for NetLoader {
             pyro_net::ResponseEvent::Data(chunk) => {
                 if streaming {
                     if !chunk.is_empty() {
-                        let data = chunk.to_vec();
-                        let _ = handle.post(move |b: &mut Browser| b.stream_document_chunk(id, data));
+                        let _ = handle.post(move |b: &mut Browser| b.stream_document_chunk(id, chunk));
                     }
                     return;
                 }
@@ -3162,7 +3161,7 @@ pub(crate) struct InOrderScripts {
 
 enum ParsePhase {
     /// Whole body (or next streamed chunk) not yet fed.
-    Feed(Vec<u8>),
+    Feed(bytes::Bytes),
     /// Body fed; continue the tokenizer.
     Resume,
     /// Current streamed chunks exhausted; waiting for more data or EOF.
@@ -3186,7 +3185,7 @@ pub(crate) struct DocumentLoad {
     /// Fetch completion id when streaming incremental HTML chunks.
     stream_id: Option<u64>,
     /// Chunks received while the parser was blocked or busy.
-    pending_chunks: VecDeque<Vec<u8>>,
+    pending_chunks: VecDeque<bytes::Bytes>,
     /// Whether the network stream has ended (true immediately for non-streaming loads).
     stream_eof: bool,
     blocked: bool,
@@ -5827,18 +5826,18 @@ impl Browser {
             // A media document is in standards mode and reports its resource's MIME type.
             let _ = dom.borrow_mut().set_content_type(doc, &resource.mime);
             page_dom.set_image_document_url(Some(&resource.url));
-            format!("<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width, minimum-scale=0.1\"></head><body style=\"{body}\"><img style=\"{img}\" src=\"{src}\"></body></html>")
-                .into_bytes()
+            bytes::Bytes::from(format!("<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width, minimum-scale=0.1\"></head><body style=\"{body}\"><img style=\"{img}\" src=\"{src}\"></body></html>")
+                .into_bytes())
         } else if resource.mime.starts_with("video/") || resource.mime.starts_with("audio/") {
             // A video or audio document (HTML § 7.6.6): Chromium's markup, the one media element
             // playing the resource.
             let src = resource.url.replace('&', "&amp;").replace('"', "&quot;");
             let ty = resource.mime.replace('&', "&amp;").replace('"', "&quot;");
             let _ = dom.borrow_mut().set_content_type(doc, &resource.mime);
-            format!("<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width\"></head><body><video controls autoplay name=\"media\"><source src=\"{src}\" type=\"{ty}\"></video></body></html>")
-                .into_bytes()
+            bytes::Bytes::from(format!("<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width\"></head><body><video controls autoplay name=\"media\"><source src=\"{src}\" type=\"{ty}\"></video></body></html>")
+                .into_bytes())
         } else {
-            std::sync::Arc::unwrap_or_clone(resource.body)
+            bytes::Bytes::from(std::sync::Arc::unwrap_or_clone(resource.body))
         };
         let stream_id = self.delivering_stream_id;
         let mut p = self.doc_mut(page).ok_or(JsError::Type("no such page".into()))?;
@@ -5971,7 +5970,7 @@ impl Browser {
         }
     }
 
-    pub(crate) fn stream_document_chunk(&mut self, id: u64, chunk: Vec<u8>) {
+    pub(crate) fn stream_document_chunk(&mut self, id: u64, chunk: bytes::Bytes) {
         let Some(&page) = self.streaming_docs.get(&id) else {
             self.stream_template_chunk(id, chunk);
             return;

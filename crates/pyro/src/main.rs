@@ -536,28 +536,11 @@ fn settled(browser: &Browser, page: PageId) -> bool {
     browser.page_work(page).is_none_or(|work| work.quiet() && browser.scheduler().active_timers() == 0)
 }
 
-/// How long [`run_until_settled`] sleeps at most before it looks again.
-/// pyro-net counts a request as finished when it drops the request's sink,
-/// just after the sink posted the task that delivers the response's end,
-/// and nothing wakes the loop then: when that task ran first, the request
-/// still showed as in flight. Without another wake-up the run went on to its
-/// deadline (measured with the drop held back 30 ms: an `eval` timed out).
-const SETTLE_RECHECK: Duration = Duration::from_millis(50);
-
 /// Runs the loop until `page` has [`settled`] (`Done`) or `until` passes
-/// (`TimedOut`), backing off from 1 ms to [`SETTLE_RECHECK`] so fast
-/// completions don't pay a full 50 ms polling sleep.
+/// (`TimedOut`). `pyro-net` wakes the loop when a loader's last in-flight
+/// request drops its sink, so no polling sleep is needed.
 fn run_until_settled(thread: &mut BrowserThread, page: PageId, until: Instant) -> RunOutcome {
-    let mut recheck = Duration::from_millis(1);
-    loop {
-        let slice = (Instant::now() + recheck).min(until);
-        match thread.run_until(Some(slice), |browser| settled(browser, page)) {
-            RunOutcome::TimedOut if Instant::now() < until => {
-                recheck = (recheck * 2).min(SETTLE_RECHECK);
-            }
-            outcome => return outcome,
-        }
-    }
+    thread.run_until(Some(until), |browser| settled(browser, page))
 }
 
 fn usage_error(msg: &str) -> ExitCode {
