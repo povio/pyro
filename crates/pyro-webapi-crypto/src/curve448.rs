@@ -4,8 +4,9 @@
 //! p = 2^448 - 2^224 - 1 (the Goldilocks prime).
 
 use super::{data_error, keccak::Sponge, operation_error};
-use crypto_bigint::{BoxedUint, NonZero};
+use crypto_bigint::{NonZero, U1024};
 use pyro_js::JsResult;
+use std::sync::OnceLock;
 
 const MASK56: u64 = (1u64 << 56) - 1;
 const TWO_P: [u64; 8] = [
@@ -236,8 +237,33 @@ impl Fe {
         Self::fold_carry(out, carry)
     }
 
+    #[inline]
     fn sq(&self) -> Fe {
-        self.mul(self)
+        let mut c = [0u128; 16];
+        for i in 0..8 {
+            let ai = self.0[i] as u128;
+            c[2 * i] += ai * ai;
+            let ai2 = ai << 1;
+            for j in (i + 1)..8 {
+                c[i + j] += ai2 * (self.0[j] as u128);
+            }
+        }
+        for k in (12..16).rev() {
+            c[k - 8] += c[k];
+            c[k - 4] += c[k];
+        }
+        for k in (8..12).rev() {
+            c[k - 8] += c[k];
+            c[k - 4] += c[k];
+        }
+        let mut out = [0u64; 8];
+        let mut carry = 0u128;
+        for i in 0..8 {
+            let v = c[i] + carry;
+            out[i] = (v as u64) & MASK56;
+            carry = v >> 56;
+        }
+        Self::fold_carry(out, carry)
     }
 
     /// Compute self^(2^n) by n squarings.
@@ -400,14 +426,61 @@ impl Point {
     }
 
     fn scalar_mul(&self, scalar_le: &[u8; 57]) -> Point {
+        let mut table = [Point::IDENTITY; 16];
+        table[1] = *self;
+        for i in 2..16 {
+            table[i] = if i % 2 == 0 {
+                table[i / 2].double()
+            } else {
+                table[i - 1].add(self)
+            };
+        }
         let mut acc = Point::IDENTITY;
-        let mut cur = *self;
-        for byte in scalar_le {
-            for bit in 0..8 {
-                if (byte >> bit) & 1 != 0 {
-                    acc = acc.add(&cur);
+        let mut started = false;
+        for &byte in scalar_le.iter().rev() {
+            for shift in [4u32, 0u32] {
+                let nib = ((byte >> shift) & 0x0f) as usize;
+                if started {
+                    acc = acc.double().double().double().double();
+                    if nib != 0 {
+                        acc = acc.add(&table[nib]);
+                    }
+                } else if nib != 0 {
+                    acc = table[nib];
+                    started = true;
                 }
-                cur = cur.double();
+            }
+        }
+        acc
+    }
+
+    fn base_scalar_mul(scalar_le: &[u8; 57]) -> Point {
+        static BASE_TABLE: OnceLock<Box<[[Point; 15]; 114]>> = OnceLock::new();
+        let table = BASE_TABLE.get_or_init(|| {
+            let mut tbl = Box::new([[Point::IDENTITY; 15]; 114]);
+            let mut base = Point::BASE;
+            for nibble_idx in 0..114 {
+                tbl[nibble_idx][0] = base;
+                for j in 1..15 {
+                    tbl[nibble_idx][j] = if (j + 1) % 2 == 0 {
+                        tbl[nibble_idx][(j + 1) / 2 - 1].double()
+                    } else {
+                        tbl[nibble_idx][j - 1].add(&base)
+                    };
+                }
+                base = tbl[nibble_idx][7].double(); // 16 * base
+            }
+            tbl
+        });
+        let mut acc = Point::IDENTITY;
+        for (i, &byte) in scalar_le.iter().enumerate() {
+            let lo = (byte & 0x0f) as usize;
+            if lo != 0 {
+                acc = acc.add(&table[i * 2][lo - 1]);
+            }
+            let hi = (byte >> 4) as usize;
+            if hi != 0 {
+                acc = acc.add(&table[i * 2 + 1][hi - 1]);
             }
         }
         acc
@@ -477,25 +550,26 @@ fn dom4(context: &[u8]) -> Vec<u8> {
     out
 }
 
-fn ed448_order() -> NonZero<BoxedUint> {
-    let mut be = ED448_L_LE;
-    be.reverse();
-    let l = BoxedUint::from_be_slice(&be, 1024).expect("57 bytes fit in 1024 bits");
-    NonZero::new(l).expect("L is non-zero")
+const fn make_ed448_order() -> NonZero<U1024> {
+    let mut le = [0u8; 128];
+    let mut i = 0;
+    while i < 57 {
+        le[i] = ED448_L_LE[i];
+        i += 1;
+    }
+    NonZero::<U1024>::new_unwrap(U1024::from_le_slice(&le))
 }
 
+const ED448_L_NZ: NonZero<U1024> = make_ed448_order();
+
 fn le_to_scalar_mod_l(bytes: &[u8]) -> [u8; 57] {
-    let mut be: Vec<u8> = bytes.iter().copied().rev().collect();
-    // Trim leading zeros only so `from_be_slice` fits in 1024 bits (114 bytes = 912 bits <= 1024).
-    let l_nz = ed448_order();
-    let x = BoxedUint::from_be_slice(&be, 1024).expect("<= 114 bytes fit in 1024 bits");
-    be.clear();
-    let r = x.rem(&l_nz);
-    let r_be = r.to_be_bytes();
+    let mut le = [0u8; 128];
+    le[..bytes.len()].copy_from_slice(bytes);
+    let x = U1024::from_le_slice(&le);
+    let r = x.rem(&ED448_L_NZ);
+    let r_le = r.to_le_bytes();
     let mut out = [0u8; 57];
-    for (i, &b) in r_be.iter().rev().take(57).enumerate() {
-        out[i] = b;
-    }
+    out.copy_from_slice(&r_le[..57]);
     out
 }
 
@@ -527,7 +601,7 @@ fn ed448_expand_seed(seed: &[u8; 57]) -> ([u8; 57], [u8; 57]) {
 pub(super) fn ed448_public_of(seed: &[u8]) -> JsResult<Vec<u8>> {
     let seed: &[u8; 57] = seed.try_into().map_err(|_| data_error("Invalid Ed448 private key"))?;
     let (s, _) = ed448_expand_seed(seed);
-    Ok(Point::BASE.scalar_mul(&s).encode().to_vec())
+    Ok(Point::base_scalar_mul(&s).encode().to_vec())
 }
 
 pub(super) fn ed448_sign(seed: &[u8], data: &[u8], context: &[u8]) -> JsResult<Vec<u8>> {
@@ -536,38 +610,33 @@ pub(super) fn ed448_sign(seed: &[u8], data: &[u8], context: &[u8]) -> JsResult<V
     }
     let seed: &[u8; 57] = seed.try_into().map_err(|_| data_error("Invalid Ed448 private key"))?;
     let (s_bytes, prefix) = ed448_expand_seed(seed);
-    let a_bytes = Point::BASE.scalar_mul(&s_bytes).encode();
+    let a_bytes = Point::base_scalar_mul(&s_bytes).encode();
     let dom = dom4(context);
 
     let r_hash = shake256_114(&[&dom, &prefix, data]);
     let r_bytes = le_to_scalar_mod_l(&r_hash);
-    let r_point = Point::BASE.scalar_mul(&r_bytes).encode();
+    let r_point = Point::base_scalar_mul(&r_bytes).encode();
 
     let k_hash = shake256_114(&[&dom, &r_point, &a_bytes, data]);
     let k_bytes = le_to_scalar_mod_l(&k_hash);
 
     // Compute S = (r + k * s) mod L.
     let to_u1024 = |le: &[u8; 57]| {
-        let mut be = *le;
-        be.reverse();
-        BoxedUint::from_be_slice(&be, 1024).expect("57 bytes fit in 1024 bits")
+        let mut buf = [0u8; 128];
+        buf[..57].copy_from_slice(le);
+        U1024::from_le_slice(&buf)
     };
-    let l_nz = ed448_order();
     let r_int = to_u1024(&r_bytes);
     let k_int = to_u1024(&k_bytes);
     let s_int = to_u1024(&s_bytes);
     // Product of two < 448-bit numbers fits in 896 bits (< 1024 bits).
     let ks = k_int.wrapping_mul(&s_int);
     let sum = r_int.wrapping_add(&ks);
-    let s_out = sum.rem(&l_nz).to_be_bytes();
+    let s_out = sum.rem(&ED448_L_NZ).to_le_bytes();
 
     let mut sig = Vec::with_capacity(114);
     sig.extend_from_slice(&r_point);
-    let mut s_le = [0u8; 57];
-    for (i, &b) in s_out.iter().rev().take(57).enumerate() {
-        s_le[i] = b;
-    }
-    sig.extend_from_slice(&s_le);
+    sig.extend_from_slice(&s_out[..57]);
     Ok(sig)
 }
 
@@ -599,7 +668,7 @@ pub(super) fn ed448_verify(public: &[u8], signature: &[u8], data: &[u8], context
     let k_hash = shake256_114(&[&dom, r_bytes, public, data]);
     let k_bytes = le_to_scalar_mod_l(&k_hash);
 
-    let lhs = Point::BASE.scalar_mul(s_bytes);
+    let lhs = Point::base_scalar_mul(s_bytes);
     let rhs = r_point.add(&a_point.scalar_mul(&k_bytes));
     Ok(lhs.eq(&rhs))
 }

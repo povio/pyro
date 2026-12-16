@@ -224,6 +224,8 @@ pub(super) struct PrivateKey {
     /// The primes and CRT values share one precision.
     p: Odd<BoxedUint>,
     q: Odd<BoxedUint>,
+    p_params: BoxedMontyParams,
+    q_params: BoxedMontyParams,
     dp: BoxedUint,
     dq: BoxedUint,
     qinv: BoxedUint,
@@ -306,7 +308,9 @@ impl PrivateKey {
         if !valid.to_bool() {
             return Err(invalid());
         }
-        Ok(PrivateKey { public, d, p, q, dp, dq, qinv })
+        let p_params = BoxedMontyParams::new(p.clone());
+        let q_params = BoxedMontyParams::new(q.clone());
+        Ok(PrivateKey { public, d, p, q, p_params, q_params, dp, dq, qinv })
     }
 
     /// A PKCS #8 PrivateKeyInfo with the rsaEncryption OID and NULL
@@ -437,12 +441,10 @@ impl PrivateKey {
 
         // m1 = c^dp mod p, m2 = c^dq mod q, h = qinv (m1 - m2) mod p,
         // m = m2 + h q.
-        let p_params = BoxedMontyParams::new(self.p.clone());
-        let q_params = BoxedMontyParams::new(self.q.clone());
-        let m1 = BoxedMontyForm::new(blinded.rem(self.p.as_nz_ref()), &p_params).pow(&self.dp).retrieve();
-        let m2 = BoxedMontyForm::new(blinded.rem(self.q.as_nz_ref()), &q_params).pow(&self.dq).retrieve();
+        let m1 = BoxedMontyForm::new(blinded.rem(self.p.as_nz_ref()), &self.p_params).pow(&self.dp).retrieve();
+        let m2 = BoxedMontyForm::new(blinded.rem(self.q.as_nz_ref()), &self.q_params).pow(&self.dq).retrieve();
         let difference = m1.sub_mod(&m2.rem(self.p.as_nz_ref()), self.p.as_nz_ref());
-        let h = BoxedMontyForm::new(difference, &p_params).mul(&BoxedMontyForm::new(self.qinv.clone(), &p_params));
+        let h = BoxedMontyForm::new(difference, &self.p_params).mul(&BoxedMontyForm::new(self.qinv.clone(), &self.p_params));
         let hq = h.retrieve().concatenating_mul(self.q.as_ref());
         let m = hq.wrapping_add(resize(m2, hq.bits_precision()));
         let m = resize(m, n.bits_precision());
@@ -526,17 +528,54 @@ impl Hash {
         }
     }
 
+    fn digest_parts_into(self, parts: &[&[u8]], out: &mut [u8]) {
+        use sha2::Digest as _;
+        match self {
+            Hash::Sha1 => {
+                let mut h = sha1::Sha1::new();
+                for p in parts {
+                    h.update(p);
+                }
+                out[..20].copy_from_slice(&h.finalize());
+            }
+            Hash::Sha256 => {
+                let mut h = sha2::Sha256::new();
+                for p in parts {
+                    h.update(p);
+                }
+                out[..32].copy_from_slice(&h.finalize());
+            }
+            Hash::Sha384 => {
+                let mut h = sha2::Sha384::new();
+                for p in parts {
+                    h.update(p);
+                }
+                out[..48].copy_from_slice(&h.finalize());
+            }
+            Hash::Sha512 => {
+                let mut h = sha2::Sha512::new();
+                for p in parts {
+                    h.update(p);
+                }
+                out[..64].copy_from_slice(&h.finalize());
+            }
+        }
+    }
+
     fn digest_parts(self, parts: &[&[u8]]) -> Vec<u8> {
-        self.digest(&parts.concat())
+        let mut out = vec![0u8; self.size()];
+        self.digest_parts_into(parts, &mut out);
+        out
     }
 }
 
 /// MGF1 (RFC 8017 B.2.1): `len` bytes from `seed`.
 fn mgf1(hash: Hash, seed: &[u8], len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(len + hash.size());
+    let h_len = hash.size();
+    let mut out = vec![0u8; len.div_ceil(h_len) * h_len];
     let mut counter = 0u32;
-    while out.len() < len {
-        out.extend_from_slice(&hash.digest_parts(&[seed, &counter.to_be_bytes()]));
+    for chunk in out.chunks_exact_mut(h_len) {
+        hash.digest_parts_into(&[seed, &counter.to_be_bytes()], chunk);
         counter += 1;
     }
     out.truncate(len);

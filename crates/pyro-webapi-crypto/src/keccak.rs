@@ -9,37 +9,91 @@ const RC: [u64; 24] = [
     0x8000000000008003, 0x8000000000008002, 0x8000000000000080, 0x000000000000800a, 0x800000008000000a,
     0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
 ];
-/// Rotation offsets of the rho step in the order the pi permutation visits the lanes.
-const RHO: [u32; 24] = [1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44];
-const PI: [usize; 24] = [10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1];
 
 /// Keccak-p[1600, rounds]: the last `rounds` of Keccak-f's 24 rounds.
+#[inline]
 fn keccak_p(a: &mut [u64; 25], rounds: usize) {
+    let [
+        mut a00, mut a01, mut a02, mut a03, mut a04,
+        mut a05, mut a06, mut a07, mut a08, mut a09,
+        mut a10, mut a11, mut a12, mut a13, mut a14,
+        mut a15, mut a16, mut a17, mut a18, mut a19,
+        mut a20, mut a21, mut a22, mut a23, mut a24,
+    ] = *a;
+
     for &rc in &RC[24 - rounds..] {
-        let mut c = [0u64; 5];
-        for x in 0..5 {
-            c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20];
+        // Theta
+        let c0 = a00 ^ a05 ^ a10 ^ a15 ^ a20;
+        let c1 = a01 ^ a06 ^ a11 ^ a16 ^ a21;
+        let c2 = a02 ^ a07 ^ a12 ^ a17 ^ a22;
+        let c3 = a03 ^ a08 ^ a13 ^ a18 ^ a23;
+        let c4 = a04 ^ a09 ^ a14 ^ a19 ^ a24;
+
+        let d0 = c4 ^ c1.rotate_left(1);
+        let d1 = c0 ^ c2.rotate_left(1);
+        let d2 = c1 ^ c3.rotate_left(1);
+        let d3 = c2 ^ c4.rotate_left(1);
+        let d4 = c3 ^ c0.rotate_left(1);
+
+        a00 ^= d0; a05 ^= d0; a10 ^= d0; a15 ^= d0; a20 ^= d0;
+        a01 ^= d1; a06 ^= d1; a11 ^= d1; a16 ^= d1; a21 ^= d1;
+        a02 ^= d2; a07 ^= d2; a12 ^= d2; a17 ^= d2; a22 ^= d2;
+        a03 ^= d3; a08 ^= d3; a13 ^= d3; a18 ^= d3; a23 ^= d3;
+        a04 ^= d4; a09 ^= d4; a14 ^= d4; a19 ^= d4; a24 ^= d4;
+
+        // Rho and Pi
+        let t = a01.rotate_left(1);
+        a01 = a06.rotate_left(44);
+        a06 = a09.rotate_left(20);
+        a09 = a22.rotate_left(61);
+        a22 = a14.rotate_left(39);
+        a14 = a20.rotate_left(18);
+        a20 = a02.rotate_left(62);
+        a02 = a12.rotate_left(43);
+        a12 = a13.rotate_left(25);
+        a13 = a19.rotate_left(8);
+        a19 = a23.rotate_left(56);
+        a23 = a15.rotate_left(41);
+        a15 = a04.rotate_left(27);
+        a04 = a24.rotate_left(14);
+        a24 = a21.rotate_left(2);
+        a21 = a08.rotate_left(55);
+        a08 = a16.rotate_left(45);
+        a16 = a05.rotate_left(36);
+        a05 = a03.rotate_left(28);
+        a03 = a18.rotate_left(21);
+        a18 = a17.rotate_left(15);
+        a17 = a11.rotate_left(10);
+        a11 = a07.rotate_left(6);
+        a07 = a10.rotate_left(3);
+        a10 = t;
+
+        // Chi + Iota
+        macro_rules! chi_row {
+            ($r0:expr, $r1:expr, $r2:expr, $r3:expr, $r4:expr) => {{
+                let (t0, t1, t2, t3, t4) = ($r0, $r1, $r2, $r3, $r4);
+                $r0 = t0 ^ (!t1 & t2);
+                $r1 = t1 ^ (!t2 & t3);
+                $r2 = t2 ^ (!t3 & t4);
+                $r3 = t3 ^ (!t4 & t0);
+                $r4 = t4 ^ (!t0 & t1);
+            }};
         }
-        for x in 0..5 {
-            let d = c[(x + 4) % 5] ^ c[(x + 1) % 5].rotate_left(1);
-            for y in 0..5 {
-                a[x + 5 * y] ^= d;
-            }
-        }
-        let mut carried = a[1];
-        for i in 0..24 {
-            let lane = a[PI[i]];
-            a[PI[i]] = carried.rotate_left(RHO[i]);
-            carried = lane;
-        }
-        for y in 0..5 {
-            let row = [a[5 * y], a[5 * y + 1], a[5 * y + 2], a[5 * y + 3], a[5 * y + 4]];
-            for x in 0..5 {
-                a[5 * y + x] = row[x] ^ (!row[(x + 1) % 5] & row[(x + 2) % 5]);
-            }
-        }
-        a[0] ^= rc;
+        chi_row!(a00, a01, a02, a03, a04);
+        chi_row!(a05, a06, a07, a08, a09);
+        chi_row!(a10, a11, a12, a13, a14);
+        chi_row!(a15, a16, a17, a18, a19);
+        chi_row!(a20, a21, a22, a23, a24);
+        a00 ^= rc;
     }
+
+    *a = [
+        a00, a01, a02, a03, a04,
+        a05, a06, a07, a08, a09,
+        a10, a11, a12, a13, a14,
+        a15, a16, a17, a18, a19,
+        a20, a21, a22, a23, a24,
+    ];
 }
 
 pub(super) struct Sponge {
@@ -65,8 +119,19 @@ impl Sponge {
     }
 
     pub(super) fn absorb(&mut self, mut data: &[u8]) {
+        if self.pos == 0 {
+            let rate = self.rate;
+            while data.len() >= rate {
+                let (block, rest) = data.split_at(rate);
+                for (lane, chunk) in self.a[..rate / 8].iter_mut().zip(block.chunks_exact(8)) {
+                    *lane ^= u64::from_le_bytes(chunk.try_into().expect("8 bytes"));
+                }
+                keccak_p(&mut self.a, self.rounds);
+                data = rest;
+            }
+        }
         while !data.is_empty() {
-            if self.pos % 8 == 0 && data.len() >= 8 {
+            if self.pos.is_multiple_of(8) && data.len() >= 8 {
                 self.a[self.pos / 8] ^= u64::from_le_bytes(data[..8].try_into().expect("8 bytes"));
                 data = &data[8..];
                 self.pos += 8;
@@ -94,14 +159,28 @@ impl Sponge {
         self.finish(0x1f);
     }
 
-    pub(super) fn squeeze(&mut self, out: &mut [u8]) {
-        for byte in out {
+    pub(super) fn squeeze(&mut self, mut out: &mut [u8]) {
+        while !out.is_empty() {
             if self.pos == self.rate {
                 keccak_p(&mut self.a, self.rounds);
                 self.pos = 0;
             }
-            *byte = (self.a[self.pos / 8] >> (8 * (self.pos % 8))) as u8;
-            self.pos += 1;
+            if self.pos.is_multiple_of(8) && out.len() >= 8 {
+                let take = (self.rate - self.pos).min(out.len()) & !7;
+                let (dst, rest) = out.split_at_mut(take);
+                for (chunk, &lane) in dst.chunks_exact_mut(8).zip(&self.a[self.pos / 8..]) {
+                    chunk.copy_from_slice(&lane.to_le_bytes());
+                }
+                self.pos += take;
+                out = rest;
+            } else {
+                let take = (self.rate - self.pos).min(out.len()).min(8 - (self.pos % 8));
+                let lane = self.a[self.pos / 8].to_le_bytes();
+                let off = self.pos % 8;
+                out[..take].copy_from_slice(&lane[off..off + take]);
+                self.pos += take;
+                out = &mut out[take..];
+            }
         }
     }
 
@@ -114,36 +193,41 @@ impl Sponge {
 }
 
 /// left_encode(x) of SP 800-185: the byte count, then x big-endian.
-fn left_encode(x: usize) -> Vec<u8> {
+fn left_encode(x: usize, buf: &mut [u8; 9]) -> &[u8] {
     let b = x.to_be_bytes();
     let skip = b.iter().position(|&v| v != 0).unwrap_or(7);
-    let mut out = vec![(8 - skip) as u8];
-    out.extend_from_slice(&b[skip..]);
-    out
+    let count = 8 - skip;
+    buf[0] = count as u8;
+    buf[1..1 + count].copy_from_slice(&b[skip..]);
+    &buf[..1 + count]
 }
 
 /// right_encode(x): x big-endian, then the byte count.
-fn right_encode(x: usize) -> Vec<u8> {
-    let mut out = left_encode(x);
-    let count = out.remove(0);
-    out.push(count);
-    out
+fn right_encode(x: usize, buf: &mut [u8; 9]) -> &[u8] {
+    let b = x.to_be_bytes();
+    let skip = b.iter().position(|&v| v != 0).unwrap_or(7);
+    let count = 8 - skip;
+    buf[..count].copy_from_slice(&b[skip..]);
+    buf[count] = count as u8;
+    &buf[..1 + count]
 }
 
-fn encode_string(s: &[u8]) -> Vec<u8> {
-    let mut out = left_encode(s.len() * 8);
-    out.extend_from_slice(s);
-    out
-}
-
-/// bytepad(parts, rate): left_encode(rate), the parts, zeros up to a multiple of `rate`.
-fn bytepad(parts: &[&[u8]], rate: usize) -> Vec<u8> {
-    let mut out = left_encode(rate);
-    for part in parts {
-        out.extend_from_slice(part);
+/// Absorb bytepad(encode_string(p0) || encode_string(p1)..., rate) without heap allocation.
+fn absorb_bytepad_strings(sponge: &mut Sponge, parts: &[&[u8]]) {
+    let mut enc = [0u8; 9];
+    let rate = sponge.rate;
+    let rate_enc = left_encode(rate, &mut enc);
+    sponge.absorb(rate_enc);
+    for &part in parts {
+        let len_enc = left_encode(part.len() * 8, &mut enc);
+        sponge.absorb(len_enc);
+        sponge.absorb(part);
     }
-    out.resize(out.len().div_ceil(rate) * rate, 0);
-    out
+    if sponge.pos != 0 {
+        // Zero-pad remainder of the block: XORing 0s leaves state unchanged, just advance to permutation.
+        keccak_p(&mut sponge.a, sponge.rounds);
+        sponge.pos = 0;
+    }
 }
 
 /// cSHAKE with `bits` (128 or 256) of security; with no function name and no customization it is
@@ -153,7 +237,7 @@ fn cshake(bits: usize, function_name: &[u8], customization: &[u8]) -> (Sponge, u
     if function_name.is_empty() && customization.is_empty() {
         return (sponge, 0x1f);
     }
-    sponge.absorb(&bytepad(&[&encode_string(function_name), &encode_string(customization)], sponge.rate));
+    absorb_bytepad_strings(&mut sponge, &[function_name, customization]);
     (sponge, 0x04)
 }
 
@@ -164,34 +248,76 @@ fn turboshake(bits: usize, data: &[u8], domain: u8, length: usize) -> Vec<u8> {
 }
 
 /// RFC 9861 length_encode(x): x big-endian without leading zeros, then the byte count (0 for 0).
-fn length_encode(x: usize) -> Vec<u8> {
+fn length_encode(x: usize, buf: &mut [u8; 9]) -> &[u8] {
     let b = x.to_be_bytes();
     let skip = b.iter().position(|&v| v != 0).unwrap_or(8);
-    let mut out = b[skip..].to_vec();
-    out.push((8 - skip) as u8);
-    out
+    let count = 8 - skip;
+    buf[..count].copy_from_slice(&b[skip..]);
+    buf[count] = count as u8;
+    &buf[..1 + count]
 }
 
 /// KT128 / KT256 (`bits` 128 or 256): TurboSHAKE over M || C || length_encode(|C|), in one node up
 /// to 8192 bytes, else a final node over the first chunk and the chaining values of the others.
 fn kangaroo_twelve(bits: usize, message: &[u8], customization: &[u8], length: usize) -> Vec<u8> {
     const CHUNK: usize = 8192;
-    let mut s = Vec::with_capacity(message.len() + customization.len() + 9);
-    s.extend_from_slice(message);
-    s.extend_from_slice(customization);
-    s.extend_from_slice(&length_encode(customization.len()));
-    if s.len() <= CHUNK {
-        return turboshake(bits, &s, 0x07, length);
+    let mut len_buf = [0u8; 9];
+    let len_enc = length_encode(customization.len(), &mut len_buf);
+    let total = message.len() + customization.len() + len_enc.len();
+    let rate = 200 - bits / 4;
+    if total <= CHUNK {
+        let mut sponge = Sponge::new(rate, 12);
+        sponge.absorb(message);
+        sponge.absorb(customization);
+        sponge.absorb(len_enc);
+        return sponge.output(0x07, length);
     }
-    let mut node = Sponge::new(200 - bits / 4, 12);
-    node.absorb(&s[..CHUNK]);
+
+    let mut node = Sponge::new(rate, 12);
+    let rem_parts = [message, customization, len_enc];
+    let mut part_idx = 0usize;
+    let mut part_off = 0usize;
+
+    // Absorb the first 8192 bytes directly into `node`.
+    let mut need = CHUNK;
+    while need > 0 {
+        let cur = &rem_parts[part_idx][part_off..];
+        let take = cur.len().min(need);
+        node.absorb(&cur[..take]);
+        part_off += take;
+        need -= take;
+        if part_off == rem_parts[part_idx].len() {
+            part_idx += 1;
+            part_off = 0;
+        }
+    }
     node.absorb(&[3, 0, 0, 0, 0, 0, 0, 0]);
-    let leaves = s[CHUNK..].chunks(CHUNK);
-    let count = leaves.len();
-    for leaf in leaves {
-        node.absorb(&turboshake(bits, leaf, 0x0b, bits / 4));
+
+    let mut count = 0usize;
+    let mut cv = [0u8; 64];
+    let cv_len = bits / 4;
+    while part_idx < rem_parts.len() {
+        let mut leaf = Sponge::new(rate, 12);
+        let mut leaf_need = CHUNK;
+        while leaf_need > 0 && part_idx < rem_parts.len() {
+            let cur = &rem_parts[part_idx][part_off..];
+            let take = cur.len().min(leaf_need);
+            leaf.absorb(&cur[..take]);
+            part_off += take;
+            leaf_need -= take;
+            while part_idx < rem_parts.len() && part_off == rem_parts[part_idx].len() {
+                part_idx += 1;
+                part_off = 0;
+            }
+        }
+        leaf.finish(0x0b);
+        leaf.squeeze(&mut cv[..cv_len]);
+        node.absorb(&cv[..cv_len]);
+        count += 1;
     }
-    node.absorb(&length_encode(count));
+
+    let mut count_buf = [0u8; 9];
+    node.absorb(length_encode(count, &mut count_buf));
     node.absorb(&[0xff, 0xff]);
     node.output(0x06, length)
 }
@@ -223,9 +349,10 @@ pub(super) fn compute(
         "KT128" | "KT256" => kangaroo_twelve(name[2..].parse().ok()?, data, first, length),
         "KMAC128" | "KMAC256" => {
             let (mut sponge, suffix) = cshake(name[4..].parse().ok()?, b"KMAC", second);
-            sponge.absorb(&bytepad(&[&encode_string(first)], sponge.rate));
+            absorb_bytepad_strings(&mut sponge, &[first]);
             sponge.absorb(data);
-            sponge.absorb(&right_encode(length * 8));
+            let mut rbuf = [0u8; 9];
+            sponge.absorb(right_encode(length * 8, &mut rbuf));
             sponge.output(suffix, length)
         }
         _ => return None,

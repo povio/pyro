@@ -157,9 +157,8 @@ impl Group {
     }
 }
 
-/// expandDecapsKeyG(seed) (hybrid-kems-12 5.1.1): `(seed_PQ, dk_T, ek_PQ, ek_T)` with
-/// `PRG(seed) = SHAKE256(seed, 64 + Nseed_T)` split into the ML-KEM seed `d || z` and the group's seed.
-fn expand(p: &Params, seed: &[u8]) -> JsResult<(Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>, Vec<u8>, Vec<u8>)> {
+/// expandDecapsKeyG(seed) for decapsulation: `(seed_PQ, dk_T, ek_T)` without computing `ek_PQ`.
+fn expand_for_decaps(p: &Params, seed: &[u8]) -> JsResult<(Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>, Vec<u8>)> {
     if seed.len() != SEED {
         return Err(operation_error("A hybrid KEM seed must be 32 bytes"));
     }
@@ -167,8 +166,15 @@ fn expand(p: &Params, seed: &[u8]) -> JsResult<(Zeroizing<Vec<u8>>, Zeroizing<Ve
     let (seed_pq, seed_t) = full.split_at(64);
     let seed_pq = Zeroizing::new(seed_pq.to_vec());
     let dk_t = p.group.random_scalar(seed_t)?;
-    let ek_pq = mlkem::public_of(p.pq, &seed_pq)?;
     let ek_t = p.group.base(&dk_t)?;
+    Ok((seed_pq, dk_t, ek_t))
+}
+
+/// expandDecapsKeyG(seed) (hybrid-kems-12 5.1.1): `(seed_PQ, dk_T, ek_PQ, ek_T)` with
+/// `PRG(seed) = SHAKE256(seed, 64 + Nseed_T)` split into the ML-KEM seed `d || z` and the group's seed.
+fn expand(p: &Params, seed: &[u8]) -> JsResult<(Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>, Vec<u8>, Vec<u8>)> {
+    let (seed_pq, dk_t, ek_t) = expand_for_decaps(p, seed)?;
+    let ek_pq = mlkem::public_of(p.pq, &seed_pq)?;
     Ok((seed_pq, dk_t, ek_pq, ek_t))
 }
 
@@ -231,14 +237,40 @@ pub(super) fn encapsulate(name: &str, public: &[u8]) -> JsResult<(Zeroizing<Vec<
     Ok((shared, ciphertext))
 }
 
+pub(super) struct CachedDecapsKey {
+    p: &'static Params,
+    pq: mlkem::CachedDecapsKey,
+    dk_t: Zeroizing<Vec<u8>>,
+    ek_t: Vec<u8>,
+}
+
+pub(super) fn expand_decaps(name: &str, seed: &[u8]) -> JsResult<CachedDecapsKey> {
+    let p = params(name)?;
+    let (seed_pq, dk_t, ek_t) = expand_for_decaps(p, seed)?;
+    let pq = mlkem::expand_decaps(p.pq, &seed_pq)?;
+    Ok(CachedDecapsKey { p, pq, dk_t, ek_t })
+}
+
+pub(super) fn decapsulate_cached(key: &CachedDecapsKey, ciphertext: &[u8]) -> JsResult<Zeroizing<Vec<u8>>> {
+    let p = key.p;
+    if ciphertext.len() != p.pq_ciphertext + p.element {
+        return Err(operation_error("Invalid hybrid KEM ciphertext length"));
+    }
+    let (ct_pq, ct_t) = ciphertext.split_at(p.pq_ciphertext);
+    let ss_pq = mlkem::decapsulate_cached(&key.pq, ct_pq)?;
+    let ss_t = p.group.exchange(&key.dk_t, ct_t)?;
+    combine(p, &ss_pq, &ss_t, ct_t, &key.ek_t)
+}
+
 /// Decaps(dk, ct) (hybrid-kems-12 5.5) of the key with this seed.
+#[cfg(test)]
 pub(super) fn decapsulate(name: &str, seed: &[u8], ciphertext: &[u8]) -> JsResult<Zeroizing<Vec<u8>>> {
     let p = params(name)?;
     if ciphertext.len() != p.pq_ciphertext + p.element {
         return Err(operation_error("Invalid hybrid KEM ciphertext length"));
     }
     let (ct_pq, ct_t) = ciphertext.split_at(p.pq_ciphertext);
-    let (seed_pq, dk_t, _, ek_t) = expand(p, seed)?;
+    let (seed_pq, dk_t, ek_t) = expand_for_decaps(p, seed)?;
     let ss_pq = mlkem::decapsulate(p.pq, &seed_pq, ct_pq)?;
     let ss_t = p.group.exchange(&dk_t, ct_t)?;
     combine(p, &ss_pq, &ss_t, ct_t, &ek_t)

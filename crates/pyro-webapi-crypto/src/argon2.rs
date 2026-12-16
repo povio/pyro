@@ -157,7 +157,7 @@ fn permute_16(v: &mut [u64; 16]) {
 
 type Block = [u64; 128];
 
-fn compress(x: &Block, y: &Block) -> Block {
+fn compress_into(x: &Block, y: &Block, out: &mut Block, xor_out: bool) {
     let mut r = [0u64; 128];
     for i in 0..128 {
         r[i] = x[i] ^ y[i];
@@ -165,9 +165,8 @@ fn compress(x: &Block, y: &Block) -> Block {
     let mut z = r;
     for row in 0..8 {
         let base = row * 16;
-        let mut v: [u64; 16] = z[base..base + 16].try_into().expect("16 words");
-        permute_16(&mut v);
-        z[base..base + 16].copy_from_slice(&v);
+        let v: &mut [u64; 16] = (&mut z[base..base + 16]).try_into().expect("16 words");
+        permute_16(v);
     }
     for col in 0..8 {
         let mut v = [0u64; 16];
@@ -181,10 +180,21 @@ fn compress(x: &Block, y: &Block) -> Block {
             z[col * 2 + r_idx * 16 + 1] = v[r_idx * 2 + 1];
         }
     }
-    for i in 0..128 {
-        z[i] ^= r[i];
+    if xor_out {
+        for i in 0..128 {
+            out[i] ^= r[i] ^ z[i];
+        }
+    } else {
+        for i in 0..128 {
+            out[i] = r[i] ^ z[i];
+        }
     }
-    z
+}
+
+fn compress(x: &Block, y: &Block) -> Block {
+    let mut out = [0u64; 128];
+    compress_into(x, y, &mut out, false);
+    out
 }
 
 fn bytes_to_block(bytes: &[u8]) -> Block {
@@ -293,85 +303,143 @@ pub(super) fn derive(
         }
     }
 
-    let zero = [0u64; 128];
+    struct SharedBlocks(*mut Block);
+    // SAFETY: Within each Argon2 slice, each lane `l` writes only to its own current segment
+    // `[l * lane_length + slice * segment_length .. + segment_length]` and reads only from
+    // earlier slices (of any lane) or earlier indices of its own lane.
+    unsafe impl Send for SharedBlocks {}
+    unsafe impl Sync for SharedBlocks {}
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn fill_lane_segment(
+        blocks_ptr: *mut Block,
+        p: usize,
+        segment_length: usize,
+        lane_length: usize,
+        memory_blocks: usize,
+        passes: u32,
+        variant: Variant,
+        pass: u32,
+        slice: usize,
+        lane: usize,
+        data_independent: bool,
+        starting_index: usize,
+    ) {
+        let zero = [0u64; 128];
+        let mut addr_counter = 0u64;
+        let mut addr_block = [0u64; 128];
+        let mut addr_batch = usize::MAX;
+        for index in starting_index..segment_length {
+            let curr_offset = lane * lane_length + slice * segment_length + index;
+            let prev_offset = if curr_offset.is_multiple_of(lane_length) {
+                curr_offset + lane_length - 1
+            } else {
+                curr_offset - 1
+            };
+
+            let (j1, j2) = if data_independent {
+                let batch = index / 128;
+                if batch != addr_batch {
+                    addr_counter += 1;
+                    let mut input_block = [0u64; 128];
+                    input_block[0] = pass as u64;
+                    input_block[1] = lane as u64;
+                    input_block[2] = slice as u64;
+                    input_block[3] = memory_blocks as u64;
+                    input_block[4] = passes as u64;
+                    input_block[5] = variant as u64;
+                    input_block[6] = addr_counter;
+                    let inner = compress(&zero, &input_block);
+                    addr_block = compress(&zero, &inner);
+                    addr_batch = batch;
+                }
+                let w = addr_block[index % 128];
+                ((w & 0xffff_ffff) as u32, (w >> 32) as u32)
+            } else {
+                // SAFETY: `prev_offset` is in the same lane (already written) or prior slice.
+                let w = unsafe { (*blocks_ptr.add(prev_offset))[0] };
+                ((w & 0xffff_ffff) as u32, (w >> 32) as u32)
+            };
+
+            let ref_lane = if pass == 0 && slice == 0 { lane } else { (j2 as usize) % p };
+            let ref_area = if pass == 0 {
+                if slice == 0 {
+                    index - 1
+                } else if ref_lane == lane {
+                    slice * segment_length + index - 1
+                } else {
+                    slice * segment_length - usize::from(index == 0)
+                }
+            } else if ref_lane == lane {
+                lane_length - segment_length + index - 1
+            } else {
+                lane_length - segment_length - usize::from(index == 0)
+            };
+
+            let x = ((j1 as u64) * (j1 as u64)) >> 32;
+            let y = ((ref_area as u64) * x) >> 32;
+            let rel_pos = (ref_area as u64) - 1 - y;
+            let start_pos = if pass == 0 || slice == 3 { 0 } else { (slice + 1) * segment_length };
+            let ref_index = (start_pos + rel_pos as usize) % lane_length;
+            let ref_offset = ref_lane * lane_length + ref_index;
+
+            // SAFETY: `prev_offset` and `ref_offset` are disjoint from `curr_offset` and from all other
+            // lanes' active segments.
+            unsafe {
+                let prev = &*blocks_ptr.add(prev_offset);
+                let ref_b = &*blocks_ptr.add(ref_offset);
+                let curr = &mut *blocks_ptr.add(curr_offset);
+                compress_into(prev, ref_b, curr, pass != 0);
+            }
+        }
+    }
+
+    let parallel = p > 1 && segment_length >= 64;
+    let shared = SharedBlocks(blocks.as_mut_ptr());
     for pass in 0..passes {
         for slice in 0..4usize {
             let data_independent =
                 variant == Variant::Argon2i || (variant == Variant::Argon2id && pass == 0 && slice < 2);
             let starting_index = if pass == 0 && slice == 0 { 2 } else { 0 };
-            for lane in 0..p {
-                let mut addr_counter = 0u64;
-                let mut addr_block = [0u64; 128];
-                let mut addr_batch = usize::MAX;
-                for index in starting_index..segment_length {
-                    let curr_offset = lane * lane_length + slice * segment_length + index;
-                    let prev_offset = if curr_offset % lane_length == 0 {
-                        curr_offset + lane_length - 1
-                    } else {
-                        curr_offset - 1
-                    };
-
-                    let (j1, j2) = if data_independent {
-                        let batch = index / 128;
-                        if batch != addr_batch {
-                            addr_counter += 1;
-                            let mut input_block = [0u64; 128];
-                            input_block[0] = pass as u64;
-                            input_block[1] = lane as u64;
-                            input_block[2] = slice as u64;
-                            input_block[3] = memory_blocks as u64;
-                            input_block[4] = passes as u64;
-                            input_block[5] = variant as u64;
-                            input_block[6] = addr_counter;
-                            let inner = compress(&zero, &input_block);
-                            addr_block = compress(&zero, &inner);
-                            addr_batch = batch;
-                        }
-                        let w = addr_block[index % 128];
-                        ((w & 0xffff_ffff) as u32, (w >> 32) as u32)
-                    } else {
-                        let w = blocks[prev_offset][0];
-                        ((w & 0xffff_ffff) as u32, (w >> 32) as u32)
-                    };
-
-                    let ref_lane = if pass == 0 && slice == 0 {
-                        lane
-                    } else {
-                        (j2 as usize) % p
-                    };
-
-                    let ref_area = if pass == 0 {
-                        if slice == 0 {
-                            index - 1
-                        } else if ref_lane == lane {
-                            slice * segment_length + index - 1
-                        } else {
-                            slice * segment_length - usize::from(index == 0)
-                        }
-                    } else if ref_lane == lane {
-                        lane_length - segment_length + index - 1
-                    } else {
-                        lane_length - segment_length - usize::from(index == 0)
-                    };
-
-                    let x = ((j1 as u64) * (j1 as u64)) >> 32;
-                    let y = ((ref_area as u64) * x) >> 32;
-                    let rel_pos = (ref_area as u64) - 1 - y;
-                    let start_pos = if pass == 0 || slice == 3 {
-                        0
-                    } else {
-                        (slice + 1) * segment_length
-                    };
-                    let ref_index = (start_pos + rel_pos as usize) % lane_length;
-                    let ref_offset = ref_lane * lane_length + ref_index;
-
-                    let next = compress(&blocks[prev_offset], &blocks[ref_offset]);
-                    if pass == 0 {
-                        blocks[curr_offset] = next;
-                    } else {
-                        for k in 0..128 {
-                            blocks[curr_offset][k] ^= next[k];
-                        }
+            if parallel {
+                let ptr = &shared;
+                std::thread::scope(|scope| {
+                    for lane in 0..p {
+                        scope.spawn(move || unsafe {
+                            fill_lane_segment(
+                                ptr.0,
+                                p,
+                                segment_length,
+                                lane_length,
+                                memory_blocks,
+                                passes,
+                                variant,
+                                pass,
+                                slice,
+                                lane,
+                                data_independent,
+                                starting_index,
+                            );
+                        });
+                    }
+                });
+            } else {
+                for lane in 0..p {
+                    unsafe {
+                        fill_lane_segment(
+                            shared.0,
+                            p,
+                            segment_length,
+                            lane_length,
+                            memory_blocks,
+                            passes,
+                            variant,
+                            pass,
+                            slice,
+                            lane,
+                            data_independent,
+                            starting_index,
+                        );
                     }
                 }
             }

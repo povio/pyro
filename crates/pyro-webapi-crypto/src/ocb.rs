@@ -4,13 +4,14 @@
 use super::{operation_error, Aes};
 use pyro_js::JsResult;
 
+#[inline]
 fn xor16(a: &mut [u8; 16], b: &[u8; 16]) {
-    for (x, y) in a.iter_mut().zip(b) {
-        *x ^= y;
-    }
+    let x = u128::from_ne_bytes(*a) ^ u128::from_ne_bytes(*b);
+    *a = x.to_ne_bytes();
 }
 
 /// double(S) of RFC 7253: S * x in GF(2^128) with the polynomial x^128 + x^7 + x^2 + x + 1.
+#[inline]
 fn double(block: &[u8; 16]) -> [u8; 16] {
     let v = u128::from_be_bytes(*block);
     ((v << 1) ^ if v >> 127 == 1 { 0x87 } else { 0 }).to_be_bytes()
@@ -20,7 +21,8 @@ fn double(block: &[u8; 16]) -> [u8; 16] {
 struct Masks {
     star: [u8; 16],
     dollar: [u8; 16],
-    l: Vec<[u8; 16]>,
+    l: [[u8; 16]; 64],
+    l_len: usize,
 }
 
 impl Masks {
@@ -28,15 +30,18 @@ impl Masks {
         let mut star = [0u8; 16];
         cipher.encrypt(&mut star);
         let dollar = double(&star);
-        Masks { star, dollar, l: vec![double(&dollar)] }
+        let mut l = [[0u8; 16]; 64];
+        l[0] = double(&dollar);
+        Masks { star, dollar, l, l_len: 1 }
     }
 
     /// L_{ntz(i)} for the 1-based block number `i`.
+    #[inline]
     fn for_block(&mut self, i: usize) -> [u8; 16] {
         let n = i.trailing_zeros() as usize;
-        while self.l.len() <= n {
-            let next = double(self.l.last().expect("L_0 exists"));
-            self.l.push(next);
+        while self.l_len <= n {
+            self.l[self.l_len] = double(&self.l[self.l_len - 1]);
+            self.l_len += 1;
         }
         self.l[n]
     }
@@ -46,12 +51,36 @@ impl Masks {
 fn hash(cipher: &Aes, masks: &mut Masks, aad: &[u8]) -> [u8; 16] {
     let (mut sum, mut offset) = ([0u8; 16], [0u8; 16]);
     let mut blocks = aad.chunks_exact(16);
-    for (i, chunk) in blocks.by_ref().enumerate() {
-        xor16(&mut offset, &masks.for_block(i + 1));
-        let mut b: [u8; 16] = chunk.try_into().expect("16-byte chunk");
-        xor16(&mut b, &offset);
-        cipher.encrypt(&mut b);
-        xor16(&mut sum, &b);
+    let mut buf = [aes::Block::default(); 8];
+    let mut idx = 0usize;
+    while blocks.len() >= 8 {
+        for b in &mut buf {
+            idx += 1;
+            xor16(&mut offset, &masks.for_block(idx));
+            let chunk: &[u8; 16] = blocks.next().expect("8 blocks").try_into().expect("16-byte chunk");
+            let mut blk = *chunk;
+            xor16(&mut blk, &offset);
+            b.copy_from_slice(&blk);
+        }
+        cipher.encrypt_blocks(&mut buf);
+        for b in &buf {
+            xor16(&mut sum, b.as_ref());
+        }
+    }
+    let rem_blocks = blocks.len();
+    if rem_blocks > 0 {
+        for b in &mut buf[..rem_blocks] {
+            idx += 1;
+            xor16(&mut offset, &masks.for_block(idx));
+            let chunk: &[u8; 16] = blocks.next().expect("rem block").try_into().expect("16-byte chunk");
+            let mut blk = *chunk;
+            xor16(&mut blk, &offset);
+            b.copy_from_slice(&blk);
+        }
+        cipher.encrypt_blocks(&mut buf[..rem_blocks]);
+        for b in &buf[..rem_blocks] {
+            xor16(&mut sum, b.as_ref());
+        }
     }
     let rest = blocks.remainder();
     if !rest.is_empty() {
@@ -114,19 +143,63 @@ pub(super) fn ocb(
     let mut out = Vec::with_capacity(data.len());
     let mut checksum = [0u8; 16];
     let mut blocks = body.chunks_exact(16);
-    for (i, chunk) in blocks.by_ref().enumerate() {
-        xor16(&mut offset, &masks.for_block(i + 1));
-        let mut b: [u8; 16] = chunk.try_into().expect("16-byte chunk");
-        let plain_in = b;
-        xor16(&mut b, &offset);
-        if encrypt {
-            cipher.encrypt(&mut b);
-        } else {
-            cipher.decrypt(&mut b);
+    let mut buf = [aes::Block::default(); 8];
+    let mut offsets = [[0u8; 16]; 8];
+    let mut idx = 0usize;
+    while blocks.len() >= 8 {
+        for i in 0..8 {
+            idx += 1;
+            xor16(&mut offset, &masks.for_block(idx));
+            offsets[i] = offset;
+            let chunk: &[u8; 16] = blocks.next().expect("8 blocks").try_into().expect("16-byte chunk");
+            let mut blk = *chunk;
+            if encrypt {
+                xor16(&mut checksum, &blk);
+            }
+            xor16(&mut blk, &offset);
+            buf[i].copy_from_slice(&blk);
         }
-        xor16(&mut b, &offset);
-        xor16(&mut checksum, if encrypt { &plain_in } else { &b });
-        out.extend_from_slice(&b);
+        if encrypt {
+            cipher.encrypt_blocks(&mut buf);
+        } else {
+            cipher.decrypt_blocks(&mut buf);
+        }
+        for i in 0..8 {
+            let mut b: [u8; 16] = buf[i].into();
+            xor16(&mut b, &offsets[i]);
+            if !encrypt {
+                xor16(&mut checksum, &b);
+            }
+            out.extend_from_slice(&b);
+        }
+    }
+    let rem_blocks = blocks.len();
+    if rem_blocks > 0 {
+        for i in 0..rem_blocks {
+            idx += 1;
+            xor16(&mut offset, &masks.for_block(idx));
+            offsets[i] = offset;
+            let chunk: &[u8; 16] = blocks.next().expect("rem block").try_into().expect("16-byte chunk");
+            let mut blk = *chunk;
+            if encrypt {
+                xor16(&mut checksum, &blk);
+            }
+            xor16(&mut blk, &offset);
+            buf[i].copy_from_slice(&blk);
+        }
+        if encrypt {
+            cipher.encrypt_blocks(&mut buf[..rem_blocks]);
+        } else {
+            cipher.decrypt_blocks(&mut buf[..rem_blocks]);
+        }
+        for i in 0..rem_blocks {
+            let mut b: [u8; 16] = buf[i].into();
+            xor16(&mut b, &offsets[i]);
+            if !encrypt {
+                xor16(&mut checksum, &b);
+            }
+            out.extend_from_slice(&b);
+        }
     }
     let rest = blocks.remainder();
     if !rest.is_empty() {

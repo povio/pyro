@@ -117,47 +117,62 @@ const fn pow_mod(mut base: u64, mut exp: u32) -> i32 {
     acc as i32
 }
 
-const fn compute_zetas() -> [i32; N] {
+const Q_INV: i32 = 58_728_449; // Q^-1 mod 2^32
+const R2_MOD_Q: i32 = 2_365_951; // 2^64 mod Q
+
+const fn compute_zetas_mont() -> [i32; N] {
     let mut out = [0i32; N];
     let mut i = 0usize;
     while i < N {
         let br = (i as u8).reverse_bits() as u32;
-        out[i] = pow_mod(1753, br);
+        let z = pow_mod(1753, br) as i64;
+        out[i] = ((z << 32) % Q_I64) as i32;
         i += 1;
     }
     out
 }
 
-const ZETAS: [i32; N] = compute_zetas();
+const ZETAS_MONT: [i32; N] = compute_zetas_mont();
+const INV_N_MONT: i32 = ((INV_N << 32) % Q_I64) as i32;
 
-#[inline]
+#[inline(always)]
+fn mont_reduce(a: i64) -> i32 {
+    let t = (a as i32).wrapping_mul(Q_INV);
+    let r = ((a - (t as i64) * Q_I64) >> 32) as i32;
+    if r < 0 { r + Q } else { r }
+}
+
+#[inline(always)]
 fn add_mod(a: i32, b: i32) -> i32 {
     let s = a + b;
     if s >= Q { s - Q } else { s }
 }
 
-#[inline]
+#[inline(always)]
 fn sub_mod(a: i32, b: i32) -> i32 {
     let d = a - b;
     if d < 0 { d + Q } else { d }
 }
 
-#[inline]
+#[inline(always)]
+fn mul_mod_mont(a: i32, b_mont: i32) -> i32 {
+    mont_reduce((a as i64) * (b_mont as i64))
+}
+
+#[inline(always)]
 fn mul_mod(a: i32, b: i32) -> i32 {
-    (((a as i64) * (b as i64)) % Q_I64) as i32
+    let ab_r = mont_reduce((a as i64) * (b as i64));
+    mont_reduce((ab_r as i64) * (R2_MOD_Q as i64))
 }
 
-#[inline]
+#[inline(always)]
 fn reduce_q(a: i32) -> i32 {
-    a.rem_euclid(Q)
-}
-
-/// Centered remainder `r mod+- alpha` in `(-alpha/2, alpha/2]`.
-#[inline]
-fn mod_pm(r: i32, alpha: i32) -> i32 {
-    let mut v = r.rem_euclid(alpha);
-    if v > alpha / 2 {
-        v -= alpha;
+    let mut v = a;
+    if v < 0 {
+        v += Q;
+    }
+    if v >= Q {
+        v -= Q;
     }
     v
 }
@@ -171,9 +186,9 @@ fn ntt(f: &Poly) -> Poly {
         let mut start = 0usize;
         while start < N {
             m += 1;
-            let z = ZETAS[m];
+            let z = ZETAS_MONT[m];
             for j in start..start + len {
-                let t = mul_mod(z, w[j + len]);
+                let t = mul_mod_mont(w[j + len], z);
                 w[j + len] = sub_mod(w[j], t);
                 w[j] = add_mod(w[j], t);
             }
@@ -193,18 +208,18 @@ fn inv_ntt(f: &Poly) -> Poly {
         let mut start = 0usize;
         while start < N {
             m -= 1;
-            let z = Q - ZETAS[m];
+            let z = Q - ZETAS_MONT[m];
             for j in start..start + len {
                 let t = w[j];
                 w[j] = add_mod(t, w[j + len]);
-                w[j + len] = mul_mod(z, sub_mod(t, w[j + len]));
+                w[j + len] = mul_mod_mont(sub_mod(t, w[j + len]), z);
             }
             start += 2 * len;
         }
         len <<= 1;
     }
     for c in &mut w {
-        *c = (((*c as i64) * INV_N) % Q_I64) as i32;
+        *c = mul_mod_mont(*c, INV_N_MONT);
     }
     w
 }
@@ -241,16 +256,26 @@ fn poly_sub_mod(a: &Poly, b: &Poly) -> Poly {
     out
 }
 
+fn mat_vec_mul_ntt_into(a_hat: &[Vec<Poly>], v_hat: &[Poly], out: &mut [Poly]) {
+    for (r, row) in a_hat.iter().enumerate() {
+        let mut acc = [0i64; N];
+        for (s, a_rs) in row.iter().enumerate() {
+            let v = &v_hat[s];
+            for i in 0..N {
+                acc[i] += (a_rs[i] as i64) * (v[i] as i64);
+            }
+        }
+        let dst = &mut out[r];
+        for i in 0..N {
+            let reduced = mont_reduce(acc[i]);
+            dst[i] = mont_reduce((reduced as i64) * (R2_MOD_Q as i64));
+        }
+    }
+}
+
 fn mat_vec_mul_ntt(a_hat: &[Vec<Poly>], v_hat: &[Poly]) -> Vec<Poly> {
     let mut out = vec![[0i32; N]; a_hat.len()];
-    for (r, row) in a_hat.iter().enumerate() {
-        let mut acc = [0i32; N];
-        for (s, a_rs) in row.iter().enumerate() {
-            let prod = poly_mul_ntt(a_rs, &v_hat[s]);
-            acc = poly_add_mod(&acc, &prod);
-        }
-        out[r] = acc;
-    }
+    mat_vec_mul_ntt_into(a_hat, v_hat, &mut out);
     out
 }
 
@@ -269,20 +294,32 @@ fn inf_norm(polys: &[Poly]) -> i32 {
 
 // ----- Rounding & hints (FIPS 204 Algorithms 35-40) ------------------------
 
+#[inline(always)]
 fn power2round(r: i32) -> (i32, i32) {
     let r = reduce_q(r);
-    let r0 = mod_pm(r, 1 << D);
-    ((r - r0) >> D, r0)
+    let r1 = (r + (1 << (D - 1)) - 1) >> D;
+    (r1, r - (r1 << D))
 }
 
+#[inline(always)]
 fn decompose(r: i32, gamma2: i32) -> (i32, i32) {
     let r = reduce_q(r);
-    let r0 = mod_pm(r, 2 * gamma2);
-    if r - r0 == Q - 1 {
-        (0, r0 - 1)
+    let mut r1 = (r + 127) >> 7;
+    if gamma2 == (Q - 1) / 32 {
+        r1 = (r1 * 1025 + (1 << 21)) >> 22;
+        r1 &= 15;
     } else {
-        ((r - r0) / (2 * gamma2), r0)
+        r1 = (r1 * 11275 + (1 << 23)) >> 24;
+        r1 ^= ((43 - r1) >> 31) & r1;
     }
+    let mut r0 = r - r1 * 2 * gamma2;
+    r0 -= (((Q - 1) / 2 - r0) >> 31) & Q;
+    (r1, r0)
+}
+
+#[inline(always)]
+fn mod_pm_q(r: i32) -> i32 {
+    if r > Q / 2 { r - Q } else { r }
 }
 
 fn high_bits(r: i32, gamma2: i32) -> i32 {
@@ -299,15 +336,20 @@ fn make_hint(z: i32, r: i32, gamma2: i32) -> bool {
     r1 != v1
 }
 
+#[inline(always)]
 fn use_hint(h: bool, r: i32, gamma2: i32) -> i32 {
-    let m = (Q - 1) / (2 * gamma2);
     let (r1, r0) = decompose(r, gamma2);
-    if h && r0 > 0 {
-        (r1 + 1) % m
-    } else if h && r0 <= 0 {
-        (r1 - 1).rem_euclid(m)
+    if !h {
+        return r1;
+    }
+    if gamma2 == (Q - 1) / 32 {
+        if r0 > 0 { (r1 + 1) & 15 } else { (r1 - 1) & 15 }
+    } else if r0 > 0 {
+        if r1 == 43 { 0 } else { r1 + 1 }
+    } else if r1 == 0 {
+        43
     } else {
-        r1
+        r1 - 1
     }
 }
 
@@ -351,6 +393,7 @@ fn sample_in_ball(rho: &[u8], tau: usize) -> Poly {
 /// Algorithm 30 & 32: ExpandA(rho).
 fn expand_a(rho: &[u8; 32], k: usize, l: usize) -> Vec<Vec<Poly>> {
     let mut a = vec![vec![[0i32; N]; l]; k];
+    let mut buf = [0u8; 168];
     for r in 0..k {
         for s in 0..l {
             let mut sponge = keccak::Sponge::shake128();
@@ -358,13 +401,17 @@ fn expand_a(rho: &[u8; 32], k: usize, l: usize) -> Vec<Vec<Poly>> {
             sponge.absorb(&[s as u8, r as u8]);
             sponge.finish_shake();
             let mut j = 0usize;
-            let mut buf = [0u8; 3];
             while j < N {
                 sponge.squeeze(&mut buf);
-                let z = (buf[0] as u32) | ((buf[1] as u32) << 8) | (((buf[2] & 0x7f) as u32) << 16);
-                if z < Q as u32 {
-                    a[r][s][j] = z as i32;
-                    j += 1;
+                for chunk in buf.chunks_exact(3) {
+                    let z = (chunk[0] as u32) | ((chunk[1] as u32) << 8) | (((chunk[2] & 0x7f) as u32) << 16);
+                    if z < Q as u32 {
+                        a[r][s][j] = z as i32;
+                        j += 1;
+                        if j == N {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -372,6 +419,7 @@ fn expand_a(rho: &[u8; 32], k: usize, l: usize) -> Vec<Vec<Poly>> {
     a
 }
 
+#[inline(always)]
 fn coef_from_half_byte(b: u8, eta: i32) -> Option<i32> {
     if eta == 2 {
         (b < 15).then(|| 2 - (b % 5) as i32)
@@ -388,17 +436,23 @@ fn rej_bounded_poly(rho_prime: &[u8; 64], counter: u16, eta: i32) -> Poly {
     sponge.finish_shake();
     let mut out = [0i32; N];
     let mut j = 0usize;
-    let mut byte = [0u8; 1];
+    let mut buf = [0u8; 136];
     while j < N {
-        sponge.squeeze(&mut byte);
-        if let Some(z0) = coef_from_half_byte(byte[0] & 0x0f, eta) {
-            out[j] = z0;
-            j += 1;
-        }
-        if j < N {
-            if let Some(z1) = coef_from_half_byte(byte[0] >> 4, eta) {
+        sponge.squeeze(&mut buf);
+        for &byte in &buf {
+            if let Some(z0) = coef_from_half_byte(byte & 0x0f, eta) {
+                out[j] = z0;
+                j += 1;
+                if j == N {
+                    break;
+                }
+            }
+            if let Some(z1) = coef_from_half_byte(byte >> 4, eta) {
                 out[j] = z1;
                 j += 1;
+                if j == N {
+                    break;
+                }
             }
         }
     }
@@ -412,16 +466,18 @@ fn expand_s(rho_prime: &[u8; 64], p: &Params) -> (Vec<Poly>, Vec<Poly>) {
     (s1, s2)
 }
 
-/// Algorithm 34: ExpandMask(rho'', mu).
-fn expand_mask(rho_pp: &[u8; 64], mu: u16, p: &Params) -> Vec<Poly> {
+/// Algorithm 34: ExpandMask(rho'', mu) into preallocated `out`.
+fn expand_mask_into(rho_pp: &[u8; 64], mu: u16, p: &Params, out: &mut [Poly]) {
     let byte_len = 32 * p.gamma1_bits;
-    (0..p.l)
-        .map(|r| {
-            let ctr = mu.wrapping_add(r as u16).to_le_bytes();
-            let v = shake256_parts(&[rho_pp, &ctr], byte_len);
-            bit_unpack(&v, p.gamma1, p.gamma1_bits)
-        })
-        .collect()
+    let mut v = [0u8; 640];
+    for (r, slot) in out.iter_mut().enumerate() {
+        let mut s = keccak::Sponge::shake256();
+        s.absorb(rho_pp);
+        s.absorb(&mu.wrapping_add(r as u16).to_le_bytes());
+        s.finish_shake();
+        s.squeeze(&mut v[..byte_len]);
+        *slot = bit_unpack(&v[..byte_len], p.gamma1, p.gamma1_bits);
+    }
 }
 
 // ----- Bit packing & encoding (FIPS 204 Algorithms 16-28) ------------------
@@ -589,13 +645,19 @@ fn sk_encode(
     out
 }
 
-/// Algorithm 28: w1Encode(w1).
-fn w1_encode(w1: &[Poly], gamma2: i32) -> Vec<u8> {
+/// Algorithm 28: w1Encode(w1) into `out`.
+fn w1_encode_into(w1: &[Poly], gamma2: i32, out: &mut Vec<u8>) {
     let bits = if gamma2 == (Q - 1) / 88 { 6 } else { 4 };
-    let mut out = Vec::with_capacity(32 * bits * w1.len());
+    out.clear();
+    out.reserve(32 * bits * w1.len());
     for poly in w1 {
-        simple_bit_pack(poly, bits, &mut out);
+        simple_bit_pack(poly, bits, out);
     }
+}
+
+fn w1_encode(w1: &[Poly], gamma2: i32) -> Vec<u8> {
+    let mut out = Vec::new();
+    w1_encode_into(w1, gamma2, &mut out);
     out
 }
 
@@ -629,10 +691,11 @@ fn sig_decode<'a>(sigma: &'a [u8], p: &Params) -> Option<(&'a [u8], Vec<Poly>, V
 
 // ----- Core ML-DSA operations (FIPS 204 Algorithms 1-3, 6-8) ---------------
 
-struct ExpandedKey {
+pub(super) struct ExpandedKey {
     rho: [u8; 32],
     k_seed: [u8; 32],
     tr: [u8; 64],
+    a_hat: Vec<Vec<Poly>>,
     s1: Vec<Poly>,
     s2: Vec<Poly>,
     t0: Vec<Poly>,
@@ -673,12 +736,12 @@ fn expand_seed(p: &Params, seed: &[u8]) -> JsResult<ExpandedKey> {
     let tr_vec = shake256_parts(&[&pk], 64);
     let mut tr = [0u8; 64];
     tr.copy_from_slice(&tr_vec);
-    Ok(ExpandedKey { rho, k_seed, tr, s1, s2, t0, pk })
+    Ok(ExpandedKey { rho, k_seed, tr, a_hat, s1, s2, t0, pk })
 }
 
 /// Algorithm 7: ML-DSA.Sign_internal(sk, M', rnd).
 fn sign_internal(p: &Params, key: &ExpandedKey, m_prime: &[u8], rnd: &[u8; 32]) -> Vec<u8> {
-    let a_hat = expand_a(&key.rho, p.k, p.l);
+    let a_hat = &key.a_hat;
     let s1_hat: Vec<Poly> = key.s1.iter().map(|poly| ntt(&poly_from_signed(poly))).collect();
     let s2_hat: Vec<Poly> = key.s2.iter().map(|poly| ntt(&poly_from_signed(poly))).collect();
     let t0_hat: Vec<Poly> = key.t0.iter().map(|poly| ntt(&poly_from_signed(poly))).collect();
@@ -688,39 +751,55 @@ fn sign_internal(p: &Params, key: &ExpandedKey, m_prime: &[u8], rnd: &[u8; 32]) 
     let mut rho_pp = Zeroizing::new([0u8; 64]);
     rho_pp.copy_from_slice(&rho_pp_vec);
 
+    let mut y = vec![[0i32; N]; p.l];
+    let mut y_hat = vec![[0i32; N]; p.l];
+    let mut w_hat = vec![[0i32; N]; p.k];
+    let mut w = vec![[0i32; N]; p.k];
+    let mut w1 = vec![[0i32; N]; p.k];
+    let mut w1_bytes = Vec::with_capacity(32 * 6 * p.k);
+    let mut c_tilde = [0u8; 64];
+    let mut z = vec![[0i32; N]; p.l];
+    let mut w_minus_cs2 = vec![[0i32; N]; p.k];
+    let mut r0 = vec![[0i32; N]; p.k];
+    let mut ct0 = vec![[0i32; N]; p.k];
+    let mut h = vec![[false; N]; p.k];
+
     let mut kappa = 0u16;
     loop {
-        let y = expand_mask(&rho_pp, kappa, p);
+        expand_mask_into(&rho_pp, kappa, p, &mut y);
         kappa = kappa.wrapping_add(p.l as u16);
 
-        let y_hat: Vec<Poly> = y.iter().map(|poly| ntt(&poly_from_signed(poly))).collect();
-        let w_hat = mat_vec_mul_ntt(&a_hat, &y_hat);
-        let w: Vec<Poly> = w_hat.iter().map(inv_ntt).collect();
-
-        let mut w1 = vec![[0i32; N]; p.k];
+        for r in 0..p.l {
+            y_hat[r] = ntt(&poly_from_signed(&y[r]));
+        }
+        mat_vec_mul_ntt_into(a_hat, &y_hat, &mut w_hat);
         for r in 0..p.k {
+            w[r] = inv_ntt(&w_hat[r]);
             for i in 0..N {
                 w1[r][i] = high_bits(w[r][i], p.gamma2);
             }
         }
-        let w1_bytes = w1_encode(&w1, p.gamma2);
-        let c_tilde = shake256_parts(&[&mu, &w1_bytes], p.c_tilde_len);
-        let c = sample_in_ball(&c_tilde, p.tau);
+        w1_encode_into(&w1, p.gamma2, &mut w1_bytes);
+        {
+            let mut s = keccak::Sponge::shake256();
+            s.absorb(&mu);
+            s.absorb(&w1_bytes);
+            s.finish_shake();
+            s.squeeze(&mut c_tilde[..p.c_tilde_len]);
+        }
+        let c = sample_in_ball(&c_tilde[..p.c_tilde_len], p.tau);
         let c_hat = ntt(&poly_from_signed(&c));
 
-        let mut z = vec![[0i32; N]; p.l];
         for r in 0..p.l {
             let cs1 = inv_ntt(&poly_mul_ntt(&c_hat, &s1_hat[r]));
             for i in 0..N {
-                z[r][i] = y[r][i] + mod_pm(cs1[i], Q);
+                z[r][i] = y[r][i] + mod_pm_q(cs1[i]);
             }
         }
         if inf_norm(&z) >= p.gamma1 - p.beta {
             continue;
         }
 
-        let mut w_minus_cs2 = vec![[0i32; N]; p.k];
-        let mut r0 = vec![[0i32; N]; p.k];
         for r in 0..p.k {
             let cs2 = inv_ntt(&poly_mul_ntt(&c_hat, &s2_hat[r]));
             w_minus_cs2[r] = poly_sub_mod(&w[r], &cs2);
@@ -732,18 +811,17 @@ fn sign_internal(p: &Params, key: &ExpandedKey, m_prime: &[u8], rnd: &[u8; 32]) 
             continue;
         }
 
-        let mut ct0 = vec![[0i32; N]; p.k];
         for r in 0..p.k {
             let raw = inv_ntt(&poly_mul_ntt(&c_hat, &t0_hat[r]));
             for i in 0..N {
-                ct0[r][i] = mod_pm(raw[i], Q);
+                ct0[r][i] = mod_pm_q(raw[i]);
             }
         }
         if inf_norm(&ct0) >= p.gamma2 {
             continue;
         }
 
-        let mut h = vec![[false; N]; p.k];
+        h.fill([false; N]);
         let mut weight = 0usize;
         for r in 0..p.k {
             for i in 0..N {
@@ -758,7 +836,7 @@ fn sign_internal(p: &Params, key: &ExpandedKey, m_prime: &[u8], rnd: &[u8; 32]) 
             continue;
         }
 
-        return sig_encode(&c_tilde, &z, &h, p);
+        return sig_encode(&c_tilde[..p.c_tilde_len], &z, &h, p);
     }
 }
 
@@ -836,6 +914,18 @@ pub(super) fn check_public(name: &str, public: &[u8]) -> JsResult<()> {
         return Err(data_error("Invalid ML-DSA public key length"));
     }
     Ok(())
+}
+
+pub(super) fn expand_key(name: &str, seed: &[u8]) -> JsResult<ExpandedKey> {
+    expand_seed(params(name)?, seed)
+}
+
+pub(super) fn sign_expanded(name: &str, key: &ExpandedKey, message: &[u8], context: &[u8]) -> JsResult<Vec<u8>> {
+    let p = params(name)?;
+    let m_prime = build_m_prime(message, context)?;
+    let mut rnd = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *rnd).map_err(|e| operation_error(e.to_string()))?;
+    Ok(sign_internal(p, key, &m_prime, &rnd))
 }
 
 /// Algorithm 2: ML-DSA.Sign(sk, M, ctx) with hedged randomness.

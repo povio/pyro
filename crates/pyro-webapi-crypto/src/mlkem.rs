@@ -20,6 +20,7 @@ struct Set {
     arc: u8,
     /// Encapsulation key, ciphertext and (legacy) expanded decapsulation key byte lengths.
     public: usize,
+    #[allow(dead_code)]
     ciphertext: usize,
     expanded: usize,
 }
@@ -111,9 +112,44 @@ pub(super) fn encapsulate_with(name: &str, public: &[u8], m: &[u8; 32]) -> JsRes
     })
 }
 
+pub(super) enum CachedDecapsKey {
+    K512(Box<DecapsulationKey<ml_kem::MlKem512>>),
+    K768(Box<DecapsulationKey<ml_kem::MlKem768>>),
+    K1024(Box<DecapsulationKey<ml_kem::MlKem1024>>),
+}
+
+pub(super) fn expand_decaps(name: &str, seed: &[u8]) -> JsResult<CachedDecapsKey> {
+    let s = seed_of(seed)?;
+    Ok(match name {
+        "ML-KEM-512" => CachedDecapsKey::K512(Box::new(DecapsulationKey::from_seed(s))),
+        "ML-KEM-768" => CachedDecapsKey::K768(Box::new(DecapsulationKey::from_seed(s))),
+        "ML-KEM-1024" => CachedDecapsKey::K1024(Box::new(DecapsulationKey::from_seed(s))),
+        other => return Err(JsError::dom("NotSupportedError", format!("Unsupported algorithm '{other}'"))),
+    })
+}
+
+pub(super) fn decapsulate_cached(key: &CachedDecapsKey, ciphertext: &[u8]) -> JsResult<Zeroizing<Vec<u8>>> {
+    let err = || operation_error("Invalid ML-KEM ciphertext length");
+    Ok(match key {
+        CachedDecapsKey::K512(k) => {
+            let ct = ml_kem::Ciphertext::<ml_kem::MlKem512>::try_from(ciphertext).map_err(|_| err())?;
+            Zeroizing::new(k.decapsulate(&ct).to_vec())
+        }
+        CachedDecapsKey::K768(k) => {
+            let ct = ml_kem::Ciphertext::<ml_kem::MlKem768>::try_from(ciphertext).map_err(|_| err())?;
+            Zeroizing::new(k.decapsulate(&ct).to_vec())
+        }
+        CachedDecapsKey::K1024(k) => {
+            let ct = ml_kem::Ciphertext::<ml_kem::MlKem1024>::try_from(ciphertext).map_err(|_| err())?;
+            Zeroizing::new(k.decapsulate(&ct).to_vec())
+        }
+    })
+}
+
 /// ML-KEM.Decaps (FIPS 203 7.3) of the key with this seed: a ciphertext of the wrong length is an
 /// OperationError (the decapsulation input check); a wrong-but-well-formed one decapsulates to the
 /// implicit-rejection key, as the algorithm defines.
+#[cfg(test)]
 pub(super) fn decapsulate(name: &str, seed: &[u8], ciphertext: &[u8]) -> JsResult<Zeroizing<Vec<u8>>> {
     if ciphertext.len() != params(name)?.ciphertext {
         return Err(operation_error("Invalid ML-KEM ciphertext length"));
