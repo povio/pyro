@@ -1,17 +1,26 @@
 import { spawn } from 'node:child_process';
+import { readFileSync, existsSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import React from 'react';
-import { Document as RDocument, Page as RPage, Text as RText, View as RView, StyleSheet, renderToBuffer } from '@react-pdf/renderer';
+import { Document as RDocument, Font as RFont, Page as RPage, Text as RText, View as RView, StyleSheet, renderToBuffer } from '@react-pdf/renderer';
+import fontkit from 'fontkit';
 import { jsPDF } from 'jspdf';
-import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import { PDFDocument, rgb } from 'pdf-lib';
 import PDFKitDocument from 'pdfkit';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PYRO_BIN = path.resolve(__dirname, '../../target/release/pyro');
+const PYRO_BIN = process.argv.includes('--pyro-bin')
+  ? path.resolve(process.argv[process.argv.indexOf('--pyro-bin') + 1])
+  : existsSync(path.resolve(__dirname, '../../target/release/pyro'))
+    ? path.resolve(__dirname, '../../target/release/pyro')
+    : path.resolve(__dirname, '../../target/test-fast/pyro');
 const CHROME_SERVE = path.resolve(__dirname, '../playwright-suite/chrome-serve');
+const FONT_PATH = path.resolve(__dirname, '../screenshot/fixtures/fonts/Lato-Regular.ttf');
+const FONT_BYTES = readFileSync(FONT_PATH);
+const FONT_B64 = FONT_BYTES.toString('base64');
 const OUT_PATH = process.argv.includes('--out')
   ? path.resolve(process.argv[process.argv.indexOf('--out') + 1])
   : null;
@@ -33,7 +42,8 @@ const INVOICE_HTML = `<!doctype html>
 <meta charset="utf-8" />
 <style>
   @page { size: A4; margin: 16mm; }
-  body { font-family: Helvetica, Arial, sans-serif; font-size: 11px; color: #111827; margin: 0; }
+  @font-face { font-family: 'Lato'; src: url(data:font/ttf;base64,${FONT_B64}) format('truetype'); font-weight: 400; font-style: normal; }
+  body { font-family: 'Lato', sans-serif; font-size: 11px; color: #111827; margin: 0; }
   .head { display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #dc1f26; padding-bottom: 10px; margin-bottom: 14px; }
   h1 { margin: 0; font-size: 20px; }
   .meta { text-align: right; color: #4b5563; }
@@ -195,6 +205,7 @@ function runPdfKit() {
     const chunks = [];
     doc.on('data', (c) => chunks.push(c));
     doc.on('end', () => resolve(Buffer.concat(chunks)));
+    doc.font(FONT_BYTES);
     doc.fontSize(16).text('INVOICE #INV-2026-1042');
     doc.fontSize(9).text('Povio Logistics GmbH · Vienna, AT | Date: 2026-12-07');
     doc.moveDown();
@@ -206,12 +217,14 @@ function runPdfKit() {
   });
 }
 
+RFont.register({ family: 'Lato', src: FONT_PATH });
+
 const rStyles = StyleSheet.create({
-  page: { padding: 45, fontSize: 9, fontFamily: 'Helvetica' },
+  page: { padding: 45, fontSize: 9, fontFamily: 'Lato' },
   h1: { fontSize: 16, marginBottom: 4 },
   sub: { color: '#4b5563', marginBottom: 12 },
   row: { flexDirection: 'row', justifyContent: 'space-between', borderBottomWidth: 0.5, borderBottomColor: '#e5e7eb', paddingVertical: 3 },
-  total: { marginTop: 12, textAlign: 'right', fontSize: 12, fontWeight: 'bold' },
+  total: { marginTop: 12, textAlign: 'right', fontSize: 12 },
 });
 
 function runReactPdf() {
@@ -239,6 +252,9 @@ function runReactPdf() {
 
 function runJsPdf() {
   const doc = new jsPDF({ unit: 'pt', format: 'a4' });
+  doc.addFileToVFS('Lato-Regular.ttf', FONT_B64);
+  doc.addFont('Lato-Regular.ttf', 'Lato', 'normal');
+  doc.setFont('Lato', 'normal');
   doc.setFontSize(16);
   doc.text('INVOICE #INV-2026-1042', 45, 50);
   doc.setFontSize(9);
@@ -255,8 +271,9 @@ function runJsPdf() {
 
 async function runPdfLib() {
   const doc = await PDFDocument.create();
+  doc.registerFontkit(fontkit);
   const page = doc.addPage([595.28, 841.89]);
-  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const font = await doc.embedFont(FONT_BYTES, { subset: true });
   page.drawText('INVOICE #INV-2026-1042', { x: 45, y: 790, size: 16, font, color: rgb(0.07, 0.09, 0.15) });
   page.drawText('Povio Logistics GmbH · Vienna, AT | Date: 2026-12-07', { x: 45, y: 772, size: 9, font });
   let y = 746;

@@ -12351,12 +12351,9 @@ mod svg_subdoc_tests {
             m.append_children(root_id, &[html]);
             obj
         };
-        doc.get_node_mut(obj_id)
-            .unwrap()
-            .element_data_mut()
-            .unwrap()
-            .set_sub_document(Box::new(sub));
+        doc.set_sub_document(obj_id, Box::new(sub));
         doc.resolve(0.0);
+        doc.ensure_inline_svgs();
 
         let widgets = CustomWidgetSceneMap::default();
         let painter = BlitzDomPainter::new(&doc, 1.0, 200, 200, 0.0, 0.0, &widgets);

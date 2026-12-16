@@ -14,7 +14,9 @@ This page summarizes the repository's own records (`docs/PARITY.md`, `docs/COMPA
 
 ## Web platform tests {#wpt}
 
-A pinned subset of [web-platform-tests](https://github.com/web-platform-tests/wpt) runs on every pull request in CI (`.github/workflows/wpt.yml`, scripts in `bench/wpt`). The gate fails a pull request that loses a passing subtest or breaks a page that completed. The numbers below come from the committed baseline (`bench/wpt/baseline.json`, WPT revision `a421f2fe`, last updated 2026-11-10). They count the pages the baseline records (pages that pass at least one subtest or complete), tested on the fork build (patched JavaScriptCore).
+Pyro runs all 7 automatable suites of [web-platform-tests](https://github.com/web-platform-tests/wpt) in CI (`.github/workflows/wpt.yml`, scripts in `bench/wpt`): `testharness` (including classic/module workers, AudioWorklet, and ShadowRealm variants), `reftest` (including `<meta name=device-pixel-ratio>`), `print-reftest`, `crashtest`, `wdspec`, `aamtest`, and `test262` — excluding only human-only `manual` and `visual` tests. Live results across every WPT directory and suite, compared against Chrome, are published on the [WPT status dashboard](/status/wpt.html).
+
+For historical reference, the table below records the initial 10-directory PR gate snapshot from `bench/wpt/baseline.json` (WPT revision `a421f2fe`, `2026-11-10`, patched JavaScriptCore) before the remaining suites were added:
 
 | WPT directory | Pages | Subtests passing |
 | --- | --- | --- |

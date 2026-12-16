@@ -5,12 +5,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { discoverCrashtests } from './crashtest.mjs';
-import { discover, discoverReftests, serverFor } from './lib.mjs';
+import { discover, discoverReftests, isWorkerVariant, serverFor } from './lib.mjs';
 
-test('reftests and crashtests gate under wptserve with testdriver; testharness pages under serve.mjs', () => {
+test('reftests, crashtests, print-reftests, aamtest and wdspec gate under wptserve with testdriver; testharness and test262 under serve.mjs', () => {
   expect(serverFor('reftest')).toEqual({ server: 'wptserve', testdriver: true });
   expect(serverFor('crashtest')).toEqual({ server: 'wptserve', testdriver: true });
+  expect(serverFor('print-reftest')).toEqual({ server: 'wptserve', testdriver: true });
+  expect(serverFor('aamtest')).toEqual({ server: 'wptserve', testdriver: true });
+  expect(serverFor('wdspec')).toEqual({ server: 'wptserve', testdriver: true });
   expect(serverFor('testharness')).toEqual({ server: 'static', testdriver: false });
+  expect(serverFor('test262')).toEqual({ server: 'static', testdriver: false });
   expect(serverFor('testharness', 'wptserve')).toEqual({ server: 'wptserve', testdriver: false });
   expect(serverFor('testharness', 'wptserve', true)).toEqual({ server: 'wptserve', testdriver: true });
   // --server static: serve.mjs, so no testdriver (run.mjs refuses --testdriver without wptserve).
@@ -29,12 +33,56 @@ test('testharness discovery reads UTF-16 markup with either byte order mark', ()
   }
 });
 
-test('worker discovery expands classic globals and query variants only when requested', () => {
-  const wpt = checkout({ 'css/a.any.js': '// META: global=worker\n// META: variant=?x', 'css/b.any.js': '', 'css/c.worker.js': '' });
+test('worker discovery expands classic, module, audioworklet and shadowrealm globals, and supports !exclusions', () => {
+  const wpt = checkout({
+    'css/a.any.js': '// META: global=worker\n// META: variant=?x',
+    'css/b.any.js': '',
+    'css/c.worker.js': '',
+    'css/m.any.js': '// META: global=dedicatedworker-module,sharedworker-module,serviceworker-module,audioworklet',
+    'css/sr.any.js': '// META: global=shadowrealm-in-window',
+    'css/no-win.any.js': '// META: global=!window',
+  });
   try {
     const urls = options => discover(wpt, ['css'], options).tests.map(test => test.url).sort();
     expect(urls({ wptserve: true })).toEqual(['css/b.any.html']);
-    expect(urls({ wptserve: true, workerGlobals: true })).toEqual(['css/a.any.serviceworker.html?x', 'css/a.any.sharedworker.html?x', 'css/a.any.worker.html?x', 'css/b.any.html', 'css/b.any.worker.html', 'css/c.worker.html']);
+    expect(urls({ wptserve: true, workerGlobals: true })).toEqual([
+      'css/a.any.serviceworker.html?x',
+      'css/a.any.sharedworker.html?x',
+      'css/a.any.worker.html?x',
+      'css/b.any.html',
+      'css/b.any.worker.html',
+      'css/c.worker.html',
+      'css/m.any.audioworklet.html',
+      'css/m.any.serviceworker-module.html',
+      'css/m.any.sharedworker-module.html',
+      'css/m.any.worker-module.html',
+      'css/no-win.any.worker.html',
+      'css/sr.any.shadowrealm-in-window.html',
+    ]);
+    expect(isWorkerVariant('css/m.any.worker-module.html')).toBe(true);
+    expect(isWorkerVariant('css/m.any.audioworklet.html')).toBe(true);
+    expect(isWorkerVariant('css/sr.any.shadowrealm-in-window.html')).toBe(true);
+    expect(isWorkerVariant('css/b.any.html')).toBe(false);
+  } finally {
+    fs.rmSync(wpt, { recursive: true, force: true });
+  }
+});
+
+test('testharness discovery includes testharness pages under crashtests/ and reftest discovery handles device-pixel-ratio', () => {
+  const wpt = checkout({
+    'css/crashtests/th.html': '<script src="/resources/testharness.js"></script>',
+    'css/crashtests/plain-crash.html': '<p>crash only</p>',
+    'css/ref.html': '<p>ref',
+    'css/dpr2.html': '<meta name="device-pixel-ratio" content="2"><link rel="match" href="ref.html"><p>x',
+    'css/dpr-bad.html': '<meta name="device-pixel-ratio" content="abc"><link rel="match" href="ref.html"><p>x',
+  });
+  try {
+    expect(discover(wpt, ['css']).tests.map((t) => t.url)).toEqual(['css/crashtests/th.html']);
+    const rt = discoverReftests(wpt, ['css']);
+    expect(rt.tests.map((t) => ({ url: t.url, dpr: t.deviceScaleFactor }))).toEqual([
+      { url: 'css/dpr2.html', dpr: 2 },
+    ]);
+    expect(rt.excluded['invalid device pixel ratio']).toBe(1);
   } finally {
     fs.rmSync(wpt, { recursive: true, force: true });
   }

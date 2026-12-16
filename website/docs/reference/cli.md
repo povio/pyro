@@ -18,6 +18,7 @@ bun add -d @povio/pyro
 | [`fetch`](#fetch) | Loads a URL (scripts run) and prints the DOM after `load` | native binary |
 | [`mcp`](#pyro-mcp) | MCP server that gives an AI agent a browser | Node.js or Bun |
 | [`profile`](#profile) | Stored identities (`login`/`show` in TS; `load`/`save` in native session daemon) | Node.js/Bun + native |
+| [`video`](#video) | Render narrated, captioned FHD/4K walkthrough MP4s from a JSON script | Node.js or Bun |
 | [`run`](#run) | Playwright-style test runner (`playwright test` replacement) | Bun |
 | [`e2e`](#e2e) | One-process runner for `@povio/pyro/e2e` specs | Bun |
 | `help`, `--help`, `-h`, no command | Prints the usage summary: the native binary's commands, then the npm package's | native binary |
@@ -276,4 +277,17 @@ pyro e2e                                    # every spec under the cwd
 pyro e2e e2e/positions -t 'closes'          # one directory, matching names
 pyro e2e --shard 2/4 --timings e2e/timings.json --junit reports/e2e.xml
 pyro e2e --setup e2e/setup.ts --browser-arg=--static --browser-arg=http://app.test=./dist
+```
+
+## video {#video}
+
+```text
+pyro video <script.json|workdir> [options]
+```
+
+Renders a narrated, sentence-captioned walkthrough MP4 from a declarative JSON script using 6K source captures, multi-core raw `yuv420p` streaming, and local Kokoro TTS (with Edge-TTS fallback and content-hash caching). Full guide and JSON schema: [Walkthrough Videos](/video/overview).
+
+```sh
+pyro video docs/videos/checkout/script.json
+pyro video docs/videos/checkout/script.json --tts edge --workers 4
 ```

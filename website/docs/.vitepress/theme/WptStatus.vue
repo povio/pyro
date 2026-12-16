@@ -30,14 +30,18 @@ type Page = {
   tests: Test[];
   history: [string, string, Partial<Record<Kind, [number, number, number, number]>>][];
 };
-type Kind = 'testharness' | 'testharness-workers' | 'reftest' | 'crashtest';
+type Kind = 'testharness' | 'testharness-workers' | 'reftest' | 'print-reftest' | 'crashtest' | 'wdspec' | 'aamtest' | 'test262';
 const KINDS: { id: Kind; label: string }[] = [
   { id: 'testharness', label: 'Testharness' },
   // Worker variants (.any.worker.html and the like) on a tab of their own: the window pages stay comparable with
   // runs before the whole suite ran them (bench/wpt/status-export.mjs viewKind).
   { id: 'testharness-workers', label: 'Testharness in workers' },
   { id: 'reftest', label: 'Reftests' },
+  { id: 'print-reftest', label: 'Print reftests' },
   { id: 'crashtest', label: 'Crashtests' },
+  { id: 'wdspec', label: 'WebDriver (wdspec)' },
+  { id: 'aamtest', label: 'Accessibility (aamtest)' },
+  { id: 'test262', label: 'Test262' },
 ];
 
 const page = ref<Page | null>(null);
@@ -88,9 +92,18 @@ watch(kind, (k) => { if (page.value) history.replaceState(history.state, '', `#$
 
 const kinds = computed(() => KINDS.filter((k) => (page.value?.counts[k.id]?.[0] ?? 0) > 0));
 const counts = computed<Counts>(() => page.value?.counts[kind.value] ?? [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-const PASSING = { testharness: 'pages with every subtest passing', 'testharness-workers': 'worker pages with every subtest passing', reftest: 'reftests passing', crashtest: 'crashtests passing' };
-// Testharness pages, in a window or a worker, have subtests.
-const subtests = computed(() => kind.value === 'testharness' || kind.value === 'testharness-workers');
+const PASSING: Record<Kind, string> = {
+  testharness: 'pages with every subtest passing',
+  'testharness-workers': 'worker pages with every subtest passing',
+  reftest: 'reftests passing',
+  'print-reftest': 'print reftests passing',
+  crashtest: 'crashtests passing',
+  wdspec: 'wdspec files with every test passing',
+  aamtest: 'aamtest files with every test passing',
+  test262: 'test262 tests passing',
+};
+// Testharness, wdspec, and aamtest files report individual subtests.
+const subtests = computed(() => ['testharness', 'testharness-workers', 'wdspec', 'aamtest'].includes(kind.value));
 const crumbs = computed(() => {
   const parts = props.value.path ? props.value.path.split('/') : [];
   return [{ name: 'wpt', path: '' }, ...parts.map((p, i) => ({ name: p, path: parts.slice(0, i + 1).join('/') }))];
@@ -128,7 +141,13 @@ const result = (t: Test) => {
   if (t.s !== 'complete') return { text: t.s, cls: 'fail' };
   return { text: 'fail', cls: 'fail' };
 };
-const testHref = (name: string) => `https://wpt.live/${props.value.path ? props.value.path + '/' : ''}${name}`;
+const testHref = (name: string, k: Kind) => {
+  const rel = `${props.value.path ? props.value.path + '/' : ''}${name}`;
+  const rev = page.value?.wpt ?? 'master';
+  if (k === 'wdspec' || k === 'aamtest') return `https://github.com/web-platform-tests/wpt/blob/${rev}/${rel}`;
+  if (k === 'test262') return `https://github.com/web-platform-tests/wpt/blob/${rev}/${rel.replace(/\.test262(?:-module|\.strict)?\.html$/, '.js')}`;
+  return `https://wpt.live/${rel}`;
+};
 
 // ---------- history chart ----------
 const RANGES = [
@@ -317,6 +336,7 @@ watch([kind, range, dirPath], () => { hoverIdx.value = null; });
       <p class="meta">
         Main CI snapshot at commit <code>{{ page.sha.slice(0, 10) }}</code> ({{ page.date.slice(0, 10) }}) · WPT <code>{{ page.wpt.slice(0, 10) }}</code>
         <template v-if="page.chrome"> · Chrome {{ page.chrome.version }} on wpt.fyi at WPT <code>{{ page.chrome.revision.slice(0, 10) }}</code></template>
+        · Covers all 7 automatable WPT suites (testharness, reftest, print-reftest, crashtest, wdspec, aamtest, test262); only human-only manual and visual tests are excluded.
       </p>
 
       <section v-if="dirs.length">
@@ -360,7 +380,7 @@ watch([kind, range, dirPath], () => { hoverIdx.value = null; });
             <tbody>
               <tr v-for="t in shownTests" :key="t.n">
                 <td class="name">
-                  <a :href="testHref(t.n)" rel="noopener" target="_blank">{{ t.n }}</a>
+                  <a :href="testHref(t.n, t.k)" rel="noopener" target="_blank">{{ t.n }}</a>
                   <details v-if="t.f?.length">
                     <summary>{{ t.f.length }} failing subtest{{ t.f.length === 1 ? '' : 's' }}</summary>
                     <ul><li v-for="s in t.f" :key="s">{{ s }}</li></ul>

@@ -440,3 +440,80 @@ fn the_background_writer_writes_what_was_evaluated() {
     assert!(cache.flush(Duration::from_secs(1)));
     assert_eq!(cache.stats(), StoreStats { misses: 1 + SOURCES, ..Default::default() });
 }
+
+#[test]
+fn strong_lru_serves_mapped_hits_after_engine_drop_and_min_source_len_is_512() {
+    if !supported() {
+        return;
+    }
+    let dir = Dir::new("lru-reload");
+    let cache = open(&dir.0);
+    // Warm-up run: writes entries to disk.
+    assert_eq!(with_engine(&cache, run_script), SCRIPT_RESULT);
+    assert_eq!(cache.stats(), StoreStats { misses: SOURCES, written: SOURCES, ..Default::default() });
+
+    // First reload on a fresh Engine/Realm: loads from disk into the strong LRU, then drops Engine.
+    assert_eq!(with_engine(&cache, run_script), SCRIPT_RESULT);
+    assert_eq!(
+        cache.stats(),
+        StoreStats { hits: SOURCES, mapped_hits: 0, misses: SOURCES, written: SOURCES, ..Default::default() }
+    );
+
+    // Remove the on-disk files so the next Engine/Realm cannot re-open from disk:
+    // the strong LRU on the Store must answer every lookup as `mapped_hits`.
+    for entry in entries(&cache) {
+        std::fs::remove_file(entry).unwrap();
+    }
+    let (result, jsc) = with_engine(&cache, |e| (run_script(e), e.bytecode_cache_stats()));
+    assert_eq!(result, SCRIPT_RESULT);
+    assert_eq!(
+        cache.stats(),
+        StoreStats {
+            hits: SOURCES * 2,
+            mapped_hits: SOURCES,
+            misses: SOURCES,
+            written: SOURCES,
+            ..Default::default()
+        }
+    );
+    assert_eq!(jsc.code_accepted, SOURCES as usize, "{jsc:?}");
+    assert_eq!(jsc.code_rejected, 0, "{jsc:?}");
+
+    // Verify default MIN_SOURCE_LEN = 512 (unless overridden in the test env).
+    if std::env::var_os("PYRO_BYTECODE_CACHE_MIN_BYTES").is_none() {
+        let dir_min = Dir::new("min-512");
+        let cache_min = BytecodeCache::open(&dir_min.0).unwrap();
+        cache_min.set_write_mode(WriteMode::Inline);
+        let make_script = |len: usize, val: usize| -> String {
+            let head = format!("var v = {val}; v; // ");
+            let mut s = String::with_capacity(len);
+            s.push_str(&head);
+            while s.len() < len {
+                s.push('x');
+            }
+            s.truncate(len);
+            s
+        };
+        let short = make_script(511, 1);
+        let at_limit = make_script(512, 2);
+        assert_eq!(short.len(), 511);
+        assert_eq!(at_limit.len(), 512);
+        with_engine(&cache_min, move |e| {
+            let realm = e.create_realm(RealmOptions::default()).unwrap();
+            let s = realm.scope().unwrap();
+            assert_eq!(s.eval(&short, Some("http://site.test/short.js"), 1).unwrap().to_number().unwrap(), 1.0);
+        });
+        // Only the realm helpers script missed & was written; 511-byte script was skipped.
+        assert_eq!(cache_min.stats(), StoreStats { misses: 1, written: 1, ..Default::default() });
+        with_engine(&cache_min, move |e| {
+            let realm = e.create_realm(RealmOptions::default()).unwrap();
+            let s = realm.scope().unwrap();
+            assert_eq!(s.eval(&at_limit, Some("http://site.test/ok.js"), 1).unwrap().to_number().unwrap(), 2.0);
+        });
+        // Helpers script hits from disk (entering the LRU), 512-byte script misses and is written.
+        assert_eq!(
+            cache_min.stats(),
+            StoreStats { hits: 1, mapped_hits: 0, misses: 2, written: 2, ..Default::default() }
+        );
+    }
+}
