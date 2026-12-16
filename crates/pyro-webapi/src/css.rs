@@ -736,11 +736,10 @@ impl StyleData {
         }
     }
 
-    fn with_cached_block<R>(&self, text: &str, f: impl FnOnce(&DeclarationBlock) -> R) -> Option<R> {
+    fn with_cached_block<R>(&self, text: &str, quirks: bool, f: impl FnOnce(&DeclarationBlock) -> R) -> Option<R> {
         if text.bytes().any(|b| matches!(b, b'(' | b'"' | b'\'' | b'\\')) {
             return None;
         }
-        let quirks = self.quirks();
         {
             let cache = self.read_cache.borrow();
             if let Some((cached_text, cached_quirks, block)) = &*cache {
@@ -755,6 +754,14 @@ impl StyleData {
         Some(res)
     }
 
+    /// Extracts the value of an independent longhand declaration (`"name: value;"`)
+    /// from `DeclarationEdits` without invoking Stylo's block parser.
+    fn extract_independent_value<'a>(decl: &'a str, name: &str) -> Option<&'a str> {
+        let rest = decl.strip_prefix(name)?.trim_start().strip_prefix(':')?.trim();
+        let val = rest.strip_suffix(';').unwrap_or(rest).trim_end();
+        (!val.contains('!')).then_some(val)
+    }
+
     /// `getPropertyValue(name)`. Only the declarations that can change the
     /// answer are parsed.
     fn get(&self, name: &str) -> String {
@@ -766,7 +773,6 @@ impl StyleData {
         }
         let decl_rule = self.declaration_rule();
         let is_font = self.is_font_face();
-        let quirks = self.quirks();
         self.with_read_source(|text, typed| {
             if let Some((_, value)) = typed.and_then(|v| v.iter().find(|(n, _)| n == name)) {
                 return value.clone();
@@ -785,7 +791,17 @@ impl StyleData {
             if unparsed(name) {
                 return parse_declarations(text).into_iter().find(|d| d.name == name).map(|d| d.value).unwrap_or_default();
             }
-            if let Some(val) = self.with_cached_block(text, |b| b.value(name)) {
+            if let Some(edit) = self.edits.borrow().as_ref() {
+                if edit.source() == text {
+                    if let Some((_, range, _)) = edit.slots.iter().find(|(n, ..)| n == name) {
+                        if let Some(val) = Self::extract_independent_value(&edit.canonical[range.clone()], name) {
+                            return val.to_owned();
+                        }
+                    }
+                }
+            }
+            let quirks = self.quirks();
+            if let Some(val) = self.with_cached_block(text, quirks, |b| b.value(name)) {
                 return val;
             }
             Self::relevant(text, name).map(|t| DeclarationBlock::parse_with_quirks(&t, quirks).value(name)).unwrap_or_default()
@@ -797,7 +813,6 @@ impl StyleData {
             return false;
         }
         let decl_rule = self.declaration_rule();
-        let quirks = self.quirks();
         self.with_read_source(|text, _| {
             if text.is_empty() {
                 return false;
@@ -808,7 +823,8 @@ impl StyleData {
             if unparsed(name) {
                 return parse_declarations(text).iter().any(|d| d.name == name && d.important);
             }
-            if let Some(imp) = self.with_cached_block(text, |b| b.important(name)) {
+            let quirks = self.quirks();
+            if let Some(imp) = self.with_cached_block(text, quirks, |b| b.important(name)) {
                 return imp;
             }
             Self::relevant(text, name).is_some_and(|t| DeclarationBlock::parse_with_quirks(&t, quirks).important(name))

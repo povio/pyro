@@ -705,6 +705,8 @@ pub struct ContextData {
     desynchronized: bool,
     /// `willReadFrequently` setting requested at context creation.
     will_read_frequently: bool,
+    /// `Dom::version()` at the last `sync_size` check (skipping attribute reads when unchanged).
+    synced_dom_version: Cell<u64>,
 }
 
 /// pyro: an open layer (HTML canvas layers): what `beginLayer` saved of the state, like a
@@ -768,7 +770,12 @@ impl ContextData {
     /// reading.
     fn sync_size(&self) {
         let Target::Element(canvas) = self.target else { return };
+        let dom_version = self.page.dom.borrow().version();
+        if dom_version == self.synced_dom_version.get() && self.page.canvas_placeholders.borrow().is_empty() {
+            return;
+        }
         let (w, h) = canvas_size(&self.page, canvas);
+        self.synced_dom_version.set(dom_version);
         let mut surface = self.surface.borrow_mut();
         if surface.width() != w || surface.height() != h {
             surface.resize(w, h);
@@ -1507,6 +1514,7 @@ fn new_context<'s>(
         tone_extended: settings.tone_extended,
         desynchronized: settings.desynchronized,
         will_read_frequently: settings.will_read_frequently,
+        synced_dom_version: Cell::new(u64::MAX),
     };
     match target {
         Target::Element(canvas) => {
@@ -1560,6 +1568,7 @@ pub(crate) fn new_paint_context<'s>(
         tone_extended: false,
         desynchronized: false,
         will_read_frequently: false,
+        synced_dom_version: Cell::new(u64::MAX),
     };
     let obj = s.wrap::<PaintRenderingContext2D>(data, None)?;
     Ok((obj, surface_rc))
@@ -3050,6 +3059,21 @@ fn with_paint(
 ) -> JsResult<()> {
     c.sync_size();
     refresh_url_filter(c);
+    {
+        let state = c.state.borrow();
+        if state.filter_spec.as_ref().is_none_or(|f| f.defs.is_empty()) {
+            let chosen = if fill { &state.fill_style } else { &state.stroke_style };
+            if let Style::Color(_, color) = chosen {
+                if state.filter_taints {
+                    c.clean.set(false);
+                }
+                let paint = Paint::Color(*color);
+                draw(&mut c.surface.borrow_mut(), &paint, &state);
+                c.notify_drawn();
+                return Ok(());
+            }
+        }
+    }
     let (style, fill_style, stroke_style, filter_defs) = {
         let state = c.state.borrow();
         let chosen = if fill { state.fill_style.clone() } else { state.stroke_style.clone() };

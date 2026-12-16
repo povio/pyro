@@ -2239,8 +2239,29 @@ impl JsClass for ComputedStyle {
 }
 
 pub(crate) fn computed_length(c: &ComputedData) -> usize {
-    let names = computed_names(c);
-    if names.is_empty() { 0 } else { names.len() + computed_custom_names_cached(c).len() }
+    if c.pseudo == pyro_dom::stylo::PseudoArg::Invalid {
+        return 0;
+    }
+    let Some(page) = c.rendered_document() else { return 0 };
+    let dom = page.dom.borrow();
+    let layout = page.layout();
+    let stamp = layout.style().observation_stamp(&dom);
+    {
+        let cache = c.list_cache.borrow();
+        if let Some((cached_stamp, has_display, Some(names))) = &*cache {
+            if *cached_stamp == stamp {
+                return if *has_display { listed_longhands().len() + names.len() } else { 0 };
+            }
+        }
+    }
+    let has_display = !layout.computed_style_value(&dom, c.el.id, "display").is_empty();
+    let names = Rc::new(if has_display {
+        layout.style().computed_custom_names(&dom, c.el.id, &c.pseudo)
+    } else {
+        Vec::new()
+    });
+    *c.list_cache.borrow_mut() = Some((stamp, has_display, Some(names.clone())));
+    if has_display { listed_longhands().len() + names.len() } else { 0 }
 }
 
 /// The property names a computed style lists (cached per style stamp).
@@ -2269,7 +2290,9 @@ fn computed_custom_names_cached(c: &ComputedData) -> Rc<Vec<String>> {
 
 pub(crate) fn computed_item<'s>(scope: &Scope<'s>, computed: &ComputedData, index: usize) -> Option<Value<'s>> {
     let names = computed_names(computed);
-    if let Some(name) = names.get(index) { return Some(scope.string(name)); }
+    if let Some(&name) = names.get(index) {
+        return Some(scope.interned_string((index as u64, 5), name, false));
+    }
     if names.is_empty() { return None; }
     computed_custom_names_cached(computed).get(index - names.len()).map(|name| scope.string(name))
 }
@@ -2277,6 +2300,19 @@ pub(crate) fn computed_item<'s>(scope: &Scope<'s>, computed: &ComputedData, inde
 fn computed_names(c: &ComputedData) -> &'static [&'static str] {
     if c.pseudo == pyro_dom::stylo::PseudoArg::Invalid {
         return &[];
+    }
+    let home = &c.el.page;
+    if !home.is_nested_frame() {
+        let dom = home.dom.borrow();
+        if !dom.has_pending_style_checks() && dom.owner_document(c.el.id).ok().flatten() == Some(home.document()) {
+            let layout = home.layout.borrow();
+            let stamp = layout.style().observation_stamp(&dom);
+            if let Some((cached_stamp, has_display, _)) = &*c.list_cache.borrow() {
+                if *cached_stamp == stamp {
+                    return if *has_display { listed_longhands() } else { &[] };
+                }
+            }
+        }
     }
     let Some(page) = c.rendered_document() else { return &[] };
     let dom = page.dom.borrow();
