@@ -250,12 +250,7 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
 
         if start >= 0 && end < len_isize {
             let src = &input[start as usize..start as usize + taps];
-            let mut acc0 = 0.0f32;
-            let mut acc1 = 0.0f32;
-            for ((&s, &a), &b) in src.iter().zip(w0).zip(w1) {
-                acc0 += s * a;
-                acc1 += s * b;
-            }
+            let (acc0, acc1) = dot2_f32(src, w0, w1);
             out.push(acc0 + (acc1 - acc0) * alpha);
         } else {
             let mut acc = 0.0f32;
@@ -272,6 +267,46 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
         }
     }
     out
+}
+
+#[inline]
+fn dot2_f32(src: &[f32], w0: &[f32], w1: &[f32]) -> (f32, f32) {
+    let len = src.len().min(w0.len()).min(w1.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let mut i = 0;
+        // SAFETY: `i + 4 <= len` ensures 4-float loads from `src`, `w0`, and `w1` are in bounds.
+        unsafe {
+            let mut acc0 = vdupq_n_f32(0.0);
+            let mut acc1 = vdupq_n_f32(0.0);
+            while i + 4 <= len {
+                let s = vld1q_f32(src.as_ptr().add(i));
+                acc0 = vfmaq_f32(acc0, s, vld1q_f32(w0.as_ptr().add(i)));
+                acc1 = vfmaq_f32(acc1, s, vld1q_f32(w1.as_ptr().add(i)));
+                i += 4;
+            }
+            let mut s0 = vaddvq_f32(acc0);
+            let mut s1 = vaddvq_f32(acc1);
+            while i < len {
+                let s = *src.get_unchecked(i);
+                s0 += s * *w0.get_unchecked(i);
+                s1 += s * *w1.get_unchecked(i);
+                i += 1;
+            }
+            return (s0, s1);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut s0 = 0.0f32;
+        let mut s1 = 0.0f32;
+        for ((&s, &a), &b) in src[..len].iter().zip(&w0[..len]).zip(&w1[..len]) {
+            s0 += s * a;
+            s1 += s * b;
+        }
+        (s0, s1)
+    }
 }
 
 fn sinc(x: f64) -> f64 {
