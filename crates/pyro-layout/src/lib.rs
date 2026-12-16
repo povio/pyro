@@ -155,11 +155,15 @@ pub fn install_with(fetchers: FetcherFactory) {
             page: NEXT_PAGE.fetch_add(1, Ordering::Relaxed),
             synced: Default::default(),
             undisplayed: Default::default(),
+            undisplayed_populated: Default::default(),
+            had_frames: Default::default(),
+            last_canvas_placeholders: Default::default(),
             sheets: Default::default(),
             resources: std::cell::Cell::new(RESOURCES.load(Ordering::Relaxed)),
             scroll_stale: Default::default(),
             scroll_layout_stale: Default::default(),
             base_url: RefCell::new(BaseUrl::new(BLANK)),
+            doc_base_cache: Default::default(),
             snapshot_base: RefCell::new(Default::default()),
             snapshot_quirks: Default::default(),
             snapshot_adopted_version: Default::default(),
@@ -230,6 +234,7 @@ fn request_options(options: &pyro_render::FetchOptions) -> pyro_dom::layout::Sub
     }
 }
 
+#[derive(Clone)]
 struct BaseUrl {
     text: String,
     parsed: Option<url::Url>,
@@ -244,6 +249,8 @@ impl BaseUrl {
 pub struct BlitzGeometry {
     page: u64,
     base_url: RefCell<BaseUrl>,
+    /// Cached `<base href>` parsed URL so repeated syncs don't re-parse the same URL.
+    doc_base_cache: RefCell<Option<(String, BaseUrl)>>,
     /// pyro: the base URL the last whole snapshot resolved against ([`Self::document_base`]); a
     /// delta resolves against it too, so a changed base takes a whole snapshot.
     snapshot_base: RefCell<(String, String)>,
@@ -281,7 +288,13 @@ pub struct BlitzGeometry {
     /// rule again (a `:has()` rule walks the subtree each time), which page
     /// scripts reading them in a loop turned into seconds per task. Chromium
     /// keeps them until the next style recalc too.
-    undisplayed: RefCell<std::collections::HashMap<u64, style::servo_arc::Arc<style::properties::ComputedValues>>>,
+    undisplayed: RefCell<rustc_hash::FxHashMap<u64, style::servo_arc::Arc<style::properties::ComputedValues>>>,
+    /// Whether `undisplayed` may have entries in the renderer's mirror.
+    undisplayed_populated: std::cell::Cell<bool>,
+    /// Whether the last synced document had non-empty frame table entries.
+    had_frames: std::cell::Cell<bool>,
+    /// Last canvas placeholder sizes sent to the renderer.
+    last_canvas_placeholders: RefCell<Vec<(u64, (u32, u32))>>,
     /// pyro: the image requests its document referenced at the last sync, by body key (each as
     /// requested and as stored, `SubresourceBodies::effective_key`): what a later sync no longer
     /// references is released ([`BlitzGeometry::retain_referenced_images`]).
@@ -451,8 +464,17 @@ impl BlitzGeometry {
     /// script inserted) are then the ones a screenshot paints.
     fn document_base(&self, dom: &Dom, doc: NodeId) -> BaseUrl {
         match (dom.document_base_url(doc), dom.document_fallback_base_url(doc)) {
-            (Ok(base), Ok(fallback)) if base != fallback => BaseUrl::new(base),
-            _ => BaseUrl::new(&self.base_url.borrow().text),
+            (Ok(base), Ok(fallback)) if base != fallback => {
+                if let Some((cached_text, cached)) = self.doc_base_cache.borrow().as_ref() {
+                    if cached_text == base {
+                        return cached.clone();
+                    }
+                }
+                let parsed = BaseUrl::new(base);
+                *self.doc_base_cache.borrow_mut() = Some((base.to_owned(), parsed.clone()));
+                parsed
+            }
+            _ => self.base_url.borrow().clone(),
         }
     }
 
@@ -465,17 +487,28 @@ impl BlitzGeometry {
     /// Snapshot metadata without building a `RenderTree` (`Vec<RenderNode>`), for zero-copy
     /// direct mirror construction via `Dom::visit_render_tree`.
     fn snapshot_header(&self, dom: &Dom, style: &StyleEngine) -> Option<(Snapshot, BaseUrl)> {
-        let base = self.document_base(dom, style.document());
-        let location = dom.document_url_parsed(style.document()).ok().flatten().map_or("", url::Url::as_str);
-        let quirks_mode = dom.is_quirks_mode(style.document());
-        let limited_quirks_mode = dom.is_limited_quirks_mode(style.document());
+        let doc = style.document();
+        let base = self.document_base(dom, doc);
+        let location = dom.document_url_parsed(doc).ok().flatten().map_or("", url::Url::as_str);
+        let quirks_mode = dom.is_quirks_mode(doc);
+        let limited_quirks_mode = dom.is_limited_quirks_mode(doc);
         *self.snapshot_base.borrow_mut() = (base.text.clone(), location.to_owned());
         self.snapshot_quirks.set((quirks_mode, limited_quirks_mode));
         self.snapshot_adopted_version.set(style.adopted_version());
         let v = style.viewport();
+        let dom_frames = dom.frame_table(doc);
+        let frames = if dom_frames.entries.is_empty() {
+            self.had_frames.set(false);
+            std::sync::Arc::new(pyro_render::FrameTableData { nonce: dom_frames.nonce, entries: Default::default() })
+        } else {
+            self.had_frames.set(true);
+            frame_table(dom_frames)
+        };
+        let hovered = dom.hovered_render_key(doc);
+        let focused = dom.focused(doc).ok().flatten().map(pyro_dom::snapshot::render_key);
         let snap = Snapshot {
-            raster_budget: dom.document_data(style.document()).ok()?.raster_budget.clone(),
-            frames: frame_table(dom.frame_table(style.document())),
+            raster_budget: dom.document_data(doc).ok()?.raster_budget.clone(),
+            frames,
             html: String::new(),
             document_url: (!location.is_empty() && location != base.text).then(|| location.to_owned()),
             base_url: base.text.clone(),
@@ -497,7 +530,12 @@ impl BlitzGeometry {
             media_environment: pyro_render::media_environment(v),
             scroll_y: 0.0,
             resource_scope: format!("geometry-{}-{}", self.page, self.resource_document()),
-            live: Some(Live { page: self.page, tree: Arc::new(Tree::default()), clip: None, interaction: None }),
+            live: Some(Live {
+                page: self.page,
+                tree: Arc::new(Tree::default()),
+                clip: None,
+                interaction: Some((hovered, focused)),
+            }),
             background: None,
             canvases: Vec::new(),
             element_scroll: None,
@@ -549,10 +587,11 @@ impl BlitzGeometry {
     /// The document as a keyed node list for this page's Blitz document.
     fn snapshot(&self, dom: &Dom, style: &StyleEngine) -> Option<Snapshot> {
         let t = pyro_render::profiling::on().then(Instant::now);
-        let base = self.document_base(dom, style.document());
-        let location = dom.document_url_parsed(style.document()).ok().flatten().map_or("", url::Url::as_str);
-        let quirks_mode = dom.is_quirks_mode(style.document());
-        let limited_quirks_mode = dom.is_limited_quirks_mode(style.document());
+        let doc = style.document();
+        let base = self.document_base(dom, doc);
+        let location = dom.document_url_parsed(doc).ok().flatten().map_or("", url::Url::as_str);
+        let quirks_mode = dom.is_quirks_mode(doc);
+        let limited_quirks_mode = dom.is_limited_quirks_mode(doc);
         *self.snapshot_base.borrow_mut() = (base.text.clone(), location.to_owned());
         self.snapshot_quirks.set((quirks_mode, limited_quirks_mode));
         self.snapshot_adopted_version.set(style.adopted_version());
@@ -566,13 +605,21 @@ impl BlitzGeometry {
                 mark: None,
                 adopted: style.has_adopted().then_some(&adopted as _),
             };
-            Arc::new(Tree::from(dom.render_tree(style.document(), &opts).ok()?))
+            Arc::new(Tree::from(dom.render_tree(doc, &opts).ok()?))
         };
         let sheets = sheets.into_inner();
         let v = style.viewport();
+        let dom_frames = dom.frame_table(doc);
+        let frames = if dom_frames.entries.is_empty() {
+            self.had_frames.set(false);
+            std::sync::Arc::new(pyro_render::FrameTableData { nonce: dom_frames.nonce, entries: Default::default() })
+        } else {
+            self.had_frames.set(true);
+            frame_table(dom_frames)
+        };
         let snap = Snapshot {
-            raster_budget: dom.document_data(style.document()).ok()?.raster_budget.clone(),
-            frames: frame_table(dom.frame_table(style.document())),
+            raster_budget: dom.document_data(doc).ok()?.raster_budget.clone(),
+            frames,
             html: String::new(),
             document_url: (!location.is_empty() && location != base.text).then(|| location.to_owned()),
             base_url: base.text.clone(),
@@ -593,7 +640,6 @@ impl BlitzGeometry {
             scroll_x: 0.0,
             media_environment: pyro_render::media_environment(v),
             scroll_y: 0.0,
-            // pyro: one document's: a navigation's next document reuses none of its responses.
             resource_scope: format!("geometry-{}-{}", self.page, self.resource_document()),
             live: Some(Live { page: self.page, tree, clip: None, interaction: None }),
             background: None,
@@ -610,19 +656,19 @@ impl BlitzGeometry {
             layout_worklets: Vec::new(),
             frame_layout_worklets: Vec::new(),
             content_visibility: None,
-            xml_document: dom.is_xml_document(style.document()),
-            iso_8859_8: dom.is_iso_8859_8(style.document()),
-            charset: Some(dom.charset(style.document()).to_owned()),
+            xml_document: dom.is_xml_document(doc),
+            iso_8859_8: dom.is_iso_8859_8(doc),
+            charset: Some(dom.charset(doc).to_owned()),
             quirks_mode,
             limited_quirks_mode,
-            frame_margin_width: dom.frame_margins(style.document()).0,
-            frame_margin_height: dom.frame_margins(style.document()).1,
-            vertical_scroll_disabled: dom.vertical_scroll_disabled(style.document()),
+            frame_margin_width: dom.frame_margins(doc).0,
+            frame_margin_height: dom.frame_margins(doc).1,
+            vertical_scroll_disabled: dom.vertical_scroll_disabled(doc),
             navigation_urls: dom.navigation_urls().clone(),
-            active: dom.activated(style.document()).map(pyro_dom::snapshot::render_key),
+            active: dom.activated(doc).map(pyro_dom::snapshot::render_key),
             visited_urls: Vec::new(),
-            focus_visible: dom.focus_visible(style.document()),
-            content_language: dom.content_language(style.document()).map(str::to_owned),
+            focus_visible: dom.focus_visible(doc),
+            content_language: dom.content_language(doc).map(str::to_owned),
             registered_properties: style
                 .registered_properties()
                 .iter()
@@ -634,8 +680,7 @@ impl BlitzGeometry {
             selected_replaced: Vec::new(),
             highlighted_replaced: Vec::new(),
             caret: None,
-            // `:target` for computed styles too.
-            url_target: dom.url_target_element(style.document()).map(pyro_dom::snapshot::render_key),
+            url_target: dom.url_target_element(doc).map(pyro_dom::snapshot::render_key),
             image_time_ms: 0.0,
             image_anim_times: Vec::new(),
             video_cues: Vec::new(),
@@ -646,6 +691,19 @@ impl BlitzGeometry {
             SNAPSHOT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         Some(snap)
+    }
+
+    /// Helper to update canvas placeholders only when they change or transition to empty.
+    fn sync_canvas_placeholders(&self, r: &mut Renderer, dom: &Dom) {
+        let sizes = dom.canvas_placeholder_sizes();
+        let mut last = self.last_canvas_placeholders.borrow_mut();
+        if sizes.is_empty() && last.is_empty() {
+            return;
+        }
+        if *last != sizes {
+            r.set_canvas_placeholders(self.page, &sizes);
+            *last = sizes;
+        }
     }
 
     /// The pointer's and focus's elements, which the node list does not carry.
@@ -670,13 +728,15 @@ impl BlitzGeometry {
                     dom.set_selection_tracked(r.has_content_visibility_auto(self.page));
                     r.set_content_visibility_selection(self.page, selection);
                     r.set_interaction_states(self.page, hovered, focused, active, focus_visible, vertical_scroll_disabled, navigation_urls, style_only);
-                    let target_states = r.scroll_target_states(self.page);
-                    dom.set_scroll_target_states(
-                        doc,
-                        target_states
-                            .into_iter()
-                            .filter_map(|(key, bits)| Some((pyro_dom::geometry::node_of(dom, key)?, bits))),
-                    );
+                    if r.uses_scroll_markers(self.page) {
+                        let target_states = r.scroll_target_states(self.page);
+                        dom.set_scroll_target_states(
+                            doc,
+                            target_states
+                                .into_iter()
+                                .filter_map(|(key, bits)| Some((pyro_dom::geometry::node_of(dom, key)?, bits))),
+                        );
+                    }
                 }
             }
         });
@@ -737,15 +797,18 @@ impl BlitzGeometry {
         );
         let now = (dom.version(), style.observation_stamp(dom).1, viewport, style.invalidations());
         let last = self.synced.replace(Some(now));
-        self.undisplayed.borrow_mut().clear();
-        RENDERER.with(|r| {
-            if let Ok(r) = r.try_borrow() {
-                if let Some(r) = r.as_ref() {
-                    r.clear_undisplayed(self.page);
+        if !self.undisplayed.borrow().is_empty() {
+            self.undisplayed.borrow_mut().clear();
+        }
+        if self.undisplayed_populated.replace(false) {
+            RENDERER.with(|r| {
+                if let Ok(r) = r.try_borrow() {
+                    if let Some(r) = r.as_ref() {
+                        r.clear_undisplayed(self.page);
+                    }
                 }
-            }
-        });
-        let mut same_base = false;
+            });
+        }
         // The changes since the last sync, when the journal covers them and
         // neither sheets nor base/media changed: no whole-tree snapshot or diff.
         if let Some((version, generation, vp, invalidations)) = last {
@@ -760,7 +823,7 @@ impl BlitzGeometry {
             };
             let base = self.document_base(dom, style.document());
             let location = dom.document_url_parsed(style.document()).ok().flatten().map_or("", url::Url::as_str);
-            same_base = { let previous = self.snapshot_base.borrow(); previous.0 == base.text && previous.1 == location }
+            let same_base = { let previous = self.snapshot_base.borrow(); previous.0 == base.text && previous.1 == location }
                 && self.snapshot_quirks.get()
                     == (dom.is_quirks_mode(style.document()), dom.is_limited_quirks_mode(style.document()));
             let same_media = vp.5 == viewport.5 && vp.6 == viewport.6 && vp.7 == viewport.7;
@@ -783,7 +846,7 @@ impl BlitzGeometry {
                             let mut r = r.try_borrow_mut().ok()?;
                             let r = r.as_mut()?;
                             guarded(r, self.page, |r| {
-                                r.set_canvas_placeholders(self.page, &dom.canvas_placeholder_sizes());
+                                self.sync_canvas_placeholders(r, dom);
                                 r.sync_dom_fast(
                                     self.page,
                                     &changes,
@@ -830,7 +893,17 @@ impl BlitzGeometry {
                     delta.map(|d| d.ops)
                 };
                 if let Some(ops) = ops {
-                    let frames = (!no_dom_changes).then(|| frame_table(dom.frame_table(style.document())));
+                    let frames = if no_dom_changes {
+                        None
+                    } else {
+                        let dom_frames = dom.frame_table(style.document());
+                        if dom_frames.entries.is_empty() && !self.had_frames.get() {
+                            None
+                        } else {
+                            self.had_frames.set(!dom_frames.entries.is_empty());
+                            Some(frame_table(dom_frames))
+                        }
+                    };
                     let dpr = v.device_scale_factor;
                     let timings = RENDERER.with(|r| {
                         let mut r = r.try_borrow_mut().ok()?;
@@ -840,7 +913,7 @@ impl BlitzGeometry {
                             if let Some(frames) = frames.as_ref() {
                                 r.set_frame_table(self.page, frames.clone());
                             }
-                            r.set_canvas_placeholders(self.page, &dom.canvas_placeholder_sizes());
+                            self.sync_canvas_placeholders(r, dom);
                             r.sync_delta_with_anchors(
                                 self.page,
                                 &ops,
@@ -869,13 +942,19 @@ impl BlitzGeometry {
         let has_mirror = RENDERER.with(|r| {
             r.try_borrow().ok().is_some_and(|r| r.as_ref().is_some_and(|r| r.has_mirror(self.page)))
         });
-        let timings = if !has_mirror || !same_base {
+        let same_base_for_rebuild = last.is_some() && {
+            let base = self.document_base(dom, style.document());
+            let location = dom.document_url_parsed(style.document()).ok().flatten().map_or("", url::Url::as_str);
+            let previous = self.snapshot_base.borrow();
+            previous.0 == base.text && previous.1 == location
+        };
+        let timings = if !has_mirror || !same_base_for_rebuild {
             let Some((snap, base)) = self.snapshot_header(dom, style) else { return };
             RENDERER.with(|r| {
                 let mut r = r.try_borrow_mut().ok()?;
                 guarded(r.get_or_insert_with(new_layout_renderer), self.page, |r| {
                     r.set_page_classic_scrollbars(self.page, v.classic_scrollbars);
-                    r.set_canvas_placeholders(self.page, &dom.canvas_placeholder_sizes());
+                    self.sync_canvas_placeholders(r, dom);
                     let mut visit_fn = |cb: &mut dyn FnMut(pyro_dom::snapshot::VisitNode<'_>)| {
                         let t = pyro_render::profiling::on().then(Instant::now);
                         let sheets = RefCell::new(HashMap::new());
@@ -908,7 +987,7 @@ impl BlitzGeometry {
                 let mut r = r.try_borrow_mut().ok()?;
                 guarded(r.get_or_insert_with(new_layout_renderer), self.page, |r| {
                     r.set_page_classic_scrollbars(self.page, v.classic_scrollbars);
-                    r.set_canvas_placeholders(self.page, &dom.canvas_placeholder_sizes());
+                    self.sync_canvas_placeholders(r, dom);
                     if style_only {
                         r.sync_style(&snap, &fetcher).ok()
                     } else {
@@ -970,9 +1049,27 @@ impl BlitzGeometry {
         let now = Self::sheet_hashes(dom, style);
         let mut last = self.sheets.borrow_mut();
         let mut changed = Vec::new();
+        if last.len() == now.len() && last.iter().zip(&now).all(|(a, b)| a.0 == b.0) {
+            for (&(owner, is_style, hash), &(_, _, old)) in now.iter().zip(last.iter()) {
+                if old != hash {
+                    if is_style {
+                        changed.push(owner);
+                    } else {
+                        return None;
+                    }
+                }
+            }
+            *last = now;
+            return Some(changed);
+        }
+        let mut prev_map: rustc_hash::FxHashMap<NodeId, (bool, u64)> =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(last.len(), Default::default());
+        for &(owner, is_style, hash) in last.iter() {
+            prev_map.insert(owner, (is_style, hash));
+        }
         for &(owner, is_style, hash) in &now {
-            match last.iter().find(|s| s.0 == owner) {
-                Some(&(_, _, old)) if old == hash => {}
+            match prev_map.remove(&owner) {
+                Some((_, old)) if old == hash => {}
                 Some(_) if is_style => changed.push(owner),
                 Some(_) => return None,
                 None if is_style => {
@@ -985,7 +1082,7 @@ impl BlitzGeometry {
                 None => return None,
             }
         }
-        if last.iter().any(|s| !s.1 && !now.iter().any(|n| n.0 == s.0)) {
+        if prev_map.values().any(|&(is_style, _)| !is_style) {
             return None;
         }
         *last = now;
@@ -1641,6 +1738,7 @@ impl GeometrySource for BlitzGeometry {
         }
         let (style, resolved) = RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.element_style_resolved(self.page, key))?;
         if resolved {
+            self.undisplayed_populated.set(true);
             self.undisplayed.borrow_mut().insert(key, style.clone());
         }
         Some(style)
@@ -2336,11 +2434,15 @@ mod tests {
             page: 0,
             synced: Default::default(),
             undisplayed: Default::default(),
+            undisplayed_populated: Default::default(),
+            had_frames: Default::default(),
+            last_canvas_placeholders: Default::default(),
             sheets: Default::default(),
             resources: Default::default(),
             scroll_stale: Default::default(),
             scroll_layout_stale: Default::default(),
             base_url: RefCell::new(super::BaseUrl::new(super::BLANK)),
+            doc_base_cache: Default::default(),
             snapshot_base: RefCell::new(Default::default()),
             snapshot_quirks: Default::default(),
             snapshot_adopted_version: Default::default(),
@@ -2711,6 +2813,95 @@ mod tests {
         assert_eq!(color(&layout), "rgb(0, 255, 0)", "after replace_all(child)");
         dom.borrow_mut().replace_all(host, None).unwrap();
         assert_eq!(color(&layout), "rgb(0, 0, 255)", "after replace_all(None)");
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
+    fn bench_layout_hot_paths() {
+        use std::time::Instant;
+        super::install(std::sync::Arc::new(NoFetch));
+
+        let mut body = String::from("<style>div{margin:1px;padding:1px}.box{width:100px;height:20px}.hide{display:none}</style>");
+        for i in 0..300 {
+            body.push_str(&format!("<div id='d{i}' class='box'>item {i}</div>"));
+        }
+        body.push_str("<div id='hidden' class='hide'>");
+        for i in 0..100 {
+            body.push_str(&format!("<span id='h{i}'>h{i}</span>"));
+        }
+        body.push_str("</div>");
+        let html = format!("<!doctype html><html><body>{body}</body></html>");
+
+        // 1. Initial sync with focused element
+        let t0 = Instant::now();
+        for _ in 0..50 {
+            let dom: DomRef = Rc::new(RefCell::new(Dom::new()));
+            let doc = parse_document(&dom, "http://test/", &html);
+            dom.borrow_mut().set_document_active(doc, true).unwrap();
+            let target = find(&dom.borrow(), doc, "#d10");
+            let _ = dom.borrow_mut().set_focused(doc, Some(target));
+            let mut layout = Layout::new(doc);
+            layout.style_mut().discover_style_elements(&dom.borrow());
+            assert!(layout.synced_geometry_source(&dom.borrow()).is_some());
+        }
+        let initial_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Shared doc for incremental benchmarks
+        let dom: DomRef = Rc::new(RefCell::new(Dom::new()));
+        let doc = parse_document(&dom, "http://test/", &html);
+        dom.borrow_mut().set_document_active(doc, true).unwrap();
+        let mut layout = Layout::new(doc);
+        layout.style_mut().discover_style_elements(&dom.borrow());
+        assert!(layout.synced_geometry_source(&dom.borrow()).is_some());
+        let target = find(&dom.borrow(), doc, "#d10");
+        let container = find(&dom.borrow(), doc, "#d20");
+
+        // 2. Fast DOM changes (plain attribute mutation)
+        let t1 = Instant::now();
+        for i in 0..500u32 {
+            let val = i.to_string();
+            dom.borrow_mut().set_attribute(target, "data-i", &val).unwrap();
+            assert!(layout.synced_geometry_source(&dom.borrow()).is_some());
+        }
+        let fast_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        // 3. Delta sync (insert/remove child -> render_delta_light + frame_table)
+        let t2 = Instant::now();
+        for i in 0..200u32 {
+            let span = dom.borrow_mut().create_element(doc, "span").unwrap();
+            dom.borrow_mut().append_child(container, span).unwrap();
+            assert!(layout.synced_geometry_source(&dom.borrow()).is_some());
+            if i % 2 == 0 {
+                dom.borrow_mut().remove_child(container, span).unwrap();
+                assert!(layout.synced_geometry_source(&dom.borrow()).is_some());
+            }
+        }
+        let delta_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+        // 4. Fallback rebuild (has_mirror && same_base, e.g. adopted sheet version bump)
+        let t3 = Instant::now();
+        for i in 0..100u32 {
+            let css = format!(".box {{ border-width: {}px; }}", (i % 3) + 1);
+            layout.style_mut().set_adopted(doc, vec![(1, Rc::from(css.as_str()))]);
+            assert!(layout.synced_geometry_source(&dom.borrow()).is_some());
+        }
+        let rebuild_ms = t3.elapsed().as_secs_f64() * 1000.0;
+
+        // 5. Undisplayed computed style reads
+        let hidden_nodes: Vec<NodeId> = (0..100)
+            .map(|i| find(&dom.borrow(), doc, &format!("#h{i}")))
+            .collect();
+        let t4 = Instant::now();
+        for _ in 0..50 {
+            for &n in &hidden_nodes {
+                let _ = layout.computed_style_value(&dom.borrow(), n, "color");
+            }
+        }
+        let undisplayed_ms = t4.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "BENCH initial_sync_50={initial_ms:.2}ms fast_dom_500={fast_ms:.2}ms delta_200={delta_ms:.2}ms fallback_rebuild_100={rebuild_ms:.2}ms undisplayed_5000={undisplayed_ms:.2}ms"
+        );
     }
 }
 
