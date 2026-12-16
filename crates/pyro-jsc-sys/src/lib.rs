@@ -519,6 +519,7 @@ pub const SOURCE_BUILD: bool = cfg!(pyro_jsc_source);
 /// (`cfg(pyro_jsc_static)`, the default) every one is a linked symbol.
 pub mod spi {
     use super::*;
+    #[cfg(not(pyro_jsc_static))]
     use std::sync::OnceLock;
 
     /// A hash of what the linked JavaScriptCore was built from
@@ -1245,7 +1246,16 @@ pub mod spi {
     }
 
     /// [`Spi::direct_strings`], resolved once per process: one load on the
-    /// paths that make every string.
+    /// paths that make every string. Under `pyro_jsc_static`, all symbols are
+    /// statically linked so this returns a compile-time constant.
+    #[cfg(pyro_jsc_static)]
+    #[inline(always)]
+    pub const fn direct_strings() -> Option<&'static DirectStrings> {
+        const DIRECT: Option<DirectStrings> = get().direct_strings_const();
+        DIRECT.as_ref()
+    }
+
+    #[cfg(not(pyro_jsc_static))]
     #[inline]
     pub fn direct_strings() -> Option<&'static DirectStrings> {
         static DIRECT: OnceLock<Option<DirectStrings>> = OnceLock::new();
@@ -1293,11 +1303,62 @@ pub mod spi {
         }};
     }
 
-    /// Resolves the SPI table once per process.
+    /// Resolves the SPI table once per process (or at compile time under
+    /// `pyro_jsc_static` so LLVM can devirtualize calls and fold capability
+    /// checks).
+    #[cfg(pyro_jsc_static)]
+    #[inline(always)]
+    #[allow(clippy::missing_transmute_annotations)]
+    pub const fn get() -> &'static Spi {
+        const SPI: Spi = build_spi();
+        &SPI
+    }
+
+    #[cfg(not(pyro_jsc_static))]
     #[allow(clippy::missing_transmute_annotations)]
     pub fn get() -> &'static Spi {
         static SPI: OnceLock<Spi> = OnceLock::new();
-        SPI.get_or_init(|| Spi {
+        SPI.get_or_init(build_spi)
+    }
+
+    #[cfg(pyro_jsc_static)]
+    const fn build_spi() -> Spi {
+        build_spi_inner()
+    }
+
+    #[cfg(not(pyro_jsc_static))]
+    fn build_spi() -> Spi {
+        build_spi_inner()
+    }
+
+    #[cfg(pyro_jsc_static)]
+    impl Spi {
+        const fn direct_strings_const(&self) -> Option<DirectStrings> {
+            let (Some(make_latin1), Some(make_utf16), Some(create_latin1), Some(stored_characters)) = (
+                self.make_string_latin1,
+                self.make_string_utf16,
+                self.string_create_latin1,
+                self.string_stored_characters,
+            ) else {
+                return None;
+            };
+            if self.value_string_characters.is_none() {
+                return None;
+            }
+            Some(DirectStrings {
+                make_latin1,
+                make_utf16,
+                create_latin1,
+                stored_characters,
+            })
+        }
+    }
+
+    macro_rules! define_build_spi {
+        ($($qual:tt)*) => {
+            #[allow(clippy::missing_transmute_annotations)]
+            $($qual)* fn build_spi_inner() -> Spi {
+                Spi {
             weak_create: resolve!("JSWeakCreate"),
             weak_create_kept_while: resolve!("JSWeakCreateKeptWhile"),
             weak_release: resolve!("JSWeakRelease"),
@@ -1411,9 +1472,16 @@ pub mod spi {
             module_source_create_cached: resolve!("JSModuleSourceCreateCached"),
             module_source_precompile_cached: resolve!("JSModuleSourcePrecompileCached"),
             bytecode_cache_generate: resolve!("JSBytecodeCacheGenerate"),
-            bytecode_cache_stats: resolve!("JSContextGroupGetBytecodeCacheStats"),
-        })
+                bytecode_cache_stats: resolve!("JSContextGroupGetBytecodeCacheStats"),
+                }
+            }
+        };
     }
+
+    #[cfg(pyro_jsc_static)]
+    define_build_spi!(const);
+    #[cfg(not(pyro_jsc_static))]
+    define_build_spi!();
 }
 
 /// ES module loading through the Objective-C SPI shim (`shim/modules.m`).

@@ -53,10 +53,19 @@ typedef void (*pyro_module_fetch_cb)(void *userdata, JSGlobalContextRef ctx, JSS
 }
 @end
 
+static Class pyro_js_script_class(void) {
+    static Class cls;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cls = NSClassFromString(@"JSScript");
+    });
+    return cls;
+}
+
 // Capability probe: 1 when this JavaScriptCore has the module SPI the shim uses.
 int pyro_jsc_modules_available(void) {
     @autoreleasepool {
-        Class script = NSClassFromString(@"JSScript");
+        Class script = pyro_js_script_class();
         if (!script) return 0;
         if (![script respondsToSelector:@selector(scriptOfType:withSource:andSourceURL:andBytecodeCache:inVirtualMachine:error:)])
             return 0;
@@ -163,7 +172,7 @@ JSValueRef pyro_jsc_module_script_create(JSGlobalContextRef ctx, const char *src
             return NULL;
         }
         NSError *err = nil;
-        LPJSScript *script = [(Class)NSClassFromString(@"JSScript") scriptOfType:kLPScriptTypeModule
+        LPJSScript *script = [pyro_js_script_class() scriptOfType:kLPScriptTypeModule
                                        withSource:source
                                      andSourceURL:sourceURL
                                  andBytecodeCache:nil
@@ -189,7 +198,7 @@ JSValueRef pyro_jsc_module_evaluate(JSGlobalContextRef ctx, const char *src, siz
             return NULL;
         }
         NSError *err = nil;
-        LPJSScript *script = [(Class)NSClassFromString(@"JSScript") scriptOfType:kLPScriptTypeModule
+        LPJSScript *script = [pyro_js_script_class() scriptOfType:kLPScriptTypeModule
                                        withSource:source
                                      andSourceURL:sourceURL
                                  andBytecodeCache:nil
