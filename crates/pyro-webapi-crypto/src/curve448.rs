@@ -634,20 +634,38 @@ pub(super) fn ed448_public_of(seed: &[u8]) -> JsResult<Vec<u8>> {
     Ok(Point::base_scalar_mul(&s).encode().to_vec())
 }
 
-pub(super) fn ed448_sign(seed: &[u8], data: &[u8], context: &[u8]) -> JsResult<Vec<u8>> {
-    if context.len() > 255 {
-        return Err(operation_error("The Ed448 context must be at most 255 bytes"));
+pub(super) struct Ed448SigningKey {
+    s_bytes: [u8; 57],
+    prefix: [u8; 57],
+    a_bytes: [u8; 57],
+}
+
+impl Drop for Ed448SigningKey {
+    fn drop(&mut self) {
+        use crypto_bigint::zeroize::Zeroize;
+        self.s_bytes.zeroize();
+        self.prefix.zeroize();
     }
+}
+
+pub(super) fn ed448_expand_signing(seed: &[u8]) -> JsResult<Ed448SigningKey> {
     let seed: &[u8; 57] = seed.try_into().map_err(|_| data_error("Invalid Ed448 private key"))?;
     let (s_bytes, prefix) = ed448_expand_seed(seed);
     let a_bytes = Point::base_scalar_mul(&s_bytes).encode();
+    Ok(Ed448SigningKey { s_bytes, prefix, a_bytes })
+}
+
+pub(super) fn ed448_sign_cached(key: &Ed448SigningKey, data: &[u8], context: &[u8]) -> JsResult<Vec<u8>> {
+    if context.len() > 255 {
+        return Err(operation_error("The Ed448 context must be at most 255 bytes"));
+    }
     let dom = dom4(context);
 
-    let r_hash = shake256_114(&[&dom, &prefix, data]);
+    let r_hash = shake256_114(&[&dom, &key.prefix, data]);
     let r_bytes = le_to_scalar_mod_l(&r_hash);
     let r_point = Point::base_scalar_mul(&r_bytes).encode();
 
-    let k_hash = shake256_114(&[&dom, &r_point, &a_bytes, data]);
+    let k_hash = shake256_114(&[&dom, &r_point, &key.a_bytes, data]);
     let k_bytes = le_to_scalar_mod_l(&k_hash);
 
     // Compute S = (r + k * s) mod L.
@@ -658,7 +676,7 @@ pub(super) fn ed448_sign(seed: &[u8], data: &[u8], context: &[u8]) -> JsResult<V
     };
     let r_int = to_u1024(&r_bytes);
     let k_int = to_u1024(&k_bytes);
-    let s_int = to_u1024(&s_bytes);
+    let s_int = to_u1024(&key.s_bytes);
     // Product of two < 448-bit numbers fits in 896 bits (< 1024 bits).
     let ks = k_int.wrapping_mul(&s_int);
     let sum = r_int.wrapping_add(&ks);
@@ -670,11 +688,35 @@ pub(super) fn ed448_sign(seed: &[u8], data: &[u8], context: &[u8]) -> JsResult<V
     Ok(sig)
 }
 
-pub(super) fn ed448_verify(public: &[u8], signature: &[u8], data: &[u8], context: &[u8]) -> JsResult<bool> {
+#[cfg(test)]
+pub(super) fn ed448_sign(seed: &[u8], data: &[u8], context: &[u8]) -> JsResult<Vec<u8>> {
+    ed448_sign_cached(&ed448_expand_signing(seed)?, data, context)
+}
+
+pub(super) struct Ed448VerifyingKey {
+    public: [u8; 57],
+    point: Option<Point>,
+}
+
+pub(super) fn ed448_parse_verifying(public: &[u8]) -> JsResult<Ed448VerifyingKey> {
+    let public: [u8; 57] = public.try_into().map_err(|_| data_error("Invalid Ed448 public key"))?;
+    // Reject small-order public key (cofactor h = 4).
+    let point = Point::decode(&public).filter(|p| !p.double().double().is_identity());
+    Ok(Ed448VerifyingKey { public, point })
+}
+
+pub(super) fn ed448_verify_cached(
+    key: &Ed448VerifyingKey,
+    signature: &[u8],
+    data: &[u8],
+    context: &[u8],
+) -> JsResult<bool> {
     if context.len() > 255 {
         return Err(operation_error("The Ed448 context must be at most 255 bytes"));
     }
-    let public: &[u8; 57] = public.try_into().map_err(|_| data_error("Invalid Ed448 public key"))?;
+    let Some(a_point) = key.point else {
+        return Ok(false);
+    };
     if signature.len() != 114 {
         return Ok(false);
     }
@@ -683,24 +725,26 @@ pub(super) fn ed448_verify(public: &[u8], signature: &[u8], data: &[u8], context
     if !le_57_lt_l(s_bytes) {
         return Ok(false);
     }
-    let Some(a_point) = Point::decode(public) else {
-        return Ok(false);
-    };
     let Some(r_point) = Point::decode(r_bytes) else {
         return Ok(false);
     };
-    // Reject small-order public key or R (cofactor h = 4).
-    if a_point.double().double().is_identity() || r_point.double().double().is_identity() {
+    // Reject small-order R (cofactor h = 4).
+    if r_point.double().double().is_identity() {
         return Ok(false);
     }
 
     let dom = dom4(context);
-    let k_hash = shake256_114(&[&dom, r_bytes, public, data]);
+    let k_hash = shake256_114(&[&dom, r_bytes, &key.public, data]);
     let k_bytes = le_to_scalar_mod_l(&k_hash);
 
     let lhs = Point::base_scalar_mul(s_bytes);
     let rhs = r_point.add(&a_point.scalar_mul(&k_bytes));
     Ok(lhs.eq(&rhs))
+}
+
+#[cfg(test)]
+pub(super) fn ed448_verify(public: &[u8], signature: &[u8], data: &[u8], context: &[u8]) -> JsResult<bool> {
+    ed448_verify_cached(&ed448_parse_verifying(public)?, signature, data, context)
 }
 
 #[cfg(test)]

@@ -229,6 +229,7 @@ pub(super) struct PrivateKey {
     dp: BoxedUint,
     dq: BoxedUint,
     qinv: BoxedUint,
+    blinding: std::sync::Mutex<Option<(BoxedMontyForm, BoxedMontyForm)>>,
 }
 
 impl Drop for PrivateKey {
@@ -239,6 +240,12 @@ impl Drop for PrivateKey {
         self.dp.zeroize();
         self.dq.zeroize();
         self.qinv.zeroize();
+        if let Ok(mut guard) = self.blinding.lock() {
+            if let Some((mut re, mut rinv)) = guard.take() {
+                re.zeroize();
+                rinv.zeroize();
+            }
+        }
     }
 }
 
@@ -310,7 +317,18 @@ impl PrivateKey {
         }
         let p_params = BoxedMontyParams::new(p.clone());
         let q_params = BoxedMontyParams::new(q.clone());
-        Ok(PrivateKey { public, d, p, q, p_params, q_params, dp, dq, qinv })
+        Ok(PrivateKey {
+            public,
+            d,
+            p,
+            q,
+            p_params,
+            q_params,
+            dp,
+            dq,
+            qinv,
+            blinding: std::sync::Mutex::new(None),
+        })
     }
 
     /// A PKCS #8 PrivateKeyInfo with the rsaEncryption OID and NULL
@@ -428,16 +446,33 @@ impl PrivateKey {
     fn private_op(&self, c: &BoxedUint) -> JsResult<BoxedUint> {
         let public = &self.public;
         let n = &public.n;
-        // Blinding: work on c r^e for a fresh random unit r, then multiply
-        // the result by r^-1.
-        let (r, r_inv) = loop {
-            let r = BoxedUint::random_mod_vartime(&mut OsRng, n.as_nz_ref());
-            if let Some(r_inv) = r.invert_odd_mod(n).into_option() {
-                break (r, r_inv);
+        // Blinding: work on c r^e for a random unit r, then multiply the result by r^-1.
+        // Update (r^e, r^-1) by squaring on subsequent operations to avoid n-bit modular inversion.
+        let (r_e, r_inv) = {
+            let mut guard = self.blinding.lock().expect("blinding mutex");
+            match guard.take() {
+                Some((re, rinv)) => {
+                    let next_re = re.mul(&re);
+                    let next_rinv = rinv.mul(&rinv);
+                    *guard = Some((next_re.clone(), next_rinv.clone()));
+                    (next_re, next_rinv)
+                }
+                None => {
+                    let (r, r_inv) = loop {
+                        let r = BoxedUint::random_mod_vartime(&mut OsRng, n.as_nz_ref());
+                        if let Some(r_inv) = r.invert_odd_mod(n).into_option() {
+                            break (r, r_inv);
+                        }
+                    };
+                    let r_e = BoxedMontyForm::new(r, &public.params)
+                        .pow_bounded_exp(&public.e, public.e.bits_vartime());
+                    let r_inv_mont = BoxedMontyForm::new(r_inv, &public.params);
+                    *guard = Some((r_e.clone(), r_inv_mont.clone()));
+                    (r_e, r_inv_mont)
+                }
             }
         };
-        let blind = BoxedMontyForm::new(r, &public.params).pow_bounded_exp(&public.e, public.e.bits_vartime());
-        let blinded = BoxedMontyForm::new(c.clone(), &public.params).mul(&blind).retrieve();
+        let blinded = BoxedMontyForm::new(c.clone(), &public.params).mul(&r_e).retrieve();
 
         // m1 = c^dp mod p, m2 = c^dq mod q, h = qinv (m1 - m2) mod p,
         // m = m2 + h q.
@@ -449,7 +484,7 @@ impl PrivateKey {
         let m = hq.wrapping_add(resize(m2, hq.bits_precision()));
         let m = resize(m, n.bits_precision());
 
-        let m = BoxedMontyForm::new(m, &public.params).mul(&BoxedMontyForm::new(r_inv, &public.params)).retrieve();
+        let m = BoxedMontyForm::new(m, &public.params).mul(&r_inv).retrieve();
         if !public.public_op(&m).ct_eq(c).to_bool() {
             return Err(operation_error("The RSA private key is inconsistent"));
         }

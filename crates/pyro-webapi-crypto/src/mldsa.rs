@@ -845,12 +845,11 @@ fn sign_internal(p: &Params, key: &ExpandedKey, m_prime: &[u8], rnd: &[u8; 32]) 
     }
 }
 
-/// Algorithm 8: ML-DSA.Verify_internal(pk, M', sigma).
-fn verify_internal(p: &Params, pk: &[u8], m_prime: &[u8], sigma: &[u8]) -> bool {
-    if pk.len() != p.public || sigma.len() != p.signature {
+/// Algorithm 8: ML-DSA.Verify_internal(pk, M', sigma) with pre-expanded public key.
+fn verify_internal_expanded(p: &Params, key: &ExpandedPublicKey, m_prime: &[u8], sigma: &[u8]) -> bool {
+    if sigma.len() != p.signature {
         return false;
     }
-    let (rho, t1) = pk_decode(pk, p.k);
     let Some((c_tilde, z, h)) = sig_decode(sigma, p) else {
         return false;
     };
@@ -858,21 +857,15 @@ fn verify_internal(p: &Params, pk: &[u8], m_prime: &[u8], sigma: &[u8]) -> bool 
         return false;
     }
 
-    let a_hat = expand_a(&rho, p.k, p.l);
-    let tr = shake256_parts(&[pk], 64);
-    let mu = shake256_parts(&[&tr, m_prime], 64);
+    let mu = shake256_parts(&[&key.tr, m_prime], 64);
     let c = sample_in_ball(c_tilde, p.tau);
     let c_hat = ntt(&poly_from_signed(&c));
     let z_hat: Vec<Poly> = z.iter().map(|poly| ntt(&poly_from_signed(poly))).collect();
-    let az_hat = mat_vec_mul_ntt(&a_hat, &z_hat);
+    let az_hat = mat_vec_mul_ntt(&key.a_hat, &z_hat);
 
     let mut w1_prime = vec![[0i32; N]; p.k];
     for r in 0..p.k {
-        let mut t1_shifted = [0i32; N];
-        for i in 0..N {
-            t1_shifted[i] = t1[r][i] << D;
-        }
-        let ct1_hat = poly_mul_ntt(&c_hat, &ntt(&t1_shifted));
+        let ct1_hat = poly_mul_ntt(&c_hat, &key.t1_shifted_hat[r]);
         let w_approx = inv_ntt(&poly_sub_mod(&az_hat[r], &ct1_hat));
         for i in 0..N {
             w1_prime[r][i] = use_hint(h[r][i], w_approx[i], p.gamma2);
@@ -881,6 +874,35 @@ fn verify_internal(p: &Params, pk: &[u8], m_prime: &[u8], sigma: &[u8]) -> bool 
     let w1_bytes = w1_encode(&w1_prime, p.gamma2);
     let c_tilde_prime = shake256_parts(&[&mu, &w1_bytes], p.c_tilde_len);
     keccak::equal(c_tilde, &c_tilde_prime)
+}
+
+pub(super) struct ExpandedPublicKey {
+    a_hat: Vec<Vec<Poly>>,
+    tr: [u8; 64],
+    t1_shifted_hat: Vec<Poly>,
+}
+
+pub(super) fn expand_public(name: &str, pk: &[u8]) -> JsResult<ExpandedPublicKey> {
+    let p = params(name)?;
+    if pk.len() != p.public {
+        return Err(data_error("Invalid ML-DSA public key length"));
+    }
+    let (rho, t1) = pk_decode(pk, p.k);
+    let a_hat = expand_a(&rho, p.k, p.l);
+    let tr_vec = shake256_parts(&[pk], 64);
+    let mut tr = [0u8; 64];
+    tr.copy_from_slice(&tr_vec);
+    let t1_shifted_hat = t1
+        .iter()
+        .map(|poly| {
+            let mut shifted = [0i32; N];
+            for i in 0..N {
+                shifted[i] = poly[i] << D;
+            }
+            ntt(&shifted)
+        })
+        .collect();
+    Ok(ExpandedPublicKey { a_hat, tr, t1_shifted_hat })
 }
 
 fn build_m_prime(message: &[u8], context: &[u8]) -> JsResult<Vec<u8>> {
@@ -944,11 +966,23 @@ pub(super) fn sign(name: &str, seed: &[u8], message: &[u8], context: &[u8]) -> J
     Ok(sign_internal(p, &key, &m_prime, &rnd))
 }
 
-/// Algorithm 3: ML-DSA.Verify(pk, M, sigma, ctx).
-pub(super) fn verify(name: &str, public: &[u8], signature: &[u8], message: &[u8], context: &[u8]) -> JsResult<bool> {
+pub(super) fn verify_expanded(
+    name: &str,
+    key: &ExpandedPublicKey,
+    signature: &[u8],
+    message: &[u8],
+    context: &[u8],
+) -> JsResult<bool> {
     let p = params(name)?;
     let m_prime = build_m_prime(message, context)?;
-    Ok(verify_internal(p, public, &m_prime, signature))
+    Ok(verify_internal_expanded(p, key, &m_prime, signature))
+}
+
+/// Algorithm 3: ML-DSA.Verify(pk, M, sigma, ctx).
+#[cfg(test)]
+pub(super) fn verify(name: &str, public: &[u8], signature: &[u8], message: &[u8], context: &[u8]) -> JsResult<bool> {
+    let key = expand_public(name, public)?;
+    verify_expanded(name, &key, signature, message, context)
 }
 
 // ----- DER (RFC 9881) ------------------------------------------------------
