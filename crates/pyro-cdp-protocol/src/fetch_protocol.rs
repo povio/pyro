@@ -220,7 +220,28 @@ impl<T> InterceptState<T> {
 /// `*` (no exponential blow-up); worst case O(pattern × url), bounded by
 /// [`MAX_PATTERN_LEN`].
 pub fn wildcard_match(pattern: &str, value: &str) -> bool {
-    let (p, v) = (pattern.as_bytes(), value.as_bytes());
+    if pattern == "*" {
+        return true;
+    }
+    let p = pattern.as_bytes();
+    if !p.contains(&b'?') && !p.contains(&b'\\') {
+        if let Some(rest) = pattern.strip_prefix('*') {
+            if let Some(mid) = rest.strip_suffix('*') {
+                if !mid.contains('*') {
+                    return value.contains(mid);
+                }
+            } else if !rest.contains('*') {
+                return value.ends_with(rest);
+            }
+        } else if let Some(prefix) = pattern.strip_suffix('*') {
+            if !prefix.contains('*') {
+                return value.starts_with(prefix);
+            }
+        } else if !p.contains(&b'*') {
+            return pattern == value;
+        }
+    }
+    let v = value.as_bytes();
     let (mut pi, mut vi) = (0usize, 0usize);
     let mut star: Option<(usize, usize)> = None;
     while vi < v.len() {
@@ -277,17 +298,8 @@ fn utf8_len(first: u8) -> usize {
 /// `postData`. Padding is optional, but when present it must be complete and
 /// only at the end.
 pub fn base64_decode(input: &str) -> CdpResult<Vec<u8>> {
+    use base64::Engine as _;
     let invalid = || CdpError::invalid_params("Invalid base64 data");
-    fn val(c: u8) -> Option<u32> {
-        match c {
-            b'A'..=b'Z' => Some(u32::from(c - b'A')),
-            b'a'..=b'z' => Some(u32::from(c - b'a') + 26),
-            b'0'..=b'9' => Some(u32::from(c - b'0') + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
     let raw = input.as_bytes();
     let padding = raw.iter().rev().take_while(|&&c| c == b'=').count();
     if padding > 0 && (padding > 2 || raw.len() % 4 != 0) {
@@ -297,16 +309,7 @@ pub fn base64_decode(input: &str) -> CdpResult<Vec<u8>> {
     if bytes.len() % 4 == 1 || (padding > 0 && 4 - bytes.len() % 4 != padding) {
         return Err(invalid());
     }
-    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
-    for chunk in bytes.chunks(4) {
-        let mut n = 0u32;
-        for (i, &c) in chunk.iter().enumerate() {
-            n |= val(c).ok_or_else(invalid)? << (18 - 6 * i);
-        }
-        let produced = chunk.len() - 1;
-        out.extend_from_slice(&n.to_be_bytes()[1..1 + produced]);
-    }
-    Ok(out)
+    base64::engine::general_purpose::STANDARD_NO_PAD.decode(bytes).map_err(|_| invalid())
 }
 
 #[cfg(test)]

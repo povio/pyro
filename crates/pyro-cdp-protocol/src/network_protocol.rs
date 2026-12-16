@@ -5,7 +5,7 @@
 //! Playwright 1.59's `crNetworkManager.js` reads. Wiring to a browser
 //! context's `NetClient` lives in the engine host.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
 use bytes::Bytes;
 use http::HeaderMap;
@@ -48,13 +48,24 @@ pub struct Headers<'a>(pub &'a HeaderMap);
 
 impl Serialize for Headers<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut lines: Vec<(&str, &[u8])> = Vec::with_capacity(self.0.len());
-        lines.extend(self.0.iter().map(|(name, value)| (name.as_str(), value.as_bytes())));
+        let len = self.0.len();
+        let mut stack: [(&str, &[u8]); 32] = [("", &[]); 32];
+        let mut heap: Vec<(&str, &[u8])>;
+        let lines: &mut [(&str, &[u8])] = if len <= 32 {
+            for (dst, (name, value)) in stack[..len].iter_mut().zip(self.0.iter()) {
+                *dst = (name.as_str(), value.as_bytes());
+            }
+            &mut stack[..len]
+        } else {
+            heap = Vec::with_capacity(len);
+            heap.extend(self.0.iter().map(|(name, value)| (name.as_str(), value.as_bytes())));
+            &mut heap[..]
+        };
         // Stable, and a header map yields a name's values one after another:
         // a name's lines stay together and in order.
         lines.sort_by(|a, b| a.0.cmp(b.0));
         let mut map = serializer.serialize_map(None)?;
-        let mut rest = &lines[..];
+        let mut rest = &*lines;
         while let [(name, first), tail @ ..] = rest {
             let repeated = tail.iter().take_while(|(n, _)| n == name).count();
             if repeated == 0 {
@@ -621,7 +632,8 @@ pub struct BodyStore {
     budget: BodyBudget,
     bodies: HashMap<RequestId, Body>,
     protocol_ids: HashMap<String, RequestId>,
-    order: VecDeque<RequestId>,
+    head: Option<RequestId>,
+    tail: Option<RequestId>,
     retained: usize,
 }
 
@@ -633,11 +645,13 @@ struct Body {
     textual: bool,
     complete: bool,
     dropped: Option<&'static str>,
+    prev: Option<RequestId>,
+    next: Option<RequestId>,
 }
 
 impl BodyStore {
     pub fn new(budget: BodyBudget) -> Self {
-        Self { budget, bodies: HashMap::new(), protocol_ids: HashMap::new(), order: VecDeque::new(), retained: 0 }
+        Self { budget, bodies: HashMap::new(), protocol_ids: HashMap::new(), head: None, tail: None, retained: 0 }
     }
 
     /// Feeds an event; only response/data/finish/fail events matter.
@@ -646,7 +660,7 @@ impl BodyStore {
             NetEvent::ResponseReceived { id, head, destination, loader_id, frame_id, .. } => {
                 self.remove(*id);
                 if self.bodies.len() >= MAX_RETAINED_BODIES {
-                    if let Some(oldest) = self.order.front().copied() {
+                    if let Some(oldest) = self.head {
                         self.remove(oldest);
                     }
                 }
@@ -661,6 +675,15 @@ impl BodyStore {
                     self.remove(previous);
                 }
                 self.protocol_ids.insert(protocol_id.clone(), *id);
+                let prev = self.tail;
+                if let Some(old_tail) = prev {
+                    if let Some(tail_body) = self.bodies.get_mut(&old_tail) {
+                        tail_body.next = Some(*id);
+                    }
+                } else {
+                    self.head = Some(*id);
+                }
+                self.tail = Some(*id);
                 self.bodies.insert(
                     *id,
                     Body {
@@ -671,9 +694,10 @@ impl BodyStore {
                         textual,
                         complete: false,
                         dropped: None,
+                        prev,
+                        next: None,
                     },
                 );
-                self.order.push_back(*id);
             }
             NetEvent::DataReceived { id, data, .. } => self.append(*id, data),
             NetEvent::LoadingFinished { id, .. } => {
@@ -700,9 +724,21 @@ impl BodyStore {
             self.drop_body(id, "Response body is too large to be retained");
             return;
         }
+        let mut cursor = self.head;
         while !self.budget.try_charge(data.len()) {
             // Make room from this page's oldest other bodies first.
-            let victim = self.order.iter().copied().find(|r| *r != id && self.bodies.get(r).is_some_and(|b| b.len > 0));
+            let mut victim = None;
+            while let Some(r) = cursor {
+                let Some(b) = self.bodies.get(&r) else {
+                    cursor = None;
+                    break;
+                };
+                cursor = b.next;
+                if r != id && b.len > 0 {
+                    victim = Some(r);
+                    break;
+                }
+            }
             match victim {
                 Some(victim) => self.remove(victim),
                 None => {
@@ -733,7 +769,22 @@ impl BodyStore {
             self.protocol_ids.remove(&body.protocol_id);
             self.budget.release(body.len);
             self.retained -= body.len;
-            self.order.retain(|r| *r != id);
+            match body.prev {
+                Some(prev) => {
+                    if let Some(p) = self.bodies.get_mut(&prev) {
+                        p.next = body.next;
+                    }
+                }
+                None => self.head = body.next,
+            }
+            match body.next {
+                Some(next) => {
+                    if let Some(n) = self.bodies.get_mut(&next) {
+                        n.prev = body.prev;
+                    }
+                }
+                None => self.tail = body.prev,
+            }
         }
     }
 
@@ -755,7 +806,8 @@ impl BodyStore {
         self.retained = 0;
         self.bodies.clear();
         self.protocol_ids.clear();
-        self.order.clear();
+        self.head = None;
+        self.tail = None;
     }
 
     /// Bytes this store holds.
@@ -781,13 +833,26 @@ impl BodyStore {
         if !body.complete {
             return Err(CdpError::server("Response body is not available yet"));
         }
+        if !body.textual {
+            let encoded = match body.chunks.as_slice() {
+                [] => String::new(),
+                [single] => base64_encode(single),
+                chunks => {
+                    let mut bytes = Vec::with_capacity(body.len);
+                    for chunk in chunks {
+                        bytes.extend_from_slice(chunk);
+                    }
+                    base64_encode(&bytes)
+                }
+            };
+            return Ok(json!({ "body": encoded, "base64Encoded": true }));
+        }
         let mut bytes = Vec::with_capacity(body.len);
         for chunk in &body.chunks {
             bytes.extend_from_slice(chunk);
         }
         match String::from_utf8(bytes) {
-            Ok(text) if body.textual => Ok(json!({ "body": text, "base64Encoded": false })),
-            Ok(text) => Ok(json!({ "body": base64_encode(text.as_bytes()), "base64Encoded": true })),
+            Ok(text) => Ok(json!({ "body": text, "base64Encoded": false })),
             Err(e) => Ok(json!({ "body": base64_encode(e.as_bytes()), "base64Encoded": true })),
         }
     }

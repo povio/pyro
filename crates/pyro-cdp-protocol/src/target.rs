@@ -612,6 +612,40 @@ pub struct Browser<H: Host> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct TargetInfoReply<'a> {
+    target_info: TargetInfo<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TargetIdReply<'a> {
+    target_id: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionIdReply<'a> {
+    session_id: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DetachedEvent<'a> {
+    session_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_id: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AttachedEvent<'a> {
+    session_id: &'a str,
+    target_info: TargetInfo<'a>,
+    waiting_for_debugger: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct TargetInfo<'a> {
     target_id: &'a str,
     #[serde(rename = "type")]
@@ -1403,7 +1437,7 @@ impl<H: Host> Browser<H> {
                 let target_id = self.targets[index].id.clone();
                 let target = self.target(&target_id)?;
                 let info = self.info(target, &url, &title, true);
-                out.send(msg::result_frame(cmd.id, &serde_json::json!({ "targetInfo": info }), Some(session_id)));
+                out.send(msg::result_frame(cmd.id, &TargetInfoReply { target_info: info }, Some(session_id)));
             }
             // Permission overrides sent on a page session (testdriver's set_permission does) apply
             // to the page's browser context, as on the browser session with its browserContextId.
@@ -1504,7 +1538,7 @@ impl<H: Host> Browser<H> {
                 let (url, title) = (self.host.page_url(target.page), self.host.page_title(target.page));
                 let tab_id = tab_id(target_id);
                 let info = self.tab_info(target, &tab_id, &url, &title);
-                out.send(msg::result_frame(cmd.id, &serde_json::json!({ "targetInfo": info }), Some(session_id)));
+                out.send(msg::result_frame(cmd.id, &TargetInfoReply { target_info: info }, Some(session_id)));
             }
             "Target.detachFromTarget" => {
                 #[derive(Deserialize)]
@@ -1547,7 +1581,7 @@ impl<H: Host> Browser<H> {
         let info = self.tab_info(target, &tab_id, &url, &title);
         out.send(msg::event_frame(
             "Target.attachedToTarget",
-            &serde_json::json!({ "sessionId": session_id, "targetInfo": info, "waitingForDebugger": false }),
+            &AttachedEvent { session_id: &session_id, target_info: info, waiting_for_debugger: false },
             None,
         ));
         Ok(session_id)
@@ -1574,7 +1608,7 @@ impl<H: Host> Browser<H> {
                 }
                 let session_id = self.mint("");
                 self.browser_sessions.insert(session_id.clone());
-                out.send(msg::result_frame(id, &serde_json::json!({ "sessionId": session_id }), None));
+                out.send(msg::result_frame(id, &SessionIdReply { session_id: &session_id }, None));
             }
             "setAutoAttach" => {
                 let params: AutoAttachParams = cmd.params()?;
@@ -1655,46 +1689,74 @@ impl<H: Host> Browser<H> {
                 struct P {
                     target_id: Option<String>,
                 }
-                let info = match cmd.params::<P>()?.target_id {
-                    None => serde_json::json!({
-                        "targetId": "browser", "type": "browser", "title": "", "url": "",
-                        "attached": true, "canAccessOpener": false,
-                    }),
+                match cmd.params::<P>()?.target_id {
+                    None => {
+                        let info = TargetInfo {
+                            target_id: "browser",
+                            kind: "browser",
+                            title: "",
+                            url: "",
+                            attached: true,
+                            can_access_opener: false,
+                            opener_id: None,
+                            opener_frame_id: None,
+                            browser_context_id: None,
+                        };
+                        out.send(msg::result_frame(id, &TargetInfoReply { target_info: info }, cmd.session_id()));
+                    }
                     Some(target_id) => {
                         let target = self.target(&target_id)?;
                         let url = self.host.page_url(target.page);
                         let title = self.host.page_title(target.page);
                         let attached = self.sessions.values().any(|s| !s.tab && s.target_id == target.id);
-                        serde_json::to_value(self.info(target, &url, &title, attached)).expect("serializable")
+                        let info = self.info(target, &url, &title, attached);
+                        out.send(msg::result_frame(id, &TargetInfoReply { target_info: info }, cmd.session_id()));
                     }
                 };
-                out.send(msg::result_frame(id, &serde_json::json!({ "targetInfo": info }), cmd.session_id()));
             }
             "getTargets" => {
                 #[derive(Deserialize)]
                 struct P {
                     filter: Option<Vec<TargetFilter>>,
                 }
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct TargetInfosReply<'a> {
+                    target_infos: Vec<TargetInfo<'a>>,
+                }
                 // Only page targets exist (the browser target is never listed,
                 // as with Chrome's default filter).
                 let pages = includes(cmd.params::<P>()?.filter.as_deref(), "page", true);
-                let infos: Vec<serde_json::Value> = self
+                let meta: Vec<(String, String, bool)> = if pages {
+                    self.targets
+                        .iter()
+                        .map(|t| {
+                            let url = self.host.page_url(t.page);
+                            let title = self.host.page_title(t.page);
+                            let attached = self.sessions.values().any(|s| !s.tab && s.target_id == t.id);
+                            (url, title, attached)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let infos: Vec<TargetInfo<'_>> = self
                     .targets
                     .iter()
-                    .filter(|_| pages)
-                    .map(|t| {
-                        let url = self.host.page_url(t.page);
-                        let title = self.host.page_title(t.page);
-                        let attached = self.sessions.values().any(|s| !s.tab && s.target_id == t.id);
-                        serde_json::to_value(self.info(t, &url, &title, attached)).expect("serializable")
-                    })
+                    .zip(&meta)
+                    .map(|(t, (url, title, attached))| self.info(t, url, title, *attached))
                     .collect();
-                out.send(msg::result_frame(id, &serde_json::json!({ "targetInfos": infos }), cmd.session_id()));
+                out.send(msg::result_frame(id, &TargetInfosReply { target_infos: infos }, cmd.session_id()));
             }
             "getBrowserContexts" => {
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Reply<'a> {
+                    browser_context_ids: Vec<&'a str>,
+                }
                 let ids: Vec<&str> =
                     self.contexts.iter().filter(|c| !c.is_default && !c.hidden).map(|c| c.id.as_str()).collect();
-                out.send(msg::result_frame(id, &serde_json::json!({ "browserContextIds": ids }), cmd.session_id()));
+                out.send(msg::result_frame(id, &Reply { browser_context_ids: ids }, cmd.session_id()));
             }
             "createBrowserContext" => {
                 // disposeOnDetach is implied: every context of a connection
@@ -1742,9 +1804,14 @@ impl<H: Host> Browser<H> {
                         return Err(e);
                     }
                 }
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Reply<'a> {
+                    browser_context_id: &'a str,
+                }
                 out.send(msg::result_frame(
                     id,
-                    &serde_json::json!({ "browserContextId": context_id }),
+                    &Reply { browser_context_id: &context_id },
                     cmd.session_id(),
                 ));
             }
@@ -1810,7 +1877,7 @@ impl<H: Host> Browser<H> {
                         return Err(error);
                     }
                 }
-                out.send(msg::result_frame(id, &serde_json::json!({ "targetId": target_id }), cmd.session_id()));
+                out.send(msg::result_frame(id, &TargetIdReply { target_id: &target_id }, cmd.session_id()));
             }
             "closeTarget" => {
                 #[derive(Deserialize)]
@@ -1818,10 +1885,14 @@ impl<H: Host> Browser<H> {
                 struct P {
                     target_id: String,
                 }
+                #[derive(Serialize)]
+                struct Reply {
+                    success: bool,
+                }
                 let target_id = cmd.params::<P>()?.target_id;
                 self.target(&target_id)?;
                 self.close_target(&target_id, out);
-                out.send(msg::result_frame(id, &serde_json::json!({ "success": true }), cmd.session_id()));
+                out.send(msg::result_frame(id, &Reply { success: true }, cmd.session_id()));
             }
             "attachToTarget" => {
                 #[derive(Deserialize)]
@@ -1837,7 +1908,7 @@ impl<H: Host> Browser<H> {
                 }
                 self.target(&params.target_id)?;
                 let session_id = self.attach(&params.target_id, cmd.session_id(), false, out)?;
-                out.send(msg::result_frame(id, &serde_json::json!({ "sessionId": session_id }), cmd.session_id()));
+                out.send(msg::result_frame(id, &SessionIdReply { session_id: &session_id }, cmd.session_id()));
             }
             "detachFromTarget" => {
                 #[derive(Deserialize)]
@@ -1986,7 +2057,11 @@ impl<H: Host> Browser<H> {
             for child in children {
                 self.detach_session(&child, out);
             }
-            out.send(msg::event_frame("Target.detachedFromTarget", &serde_json::json!({"sessionId":session_id}), None));
+            out.send(msg::event_frame(
+                "Target.detachedFromTarget",
+                &DetachedEvent { session_id, target_id: None },
+                None,
+            ));
             return;
         }
         let Some(session) = self.sessions.get(session_id) else { return };
@@ -2008,9 +2083,10 @@ impl<H: Host> Browser<H> {
             self.host.worker_session_detached(worker, session_id);
         }
         if session.tab {
+            let tid = tab_id(&session.target_id);
             out.send(msg::event_frame(
                 "Target.detachedFromTarget",
-                &serde_json::json!({ "sessionId": session_id, "targetId": tab_id(&session.target_id) }),
+                &DetachedEvent { session_id, target_id: Some(&tid) },
                 None,
             ));
             return;
@@ -2020,7 +2096,7 @@ impl<H: Host> Browser<H> {
         }
         out.send(msg::event_frame(
             "Target.detachedFromTarget",
-            &serde_json::json!({ "sessionId": session_id, "targetId": session.target_id }),
+            &DetachedEvent { session_id, target_id: Some(&session.target_id) },
             session.parent.as_deref(),
         ));
     }
@@ -2036,9 +2112,10 @@ impl<H: Host> Browser<H> {
             }
             if *tab {
                 if self.sessions.remove(session_id).is_some() {
+                    let tid = tab_id(target_id);
                     out.send(msg::event_frame(
                         "Target.detachedFromTarget",
-                        &serde_json::json!({ "sessionId": session_id, "targetId": tab_id(target_id) }),
+                        &DetachedEvent { session_id, target_id: Some(&tid) },
                         None,
                     ));
                 }
@@ -2050,7 +2127,7 @@ impl<H: Host> Browser<H> {
                 }
                 out.send(msg::event_frame(
                     "Target.detachedFromTarget",
-                    &serde_json::json!({ "sessionId": session_id, "targetId": target_id }),
+                    &DetachedEvent { session_id, target_id: Some(target_id) },
                     session.parent.as_deref(),
                 ));
             }
@@ -2062,18 +2139,11 @@ impl<H: Host> Browser<H> {
             }
             self.host.close_page(target.page);
             if self.discover {
-                out.send(msg::event_frame(
-                    "Target.targetDestroyed",
-                    &serde_json::json!({ "targetId": target_id }),
-                    None,
-                ));
+                out.send(msg::event_frame("Target.targetDestroyed", &TargetIdReply { target_id }, None));
             }
             if self.discover_tabs {
-                out.send(msg::event_frame(
-                    "Target.targetDestroyed",
-                    &serde_json::json!({ "targetId": tab_id(target_id) }),
-                    None,
-                ));
+                let tid = tab_id(target_id);
+                out.send(msg::event_frame("Target.targetDestroyed", &TargetIdReply { target_id: &tid }, None));
             }
         }
     }

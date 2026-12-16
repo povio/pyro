@@ -212,13 +212,19 @@ fn split_location(location: &str) -> (&str, Option<i64>, Option<i64>) {
 /// format Playwright splits into name/message/stack for `pageerror` and
 /// evaluation errors. Line/column are printed 1-based like V8.
 pub fn v8_style_description(name: &str, message: &str, frames: &[CallFrame]) -> String {
-    let mut out = if message.is_empty() { name.to_owned() } else { format!("{name}: {message}") };
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(name.len() + message.len() + 2 + frames.len() * 48);
+    out.push_str(name);
+    if !message.is_empty() {
+        out.push_str(": ");
+        out.push_str(message);
+    }
     for f in frames {
         let function = if f.function_name.is_empty() { "<anonymous>" } else { &f.function_name };
         if f.url.is_empty() {
-            out.push_str(&format!("\n    at {function} (native)"));
+            let _ = write!(out, "\n    at {function} (native)");
         } else {
-            out.push_str(&format!("\n    at {function} ({}:{}:{})", f.url, f.line_number + 1, f.column_number + 1));
+            let _ = write!(out, "\n    at {function} ({}:{}:{})", f.url, f.line_number + 1, f.column_number + 1);
         }
     }
     out
