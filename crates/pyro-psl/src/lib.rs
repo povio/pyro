@@ -2,7 +2,7 @@
 
 include!(concat!(env!("OUT_DIR"), "/psl_table.rs"));
 
-const TABLE_MASK: usize = 32768 - 1;
+const TABLE_MASK: usize = 16384 - 1;
 const ROOT_PARENT: u16 = u16::MAX - 1;
 
 #[repr(C)]
@@ -60,11 +60,46 @@ impl Entry {
 
 #[inline(always)]
 fn hash_edge(parent: u16, b: &[u8]) -> usize {
-    let mut h = (parent as u32).wrapping_mul(0x9e37_79b9) ^ (b.len() as u32);
-    for &byte in b {
-        h = (h.rotate_left(5) ^ (byte as u32)).wrapping_mul(0x9e37_79b9);
+    let len = b.len();
+    let mut h = (parent as u64).wrapping_mul(0x517c_c1b7_2722_0a95) ^ (len as u64);
+    if len >= 8 {
+        let mut i = 0;
+        while i + 8 <= len {
+            let w = u64::from_le_bytes([
+                b[i],
+                b[i + 1],
+                b[i + 2],
+                b[i + 3],
+                b[i + 4],
+                b[i + 5],
+                b[i + 6],
+                b[i + 7],
+            ]);
+            h = (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+            i += 8;
+        }
+        if i < len {
+            let tail = u64::from_le_bytes([
+                b[len - 8],
+                b[len - 7],
+                b[len - 6],
+                b[len - 5],
+                b[len - 4],
+                b[len - 3],
+                b[len - 2],
+                b[len - 1],
+            ]);
+            h = (h.rotate_left(5) ^ tail).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    } else if len >= 4 {
+        let lo = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64;
+        let hi = u32::from_le_bytes([b[len - 4], b[len - 3], b[len - 2], b[len - 1]]) as u64;
+        h = (h ^ lo ^ (hi << 32)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    } else if len > 0 {
+        let w = (b[0] as u64) | ((b[len >> 1] as u64) << 8) | ((b[len - 1] as u64) << 16);
+        h = (h ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
-    (h as usize) & TABLE_MASK
+    ((h ^ (h >> 32)) as usize) & TABLE_MASK
 }
 
 #[inline(always)]
@@ -94,19 +129,23 @@ fn rfind_byte(haystack: &[u8], needle: u8) -> Option<usize> {
     None
 }
 
+/// Returns `(suffix_len, domain_start_hint)` for `body` (with any trailing `.` stripped).
+/// `domain_start_hint` is `Some(idx)` when the registrable root label was already
+/// scanned during trie traversal, avoiding a redundant `rfind_byte` in `domain_str`.
 #[inline(always)]
-fn lookup_suffix_len(body: &[u8]) -> usize {
+fn lookup_suffix_and_domain(body: &[u8]) -> (usize, Option<usize>) {
     let (mut pos, tld) = match rfind_byte(body, b'.') {
         Some(dot) => (dot, &body[dot + 1..]),
         None => (0, body),
     };
 
     let Some(mut node) = lookup_edge(ROOT_PARENT, tld) else {
-        return tld.len();
+        return (tld.len(), None);
     };
 
     let mut current_len = tld.len();
     let mut best_len = if node.is_suffix() { current_len } else { 0 };
+    let mut domain_start_hint = None;
 
     while pos > 0 {
         if !node.has_children() {
@@ -116,43 +155,51 @@ fn lookup_suffix_len(body: &[u8]) -> usize {
                     None => 0,
                 };
                 best_len = current_len + 1 + (pos - label_start);
+                domain_start_hint = None;
             }
             break;
         }
 
         let end = pos;
-        let (next_pos, label) = match rfind_byte(&body[..end], b'.') {
-            Some(dot) => (dot, &body[dot + 1..end]),
-            None => (0, &body[..end]),
+        let (next_pos, label_start, label) = match rfind_byte(&body[..end], b'.') {
+            Some(dot) => (dot, dot + 1, &body[dot + 1..end]),
+            None => (0, 0, &body[..end]),
         };
 
         if let Some(child) = lookup_edge(node.id, label) {
             if child.is_exception() {
                 best_len = current_len;
+                domain_start_hint = Some(label_start);
                 break;
             }
             current_len += 1 + label.len();
             if child.is_suffix() {
                 best_len = current_len;
+                domain_start_hint = None;
             }
             node = child;
             pos = next_pos;
         } else {
             if node.has_wildcard() {
                 best_len = current_len + 1 + label.len();
+                domain_start_hint = None;
+            } else if best_len == current_len {
+                domain_start_hint = Some(label_start);
             }
             break;
         }
     }
 
-    best_len
+    (best_len, domain_start_hint)
 }
 
 /// Returns `true` if `name` is itself a public suffix (e.g. `com`, `co.uk`, `github.io`).
 #[inline]
 pub fn is_public_suffix(name: &str) -> bool {
     let bytes = name.as_bytes();
-    !bytes.is_empty() && bytes.last() != Some(&b'.') && lookup_suffix_len(bytes) == bytes.len()
+    !bytes.is_empty()
+        && bytes.last() != Some(&b'.')
+        && lookup_suffix_and_domain(bytes).0 == bytes.len()
 }
 
 /// The public suffix of `name`, e.g. `co.uk` for `www.example.co.uk`.
@@ -165,7 +212,7 @@ pub fn suffix_str(name: &str) -> Option<&str> {
     } else {
         bytes
     };
-    let len = lookup_suffix_len(body);
+    let (len, _) = lookup_suffix_and_domain(body);
     if len == 0 && !fqdn {
         None
     } else {
@@ -184,15 +231,20 @@ pub fn domain_str(name: &str) -> Option<&str> {
     } else {
         bytes
     };
-    let len = lookup_suffix_len(body);
+    let (len, domain_start_hint) = lookup_suffix_and_domain(body);
     let suffix_len = if fqdn { len + 1 } else { len };
     if suffix_len == 0 || bytes.len() < suffix_len + 2 {
         return None;
     }
-    let subdomain = &bytes[..bytes.len() - suffix_len - 1];
-    let start = match rfind_byte(subdomain, b'.') {
-        Some(dot) => dot + 1,
-        None => 0,
+    let start = match domain_start_hint {
+        Some(start) => start,
+        None => {
+            let subdomain = &bytes[..bytes.len() - suffix_len - 1];
+            match rfind_byte(subdomain, b'.') {
+                Some(dot) => dot + 1,
+                None => 0,
+            }
+        }
     };
     Some(&name[start..body.len()])
 }
@@ -230,6 +282,7 @@ mod tests {
         assert_eq!(domain_str(""), None);
         assert_eq!(suffix_str("."), Some(""));
         assert_eq!(domain_str("."), None);
+        assert_eq!(domain_str("ab."), None);
 
         // is_public_suffix
         assert!(is_public_suffix("com"));
