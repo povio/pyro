@@ -4,9 +4,10 @@ name: Docs
 # its Robodev Lite project (website/robodev/.robodev) when main changes.
 # The deploy needs the project's deploy key as the ROBODEV_DEPLOY_KEY secret
 # (Robodev project → Connect → Deploy keys); without it the deploy step is skipped.
-# The WPT status pages (/status/wpt.html) are generated from the wpt-results branch (bench/wpt/status-export.mjs),
-# so the site also rebuilds after each passing WPT run on main, whose `status` job pushes that branch.
-# (A push to wpt-results itself starts nothing: GitHub reads a push's workflows from the pushed branch, which has none.)
+# The WPT status pages (/status/wpt.html) are generated from the wpt-results branch (bench/wpt/status-export.mjs)
+# and the benchmark dashboard (/benchmarks/overview.html) from the bench-results branch (bench/scripts/bench-export.mjs),
+# so the site also rebuilds after each passing WPT or Benchmarks run on main.
+# (A push to wpt-results or bench-results itself starts nothing: GitHub reads a push's workflows from the pushed branch, which has none.)
 
 on:
   pull_request:
@@ -14,14 +15,16 @@ on:
       - website/**
       - .github/workflows/docs.yml
       - bench/wpt/status-export.mjs
+      - bench/scripts/bench-export.mjs
   push:
     branches: [main]
     paths:
       - website/**
       - .github/workflows/docs.yml
       - bench/wpt/status-export.mjs
+      - bench/scripts/bench-export.mjs
   workflow_run:
-    workflows: [WPT]
+    workflows: [WPT, Benchmarks]
     types: [completed]
     branches: [main]
   workflow_dispatch:
@@ -51,6 +54,15 @@ jobs:
             echo "WPT_RESULTS_DIR=$RUNNER_TEMP/wpt-results" >> "$GITHUB_ENV"
           else
             echo "::warning::no wpt-results branch; the status page is a placeholder"
+          fi
+      - name: Fetch the benchmark results
+        working-directory: .
+        run: |
+          if git fetch --depth=1 origin bench-results; then
+            git worktree add --detach "$RUNNER_TEMP/bench-results" FETCH_HEAD
+            echo "BENCH_RESULTS_DIR=$RUNNER_TEMP/bench-results" >> "$GITHUB_ENV"
+          else
+            echo "::warning::no bench-results branch; using static fallback benchmark data"
           fi
       - uses: oven-sh/setup-bun@v2
         with:

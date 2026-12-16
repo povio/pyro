@@ -347,7 +347,7 @@ watch(activeTopic, () => {
           <summary>Methodology, hardware &amp; statistical notes</summary>
           <p>
             {{ topic.methodology }} Binary SHA-256: <code>{{ BENCHMARK_META.binarySha }}</code>.
-            All numbers were recorded on {{ BENCHMARK_META.host }}; Linux benchmarks are not yet published.
+            Core 3-way CDP, pagination, and locator benchmarks reflect commit <code>{{ BENCHMARK_META.commit }}</code> ({{ BENCHMARK_META.date }}) on {{ BENCHMARK_META.host }}<template v-if="BENCHMARK_META.isLive && BENCHMARK_META.runUrl"> (<a :href="BENCHMARK_META.runUrl" target="_blank" rel="noreferrer">CI run</a>)</template>; supplementary local-only suites (corpus PDF, JS PDF libs, agent CLI, visual parity) retain their latest recorded baselines.
           </p>
         </details>
       </div>

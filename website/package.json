@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "vitepress dev docs",
-    "build": "bun tools/wpt-status.mjs && vitepress build docs && bun tools/wpt-status.mjs --pages",
+    "build": "bun tools/wpt-status.mjs && bun tools/bench-data.mjs && vitepress build docs && bun tools/wpt-status.mjs --pages",
     "preview": "vitepress preview docs",
     "deploy": "bunx robodev@0.95.0 deploy --force",
     "status": "bun tools/wpt-status.mjs"

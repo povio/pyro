@@ -142,6 +142,39 @@ jobs:
             --summary "$GITHUB_STEP_SUMMARY" \
             $EXTRA_ARGS
 
+      - name: Write benchmark metadata
+        if: always()
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench-out"
+          host_os="$(. /etc/os-release && echo "${PRETTY_NAME:-Linux}")"
+          cpu_model="$(lscpu 2>/dev/null | awk -F: '/Model name/{gsub(/^[ \t]+/, "", $2); print $2; exit}')"
+          cpus="$(nproc)"
+          if [ -n "$cpu_model" ]; then
+            host="${host_os} x64 (${cpus} CPUs, ${cpu_model})"
+          else
+            host="${host_os} x64 (${cpus} CPUs)"
+          fi
+          lp_ver="$("$LIGHTPANDA_BIN" version 2>/dev/null | head -n 1 | tr -d '\r' || true)"
+          chrome_ver="$("$CHROME_BIN" --version 2>/dev/null | head -n 1 | tr -d '\r' || true)"
+          pyro_ver="$("$PWD/target/release/pyro" version 2>/dev/null | head -n 1 | tr -d '\r' || true)"
+          HOST_DESC="$host" LP_VER="$lp_ver" CHROME_VER="$chrome_ver" PYRO_VER="$pyro_ver" bun -e '
+            const fs = require("node:fs");
+            const meta = {
+              host: process.env.HOST_DESC,
+              lightpandaVersion: process.env.LP_VER,
+              chromeVersion: process.env.CHROME_VER,
+              pyroVersion: process.env.PYRO_VER,
+              runId: process.env.RUN_ID,
+              runUrl: process.env.RUN_URL,
+              event: process.env.EVENT_NAME,
+            };
+            fs.writeFileSync(process.env.RUNNER_TEMP + "/bench-out/meta.json", JSON.stringify(meta, null, 2));
+          '
+
       - name: Upload benchmark artifacts
         if: always()
         uses: actions/upload-artifact@v4
@@ -150,3 +183,52 @@ jobs:
           path: ${{ runner.temp }}/bench-out/*.json
           if-no-files-found: ignore
           retention-days: 14
+
+  publish:
+    needs: [bench]
+    if: ${{ !cancelled() && needs.bench.result == 'success' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: bench-results
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.4'
+      - uses: actions/download-artifact@v4
+        with:
+          name: benchmark-results
+          path: ${{ runner.temp }}/bench-out
+      - name: Export results to the bench-results branch
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          date="$(git show -s --format=%cI "$SHA")"
+          subject="$(git show -s --format=%s "$SHA")"
+          for attempt in 1 2 3 4 5; do
+            rm -rf "$RUNNER_TEMP/results"
+            if git fetch --depth=1 origin bench-results; then
+              git worktree add --detach "$RUNNER_TEMP/results" FETCH_HEAD
+            else
+              git worktree add --detach "$RUNNER_TEMP/results" && git -C "$RUNNER_TEMP/results" checkout --orphan bench-results-new && git -C "$RUNNER_TEMP/results" rm -rfq .
+            fi
+            bun bench/scripts/bench-export.mjs export \
+              --data "$RUNNER_TEMP/results" \
+              --cdp "$RUNNER_TEMP/bench-out/cdp-3way.json" \
+              --locators "$RUNNER_TEMP/bench-out/locators-3way.json" \
+              --pdf "$RUNNER_TEMP/bench-out/pdf-print.json" \
+              --meta "$RUNNER_TEMP/bench-out/meta.json" \
+              --sha "$SHA" --date "$date" --subject "$subject"
+            git -C "$RUNNER_TEMP/results" add -A
+            git -C "$RUNNER_TEMP/results" commit -qm "Benchmarks for ${SHA:0:10}"
+            if git -C "$RUNNER_TEMP/results" push origin HEAD:refs/heads/bench-results; then exit 0; fi
+            git worktree remove --force "$RUNNER_TEMP/results"
+            sleep $((attempt * 5))
+          done
+          exit 1
