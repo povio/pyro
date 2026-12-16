@@ -1007,6 +1007,7 @@ pub(crate) fn update_frame_documents_of(frames: &frames::FrameHost, main: Option
     let mut documents = Vec::new();
     let mut frame_animations = Vec::new();
     let mut frame_video_cues = Vec::new();
+    let mut updated_frames: rustc_hash::FxHashSet<frames::FrameKey> = Default::default();
     for (_, key) in keys {
         if only.is_some_and(|only| !only.contains(&key)) {
             continue;
@@ -1028,27 +1029,62 @@ pub(crate) fn update_frame_documents_of(frames: &frames::FrameHost, main: Option
         let table = page_dom.dom.try_borrow().map(|dom| dom.frame_table(page_dom.document())).unwrap_or_default();
         let start = transitions.len();
         page_dom.transition_frames(&table.nonce, &mut transitions);
-        let (snapshot, animations, cues) = page_dom.render_snapshot_frame(&base, &transitions[start..]);
-        let document = pyro_dom::FrameDocument {
-            html: snapshot.html,
-            document_url: (url != base).then_some(url),
-            url: base,
-            scroll: (snapshot.scroll_x, snapshot.scroll_y),
-            client,
-            frames: table,
-            // pyro: its own sheets, with it (never merged into the page's by URL).
-            sheets: snapshot.sheets.into_iter().collect(),
-            highlights: snapshot.frame_highlights,
-            vertical_scroll_disabled: snapshot.vertical_scroll_disabled,
-            xml_document: snapshot.xml_document,
+        let child_updated = !updated_frames.is_empty() && frames.child_keys(key).iter().any(|c| updated_frames.contains(c));
+        let stamp = if transitions[start..].is_empty() && !child_updated {
+            page_dom.try_layout().zip(page_dom.dom.try_borrow().ok()).map(|(l, dom)| l.observation_stamp(&dom))
+        } else {
+            None
         };
-        if let Ok(mut dom) = page_dom.dom.try_borrow_mut() {
-            dom.set_frame_document(owner, Some(document.clone()));
-        }
+        let cached = stamp.and_then(|stamp| {
+            let cache = frames.snapshot_cache.borrow();
+            let entry = cache.get(&key)?;
+            (entry.stamp == stamp && entry.client == client && entry.base == base && entry.url == url)
+                .then(|| entry.clone())
+        });
+        let (document, animations, cues) = if let Some(cached) = cached {
+            (cached.document, cached.animations, cached.cues)
+        } else {
+            updated_frames.insert(key);
+            let (snapshot, animations, cues) = page_dom.render_snapshot_frame(&base, &transitions[start..]);
+            let document = pyro_dom::FrameDocument {
+                html: snapshot.html,
+                document_url: (url != base).then_some(url.clone()),
+                url: base.clone(),
+                scroll: (snapshot.scroll_x, snapshot.scroll_y),
+                client: client.clone(),
+                frames: table,
+                // pyro: its own sheets, with it (never merged into the page's by URL).
+                sheets: snapshot.sheets.into_iter().collect(),
+                highlights: snapshot.frame_highlights,
+                vertical_scroll_disabled: snapshot.vertical_scroll_disabled,
+                xml_document: snapshot.xml_document,
+            };
+            if let Ok(mut dom) = page_dom.dom.try_borrow_mut() {
+                dom.set_frame_document(owner, Some(document.clone()));
+            }
+            let animations = animations.map(std::sync::Arc::new);
+            if let Some(stamp) = stamp {
+                frames.snapshot_cache.borrow_mut().insert(
+                    key,
+                    frames::CachedFrameSnapshot {
+                        stamp,
+                        client,
+                        base,
+                        url,
+                        document: document.clone(),
+                        animations: animations.clone(),
+                        cues: cues.clone(),
+                    },
+                );
+            }
+            (document, animations, cues)
+        };
         if !cues.is_empty() {
             frame_video_cues.push((document.client.clone(), cues));
         }
-        frame_animations.push((document.client.clone(), animations));
+        if let Some(animations) = animations {
+            frame_animations.push((document.client.clone(), animations));
+        }
         documents.push((owner, document));
     }
     let store = main.map(|p| p.dom.clone());
@@ -1056,18 +1092,12 @@ pub(crate) fn update_frame_documents_of(frames: &frames::FrameHost, main: Option
         if let Ok(mut dom) = store.try_borrow_mut() {
             if only.is_some() {
                 // (Each frame's document is set above; those of the frames left out stay.)
-                dom.frame_animations = frame_animations
-                    .into_iter()
-                    .filter_map(|(client, frame)| Some((client, std::sync::Arc::new(frame?))))
-                    .collect();
+                dom.frame_animations = frame_animations.into_iter().collect();
                 dom.frame_video_cues = frame_video_cues.into_iter().collect();
                 return transitions;
             }
             dom.set_frame_documents(&frame_tree_documents_of(frames, main), documents);
-            dom.frame_animations = frame_animations
-                .into_iter()
-                .filter_map(|(client, frame)| Some((client, std::sync::Arc::new(frame?))))
-                .collect();
+            dom.frame_animations = frame_animations.into_iter().collect();
             dom.frame_video_cues = frame_video_cues.into_iter().collect();
         }
     }
@@ -1452,7 +1482,7 @@ impl Browser {
                 dom.end_task_time();
             }
         }
-        let pages: Vec<_> = self.pages.iter().filter(|p| !Self::page_idle(p)).map(|p| p.id).collect();
+        let pages: smallvec::SmallVec<[PageId; 4]> = self.pages.iter().filter(|p| !Self::page_idle(p)).map(|p| p.id).collect();
         for id in pages {
             let Some(host) = self.page(id).map(|p| p.frames.clone()) else { continue };
             self.sync_root(id);
@@ -2786,6 +2816,11 @@ impl Browser {
         let page = &mut self.pages[index];
         page.root_dirty.set(true);
         Some(page)
+    }
+
+    pub(crate) fn page_mut_untracked(&mut self, id: PageId) -> Option<&mut Page> {
+        let index = self.page_index(id)?;
+        Some(&mut self.pages[index])
     }
 
     /// Changes this page's navigator and native request defaults atomically.

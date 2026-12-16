@@ -386,6 +386,19 @@ pub(crate) struct FrameHost {
     /// Snapshotted child frame session histories queued for restoration when a container
     /// document commits via `HistoryHandling::Traverse`, consumed in child creation order.
     pending_child_restores: RefCell<std::collections::HashMap<FrameKey, std::collections::VecDeque<crate::nav::ChildHistorySnapshot>>>,
+    /// Cached child-frame snapshots keyed by `FrameKey`, invalidated by `(observation_stamp, client, base, url)` or descendant updates.
+    pub(crate) snapshot_cache: RefCell<rustc_hash::FxHashMap<FrameKey, CachedFrameSnapshot>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct CachedFrameSnapshot {
+    pub(crate) stamp: ((u64, u64, u32, u32), u64),
+    pub(crate) client: String,
+    pub(crate) base: String,
+    pub(crate) url: String,
+    pub(crate) document: pyro_dom::FrameDocument,
+    pub(crate) animations: Option<std::sync::Arc<pyro_dom::animation::AnimationFrame>>,
+    pub(crate) cues: Vec<(u64, String)>,
 }
 type OriginKeying = Rc<RefCell<std::collections::HashMap<String, bool>>>;
 
@@ -660,6 +673,7 @@ impl FrameHost {
             attribute_navigation: RefCell::new(Vec::new()),
             hidden_checked_at: Cell::new(None),
             pending_child_restores: RefCell::default(),
+            snapshot_cache: RefCell::default(),
             focus: RefCell::new(crate::focus::FocusState::new(id)),
         });
         host.creator_secure.set(Some(creator_secure));
@@ -795,6 +809,7 @@ impl FrameHost {
             attribute_navigation: RefCell::new(Vec::new()),
             hidden_checked_at: Cell::new(None),
             pending_child_restores: RefCell::default(),
+            snapshot_cache: RefCell::default(),
             focus: RefCell::new(crate::focus::FocusState::new(page)),
         })
     }
@@ -1197,33 +1212,28 @@ impl FrameHost {
             // name through the same proxy (the ECMAScript builtins, and `DOMException`, which errors made by natives
             // are made from), minus the ones that run code (`eval`, `Function`, `WebAssembly`). `undefined`, `NaN`,
             // `Infinity` and `globalThis` cannot be deleted at all.
-            let keep: Vec<_> = [
-                "window", "self", "frames", "length", "top", "opener", "parent", "closed", "location", "close", "focus", "blur",
-                "postMessage", "DOMException", "Object", "Array", "RegExp", "Iterator", "SuppressedError", "DisposableStack",
-                "AsyncDisposableStack", "String", "Promise", "BigInt", "Symbol", "Intl", "Temporal", "Reflect", "Proxy",
-                "WeakMap", "Set", "Error", "Date", "Map", "WeakSet", "ArrayBuffer", "SharedArrayBuffer", "DataView", "JSON",
-                "Number", "Boolean", "Math", "Atomics", "WeakRef", "FinalizationRegistry", "AggregateError", "EvalError",
-                "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError", "Int8Array", "Uint8Array",
-                "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float16Array",
-                "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "isFinite", "isNaN", "parseFloat",
-                "parseInt", "decodeURI", "decodeURIComponent", "encodeURI", "encodeURIComponent", "escape", "unescape",
-            ]
-            .iter()
-            .map(|name| scope.string(name))
-            .collect();
-            let keep = scope.array(&keep)?;
-            // (The global is passed in: the sweep deletes `globalThis` and `Object` too, and must not look either up
-            // by name once they are gone.)
             let sweep = scope.eval(
-                "(function (keep, g, names, del) { for (const k of names(g)) { if (!keep.includes(k)) { try { del(g, k); } catch (e) {} } } })",
+                r#"(function (g, names) {
+  const keep = new Set([
+    "window","self","frames","length","top","opener","parent","closed","location","close","focus","blur",
+    "postMessage","DOMException","Object","Array","RegExp","Iterator","SuppressedError","DisposableStack",
+    "AsyncDisposableStack","String","Promise","BigInt","Symbol","Intl","Temporal","Reflect","Proxy",
+    "WeakMap","Set","Error","Date","Map","WeakSet","ArrayBuffer","SharedArrayBuffer","DataView","JSON",
+    "Number","Boolean","Math","Atomics","WeakRef","FinalizationRegistry","AggregateError","EvalError",
+    "RangeError","ReferenceError","SyntaxError","TypeError","URIError","Int8Array","Uint8Array",
+    "Uint8ClampedArray","Int16Array","Uint16Array","Int32Array","Uint32Array","Float16Array",
+    "Float32Array","Float64Array","BigInt64Array","BigUint64Array","isFinite","isNaN","parseFloat",
+    "parseInt","decodeURI","decodeURIComponent","encodeURI","encodeURIComponent","escape","unescape"
+  ]);
+  for (const k of names(g)) { if (!keep.has(k)) { try { delete g[k]; } catch (e) {} } }
+})"#,
                 Some("shield.js"),
                 1,
             )?;
             let names = object.get("getOwnPropertyNames")?;
-            let del = scope.eval("(function (g, k) { return delete g[k]; })", Some("shield.js"), 1)?;
             sweep.as_object().ok_or(JsError::ContextDestroyed)?.call(
                 None,
-                &[keep.value(), scope.global().value(), names, del],
+                &[scope.global().value(), names],
             )?;
         }
         if !shield.adopt_global_proxy(&kept.proxy)? {
@@ -2259,7 +2269,11 @@ impl Browser {
         }
     }
     pub(crate) fn doc_mut(&mut self, key: FrameKey) -> Option<DocumentMut<'_>> {
-        let page = self.page_mut(key.page)?;
+        let page = if key.child.is_none() {
+            self.page_mut(key.page)?
+        } else {
+            self.page_mut_untracked(key.page)?
+        };
         match key.child {
             None => Some(StateMut::Direct(&mut page.document)),
             Some(id) => {
@@ -2645,6 +2659,9 @@ impl FrameHost {
 
     /// The other live pages sharing this page's DOM store, through openers and popups.
     pub(crate) fn dom_group(&self) -> Vec<Rc<FrameHost>> {
+        if self.dom_peers.borrow().is_empty() {
+            return Vec::new();
+        }
         let mut out: Vec<Rc<FrameHost>> = Vec::new();
         let mut todo: Vec<Rc<FrameHost>> = self.dom_peers.borrow().iter().filter_map(std::rc::Weak::upgrade).collect();
         while let Some(host) = todo.pop() {

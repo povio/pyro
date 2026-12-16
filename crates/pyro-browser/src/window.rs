@@ -1704,10 +1704,13 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
         && (pyro_webapi::perf::needs_presentation_tick(&w.target.page)
             || tree_realms.iter().any(|(_, frame, _)| pyro_webapi::perf::needs_presentation_tick(frame)));
     if needs_tick {
-        let waited_from = std::time::Instant::now();
-        while presented <= paint_time && waited_from.elapsed() < std::time::Duration::from_micros(500) {
-            std::hint::spin_loop();
-            presented = w.now_ms();
+        // A frozen page clock (virtual time policy) never moves: skip the spin-wait completely.
+        if !crate::clock::frozen() {
+            let waited_from = std::time::Instant::now();
+            while presented <= paint_time && waited_from.elapsed() < std::time::Duration::from_micros(110) {
+                std::hint::spin_loop();
+                presented = w.now_ms();
+            }
         }
         if presented <= paint_time {
             presented = ((paint_time * 10.0).round() + 1.0) / 10.0;

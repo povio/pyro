@@ -1261,6 +1261,16 @@ impl ResourceLoader for NetLoader {
                 render_blocking: false,
             }))
         };
+        let join_header_all = |headers: &http::HeaderMap, name: &str, sep: &str| -> Option<String> {
+            let mut iter = headers.get_all(name).iter().filter_map(|v| v.to_str().ok());
+            let first = iter.next()?;
+            let mut out = String::from(first);
+            for v in iter {
+                out.push_str(sep);
+                out.push_str(v);
+            }
+            Some(out)
+        };
         let sink: pyro_net::ResponseSink = Box::new(move |ev| {
             let build_resource = |h: pyro_net::ResponseHead,
                                   data: Vec<u8>,
@@ -1270,6 +1280,11 @@ impl ResourceLoader for NetLoader {
                                   redirect_tao: &[(String, Vec<String>)],
                                   chain: &Option<pyro_net::referrer::ReferrerChain>| {
                 let t = make_timing(&h, encoded_len, decoded_len, redirect_tao);
+                let (embedder_policy, embedder_reporting) = if document {
+                    obtain_embedder(&h.headers, &h.url)
+                } else {
+                    (pyro_net::EmbedderPolicy::UnsafeNone, Default::default())
+                };
                 Resource {
                     allow_csp_from: document.then(|| allow_csp_from_header(&h.headers)).flatten(),
                     allow_connection_allowlist_from: document.then(|| allow_from_header(&h.headers, "allow-connection-allowlist-from")).flatten(),
@@ -1289,24 +1304,33 @@ impl ResourceLoader for NetLoader {
                         .and_then(|v| v.to_str().ok())
                         .map(str::to_owned),
                     header_csp: {
-                        let joined = |name: http::header::HeaderName| -> String {
-                            let values: Vec<String> = h
-                                .headers
-                                .get_all(name)
-                                .iter()
-                                .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
-                                .collect();
-                            values.join(",")
-                        };
-                        let enforce = joined(http::header::CONTENT_SECURITY_POLICY);
-                        let report_only = joined(http::header::CONTENT_SECURITY_POLICY_REPORT_ONLY);
-                        (!enforce.is_empty() || !report_only.is_empty()).then(|| format!("{enforce}\n{report_only}"))
+                        let has_enforce = h.headers.contains_key(http::header::CONTENT_SECURITY_POLICY);
+                        let has_ro = h.headers.contains_key(http::header::CONTENT_SECURITY_POLICY_REPORT_ONLY);
+                        if has_enforce || has_ro {
+                            let joined = |name: http::header::HeaderName| -> String {
+                                let mut out = String::new();
+                                for v in h.headers.get_all(name) {
+                                    if !out.is_empty() {
+                                        out.push(',');
+                                    }
+                                    out.push_str(&String::from_utf8_lossy(v.as_bytes()));
+                                }
+                                out
+                            };
+                            let enforce = if has_enforce { joined(http::header::CONTENT_SECURITY_POLICY) } else { String::new() };
+                            let report_only = if has_ro { joined(http::header::CONTENT_SECURITY_POLICY_REPORT_ONLY) } else { String::new() };
+                            (!enforce.is_empty() || !report_only.is_empty()).then(|| format!("{enforce}\n{report_only}"))
+                        } else {
+                            None
+                        }
                     },
                     refresh: document
                         .then(|| {
-                            h.headers
-                                .get(http::header::REFRESH)
-                                .map(|v| v.as_bytes().iter().map(|&b| char::from(b)).collect::<String>())
+                            h.headers.get(http::header::REFRESH).map(|v| {
+                                v.to_str().map(str::to_owned).unwrap_or_else(|_| {
+                                    v.as_bytes().iter().map(|&b| char::from(b)).collect::<String>()
+                                })
+                            })
                         })
                         .flatten(),
                     content_language: document
@@ -1330,22 +1354,16 @@ impl ResourceLoader for NetLoader {
                         .map(|secs| secs * 1000.0),
                     reporting_endpoints: document
                         .then(|| {
-                            let joined = |name: &str| {
-                                let values = h.headers.get_all(name);
-                                let values: Vec<&str> = values.iter().filter_map(|v| v.to_str().ok()).collect();
-                                (!values.is_empty()).then(|| values.join(","))
-                            };
-                            pyro_webapi::csp_report::pack_reporting_headers(joined("reporting-endpoints"), joined("report-to"))
+                            pyro_webapi::csp_report::pack_reporting_headers(
+                                join_header_all(&h.headers, "reporting-endpoints", ","),
+                                join_header_all(&h.headers, "report-to", ","),
+                            )
                         })
                         .flatten(),
                     connection_allowlist: document
                         .then(|| {
-                            let joined = |name: &str| {
-                                let values: Vec<&str> =
-                                    h.headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
-                                (!values.is_empty()).then(|| values.join(", "))
-                            };
-                            let (enforce, report_only) = (joined("connection-allowlist"), joined("connection-allowlist-report-only"));
+                            let enforce = join_header_all(&h.headers, "connection-allowlist", ", ");
+                            let report_only = join_header_all(&h.headers, "connection-allowlist-report-only", ", ");
                             if enforce.is_none() && report_only.is_none() {
                                 return None;
                             }
@@ -1355,25 +1373,22 @@ impl ResourceLoader for NetLoader {
                     integrity_headers: pyro_webapi::signature_sri::capture(&h.url, h.status.as_u16(), &h.headers),
                     integrity_policy: document
                         .then(|| {
-                            let joined = |name: &str| {
-                                let values: Vec<&str> =
-                                    h.headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
-                                (!values.is_empty()).then(|| values.join(", "))
-                            };
                             pyro_webapi::integrity_policy::IntegrityPolicy::from_headers(
-                                joined("integrity-policy").as_deref(),
-                                joined("integrity-policy-report-only").as_deref(),
+                                join_header_all(&h.headers, "integrity-policy", ", ").as_deref(),
+                                join_header_all(&h.headers, "integrity-policy-report-only", ", ").as_deref(),
                             )
                             .map(std::sync::Arc::new)
                         })
                         .flatten(),
                     x_frame_options: if document { x_frame_options_header(&h.headers) } else { None },
-                    link_fetches: if document {
+                    link_fetches: if !h.headers.contains_key(http::header::LINK) {
+                        Vec::new()
+                    } else if document {
                         crate::preload::link_header_fetches(
                             h.headers.get_all(http::header::LINK).iter().filter_map(|v| v.to_str().ok()),
                             &h.url,
                         )
-                    } else if link_target.is_some() && h.headers.contains_key(http::header::LINK) {
+                    } else if link_target.is_some() {
                         let mut links = crate::preload::link_header_fetches(
                             h.headers.get_all(http::header::LINK).iter().filter_map(|v| v.to_str().ok()),
                             &h.url,
@@ -1390,15 +1405,13 @@ impl ResourceLoader for NetLoader {
                     },
                     permissions_policy: document
                         .then(|| {
-                            let joined = |name: &str| {
-                                let values = h.headers.get_all(name);
-                                let values: Vec<&str> = values.iter().filter_map(|v| v.to_str().ok()).collect();
-                                (!values.is_empty()).then(|| values.join(","))
-                            };
-                            pyro_webapi::permissions_policy::pack_headers(joined("permissions-policy"), joined("permissions-policy-report-only"))
+                            pyro_webapi::permissions_policy::pack_headers(
+                                join_header_all(&h.headers, "permissions-policy", ","),
+                                join_header_all(&h.headers, "permissions-policy-report-only", ","),
+                            )
                         })
                         .flatten(),
-                    dictionary_links: if document {
+                    dictionary_links: if document && h.headers.contains_key(http::header::LINK) {
                         crate::preload::compression_dictionary_links(
                             h.headers.get_all(http::header::LINK).iter().filter_map(|v| v.to_str().ok()),
                             &h.url,
@@ -1406,7 +1419,7 @@ impl ResourceLoader for NetLoader {
                     } else {
                         Vec::new()
                     },
-                    speculation_rules: if document {
+                    speculation_rules: if document && h.headers.contains_key("speculation-rules") {
                         h.headers.get_all("speculation-rules").iter().filter_map(|v| v.to_str().ok().map(str::to_owned)).collect()
                     } else {
                         Vec::new()
@@ -1431,8 +1444,7 @@ impl ResourceLoader for NetLoader {
                         None
                     },
                     accept_ch: if document {
-                        let vals: Vec<&str> = h.headers.get_all("accept-ch").iter().filter_map(|v| v.to_str().ok()).collect();
-                        (!vals.is_empty()).then(|| vals.join(", "))
+                        join_header_all(&h.headers, "accept-ch", ", ")
                     } else {
                         None
                     },
@@ -1443,22 +1455,18 @@ impl ResourceLoader for NetLoader {
                     force_load_at_top: document && force_load_at_top_policy(&h.headers),
                     js_profiling: document && js_profiling_policy(&h.headers),
                     doc_policy: if document {
-                        let join_hdr = |name: &str| {
-                            let vals: Vec<&str> = h.headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
-                            (!vals.is_empty()).then(|| vals.join(", "))
-                        };
                         DocumentPolicyHeaders {
-                            policy: join_hdr("document-policy"),
-                            report_only: join_hdr("document-policy-report-only"),
-                            require: join_hdr("require-document-policy"),
+                            policy: join_header_all(&h.headers, "document-policy", ", "),
+                            report_only: join_header_all(&h.headers, "document-policy-report-only", ", "),
+                            require: join_header_all(&h.headers, "require-document-policy", ", "),
                         }
                     } else {
                         Default::default()
                     },
                     isolation_policy: if document { pyro_webapi::coep_report::obtain_isolation_policy(&h.headers, &h.url) } else { 0 },
                     ephemeral_jar,
-                    embedder_policy: if document { obtain_embedder(&h.headers, &h.url).0 } else { pyro_net::EmbedderPolicy::UnsafeNone },
-                    embedder_reporting: if document { obtain_embedder(&h.headers, &h.url).1 } else { Default::default() },
+                    embedder_policy,
+                    embedder_reporting,
                     coop: if document {
                         let mut responses = std::mem::take(coop_responses);
                         responses.push(coop_response(&h.headers, &h.url, false));
@@ -8832,23 +8840,18 @@ fn can_buffer_import_map(source: &str) -> bool {
     true
 }
 
-/// Preprocesses an import map JSON string before passing it to JSC:
-/// 1. Drops rules that would override entries already in `resolved_modules` (HTML "merge existing
-///    and new import maps", covering modules resolved before the first import map).
-/// 2. Strips empty `{}` scopes so JSC's scope sort cannot misorder nested scopes.
-fn preprocess_import_map(source: &str, base: &str, resolved: &[(String, String)]) -> Option<String> {
-    let mut root = match serde_json::from_str::<serde_json::Value>(source) {
-        Ok(serde_json::Value::Object(map)) => map,
-        _ => return None,
-    };
-    let base_url = url::Url::parse(base).ok()?;
+fn filter_import_map_object(
+    root: &mut serde_json::Map<String, serde_json::Value>,
+    base_url: &url::Url,
+    resolved: &[(String, String)],
+) -> bool {
     let mut changed = false;
 
     if !resolved.is_empty() {
         if let Some(serde_json::Value::Object(imports)) = root.get_mut("imports") {
             let before = imports.len();
             imports.retain(|k, _| {
-                let norm = normalize_import_map_specifier(k, &base_url);
+                let norm = normalize_import_map_specifier(k, base_url);
                 !resolved.iter().any(|(_, res_spec)| import_map_key_matches_resolved(&norm, res_spec))
             });
             if imports.len() != before {
@@ -8867,7 +8870,7 @@ fn preprocess_import_map(source: &str, base: &str, resolved: &[(String, String)]
                 if let Ok(norm_scope) = base_url.join(scope_key).map(|u| u.to_string()) {
                     let before = scope_map.len();
                     scope_map.retain(|k, _| {
-                        let norm = normalize_import_map_specifier(k, &base_url);
+                        let norm = normalize_import_map_specifier(k, base_url);
                         !resolved.iter().any(|(res_base, res_spec)| {
                             import_map_scope_matches_base(&norm_scope, res_base)
                                 && import_map_key_matches_resolved(&norm, res_spec)
@@ -8885,7 +8888,20 @@ fn preprocess_import_map(source: &str, base: &str, resolved: &[(String, String)]
         }
     }
 
-    if !changed {
+    changed
+}
+
+/// Preprocesses an import map JSON string before passing it to JSC:
+/// 1. Drops rules that would override entries already in `resolved_modules` (HTML "merge existing
+///    and new import maps", covering modules resolved before the first import map).
+/// 2. Strips empty `{}` scopes so JSC's scope sort cannot misorder nested scopes.
+fn preprocess_import_map(source: &str, base: &str, resolved: &[(String, String)]) -> Option<String> {
+    let mut root = match serde_json::from_str::<serde_json::Value>(source) {
+        Ok(serde_json::Value::Object(map)) => map,
+        _ => return None,
+    };
+    let base_url = url::Url::parse(base).ok()?;
+    if !filter_import_map_object(&mut root, &base_url, resolved) {
         return None;
     }
     serde_json::to_string(&serde_json::Value::Object(root)).ok()
@@ -8904,11 +8920,10 @@ fn merge_pending_import_maps(
 
     for (source, base) in pending {
         let base_url = url::Url::parse(base).ok()?;
-        let filtered = preprocess_import_map(source, base, resolved);
-        let text = filtered.as_deref().unwrap_or(source);
-        let serde_json::Value::Object(root) = serde_json::from_str::<serde_json::Value>(text).ok()? else {
+        let serde_json::Value::Object(mut root) = serde_json::from_str::<serde_json::Value>(source).ok()? else {
             return None;
         };
+        let _ = filter_import_map_object(&mut root, &base_url, resolved);
         if let Some(serde_json::Value::Object(imports)) = root.get("imports") {
             for (k, v) in imports {
                 let norm_k = normalize_import_map_specifier(k, &base_url);
