@@ -985,6 +985,14 @@ impl TimingRules {
         } else {
             Vec::new()
         };
+        let mut by_root: rustc_hash::FxHashMap<u32, Vec<(&List, Option<crate::select_query::FallbackFilter>)>> =
+            rustc_hash::FxHashMap::default();
+        by_root.entry(document).or_default();
+        let mut use_shadow_set: FxHashSet<u32> = FxHashSet::default();
+        for &(sr_idx, _) in &use_shadows {
+            by_root.entry(sr_idx).or_default();
+            use_shadow_set.insert(sr_idx);
+        }
         for rule in &self.rules {
             if !rule.declarations.iter().any(|d| d.0 == longhand) {
                 continue;
@@ -995,7 +1003,17 @@ impl TimingRules {
                 Some(Err(_)) => continue,
                 None => document,
             };
-            // (`:host` and `::slotted()` rules match elements outside the tree they are in.)
+            if matches!(rule.shadow, Shadow::Own) && rule.part.is_empty() {
+                let filter = crate::select_query::fallback_filter(&rule.selectors);
+                by_root.entry(root).or_default().push((&rule.selectors, filter.clone()));
+                if (rule.scope.is_none() || rule.scope == Some(doc)) && !use_shadows.is_empty() {
+                    for &(sr_idx, _) in &use_shadows {
+                        by_root.entry(sr_idx).or_default().push((&rule.selectors, filter.clone()));
+                    }
+                }
+                continue;
+            }
+            // (`:host`, `::slotted()`, and `::part()` rules match elements outside the tree they are in.)
             let mut matched = if matches!(rule.shadow, Shadow::Own) {
                 crate::stylo::select::query(dom, root, &rule.selectors, false)
             } else {
@@ -1022,21 +1040,20 @@ impl TimingRules {
                 }
             }
         }
-        if let Ok(descendants) = dom.descendants(doc) {
-            for id in descendants {
-                let inline = inline_declares(dom, id, inline_word);
-                if inline && seen.insert(id.index()) {
-                    out.push(id);
-                }
-            }
-        }
-        for &(_, sr) in &use_shadows {
-            if let Ok(descendants) = dom.descendants(sr) {
-                for id in descendants {
-                    let inline = inline_declares(dom, id, inline_word);
-                    if inline && seen.insert(id.index()) {
-                        out.push(id);
-                    }
+        let mut matched = Vec::new();
+        for (root, rules) in by_root {
+            matched.clear();
+            let check_inline = root == document || use_shadow_set.contains(&root);
+            crate::stylo::select::query_any_filtered(
+                dom,
+                root,
+                &rules,
+                |idx| check_inline && inline_declares_idx(dom, idx, inline_word),
+                &mut matched,
+            );
+            for &idx in &matched {
+                if seen.insert(idx) {
+                    out.push(dom.id_of(idx));
                 }
             }
         }
@@ -2514,6 +2531,14 @@ mod tests {
 fn inline_declares(dom: &Dom, id: NodeId, word: &str) -> bool {
     dom.element(id)
         .ok()
+        .and_then(|e| e.attr_local(&markup5ever::local_name!("style")))
+        .is_some_and(|s| contains_ignore_case(s, word))
+}
+
+/// Whether `idx`'s `style` attribute mentions `word` (`animation`, `transition`).
+fn inline_declares_idx(dom: &Dom, idx: u32, word: &str) -> bool {
+    dom.n(idx)
+        .element()
         .and_then(|e| e.attr_local(&markup5ever::local_name!("style")))
         .is_some_and(|s| contains_ignore_case(s, word))
 }

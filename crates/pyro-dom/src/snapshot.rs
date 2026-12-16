@@ -381,6 +381,8 @@ struct HtmlSink<'a> {
     /// pyro: the document's snapshot nonce, which every element given engine attributes carries
     /// ([`NONCE_ATTRIBUTE`]).
     nonce: String,
+    /// Precomputed `state_ns(&nonce)` atom for O(1) namespace filtering per attribute.
+    state_ns: markup5ever::Namespace,
 }
 
 
@@ -433,13 +435,11 @@ impl Sink for HtmlSink<'_> {
             self.open.push(written);
         }
         // pyro: the engine's attributes under their nonce names ([`engine_name`]).
-        let nonce = self.nonce.clone();
-        let named = |canonical: &str| engine_name(&nonce, canonical);
         let out = &mut self.out;
         out.push('<');
         if written == Written::AsPre {
             out.push_str("pre ");
-            out.push_str(&named(TAG_ATTRIBUTE));
+            out.push_str(&engine_name(&self.nonce, TAG_ATTRIBUTE));
             out.push_str("=\"");
             out.push_str(&name.local);
             out.push('"');
@@ -451,7 +451,7 @@ impl Sink for HtmlSink<'_> {
         // them for `content: attr()`.
         let html = name.ns == ns!(html);
         for a in attrs.iter().filter(|a| {
-            *a.name.ns != *state_ns(&self.nonce) && !(html && a.name.ns == ns!() && a.name.local.starts_with("on"))
+            a.name.ns != self.state_ns && !(html && a.name.ns == ns!() && a.name.local.starts_with("on"))
         }) {
             out.push(' ');
             match &a.name.prefix {
@@ -470,19 +470,24 @@ impl Sink for HtmlSink<'_> {
         }
         if let (true, Some(name)) = (marked, self.mark) {
             out.push(' ');
-            out.push_str(&named(name));
+            out.push_str(&engine_name(&self.nonce, name));
         }
         if let Some((_, (x, y))) = self.scroll.iter().find(|(id, _)| *id == key) {
             use std::fmt::Write;
-            let _ = write!(out, " {}=\"{x}\" {}=\"{y}\"", named("data-pyro-scroll-left"), named("data-pyro-scroll-top"));
+            let _ = write!(
+                out,
+                " {}=\"{x}\" {}=\"{y}\"",
+                engine_name(&self.nonce, "data-pyro-scroll-left"),
+                engine_name(&self.nonce, "data-pyro-scroll-top")
+            );
         }
         if let Some((_, (x, y))) = self.sticky.iter().find(|(id, _)| *id == key) {
             use std::fmt::Write;
-            let _ = write!(out, " {}=\"{x} {y}\"", named("data-pyro-sticky"));
+            let _ = write!(out, " {}=\"{x} {y}\"", engine_name(&self.nonce, "data-pyro-sticky"));
         }
         if self.keyed.contains(&key) {
             use std::fmt::Write;
-            let _ = write!(out, " {}=\"{key}\"", named("data-pyro-key"));
+            let _ = write!(out, " {}=\"{key}\"", engine_name(&self.nonce, "data-pyro-key"));
         }
         out.push('>');
         if written == Written::AsPre {
@@ -623,6 +628,8 @@ impl Dom {
         keyed: &[u64],
     ) -> DomResult<String> {
         let nonce = self.snapshot_nonce(self.check(doc)?);
+        let state_ns_str = state_ns(&nonce);
+        let state_ns = markup5ever::Namespace::from(state_ns_str.as_str());
         let mut sink = HtmlSink {
             out: String::with_capacity(64 * 1024),
             mark: opts.mark.map(|m| m.1),
@@ -631,6 +638,7 @@ impl Dom {
             keyed,
             open: Vec::new(),
             nonce,
+            state_ns,
         };
         self.render_walk(doc, opts, &mut sink)?;
         Ok(sink.out)

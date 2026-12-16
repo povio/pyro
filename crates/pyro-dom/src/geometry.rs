@@ -1695,6 +1695,8 @@ impl LayoutResult {
             document_height: g.document_height,
             ..LayoutResult::default()
         };
+        out.boxes.reserve(g.boxes.len());
+        out.sticky.reserve(g.sticky.len());
         // Tree order: an element's ancestors are in before it.
         for (i, (key, b)) in g.boxes.iter().enumerate() {
             if let Some(el) = node_of(dom, *key) {
