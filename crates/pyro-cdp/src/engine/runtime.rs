@@ -762,6 +762,16 @@ struct PropertyDescriptor {
     symbol: Option<RemoteObject>,
 }
 
+#[inline]
+fn is_canonical_u32_index(s: &str) -> bool {
+    let b = s.as_bytes();
+    match b {
+        [b'0'] => true,
+        [b'1'..=b'9', rest @ ..] => rest.iter().all(u8::is_ascii_digit) && s.parse::<u32>().is_ok(),
+        _ => false,
+    }
+}
+
 fn iife_function_source(expr: &str) -> Option<&str> {
     let t = expr.trim();
     if t.ends_with(")()")
@@ -1214,10 +1224,7 @@ impl EngineHost {
                 continue;
             }
             let name = flat.get_index(name_idx).ok().and_then(|n| n.as_string()).unwrap_or_default();
-            if p.non_indexed_properties_only
-                && !has_sym
-                && name.parse::<u32>().is_ok_and(|i| i.to_string() == name)
-            {
+            if p.non_indexed_properties_only && !has_sym && is_canonical_u32_index(&name) {
                 continue;
             }
             let prop_i = result.len();

@@ -868,9 +868,28 @@ impl Step {
     }
 }
 
+/// A step result or `Pyro.run` reply serialized directly without intermediate
+/// `serde_json::Value` tree construction when the engine already produced JSON text.
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+enum StepJson {
+    Value(Value),
+    Raw(Box<serde_json::value::RawValue>),
+    Reply(Box<RunReply>),
+}
+
+#[derive(Clone, Serialize)]
+struct RunReply {
+    results: Vec<StepJson>,
+    reads: std::collections::BTreeMap<String, StepJson>,
+    requests: Vec<Value>,
+    ms: f64,
+}
+
 /// One try of a step.
 enum Attempt {
     Done(Value),
+    DoneRaw(Box<serde_json::value::RawValue>),
     /// Not yet: the reason is reported if the deadline passes.
     Retry(String),
     /// A focus handler replaced or redirected the target; reacquire after an event-loop turn.
@@ -1061,7 +1080,7 @@ impl RunAttemptSpan<'_> {
         self.trace.attempt_ms.set(self.trace.attempt_ms.get() + ms);
         if self.number <= TRACE_ATTEMPT_LIMIT {
             let outcome = match attempt {
-                Some(Attempt::Done(_)) => "done",
+                Some(Attempt::Done(_) | Attempt::DoneRaw(_)) => "done",
                 Some(Attempt::Retry(_)) => "retry",
                 Some(Attempt::RetrySoon(_)) => "retrySoon",
                 Some(Attempt::Continue(_)) => "continue",
@@ -1084,8 +1103,8 @@ struct Job {
     pid: PageId,
     steps: Vec<(Step, Duration)>,
     index: usize,
-    results: Vec<Value>,
-    reads: serde_json::Map<String, Value>,
+    results: Vec<StepJson>,
+    reads: std::collections::BTreeMap<String, StepJson>,
     /// `Pyro.act` / `Pyro.expect`: reply with the step's own result.
     single: bool,
     started: Instant,
@@ -1229,16 +1248,16 @@ impl Job {
         }
     }
 
-    fn reply(mut self, requests: Vec<Value>) -> Value {
+    fn reply(mut self, requests: Vec<Value>) -> StepJson {
         if self.single {
-            return self.results.pop().unwrap_or_else(|| json!({}));
+            return self.results.pop().unwrap_or_else(|| StepJson::Value(json!({})));
         }
-        json!({
-            "results": self.results,
-            "reads": self.reads,
-            "requests": requests,
-            "ms": self.started.elapsed().as_secs_f64() * 1e3,
-        })
+        StepJson::Reply(Box::new(RunReply {
+            results: self.results,
+            reads: self.reads,
+            requests,
+            ms: self.started.elapsed().as_secs_f64() * 1e3,
+        }))
     }
 
     fn fail(&self, error: CdpError) -> CdpError {
@@ -1289,7 +1308,7 @@ enum Phase {
 
 /// Where a promise an `eval` step returned lands once it settles: its JSON
 /// value, or the rejection's message.
-type Settlement = Rc<RefCell<Option<Result<Value, String>>>>;
+type Settlement = Rc<RefCell<Option<Result<StepJson, String>>>>;
 
 /// Where a `matchScreenshot` step's outcome lands: its result, or the
 /// failure (a mismatch carries the images in `data`).
@@ -1297,7 +1316,7 @@ pub(super) type RenderSettlement = Rc<RefCell<Option<Result<Value, CdpError>>>>;
 
 /// What evaluating an `eval` step produced.
 enum Evaluated {
-    Value(Value),
+    Value(StepJson),
     /// A thenable: its settlement arrives later.
     Pending(Settlement),
 }
@@ -1753,7 +1772,7 @@ const ACT_POLL: Duration = Duration::from_millis(100);
 
 /// A parked run's deadline published to [`RunningCommand`] for the watchdog.
 struct PublishedDeadline {
-    session: String,
+    session: Rc<str>,
     id: u64,
     at: Instant,
     message: String,
@@ -1771,17 +1790,17 @@ struct PublishedDeadline {
 #[derive(Default)]
 pub(crate) struct RunningCommand {
     /// Session and command id running now; `None` between commands.
-    now: RefCell<Option<(String, u64)>>,
+    now: RefCell<Option<(Rc<str>, u64)>>,
     /// The command whose script a `Pyro.cancelRun` stopped, until that
     /// cancel is handled.
-    stopped: RefCell<Option<(String, u64)>>,
+    stopped: RefCell<Option<(Rc<str>, u64)>>,
     /// Parked runs: session, command id, when the current step times out,
     /// and the error it then fails with ([`EngineHost::publish_deadlines`]).
     deadlines: RefCell<Vec<PublishedDeadline>>,
     /// Runs answered with their step's timeout while page JavaScript held
     /// the thread ([`RunningCommand::expired`]): dropped, unanswered again,
     /// once the engine gets to them.
-    answered: RefCell<Vec<(String, u64)>>,
+    answered: RefCell<Vec<(Rc<str>, u64)>>,
 }
 
 /// How long past a step's deadline page JavaScript may hold the thread
@@ -1791,7 +1810,7 @@ const BUSY_DEADLINE_GRACE: Duration = Duration::from_millis(100);
 /// Restores the command that was running before ([`RunningCommand::enter`]).
 pub(super) struct RunningGuard {
     running: Rc<RunningCommand>,
-    previous: Option<(String, u64)>,
+    previous: Option<(Rc<str>, u64)>,
 }
 
 impl Drop for RunningGuard {
@@ -1803,8 +1822,8 @@ impl Drop for RunningGuard {
 impl RunningCommand {
     /// `session`'s command `id` runs until the guard drops. Nests: a run
     /// driven while a command flushes puts the command back when it is done.
-    pub(super) fn enter(self: &Rc<Self>, session: &str, id: u64) -> RunningGuard {
-        let previous = self.now.replace(Some((session.to_owned(), id)));
+    pub(super) fn enter(self: &Rc<Self>, session: Rc<str>, id: u64) -> RunningGuard {
+        let previous = self.now.replace(Some((session, id)));
         RunningGuard { running: self.clone(), previous }
     }
 
@@ -1824,7 +1843,7 @@ impl RunningCommand {
             session_id: Option<String>,
         }
         let Ok(m) = serde_json::from_str::<Message>(text) else { return false };
-        if m.method != "Pyro.cancelRun" || m.session_id.as_deref() != Some(now.0.as_str()) {
+        if m.method != "Pyro.cancelRun" || m.session_id.as_deref() != Some(&*now.0) {
             return false;
         }
         *self.stopped.borrow_mut() = Some(now);
@@ -1836,7 +1855,7 @@ impl RunningCommand {
     /// which sends these errors at once, as Playwright's client-side
     /// timeout does while the page is busy. The engine drops the runs when
     /// it next serves its waiters.
-    pub(crate) fn expired(&self, now: Instant) -> Vec<(String, u64, String)> {
+    pub(crate) fn expired(&self, now: Instant) -> Vec<(Rc<str>, u64, String)> {
         let mut deadlines = self.deadlines.borrow_mut();
         let should_expire = |d: &PublishedDeadline| {
             now >= d.at + BUSY_DEADLINE_GRACE && !d.settled.as_ref().is_some_and(|s| s.borrow().is_some())
@@ -1858,11 +1877,11 @@ impl RunningCommand {
 
     /// Whether the watchdog answered `session`'s run `id` already.
     fn was_answered(&self, session: &str, id: u64) -> bool {
-        self.answered.borrow().iter().any(|(s, i)| s == session && *i == id)
+        self.answered.borrow().iter().any(|(s, i)| &**s == session && *i == id)
     }
 
     fn forget_answered(&self, session: &str, id: u64) {
-        self.answered.borrow_mut().retain(|(s, i)| !(s == session && *i == id));
+        self.answered.borrow_mut().retain(|(s, i)| !(&**s == session && *i == id));
     }
 
     /// Whether a cancel stopped the script of the command running now.
@@ -1875,7 +1894,7 @@ impl RunningCommand {
     fn take_stopped(&self, session: &str) -> Option<u64> {
         let mut stopped = self.stopped.borrow_mut();
         match stopped.as_ref() {
-            Some((s, _)) if s == session => stopped.take().map(|(_, id)| id),
+            Some((s, _)) if &**s == session => stopped.take().map(|(_, id)| id),
             _ => None,
         }
     }
@@ -2950,9 +2969,13 @@ pub(super) fn aria_attr<'d>(dom: &'d Dom, id: NodeId, name: &str) -> Option<&'d 
     attr(dom, id, name).or_else(|| dom.default_aria(id, name))
 }
 
-/// A JavaScript value as JSON (`null` when it has no JSON form).
-fn json_of(v: pyro_js::Value<'_>) -> Value {
-    v.to_json(0).ok().flatten().and_then(|j| serde_json::from_str(&j).ok()).unwrap_or(Value::Null)
+/// A JavaScript value as raw JSON (`null` when it has no JSON form).
+fn raw_json_of(v: pyro_js::Value<'_>) -> Box<serde_json::value::RawValue> {
+    v.to_json(0)
+        .ok()
+        .flatten()
+        .and_then(|j| serde_json::value::RawValue::from_string(j).ok())
+        .unwrap_or_else(|| serde_json::value::RawValue::from_string("null".to_owned()).unwrap())
 }
 
 pub(super) fn text_of(dom: &Dom, id: NodeId) -> String {
@@ -4290,15 +4313,28 @@ impl Names<'_> {
             out.push_str(&self.pseudo_content(id, &pyro_dom::stylo::PseudoElement::After));
             return out;
         }
-        let transform = if self.chrome { self.layout.computed_style_value(dom, id, "text-transform") } else { String::new() };
+        let style = self.layout.style();
+        let transform = if self.chrome {
+            style.text_transform(dom, id)
+        } else {
+            pyro_dom::style::TextTransform::None
+        };
         let kids: Vec<NodeId> = if self.chrome { self.flat_children(id) } else { dom.children(id).into_iter().flatten().collect() };
         for c in kids {
             match dom.node(c).map(|n| &n.kind) {
-                Ok(NodeKind::Text(t)) => out.push_str(&apply_text_transform(t, &transform)),
+                Ok(NodeKind::Text(t)) => {
+                    if transform == pyro_dom::style::TextTransform::None {
+                        out.push_str(t);
+                    } else {
+                        out.push_str(&apply_text_transform_enum(t, transform));
+                    }
+                }
                 Ok(NodeKind::Element(_)) => {
-                    let display = self.layout.computed_style_value(dom, c, "display");
+                    let is_block = style
+                        .computed(dom, c)
+                        .is_some_and(|s| s.box_kind != pyro_dom::style::BoxKind::Inline || s.atomic_inline);
                     let token = self.alternative(c, opts);
-                    if (!display.is_empty() && display != "inline") || local(dom, c) == Some("br") {
+                    if is_block || local(dom, c) == Some("br") {
                         out.push(' ');
                         out.push_str(&token);
                         out.push(' ');
@@ -4339,11 +4375,11 @@ impl Names<'_> {
 
 /// CSS `text-transform` of the computed value `transform` applied to rendered text (Chromium names an element
 /// from the text as displayed): `uppercase`, `lowercase` or `capitalize` (the first letter of each word).
-fn apply_text_transform(text: &str, transform: &str) -> String {
+fn apply_text_transform_enum(text: &str, transform: pyro_dom::style::TextTransform) -> String {
     match transform {
-        "uppercase" => text.to_uppercase(),
-        "lowercase" => text.to_lowercase(),
-        "capitalize" => {
+        pyro_dom::style::TextTransform::Uppercase => text.to_uppercase(),
+        pyro_dom::style::TextTransform::Lowercase => text.to_lowercase(),
+        pyro_dom::style::TextTransform::Capitalize => {
             let mut out = String::with_capacity(text.len());
             let mut word_start = true;
             for ch in text.chars() {
@@ -7788,7 +7824,7 @@ struct RouteParams {
 struct EvalCall {
     locator: Option<Locator>,
     all: bool,
-    arg: Option<Value>,
+    arg: Option<Box<serde_json::value::RawValue>>,
 }
 
 #[derive(Deserialize)]
@@ -7806,7 +7842,7 @@ struct EvalParams {
     #[serde(default)]
     all: bool,
     /// Its last argument, as JSON.
-    arg: Option<Value>,
+    arg: Option<Box<serde_json::value::RawValue>>,
     /// How long to wait for a returned promise.
     timeout: Option<u64>,
 }
@@ -8119,7 +8155,7 @@ fn read_value(page: &PageDom, el: NodeId, read: Read, property: Option<&str>) ->
 
 /// How driving a run ended for now.
 enum Drive {
-    Done(Value),
+    Done(StepJson),
     Park(Box<Waiter>),
 }
 
@@ -8555,7 +8591,14 @@ impl EngineHost {
             poll_at: None,
         };
         match self.drive(waiter)? {
-            Drive::Done(value) => Ok(Some(value)),
+            Drive::Done(value) => {
+                self.collector.push(Queued::Frame(msg::result_frame(
+                    cmd.command.id,
+                    &value,
+                    Some(cmd.session_id),
+                )));
+                Ok(None)
+            }
             Drive::Park(w) => {
                 if self.waiters.list.len() >= MAX_WAITERS {
                     return Err(CdpError::server("too many waiting Pyro commands"));
@@ -8600,7 +8643,7 @@ impl EngineHost {
                         return Ok(Drive::Park(Box::new(w)));
                     }
                     w.job.trace_settle(since.elapsed().as_secs_f64() * 1e3, work.as_ref().filter(|_| !quiet));
-                    if let Some(Value::Object(r)) = w.job.results.last_mut() {
+                    if let Some(StepJson::Value(Value::Object(r))) = w.job.results.last_mut() {
                         r.insert("settleMs".into(), json!(since.elapsed().as_secs_f64() * 1e3));
                         if let (false, Some(work)) = (quiet, work) {
                             r.insert("settled".into(), json!(false));
@@ -8659,7 +8702,7 @@ impl EngineHost {
                     match outcome {
                         Some(Ok(value)) => {
                             let step = w.job.steps[w.job.index].0.clone();
-                            self.finish_step(&mut w, &step, value, None, true);
+                            self.finish_step(&mut w, &step, StepJson::Value(value), None, true);
                         }
                         Some(Err(error)) => return Err(w.job.fail(error)),
                         None => {
@@ -8737,7 +8780,7 @@ impl EngineHost {
                         }
                         Ok(Some(value)) => {
                             let step = w.job.steps[w.job.index].0.clone();
-                            self.finish_step(&mut w, &step, value, before, true);
+                            self.finish_step(&mut w, &step, StepJson::Value(value), before, true);
                         }
                         Err(reason) => {
                             let (step, timeout) = w.job.steps[w.job.index].clone();
@@ -8772,7 +8815,7 @@ impl EngineHost {
                     if self.thread.browser.page(pid).is_none() {
                         return Err(w.job.fail(CdpError::server("page is gone")));
                     }
-                    w.job.results.push(json!({}));
+                    w.job.results.push(StepJson::Value(json!({})));
                     self.next_step(&mut w);
                 }
                 Phase::Try => {
@@ -8807,7 +8850,7 @@ impl EngineHost {
                         continue;
                     }
                     if let Step::Idle = step {
-                        w.job.results.push(json!({}));
+                        w.job.results.push(StepJson::Value(json!({})));
                         w.phase =
                             Phase::Settle { after: 0, since: now, until: w.step_deadline, updates: SETTLE_UPDATES, navigating: false };
                         continue;
@@ -8887,7 +8930,7 @@ impl EngineHost {
                         Step::Release { hold, body } => {
                             match self.release_hold(w.job.page, hold, body.as_deref()).map_err(|e| w.job.fail(e))? {
                                 Some((released, delivered)) => {
-                                    w.job.results.push(json!({ "released": released }));
+                                    w.job.results.push(StepJson::Value(json!({ "released": released })));
                                     if delivered.is_empty() {
                                         // Sent on to the network: nothing reaches the page yet.
                                         self.next_step(&mut w);
@@ -8964,7 +9007,12 @@ impl EngineHost {
                             {
                                 Evaluated::Value(value) => {
                                     turn = stamp.is_none() || self.thread.browser.work_stamp(pid) != stamp;
-                                    (Attempt::Done(value), None)
+                                    (Attempt::DoneRaw(match value {
+                                        StepJson::Raw(r) => r,
+                                        StepJson::Value(v) => serde_json::value::RawValue::from_string(v.to_string())
+                                            .expect("Value serializes to JSON"),
+                                        StepJson::Reply(_) => unreachable!("eval_step never returns Reply"),
+                                    }), None)
                                 }
                                 Evaluated::Pending(settled) => {
                                     w.phase = Phase::Await(settled);
@@ -8980,7 +9028,12 @@ impl EngineHost {
                             {
                                 Evaluated::Value(value) => {
                                     turn = stamp.is_none() || self.thread.browser.work_stamp(pid) != stamp;
-                                    (Attempt::Done(value), None)
+                                    (Attempt::DoneRaw(match value {
+                                        StepJson::Raw(r) => r,
+                                        StepJson::Value(v) => serde_json::value::RawValue::from_string(v.to_string())
+                                            .expect("Value serializes to JSON"),
+                                        StepJson::Reply(_) => unreachable!("eval_step never returns Reply"),
+                                    }), None)
                                 }
                                 Evaluated::Pending(settled) => {
                                     w.phase = Phase::Await(settled);
@@ -9078,7 +9131,8 @@ impl EngineHost {
                         }
                     };
                     match attempt {
-                        Attempt::Done(value) => self.finish_step(&mut w, &step, value, before, turn),
+                        Attempt::Done(value) => self.finish_step(&mut w, &step, StepJson::Value(value), before, turn),
+                        Attempt::DoneRaw(raw) => self.finish_step(&mut w, &step, StepJson::Raw(raw), before, turn),
                         Attempt::Continue(seq) => {
                             let (hop, at) = match seq.stability_frame() {
                                 Some(frame) => (Some(frame), now),
@@ -9109,7 +9163,7 @@ impl EngineHost {
     /// event of a focus that revealed its element) runs before the next
     /// step, unless it queued nothing (`turn` is false: an `eval` that only
     /// read); other steps go straight on.
-    fn finish_step(&mut self, w: &mut Waiter, step: &Step, value: Value, before: Option<u64>, turn: bool) {
+    fn finish_step(&mut self, w: &mut Waiter, step: &Step, value: StepJson, before: Option<u64>, turn: bool) {
         if let Step::Read { key: Some(key), .. }
         | Step::Eval { key: Some(key), .. }
         | Step::Download { key: Some(key), .. }
@@ -9119,8 +9173,14 @@ impl EngineHost {
         {
             w.job.reads.insert(key.clone(), value.clone());
         } else if let Step::Request(RequestMatch { key: Some(key), response_body, .. }) = step {
-            let read =
-                if *response_body { value.get("responseBody").cloned().unwrap_or(Value::Null) } else { value.clone() };
+            let read = if *response_body {
+                match &value {
+                    StepJson::Value(v) => StepJson::Value(v.get("responseBody").cloned().unwrap_or(Value::Null)),
+                    _ => value.clone(),
+                }
+            } else {
+                value.clone()
+            };
             w.job.reads.insert(key.clone(), read);
         } else if let Step::MatchScreenshot(shot) = step {
             if let Some(key) = &shot.key {
@@ -9394,13 +9454,13 @@ impl EngineHost {
                     scope
                         .then(
                             v,
-                            move |_, v| *ok.borrow_mut() = Some(Ok(json_of(v))),
+                            move |_, v| *ok.borrow_mut() = Some(Ok(StepJson::Raw(raw_json_of(v)))),
                             move |s, v| *err.borrow_mut() = Some(Err(JsException::from_value(s, v).message)),
                         )
                         .map_err(super::remote::js_to_cdp)?;
                     Evaluated::Pending(settled)
                 }
-                Ok(v) => Evaluated::Value(json_of(v)),
+                Ok(v) => Evaluated::Value(StepJson::Raw(raw_json_of(v))),
                 Err(e) => return Err(self.script_error(&scope, e)),
             }
         };
@@ -9447,7 +9507,7 @@ impl EngineHost {
                 }
             }
             let arg = match &call.arg {
-                Some(arg) => scope.parse_json(&arg.to_string()).unwrap_or_else(|| scope.undefined()),
+                Some(arg) => scope.parse_json(arg.get()).unwrap_or_else(|| scope.undefined()),
                 None => scope.undefined(),
             };
             args.push(&scope, arg);
@@ -9465,13 +9525,13 @@ impl EngineHost {
                 scope
                     .then(
                         v,
-                        move |_, v| *ok.borrow_mut() = Some(Ok(json_of(v))),
+                        move |_, v| *ok.borrow_mut() = Some(Ok(StepJson::Raw(raw_json_of(v)))),
                         move |s, v| *err.borrow_mut() = Some(Err(JsException::from_value(s, v).message)),
                     )
                     .map_err(super::remote::js_to_cdp)?;
                 Evaluated::Pending(settled)
             } else {
-                Evaluated::Value(json_of(v))
+                Evaluated::Value(StepJson::Raw(raw_json_of(v)))
             }
         };
         self.thread.browser.checkpoint();
@@ -9531,8 +9591,8 @@ impl EngineHost {
     /// run left the current one (its request log and downloads).
     fn switch_page(&mut self, job: &mut Job, target: &str) -> Attempt {
         let id = match job.reads.get(target) {
-            Some(read) => read["targetId"].as_str().unwrap_or(target).to_owned(),
-            None => target.to_owned(),
+            Some(StepJson::Value(read)) => read["targetId"].as_str().unwrap_or(target).to_owned(),
+            _ => target.to_owned(),
         };
         let context = self.pages.get(&job.home).map(|s| s.context);
         let found = if target == "main" {
@@ -9803,15 +9863,23 @@ impl EngineHost {
         // Clear ready waiters from `running.deadlines` before driving them so
         // an actively running step cannot be expired by its stale parked deadline.
         self.publish_deadlines();
+        let multi_ready = ready.len() > 1;
         for w in ready {
             let (id, session) = (w.job.id, w.job.session.clone());
-            let _running = self.running.enter(&session, id);
+            let session_rc = self
+                .sessions
+                .get(&session)
+                .map(|s| s.id.clone())
+                .unwrap_or_else(|| Rc::from(session.as_str()));
+            let _running = self.running.enter(session_rc, id);
             w.job.trace_driving(Instant::now());
             let frame = match self.drive(w) {
                 Ok(Drive::Park(w)) => {
                     w.trace_wait(&self.thread.browser, Instant::now());
                     self.waiters.list.push(*w);
-                    self.publish_deadlines();
+                    if multi_ready {
+                        self.publish_deadlines();
+                    }
                     continue;
                 }
                 Ok(Drive::Done(value)) => msg::result_frame(id, &value, Some(&session)),
@@ -9831,6 +9899,13 @@ impl EngineHost {
     /// Tells the connection's watchdog when each parked run's current step
     /// times out ([`RunningCommand::expired`]).
     pub(super) fn publish_deadlines(&self) {
+        if self.waiters.list.is_empty() {
+            let mut deadlines = self.running.deadlines.borrow_mut();
+            if !deadlines.is_empty() {
+                deadlines.clear();
+            }
+            return;
+        }
         let deadlines = self
             .waiters
             .list
@@ -9862,8 +9937,13 @@ impl EngineHost {
                     Phase::Await(settled) => Some(settled.clone()),
                     _ => None,
                 };
+                let session = self
+                    .sessions
+                    .get(&w.job.session)
+                    .map(|s| s.id.clone())
+                    .unwrap_or_else(|| Rc::from(w.job.session.as_str()));
                 Some(PublishedDeadline {
-                    session: w.job.session.clone(),
+                    session,
                     id: w.job.id,
                     at: w.step_deadline,
                     message,
@@ -10004,7 +10084,7 @@ mod tests {
     fn settled_await_deadline_is_not_expired_by_watchdog() {
         let running = RunningCommand::default();
         let past = Instant::now() - Duration::from_secs(1);
-        let settled: Settlement = Rc::new(RefCell::new(Some(Ok(json!(42)))));
+        let settled: Settlement = Rc::new(RefCell::new(Some(Ok(StepJson::Value(json!(42))))));
         let unsettled: Settlement = Rc::new(RefCell::new(None));
         *running.deadlines.borrow_mut() = vec![
             PublishedDeadline {

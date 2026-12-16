@@ -347,6 +347,7 @@ impl EngineHooks for Collector {
 /// Per-session CDP state. Handles are shared with pending asynchronous
 /// replies (`awaitPromise`), which run as engine microtasks.
 pub(crate) struct Session {
+    pub(crate) id: Rc<str>,
     pub(crate) page_enabled: bool,
     pub(crate) dom_enabled: bool,
     pub(crate) lifecycle_events: bool,
@@ -1871,6 +1872,7 @@ impl Host for EngineHost {
         self.sessions.insert(
             session_id.to_owned(),
             Session {
+                id: Rc::from(session_id),
                 page_enabled: false,
                 dom_enabled: false,
                 lifecycle_events: false,
@@ -1985,7 +1987,8 @@ impl Host for EngineHost {
     fn page_command(&mut self, cmd: PageCommand<'_, '_>, _out: &mut dyn Sink) {
         // A `Pyro.cancelRun` for this session stops a script it runs (or
         // the microtasks after it) that does not return.
-        let _running = self.running.enter(cmd.session_id, cmd.command.id);
+        let session_rc = self.sessions.get(cmd.session_id).map(|s| s.id.clone());
+        let _running = self.running.enter(session_rc.unwrap_or_else(|| Rc::from(cmd.session_id)), cmd.command.id);
         let result = self.page_command_result(&cmd);
         // Synchronous inspector JS runs outside loop tasks. Release command
         // borrows before starting DOM resources and dispatching native events.

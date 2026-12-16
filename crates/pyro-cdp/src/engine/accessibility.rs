@@ -395,6 +395,8 @@ struct Builder<'a> {
     describe_mode: DescribeMode,
     /// When set, only walk DOM nodes along this ancestor path (non-relative partial AX queries).
     only_path: Option<Vec<NodeId>>,
+    /// Reused child buffer for [`Builder::children`] to avoid per-element `Vec` allocations.
+    kids_scratch: Vec<NodeId>,
 }
 
 /// A DOM node waiting to be added under tree node `parent`.
@@ -427,6 +429,7 @@ impl<'a> Builder<'a> {
             option_selected: Default::default(),
             describe_mode,
             only_path,
+            kids_scratch: Vec::new(),
         }
     }
 
@@ -484,14 +487,22 @@ impl<'a> Builder<'a> {
             }
             return;
         }
-        let kids: Vec<NodeId> = if let Ok(Some(sr)) = dom.shadow_root(of) {
-            dom.children(sr).into_iter().flatten().collect()
+        self.kids_scratch.clear();
+        if let Ok(Some(sr)) = dom.shadow_root(of) {
+            if let Ok(iter) = dom.children(sr) {
+                self.kids_scratch.extend(iter);
+            }
         } else if local(dom, of) == Some("slot") {
             let assigned = dom.assigned_nodes(of, false).unwrap_or_default();
-            if !assigned.is_empty() { assigned } else { dom.children(of).into_iter().flatten().collect() }
-        } else {
-            dom.children(of).into_iter().flatten().collect()
-        };
+            if !assigned.is_empty() {
+                self.kids_scratch.extend(assigned);
+            } else if let Ok(iter) = dom.children(of) {
+                self.kids_scratch.extend(iter);
+            }
+        } else if let Ok(iter) = dom.children(of) {
+            self.kids_scratch.extend(iter);
+        }
+        let kids = &self.kids_scratch;
         let start = self.stack.len();
         for (i, &c) in kids.iter().enumerate() {
             match dom.node(c).map(|n| &n.kind) {
@@ -519,7 +530,11 @@ impl<'a> Builder<'a> {
             Ok(NodeKind::Text(t) | NodeKind::CData(t)) => !t.trim().is_empty(),
             Ok(NodeKind::Element(_)) => {
                 local(self.dom, id) != Some("br")
-                    && self.layout.computed_style_value(self.dom, id, "display") == "inline"
+                    && self
+                        .layout
+                        .style()
+                        .computed(self.dom, id)
+                        .is_some_and(|c| c.box_kind == pyro_dom::style::BoxKind::Inline && !c.atomic_inline)
             }
             _ => false,
         }
@@ -774,13 +789,24 @@ impl<'a> Builder<'a> {
         let dom = self.dom;
         // The first token naming a role Chromium knows, whatever its case (the rest are fallbacks); `region` and
         // `form` only count with a name. An element whose tokens are all unknown has its native role.
-        let tokens = aria_attr(dom, el, "role").map(|r| r.split_ascii_whitespace().map(str::to_ascii_lowercase).collect::<Vec<_>>());
-        let explicit = tokens.as_ref().and_then(|t| {
-            t.iter().find(|t| known_role(t) && (!matches!(t.as_str(), "region" | "form") || has_aria_name(dom, el))).cloned()
+        let role_attr = aria_attr(dom, el, "role");
+        let explicit = role_attr.and_then(|r| {
+            r.split_ascii_whitespace().find_map(|tok| {
+                let lower = if tok.bytes().any(|b| b.is_ascii_uppercase()) {
+                    Cow::Owned(tok.to_ascii_lowercase())
+                } else {
+                    Cow::Borrowed(tok)
+                };
+                if known_role(&lower) && (!matches!(lower.as_ref(), "region" | "form") || has_aria_name(dom, el)) {
+                    Some(lower.into_owned())
+                } else {
+                    None
+                }
+            })
         });
         // Whether the native role is read without the `role` attribute (`implicit_role`): every token unknown, or
         // `none`/`presentation` that a focusable element or a global ARIA attribute overrules.
-        let mut native_only = tokens.is_some() && explicit.is_none();
+        let mut native_only = role_attr.is_some_and(|r| r.split_ascii_whitespace().next().is_some()) && explicit.is_none();
         if let Some(explicit) = &explicit {
             match explicit.as_str() {
                 "presentation" | "none" => {
@@ -1353,6 +1379,7 @@ fn describe_pending(
         option_selected: Default::default(),
         describe_mode: DescribeMode::All,
         only_path: None,
+        kids_scratch: Vec::new(),
     };
     for &i in indices {
         if let Some(ctx) = built.nodes[i].pending_ctx.take() {
@@ -1872,13 +1899,22 @@ impl EngineHost {
             let dom = page.dom.borrow();
             let layout = page.layout();
             // Tree order is document order: a pre-order walk from the root.
+            let scope_root = dom.root_node(root, false).unwrap_or_else(|_| page.document());
+            let walk = dom.euler_walk(scope_root).ok();
+            let root_entry = walk.as_ref().and_then(|w| w.entry(root));
             let mut candidates = Vec::with_capacity(built.nodes.len());
             let mut stack = vec![0usize];
             while let Some(i) = stack.pop() {
                 let n = &built.nodes[i];
-                if (n.node == root || dom.contains(root, n.node).unwrap_or(false))
-                    && p.role.as_deref().is_none_or(|r| r == n.role())
-                {
+                let in_subtree = n.node == root
+                    || match (&walk, root_entry) {
+                        (Some(w), Some(re)) => match w.entry(n.node) {
+                            Some(ne) => ne.enter >= re.enter && ne.exit <= re.exit,
+                            None => dom.contains(root, n.node).unwrap_or(false),
+                        },
+                        _ => dom.contains(root, n.node).unwrap_or(false),
+                    };
+                if in_subtree && p.role.as_deref().is_none_or(|r| r == n.role()) {
                     candidates.push(i);
                 }
                 stack.extend(n.children.iter().rev().copied());

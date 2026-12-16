@@ -114,6 +114,10 @@ struct Script {
     source: String,
     /// UTF-16 length of that line and of the loader's padding of an inline module (0 for a classic script).
     prefix: u32,
+    /// Cached UTF-16 code units of `source` (computed lazily on first coverage read).
+    utf16: std::cell::OnceCell<Vec<u16>>,
+    /// Cached `fn_names::inferred_names(&source)` grouped by end offset.
+    inferred_names: std::cell::OnceCell<HashMap<u32, Vec<(u32, String, bool)>>>,
 }
 
 impl EngineHost {
@@ -445,6 +449,8 @@ impl EngineHost {
                 is_module: script.is_module,
                 source,
                 prefix,
+                utf16: std::cell::OnceCell::new(),
+                inferred_names: std::cell::OnceCell::new(),
             });
         }
         let total = self.coverage.scripts.len();
@@ -495,8 +501,15 @@ impl EngineHost {
             }
             let known = &self.coverage.scripts[index];
             unprefix(&mut script, known.prefix);
-            let length = known.source.encode_utf16().count();
-            let functions = v8_functions(&script, length, &known.source);
+            let utf16 = known.utf16.get_or_init(|| known.source.encode_utf16().collect());
+            let by_end = known.inferred_names.get_or_init(|| {
+                let mut map: HashMap<u32, Vec<(u32, String, bool)>> = HashMap::new();
+                for ((start, end), (name, replaces)) in super::fn_names::inferred_names(&known.source) {
+                    map.entry(end).or_default().push((start, name, replaces));
+                }
+                map
+            });
+            let functions = v8_functions_with_cache(&script, utf16.len(), &known.source, Some(utf16), Some(by_end));
             // Nothing of it ran since coverage started: V8 leaves it out.
             if functions.is_empty() {
                 continue;
@@ -816,7 +829,18 @@ fn unprefix(script: &mut ScriptCoverage, prefix: u32) {
 /// each function in source order. A function's first range is the function
 /// with how often it ran; the ranges after it are the blocks in it (not in
 /// nested functions) that never ran. Offsets are UTF-16, ends exclusive.
+#[cfg(test)]
 fn v8_functions(script: &ScriptCoverage, length: usize, source: &str) -> Vec<Value> {
+    v8_functions_with_cache(script, length, source, None, None)
+}
+
+fn v8_functions_with_cache(
+    script: &ScriptCoverage,
+    length: usize,
+    source: &str,
+    cached_utf16: Option<&[u16]>,
+    cached_names: Option<&HashMap<u32, Vec<(u32, String, bool)>>>,
+) -> Vec<Value> {
     struct Function {
         start: u32,
         end: u32,
@@ -911,7 +935,14 @@ fn v8_functions(script: &ScriptCoverage, length: usize, source: &str) -> Vec<Val
 
     // Encode UTF-16 once for arrow / implicit-return / class-constructor source checks.
     if !source.is_empty() {
-        let text: Vec<u16> = source.encode_utf16().collect();
+        let owned_text;
+        let text: &[u16] = match cached_utf16 {
+            Some(t) => t,
+            None => {
+                owned_text = source.encode_utf16().collect::<Vec<u16>>();
+                &owned_text
+            }
+        };
         let is_u16_ws = |u: u16| -> bool {
             match u {
                 0x0009 | 0x000A | 0x000B | 0x000C | 0x000D | 0x0020 | 0x00A0 | 0x1680 | 0x2000..=0x200A
@@ -982,10 +1013,18 @@ fn v8_functions(script: &ScriptCoverage, length: usize, source: &str) -> Vec<Val
     // (`ns.a = function () {}` is `ns.a`); JSC has only the function's own
     // name; getters and setters are `get g` / `set g`, where JSC has `g`.
     if !source.is_empty() {
-        let mut by_end: HashMap<u32, Vec<(u32, String, bool)>> = HashMap::new();
-        for ((start, end), (name, replaces)) in super::fn_names::inferred_names(source) {
-            by_end.entry(end).or_default().push((start, name, replaces));
-        }
+        let owned_by_end;
+        let by_end = match cached_names {
+            Some(m) => m,
+            None => {
+                let mut map: HashMap<u32, Vec<(u32, String, bool)>> = HashMap::new();
+                for ((start, end), (name, replaces)) in super::fn_names::inferred_names(source) {
+                    map.entry(end).or_default().push((start, name, replaces));
+                }
+                owned_by_end = map;
+                &owned_by_end
+            }
+        };
         for f in functions.iter_mut() {
             let best = by_end.get(&f.end).and_then(|c| c.iter().min_by_key(|(s, ..)| s.abs_diff(f.start)));
             if let Some((_, name, _)) = best.filter(|(_, _, replaces)| *replaces || f.name.is_empty()) {
