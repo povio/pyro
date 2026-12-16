@@ -279,30 +279,47 @@ fn version() -> ExitCode {
 
 struct CliHooks {
     failed: Cell<bool>,
+    console_buf: std::cell::RefCell<String>,
 }
 
-fn render(args: &[Value<'_>]) -> String {
-    args.iter()
-        .map(|a| {
-            if a.is_string() {
-                a.to_string().unwrap_or_default()
-            } else if a.is_object() && !a.is_function() {
-                a.to_json(0).ok().flatten().unwrap_or_else(|| a.to_string().unwrap_or_default())
-            } else {
-                a.to_string().unwrap_or_default()
+impl CliHooks {
+    fn new() -> Self {
+        Self { failed: Cell::new(false), console_buf: std::cell::RefCell::new(String::new()) }
+    }
+}
+
+fn render_into(args: &[Value<'_>], out: &mut String) {
+    out.clear();
+    for (i, a) in args.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        if a.is_string() {
+            if let Ok(s) = a.to_string() {
+                out.push_str(&s);
             }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+        } else if a.is_object() && !a.is_function() {
+            if let Ok(Some(s)) = a.to_json(0) {
+                out.push_str(&s);
+            } else if let Ok(s) = a.to_string() {
+                out.push_str(&s);
+            }
+        } else if let Ok(s) = a.to_string() {
+            out.push_str(&s);
+        }
+    }
 }
 
 impl EngineHooks for CliHooks {
     fn console_api(&self, _realm: &Realm, level: ConsoleLevel, args: &[Value<'_>]) {
+        let mut buf = self.console_buf.borrow_mut();
+        render_into(args, &mut buf);
+        buf.push('\n');
         match level {
             ConsoleLevel::Error | ConsoleLevel::Warning | ConsoleLevel::Assert => {
-                write_line(Stream::Stderr, render(args))
+                write_bytes(Stream::Stderr, buf.as_bytes());
             }
-            _ => write_line(Stream::Stdout, render(args)),
+            _ => write_bytes(Stream::Stdout, buf.as_bytes()),
         }
     }
     fn exception_thrown(&self, _realm: &Realm, e: &JsException) {
@@ -332,12 +349,26 @@ enum Stream {
 /// script that went on printing. Another write error ends the process with
 /// status 1 after saying so on stderr. Either way nothing else runs, not
 /// even the script on the stack.
+fn write_bytes(stream: Stream, bytes: &[u8]) {
+    use std::io::Write;
+    let written = match stream {
+        Stream::Stdout => std::io::stdout().lock().write_all(bytes),
+        Stream::Stderr => std::io::stderr().lock().write_all(bytes),
+    };
+    handle_write_result(stream, written);
+}
+
 fn write_line(stream: Stream, line: impl std::fmt::Display) {
     use std::io::Write;
     let written = match stream {
         Stream::Stdout => writeln!(std::io::stdout().lock(), "{line}"),
         Stream::Stderr => writeln!(std::io::stderr().lock(), "{line}"),
     };
+    handle_write_result(stream, written);
+}
+
+fn handle_write_result(stream: Stream, written: std::io::Result<()>) {
+    use std::io::Write;
     let Err(e) = written else { return };
     let code = if e.kind() == std::io::ErrorKind::BrokenPipe {
         0
@@ -413,7 +444,7 @@ fn eval(args: &[String]) -> ExitCode {
         eprintln!("pyro: network init failed: {e}");
         return ExitCode::FAILURE;
     }
-    let hooks = Rc::new(CliHooks { failed: Cell::new(false) });
+    let hooks = Rc::new(CliHooks::new());
     thread.browser.set_engine_hooks(Some(hooks.clone()));
     thread.browser.set_observer(Some(Rc::new(NoopObserver)));
     let page = match thread.browser.create_page() {
@@ -514,12 +545,16 @@ fn settled(browser: &Browser, page: PageId) -> bool {
 const SETTLE_RECHECK: Duration = Duration::from_millis(50);
 
 /// Runs the loop until `page` has [`settled`] (`Done`) or `until` passes
-/// (`TimedOut`).
+/// (`TimedOut`), backing off from 1 ms to [`SETTLE_RECHECK`] so fast
+/// completions don't pay a full 50 ms polling sleep.
 fn run_until_settled(thread: &mut BrowserThread, page: PageId, until: Instant) -> RunOutcome {
+    let mut recheck = Duration::from_millis(1);
     loop {
-        let slice = (Instant::now() + SETTLE_RECHECK).min(until);
+        let slice = (Instant::now() + recheck).min(until);
         match thread.run_until(Some(slice), |browser| settled(browser, page)) {
-            RunOutcome::TimedOut if Instant::now() < until => {}
+            RunOutcome::TimedOut if Instant::now() < until => {
+                recheck = (recheck * 2).min(SETTLE_RECHECK);
+            }
             outcome => return outcome,
         }
     }
@@ -598,7 +633,7 @@ fn fetch(args: &[String]) -> ExitCode {
         eprintln!("pyro: network init failed: {e}");
         return ExitCode::FAILURE;
     }
-    let hooks = Rc::new(CliHooks { failed: Cell::new(false) });
+    let hooks = Rc::new(CliHooks::new());
     let watcher = Rc::new(LoadWatcher::default());
     thread.browser.set_engine_hooks(Some(hooks));
     thread.browser.set_observer(Some(watcher.clone()));
@@ -647,16 +682,19 @@ fn fetch(args: &[String]) -> ExitCode {
             let dom = p.main_frame.dom.as_ref()?;
             let doc = p.main_frame.document?;
             let d = dom.borrow();
-            let mut out = String::new();
-            if d.doctype(doc).ok().flatten().is_some() {
-                out.push_str("<!DOCTYPE html>\n");
-            }
+            let has_doctype = d.doctype(doc).ok().flatten().is_some();
             let root = d.document_element(doc).ok().flatten()?;
-            out.push_str(&d.outer_html(root).ok()?);
-            Some(out)
+            let mut body = d.outer_html(root).ok()?;
+            body.push('\n');
+            Some((has_doctype, body))
         });
         match html {
-            Some(h) => write_line(Stream::Stdout, h),
+            Some((has_doctype, body)) => {
+                if has_doctype {
+                    write_bytes(Stream::Stdout, b"<!DOCTYPE html>\n");
+                }
+                write_bytes(Stream::Stdout, body.as_bytes());
+            }
             None => eprintln!("pyro: no document to dump"),
         }
     }

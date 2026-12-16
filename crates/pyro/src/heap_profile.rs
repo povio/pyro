@@ -34,8 +34,22 @@ use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
+
+/// Lock-free bitset filter for sampled live pointers so `freed()` can skip
+/// `BUSY` TLS and `STATE` mutex locking for the >99% of allocations that were
+/// never sampled.
+const FILTER_WORDS: usize = 8192; // 524,288 bits (64 KiB)
+static SAMPLED_FILTER: [AtomicU64; FILTER_WORDS] = [const { AtomicU64::new(0) }; FILTER_WORDS];
+
+#[inline]
+fn filter_slot(addr: usize) -> (usize, u64) {
+    let h = addr.wrapping_mul(0x9e37_79b9_7f4a_7c15_u64 as usize) >> 4;
+    let word = h & (FILTER_WORDS - 1);
+    let bit = 1u64 << ((h >> 13) & 63);
+    (word, bit)
+}
 
 /// The global allocator of a `heap-profile` build: mimalloc, watched.
 pub struct Profiled(pub mimalloc::MiMalloc);
@@ -142,7 +156,10 @@ fn allocated(ptr: *mut u8, size: usize) {
             if let Some(state) = state.as_mut() {
                 let next = state.stacks.len() as u32;
                 let id = *state.stacks.entry(stack).or_insert(next);
-                state.live.insert(ptr as usize, (id, since.min(u32::MAX as usize) as u32));
+                let addr = ptr as usize;
+                let (word, bit) = filter_slot(addr);
+                SAMPLED_FILTER[word].fetch_or(bit, Ordering::Release);
+                state.live.insert(addr, (id, since.min(u32::MAX as usize) as u32));
             }
         }
         if DUMP_REQUESTED.swap(false, Ordering::Relaxed) {
@@ -153,12 +170,17 @@ fn allocated(ptr: *mut u8, size: usize) {
 
 #[inline]
 fn freed(ptr: *mut u8) {
-    if !ENABLED.load(Ordering::Relaxed) {
+    if !ENABLED.load(Ordering::Relaxed) || ptr.is_null() {
+        return;
+    }
+    let addr = ptr as usize;
+    let (word, bit) = filter_slot(addr);
+    if (SAMPLED_FILTER[word].load(Ordering::Acquire) & bit) == 0 {
         return;
     }
     guarded(|| {
         if let Some(state) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            state.live.remove(&(ptr as usize));
+            state.live.remove(&addr);
         }
     });
 }
