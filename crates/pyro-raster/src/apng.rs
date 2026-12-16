@@ -136,6 +136,7 @@ pub(crate) fn decode_apng(
     }
 
     let profile = icc::png_cicp_profile(bytes).or(icc_profile);
+    let srgb_xform = profile.as_deref().and_then(icc::transform_to_srgb);
     let page = PageRasters { used: charge_ref.0.clone(), ..Default::default() };
 
     // Allocate decode buffer big enough for a full canvas frame.
@@ -201,8 +202,8 @@ pub(crate) fn decode_apng(
 
         // Snapshot composited canvas for this frame, applying cICP / ICC color conversion.
         let mut frame_pixels = canvas.clone();
-        if let Some(profile) = &profile {
-            icc::to_srgb(profile, &mut frame_pixels);
+        if let Some(xform) = &srgb_xform {
+            icc::apply_srgb_transform(xform.as_ref(), &mut frame_pixels);
         }
 
         let charge = match first_charge.take() {
@@ -286,6 +287,31 @@ fn clear_region(canvas: &mut [u8], canvas_w: u32, fx: u32, fy: u32, fw: u32, fh:
     }
 }
 
+#[inline(always)]
+fn blend_over_pixel(dst: &mut [u8], sr: u8, sg: u8, sb: u8, sa: u8) {
+    if sa == 0 {
+        return;
+    }
+    let da = dst[3];
+    if sa == 255 || da == 0 {
+        dst[0] = sr;
+        dst[1] = sg;
+        dst[2] = sb;
+        dst[3] = sa;
+        return;
+    }
+    let sa_f = f32::from(sa) * (1.0 / 255.0);
+    let da_f = f32::from(da) * (1.0 / 255.0);
+    let inv_sa = 1.0 - sa_f;
+    let da_inv_sa = da_f * inv_sa;
+    let out_a = sa_f + da_inv_sa;
+    let inv_out_a = 1.0 / out_a;
+    dst[0] = ((f32::from(sr) * sa_f + f32::from(dst[0]) * da_inv_sa) * inv_out_a).round().clamp(0.0, 255.0) as u8;
+    dst[1] = ((f32::from(sg) * sa_f + f32::from(dst[1]) * da_inv_sa) * inv_out_a).round().clamp(0.0, 255.0) as u8;
+    dst[2] = ((f32::from(sb) * sa_f + f32::from(dst[2]) * da_inv_sa) * inv_out_a).round().clamp(0.0, 255.0) as u8;
+    dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+}
+
 #[allow(clippy::too_many_arguments)]
 fn blend_subframe(
     canvas: &mut [u8],
@@ -305,63 +331,92 @@ fn blend_subframe(
         png::ColorType::Rgba => 4,
         png::ColorType::Indexed => return Err(decode_error("unexpected unexpanded indexed APNG")),
     };
-    let expected = (fw as usize) * (fh as usize) * channels;
+    let fw_usize = fw as usize;
+    let fh_usize = fh as usize;
+    let expected = fw_usize * fh_usize * channels;
     if src.len() < expected {
         return Err(decode_error("truncated APNG subframe"));
     }
+    let canvas_stride = (canvas_w as usize) * 4;
+    let dst_x_off = (fx as usize) * 4;
+    let dst_row_bytes = fw_usize * 4;
+    let src_row_bytes = fw_usize * channels;
 
-    for y in 0..fh {
-        let src_row = (y as usize) * (fw as usize) * channels;
-        let dst_row = (((fy + y) as usize) * (canvas_w as usize) + (fx as usize)) * 4;
-        for x in 0..fw {
-            let si = src_row + (x as usize) * channels;
-            let [sr, sg, sb, sa] = match color_type {
-                png::ColorType::Grayscale => [src[si], src[si], src[si], 255],
-                png::ColorType::GrayscaleAlpha => [src[si], src[si], src[si], src[si + 1]],
-                png::ColorType::Rgb => [src[si], src[si + 1], src[si + 2], 255],
-                png::ColorType::Rgba => [src[si], src[si + 1], src[si + 2], src[si + 3]],
-                png::ColorType::Indexed => unreachable!(),
-            };
-            let di = dst_row + (x as usize) * 4;
-            match blend_op {
-                png::BlendOp::Source => {
-                    canvas[di] = sr;
-                    canvas[di + 1] = sg;
-                    canvas[di + 2] = sb;
-                    canvas[di + 3] = sa;
-                }
-                png::BlendOp::Over => {
-                    if sa == 0 {
-                        continue;
-                    }
-                    let da = canvas[di + 3];
-                    if sa == 255 || da == 0 {
-                        canvas[di] = sr;
-                        canvas[di + 1] = sg;
-                        canvas[di + 2] = sb;
-                        canvas[di + 3] = sa;
-                    } else {
-                        let sa_f = f64::from(sa) / 255.0;
-                        let da_f = f64::from(da) / 255.0;
-                        let inv_sa = 1.0 - sa_f;
-                        let out_a = sa_f + da_f * inv_sa;
-                        let dr = f64::from(canvas[di]);
-                        let dg = f64::from(canvas[di + 1]);
-                        let db = f64::from(canvas[di + 2]);
-                        canvas[di] = ((f64::from(sr) * sa_f + dr * da_f * inv_sa) / out_a)
-                            .round()
-                            .clamp(0.0, 255.0) as u8;
-                        canvas[di + 1] = ((f64::from(sg) * sa_f + dg * da_f * inv_sa) / out_a)
-                            .round()
-                            .clamp(0.0, 255.0) as u8;
-                        canvas[di + 2] = ((f64::from(sb) * sa_f + db * da_f * inv_sa) / out_a)
-                            .round()
-                            .clamp(0.0, 255.0) as u8;
-                        canvas[di + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
-                    }
+    match (color_type, blend_op) {
+        (png::ColorType::Rgba, png::BlendOp::Source) => {
+            for y in 0..fh_usize {
+                let s_off = y * src_row_bytes;
+                let d_off = ((fy as usize) + y) * canvas_stride + dst_x_off;
+                canvas[d_off..d_off + dst_row_bytes].copy_from_slice(&src[s_off..s_off + dst_row_bytes]);
+            }
+        }
+        (png::ColorType::Rgba, png::BlendOp::Over) => {
+            for y in 0..fh_usize {
+                let s_off = y * src_row_bytes;
+                let d_off = ((fy as usize) + y) * canvas_stride + dst_x_off;
+                let s_row = &src[s_off..s_off + dst_row_bytes];
+                let d_row = &mut canvas[d_off..d_off + dst_row_bytes];
+                for (s_px, d_px) in s_row.chunks_exact(4).zip(d_row.chunks_exact_mut(4)) {
+                    blend_over_pixel(d_px, s_px[0], s_px[1], s_px[2], s_px[3]);
                 }
             }
         }
+        (png::ColorType::Rgb, _) => {
+            // Rgb has alpha = 255 everywhere, so BlendOp::Over is identical to BlendOp::Source.
+            for y in 0..fh_usize {
+                let s_off = y * src_row_bytes;
+                let d_off = ((fy as usize) + y) * canvas_stride + dst_x_off;
+                let s_row = &src[s_off..s_off + src_row_bytes];
+                let d_row = &mut canvas[d_off..d_off + dst_row_bytes];
+                for (s_px, d_px) in s_row.chunks_exact(3).zip(d_row.chunks_exact_mut(4)) {
+                    d_px[0] = s_px[0];
+                    d_px[1] = s_px[1];
+                    d_px[2] = s_px[2];
+                    d_px[3] = 255;
+                }
+            }
+        }
+        (png::ColorType::Grayscale, _) => {
+            // Grayscale has alpha = 255 everywhere, so BlendOp::Over is identical to BlendOp::Source.
+            for y in 0..fh_usize {
+                let s_off = y * src_row_bytes;
+                let d_off = ((fy as usize) + y) * canvas_stride + dst_x_off;
+                let s_row = &src[s_off..s_off + src_row_bytes];
+                let d_row = &mut canvas[d_off..d_off + dst_row_bytes];
+                for (&v, d_px) in s_row.iter().zip(d_row.chunks_exact_mut(4)) {
+                    d_px[0] = v;
+                    d_px[1] = v;
+                    d_px[2] = v;
+                    d_px[3] = 255;
+                }
+            }
+        }
+        (png::ColorType::GrayscaleAlpha, png::BlendOp::Source) => {
+            for y in 0..fh_usize {
+                let s_off = y * src_row_bytes;
+                let d_off = ((fy as usize) + y) * canvas_stride + dst_x_off;
+                let s_row = &src[s_off..s_off + src_row_bytes];
+                let d_row = &mut canvas[d_off..d_off + dst_row_bytes];
+                for (s_px, d_px) in s_row.chunks_exact(2).zip(d_row.chunks_exact_mut(4)) {
+                    d_px[0] = s_px[0];
+                    d_px[1] = s_px[0];
+                    d_px[2] = s_px[0];
+                    d_px[3] = s_px[1];
+                }
+            }
+        }
+        (png::ColorType::GrayscaleAlpha, png::BlendOp::Over) => {
+            for y in 0..fh_usize {
+                let s_off = y * src_row_bytes;
+                let d_off = ((fy as usize) + y) * canvas_stride + dst_x_off;
+                let s_row = &src[s_off..s_off + src_row_bytes];
+                let d_row = &mut canvas[d_off..d_off + dst_row_bytes];
+                for (s_px, d_px) in s_row.chunks_exact(2).zip(d_row.chunks_exact_mut(4)) {
+                    blend_over_pixel(d_px, s_px[0], s_px[0], s_px[0], s_px[1]);
+                }
+            }
+        }
+        (png::ColorType::Indexed, _) => unreachable!(),
     }
     Ok(())
 }

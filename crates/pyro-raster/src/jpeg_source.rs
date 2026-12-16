@@ -122,7 +122,15 @@ pub(crate) fn embeddable(bytes: &[u8], width: u32, height: u32) -> Option<Vec<u8
     // Entropy-coded data holds no 0xFFD9 (an 0xFF byte in it is followed by zero): the first
     // one after the first scan ends the image.
     let rest = &bytes[scan..];
-    let end = rest.windows(2).position(|pair| pair == [0xff, 0xd9])? + 2;
+    let mut i = 0;
+    let end = loop {
+        let rel = rest[i..].iter().position(|&b| b == 0xff)?;
+        let pos = i + rel;
+        if rest.get(pos + 1) == Some(&0xd9) {
+            break pos + 2;
+        }
+        i = pos + 1;
+    };
     out.extend_from_slice(&rest[..end]);
     Some(out)
 }

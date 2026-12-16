@@ -344,6 +344,7 @@ mod macos {
         fn CGImageCreateCopyWithColorSpace(image: CGImageRef, space: CGColorSpaceRef) -> CGImageRef;
         fn CGImageGetWidth(image: CGImageRef) -> usize;
         fn CGImageGetHeight(image: CGImageRef) -> usize;
+        fn CGImageGetBitsPerComponent(image: CGImageRef) -> usize;
         fn CGBitmapContextCreate(
             data: *mut c_void,
             width: usize,
@@ -477,6 +478,24 @@ mod macos {
         decode_rgba_at(bytes, 0, max_alloc)
     }
 
+    /// Unpremultiplies straight RGBA8 in-place (skipping fully transparent/opaque pixels).
+    #[inline]
+    fn unpremultiply_rgba8(rgba: &mut [u8]) {
+        for px in rgba.chunks_exact_mut(4) {
+            let a = px[3];
+            if a == 0 {
+                px[0] = 0;
+                px[1] = 0;
+                px[2] = 0;
+            } else if a < 255 {
+                let inv_a = 255.0f32 / f32::from(a);
+                px[0] = (f32::from(px[0]) * inv_a).round().min(255.0) as u8;
+                px[1] = (f32::from(px[1]) * inv_a).round().min(255.0) as u8;
+                px[2] = (f32::from(px[2]) * inv_a).round().min(255.0) as u8;
+            }
+        }
+    }
+
     pub(super) fn decode_rgba_at(bytes: &[u8], index: usize, max_alloc: usize) -> ImageResult<(u32, u32, u8, Vec<u8>)> {
         let src = create_source(bytes)?;
 
@@ -507,7 +526,13 @@ mod macos {
             .ok_or_else(|| decode_err("CGImageSourceCreateImageAtIndex failed"))?;
 
         // SAFETY: `img.as_ptr()` is a valid CGImageRef.
-        let (w_usize, h_usize) = unsafe { (CGImageGetWidth(img.as_ptr()), CGImageGetHeight(img.as_ptr())) };
+        let (w_usize, h_usize, bpc) = unsafe {
+            (
+                CGImageGetWidth(img.as_ptr()),
+                CGImageGetHeight(img.as_ptr()),
+                CGImageGetBitsPerComponent(img.as_ptr()),
+            )
+        };
         let width = u32::try_from(w_usize).map_err(|_| limit())?;
         let height = u32::try_from(h_usize).map_err(|_| limit())?;
         if width == 0 || height == 0 {
@@ -520,13 +545,6 @@ mod macos {
         if expected_rgba > max_alloc {
             return Err(limit());
         }
-
-        let float_count = w_usize
-            .checked_mul(h_usize)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or_else(limit)?;
-        let bytes_per_row = w_usize.checked_mul(16).ok_or_else(limit)?;
-        let mut float_buf = vec![0.0f32; float_count];
 
         // SAFETY: `kCGColorSpaceSRGB` is a valid CoreGraphics constant.
         let color_space = CfGuard::new(unsafe { CGColorSpaceCreateWithName(kCGColorSpaceSRGB) })
@@ -542,53 +560,91 @@ mod macos {
             img
         };
 
-        let bitmap_info =
-            K_CG_BITMAP_FLOAT_COMPONENTS | K_CG_BITMAP_BYTE_ORDER_32_HOST | K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST;
-        // SAFETY: `float_buf` is allocated with `width * height * 4` f32s (`bytes_per_row * height` bytes),
-        // and outlives `ctx`.
-        let ctx = CfGuard::new(unsafe {
-            CGBitmapContextCreate(
-                float_buf.as_mut_ptr().cast(),
-                w_usize,
-                h_usize,
-                32,
-                bytes_per_row,
-                color_space.as_ptr(),
-                bitmap_info,
-            )
-        })
-        .ok_or_else(|| decode_err("CGBitmapContextCreate failed"))?;
-
         let rect = CGRect {
             origin: CGPoint { x: 0.0, y: 0.0 },
             size: CGSize { width: f64::from(width), height: f64::from(height) },
         };
-        // SAFETY: `ctx` and `draw_img` are valid CGContextRef and CGImageRef.
-        unsafe {
-            CGContextSetBlendMode(ctx.as_ptr(), K_CG_BLEND_MODE_COPY);
-            CGContextDrawImage(ctx.as_ptr(), rect, draw_img.as_ptr());
-        }
-        drop(ctx);
 
-        // Unpremultiply float sRGB pixels into straight RGBA8.
-        let mut rgba = Vec::with_capacity(expected_rgba);
-        for px in float_buf.chunks_exact(4) {
-            let a = px[3];
-            if !a.is_finite() || a <= 0.0 {
-                rgba.extend_from_slice(&[0, 0, 0, 0]);
-            } else if a >= 1.0 {
-                rgba.push(f32_to_u8(px[0]));
-                rgba.push(f32_to_u8(px[1]));
-                rgba.push(f32_to_u8(px[2]));
-                rgba.push(255);
-            } else {
-                let inv_a = 1.0 / a;
-                rgba.push(f32_to_u8(px[0] * inv_a));
-                rgba.push(f32_to_u8(px[1] * inv_a));
-                rgba.push(f32_to_u8(px[2] * inv_a));
-                rgba.push(f32_to_u8(a));
+        let use_8bit = bpc <= 8
+            && (is_quicktime_nclc_srgb
+                || is_rec2020_709
+                || profile_name.as_deref().is_none_or(|n| n.contains("sRGB")));
+
+        let mut rgba = if use_8bit {
+            let mut rgba = vec![0u8; expected_rgba];
+            let bytes_per_row = w_usize.checked_mul(4).ok_or_else(limit)?;
+            // SAFETY: `rgba` is sized `w * h * 4` bytes and outlives `ctx`.
+            let ctx = CfGuard::new(unsafe {
+                CGBitmapContextCreate(
+                    rgba.as_mut_ptr().cast(),
+                    w_usize,
+                    h_usize,
+                    8,
+                    bytes_per_row,
+                    color_space.as_ptr(),
+                    K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
+                )
+            })
+            .ok_or_else(|| decode_err("CGBitmapContextCreate failed"))?;
+            // SAFETY: `ctx` and `draw_img` are valid.
+            unsafe {
+                CGContextSetBlendMode(ctx.as_ptr(), K_CG_BLEND_MODE_COPY);
+                CGContextDrawImage(ctx.as_ptr(), rect, draw_img.as_ptr());
             }
-        }
+            drop(ctx);
+            unpremultiply_rgba8(&mut rgba);
+            rgba
+        } else {
+            let float_count = w_usize
+                .checked_mul(h_usize)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(limit)?;
+            let bytes_per_row = w_usize.checked_mul(16).ok_or_else(limit)?;
+            let mut float_buf = vec![0.0f32; float_count];
+            let bitmap_info =
+                K_CG_BITMAP_FLOAT_COMPONENTS | K_CG_BITMAP_BYTE_ORDER_32_HOST | K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST;
+            // SAFETY: `float_buf` is allocated with `width * height * 4` f32s (`bytes_per_row * height` bytes),
+            // and outlives `ctx`.
+            let ctx = CfGuard::new(unsafe {
+                CGBitmapContextCreate(
+                    float_buf.as_mut_ptr().cast(),
+                    w_usize,
+                    h_usize,
+                    32,
+                    bytes_per_row,
+                    color_space.as_ptr(),
+                    bitmap_info,
+                )
+            })
+            .ok_or_else(|| decode_err("CGBitmapContextCreate failed"))?;
+            // SAFETY: `ctx` and `draw_img` are valid CGContextRef and CGImageRef.
+            unsafe {
+                CGContextSetBlendMode(ctx.as_ptr(), K_CG_BLEND_MODE_COPY);
+                CGContextDrawImage(ctx.as_ptr(), rect, draw_img.as_ptr());
+            }
+            drop(ctx);
+
+            // Unpremultiply float sRGB pixels into straight RGBA8.
+            let mut rgba = Vec::with_capacity(expected_rgba);
+            for px in float_buf.chunks_exact(4) {
+                let a = px[3];
+                if !a.is_finite() || a <= 0.0 {
+                    rgba.extend_from_slice(&[0, 0, 0, 0]);
+                } else if a >= 1.0 {
+                    rgba.push(f32_to_u8(px[0]));
+                    rgba.push(f32_to_u8(px[1]));
+                    rgba.push(f32_to_u8(px[2]));
+                    rgba.push(255);
+                } else {
+                    let inv_a = 1.0 / a;
+                    rgba.push(f32_to_u8(px[0] * inv_a));
+                    rgba.push(f32_to_u8(px[1] * inv_a));
+                    rgba.push(f32_to_u8(px[2] * inv_a));
+                    rgba.push(f32_to_u8(a));
+                }
+            }
+            rgba
+        };
         if is_rec2020_709 {
             if let Ok(profile) = moxcms::ColorProfile::new_bt2020().encode() {
                 crate::icc::to_srgb(&profile, &mut rgba);
@@ -758,6 +814,7 @@ mod macos {
             K_CG_BITMAP_FLOAT_COMPONENTS | K_CG_BITMAP_BYTE_ORDER_32_HOST | K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST;
         let (mut canvas_w, mut canvas_h) = (0u32, 0u32);
         let mut out_frames = Vec::with_capacity(count);
+        let mut float_buf: Vec<f32> = Vec::new();
 
         for i in 0..count {
             // SAFETY: `src.as_ptr()` is a valid CGImageSourceRef and `i < count`.
@@ -778,7 +835,9 @@ mod macos {
             let expected_rgba = rgba_bytes(w.into(), h.into()).ok()?;
             let float_count = w_usize.checked_mul(h_usize)?.checked_mul(4)?;
             let bytes_per_row = w_usize.checked_mul(16)?;
-            let mut float_buf = vec![0.0f32; float_count];
+            if float_buf.len() != float_count {
+                float_buf.resize(float_count, 0.0f32);
+            }
             // SAFETY: `float_buf` has `w * h * 4` f32s and outlives `ctx`.
             let ctx = CfGuard::new(unsafe {
                 CGBitmapContextCreate(
@@ -1381,6 +1440,13 @@ mod jxl_rs {
             bufs
         }
 
+        fn into_rgba_vec(mut self, pipeline: &ColorPipeline) -> ImageResult<Vec<u8>> {
+            if matches!(pipeline, ColorPipeline::DirectSrgbU8) {
+                return Ok(std::mem::take(&mut self.u8_buf));
+            }
+            self.to_rgba_vec(pipeline)
+        }
+
         fn to_rgba_vec(&self, pipeline: &ColorPipeline) -> ImageResult<Vec<u8>> {
             let pixel_count = self.w * self.h;
             let expected_rgba = rgba_bytes(self.w as u64, self.h as u64)?;
@@ -1526,13 +1592,13 @@ mod jxl_rs {
         if !capture::surface(w.into(), h.into(), 5) {
             return Err(limit());
         }
-        let rgba = staging.to_rgba_vec(&pipeline)?;
+        let rgba = staging.into_rgba_vec(&pipeline)?;
         Ok((w, h, orientation, rgba))
     }
 
     #[cfg(target_os = "macos")]
     pub(super) fn prefer_rust_on_macos(bytes: &[u8]) -> bool {
-        let Ok((mut dec, mut input, info)) = open_decoder(bytes, true, false, None) else {
+        let Ok((dec, _input, info)) = open_decoder(bytes, true, false, None) else {
             return false;
         };
         if info.extra_channels.iter().any(|c| c.ec_type == ExtraChannel::Black) {
@@ -1584,16 +1650,9 @@ mod jxl_rs {
                 }
             }
         }
-        // Truncated progressive streams (like WPT progressive-1/2/3) fail under ImageIO;
-        // detect NeedMoreInput before FrameComplete and handle them with `jxl::api`.
-        loop {
-            match dec.process(&mut input, None, None) {
-                Ok(Event::FrameComplete { .. } | Event::Complete) => return false,
-                Ok(Event::NeedMoreInput { .. }) => return true,
-                Ok(_) => {}
-                Err(_) => return false,
-            }
-        }
+        // Truncated progressive streams fail under ImageIO and fall back to `jxl_rs::decode_rgba`
+        // in `decode_jxl_rgba`, so we don't need to decode the entire codestream here.
+        false
     }
 
     pub(super) fn is_animated(bytes: &[u8]) -> bool {
@@ -1809,7 +1868,7 @@ mod jxl_rs {
             match dec.process(&mut input, Some(&mut bufs), None) {
                 Ok(Event::FrameComplete { has_more_frames }) => {
                     if current == index {
-                        let mut rgba = staging.to_rgba_vec(&pipeline)?;
+                        let mut rgba = staging.into_rgba_vec(&pipeline)?;
                         if rgba.len() > frame_bytes {
                             rgba.truncate(frame_bytes);
                         }

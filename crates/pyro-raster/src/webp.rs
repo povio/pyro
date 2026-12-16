@@ -206,6 +206,7 @@ pub(crate) fn decode_animated_webp(
 ) -> ImageResult<Option<Raster>> {
     let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
     let profile = decoder.icc_profile().ok().flatten();
+    let srgb_xform = profile.as_deref().and_then(icc::transform_to_srgb);
     let num_plays = match decoder.loop_count() {
         LoopCount::Infinite => 0,
         LoopCount::Finite(n) => n.get(),
@@ -245,8 +246,8 @@ pub(crate) fn decode_animated_webp(
         if raw.len() != frame_bytes {
             return Err(invalid("WebP frame dimensions mismatch"));
         }
-        if let Some(profile) = profile.as_deref() {
-            icc::to_srgb(profile, &mut raw);
+        if let Some(xform) = &srgb_xform {
+            icc::apply_srgb_transform(xform.as_ref(), &mut raw);
         }
         let charge = match first_charge.take() {
             Some(c) => c,

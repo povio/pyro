@@ -956,7 +956,7 @@ fn decode_reserved(
             RasterFormat::Image(f) => f,
             RasterFormat::Jxl => unreachable!(),
         };
-        let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+        let mut reader = image::ImageReader::with_format(Cursor::new(bytes), img_format);
         let mut limits = Limits::default();
         limits.max_alloc = Some(scratch.1 as u64);
         reader.limits(limits);
@@ -975,7 +975,7 @@ fn decode_reserved(
         // drop any orientation if eXIf only appears after IDAT, and fall back to a pre-IDAT
         // `zTXt` "Raw profile type exif" chunk if present.
         let orientation = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            if png_has_late_exif(bytes) {
+            if orientation != Orientation::NoTransforms && png_has_late_exif(bytes) {
                 Orientation::NoTransforms
             } else if orientation == Orientation::NoTransforms {
                 png_ztxt_exif_orientation(bytes).unwrap_or(orientation)
@@ -1212,14 +1212,32 @@ fn tiff_orientation(tiff: &[u8]) -> Option<u8> {
     None
 }
 
+#[inline]
+fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let first_lower = needle[0].to_ascii_lowercase();
+    let first_upper = needle[0].to_ascii_uppercase();
+    let len = needle.len();
+    if haystack.len() < len {
+        return None;
+    }
+    let limit = haystack.len() - len + 1;
+    let mut i = 0;
+    while i < limit {
+        let b = haystack[i];
+        if (b == first_lower || b == first_upper) && haystack[i..i + len].eq_ignore_ascii_case(needle) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Rewrites CSS Color 4 `color(display-p3 r g b [/ a])` in an SVG document to `rgb(...)` /
 /// `rgba(...)` in sRGB (`to_srgb = true`) or Display-P3 (`to_srgb = false`) for `usvg`.
 pub fn rewrite_svg_display_p3(source: &[u8], to_srgb: bool) -> Option<Vec<u8>> {
-    if !source.windows(10).any(|w| w.eq_ignore_ascii_case(b"display-p3")) {
-        return None;
-    }
+    find_ascii_ci(source, b"display-p3")?;
     let text = std::str::from_utf8(source).ok()?;
-    let lower = text.to_ascii_lowercase();
+    let text_bytes = text.as_bytes();
     let parse_chan = |tok: &str| -> Option<f64> {
         if tok.eq_ignore_ascii_case("none") {
             return Some(0.0);
@@ -1242,7 +1260,7 @@ pub fn rewrite_svg_display_p3(source: &[u8], to_srgb: bool) -> Option<Vec<u8>> {
     let mut out = String::with_capacity(text.len());
     let mut pos = 0;
     let mut changed = false;
-    while let Some(rel) = lower[pos..].find("color(") {
+    while let Some(rel) = find_ascii_ci(&text_bytes[pos..], b"color(") {
         let start = pos + rel;
         let Some(end_rel) = text[start + 6..].find(')') else { break };
         let end = start + 6 + end_rel;

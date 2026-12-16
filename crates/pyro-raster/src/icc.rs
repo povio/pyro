@@ -2,11 +2,12 @@
 //! images"): a raster image's embedded ICC profile converts its pixels to sRGB when it is
 //! decoded, as Chromium does for an sRGB display. An untagged image is sRGB already.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use moxcms::{ColorProfile, DataColorSpace, Layout, RenderingIntent, TransformExecutor, TransformOptions};
+use rustc_hash::FxHashMap;
 
-type Transform = Arc<dyn TransformExecutor<u8> + Send + Sync>;
+pub(crate) type Transform = Arc<dyn TransformExecutor<u8> + Send + Sync>;
 
 /// Compiled ICC-to-sRGB `f32` transform for CSS Color 5 `@color-profile` / `color(--name ...)`.
 #[derive(Clone)]
@@ -75,16 +76,80 @@ pub fn to_srgb_16(icc: &[u8], rgba16: &[u16]) -> Option<Vec<u8>> {
     Some(dst.into_iter().map(|v| ((u32::from(v) * 255 + 32768) / 65535) as u8).collect())
 }
 
+const PROBE_LEN: usize = 52 * 4 * 4;
+
+static PROBE: [u8; PROBE_LEN] = {
+    let mut buf = [0u8; PROBE_LEN];
+    let mut i = 0;
+    let mut v = 0u16;
+    while v <= 255 {
+        let b = v as u8;
+        buf[i] = b;     buf[i + 1] = 0; buf[i + 2] = 0; buf[i + 3] = 255;
+        buf[i + 4] = 0; buf[i + 5] = b; buf[i + 6] = 0; buf[i + 7] = 255;
+        buf[i + 8] = 0; buf[i + 9] = 0; buf[i + 10] = b; buf[i + 11] = 255;
+        buf[i + 12] = b; buf[i + 13] = b; buf[i + 14] = b; buf[i + 15] = 255;
+        i += 16;
+        v += 5;
+    }
+    buf
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum TransformKind {
+    RgbToSrgb,
+    RgbToDisplayP3,
+    CmykToSrgb,
+    CmykToDisplayP3,
+}
+
+const MAX_ICC_CACHE: usize = 64;
+
+struct CachedTransform {
+    icc: Box<[u8]>,
+    transform: Option<Transform>,
+}
+
+static ICC_CACHE: LazyLock<Mutex<FxHashMap<(u64, usize, TransformKind), CachedTransform>>> =
+    LazyLock::new(|| Mutex::new(FxHashMap::default()));
+
+fn cached_transform(
+    icc: &[u8],
+    kind: TransformKind,
+    build: impl FnOnce(&[u8]) -> Option<Transform>,
+) -> Option<Transform> {
+    let key = (xxhash_rust::xxh3::xxh3_64(icc), icc.len(), kind);
+    {
+        let cache = ICC_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get(&key) {
+            if entry.icc.as_ref() == icc {
+                return entry.transform.clone();
+            }
+        }
+    }
+    let transform = build(icc);
+    let mut cache = ICC_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= MAX_ICC_CACHE {
+        cache.clear();
+    }
+    cache.insert(key, CachedTransform { icc: icc.into(), transform: transform.clone() });
+    transform
+}
+
+#[inline]
+pub(crate) fn apply_srgb_transform(transform: &dyn TransformExecutor<u8>, rgba: &mut [u8]) {
+    let mut source = [0u8; 4096];
+    for chunk in rgba.chunks_mut(source.len()) {
+        source[..chunk.len()].copy_from_slice(chunk);
+        let _ = transform.transform(&source[..chunk.len()], chunk);
+    }
+}
+
 /// Converts `rgba` (RGBA8, unpremultiplied) from the colour space of the ICC profile `icc` to sRGB.
 /// False when there was nothing to convert (see [`transform_to_srgb`]): the pixels are untouched.
 pub fn to_srgb(icc: &[u8], rgba: &mut [u8]) -> bool {
     let transform = transform_to_srgb(icc);
     if let Some(transform) = &transform {
-        let mut source = [0; 4096];
-        for chunk in rgba.chunks_mut(source.len()) {
-            source[..chunk.len()].copy_from_slice(chunk);
-            let _ = transform.transform(&source[..chunk.len()], chunk);
-        }
+        apply_srgb_transform(transform.as_ref(), rgba);
     }
     transform.is_some()
 }
@@ -92,24 +157,20 @@ pub fn to_srgb(icc: &[u8], rgba: &mut [u8]) -> bool {
 /// The transform from `icc`'s colour space to sRGB, `None` when there is nothing to convert:
 /// the profile is not an RGB one moxcms reads, or it maps every probe colour to itself within a
 /// level (an sRGB profile, which Skia also leaves alone), so that its images stay exact.
-fn transform_to_srgb(icc: &[u8]) -> Option<Transform> {
-    let profile = ColorProfile::new_from_slice(icc).ok()?;
-    if profile.color_space != DataColorSpace::Rgb {
-        return None;
-    }
-    let srgb = ColorProfile::new_srgb();
-    let transform =
-        profile.create_transform_8bit(Layout::Rgba, &srgb, Layout::Rgba, TransformOptions::default()).ok()?;
-    // Ramps of each primary and of gray.
-    let probe: Vec<u8> = (0..=255u8)
-        .step_by(5)
-        .flat_map(|v| [[v, 0, 0, 255], [0, v, 0, 255], [0, 0, v, 255], [v, v, v, 255]])
-        .flatten()
-        .collect();
-    let mut mapped = vec![0; probe.len()];
-    transform.transform(&probe, &mut mapped).ok()?;
-    let identity = probe.iter().zip(&mapped).all(|(a, b)| a.abs_diff(*b) <= 1);
-    (!identity).then_some(transform)
+pub(crate) fn transform_to_srgb(icc: &[u8]) -> Option<Transform> {
+    cached_transform(icc, TransformKind::RgbToSrgb, |icc| {
+        let profile = ColorProfile::new_from_slice(icc).ok()?;
+        if profile.color_space != DataColorSpace::Rgb {
+            return None;
+        }
+        let srgb = ColorProfile::new_srgb();
+        let transform =
+            profile.create_transform_8bit(Layout::Rgba, &srgb, Layout::Rgba, TransformOptions::default()).ok()?;
+        let mut mapped = [0u8; PROBE_LEN];
+        transform.transform(&PROBE, &mut mapped).ok()?;
+        let identity = PROBE.iter().zip(&mapped).all(|(a, b)| a.abs_diff(*b) <= 1);
+        (!identity).then_some(transform)
+    })
 }
 
 /// Whether `icc` is an RGB ICC profile that differs from sRGB.
@@ -122,13 +183,15 @@ pub fn is_cmyk(icc: &[u8]) -> bool {
     ColorProfile::new_from_slice(icc).is_ok_and(|p| p.color_space == DataColorSpace::Cmyk)
 }
 
-fn cmyk_transform(icc: &[u8], dst_profile: &ColorProfile, cmyk: &[u8]) -> Option<Vec<u8>> {
-    let profile = ColorProfile::new_from_slice(icc).ok()?;
-    if profile.color_space != DataColorSpace::Cmyk {
-        return None;
-    }
-    let transform =
-        profile.create_transform_8bit(Layout::Rgba, dst_profile, Layout::Rgba, TransformOptions::default()).ok()?;
+fn cmyk_transform(icc: &[u8], kind: TransformKind, dst_profile: fn() -> ColorProfile, cmyk: &[u8]) -> Option<Vec<u8>> {
+    let transform = cached_transform(icc, kind, |icc| {
+        let profile = ColorProfile::new_from_slice(icc).ok()?;
+        if profile.color_space != DataColorSpace::Cmyk {
+            return None;
+        }
+        let dst = dst_profile();
+        profile.create_transform_8bit(Layout::Rgba, &dst, Layout::Rgba, TransformOptions::default()).ok()
+    })?;
     let mut out = vec![0u8; cmyk.len()];
     let mut src = [0u8; 4096];
     for (in_chunk, out_chunk) in cmyk.chunks(src.len()).zip(out.chunks_mut(src.len())) {
@@ -147,12 +210,12 @@ fn cmyk_transform(icc: &[u8], dst_profile: &ColorProfile, cmyk: &[u8]) -> Option
 
 /// Converts Adobe-inverted 4-byte CMYK JPEG samples to RGBA8 sRGB using `icc`.
 pub fn cmyk_to_srgb(icc: &[u8], cmyk: &[u8]) -> Option<Vec<u8>> {
-    cmyk_transform(icc, &ColorProfile::new_srgb(), cmyk)
+    cmyk_transform(icc, TransformKind::CmykToSrgb, ColorProfile::new_srgb, cmyk)
 }
 
 /// Converts Adobe-inverted 4-byte CMYK JPEG samples to RGBA8 Display P3 using `icc`.
 pub fn cmyk_to_display_p3(icc: &[u8], cmyk: &[u8]) -> Option<Vec<u8>> {
-    cmyk_transform(icc, &ColorProfile::new_display_p3(), cmyk)
+    cmyk_transform(icc, TransformKind::CmykToDisplayP3, ColorProfile::new_display_p3, cmyk)
 }
 
 /// Converts `rgba` (RGBA8, unpremultiplied) from `icc`'s RGB colour space to Display P3.
@@ -160,25 +223,20 @@ pub fn cmyk_to_display_p3(icc: &[u8], cmyk: &[u8]) -> Option<Vec<u8>> {
 /// `icc` is already Display P3 (pixels left untouched), or `Some(true)` after converting.
 pub fn to_display_p3(icc: &[u8], rgba: &mut [u8]) -> Option<bool> {
     transform_to_srgb(icc)?;
-    let profile = ColorProfile::new_from_slice(icc).ok()?;
-    let p3 = ColorProfile::new_display_p3();
-    let transform =
-        profile.create_transform_8bit(Layout::Rgba, &p3, Layout::Rgba, TransformOptions::default()).ok()?;
-    let probe: Vec<u8> = (0..=255u8)
-        .step_by(5)
-        .flat_map(|v| [[v, 0, 0, 255], [0, v, 0, 255], [0, 0, v, 255], [v, v, v, 255]])
-        .flatten()
-        .collect();
-    let mut mapped = vec![0; probe.len()];
-    transform.transform(&probe, &mut mapped).ok()?;
-    if probe.iter().zip(&mapped).all(|(a, b)| a.abs_diff(*b) <= 1) {
+    let transform = cached_transform(icc, TransformKind::RgbToDisplayP3, |icc| {
+        let profile = ColorProfile::new_from_slice(icc).ok()?;
+        let p3 = ColorProfile::new_display_p3();
+        let transform =
+            profile.create_transform_8bit(Layout::Rgba, &p3, Layout::Rgba, TransformOptions::default()).ok()?;
+        let mut mapped = [0u8; PROBE_LEN];
+        transform.transform(&PROBE, &mut mapped).ok()?;
+        let identity = PROBE.iter().zip(&mapped).all(|(a, b)| a.abs_diff(*b) <= 1);
+        (!identity).then_some(transform)
+    });
+    let Some(transform) = transform else {
         return Some(false);
-    }
-    let mut source = [0; 4096];
-    for chunk in rgba.chunks_mut(source.len()) {
-        source[..chunk.len()].copy_from_slice(chunk);
-        let _ = transform.transform(&source[..chunk.len()], chunk);
-    }
+    };
+    apply_srgb_transform(transform.as_ref(), rgba);
     Some(true)
 }
 
