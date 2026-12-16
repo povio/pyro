@@ -241,6 +241,22 @@ pub(crate) fn utf16_to_string(u: &[u16]) -> String {
 #[inline]
 pub(crate) unsafe fn with_js_string_owned<R>(s: sys::JSStringRef, f: impl FnOnce(&str) -> R) -> R {
     const STACK: usize = 256;
+    if let Some(units) = unsafe { stored_units(s) } {
+        match units {
+            crate::StringUnits::Latin1(b) if b.is_ascii() => {
+                // SAFETY: `b` is live while `s` is retained, and ASCII is UTF-8.
+                let text = unsafe { std::str::from_utf8_unchecked(b) };
+                let r = f(text);
+                unsafe { sys::JSStringRelease(s) };
+                return r;
+            }
+            units => {
+                let owned = units.to_string_lossy();
+                unsafe { sys::JSStringRelease(s) };
+                return f(&owned);
+            }
+        }
+    }
     let u = unsafe { utf16_of(s) };
     if u.len() <= STACK {
         let mut buf = [MaybeUninit::<u8>::uninit(); STACK];

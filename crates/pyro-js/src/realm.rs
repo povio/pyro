@@ -555,6 +555,7 @@ pub(crate) struct RealmInner {
     /// realm's global object is dead (`EngineInner::retire_members`).
     member_fns: RefCell<Vec<Box<class::MemberPayload>>>,
     helpers: RefCell<Option<Persistent>>,
+    cold_helpers_loaded: Cell<bool>,
     helper_cache: RefCell<rustc_hash::FxHashMap<&'static str, Persistent>>,
     /// The realm's `Object.prototype`, for the plain-object fast path of `is_plain_object`.
     object_proto: RefCell<Option<Persistent>>,
@@ -689,6 +690,9 @@ impl RealmInner {
         Ok(f)
     }
     fn helper<'s>(&self, scope: &Scope<'s>, name: &'static str) -> JsResult<Object<'s>> {
+        if !self.cold_helpers_loaded.get() && is_cold_helper(name) {
+            self.load_cold_helpers(scope)?;
+        }
         let h = self.helpers.borrow();
         let h = h.as_ref().ok_or(JsError::ContextDestroyed)?.get(scope);
         h.as_object()
@@ -696,6 +700,31 @@ impl RealmInner {
             .get_atom(name)?
             .as_object()
             .ok_or(JsError::Type("missing helper".into()))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn load_cold_helpers(&self, scope: &Scope<'_>) -> JsResult<()> {
+        let h = {
+            let h = self.helpers.borrow();
+            h.as_ref().ok_or(JsError::ContextDestroyed)?.get(scope)
+        };
+        let init = scope
+            .eval(HELPERS_COLD_JS, Some("lightpanda://internal/helpers_cold.js"), 1)?
+            .as_object()
+            .ok_or(JsError::Type("cold helpers init".into()))?;
+        let h_obj = h.as_object().expect("helpers object");
+        let intrinsics = h_obj.get_atom("_coldIntrinsics")?;
+        init.call(None, &[h, intrinsics])?;
+        let _ = h_obj.delete("_coldIntrinsics");
+        {
+            let mut cache = self.helper_cache.borrow_mut();
+            cache.remove("isCrossOriginWindow");
+            cache.remove("isPopupWindowProxy");
+            cache.remove("accessiblePopupWindow");
+        }
+        self.cold_helpers_loaded.set(true);
+        Ok(())
     }
 
     /// Entry `id` of interface list `list` (0 prototypes, 1 constructor
@@ -3711,6 +3740,22 @@ pub(crate) unsafe extern "C" fn closure_call(
 // Realm creation
 
 const HELPERS_JS: &str = include_str!("helpers.js");
+const HELPERS_COLD_JS: &str = include_str!("helpers_cold.js");
+
+fn is_cold_helper(name: &str) -> bool {
+    matches!(
+        name,
+        "describe"
+            | "describePacked"
+            | "properties"
+            | "propertiesFlat"
+            | "preview"
+            | "internals"
+            | "promiseProbe"
+            | "windowProxy"
+            | "crossOriginWindow"
+    )
+}
 
 pub(crate) fn create(engine: &Rc<EngineInner>, options: RealmOptions) -> JsResult<Realm> {
     let realm = allocate(engine, options)?;
@@ -3758,6 +3803,7 @@ fn allocate(engine: &Rc<EngineInner>, options: RealmOptions) -> JsResult<Realm> 
         interned: RefCell::new(crate::interned::InternedStrings::new()),
         member_fns: RefCell::new(Vec::new()),
         helpers: RefCell::new(None),
+        cold_helpers_loaded: Cell::new(false),
         helper_cache: RefCell::new(rustc_hash::FxHashMap::default()),
         object_proto: RefCell::new(None),
         function_proto: RefCell::new(None),
@@ -3888,18 +3934,20 @@ fn install_classes(scope: &Scope<'_>, object_proto: Value<'_>) -> JsResult<()> {
     let (spec_names, spec_data) = reg.spec();
     let names = scope.string(spec_names);
     let data = scope.int32_array(spec_data)?;
-    // Filled in place: the array (on this stack) keeps each new function alive.
-    let natives = scope.array(&[])?;
-    for (i, info) in reg.classes.iter().enumerate() {
+    // Filled in one JSObjectMakeArray call: the Vec on this stack keeps
+    // each new function alive without per-element JSObjectSetPropertyAtIndex.
+    let mut natives_raw = Vec::with_capacity(n);
+    for info in reg.classes.iter() {
         let native = match info.def.constructor {
             Some(c) => {
                 make_member_fn(scope.ctx, &realm.engine, reg.member, c, None, info.name, info.def.ctor_length, &keys)?
-                    .value()
+                    .raw as sys::JSValueRef
             }
-            None => scope.null(),
+            None => scope.null().raw,
         };
-        natives.set_index(i as u32, native)?;
+        natives_raw.push(native);
     }
+    let natives = raw_array(scope, &natives_raw)?;
     let global_chain = realm.global_class.map(|gid| {
         let mut chain = vec![gid];
         while let Some(p) = reg.classes[*chain.last().expect("non-empty") as usize].parent {
@@ -3938,22 +3986,19 @@ fn install_classes(scope: &Scope<'_>, object_proto: Value<'_>) -> JsResult<()> {
         .flat_map(|(i, info)| info.def.legacy_factories.iter().map(move |f| (i as ClassId, f.name, f.length, f.call)))
         .collect();
     if !factories.is_empty() {
-        let legacy_factory = realm.helper(scope, "legacyFactory")?;
+        let legacy_factories = realm.helper(scope, "legacyFactories")?;
+        let mut args = Vec::with_capacity(2 + factories.len() * 4);
+        args.push(global.value());
+        args.push(populate.value());
         for (id, name, length, call) in factories {
             let native = make_member_fn(scope.ctx, &realm.engine, reg.member, call, None, name, length, &keys)?;
             let js_name = unsafe { Value::from_raw(scope.ctx, sys::JSValueMakeString(scope.ctx, crate::string::atom_raw(name))) };
-            legacy_factory.call(
-                None,
-                &[
-                    global.value(),
-                    js_name,
-                    native.value(),
-                    scope.number(length as f64),
-                    scope.number(id as f64),
-                    populate.value(),
-                ],
-            )?;
+            args.push(js_name);
+            args.push(native.value());
+            args.push(scope.number(length as f64));
+            args.push(scope.number(id as f64));
         }
+        legacy_factories.call(None, &args)?;
     }
     let global_name = realm.global_class.map(|gid| reg.classes[gid as usize].name);
     let global_accessors: Vec<_> = global_chain
@@ -4115,40 +4160,67 @@ fn install_classes(scope: &Scope<'_>, object_proto: Value<'_>) -> JsResult<()> {
             realm.global_members_on_instance.set(true);
         }
         if !global_accessors.is_empty() {
-            // One helper call defines all of them (a window has ~100 `on*` handlers).
-            let accessors = realm.helper(scope, "accessors")?;
-            let function_proto = scope.function_prototype()?;
-            // Keep the four arrays on the stack so JSC's conservative scan
-            // roots every inserted function without per-element JSValueProtect.
-            let (names, getters, setters, configs) =
-                (scope.array(&[])?, scope.array(&[])?, scope.array(&[])?, scope.array(&[])?);
-            for (i, spec) in global_accessors.into_iter().enumerate() {
-                let idx = i as u32;
-                let getter = make_member_fn(scope.ctx, &realm.engine, member_class, spec.get, None, spec.name, 0, &keys)?;
-                if let Some(proto) = function_proto {
-                    unsafe { sys::JSObjectSetPrototype(scope.ctx, getter.raw, proto.raw) };
-                }
-                let setter = if let Some(call) = spec.set {
-                    let setter = make_member_fn(scope.ctx, &realm.engine, member_class, call, None, spec.name, 1, &keys)?;
-                    if let Some(proto) = function_proto {
-                        unsafe { sys::JSObjectSetPrototype(scope.ctx, setter.raw, proto.raw) };
+            let custom = sys::spi::get().set_custom_accessor;
+            let mut remaining = Vec::new();
+            for spec in global_accessors {
+                if let (Some(install), false, Some(slot)) = (custom, target.is_null(), spec.slot) {
+                    let n = crate::string::atom_raw(spec.name);
+                    let getter = Some(crate::accessors::GETTERS[usize::from(slot)]);
+                    let setter = spec.set.map(|_| crate::accessors::SETTERS[usize::from(slot)]);
+                    let attrs = if spec.configurable {
+                        sys::kJSPropertyAttributeNone
+                    } else {
+                        sys::kJSPropertyAttributeDontDelete
+                    };
+                    // SAFETY: the live global behind this realm's proxy.
+                    if unsafe { install(scope.ctx, target, n, getter, setter, attrs) } {
+                        continue;
                     }
-                    setter.value()
-                } else {
-                    scope.undefined()
-                };
-                let js_name = unsafe {
-                    Value::from_raw(scope.ctx, sys::JSValueMakeString(scope.ctx, crate::string::atom_raw(spec.name)))
-                };
-                names.set_index(idx, js_name)?;
-                getters.set_index(idx, getter.value())?;
-                setters.set_index(idx, setter)?;
-                configs.set_index(idx, scope.boolean(spec.configurable))?;
+                }
+                remaining.push(spec);
             }
-            accessors.call(
-                None,
-                &[global.value(), names.value(), getters.value(), setters.value(), configs.value()],
-            )?;
+            if !remaining.is_empty() {
+                // One helper call defines all remaining accessors.
+                let accessors = realm.helper(scope, "accessors")?;
+                let function_proto = scope.function_prototype()?;
+                let len = remaining.len();
+                let (mut names_raw, mut getters_raw, mut setters_raw, mut configs_raw) = (
+                    Vec::with_capacity(len),
+                    Vec::with_capacity(len),
+                    Vec::with_capacity(len),
+                    Vec::with_capacity(len),
+                );
+                for spec in remaining {
+                    let getter = make_member_fn(scope.ctx, &realm.engine, member_class, spec.get, None, spec.name, 0, &keys)?;
+                    if let Some(proto) = function_proto {
+                        unsafe { sys::JSObjectSetPrototype(scope.ctx, getter.raw, proto.raw) };
+                    }
+                    let setter = if let Some(call) = spec.set {
+                        let setter = make_member_fn(scope.ctx, &realm.engine, member_class, call, None, spec.name, 1, &keys)?;
+                        if let Some(proto) = function_proto {
+                            unsafe { sys::JSObjectSetPrototype(scope.ctx, setter.raw, proto.raw) };
+                        }
+                        setter.raw as sys::JSValueRef
+                    } else {
+                        scope.undefined().raw
+                    };
+                    let js_name = unsafe { sys::JSValueMakeString(scope.ctx, crate::string::atom_raw(spec.name)) };
+                    names_raw.push(js_name);
+                    getters_raw.push(getter.raw as sys::JSValueRef);
+                    setters_raw.push(setter);
+                    configs_raw.push(scope.boolean(spec.configurable).raw);
+                }
+                let (names, getters, setters, configs) = (
+                    raw_array(scope, &names_raw)?,
+                    raw_array(scope, &getters_raw)?,
+                    raw_array(scope, &setters_raw)?,
+                    raw_array(scope, &configs_raw)?,
+                );
+                accessors.call(
+                    None,
+                    &[global.value(), names.value(), getters.value(), setters.value(), configs.value()],
+                )?;
+            }
         }
     }
     // Eagerly populate core DOM interfaces that were installed directly without
@@ -4171,12 +4243,19 @@ fn install_classes(scope: &Scope<'_>, object_proto: Value<'_>) -> JsResult<()> {
     Ok(())
 }
 
+fn raw_array<'s>(scope: &Scope<'s>, items: &[sys::JSValueRef]) -> JsResult<Object<'s>> {
+    let mut exc = ptr::null();
+    // SAFETY: `items` are live values of `scope.ctx` rooted on the caller's stack/Vec.
+    let o = unsafe { sys::JSObjectMakeArray(scope.ctx, items.len(), items.as_ptr(), &mut exc) };
+    check(scope.ctx, exc)?;
+    Ok(unsafe { Object::from_raw(scope.ctx, o) })
+}
+
 fn rooted_array<'s>(scope: &Scope<'s>, items: &crate::RootedVec) -> JsResult<Object<'s>> {
-    let arr = scope.array(&[])?;
-    for (i, v) in items.iter(scope).enumerate() {
-        arr.set_index(i as u32, v)?;
-    }
-    Ok(arr)
+    let mut exc = ptr::null();
+    let o = items.with_raw(|raw| unsafe { sys::JSObjectMakeArray(scope.ctx, raw.len(), raw.as_ptr(), &mut exc) });
+    check(scope.ctx, exc)?;
+    Ok(unsafe { Object::from_raw(scope.ctx, o) })
 }
 
 /// `populate(id)` for the interface proxies. Installing into a disposed realm
@@ -4329,13 +4408,11 @@ fn copy_global_members(scope: &Scope<'_>, id: ClassId) -> JsResult<()> {
         (d.global_own_only, names)
     };
     if !global_own_only {
-        let names_array = scope.array(&[])?;
-        for (i, n) in names.iter().enumerate() {
-            let js_name = unsafe {
-                Value::from_raw(scope.ctx, sys::JSValueMakeString(scope.ctx, crate::string::atom_raw(n)))
-            };
-            names_array.set_index(i as u32, js_name)?;
+        let mut names_raw = Vec::with_capacity(names.len());
+        for n in &names {
+            names_raw.push(unsafe { sys::JSValueMakeString(scope.ctx, crate::string::atom_raw(n)) });
         }
+        let names_array = raw_array(scope, &names_raw)?;
         let proto = realm.interface_object(scope, 0, id)?;
         realm.helper(scope, "copyMembers")?.call(None, &[scope.global().value(), proto, names_array.value()])?;
     }
@@ -5027,6 +5104,8 @@ mod tests {
     fn helpers_source_is_ascii() {
         let at = super::HELPERS_JS.find(|c: char| !c.is_ascii());
         assert!(at.is_none(), "non-ASCII character at byte {at:?} of helpers.js (escape it)");
+        let at = super::HELPERS_COLD_JS.find(|c: char| !c.is_ascii());
+        assert!(at.is_none(), "non-ASCII character at byte {at:?} of helpers_cold.js (escape it)");
     }
 
     #[test]

@@ -306,6 +306,7 @@ pub(crate) struct GlobalAccessorSpec {
     pub name: &'static str,
     pub get: MemberCall,
     pub set: Option<MemberCall>,
+    pub slot: Option<u16>,
     pub configurable: bool,
 }
 
@@ -485,6 +486,7 @@ impl<C: JsClass> ClassDef<C> {
             name,
             get: MemberCall::with_h(getter_invoke::<C>, getter_invoke_args_h::<C>, getter as *const ()),
             set: None,
+            slot: None,
             configurable: true,
         });
         self.last_accessor = Some(LastAccessor::GlobalAccessor);
@@ -498,6 +500,7 @@ impl<C: JsClass> ClassDef<C> {
             name,
             get: MemberCall::with_h(getter_invoke::<C>, getter_invoke_args_h::<C>, getter as *const ()),
             set: Some(MemberCall::with_h(setter_invoke::<C>, setter_invoke_args_h::<C>, setter as *const ())),
+            slot: None,
             configurable: true,
         });
         self.last_accessor = Some(LastAccessor::GlobalAccessor);
@@ -511,6 +514,7 @@ impl<C: JsClass> ClassDef<C> {
             name,
             get: MemberCall { invoke: lenient_getter_invoke::<C>, invoke_h: None, f: getter as *const () },
             set: Some(MemberCall { invoke: lenient_setter_invoke::<C>, invoke_h: None, f: setter as *const () }),
+            slot: None,
             configurable: true,
         });
         self.last_accessor = Some(LastAccessor::GlobalAccessor);
@@ -1502,6 +1506,21 @@ fn shared_class<C: JsClass>(parent: Option<&'static ClassDefErased>) -> &'static
         let lenient = a.get.invoke as usize == lenient_getter_invoke::<C> as *const () as usize;
         a.slot =
             crate::accessors::slot_for(TypeId::of::<C>(), a.name, a.get, a.set, a.pure, a.result, a.get_h, a.set_h, a.fast, lenient);
+    }
+    for g in def.global_accessors.iter_mut().rev() {
+        let lenient = g.get.invoke as usize == lenient_getter_invoke::<C> as *const () as usize;
+        g.slot = crate::accessors::slot_for(
+            TypeId::of::<C>(),
+            g.name,
+            g.get,
+            g.set,
+            false,
+            GetterResult::Any,
+            None,
+            None,
+            None,
+            lenient,
+        );
     }
     let class: &'static ClassShared = Box::leak(Box::new(ClassShared {
         upcast: def.upcast,
@@ -3431,7 +3450,11 @@ unsafe fn pure_member_call(
         // `Symbol.toPrimitive`, a getter) runs page script, which may drop
         // the receiver's realm (borrowed here without a count) and must not
         // run twice when the call then falls back to the full dispatch.
-        if argc > 0 && std::slice::from_raw_parts(argv, argc).iter().any(|&v| sys::JSValueIsObject(ctx, v)) {
+        if argc > 0
+            && std::slice::from_raw_parts(argv, argc)
+                .iter()
+                .any(|&v| !crate::value::is_non_cell(v) && sys::JSValueIsObject(ctx, v))
+        {
             return None;
         }
         let scope = Scope::new(ctx, realm);

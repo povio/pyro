@@ -63,6 +63,16 @@ impl<'s> Value<'s> {
     }
 
     pub fn ty(&self) -> JsType {
+        if immediates_verified() {
+            let bits = self.raw as usize;
+            match bits {
+                IMM_UNDEFINED => return JsType::Undefined,
+                IMM_NULL => return JsType::Null,
+                IMM_TRUE | IMM_FALSE => return JsType::Boolean,
+                _ if (bits & IMM_INT32_TAG) == IMM_INT32_TAG => return JsType::Number,
+                _ => {}
+            }
+        }
         // SAFETY: live value/context per construction invariant.
         match unsafe { sys::JSValueGetType(self.ctx, self.raw) } {
             sys::kJSTypeUndefined => JsType::Undefined,
@@ -76,16 +86,34 @@ impl<'s> Value<'s> {
         }
     }
 
+    #[inline]
     pub fn is_undefined(&self) -> bool {
+        if immediates_verified() {
+            return self.raw as usize == IMM_UNDEFINED;
+        }
         unsafe { sys::JSValueIsUndefined(self.ctx, self.raw) }
     }
+    #[inline]
     pub fn is_null(&self) -> bool {
+        if immediates_verified() {
+            return self.raw as usize == IMM_NULL;
+        }
         unsafe { sys::JSValueIsNull(self.ctx, self.raw) }
     }
+    #[inline]
     pub fn is_nullish(&self) -> bool {
+        if immediates_verified() {
+            let bits = self.raw as usize;
+            return bits == IMM_UNDEFINED || bits == IMM_NULL;
+        }
         self.is_undefined() || self.is_null()
     }
+    #[inline]
     pub fn is_boolean(&self) -> bool {
+        if immediates_verified() {
+            let bits = self.raw as usize;
+            return bits == IMM_TRUE || bits == IMM_FALSE;
+        }
         unsafe { sys::JSValueIsBoolean(self.ctx, self.raw) }
     }
     pub fn is_number(&self) -> bool {
@@ -128,7 +156,11 @@ impl<'s> Value<'s> {
     pub fn is_symbol(&self) -> bool {
         unsafe { sys::JSValueIsSymbol(self.ctx, self.raw) }
     }
+    #[inline]
     pub fn is_object(&self) -> bool {
+        if is_non_cell(self.raw) {
+            return false;
+        }
         unsafe { sys::JSValueIsObject(self.ctx, self.raw) }
     }
     pub fn is_array(&self) -> bool {
@@ -633,6 +665,12 @@ const IMM_FALSE: usize = 0x6;
 const IMM_TRUE: usize = 0x7;
 const IMM_UNDEFINED: usize = 0xa;
 const IMM_INT32_TAG: usize = 0xfffe_0000_0000_0000;
+const NOT_CELL_MASK: usize = 0xfffe_0000_0000_0000 | 0x2;
+
+#[inline]
+pub(crate) fn is_non_cell(raw: sys::JSValueRef) -> bool {
+    immediates_verified() && (raw as usize & NOT_CELL_MASK != 0)
+}
 
 /// 0: not checked; 1: the immediates match this JavaScriptCore; 2: they do not.
 static IMMEDIATES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
