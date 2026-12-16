@@ -48,15 +48,11 @@ impl OriginRule {
         Ok(OriginRule::ExactHost { host: s.to_ascii_lowercase() })
     }
 
-    fn matches(&self, u: &Url) -> bool {
-        let Some(host) = u.host_str() else {
-            return false;
-        };
+    #[inline]
+    fn matches_parts(&self, scheme: &str, host: &str, port: Option<u16>) -> bool {
         match self {
-            OriginRule::ExactOrigin { scheme, host: h, port } => {
-                u.scheme().eq_ignore_ascii_case(scheme)
-                    && host.eq_ignore_ascii_case(h)
-                    && u.port_or_known_default() == *port
+            OriginRule::ExactOrigin { scheme: s, host: h, port: p } => {
+                scheme.eq_ignore_ascii_case(s) && host.eq_ignore_ascii_case(h) && port == *p
             }
             OriginRule::WildcardHost { suffix } => {
                 host.eq_ignore_ascii_case(suffix)
@@ -68,6 +64,67 @@ impl OriginRule {
             OriginRule::ExactHost { host: h } => host.eq_ignore_ascii_case(h),
         }
     }
+}
+
+#[inline]
+fn default_port_for_scheme(scheme: &str) -> Option<u16> {
+    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("ws") {
+        Some(80)
+    } else if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("wss") {
+        Some(443)
+    } else if scheme.eq_ignore_ascii_case("ftp") {
+        Some(21)
+    } else {
+        None
+    }
+}
+
+/// Zero-allocation fast path for standard ASCII `scheme://host[:port]/...` URLs.
+/// Returns `None` for edge cases (IPv6, userinfo, non-ASCII, `file:`, or malformed URLs)
+/// so the caller can fall back to `Url::parse`.
+#[inline]
+fn parse_ascii_origin(trimmed: &str) -> Option<(&str, &str, Option<u16>)> {
+    if !trimmed.is_ascii() {
+        return None;
+    }
+    let scheme_end = trimmed.find("://")?;
+    let scheme = &trimmed[..scheme_end];
+    let sb = scheme.as_bytes();
+    if sb.is_empty()
+        || !sb[0].is_ascii_alphabetic()
+        || !sb.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        || scheme.eq_ignore_ascii_case("file")
+    {
+        return None;
+    }
+    let rest = &trimmed[scheme_end + 3..];
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let auth = &rest[..auth_end];
+    if auth.is_empty() {
+        return None;
+    }
+    let (host, port) = match auth.split_once(':') {
+        Some((h, p)) => {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let port_num = p.parse::<u16>().ok()?;
+            (h, Some(port_num))
+        }
+        None => (auth, default_port_for_scheme(scheme)),
+    };
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+    {
+        return None;
+    }
+    // Ensure the remainder has no ASCII control chars or backslashes that Url::parse treats specially.
+    if rest[auth_end..].bytes().any(|b| b < 0x20 || b == 0x7F || b == b'\\') {
+        return None;
+    }
+    Some((scheme, host, port))
 }
 
 /// Origin allowlist/blocklist policy.
@@ -109,16 +166,33 @@ impl OriginPolicy {
         {
             return Ok(());
         }
+        if let Some((scheme, host, port)) = parse_ascii_origin(trimmed) {
+            if self.blocked.iter().any(|r| r.matches_parts(scheme, host, port)) {
+                return Err(format!("origin blocked by policy: {raw_url}"));
+            }
+            if !self.allowed.is_empty() && !self.allowed.iter().any(|r| r.matches_parts(scheme, host, port)) {
+                return Err(format!("origin not in allowed list: {raw_url}"));
+            }
+            return Ok(());
+        }
         let Ok(u) = Url::parse(raw_url) else {
             return Err(format!("invalid URL: {raw_url}"));
         };
         if u.scheme() == "file" {
             return Ok(());
         }
-        if self.blocked.iter().any(|r| r.matches(&u)) {
+        let Some(host) = u.host_str() else {
+            if !self.allowed.is_empty() {
+                return Err(format!("origin not in allowed list: {raw_url}"));
+            }
+            return Ok(());
+        };
+        let scheme = u.scheme();
+        let port = u.port_or_known_default();
+        if self.blocked.iter().any(|r| r.matches_parts(scheme, host, port)) {
             return Err(format!("origin blocked by policy: {raw_url}"));
         }
-        if !self.allowed.is_empty() && !self.allowed.iter().any(|r| r.matches(&u)) {
+        if !self.allowed.is_empty() && !self.allowed.iter().any(|r| r.matches_parts(scheme, host, port)) {
             return Err(format!("origin not in allowed list: {raw_url}"));
         }
         Ok(())

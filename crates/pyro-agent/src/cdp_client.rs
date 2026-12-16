@@ -116,15 +116,18 @@ impl CdpClient {
         // Writer task: sends masked RFC 6455 text/pong frames using a reusable buffer.
         tokio::spawn(async move {
             let mut frame_buf: Vec<u8> = Vec::with_capacity(4096);
+            let mut seed_bytes = [0u8; 8];
+            let _ = getrandom::fill(&mut seed_bytes);
+            let mut rng_state = u64::from_ne_bytes(seed_bytes) | 1;
             loop {
                 tokio::select! {
                     Some(text) = rx.recv() => {
-                        if write_client_frame(&mut write_half, &mut frame_buf, 0x1, &text).await.is_err() {
+                        if write_client_frame(&mut write_half, &mut frame_buf, &mut rng_state, 0x1, &text).await.is_err() {
                             break;
                         }
                     }
                     Some(payload) = pong_rx.recv() => {
-                        if write_client_frame(&mut write_half, &mut frame_buf, 0xA, &payload).await.is_err() {
+                        if write_client_frame(&mut write_half, &mut frame_buf, &mut rng_state, 0xA, &payload).await.is_err() {
                             break;
                         }
                     }
@@ -137,27 +140,28 @@ impl CdpClient {
         let pending_r = pending.clone();
         let events_r = events.clone();
         tokio::spawn(async move {
+            let mut payload_buf: Vec<u8> = Vec::with_capacity(4096);
             let mut frag_buf: Vec<u8> = Vec::new();
             let mut in_frag = false;
-            while let Ok(Some((fin, opcode, payload))) = read_server_frame(&mut reader).await {
+            while let Ok(Some((fin, opcode))) = read_server_frame(&mut reader, &mut payload_buf).await {
                 match opcode {
                     0x8 => break, // Close
                     0x9 => {
-                        let _ = pong_tx.send(payload);
+                        let _ = pong_tx.send(payload_buf.clone());
                         continue;
                     }
                     0xA => continue, // Pong
                     0x1 | 0x2 => {
                         if fin {
-                            dispatch_cdp_message(&payload, &pending_r, &events_r);
+                            dispatch_cdp_message(&payload_buf, &pending_r, &events_r);
                         } else {
                             frag_buf.clear();
-                            frag_buf.extend_from_slice(&payload);
+                            frag_buf.extend_from_slice(&payload_buf);
                             in_frag = true;
                         }
                     }
                     0x0 if in_frag => {
-                        frag_buf.extend_from_slice(&payload);
+                        frag_buf.extend_from_slice(&payload_buf);
                         if fin {
                             in_frag = false;
                             let msg = std::mem::take(&mut frag_buf);
@@ -290,27 +294,41 @@ async fn discover_ws_url(http_url: &str) -> Result<String, String> {
 }
 
 #[inline]
+fn next_mask(state: &mut u64) -> [u8; 4] {
+    *state = state.wrapping_add(0x9e3779b97f4a7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^= z >> 31;
+    (z as u32).to_ne_bytes()
+}
+
+#[inline]
 fn xor_mask_in_place(buf: &mut [u8], mask: [u8; 4]) {
-    let mut chunks = buf.chunks_exact_mut(4);
+    let mask8 = [
+        mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3],
+    ];
+    let mask_u64 = u64::from_ne_bytes(mask8);
+    let mut chunks = buf.chunks_exact_mut(8);
     for chunk in &mut chunks {
-        chunk[0] ^= mask[0];
-        chunk[1] ^= mask[1];
-        chunk[2] ^= mask[2];
-        chunk[3] ^= mask[3];
+        let v = u64::from_ne_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]) ^ mask_u64;
+        chunk.copy_from_slice(&v.to_ne_bytes());
     }
     for (i, b) in chunks.into_remainder().iter_mut().enumerate() {
-        *b ^= mask[i];
+        *b ^= mask[i & 3];
     }
 }
 
 async fn write_client_frame<W: AsyncWriteExt + Unpin>(
     w: &mut W,
     frame_buf: &mut Vec<u8>,
+    rng_state: &mut u64,
     opcode: u8,
     payload: &[u8],
 ) -> std::io::Result<()> {
-    let mut mask = [0u8; 4];
-    let _ = getrandom::fill(&mut mask);
+    let mask = next_mask(rng_state);
     let len = payload.len();
     frame_buf.clear();
     frame_buf.reserve(14 + len);
@@ -333,7 +351,8 @@ async fn write_client_frame<W: AsyncWriteExt + Unpin>(
 
 async fn read_server_frame<R: AsyncReadExt + Unpin>(
     r: &mut R,
-) -> std::io::Result<Option<(bool, u8, Vec<u8>)>> {
+    payload: &mut Vec<u8>,
+) -> std::io::Result<Option<(bool, u8)>> {
     let mut hdr = [0u8; 2];
     if let Err(e) = r.read_exact(&mut hdr).await {
         if e.kind() == std::io::ErrorKind::UnexpectedEof {
@@ -361,10 +380,10 @@ async fn read_server_frame<R: AsyncReadExt + Unpin>(
     } else {
         None
     };
-    let mut payload = vec![0u8; len as usize];
-    r.read_exact(&mut payload).await?;
+    payload.resize(len as usize, 0);
+    r.read_exact(payload).await?;
     if let Some(m) = mask {
-        xor_mask_in_place(&mut payload, m);
+        xor_mask_in_place(payload, m);
     }
-    Ok(Some((fin, opcode, payload)))
+    Ok(Some((fin, opcode)))
 }

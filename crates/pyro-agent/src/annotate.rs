@@ -97,14 +97,6 @@ pub fn annotate_rgba(rgba: &mut [u8], w: usize, h: usize, boxes: &[AnnotationBox
     Ok(out)
 }
 
-#[inline]
-fn set_px(rgba: &mut [u8], w: usize, h: usize, x: usize, y: usize, color: [u8; 4]) {
-    if x < w && y < h {
-        let idx = (y * w + x) * 4;
-        rgba[idx..idx + 4].copy_from_slice(&color);
-    }
-}
-
 fn fill_rect(rgba: &mut [u8], w: usize, h: usize, x0: usize, y0: usize, x1: usize, y1: usize, color: [u8; 4]) {
     let x_start = x0.min(w);
     let x_end = x1.min(w);
@@ -131,16 +123,15 @@ fn draw_rect_outline(
     thickness: usize,
     color: [u8; 4],
 ) {
-    for t in 0..thickness {
-        for x in x0..=x1 {
-            set_px(rgba, w, h, x, y0 + t, color);
-            set_px(rgba, w, h, x, y1.saturating_sub(t), color);
-        }
-        for y in y0..=y1 {
-            set_px(rgba, w, h, x0 + t, y, color);
-            set_px(rgba, w, h, x1.saturating_sub(t), y, color);
-        }
+    if thickness == 0 || w == 0 || h == 0 {
+        return;
     }
+    let rx1 = x1.saturating_add(1);
+    let ry1 = y1.saturating_add(1);
+    fill_rect(rgba, w, h, x0, y0, rx1, y0.saturating_add(thickness), color);
+    fill_rect(rgba, w, h, x0, ry1.saturating_sub(thickness), rx1, ry1, color);
+    fill_rect(rgba, w, h, x0, y0, x0.saturating_add(thickness), ry1, color);
+    fill_rect(rgba, w, h, rx1.saturating_sub(thickness), y0, rx1, ry1, color);
 }
 
 fn draw_text(
