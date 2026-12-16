@@ -762,7 +762,10 @@ impl Dom {
     /// content, no subtree).
     fn render_walk_from(&self, roots: &[u32], opts: &RenderHtml<'_>, sink: &mut dyn Sink, root: u32, single: bool) {
         // pyro: the nonce of the document walked (its engine attributes' names, [`state_ns`]).
-        let walk_nonce = roots.first().map(|&r| self.snapshot_nonce(self.n(r).owner_doc)).unwrap_or_default();
+        let walk_doc = roots.first().map(|&r| self.n(r).owner_doc).unwrap_or(NIL);
+        let walk_nonce = if walk_doc != NIL { self.snapshot_nonce(walk_doc) } else { String::new() };
+        let walk_state_ns_str = state_ns(&walk_nonce);
+        let walk_state_ns = markup5ever::Namespace::from(walk_state_ns_str.as_str());
         let mark = opts.mark.and_then(|(id, _)| self.check(id).ok());
         // Shadow hosts entered: (host, the host's own scope).
         let mut hosts: Vec<(u32, Scope)> = Vec::new();
@@ -833,7 +836,7 @@ impl Dom {
                 Step::DetailsSlot(key, content, kids, kids_scope, fallback_details) => {
                     let name = QualName::new(None, ns!(html), markup5ever::local_name!("slot"));
                     let marker = |name: &str| RAttr {
-                        name: Cow::Owned(QualName::new(None, state_ns(&walk_nonce).into(), name.into())),
+                        name: Cow::Owned(QualName::new(None, walk_state_ns.clone(), name.into())),
                         value: Cow::Borrowed(""),
                         valueless: true,
                     };
@@ -1143,7 +1146,7 @@ impl Dom {
                         });
                     }
                     let marker = |name: &str| RAttr {
-                        name: Cow::Owned(QualName::new(None, state_ns(&walk_nonce).into(), name.into())),
+                        name: Cow::Owned(QualName::new(None, walk_state_ns.clone(), name.into())),
                         value: Cow::Borrowed(""),
                         valueless: true,
                     };
@@ -1189,26 +1192,40 @@ impl Dom {
                         attrs.push(marker(SHADOW_HOST_ATTR));
                     }
                     // pyro: the engine's attributes first, then the page's that collide with none.
-                    let nonce = self.snapshot_nonce(self.n(n).owner_doc);
+                    let doc = self.n(n).owner_doc;
+                    let nonce_owned;
+                    let nonce: &str = if doc == walk_doc {
+                        &walk_nonce
+                    } else {
+                        nonce_owned = self.snapshot_nonce(doc);
+                        &nonce_owned
+                    };
                     if attrs.len() == page_end && opts.mark.is_none() {
-                        attrs.retain(|a| page_attribute_allowed(&a.name, &[], &nonce));
+                        attrs.retain(|a| page_attribute_allowed(&a.name, &[], nonce));
                     } else {
                         let page: Vec<RAttr<'_>> = attrs.drain(..page_end).collect();
+                        let state_ns_owned;
+                        let own_state_ns: &str = if doc == walk_doc {
+                            &walk_state_ns_str
+                        } else {
+                            state_ns_owned = state_ns(nonce);
+                            &state_ns_owned
+                        };
+                        let own_state_atom = markup5ever::Namespace::from(own_state_ns);
                         // pyro: the engine's reserved ones under their nonce names ([`engine_name`]).
                         for a in attrs.iter_mut() {
                             if a.name.ns == ns!() && a.name.local.starts_with(ENGINE_ATTRIBUTE_PREFIX) {
-                                let renamed = engine_name(&nonce, &a.name.local);
+                                let renamed = engine_name(nonce, &a.name.local);
                                 a.name = Cow::Owned(QualName::new(None, ns!(), renamed.into()));
                             } else if &*a.name.ns == STATE_NS {
                                 // pyro: and its state in the nonce namespace ([`state_ns`]).
-                                a.name = Cow::Owned(QualName::new(None, state_ns(&nonce).into(), a.name.local.clone()));
+                                a.name = Cow::Owned(QualName::new(None, own_state_atom.clone(), a.name.local.clone()));
                             }
                         }
                         // (The engine's state, in the nonce namespace, collides with no page attribute.)
-                        let own_state_ns = state_ns(&nonce);
                         let mut engine: Vec<String> = attrs
                             .iter()
-                            .filter(|a| *a.name.ns != *own_state_ns)
+                            .filter(|a| *a.name.ns != own_state_atom)
                             .map(|a| match &a.name.prefix {
                                 Some(prefix) if !prefix.is_empty() => format!("{prefix}:{}", a.name.local),
                                 _ => a.name.local.to_string(),
@@ -1218,7 +1235,7 @@ impl Dom {
                         if let Some((_, name)) = opts.mark {
                             engine.push(name.to_ascii_lowercase());
                         }
-                        attrs.extend(page.into_iter().filter(|a| page_attribute_allowed(&a.name, &engine, &nonce)));
+                        attrs.extend(page.into_iter().filter(|a| page_attribute_allowed(&a.name, &engine, nonce)));
                     }
                     let tag = self.serialized_tag(n);
                     let void = html

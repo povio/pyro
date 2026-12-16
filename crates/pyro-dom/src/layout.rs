@@ -2952,10 +2952,37 @@ impl Layout {
             return clips.clone();
         }
         let mut clips = Vec::new();
-        self.for_each_clip(dom, node, &mut |a, axes| {
-            clips.push((a, axes));
-            false
-        });
+        let mut escape = self.clip_escape(dom, node);
+        let mut cur = dom.parent_element(node).ok().flatten();
+        while let Some(a) = cur {
+            if matches!(escape, ClipEscape::None) {
+                if let Some(cached) = result.hit.borrow().clips.get(&a) {
+                    clips.extend(cached.iter().copied());
+                    break;
+                }
+            }
+            if self.is_root_container(dom, a) {
+                break;
+            }
+            let c = self.computed(dom, a);
+            if c.display_contents {
+                cur = dom.parent_element(a).ok().flatten();
+                continue;
+            }
+            let applies = match escape {
+                ClipEscape::None => true,
+                ClipEscape::Viewport => c.contains_fixed,
+                ClipEscape::Positioned => c.contains_absolute,
+            };
+            if applies {
+                let axis_clips = ScrollAxes { x: c.overflow_x_clips, y: c.overflow_y_clips };
+                if axis_clips.x || axis_clips.y {
+                    clips.push((a, axis_clips));
+                }
+                escape = self.clip_escape(dom, a);
+            }
+            cur = dom.parent_element(a).ok().flatten();
+        }
         let clips: Rc<[(NodeId, ScrollAxes)]> = clips.into();
         result.hit.borrow_mut().clips.insert(node, clips.clone());
         clips

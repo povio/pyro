@@ -283,6 +283,8 @@ pub struct Dom {
     pub(crate) timing_attr_seen: bool,
     /// True once any `<style>`, `<link>`, or `<script>` was created.
     pub(crate) removal_resource_seen: bool,
+    /// True once any HTML `<video>` or `<audio>` element was created.
+    pub(crate) media_element_seen: bool,
     pub(crate) tracked_iframes: Vec<u32>,
     pub(crate) tracked_iframes_overflow: bool,
     pub(crate) tracked_resources: Vec<u32>,
@@ -585,6 +587,7 @@ impl Dom {
             object_or_embed_seen: false,
             timing_attr_seen: false,
             removal_resource_seen: false,
+            media_element_seen: false,
             tracked_iframes: Vec::new(),
             tracked_iframes_overflow: false,
             tracked_resources: Vec::new(),
@@ -1417,9 +1420,15 @@ impl Dom {
         if self.blob_hyperlinks.is_some() {
             self.capture_hyperlink_blob(i);
         }
-        if matches!(&self.n(i).kind, NodeKind::Element(e) if e.is_html() && e.name.local == local_name!("input")) {
-            self.input_seen = true;
-            self.radio_index_add(i);
+        if let NodeKind::Element(e) = &self.n(i).kind {
+            if e.is_html() {
+                if e.name.local == local_name!("input") {
+                    self.input_seen = true;
+                    self.radio_index_add(i);
+                } else if matches!(e.name.local, local_name!("video") | local_name!("audio")) {
+                    self.media_element_seen = true;
+                }
+            }
         }
         i
     }
@@ -3202,6 +3211,9 @@ impl Dom {
     /// True if `node` participates in the flattened tree rooted at its document.
     pub fn in_flat_tree(&self, node: NodeId) -> bool {
         let Ok(mut cur) = self.check(node) else { return false };
+        if self.shadow_roots == 0 && !self.media_element_seen {
+            return self.n(cur).is_connected();
+        }
         loop {
             if let NodeKind::Fragment(f) = &self.n(cur).kind {
                 if f.shadow.is_some() {
@@ -3643,6 +3655,18 @@ impl Dom {
     }
 
     pub(crate) fn is_inclusive_ancestor(&self, anc: u32, mut node: u32) -> bool {
+        if anc == node {
+            return true;
+        }
+        if let Ok(guard) = self.euler_cache.try_borrow() {
+            if let Some(walk) = guard.as_ref().filter(|w| w.tree_version == self.tree_version()) {
+                if let (Some(ea), Some(en)) = (walk.entry_by_idx(anc), walk.entry_by_idx(node)) {
+                    if ea.is_present() && en.is_present() {
+                        return ea.is_inclusive_ancestor_of(en);
+                    }
+                }
+            }
+        }
         while node != NIL {
             if node == anc {
                 return true;
