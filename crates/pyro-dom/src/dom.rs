@@ -287,6 +287,8 @@ pub struct Dom {
     pub(crate) tracked_iframes_overflow: bool,
     pub(crate) tracked_resources: Vec<u32>,
     pub(crate) tracked_resources_overflow: bool,
+    pub(crate) tracked_styles: Vec<u32>,
+    pub(crate) tracked_styles_overflow: bool,
     /// True once any `<form>` or element with `toolname` was created or mutated.
     pub tool_forms_seen: bool,
     /// The generation a new slot starts at: above that of every slot the
@@ -587,6 +589,8 @@ impl Dom {
             tracked_iframes_overflow: false,
             tracked_resources: Vec::new(),
             tracked_resources_overflow: false,
+            tracked_styles: Vec::new(),
+            tracked_styles_overflow: false,
             tool_forms_seen: false,
             version: 0,
             tree_version: 0,
@@ -3220,11 +3224,26 @@ impl Dom {
                 cur = slot;
                 continue;
             }
-            if self.is_slot(parent) && self.in_shadow_tree(parent) && !self.slot_assigned(parent).is_empty() {
+            if self.is_slot(parent) && self.in_shadow_tree(parent) && self.has_slot_assigned(parent) {
                 return false;
             }
             cur = parent;
         }
+    }
+
+    pub(crate) fn has_slot_assigned(&self, slot: u32) -> bool {
+        let host = match &self.n(self.root_idx(slot)).kind {
+            NodeKind::Fragment(f) if f.shadow.is_some() && f.flags & shadow_flags::MANUAL_SLOTS != 0 => {
+                let Some(list) = self.slot_state.manual.get(&self.id_of(slot)) else { return false };
+                return list
+                    .iter()
+                    .filter_map(|&n| self.check(n).ok())
+                    .any(|n| self.n(n).parent == f.host && matches!(self.n(n).kind, NodeKind::Element(_) | NodeKind::Text(_)));
+            }
+            NodeKind::Fragment(f) if f.shadow.is_some() => f.host,
+            _ => return false,
+        };
+        self.child_idx_iter(host).any(|c| self.find_slot(c, false) == Some(slot))
     }
 
     pub(crate) fn slot_assigned(&self, slot: u32) -> Vec<u32> {
@@ -3646,6 +3665,18 @@ impl Dom {
                 self.tracked_resources_overflow = true;
             } else {
                 self.tracked_resources.push(idx);
+            }
+        }
+        if is_resource
+            && !self.tracked_styles_overflow
+            && self.n(idx).element().is_some_and(|e| {
+                (e.is_html() || e.name.ns == ns!(svg)) && e.name.local == local_name!("style")
+            })
+        {
+            if self.tracked_styles.len() >= 256 {
+                self.tracked_styles_overflow = true;
+            } else {
+                self.tracked_styles.push(idx);
             }
         }
     }

@@ -776,6 +776,8 @@ impl Dom {
         let mut light_counts: rustc_hash::FxHashMap<u32, usize> = Default::default();
         // The selected options of each select met, worked out once (see `option_selected_cached`).
         let mut selected_options: rustc_hash::FxHashMap<u32, rustc_hash::FxHashSet<u32>> = Default::default();
+        // Per-host light children indexed by slot name, built once per shadow host on demand.
+        let mut host_slots: rustc_hash::FxHashMap<u32, rustc_hash::FxHashMap<&str, Vec<u32>>> = Default::default();
         let mut stack = Vec::with_capacity(if single { 1 } else { 64 });
         push_children(&mut stack, roots, NONE);
         while let Some(step) = stack.pop() {
@@ -890,7 +892,21 @@ impl Dom {
                         let assigned = if self.assigns_manually(n) {
                             self.slot_assigned(n)
                         } else if self.takes_assignment(n, name) {
-                            self.slotted(host, name)
+                            let by_name = host_slots.entry(host).or_insert_with(|| {
+                                let mut map: rustc_hash::FxHashMap<&str, Vec<u32>> = Default::default();
+                                for c in self.child_idx_iter(host) {
+                                    let slot_name = match &self.n(c).kind {
+                                        NodeKind::Text(_) => Some(""),
+                                        NodeKind::Element(ce) => Some(ce.attr("slot").unwrap_or("")),
+                                        _ => None,
+                                    };
+                                    if let Some(sn) = slot_name {
+                                        map.entry(sn).or_default().push(c);
+                                    }
+                                }
+                                map
+                            });
+                            by_name.get(name).cloned().unwrap_or_default()
                         } else {
                             Vec::new()
                         };
@@ -2180,18 +2196,6 @@ impl Dom {
     fn assigns_manually(&self, slot: u32) -> bool {
         matches!(&self.n(self.root_idx(slot)).kind,
             NodeKind::Fragment(f) if f.shadow.is_some() && f.flags & crate::node::shadow_flags::MANUAL_SLOTS != 0)
-    }
-
-    /// Light children of `host` assigned to the slot named `name` (the
-    /// default slot takes text and children without a `slot` attribute).
-    fn slotted(&self, host: u32, name: &str) -> Vec<u32> {
-        self.child_idx_iter(host)
-            .filter(|&c| match &self.n(c).kind {
-                NodeKind::Text(_) => name.is_empty(),
-                NodeKind::Element(e) => e.attr("slot").unwrap_or("") == name,
-                _ => false,
-            })
-            .collect()
     }
 }
 

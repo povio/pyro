@@ -57,6 +57,9 @@ struct HitTestGeometry {
     scroll_offsets: FxHashMap<NodeId, (f64, f64)>,
     has_element_scroll: bool,
     has_sticky: bool,
+    has_anchor_sources: bool,
+    /// Elements whose entire ancestor chain has no `clip-path` or shape-clipping border-radius.
+    no_clip_path: rustc_hash::FxHashSet<NodeId>,
     /// The engine may split boxes into fragments (columns): a box is hit only in one of its
     /// fragments ([`GeometrySource::element_fragments`]), not anywhere in their union.
     has_fragments: bool,
@@ -3435,7 +3438,7 @@ impl Layout {
                 (0.0, 0.0)
             };
             let (kx, ky) = if cache.has_sticky { self.sticky_shift(dom, result, el) } else { (0.0, 0.0) };
-            let (ax, ay) = self.anchor_shift(dom, el);
+            let (ax, ay) = if cache.has_anchor_sources { self.anchor_shift(dom, el) } else { (0.0, 0.0) };
             let (sx, sy) =
                 if b.fixed { (0.0, 0.0) } else { (self.window_scroll.0 as f64, self.window_scroll.1 as f64) };
             let (mut width, mut height) = (b.rect.width, b.rect.height);
@@ -4380,8 +4383,12 @@ impl Layout {
         x: f64,
         y: f64,
         ignore_x: bool,
+        no_clip_path: &mut rustc_hash::FxHashSet<NodeId>,
         mut client_rect: impl FnMut(NodeId) -> (Rect, (f64, f64)),
     ) -> bool {
+        if no_clip_path.contains(&el) {
+            return false;
+        }
         use style::values::computed::basic_shape::{BasicShape, ClipPath};
         use style::values::computed::CSSPixelLength;
         use style::values::generics::basic_shape::{GenericBorderShape, ShapeBox, ShapeGeometryBox};
@@ -4390,8 +4397,13 @@ impl Layout {
             let hundred = CSSPixelLength::new(100.0);
             radius.0.width.0.resolve(hundred).px() > 0.0 && radius.0.height.0.resolve(hundred).px() > 0.0
         };
+        let mut visited = Vec::new();
         let mut current = Some(el);
         while let Some(node) = current {
+            if no_clip_path.contains(&node) {
+                break;
+            }
+            visited.push(node);
             if let Some(style) = self.style.stylo_style(dom, node) {
                 let mut clip_shape = false;
                 match style.slow_clone_clip_path() {
@@ -4476,6 +4488,7 @@ impl Layout {
             }
             current = dom.parent_element(node).ok().flatten();
         }
+        no_clip_path.extend(visited);
         false
     }
 
@@ -4813,9 +4826,12 @@ impl Layout {
         let mut geometry = HitTestGeometry {
             has_element_scroll: self.element_scroll.values().any(|&(x, y)| x != 0 || y != 0),
             has_sticky: self.external.as_ref().is_some_and(|source| source.has_sticky()),
+            has_anchor_sources: self.external.as_ref().is_some_and(|source| source.has_anchor_sources()),
             has_fragments: self.external.as_ref().is_some_and(|source| source.has_fragmented_boxes()),
             ..Default::default()
         };
+        let may_pseudo = self.style.may_have_generated_before_after(dom);
+        let has_open_picker = !dom.open_select_pickers_empty();
         let mut order: Vec<(u32, NodeId)> = result
             .boxes
             .iter()
@@ -4876,17 +4892,22 @@ impl Layout {
                     }
                 }
             }
-            for which in [1u8, 2u8, 3u8] {
-                if which == 3 && !dom.is_select_picker_open(el) {
-                    continue;
-                }
-                if source.is_some_and(|s| {
-                    s.element_box(crate::snapshot::pseudo_render_key(el, which))
-                        .is_some_and(|pb| pb.width > 0.0 && pb.height > 0.0)
-                }) {
-                    if let Some(prect) = self.pseudo_client_rect(dom, el, which) {
-                        els.push(el);
-                        rects.push(prect);
+            if may_pseudo || has_open_picker {
+                for which in [1u8, 2u8, 3u8] {
+                    if which < 3 && !may_pseudo {
+                        continue;
+                    }
+                    if which == 3 && (!has_open_picker || !dom.is_select_picker_open(el)) {
+                        continue;
+                    }
+                    if source.is_some_and(|s| {
+                        s.element_box(crate::snapshot::pseudo_render_key(el, which))
+                            .is_some_and(|pb| pb.width > 0.0 && pb.height > 0.0)
+                    }) {
+                        if let Some(prect) = self.pseudo_client_rect(dom, el, which) {
+                            els.push(el);
+                            rects.push(prect);
+                        }
                     }
                 }
             }
@@ -4959,9 +4980,11 @@ impl Layout {
         let sticky = self.sticky_map(dom);
         let has_sticky = !sticky.is_empty();
         let has_fragments = source.has_fragmented_boxes();
+        let has_anchor_sources = source.has_anchor_sources();
         let geometry = RefCell::new(HitTestGeometry {
             has_element_scroll,
             has_sticky,
+            has_anchor_sources,
             has_fragments,
             ignore_pointer_events,
             ..Default::default()
@@ -4971,7 +4994,6 @@ impl Layout {
         // How far this document moves an element's box from where the
         // engine laid it out: its scrolled ancestors' offsets, less its
         // sticky ancestors' (the same as `hit_test_client_rect` applies).
-        let has_anchor_sources = source.has_anchor_sources();
         let offset = |key: u64| -> (f64, f64) {
             let Some(el) = node_of(dom, key) else { return (0.0, 0.0) };
             let (dx, dy) = match has_element_scroll {
@@ -5027,6 +5049,7 @@ impl Layout {
         let mut geometry = HitTestGeometry {
             has_element_scroll: self.element_scroll.values().any(|&(x, y)| x != 0 || y != 0),
             has_sticky: self.external.as_ref().is_some_and(|source| source.has_sticky()),
+            has_anchor_sources: self.external.as_ref().is_some_and(|source| source.has_anchor_sources()),
             has_fragments: self.external.as_ref().is_some_and(|source| source.has_fragmented_boxes()),
             ignore_pointer_events,
             ..Default::default()
@@ -5084,6 +5107,25 @@ impl Layout {
         let inside = |r: &Rect| (ignore_x || (x >= r.x && x < r.x + r.width)) && y >= r.y && y < r.y + r.height;
         let mut best: Option<(Rc<[PaintEntry]>, NodeId)> = None;
         let mut best_depth: Option<(u64, f64)> = None;
+        let source = self.external.as_ref().filter(|s| s.active());
+        let may_pseudo = self.style.may_have_generated_before_after(dom);
+        let has_open_picker = !dom.open_select_pickers_empty();
+        let euler_guard = (dom.shadow_root_count() == 0)
+            .then(|| dom.euler_cache.try_borrow().ok())
+            .flatten();
+        let tv = dom.tree_version();
+        let doc_idx = self.document().idx;
+        let euler = euler_guard
+            .as_deref()
+            .and_then(|opt| opt.as_ref())
+            .filter(|w| w.root == doc_idx && w.tree_version == tv);
+        let contains = |a: NodeId, b: NodeId| -> bool {
+            if let Some(w) = euler {
+                w.is_inclusive_ancestor(a, b)
+            } else {
+                dom.shadow_including_contains(a, b)
+            }
+        };
         // pyro: the elements a running view transition paints as pseudo-elements instead of
         // themselves are not painted, so not hit, nor is what they contain (none: no transition).
         let unpainted: Vec<NodeId> = self
@@ -5096,10 +5138,14 @@ impl Layout {
             .collect();
         for el in candidates {
             let Some(b) = result.get(el) else { continue };
-            if !unpainted.is_empty() && unpainted.iter().any(|&hidden| dom.shadow_including_contains(hidden, el)) {
+            if !unpainted.is_empty() && unpainted.iter().any(|&hidden| contains(hidden, el)) {
                 continue;
             }
-            if b.hidden || !self.is_visible(dom, el) {
+            let visible = match source.and_then(|s| s.element_displayed(crate::snapshot::render_key(el))) {
+                Some(v) => v,
+                None => self.is_visible(dom, el),
+            };
+            if b.hidden || !visible {
                 continue;
             }
             let svg_viewport = !ignore_x && dom.element(el).is_ok_and(|e| {
@@ -5144,8 +5190,10 @@ impl Layout {
             let pseudo_hit = !hit
                 && !ignore_x
                 && !svg_viewport
+                && (may_pseudo || has_open_picker)
                 && [1u8, 2u8, 3u8].into_iter().any(|which| {
-                    (which != 3 || dom.is_select_picker_open(el))
+                    (which != 3 || (has_open_picker && dom.is_select_picker_open(el)))
+                        && (which == 3 || may_pseudo)
                         && self.pseudo_client_rect(dom, el, which).is_some_and(|pr| inside(&pr))
                 });
             if !hit && !pseudo_hit {
@@ -5167,13 +5215,14 @@ impl Layout {
                                 plane_depth = plane.depth;
                             }
                         }
-                        if plane_inside
-                            && !self.outside_inset_clip_path(dom, el, x, y, ignore_x, |node| {
-                                let rect = self.hit_test_client_rect(dom, result, node, geometry);
-                                let moved = result.get(node).map_or((0.0, 0.0), |b| (rect.x - b.rect.x, rect.y - b.rect.y));
-                                (rect, moved)
-                            })
-                        {
+                        let mut no_clip = std::mem::take(&mut geometry.no_clip_path);
+                        let outside_clip = self.outside_inset_clip_path(dom, el, x, y, ignore_x, &mut no_clip, |node| {
+                            let rect = self.hit_test_client_rect(dom, result, node, geometry);
+                            let moved = result.get(node).map_or((0.0, 0.0), |b| (rect.x - b.rect.x, rect.y - b.rect.y));
+                            (rect, moved)
+                        });
+                        geometry.no_clip_path = no_clip;
+                        if plane_inside && !outside_clip {
                             let mut key = self.paint_key(dom, result, el);
                             if self_hit && !svg_viewport {
                                 if let Some(tkey) = self.inline_text_paint_key(dom, result, el, geometry, x, y, ignore_x) {
@@ -5188,8 +5237,8 @@ impl Layout {
                                     Some(over) => over,
                                     None => {
                                         let same_layer = same_paint_layer(&key, top_key);
-                                        !(same_layer && dom.shadow_including_contains(el, *top_node))
-                                            && (*top_key <= key || (same_layer && dom.shadow_including_contains(*top_node, el)))
+                                        !(same_layer && contains(el, *top_node))
+                                            && (*top_key <= key || (same_layer && contains(*top_node, el)))
                                     }
                                 };
                             }

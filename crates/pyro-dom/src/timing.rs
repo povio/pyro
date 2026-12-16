@@ -209,6 +209,7 @@ enum Value {
 /// One declaration: the longhand, its value, `!important`.
 type Declared = (Longhand, Value, bool);
 
+#[derive(Clone)]
 struct Rule {
     selectors: List,
     declarations: Vec<Declared>,
@@ -277,6 +278,7 @@ impl Rule {
 }
 
 /// What the selectors of a [`Rule`] of a shadow tree's sheet are matched against.
+#[derive(Clone)]
 enum Shadow {
     /// The elements of the rule's own tree (`selectors` as written).
     Own,
@@ -582,7 +584,67 @@ impl TimingLists {
 /// An element's computed style, for `var()` and `inherit` (`None`: unstyled).
 pub type StyleOf<'a> = &'a dyn Fn(NodeId) -> Option<StyleSnapshot>;
 
+/// Parsed animation/transition rules and keyframes for one scoped stylesheet.
+#[derive(Default)]
+pub struct ParsedSheetRules {
+    rules: Vec<Rule>,
+    keyframes: FxHashSet<String>,
+    keyframe_longhands: rustc_hash::FxHashMap<String, FxHashSet<&'static str>>,
+    keyframe_scopes: rustc_hash::FxHashMap<String, Vec<NodeId>>,
+}
+
 impl TimingRules {
+    /// Parses one stylesheet in `scope` into a cacheable [`ParsedSheetRules`].
+    pub fn parse_sheet_scoped(scope: NodeId, text: &str, viewport: &Viewport) -> ParsedSheetRules {
+        if !(mentions(text) || contains_ignore_case(text, "keyframes")) {
+            return ParsedSheetRules::default();
+        }
+        let mut out = TimingRules::default();
+        rule_list(&mut Parser::new(text), text, viewport, &[], &mut out);
+        for rule in &mut out.rules {
+            rule.scope = Some(scope);
+        }
+        for name in out.sheet_keyframes {
+            let scopes = out.keyframe_scopes.entry(name).or_default();
+            if !scopes.contains(&scope) {
+                scopes.push(scope);
+            }
+        }
+        ParsedSheetRules {
+            rules: out.rules,
+            keyframes: out.keyframes,
+            keyframe_longhands: out.keyframe_longhands,
+            keyframe_scopes: out.keyframe_scopes,
+        }
+    }
+
+    /// Merges pre-parsed per-sheet rules in cascade order into [`TimingRules`].
+    pub fn from_parsed_sheets<'a>(sheets: impl Iterator<Item = &'a ParsedSheetRules>) -> TimingRules {
+        let mut out = TimingRules::default();
+        for sheet in sheets {
+            if sheet.rules.is_empty() && sheet.keyframes.is_empty() {
+                continue;
+            }
+            out.rules.extend(sheet.rules.iter().cloned());
+            out.keyframes.extend(sheet.keyframes.iter().cloned());
+            for (name, longhands) in &sheet.keyframe_longhands {
+                out.keyframe_longhands
+                    .entry(name.clone())
+                    .or_default()
+                    .extend(longhands.iter().copied());
+            }
+            for (name, scopes) in &sheet.keyframe_scopes {
+                let dst = out.keyframe_scopes.entry(name.clone()).or_default();
+                for &scope in scopes {
+                    if !dst.contains(&scope) {
+                        dst.push(scope);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Reads `sheets` (texts in cascade order).
     pub fn parse<'a>(sheets: impl Iterator<Item = &'a str>, viewport: &Viewport) -> TimingRules {
         let mut out = TimingRules::default();
