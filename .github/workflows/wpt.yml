@@ -66,9 +66,9 @@ on:
         type: string
         default: ''
       suites:
-        description: Which gates run (the reftests or the crashtests alone leave the testharness shards and the client job out)
+        description: Which gates run (choosing a single suite leaves the others and the client job out)
         type: choice
-        options: [all, testharness, reftest, crashtest]
+        options: [all, testharness, reftest, crashtest, print-reftest, aamtest, wdspec, test262]
         default: all
       reftest-runner:
         description: Where the reftest shards run (default lp-studio; macos-15 is GitHub's hosted runner, billed as macOS minutes)
@@ -215,7 +215,7 @@ jobs:
     needs: prepare
     # Report-only until bench/wpt/baseline-system-jsc.json exists: skip on ordinary PRs to avoid
     # monopolizing lp-studio, while still running on main pushes, manual runs, or once gated.
-    if: ${{ !cancelled() && !failure() && inputs.suites != 'reftest' && inputs.suites != 'crashtest' && (needs.prepare.outputs.system-jsc-baseline == 'true' || github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    if: ${{ !cancelled() && !failure() && (inputs.suites == 'all' || inputs.suites == 'testharness') && (needs.prepare.outputs.system-jsc-baseline == 'true' || github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
     runs-on: lp-studio
     timeout-minutes: 60
     permissions:
@@ -362,7 +362,7 @@ jobs:
   # differ between the platforms are listed, with the reason, in bench/wpt/README.md ("Linux and macOS").
   jsc-linux-x64:
     needs: prepare
-    if: needs.prepare.outputs.linux-check == 'true' || (needs.prepare.outputs.linux-browser-cached != 'true' && inputs.suites != 'reftest' && inputs.suites != 'crashtest')
+    if: needs.prepare.outputs.linux-check == 'true' || (needs.prepare.outputs.linux-browser-cached != 'true' && (inputs.suites == 'all' || inputs.suites == 'testharness' || inputs.suites == 'wdspec' || inputs.suites == 'aamtest' || inputs.suites == 'test262'))
     uses: ./.github/workflows/jsc-linux.yml
     with:
       arch: x64
@@ -401,7 +401,7 @@ jobs:
 
   build-linux:
     needs: [prepare, jsc-linux-x64]
-    if: ${{ !cancelled() && !failure() && needs.jsc-linux-x64.result == 'success' && needs.prepare.outputs.linux-browser-cached != 'true' && inputs.suites != 'reftest' && inputs.suites != 'crashtest' }}
+    if: ${{ !cancelled() && !failure() && needs.jsc-linux-x64.result == 'success' && needs.prepare.outputs.linux-browser-cached != 'true' && (inputs.suites == 'all' || inputs.suites == 'testharness' || inputs.suites == 'wdspec' || inputs.suites == 'aamtest' || inputs.suites == 'test262') }}
     # Ubuntu 24.04, as jsc-linux.yml and linux-build.yml: the cached JavaScriptCore archive was compiled against
     # that release's ICU 74 (symbols u_tolower_74, ...), and ubuntu-latest's newer image has ICU 78, so linking there
     # fails. The browser then carries ICU 74 beside it (bundle-icu-linux.sh).
@@ -469,7 +469,7 @@ jobs:
   # docs status pages reflect every testharness improvement rather than only the gate subset.
   wpt-linux-full:
     needs: [prepare, build-linux]
-    if: ${{ !cancelled() && !failure() && !contains(needs.*.result, 'cancelled') && inputs.suites != 'reftest' && inputs.suites != 'crashtest' }}
+    if: ${{ !cancelled() && !failure() && !contains(needs.*.result, 'cancelled') && (inputs.suites == 'all' || inputs.suites == 'testharness') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -528,11 +528,131 @@ jobs:
           compression-level: 0
           overwrite: true
 
+  # Full wdspec and aamtest pytest suites over wdspec-bridge.mjs.
+  wpt-linux-wdspec:
+    needs: [prepare, build-linux]
+    if: ${{ !cancelled() && !failure() && !contains(needs.*.result, 'cancelled') && (inputs.suites == 'all' || inputs.suites == 'wdspec' || inputs.suites == 'aamtest') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: bench
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.4'
+      - name: Install the runner's dependencies
+        working-directory: bench
+        run: bun install --frozen-lockfile
+      - uses: actions/cache@v4
+        with:
+          path: wpt-full
+          key: wpt-full-linux-${{ hashFiles('bench/wpt/wpt-revision.txt', 'bench/wpt/fetch-wpt.sh') }}
+      - name: Fetch WPT (full) and wptserve/pytest venv
+        run: bench/wpt/fetch-wpt.sh --all --venv wpt-full
+      - uses: actions/download-artifact@v4
+        if: needs.build-linux.result == 'success'
+        with:
+          name: wpt-browser-linux
+      - uses: actions/cache/restore@v4
+        if: needs.build-linux.result != 'success'
+        with:
+          path: browser-linux.tgz
+          key: ${{ needs.prepare.outputs.linux-browser-key }}
+          fail-on-cache-miss: true
+      - run: tar -xzf browser-linux.tgz && browser/pyro version
+      - name: Run wdspec suite
+        if: inputs.suites == 'all' || inputs.suites == 'wdspec'
+        run: |
+          bun bench/wpt/gate.mjs run --kind wdspec --wpt wpt-full --bin browser/pyro \
+            --dirs all --full --jobs 4 --no-rerun --no-check --out wpt-linux-wdspec.json
+          gzip -9 wpt-linux-wdspec.json
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && (inputs.suites == 'all' || inputs.suites == 'wdspec') }}
+        with:
+          name: wpt-linux-wdspec
+          path: wpt-linux-wdspec.json.gz
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+          overwrite: true
+      - name: Run aamtest suite
+        if: inputs.suites == 'all' || inputs.suites == 'aamtest'
+        run: |
+          bun bench/wpt/gate.mjs run --kind aamtest --wpt wpt-full --bin browser/pyro \
+            --dirs all --full --jobs 4 --no-rerun --no-check --out wpt-linux-aamtest.json
+          gzip -9 wpt-linux-aamtest.json
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && (inputs.suites == 'all' || inputs.suites == 'aamtest') }}
+        with:
+          name: wpt-linux-aamtest
+          path: wpt-linux-aamtest.json.gz
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+          overwrite: true
+
+  # Full test262 suite (53,814 JS conformance tests) over persistent pyro serve.
+  wpt-linux-test262:
+    needs: [prepare, build-linux]
+    if: ${{ !cancelled() && !failure() && !contains(needs.*.result, 'cancelled') && (inputs.suites == 'all' || inputs.suites == 'test262') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: bench
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.4'
+      - name: Install the runner's dependencies
+        working-directory: bench
+        run: bun install --frozen-lockfile
+      - uses: actions/cache@v4
+        with:
+          path: wpt-full
+          key: wpt-full-linux-${{ hashFiles('bench/wpt/wpt-revision.txt', 'bench/wpt/fetch-wpt.sh') }}
+      - name: Fetch WPT (full)
+        run: bench/wpt/fetch-wpt.sh --all wpt-full
+      - uses: actions/download-artifact@v4
+        if: needs.build-linux.result == 'success'
+        with:
+          name: wpt-browser-linux
+      - uses: actions/cache/restore@v4
+        if: needs.build-linux.result != 'success'
+        with:
+          path: browser-linux.tgz
+          key: ${{ needs.prepare.outputs.linux-browser-key }}
+          fail-on-cache-miss: true
+      - run: tar -xzf browser-linux.tgz && browser/pyro version
+      - name: Run test262 shard ${{ strategy.job-index }} of ${{ strategy.job-total }}
+        env:
+          SHARD: ${{ strategy.job-index }}/${{ strategy.job-total }}
+          OUT: wpt-linux-test262-shard-${{ strategy.job-index }}.json
+        run: |
+          bun bench/wpt/gate.mjs run --kind test262 --wpt wpt-full --bin browser/pyro \
+            --dirs all --full --jobs 8 --no-rerun --no-check \
+            --shard "$SHARD" --out "$OUT"
+          gzip -9 "$OUT"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: wpt-linux-test262-shard-${{ strategy.job-index }}
+          path: wpt-linux-test262-shard-${{ strategy.job-index }}.json.gz
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+          overwrite: true
+
   # Single-job macOS gate: builds (incremental local CARGO_TARGET_DIR on self-hosted) or restores browser/pyro,
-  # then runs reftests + gate, crashtests + gate, and the npm client + Playwright suite in one runner allocation.
+  # then runs reftests + gate, print-reftests, crashtests + gate, and the npm client + Playwright suite in one runner allocation.
   macos-gate:
     needs: [prepare, jsc]
-    if: ${{ !cancelled() && !failure() && !contains(needs.*.result, 'cancelled') && inputs.suites != 'testharness' }}
+    if: ${{ !cancelled() && !failure() && !contains(needs.*.result, 'cancelled') && (inputs.suites == 'all' || inputs.suites == 'reftest' || inputs.suites == 'crashtest' || inputs.suites == 'print-reftest') }}
     runs-on: ${{ needs.prepare.outputs.reftest-runner }}
     timeout-minutes: 25
     permissions:
@@ -658,12 +778,7 @@ jobs:
         run: bun install --frozen-lockfile
       - name: Prepare local WPT checkout
         if: runner.environment == 'self-hosted'
-        run: |
-          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ]; then
-            bench/wpt/prepare-ci-wpt.sh full
-          else
-            bench/wpt/prepare-ci-wpt.sh subset
-          fi
+        run: bench/wpt/prepare-ci-wpt.sh full
       - uses: actions/cache@v4
         if: runner.environment == 'github-hosted'
         id: wpt-cache
@@ -671,34 +786,31 @@ jobs:
           PATH: /usr/bin:/bin:/usr/sbin:/sbin
         with:
           path: wpt
-          key: wpt-${{ hashFiles('bench/wpt/wpt-revision.txt', 'bench/wpt/wpt-paths.txt', 'bench/wpt/fetch-wpt.sh') }}
+          key: wpt-full-${{ hashFiles('bench/wpt/wpt-revision.txt', 'bench/wpt/fetch-wpt.sh') }}
       - name: Fetch WPT and wptserve's venv
         if: runner.environment == 'github-hosted'
-        run: bench/wpt/fetch-wpt.sh --venv wpt
+        run: bench/wpt/fetch-wpt.sh --all --venv wpt
       - name: Machine diagnostics (before)
-        if: inputs.suites != 'crashtest'
+        if: inputs.suites == 'all' || inputs.suites == 'reftest' || inputs.suites == 'print-reftest'
         run: bench/wpt/ci-diag.sh start
       - name: Run reftests
-        if: inputs.suites != 'crashtest'
+        if: inputs.suites == 'all' || inputs.suites == 'reftest'
         env:
           RUNNER_ARGS: ${{ inputs.reftest-args }}
           OUT: wpt-reftest-shard-0.json
-          DIRS_ALL: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         run: |
           echo "$(sysctl -n machdep.cpu.brand_string), $(sysctl -n hw.ncpu) CPUs, $(( $(sysctl -n hw.memsize) / 1073741824 )) GB, macOS $(sw_vers -productVersion)"
           read -r -a extra <<< "$RUNNER_ARGS"
-          dirs_arg=()
-          if [ "$DIRS_ALL" = true ]; then dirs_arg=(--dirs all); fi
-          bun bench/wpt/gate.mjs run --kind reftest "${extra[@]}" "${dirs_arg[@]}" --wpt "${WPT_DIR:-wpt}" --bin browser/pyro --jobs "$(( ${PYRO_CI_CPUS:-$(sysctl -n hw.ncpu)} * 2 ))" \
+          bun bench/wpt/gate.mjs run --kind reftest "${extra[@]}" --dirs all --wpt "${WPT_DIR:-wpt}" --bin browser/pyro --jobs "$(( ${PYRO_CI_CPUS:-$(sysctl -n hw.ncpu)} * 2 ))" \
             --shard 0/1 --full --out "$OUT" --no-check
           bun -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1])); const n = require("os").cpus().length;
             console.log(`utilization: ${(100 * (r.browserCpuS + r.runnerCpuS) / (r.wallMs / 1000 * n)).toFixed(0)}% of ${n} CPUs over ${(r.wallMs / 1000).toFixed(0)} s at --jobs ${r.jobs} (browser ${r.browserCpuS.toFixed(0)} s, runner ${r.runnerCpuS.toFixed(0)} s); event loop lag ${JSON.stringify(r.loopLagMs ?? {})}`)' "$OUT"
       - name: Machine diagnostics (after)
-        if: ${{ always() && inputs.suites != 'crashtest' }}
+        if: ${{ always() && (inputs.suites == 'all' || inputs.suites == 'reftest' || inputs.suites == 'print-reftest') }}
         run: bench/wpt/ci-diag.sh stop
       - name: Check the reftests against bench/wpt/reftest-baseline.json
         id: reftest-check
-        if: inputs.suites != 'crashtest'
+        if: inputs.suites == 'all' || inputs.suites == 'reftest'
         env:
           EVENT: ${{ github.event_name }}
           PR: ${{ github.event.pull_request.number }}
@@ -721,7 +833,7 @@ jobs:
           bun bench/wpt/gate.mjs check --kind reftest wpt-reftest-shard-0.json --summary "$GITHUB_STEP_SUMMARY" "${args[@]}"
       - name: Refresh the reftest baseline
         id: reftest-refresh
-        if: ${{ !cancelled() && inputs.suites != 'crashtest' && contains(fromJSON('["pass", "stale", "bootstrap", "rebaseline"]'), steps.reftest-check.outputs.verdict) }}
+        if: ${{ !cancelled() && (inputs.suites == 'all' || inputs.suites == 'reftest') && contains(fromJSON('["pass", "stale", "bootstrap", "rebaseline"]'), steps.reftest-check.outputs.verdict) }}
         env:
           DURATIONS: ${{ inputs.durations }}
           REPLACE_ALL: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
@@ -738,34 +850,47 @@ jobs:
             echo "The refreshed baseline is the \`wpt-reftest-baseline\` artifact: \`gh run download $GITHUB_RUN_ID -n wpt-reftest-baseline -D bench/wpt\`."               >> "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && inputs.suites != 'crashtest' && (steps.reftest-refresh.outputs.changed == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
+        if: ${{ !cancelled() && (inputs.suites == 'all' || inputs.suites == 'reftest') && (steps.reftest-refresh.outputs.changed == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
         with:
           name: wpt-reftest-baseline
           path: reftest-baseline.json
           retention-days: 30
           overwrite: true
+      - name: Run print reftests
+        if: inputs.suites == 'all' || inputs.suites == 'print-reftest'
+        run: |
+          command -v pdftoppm >/dev/null || brew install poppler
+          bun bench/wpt/gate.mjs run --kind print-reftest --dirs all --wpt "${WPT_DIR:-wpt}" --bin browser/pyro \
+            --jobs "$(( ${PYRO_CI_CPUS:-$(sysctl -n hw.ncpu)} * 2 ))" --full --no-rerun --no-check --out wpt-print-reftest.json
+          gzip -9 wpt-print-reftest.json
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && (inputs.suites == 'all' || inputs.suites == 'print-reftest') }}
+        with:
+          name: wpt-print-reftest-results
+          path: wpt-print-reftest.json.gz
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+          overwrite: true
       - name: Discovery and crashtest runner tests
-        if: inputs.suites != 'reftest'
+        if: inputs.suites == 'all' || inputs.suites == 'crashtest'
         env:
           PYRO_BIN: ${{ github.workspace }}/browser/pyro
-        run: bun test bench/wpt/crashtest.test.mjs bench/wpt/server.test.mjs bench/wpt/wptserve.test.mjs
+        run: bun test bench/wpt/crashtest.test.mjs bench/wpt/print-reftest.test.mjs bench/wpt/server.test.mjs bench/wpt/wptserve.test.mjs
       - name: Run the crashtests
-        if: inputs.suites != 'reftest'
+        if: inputs.suites == 'all' || inputs.suites == 'crashtest'
         env:
           RUNNER_ARGS: ${{ inputs.crashtest-args }}
           OUT: wpt-crashtest-shard-0.json
-          DIRS_ALL: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         run: |
           read -r -a extra <<< "$RUNNER_ARGS"
-          dirs_arg=()
-          if [ "$DIRS_ALL" = true ]; then dirs_arg=(--dirs all); fi
-          bun bench/wpt/gate.mjs run --kind crashtest "${extra[@]}" "${dirs_arg[@]}" --wpt "${WPT_DIR:-wpt}" --bin browser/pyro --jobs "$(( ${PYRO_CI_CPUS:-$(sysctl -n hw.ncpu)} * 2 ))" \
+          bun bench/wpt/gate.mjs run --kind crashtest "${extra[@]}" --dirs all --wpt "${WPT_DIR:-wpt}" --bin browser/pyro --jobs "$(( ${PYRO_CI_CPUS:-$(sysctl -n hw.ncpu)} * 2 ))" \
             --full --out "$OUT" --no-check
           bun -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1])); const n = require("os").cpus().length;
             console.log(`utilization: ${(100 * (r.browserCpuS + r.runnerCpuS) / (r.wallMs / 1000 * n)).toFixed(0)}% of ${n} CPUs over ${(r.wallMs / 1000).toFixed(0)} s at --jobs ${r.jobs} (browser ${r.browserCpuS.toFixed(0)} s, runner ${r.runnerCpuS.toFixed(0)} s); event loop lag ${JSON.stringify(r.loopLagMs ?? {})}`)' "$OUT"
       - name: Check the crashtests against bench/wpt/crashtest-baseline.json
         id: crashtest-check
-        if: inputs.suites != 'reftest'
+        if: inputs.suites == 'all' || inputs.suites == 'crashtest'
         env:
           EVENT: ${{ github.event_name }}
           PR: ${{ github.event.pull_request.number }}
@@ -788,7 +913,7 @@ jobs:
           bun bench/wpt/gate.mjs check --kind crashtest wpt-crashtest-shard-0.json --summary "$GITHUB_STEP_SUMMARY" "${args[@]}"
       - name: Refresh the crashtest baseline
         id: crashtest-refresh
-        if: ${{ !cancelled() && inputs.suites != 'reftest' && contains(fromJSON('["pass", "stale", "bootstrap", "rebaseline"]'), steps.crashtest-check.outputs.verdict) }}
+        if: ${{ !cancelled() && (inputs.suites == 'all' || inputs.suites == 'crashtest') && contains(fromJSON('["pass", "stale", "bootstrap", "rebaseline"]'), steps.crashtest-check.outputs.verdict) }}
         env:
           DURATIONS: ${{ inputs.durations }}
         run: |
@@ -803,41 +928,39 @@ jobs:
             echo "The refreshed baseline is the \`wpt-crashtest-baseline\` artifact: \`gh run download $GITHUB_RUN_ID -n wpt-crashtest-baseline -D bench/wpt\`."               >> "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && inputs.suites != 'reftest' && (steps.crashtest-refresh.outputs.changed == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
+        if: ${{ !cancelled() && (inputs.suites == 'all' || inputs.suites == 'crashtest') && (steps.crashtest-refresh.outputs.changed == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
         with:
           name: wpt-crashtest-baseline
           path: crashtest-baseline.json
           retention-days: 30
           overwrite: true
       - name: Install and build the client
-        if: inputs.suites != 'reftest' && inputs.suites != 'crashtest'
+        if: inputs.suites == 'all'
         working-directory: packages/pyro
         run: bun install --frozen-lockfile && bun run build
       - name: ffmpeg for the video tests
-        if: inputs.suites != 'reftest' && inputs.suites != 'crashtest'
+        if: inputs.suites == 'all'
         working-directory: packages/pyro
         continue-on-error: true
         run: bun x playwright install ffmpeg
       - name: Type check
-        if: inputs.suites != 'reftest' && inputs.suites != 'crashtest'
+        if: inputs.suites == 'all'
         working-directory: packages/pyro
         run: bun run test:types
       - name: Client tests
-        if: inputs.suites != 'reftest' && inputs.suites != 'crashtest'
+        if: inputs.suites == 'all'
         working-directory: packages/pyro
         run: PYRO_BIN="$GITHUB_WORKSPACE/browser/pyro" bun test ./test
       - name: Playwright-compatible suite (pyro run)
-        if: inputs.suites != 'reftest' && inputs.suites != 'crashtest'
+        if: inputs.suites == 'all'
         working-directory: packages/pyro
         run: PYRO_BIN="$GITHUB_WORKSPACE/browser/pyro" bun run test:playwright
 
-  # The docs site's WPT status pages (bench/wpt/status-export.mjs, /status/wpt.html): after a push to main whose three
-  # gates passed, the build's results (its committed baselines, which those gates checked) go to the `wpt-results`
-  # branch as runs/<sha>.json.gz plus index.json, and Chrome stable's results when the WPT revision is new to it. The
-  # site rebuilds when this workflow completes (docs.yml, workflow_run).
+  # The docs site's WPT status pages (bench/wpt/status-export.mjs, /status/wpt.html): after a push to main whose
+  # gates passed, the build's results go to the `wpt-results` branch as runs/<sha>.json.gz plus index.json.
   status:
-    needs: [macos-gate, wpt-linux-full]
-    if: ${{ !cancelled() && !contains(needs.*.result, 'cancelled') && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.macos-gate.result == 'success' && needs.wpt-linux-full.result == 'success' }}
+    needs: [macos-gate, wpt-linux-full, wpt-linux-wdspec, wpt-linux-test262]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'cancelled') && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.macos-gate.result == 'success' && needs.wpt-linux-full.result == 'success' && needs.wpt-linux-wdspec.result == 'success' && needs.wpt-linux-test262.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -865,6 +988,27 @@ jobs:
           pattern: wpt-linux-full-shard-*
           path: ${{ runner.temp }}/full-shards
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: wpt-print-reftest-results
+          path: ${{ runner.temp }}/extra-shards
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: wpt-linux-wdspec
+          path: ${{ runner.temp }}/extra-shards
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: wpt-linux-aamtest
+          path: ${{ runner.temp }}/extra-shards
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: wpt-linux-test262-shard-*
+          path: ${{ runner.temp }}/test262-shards
+          merge-multiple: true
       - name: Export the results to the wpt-results branch
         env:
           SHA: ${{ github.sha }}
@@ -884,6 +1028,22 @@ jobs:
               --out "$RUNNER_TEMP/full/testharness/" "$RUNNER_TEMP/full-shards"/wpt-linux-full-shard-*.json
             full_testharness=true
           fi
+          merge_extra() {
+            local kind="$1" pat="$2"
+            local files=($pat)
+            if [ ${#files[@]} -gt 0 ]; then
+              gunzip -f "${files[@]}"
+              local json_files=("${files[@]%.gz}")
+              local base_arg=()
+              if [ -d "bench/wpt/full/$kind" ]; then base_arg=(--baseline "bench/wpt/full/$kind/"); fi
+              bun bench/wpt/gate.mjs update --kind "$kind" --replace --match . \
+                "${base_arg[@]}" --out "$RUNNER_TEMP/full/$kind/" "${json_files[@]}"
+            fi
+          }
+          merge_extra print-reftest "$RUNNER_TEMP/extra-shards/wpt-print-reftest.json.gz"
+          merge_extra wdspec "$RUNNER_TEMP/extra-shards/wpt-linux-wdspec.json.gz"
+          merge_extra aamtest "$RUNNER_TEMP/extra-shards/wpt-linux-aamtest.json.gz"
+          merge_extra test262 "$RUNNER_TEMP/test262-shards/wpt-linux-test262-shard-*.json.gz"
           for f in bench/wpt/*.json; do
             base="$(basename "$f")"
             if [ "$full_testharness" = true ] && { [ "$base" = baseline-linux.json ] || [ "$base" = baseline.json ]; }; then

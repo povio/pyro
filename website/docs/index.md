@@ -43,6 +43,11 @@ features:
     details: Render real HTML, CSS Grid, Flexbox, Tailwind, SVG, Canvas and @page print layouts to vector PDFs and screenshots on the CPU — replacing headless Chrome, PDFKit and React-PDF.
     link: /guide/comparisons#pdf-generation-pyro-vs-chrome-vs-pdfkit-vs-react-pdf
     linkText: Compare PDF engines
+  - icon: 🎬
+    title: Scripted walkthrough videos
+    details: Render narrated, captioned FHD MP4s from repo-tracked script.json files with 6K source shots, parallel raw yuv420p streaming, and local Kokoro or Edge-TTS narration — plus a ready-to-install agent skill.
+    link: /video/overview
+    linkText: Video & feature-video skill
   - icon: 🗂️
     title: Stored profiles for scrapers & agents
     details: Save signed-in cookies and localStorage per identity, give each its own proxy and user agent, and reuse them across runs and processes.
@@ -57,7 +62,7 @@ features:
 
 ## 0.0.50: Full Web Platform compatibility, measured against Chrome 157
 
-Pyro runs the entire Web Platform Tests suite (testharness, reftests, and crashtests) against Chrome 157 on every release. [Explore the live WPT status dashboard →](/status/wpt.html)
+Pyro runs all automatable Web Platform Tests suites (testharness including workers and ShadowRealms, reftests, print reftests, crashtests, wdspec, aamtest, and test262) against Chrome 157 on every release. [Explore the live WPT status dashboard →](/status/wpt.html)
 
 ## How Pyro compares at a glance
 

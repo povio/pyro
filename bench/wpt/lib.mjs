@@ -1,7 +1,18 @@
 // Shared by run.mjs and gate.mjs: test discovery, the baseline format, shard planning and the coverage comparison.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const LIB_DIR = path.dirname(fileURLToPath(import.meta.url));
+/** Loads a bench dependency from bench/package.json, falling back to packages/pyro/package.json. */
+export function requireBench(pkg) {
+  for (const base of [path.join(LIB_DIR, '..', 'package.json'), path.join(LIB_DIR, '..', '..', 'packages', 'pyro', 'package.json')]) {
+    try { return createRequire(base)(pkg); } catch {}
+  }
+  return createRequire(path.join(LIB_DIR, '..', 'package.json'))(pkg);
+}
 
 // The testharness directories, and the reftest directories (their testharness pages: parsing, computed values,
 // interpolation, CSS2 geometry). REFTEST_DIRS lists the same ones, reftests first, and LAYOUT_DIRS, which only the reftest run has.
@@ -45,6 +56,10 @@ export const DEFAULT_DIRS = [
 // Top-level directories WPT's manifest holds no tests in (its tools, the harness's own self-tests, conformance-checker
 // samples): pages there are not tests.
 export const NON_TEST_TOP = ['tools', 'resources', 'conformance-checkers'];
+export const areaOf = (rel) => {
+  const p = rel.split('/');
+  return ['css', 'html', 'svg'].includes(p[0]) && p.length > 2 ? `${p[0]}/${p[1]}` : p[0];
+};
 export function allDirs(wpt, keep) {
   const out = [...keep];
   const visit = (rel) => {
@@ -69,7 +84,7 @@ const WPTRUNNER_VIEWPORT = { width: 800, height: 600 };
 function walk(dir, out = []) {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
     const p = path.join(dir, e.name);
-    if (e.isDirectory()) { if (!['resources', 'support', 'reference', 'tools', 'crashtests'].includes(e.name)) walk(p, out); }
+    if (e.isDirectory()) { if (!['resources', 'support', 'reference', 'tools'].includes(e.name)) walk(p, out); }
     else out.push(p);
   }
   return out;
@@ -108,7 +123,44 @@ export const TESTHARNESS_SKIP = [];
  *  `.any.serviceworker.html`, their `-module` forms, `.worker.html`): discovered with `--worker-globals` only. The gate
  *  summary, the whole-suite summary and the status pages count these on a line of their own, so the window pages'
  *  numbers stay comparable with runs (and censuses) that never ran a worker variant. */
-export const isWorkerVariant = (url) => /\.(worker|sharedworker|serviceworker)(-module)?\.html(\?|$)/.test(url);
+export const isWorkerVariant = (url) => /\.(worker|sharedworker|serviceworker|audioworklet)(-module)?\.html(\?|$)|\.shadowrealm[\w-]*\.html(\?|$)/.test(url);
+
+const ANY_GLOBAL_SUFFIX = [
+  ['window', ''],
+  ['dedicatedworker', '.worker'],
+  ['sharedworker', '.sharedworker'],
+  ['serviceworker', '.serviceworker'],
+  ['dedicatedworker-module', '.worker-module'],
+  ['sharedworker-module', '.sharedworker-module'],
+  ['serviceworker-module', '.serviceworker-module'],
+  ['audioworklet', '.audioworklet'],
+  ['shadowrealm-in-window', '.shadowrealm-in-window'],
+  ['shadowrealm-in-shadowrealm', '.shadowrealm-in-shadowrealm'],
+  ['shadowrealm-in-dedicatedworker', '.shadowrealm-in-dedicatedworker'],
+  ['shadowrealm-in-sharedworker', '.shadowrealm-in-sharedworker'],
+  ['shadowrealm-in-serviceworker', '.shadowrealm-in-serviceworker'],
+  ['shadowrealm-in-audioworklet', '.shadowrealm-in-audioworklet'],
+];
+const expandAnyGlobal = (token) => {
+  if (token === 'default') return ['window', 'dedicatedworker'];
+  if (token === 'worker') return ['dedicatedworker', 'sharedworker', 'serviceworker'];
+  if (token === 'shadowrealm') {
+    return [
+      'shadowrealm-in-window', 'shadowrealm-in-shadowrealm', 'shadowrealm-in-dedicatedworker',
+      'shadowrealm-in-sharedworker', 'shadowrealm-in-serviceworker', 'shadowrealm-in-audioworklet',
+    ];
+  }
+  return [token];
+};
+export function anyGlobals(src) {
+  const tokens = [...src.matchAll(/^\/\/\s*META:\s*global=(.*)$/gm)]
+    .flatMap((m) => m[1].split(',').map((s) => s.trim()).filter(Boolean));
+  const pos = tokens.filter((t) => !t.startsWith('!'));
+  const neg = tokens.filter((t) => t.startsWith('!')).map((t) => t.slice(1).trim()).filter(Boolean);
+  const globals = new Set((pos.length ? pos : ['default']).flatMap(expandAnyGlobal));
+  for (const n of neg) for (const g of expandAnyGlobal(n)) globals.delete(g);
+  return globals;
+}
 
 // `excluded` counts what was left out and why (identical for every binary).
 // `reasons` (a Map, optional) receives each left-out file's reason, keyed by its path (coverage.mjs).
@@ -126,14 +178,13 @@ export function discover(wpt, dirs, { sampleEncoding = 1, reasons, wptserve = fa
       let src, code, url, variants = [''], long = false, generated;
       if (/\.(any|window)\.js$/.test(base) || (workerGlobals && wptserve && base.endsWith('.worker.js'))) {
         src = code = fs.readFileSync(f, 'utf8');
-        const g = src.match(/^\/\/\s*META:\s*global=(.*)$/m);
+        const globals = anyGlobals(src);
         if (workerGlobals && wptserve && base.endsWith('.any.js')) {
-          const globals = new Set((g?.[1]?.trim() || 'window,dedicatedworker').split(',').map(s => s.trim()));
-          if (globals.has('worker')) for (const worker of ['dedicatedworker', 'sharedworker', 'serviceworker']) globals.add(worker);
-          generated = [['window', ''], ['dedicatedworker', '.worker'], ['sharedworker', '.sharedworker'], ['serviceworker', '.serviceworker']]
-            .filter(([global]) => globals.has(global)).map(([, suffix]) => rel.replace(/\.js$/, `${suffix}.html`));
+          generated = ANY_GLOBAL_SUFFIX
+            .filter(([global]) => globals.has(global))
+            .map(([, suffix]) => rel.replace(/\.js$/, `${suffix}.html`));
           if (!generated.length) { exclude('no supported global'); continue; }
-        } else if (base.endsWith('.any.js') && g && !g[1].split(',').map((s) => s.trim()).some((x) => x === 'window' || x === 'default')) { exclude('no window global'); continue; }
+        } else if (base.endsWith('.any.js') && !globals.has('window')) { exclude('no window global'); continue; }
         url = rel.replace(/\.js$/, '.html');
         const v = [...src.matchAll(/^\/\/\s*META:\s*variant=(.*)$/gm)].map((m) => m[1].trim());
         if (v.length) variants = v;
@@ -254,7 +305,7 @@ function walkMarkup(dir, out = []) {
   for (const e of entries) {
     const p = path.join(dir, e.name);
     // The manifest's non-test directories: nothing under them is a test.
-    if (e.isDirectory()) { if (!['resources', 'support', 'tools'].includes(e.name)) walkMarkup(p, out); }
+    if (e.isDirectory()) { if (!['.git', 'resources', 'support', 'tools', 'conformance-checkers'].includes(e.name)) walkMarkup(p, out); }
     else if (MARKUP.test(e.name)) out.push(p);
   }
   return out;
@@ -272,7 +323,7 @@ const SERVER_CONTENT = /\.py\b|[?&]pipe=|\.sub\.(html|htm|xht|xhtml|svg|css|js)\
 // test is compared with its own references only (the chain is not followed). `excluded` counts what was left out
 // and why; `info` counts what discovery noticed but kept.
 // `reasons` (a Map, optional) receives each left-out file's reason, keyed by its path (coverage.mjs).
-export function discoverReftests(wpt, dirs, { reasons, wptserve = false, testdriver = false } = {}) {
+export function discoverReftests(wpt, dirs, { reasons, wptserve = false, testdriver = false, print = false } = {}) {
   const tests = [];
   const excluded = {};
   const info = {};
@@ -302,18 +353,20 @@ export function discoverReftests(wpt, dirs, { reasons, wptserve = false, testdri
       const flag = name.includes('-') ? name.slice(name.lastIndexOf('-') + 1).split('.')[0] : null;
       const parts = rel.split('/').slice(0, -1);
       const isRefName = rel.includes('/reference/') || /(^|[-_])(not)?ref[0-9]*([-_]|$)/.test(name);
-      if (flag === 'manual') { exclude('manual'); continue; }
-      if (flag === 'visual') { exclude('visual (no reference)'); continue; }
-      if (flag === 'crash' || parts.includes('crashtests')) { exclude('crash test'); continue; }
+      if (flag === 'manual') { if (!print) exclude('manual'); continue; }
+      if (flag === 'visual') { if (!print) exclude('visual (no reference)'); continue; }
+      if (flag === 'crash' || parts.includes('crashtests')) { if (!print) exclude('crash test'); continue; }
+      const isPrint = flag === 'print' || parts.includes('print');
+      if (print && !isPrint) continue;
       const p = parse(rel);
       if (!p) continue;
       const refs = refsOf(rel, p);
       for (const r of refs) if (r.url) referenced.add(r.url.replace(/[?#].*$/, ''));
-      if (flag === 'print' || parts.includes('print')) { if (refs.length) exclude('print reftest'); continue; }
+      if (!print && isPrint) { if (refs.length) exclude('print reftest'); continue; }
       const cssFlags = new Set(metaOf(p.metas, 'flags').flatMap((c) => c.split(/\s+/)));
-      if (!isRefName && ['animated', 'font', 'history', 'interact', 'paged', 'speech', 'userstyle'].some((x) => cssFlags.has(x))) { if (refs.length) exclude('manual (CSS flags)'); continue; }
+      if (!print && !isRefName && ['animated', 'font', 'history', 'interact', 'paged', 'speech', 'userstyle'].some((x) => cssFlags.has(x))) { if (refs.length) exclude('manual (CSS flags)'); continue; }
       if (p.scripts.some((a) => /(^|\/)resources\/testharness\.js$/.test(a.src ?? ''))) { note('testharness page (not a reftest)'); continue; }
-      if (!refs.length) { noRefs.push({ rel, isRefName }); continue; }
+      if (!refs.length) { if (!print) noRefs.push({ rel, isRefName }); continue; }
       if (refs.some((r) => !r.url)) { exclude('reference on another host'); continue; }
       // The page and its references, as served: wptserve features serve.mjs lacks, and testdriver.
       const files = [rel, ...refs.map((r) => r.url)];
@@ -321,19 +374,28 @@ export function discoverReftests(wpt, dirs, { reasons, wptserve = false, testdri
       if (ps.some((x) => !x)) { exclude('reference not in the checkout'); continue; }
       if (!wptserve && (files.some((u) => SERVER_NAME.test(u) || /[?&]pipe=/.test(u)) || ps.some((x) => SERVER_CONTENT.test(x.src)))) { exclude('needs wptserve (substitution, pipe, Python handler)'); continue; }
       if (!testdriver && ps.some((x) => x.scripts.some((a) => /(^|\/)resources\/testdriver(-vendor)?\.js$/.test(a.src ?? '')))) { exclude('needs testdriver'); continue; }
-      if (metaOf(p.metas, 'device-pixel-ratio').length) { exclude('needs another device pixel ratio'); continue; }
+      const dprValues = metaOf(p.metas, 'device-pixel-ratio');
+      let deviceScaleFactor;
+      if (dprValues.length) {
+        const dpr = Number(dprValues[0].trim());
+        if (!Number.isFinite(dpr) || dpr <= 0) { exclude('invalid device pixel ratio'); continue; }
+        if (dpr !== 1) deviceScaleFactor = dpr;
+      }
       let fuzzy;
       try { fuzzy = parseFuzzy(metaOf(p.metas, 'fuzzy'), rel, refs.map((r) => r.url)); } catch { exclude('malformed fuzzy metadata'); continue; }
       const vs = metaOf(p.metas, 'viewport-size')[0]?.match(/^\s*(\d+)\s*x\s*(\d+)\s*$/);
       if (ps.slice(1).some((x) => refsOf('', x).length)) note('a reference has references of its own (compared one level, as wptrunner does)');
       const long = metaOf(p.metas, 'timeout').some((c) => c.trim() === 'long');
       const variants = metaOf(p.metas, 'variant');
+      const pageRanges = print ? metaOf(p.metas, 'reftest-pages')[0]?.trim() : undefined;
       for (const v of variants.length ? variants : ['']) {
         tests.push({
-          dir: d, url: rel + v, long,
+          dir: d === '.' ? areaOf(rel) : d, url: rel + v, long,
           refs: refs.map((r) => ({ url: r.url + v, rel: r.rel })),
-          ...(Object.keys(fuzzy).length ? { fuzzy } : {}),
+          ...(fuzzy && Object.keys(fuzzy).length ? { fuzzy } : {}),
           ...(vs ? { viewport: { width: Number(vs[1]), height: Number(vs[2]) } } : {}),
+          ...(deviceScaleFactor ? { deviceScaleFactor } : {}),
+          ...(pageRanges ? { pageRanges } : {}),
         });
       }
     }
@@ -482,12 +544,14 @@ export function documentError(response, url) {
   return status >= 200 && status < 300 ? null : `HTTP ${status} for ${url}`;
 }
 
-// The server a gate run uses: wptserve with testdriver for reftests and crashtests (`--server static` serves them
-// with serve.mjs and leaves out the pages that need wptserve or testdriver), serve.mjs for testharness pages.
+// The server a gate run uses: wptserve with testdriver for reftests, crashtests, print-reftests, aamtest and wdspec
+// (`--server static` serves them with serve.mjs and leaves out the pages that need wptserve or testdriver),
+// serve.mjs for testharness and test262.
 export function serverFor(kind, server, testdriver) {
   if (server != null && !['static', 'wptserve'].includes(server)) throw new Error(`--server ${server}: expected static or wptserve`);
-  const s = server ?? (kind === 'testharness' ? 'static' : 'wptserve');
-  return { server: s, testdriver: s === 'wptserve' && (testdriver || kind !== 'testharness') };
+  const needsWptserve = kind !== 'testharness' && kind !== 'test262';
+  const s = server ?? (needsWptserve ? 'wptserve' : 'static');
+  return { server: s, testdriver: s === 'wptserve' && (testdriver || needsWptserve) };
 }
 
 export function plan(tests, baseline, { gate = false, timeout, longTimeout }) {

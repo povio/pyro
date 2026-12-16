@@ -771,6 +771,24 @@ impl crate::document::BaseDocument {
         self.generated_before_after
     }
 
+    /// pyro: whether `node_id` currently stores an eagerly cascaded
+    /// `::before` or `::after` pseudo-element style (generated content).
+    pub fn element_has_generated_before_after(&self, node_id: NodeId) -> bool {
+        let Some(node) = self.nodes.get(node_id) else {
+            return false;
+        };
+        if !node.flags.is_in_document() {
+            return false;
+        }
+        node.try_stylo_element_data()
+            .and_then(|d| d.get())
+            .is_some_and(|d| {
+                !d.styles.pseudos.is_empty()
+                    && (d.styles.pseudos.get(&style::selector_parser::PseudoElement::Before).is_some()
+                        || d.styles.pseudos.get(&style::selector_parser::PseudoElement::After).is_some())
+            })
+    }
+
     /// pyro: the style `getComputedStyle(element, pseudo)` reads
     /// for the element `node_id`: an eagerly cascaded pseudo-element's
     /// (`::before`, `::after`, `::first-letter`, `::selection`) as the
@@ -3080,7 +3098,9 @@ impl Node {
         /// property's value (`property` is its name): the declarations of a
         /// shorthand's longhands (`overflow`), or the longhand's.
         fn parse_svg_presentation_attr(property: &str, value: &str) -> Vec<PropertyDeclaration> {
-            parse_presentation_attr_with(property, value, &crate::url::DocumentUrl::default().url_extra_data())
+            static DEFAULT_URL_DATA: std::sync::LazyLock<style::stylesheets::UrlExtraData> =
+                std::sync::LazyLock::new(|| crate::url::DocumentUrl::default().url_extra_data());
+            parse_presentation_attr_with(property, value, &DEFAULT_URL_DATA)
         }
 
         /// pyro: [`parse_svg_presentation_attr`] with the URL data its `url()`s are written with

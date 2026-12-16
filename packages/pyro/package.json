@@ -44,6 +44,11 @@
       "types": "./dist/agent/index.d.ts",
       "bun": "./src/agent/index.ts",
       "default": "./dist/agent/index.js"
+    },
+    "./video": {
+      "types": "./dist/video/index.d.ts",
+      "bun": "./src/video/index.ts",
+      "default": "./dist/video/index.js"
     }
   },
   "files": [
@@ -58,7 +63,7 @@
     "NOTICE"
   ],
   "scripts": {
-    "build": "bun build src/index.ts src/cli.ts src/wright/test.ts src/wright/index.ts src/wright/cli.ts src/e2e/index.ts src/e2e/cli.ts src/agent/index.ts --root src --outdir dist --target node --format esm --external bun:test --external @povio/pyro --splitting && tsc -p tsconfig.json",
+    "build": "bun build src/index.ts src/cli.ts src/wright/test.ts src/wright/index.ts src/wright/cli.ts src/e2e/index.ts src/e2e/cli.ts src/agent/index.ts src/video/index.ts src/video/cli.ts --root src --outdir dist --target node --format esm --external bun:test --external @povio/pyro --external kokoro-js --splitting && tsc -p tsconfig.json",
     "prepack": "bun run build && node ../../scripts/npm/prepare-package.mjs",
     "test:package": "bun test test/binary.test.ts && node --test ../../scripts/npm/release.test.mjs",
     "test": "bun test ./test",

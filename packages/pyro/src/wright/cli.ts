@@ -12,8 +12,8 @@
 // runs part i of n of the tests, split as Playwright splits them. It reports
 // from the results the workers record (skips as skips, retries as flaky).
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { availableParallelism, tmpdir } from 'node:os';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { availableParallelism, homedir, tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { Pyro } from '../index.js';
 import { playwrightServeEnv } from './browser.js';
@@ -419,6 +419,7 @@ export async function main(argv: string[]): Promise<number> {
     procs.push(proc);
     const env: Record<string, string | undefined> = { ...process.env };
     for (const k of INTERNAL_ENV) delete env[k];
+    if (cacheDisabled) delete env.PYRO_BYTECODE_CACHE;
     Object.assign(env, {
       PYRO_WORKER: '1',
       PYRO_PLAN: p.path,
@@ -432,7 +433,8 @@ export async function main(argv: string[]): Promise<number> {
       ...(listing ? { PYRO_LIST: '1' } : {}),
       ...(args.update ? { PYRO_UPDATE_SNAPSHOTS: args.updateMode ?? 'changed' } : {}),
       ...(!listing && sharedWs ? { PYRO_WS: sharedWs } : {}),
-      ...(!listing && !process.env.PYRO_BYTECODE_CACHE ? { PYRO_BYTECODE_CACHE: bytecodeCacheDir } : {}),
+      ...(!listing && bytecodeCacheDir ? { PYRO_BYTECODE_CACHE: bytecodeCacheDir } : {}),
+      ...(!listing && process.env.PYRO_SHARED_ASSET_CACHE_MB === undefined ? { PYRO_SHARED_ASSET_CACHE_MB: '128' } : {}),
     });
     return new Promise((done) => {
       const child = spawn(process.execPath, ['test', '--preload', preload, ...p.order, '--timeout', '2147483647'], {
@@ -487,7 +489,21 @@ export async function main(argv: string[]): Promise<number> {
 
   let sharedServer: Pyro | undefined;
   let sharedWs: string | undefined;
-  const bytecodeCacheDir = process.env.PYRO_BYTECODE_CACHE ?? join(dir, 'bytecode-cache');
+  const rawCache = process.env.PYRO_BYTECODE_CACHE?.trim().toLowerCase();
+  const cacheDisabled = rawCache === '0' || rawCache === 'off' || rawCache === 'false' || rawCache === '';
+  let bytecodeCacheDir: string | undefined;
+  if (!cacheDisabled) {
+    if (process.env.PYRO_BYTECODE_CACHE) {
+      bytecodeCacheDir = process.env.PYRO_BYTECODE_CACHE;
+    } else if (process.platform !== 'win32') {
+      const base = process.env.XDG_CACHE_HOME || join(homedir(), process.platform === 'darwin' ? 'Library/Caches' : '.cache');
+      const candidate = join(base, 'pyro', 'bytecode-cache');
+      try {
+        mkdirSync(candidate, { recursive: true, mode: 0o700 });
+        bytecodeCacheDir = candidate;
+      } catch {}
+    }
+  }
   let teardowns: (() => Promise<unknown>)[] = [];
   const end = async (code: number) => {
     sharedServer?.close();
@@ -560,12 +576,15 @@ export async function main(argv: string[]): Promise<number> {
     const first = pyroConfigs[0];
     const baseArgs = first.args ?? [];
     const maxConns = baseArgs.includes('--cdp-max-connections') ? [] : ['--cdp-max-connections', String(Math.max(64, workers * 4 + 8))];
-    const cacheArgs = baseArgs.includes('--bytecode-cache') ? [] : ['--bytecode-cache', bytecodeCacheDir];
+    const cacheArgs = baseArgs.includes('--bytecode-cache') || !bytecodeCacheDir ? [] : ['--bytecode-cache', bytecodeCacheDir];
     try {
       sharedServer = await Pyro.launch({
         bin: first.bin,
         args: [...baseArgs, ...maxConns, ...cacheArgs],
-        env: playwrightServeEnv(),
+        env: {
+          ...playwrightServeEnv(),
+          ...(process.env.PYRO_SHARED_ASSET_CACHE_MB === undefined ? { PYRO_SHARED_ASSET_CACHE_MB: '128' } : {}),
+        },
         stderr: 'ignore',
       });
       sharedWs = sharedServer.wsEndpoint;

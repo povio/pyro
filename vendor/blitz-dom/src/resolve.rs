@@ -236,8 +236,11 @@ impl BaseDocument {
         // with no pass count). A cycle that never settles stops here.
         const MAX_CONTAINER_PASSES: usize = 64;
         let mut paint_only = false;
+        let mut is_noop = false;
+        let mut text_only_resolved = false;
         if self.try_resolve_text_only_in_flush(root_node_id) {
             paint_only = true;
+            text_only_resolved = true;
         }
         for pass in 0..MAX_CONTAINER_PASSES {
             if paint_only {
@@ -288,13 +291,13 @@ impl BaseDocument {
             timer.record_time("damage");
             phase_profile::mark(1, &mut phase_t);
 
-            // pyro: when an already-laid-out document only has pure paint damage
-            // (e.g. toggling `color`, `background-color`, `border-color`,
-            // `visibility` — no layout, construction, overflow, or stacking
-            // context damage), skip box construction, Taffy layout, rounding,
-            // transform propagation, and geometry_generation bump so layout and
-            // Geometry caches stay warm across non-geometric class/style toggles.
-            let root_damage = self.nodes[root_node_id].damage().unwrap_or_default();
+            // pyro: when an already-laid-out document has no layout-reaching or
+            // overflow damage (no-op, pure `REPAINT`, or `REPAINT | REBUILD_STACKING_CONTEXT`),
+            // skip box construction, Taffy layout, rounding, transform propagation,
+            // and geometry_generation bump so layout and Geometry caches stay warm.
+            let root = &self.nodes[root_node_id];
+            let root_damage = root.damage().unwrap_or_default();
+            let root_has_damaged_descendants = root.has_damaged_descendants();
             if pass == 0
                 && self.incremental_layout
                 && self.nodes.geometry_generation() > 0
@@ -303,11 +306,12 @@ impl BaseDocument {
                 && !self.scroll_markers_dirty
                 && !self.uses_scroll_markers()
                 && !self.marker_counters_pending
-                && root_damage == style::selector_parser::RestyleDamage::REPAINT
+                && !crate::layout::damage::reaches_layout(root_damage)
+                && !root_damage.contains(style::selector_parser::RestyleDamage::RECALCULATE_OVERFLOW)
                 && self.nodes.scroll_state_queries.lock().unwrap().is_empty()
-                && self.nodes.container_query_sizes.lock().unwrap().is_empty()
             {
                 self.resolve_deferred_tasks();
+                let flushed_images = !self.pending_style_image_nodes.is_empty();
                 self.flush_pending_style_images();
                 if !self.cv_resolving && !self.cv_auto.is_empty() && self.update_content_visibility() {
                     self.cv_resolving = true;
@@ -316,6 +320,7 @@ impl BaseDocument {
                     return;
                 }
                 paint_only = true;
+                is_noop = root_damage.is_empty() && !root_has_damaged_descendants && !flushed_images;
                 break;
             }
 
@@ -436,10 +441,17 @@ impl BaseDocument {
         // nodes `clear_damage_and_dirty_flags` flags `PAINT_TREE_DIRTY` below.
         // Forced layouts (`getBoundingClientRect` and the like) never read
         // them, so a run of them builds the tree once, not once per resolve.
-        self.paint_tree_dirty = true;
-        // pyro: so are the hit bounds (`ensure_hit_overflow`).
-        self.hit_overflow_dirty = true;
-        if self.transition_trees.is_some() { self.refresh_transition_trees(); }
+        if !is_noop {
+            self.paint_tree_dirty = true;
+            if paint_only && !text_only_resolved {
+                self.nodes.bump_hit_generation();
+            }
+            if !paint_only || text_only_resolved {
+                // pyro: so are the hit bounds (`ensure_hit_overflow`).
+                self.hit_overflow_dirty = true;
+            }
+            if self.transition_trees.is_some() { self.refresh_transition_trees(); }
+        }
         timer.record_time("paint_tree");
         phase_profile::mark(6, &mut phase_t);
 
@@ -3154,9 +3166,16 @@ impl BaseDocument {
                 return false;
             };
             let gp_display = gp_styles.clone_display();
-            if gp_display.outside() != style::values::specified::box_::DisplayOutside::Block
-                || gp_display.inside() != style::values::specified::box_::DisplayInside::Flow
-            {
+            let gp_inside = gp_display.inside();
+            let gp_is_flow = gp_display.outside() == style::values::specified::box_::DisplayOutside::Block
+                && gp_inside == style::values::specified::box_::DisplayInside::Flow;
+            let gp_is_container = matches!(
+                gp_inside,
+                style::values::specified::box_::DisplayInside::Flex
+                    | style::values::specified::box_::DisplayInside::Grid
+                    | style::values::specified::box_::DisplayInside::TableCell
+            ) && !gp_styles.writing_mode.is_vertical();
+            if !gp_is_flow && !gp_is_container {
                 return false;
             }
             let Some(styles) = node.primary_styles() else {
@@ -3174,6 +3193,29 @@ impl BaseDocument {
                 )
             {
                 return false;
+            }
+            if !gp_is_flow {
+                use style::values::computed::{MaxSize, Overflow, Size};
+                use style::values::generics::flex::FlexBasis;
+                let pos = styles.get_position();
+                let box_s = styles.get_box();
+                let definite_width = matches!(pos.width, Size::LengthPercentage(ref lp) if lp.0.to_length().is_some())
+                    || (gp_display.outside() == style::values::specified::box_::DisplayOutside::Block
+                        && matches!(pos.width, Size::LengthPercentage(_))
+                        && matches!(
+                            gp_styles.get_position().width,
+                            Size::LengthPercentage(ref lp) if lp.0.to_length().is_some()
+                        ));
+                let non_auto_min_w = !pos.min_width.is_auto() || box_s.overflow_x != Overflow::Visible;
+                let non_intrinsic_max_w = matches!(pos.max_width, MaxSize::None | MaxSize::LengthPercentage(_));
+                let valid_flex_basis = gp_inside != style::values::specified::box_::DisplayInside::Flex
+                    || matches!(
+                        pos.flex_basis,
+                        FlexBasis::Size(Size::Auto) | FlexBasis::Size(Size::LengthPercentage(_))
+                    );
+                if !definite_width || !non_auto_min_w || !non_intrinsic_max_w || !valid_flex_basis {
+                    return false;
+                }
             }
             let Some(el) = node.element_data() else { return false };
             let Some(il) = el.inline_layout_data.as_deref() else { return false };

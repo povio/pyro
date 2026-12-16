@@ -1638,6 +1638,17 @@ impl StyleEngine {
         external.as_ref().is_some_and(|(source, _)| source.may_have_generated_before_after())
     }
 
+    /// Whether `el` currently has generated `::before` or `::after` pseudo-element styles.
+    pub fn element_has_generated_before_after(&self, dom: &Dom, el: NodeId) -> bool {
+        if self.owns(dom, el).is_none() || self.engine_styled(dom).is_none() {
+            return false;
+        }
+        let external = self.external.borrow();
+        external
+            .as_ref()
+            .is_some_and(|(source, _)| source.element_has_generated_before_after(crate::snapshot::render_key(el)))
+    }
+
     /// The layout engine's style of `el` (its styles brought up to `dom`).
     fn external_style(
         &self,
@@ -2921,6 +2932,52 @@ impl StyleEngine {
             Some(s) => Some(s.into()),
             None => crate::stylo::serialize(&style, "display"),
         }
+    }
+
+    /// Zero-allocation check for whether `el`'s computed `display` is `inline`
+    /// (matching `computed_style_value(dom, el, "display")` being `"inline"` or empty).
+    pub fn is_inline_display(&self, dom: &Dom, el: NodeId) -> bool {
+        if self.has_no_author_sheets(dom) {
+            if let Ok(e) = dom.element(el) {
+                if e.is_html()
+                    && e.attr("style").is_none()
+                    && e.attr("hidden").is_none()
+                    && e.attr("popover").is_none()
+                {
+                    let parent_plain = match dom.parent(el).ok().flatten() {
+                        Some(p) => match dom.element(p) {
+                            Ok(pe) => {
+                                pe.is_html()
+                                    && pe.attr("style").is_none()
+                                    && !(&*pe.name.local == "details" && pe.attr("open").is_none())
+                            }
+                            Err(_) => true,
+                        },
+                        None => false,
+                    };
+                    if parent_plain {
+                        match &*e.name.local {
+                            "span" | "a" | "label" | "strong" | "em" | "b" | "i" | "u" | "s" | "small"
+                            | "code" | "abbr" | "cite" | "dfn" | "kbd" | "mark" | "q" | "samp" | "sub"
+                            | "sup" | "time" | "var" | "bdi" | "bdo" | "data" | "wbr" => return true,
+                            "html" | "body" | "div" | "p" | "section" | "main" | "header" | "footer" | "nav"
+                            | "article" | "aside" | "form" | "ul" | "ol" | "dl" | "dt" | "dd" | "h1" | "h2"
+                            | "h3" | "h4" | "h5" | "h6" | "pre" | "blockquote" | "figure" | "figcaption"
+                            | "fieldset" | "hr" | "address" | "hgroup" | "search" | "button" | "table"
+                            | "tbody" | "thead" | "tfoot" | "tr" | "td" | "th" | "li" | "caption"
+                            | "colgroup" | "col" => return false,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        let Some(style) = self.stylo_style(dom, el) else {
+            return true;
+        };
+        use style::values::specified::box_::{Display as D, DisplayInside};
+        let box_style = style.get_box();
+        box_style.original_display.inside() != DisplayInside::WebkitBox && box_style.display == D::Inline
     }
 
     /// Whether `grid-template-columns` or `grid-template-rows` uses an intrinsic auto-repeat

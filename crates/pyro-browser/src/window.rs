@@ -221,11 +221,23 @@ impl WindowData {
     }
 
     /// Script work this window has scheduled that can still change the page
-    /// soon: `setTimeout`s due by `now + TIMER_HORIZON`, and animation frame
+    /// soon: `setTimeout`s due by `now + TIMER_HORIZON` (excluding recursive
+    /// timer chains beyond [`TIMER_NESTING_LIMIT`] and timers scheduled with
+    /// an original delay longer than [`TIMER_HORIZON`]), and animation frame
     /// callbacks unless they belong to an animation loop.
     pub fn pending_work(&self, now: Instant) -> (usize, usize) {
         let horizon = now + TIMER_HORIZON;
-        let timers = self.timers.borrow().values().filter(|t| t.due.is_some_and(|d| d <= horizon)).count();
+        let max_delay_ms = TIMER_HORIZON.as_millis() as u64;
+        let timers = self
+            .timers
+            .borrow()
+            .values()
+            .filter(|t| {
+                t.level <= TIMER_NESTING_LIMIT
+                    && t.timer.delay_ms <= max_delay_ms
+                    && t.due.is_some_and(|d| d <= horizon)
+            })
+            .count();
         let animation = self.animation.borrow();
         let frames = animation.callbacks.values().filter(|entry| entry.depth < LOOP_DEPTH).count()
             + animation.native_callbacks.len();
@@ -1965,4 +1977,59 @@ pub(crate) fn refresh_frame_indices(
             .call(None, &[scope.global().value(), scope.string(&i.to_string()), get.value()])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod pending_work_tests {
+    use super::*;
+    use crate::{BrowserThread, PageId};
+
+    fn eval(t: &BrowserThread, page: PageId, src: &str) {
+        let realm = t.browser.page(page).unwrap().main_frame.main_realm().unwrap().clone();
+        let s = realm.scope().unwrap();
+        s.eval(src, Some("test.js"), 1).unwrap();
+    }
+
+    fn pending_timers(t: &BrowserThread, page: PageId, at: Instant) -> usize {
+        let realm = t.browser.page(page).unwrap().main_frame.main_realm().unwrap().clone();
+        let s = realm.scope().unwrap();
+        s.global_data::<Window>().unwrap().pending_work(at).0
+    }
+
+    #[test]
+    fn pending_work_excludes_originally_long_timers_and_deep_polling_chains() {
+        let mut t = BrowserThread::new().unwrap();
+        let page = t.browser.create_page().unwrap();
+
+        // A timer scheduled with delay_ms > 50 ms must not count even in its final 50 ms.
+        eval(&t, page, "setTimeout(() => {}, 200);");
+        let now = crate::clock::now();
+        assert_eq!(pending_timers(&t, page, now), 0);
+        assert_eq!(
+            pending_timers(&t, page, now + Duration::from_millis(180)),
+            0,
+            "originally-long timer must remain excluded in its final 50 ms"
+        );
+
+        // A recursive timer chain counts up to TIMER_NESTING_LIMIT (5) and is excluded past it.
+        eval(
+            &t,
+            page,
+            "window.levelTicks = 0; function tick() { levelTicks++; if (levelTicks < 7) setTimeout(tick, 10); } setTimeout(tick, 10);",
+        );
+        assert_eq!(pending_timers(&t, page, crate::clock::now()), 1, "level 1 counts");
+
+        // Advance until tick 5 has run and scheduled tick 6 (level 6 > TIMER_NESTING_LIMIT).
+        let r = t.run_until(Some(Instant::now() + Duration::from_secs(2)), |b| {
+            let realm = b.page(page).unwrap().main_frame.main_realm().unwrap().clone();
+            let s = realm.scope().unwrap();
+            s.eval("window.levelTicks >= 5", Some("test.js"), 1).unwrap().to_string().unwrap() == "true"
+        });
+        assert_eq!(r, pyro_runtime::RunOutcome::Done);
+        assert_eq!(
+            pending_timers(&t, page, crate::clock::now()),
+            0,
+            "timer chain past TIMER_NESTING_LIMIT must not count as pending settle work"
+        );
+    }
 }

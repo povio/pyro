@@ -568,7 +568,7 @@ impl DocumentMutator<'_> {
         if node_is_in_document {
             self.doc.snapshot_node(node_id, &name.local);
 
-            self.restyle_for_attribute_change(node_id, &name.local);
+            self.restyle_for_attribute_change_with_value(node_id, &name.local, Some(value));
             self.restyle_siblings_for_attribute_change(node_id, &name, Some(value));
             let is_ol_or_li_attr = match &*name.local {
                 "start" | "reversed" => self.doc.nodes[node_id]
@@ -918,7 +918,7 @@ impl DocumentMutator<'_> {
         if node_is_in_document {
             self.doc.snapshot_node(node_id, &name.local);
 
-            self.restyle_for_attribute_change(node_id, &name.local);
+            self.restyle_for_attribute_change_with_value(node_id, &name.local, None);
             self.restyle_siblings_for_attribute_change(node_id, &name, None);
             let is_ol_or_li_attr = match &*name.local {
                 "start" | "reversed" => self.doc.nodes[node_id]
@@ -1526,6 +1526,10 @@ impl DocumentMutator<'_> {
     }
 
     fn restyle_for_attribute_change(&mut self, node_id: NodeId, attr: &LocalName) {
+        self.restyle_for_attribute_change_with_value(node_id, attr, None);
+    }
+
+    fn restyle_for_attribute_change_with_value(&mut self, node_id: NodeId, attr: &LocalName, new_value: Option<&str>) {
         // pyro: `exportparts` changes which `::part()` rules match descendants in nested shadow trees.
         if &**attr == "exportparts" {
             let node = &mut self.doc.nodes[node_id];
@@ -1552,13 +1556,29 @@ impl DocumentMutator<'_> {
         // Attributes that box construction or layout read directly. Any other attribute only
         // reaches layout through the cascade, so its damage comes from the computed-style diff.
         // Inline SVG is rendered from its serialized source, so every SVG attribute counts.
-        let is_svg = node
-            .element_data()
-            .is_some_and(|element| element.name.ns == markup5ever::ns!(svg));
+        // Inline SVG is rendered from its serialized source, so SVG attributes must
+        // damage the SVG, but only layout-affecting `<svg>` / `<foreignObject>` attrs
+        // need `ALL_DAMAGE`; descendant geometry/presentation attrs (`d`, `fill`, etc.)
+        // only invalidate the cached `usvg::Tree` (`REPAINT`).
+        let (is_svg_layout_attr, is_svg_paint_attr) = node.element_data().map_or((false, false), |element| {
+            if element.name.ns != markup5ever::ns!(svg) {
+                (false, false)
+            } else if element.name.local == local_name!("svg") {
+                if matches!(&**attr, "width" | "height" | "viewBox" | "preserveAspectRatio") {
+                    (true, false)
+                } else {
+                    (false, !is_style)
+                }
+            } else if element.name.local == local_name!("foreignObject") {
+                (true, false)
+            } else {
+                (false, !is_style)
+            }
+        });
         let is_meter = node
             .element_data()
             .is_some_and(|element| element.name.ns == markup5ever::ns!(html) && element.name.local == local_name!("meter"));
-        let read_by_layout = is_svg
+        let read_by_layout = is_svg_layout_attr
             || (is_meter && matches!(&**attr, "min" | "max" | "low" | "high" | "optimum"))
             || matches!(
                 *attr,
@@ -1607,6 +1627,9 @@ impl DocumentMutator<'_> {
         let restyles_cells = restyles_cells
             || *attr == local_name!("dir")
             || matches!(&**attr, "headingoffset" | "headingreset");
+        let paint_only_edit = is_svg_paint_attr
+            || (*attr == local_name!("value")
+                && is_paint_only_text_input_value_edit(node, new_value.unwrap_or("")));
         if let Some(mut data) = node.try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
             data.hint |= if is_style {
                 RestyleHint::RESTYLE_STYLE_ATTRIBUTE
@@ -1616,11 +1639,13 @@ impl DocumentMutator<'_> {
             if restyles_cells {
                 data.hint |= RestyleHint::RESTYLE_DESCENDANTS;
             }
-            if read_by_layout {
+            if paint_only_edit {
+                data.damage.insert(style::selector_parser::RestyleDamage::REPAINT);
+            } else if read_by_layout {
                 data.damage.insert(ALL_DAMAGE);
             }
         }
-        if read_by_layout {
+        if read_by_layout || paint_only_edit {
             node.mark_damaged();
         }
         let picture_parent = if matches!(
@@ -3169,6 +3194,76 @@ fn is_state_attribute(element: &QualName, name: &QualName, engine: bool) -> bool
 #[inline]
 fn is_lp_state(name: &QualName) -> bool {
     &*name.local == "state" && &*name.ns == crate::PYRO_STATE_NS
+}
+
+/// Returns `true` when updating `<input value="...">` only alters the text
+/// painted inside an already-built text-entry control without affecting box
+/// construction, `:placeholder-shown`, or intrinsic layout sizing.
+fn is_paint_only_text_input_value_edit(node: &Node, new_value: &str) -> bool {
+    if !node.flags.is_in_document() {
+        return false;
+    }
+    let Some(el) = node.element_data() else {
+        return false;
+    };
+    if el.name.ns != markup5ever::ns!(html) || el.name.local != local_name!("input") {
+        return false;
+    }
+    let Some(input_data) = el.text_input_data() else {
+        return false;
+    };
+    let is_text_entry_type = match el.attr(local_name!("type")) {
+        None => true,
+        Some(t) => {
+            let t = t.trim();
+            t.is_empty()
+                || t.eq_ignore_ascii_case("text")
+                || t.eq_ignore_ascii_case("search")
+                || t.eq_ignore_ascii_case("tel")
+                || t.eq_ignore_ascii_case("url")
+                || t.eq_ignore_ascii_case("email")
+                || t.eq_ignore_ascii_case("password")
+                || t.eq_ignore_ascii_case("number")
+        }
+    };
+    if !is_text_entry_type {
+        return false;
+    }
+    if input_data.editor.raw_text().is_empty() != new_value.is_empty() {
+        return false;
+    }
+    let Some(style) = node.primary_styles() else {
+        return false;
+    };
+    if style.get_ui().field_sizing == style::values::computed::FieldSizing::Content {
+        return false;
+    }
+    use style::values::computed::{MaxSize, Size};
+    let pos = style.get_position();
+    let is_intrinsic_size = |s: &Size| {
+        matches!(
+            s,
+            Size::MinContent
+                | Size::MaxContent
+                | Size::FitContent
+                | Size::FitContentFunction(_)
+                | Size::CalcSizeMinContent(_)
+                | Size::CalcSizeMaxContent(_)
+                | Size::CalcSizeFitContent(_)
+        )
+    };
+    let is_intrinsic_max = |s: &MaxSize| {
+        matches!(
+            s,
+            MaxSize::MinContent
+                | MaxSize::MaxContent
+                | MaxSize::FitContent
+                | MaxSize::FitContentFunction(_)
+        )
+    };
+    !is_intrinsic_size(&pos.width)
+        && !is_intrinsic_size(&pos.min_width)
+        && !is_intrinsic_max(&pos.max_width)
 }
 
 /// Set 'checked' state on an input based on given attributevalue

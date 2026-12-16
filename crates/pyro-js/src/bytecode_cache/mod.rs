@@ -72,7 +72,7 @@ pub(crate) mod store {
         pub fn bytecode_len(&self) -> usize {
             0
         }
-        pub fn bytecode_file(&self) -> Option<std::fs::File> {
+        pub fn bytecode_file(&self) -> Option<&std::fs::File> {
             None
         }
         pub fn record(&self) -> &[u8] {
@@ -164,7 +164,7 @@ use store::{Entry, EntryParts, Lookup, SourceText, Store};
 
 /// Sources shorter than this are not cached: opening and checking an entry
 /// costs about what parsing this much does.
-const MIN_SOURCE_LEN: usize = 4096;
+const MIN_SOURCE_LEN: usize = 512;
 /// Overrides [`MIN_SOURCE_LEN`] (bytes), for measuring where it should be.
 const MIN_LEN_ENV: &str = "PYRO_BYTECODE_CACHE_MIN_BYTES";
 /// JavaScriptCore's longest string.
@@ -371,8 +371,11 @@ impl BytecodeCache {
     /// Waits until everything submitted is written, `timeout` at most.
     /// `false` when it was not.
     pub fn flush(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
         let mut queue = self.lock();
+        if !queue.running && queue.jobs.is_empty() {
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
         while queue.running || !queue.jobs.is_empty() {
             let Some(left) = deadline.checked_duration_since(Instant::now()) else { return false };
             queue = self.idle.wait_timeout(queue, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
@@ -637,8 +640,8 @@ unsafe extern "C" fn release_entry(info: *mut std::ffi::c_void) {
 /// mapping.
 pub(crate) struct CachedSource {
     pub(crate) raw: JSCachedSource,
-    /// Open during the call, which maps the bytecode from it.
-    _file: Option<std::fs::File>,
+    /// Keeps the entry (and its bytecode file descriptor) alive during the call.
+    _entry: Option<Arc<Entry>>,
 }
 
 impl CachedSource {
@@ -657,14 +660,14 @@ impl CachedSource {
                 release_info: Arc::into_raw(entry.clone()).cast_mut().cast(),
                 source_hash: entry.source_hash(),
                 #[cfg(unix)]
-                bytecode_file_descriptor: file.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                bytecode_file_descriptor: file.map_or(-1, AsRawFd::as_raw_fd),
                 #[cfg(not(unix))]
                 bytecode_file_descriptor: -1,
                 bytecode_length: if file.is_some() { entry.bytecode_len() } else { 0 },
                 module_record: if record.is_empty() { ptr::null() } else { record.as_ptr() },
                 module_record_length: record.len(),
             },
-            _file: file,
+            _entry: file.map(|_| entry.clone()),
         }
     }
 }

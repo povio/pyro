@@ -2916,6 +2916,35 @@ impl LayoutPassState<'_> {
                                 )
                             }
                             #[cfg(feature = "svg")]
+                            ImageData::InlineSvgPending(dims) => {
+                                let mut width = dims.intrinsic_width();
+                                let mut height = dims.intrinsic_height();
+                                let ratio = if is_root_element {
+                                    if width.is_none()
+                                        && height.is_none()
+                                        && let (Some(w), Some(h)) = (inputs.parent_size.width, inputs.parent_size.height)
+                                    {
+                                        width = Some(w);
+                                        height = Some(h);
+                                        None
+                                    } else {
+                                        if width.is_none() && height.is_none() && dims.viewbox_aspect_ratio().is_none() {
+                                            width = Some(100.0);
+                                            height = Some(100.0);
+                                        }
+                                        Some(dims.aspect_ratio())
+                                    }
+                                } else {
+                                    match (width, height) {
+                                        (Some(width), Some(height)) if width > 0.0 && height > 0.0 => {
+                                            Some(width / height)
+                                        }
+                                        _ => dims.viewbox_aspect_ratio(),
+                                    }
+                                };
+                                (IntrinsicSizes { width, height, ratio }, DEFAULT_OBJECT_SIZE)
+                            }
+                            #[cfg(feature = "svg")]
                             ImageData::Svg(svg) => {
                                 // pyro: an SVG's natural width and height are its root's
                                 // absolute `width` and `height`, and its ratio theirs or else its
@@ -3058,7 +3087,7 @@ impl LayoutPassState<'_> {
                     // density, which the SVG's own intrinsic size does not know. The token is only there
                     // when the SVG states a dimension (the embedder parsed it).
                     #[cfg(feature = "svg")]
-                    let svg_image = matches!(&element_data.special_data, SpecialElementData::Image(d) if matches!(&**d, ImageData::Svg(_)));
+                    let svg_image = matches!(&element_data.special_data, SpecialElementData::Image(d) if matches!(&**d, ImageData::Svg(_) | ImageData::InlineSvgPending(_)));
                     #[cfg(not(feature = "svg"))]
                     let svg_image = false;
                     // The token also carries the default object size's 300 or 150 for the dimension the SVG
@@ -3387,6 +3416,7 @@ impl LayoutPassState<'_> {
             restricted,
             grid_width: None,
             ignore_cell_min_width: false,
+            known_min_width: None,
         };
         table_wrapper.style = table_wrapper.auto_column_widths(&inputs);
         // pyro: a table's content size (a flex item's flex base size) is the width its columns give
@@ -3440,7 +3470,11 @@ impl LayoutPassState<'_> {
         // § 17.5.2: the used width is at least the minimum width; WPT css-tables
         // `table-intrinsic-size-002`): measured without the maximum and its `width`, the table
         // takes that width.
-        if inputs.known_dimensions.width.is_none() {
+        if inputs.known_dimensions.width.is_none()
+            && !table_wrapper
+                .known_min_width
+                .is_some_and(|min| min <= output.size.width + 0.01)
+        {
             let base = table_wrapper.style.clone().unwrap_or_else(|| table_wrapper.ctx.style.clone());
             if !base.max_size.width.is_auto() {
                 let mut unbounded = base.clone();

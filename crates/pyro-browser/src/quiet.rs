@@ -39,8 +39,12 @@ pub struct PageWork {
     pub timers: usize,
     /// Animation frame callbacks waiting for a frame.
     pub frames: usize,
-    /// Frames with queued ResizeObserver gathering or notification.
+    /// Frames with queued ResizeObserver gathering or notification, or a
+    /// pacing wake for an ending resizing animation.
     pub observers: usize,
+    /// Subset of `observers` whose ResizeObserver work is owed now (queued
+    /// callbacks or an owed gather), actionable via [`Browser::update_rendering`].
+    pub owed_observers: usize,
     /// Frames whose next rendering update has scroll steps to run: queued
     /// `scroll` events, or a re-clamp of scroll offsets after a DOM change.
     pub scrolls: usize,
@@ -56,16 +60,19 @@ impl PageWork {
             && self.timers == 0
             && self.frames == 0
             && self.observers == 0
+            && self.owed_observers == 0
             && self.scrolls == 0
             && self.navigations == 0
     }
 
-    /// Quiet but for what the next rendering update owes (scroll steps, a
-    /// ResizeObserver gather or delivery): work that waits for the frame
-    /// interval, so only the clock holds the page
-    /// ([`Browser::update_rendering`]).
+    /// Quiet but for what the next rendering update owes (scroll steps, an
+    /// owed ResizeObserver gather or queued delivery): work that waits for
+    /// the frame interval, so only the clock holds the page
+    /// ([`Browser::update_rendering`]). Pacing-only observer wakes do not
+    /// qualify because `Browser::update_rendering` does not advance them.
     pub fn only_rendering(&self) -> bool {
-        (self.observers > 0 || self.scrolls > 0) && PageWork { observers: 0, scrolls: 0, ..*self }.quiet()
+        (self.owed_observers > 0 || self.scrolls > 0)
+            && PageWork { observers: 0, owed_observers: 0, scrolls: 0, ..*self }.quiet()
     }
 }
 
@@ -183,6 +190,7 @@ impl Browser {
             let frame = &doc.main_frame;
             if let Some(page) = &frame.page_dom {
                 work.observers += usize::from(page.pending_resize_observer_work());
+                work.owed_observers += usize::from(page.owed_resize_observer_work());
                 work.scrolls += usize::from(page.pending_scroll_work());
             }
             if doc.pending_loader.is_some() || doc.nav.leaving_document() || !frame.dom_content_loaded {
@@ -200,5 +208,27 @@ impl Browser {
             }
         }
         Some(work)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PageWork;
+
+    #[test]
+    fn only_rendering_distinguishes_owed_from_pacing_observers() {
+        let pacing_only = PageWork { observers: 1, owed_observers: 0, ..Default::default() };
+        assert!(!pacing_only.quiet());
+        assert!(!pacing_only.only_rendering(), "pacing-only observers are not actionable via update_rendering");
+
+        let owed = PageWork { observers: 1, owed_observers: 1, ..Default::default() };
+        assert!(!owed.quiet());
+        assert!(owed.only_rendering());
+
+        let scroll_with_pacing = PageWork { observers: 1, owed_observers: 0, scrolls: 1, ..Default::default() };
+        assert!(scroll_with_pacing.only_rendering());
+
+        let with_task = PageWork { observers: 1, owed_observers: 1, tasks: 1, ..Default::default() };
+        assert!(!with_task.only_rendering());
     }
 }

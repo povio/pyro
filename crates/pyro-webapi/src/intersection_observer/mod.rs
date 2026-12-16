@@ -361,7 +361,21 @@ pub fn after_task(page: &PageDom) {
     if page.is_disposed() {
         return;
     }
-    let has_observers = page.intersections.observers.borrow().iter().filter_map(Weak::upgrade).any(|o| o.live.get());
+    let (has_observers, tracks_visibility) = {
+        let observers = page.intersections.observers.borrow();
+        let mut has = false;
+        let mut tracks = false;
+        for o in observers.iter().filter_map(Weak::upgrade) {
+            if o.live.get() {
+                has = true;
+                if o.options.track_visibility {
+                    tracks = true;
+                    break;
+                }
+            }
+        }
+        (has, tracks)
+    };
     if !has_observers {
         page.intersections.observers.borrow_mut().retain(|o| o.strong_count() > 0);
         return;
@@ -372,7 +386,11 @@ pub fn after_task(page: &PageDom) {
     // frame, or this document shown in one: the implicit root is the
     // top-level viewport) is measured after every task.
     owner.update_animations_pre_raf();
-    let animating = page.moving_animation_frame_interval().is_some();
+    let animating = if tracks_visibility {
+        page.moving_animation_frame_interval().is_some()
+    } else {
+        page.geometry_animation_frame_interval().is_some()
+    };
     let across = !matches!(page.container(), crate::page::FrameContainer::Top)
         || page.intersections.observers.borrow().iter().filter_map(Weak::upgrade).any(|o| {
             o.targets.borrow().iter().flatten().any(|t| !std::ptr::eq(t.node.page.as_ptr(), page))

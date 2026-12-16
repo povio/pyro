@@ -30,12 +30,20 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { isWorkerVariant, readBaselineAt } from './lib.mjs';
 
-export const KINDS = ['testharness', 'reftest', 'crashtest'];
+export const KINDS = ['testharness', 'reftest', 'crashtest', 'print-reftest', 'aamtest', 'wdspec', 'test262'];
 // The pages' kinds: a testharness page that runs in a worker (lib.mjs isWorkerVariant; the whole suite runs them with
 // --worker-globals) counts as `testharness-workers`, a line of its own, so the window pages' numbers (and their
 // denominator) stay comparable with runs and censuses without worker variants. The data keeps them under testharness.
 const viewKind = (kind, url) => (kind === 'testharness' && isWorkerVariant(url) ? 'testharness-workers' : kind);
-const BASELINE_FILES = { testharness: 'baseline.json', reftest: 'reftest-baseline.json', crashtest: 'crashtest-baseline.json' };
+const BASELINE_FILES = {
+  testharness: 'baseline.json',
+  reftest: 'reftest-baseline.json',
+  crashtest: 'crashtest-baseline.json',
+  'print-reftest': 'print-reftest-baseline.json',
+  aamtest: 'aamtest-baseline.json',
+  wdspec: 'wdspec-baseline.json',
+  test262: 'test262-baseline.json',
+};
 const WPTFYI = 'https://wpt.fyi/api';
 
 // ---------- files ----------
@@ -83,7 +91,10 @@ async function fetchJson(url) {
 
 export async function ensureManifest(data, rev) {
   const file = path.join(data, 'manifest', `${rev}.json.gz`);
-  if (fs.existsSync(file)) return readMaybeGz(file);
+  if (fs.existsSync(file)) {
+    const cached = readMaybeGz(file);
+    if (KINDS.every((k) => Object.hasOwn(cached.kinds ?? {}, k))) return cached;
+  }
   const m = await fetchJson(`${WPTFYI}/manifest?sha=${rev}`);
   const u = { revision: rev, kinds: manifestUrls(m) };
   writeGz(file, u);
@@ -96,7 +107,7 @@ export async function ensureManifest(data, rev) {
 export function pageOf(kind, e) {
   const passed = e.pass ? e.pass.length : e.n - e.fail.length;
   const row = [e.status, passed, e.n];
-  if (kind === 'testharness' && e.fail?.length) row.push(e.fail);
+  if ((kind === 'testharness' || kind === 'wdspec' || kind === 'aamtest') && e.fail?.length) row.push(e.fail);
   return row;
 }
 
@@ -287,7 +298,7 @@ export async function chromeResults(data, rev, runId) {
     const s = summary['/' + url];
     if (s) tests[url] = [s.c[0], s.c[1], s.s];
   }
-  const out = { revision: rev, run: { id: run.id, version: run.browser_version, revision: run.full_revision_hash }, tests };
+  const out = { revision: rev, kinds: KINDS, run: { id: run.id, version: run.browser_version, revision: run.full_revision_hash }, tests };
   writeGz(path.join(data, 'chrome', `${rev}.json.gz`), out);
   return out;
 }
@@ -474,8 +485,10 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import
     }
     await writeRun(data, run, { ...(opt('--subject') ? { subject: opt('--subject') } : {}), ...mark });
     console.log(`runs/${run.sha}.json.gz: ${KINDS.map((k) => `${k} ${Object.keys(run.kinds[k] ?? {}).length}`).join(', ')}`);
-    // A new WPT revision: Chrome's results for it. A failure leaves the run without a Chrome column, not unpublished.
-    if (argv.includes('--chrome') && run.wpt && !fs.existsSync(path.join(data, 'chrome', `${run.wpt}.json.gz`))) {
+    // A new WPT revision or expanded kind list: Chrome's results for it. A failure leaves the run without a Chrome column, not unpublished.
+    const chromeFile = run.wpt && path.join(data, 'chrome', `${run.wpt}.json.gz`);
+    const chromeFresh = chromeFile && fs.existsSync(chromeFile) && KINDS.every((k) => readMaybeGz(chromeFile).kinds?.includes(k));
+    if (argv.includes('--chrome') && run.wpt && !chromeFresh) {
       try {
         const c = await chromeResults(data, run.wpt);
         console.log(`chrome/${c.revision}.json.gz: Chrome ${c.run.version} at WPT ${c.run.revision.slice(0, 10)}, ${Object.keys(c.tests).length} pages`);

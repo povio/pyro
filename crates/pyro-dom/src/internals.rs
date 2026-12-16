@@ -79,8 +79,18 @@ impl Dom {
         Ok(())
     }
 
+    /// Whether any element in this DOM has `ElementInternals` attached.
+    #[inline]
+    pub fn has_internals(&self) -> bool {
+        !self.internals.is_empty()
+    }
+
     /// The default ARIA value `ElementInternals` set for the content attribute `name`.
+    #[inline]
     pub fn default_aria(&self, el: NodeId, name: &str) -> Option<&str> {
+        if self.internals.is_empty() {
+            return None;
+        }
         let i = self.check(el).ok()?;
         self.internals.map.get(&i)?.aria.iter().find(|(k, _)| &**k == name).map(|(_, v)| &**v)
     }

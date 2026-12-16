@@ -1786,6 +1786,8 @@ pub enum ImageData {
     Raster(RasterImageData),
     #[cfg(feature = "svg")]
     Svg(SvgImageData),
+    #[cfg(feature = "svg")]
+    InlineSvgPending(super::svg::SvgIntrinsicDimensions),
     None,
 }
 
@@ -1854,6 +1856,8 @@ impl std::fmt::Debug for SpecialElementData {
                 ImageData::Raster(_) => f.write_str("NodeSpecificData::Image(Raster)"),
                 #[cfg(feature = "svg")]
                 ImageData::Svg(_) => f.write_str("NodeSpecificData::Image(Svg)"),
+                #[cfg(feature = "svg")]
+                ImageData::InlineSvgPending(_) => f.write_str("NodeSpecificData::Image(InlineSvgPending)"),
                 ImageData::None => f.write_str("NodeSpecificData::Image(None)"),
             },
             SpecialElementData::Canvas(_) => f.write_str("NodeSpecificData::Canvas"),

@@ -51,6 +51,10 @@ const SUITES = {
   testharness: { title: 'WPT coverage gate', baseline: 'baseline.json', flaky: 'flaky.json', artifact: 'wpt-baseline', regression: 'WPT regression' },
   reftest: { title: 'WPT reftest gate', baseline: 'reftest-baseline.json', flaky: 'reftest-flaky.json', artifact: 'wpt-reftest-baseline', regression: 'WPT reftest regression' },
   crashtest: { title: 'WPT crashtest gate', baseline: 'crashtest-baseline.json', flaky: 'crashtest-flaky.json', artifact: 'wpt-crashtest-baseline', regression: 'WPT crashtest regression' },
+  'print-reftest': { title: 'WPT print-reftest gate', baseline: 'print-reftest-baseline.json', flaky: 'print-reftest-flaky.json', artifact: 'wpt-print-reftest-baseline', regression: 'WPT print-reftest regression' },
+  aamtest: { title: 'WPT aamtest gate', baseline: 'aamtest-baseline.json', flaky: 'aamtest-flaky.json', artifact: 'wpt-aamtest-baseline', regression: 'WPT aamtest regression' },
+  wdspec: { title: 'WPT wdspec gate', baseline: 'wdspec-baseline.json', flaky: 'wdspec-flaky.json', artifact: 'wpt-wdspec-baseline', regression: 'WPT wdspec regression' },
+  test262: { title: 'WPT test262 gate', baseline: 'test262-baseline.json', flaky: 'test262-flaky.json', artifact: 'wpt-test262-baseline', regression: 'WPT test262 regression' },
 };
 if (!Object.hasOwn(SUITES, KIND)) { console.error(`gate.mjs: --kind ${KIND}: expected ${Object.keys(SUITES).join(', ')}`); process.exit(2); }
 // --artifact NAME: the CI artifact the messages name (the Linux testharness gate uploads wpt-linux-baseline).
@@ -58,8 +62,8 @@ const SUITE = { ...SUITES[KIND], ...(opt('--artifact') ? { artifact: opt('--arti
 const BASELINE_FILE = path.resolve(opt('--baseline', path.join(HERE, SUITE.baseline)));
 const FLAKY_FILE = path.resolve(opt('--flaky', path.join(HERE, SUITE.flaky)));
 const B = path.basename(BASELINE_FILE), F = path.basename(FLAKY_FILE);
-// A reftest's or a crashtest's coverage is its pass: whether a failing one completes is not checked (lib.mjs judge()).
-const JUDGE = KIND === 'testharness' ? undefined : { completion: false };
+// A reftest's, crashtest's, print-reftest's or test262's coverage is its pass: whether a failing one completes is not checked (lib.mjs judge()).
+const JUDGE = ['testharness', 'aamtest', 'wdspec'].includes(KIND) ? undefined : { completion: false };
 const WPT_REPO = 'https://github.com/web-platform-tests/wpt';
 const LABEL = 'wpt-accept-loss';
 // Reruns: each page whose first result differs runs at least RERUNS more times, more when few pages differ, so the
@@ -345,7 +349,7 @@ function update(files) {
     if (!L.full || L.restricted) throw new Error('a new baseline needs full runs over every page (gate.mjs run --full, no --dirs/--match)');
     if (!L.revision) throw new Error('a new baseline needs the WPT checkout\'s git revision');
     const once = [...L.pages.values()].filter((p) => !p.again.length).length;
-    if (once) throw new Error(`a new baseline needs every page run twice (gate.mjs run does that when there is no baseline, unless --no-rerun); ${once} page(s) ran once`);
+    if (once && !(flag('--replace') && pageFilter())) throw new Error(`a new baseline needs every page run twice (gate.mjs run does that when there is no baseline, unless --no-rerun); ${once} page(s) ran once`);
     baseline = { wpt: { repo: WPT_REPO, revision: L.revision }, dirs: L.runs[0].dirs, tests: {} };
   }
   const replace = flag('--replace');
