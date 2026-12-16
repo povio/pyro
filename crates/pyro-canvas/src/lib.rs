@@ -868,7 +868,8 @@ impl Surface {
             state: OwnedDrawState::from_ref(state),
         });
         let rule = if evenodd { Fill::EvenOdd } else { Fill::NonZero };
-        self.draw(paint, state, Affine::IDENTITY, &mut |ctx, _| {
+        let bounds = Some(path.bounding_box());
+        self.draw(paint, state, Affine::IDENTITY, bounds, &mut |ctx, _| {
             ctx.set_fill_rule(rule);
             ctx.fill_path(&path);
         });
@@ -948,7 +949,11 @@ impl Surface {
         } else {
             None
         };
-        self.draw(paint, state, t, &mut |ctx, _| {
+        let bounds = union
+            .as_ref()
+            .or(curved_fill.as_ref())
+            .map(|p| t.transform_rect_bbox(p.bounding_box()));
+        self.draw(paint, state, t, bounds, &mut |ctx, _| {
             if let Some(union) = &union {
                 ctx.set_fill_rule(Fill::NonZero);
                 ctx.fill_path(union);
@@ -987,7 +992,8 @@ impl Surface {
         // The destination as a device path, guarded like any other.
         let raw_path = t * dst.to_path(0.1);
         let path = guard_path(&raw_path, self.width, self.height);
-        self.draw(&paint, state, Affine::IDENTITY, &mut |ctx, _| ctx.fill_path(&path));
+        let bounds = Some(path.bounding_box());
+        self.draw(&paint, state, Affine::IDENTITY, bounds, &mut |ctx, _| ctx.fill_path(&path));
     }
 
     /// `drawImage` of a `width` by `height` source without a bitmap (a canvas
@@ -1013,7 +1019,8 @@ impl Surface {
         let raw_path = t * dst.to_path(0.1);
         let path = guard_path(&raw_path, self.width, self.height);
         let paint = Paint::Color(Color::from_rgba8(0, 0, 0, 0));
-        self.draw(&paint, state, Affine::IDENTITY, &mut |ctx, _| ctx.fill_path(&path));
+        let bounds = Some(path.bounding_box());
+        self.draw(&paint, state, Affine::IDENTITY, bounds, &mut |ctx, _| ctx.fill_path(&path));
     }
 
     /// Draws a laid out text at `origin` (user space: the alphabetic baseline
@@ -1041,7 +1048,8 @@ impl Surface {
         if device_size.is_nan() || device_size > 1e5 || !(e.abs() <= far && f.abs() <= far) {
             return;
         }
-        self.draw(paint, state, g, &mut |ctx, resources| {
+        let bounds = if stroke.is_none() { layout.ink.map(|r| g.transform_rect_bbox(r)) } else { None };
+        self.draw(paint, state, g, bounds, &mut |ctx, resources| {
             if let Some(stroke) = stroke {
                 ctx.set_stroke(stroke.clone());
             }
@@ -1213,6 +1221,7 @@ impl Surface {
         paint: &Paint,
         state: &DrawState<'_>,
         geometry: Affine,
+        bounds: Option<Rect>,
         draw: &mut dyn FnMut(&mut RenderContext, &mut Resources),
     ) {
         if !state.alpha.is_finite() || state.alpha <= 0.0 && state.composite == Composite::SourceOver {
@@ -1278,33 +1287,53 @@ impl Surface {
             self.scratch_pixmap = Some(source);
             return;
         };
+        let uw = usize::from(w);
+        let uh = usize::from(h);
+        let dirty_bounds = if filter.is_some() { (0, 0, uw, uh) } else { device_bounds_in(bounds, uw, uh) };
         if let Some(shadow) = shadow {
             let shadow = match shadow_source {
-                Some((ref s, pad)) => composite::shadow_cropped(
-                    s.data_as_u8_slice(),
-                    usize::from(s.width()),
-                    usize::from(s.height()),
-                    pad,
-                    usize::from(w),
-                    usize::from(h),
-                    &shadow,
-                ),
-                None => composite::shadow(src_ref.data_as_u8_slice(), usize::from(w), usize::from(h), &shadow),
+                Some((ref s, pad)) => {
+                    let (sw, sh) = (usize::from(s.width()), usize::from(s.height()));
+                    let scan = bounds.map_or((0, 0, sw, sh), |r| {
+                        let shifted = Rect::new(
+                            r.x0 + shadow.offset.x + pad as f64,
+                            r.y0 + shadow.offset.y + pad as f64,
+                            r.x1 + shadow.offset.x + pad as f64,
+                            r.y1 + shadow.offset.y + pad as f64,
+                        );
+                        device_bounds_in(Some(shifted), sw, sh)
+                    });
+                    composite::shadow_cropped_in(
+                        s.data_as_u8_slice(),
+                        sw,
+                        sh,
+                        pad,
+                        uw,
+                        uh,
+                        scan,
+                        &shadow,
+                    )
+                }
+                None => composite::shadow(src_ref.data_as_u8_slice(), uw, uh, &shadow),
             };
-            composite::apply_with_shadow(
+            composite::apply_with_shadow_in(
                 pixmap.data_as_u8_slice_mut(),
                 &shadow,
                 src_ref.data_as_u8_slice(),
-                usize::from(w),
-                usize::from(h),
+                uw,
+                uh,
+                dirty_bounds,
                 composite_alpha,
                 op,
                 mask.as_deref().map(Vec::as_slice),
             );
         } else {
-            composite::apply(
+            composite::apply_in(
                 pixmap.data_as_u8_slice_mut(),
                 src_ref.data_as_u8_slice(),
+                uw,
+                uh,
+                dirty_bounds,
                 composite_alpha,
                 op,
                 mask.as_deref().map(Vec::as_slice),
@@ -1346,6 +1375,18 @@ impl Surface {
         self.cached_clip = Some((clip.to_vec(), mask.clone()));
         Some(mask)
     }
+}
+
+fn device_bounds_in(bounds: Option<Rect>, w: usize, h: usize) -> (usize, usize, usize, usize) {
+    let Some(r) = bounds else { return (0, 0, w, h) };
+    if !(r.x0.is_finite() && r.y0.is_finite() && r.x1.is_finite() && r.y1.is_finite()) {
+        return (0, 0, w, h);
+    }
+    let x0 = (r.x0.floor() - 2.0).clamp(0.0, w as f64) as usize;
+    let y0 = (r.y0.floor() - 2.0).clamp(0.0, h as f64) as usize;
+    let x1 = (r.x1.ceil() + 2.0).clamp(0.0, w as f64) as usize;
+    let y1 = (r.y1.ceil() + 2.0).clamp(0.0, h as f64) as usize;
+    (x0, y0, x1, y1)
 }
 
 fn take_scratch_ctx(slot: &mut Option<Box<Batch>>, w: u16, h: u16) -> Box<Batch> {

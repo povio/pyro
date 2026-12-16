@@ -50,10 +50,120 @@ pub(crate) fn apply_with_shadow(
     op: Composite,
     mask: Option<&[u8]>,
 ) {
+    apply_with_shadow_in(dst, shadow, src, width, height, (0, 0, width, height), alpha, op, mask);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_with_shadow_in(
+    dst: &mut [u8],
+    shadow: &ShadowSubrect,
+    src: &[u8],
+    width: usize,
+    height: usize,
+    bounds: (usize, usize, usize, usize),
+    alpha: f32,
+    op: Composite,
+    mask: Option<&[u8]>,
+) {
     let skip_transparent = bounded(op);
+    let (x0, y0, x1, y1) = if skip_transparent {
+        let mut bx0 = bounds.0.min(width);
+        let mut by0 = bounds.1.min(height);
+        let mut bx1 = bounds.2.min(width);
+        let mut by1 = bounds.3.min(height);
+        if shadow.w > 0 && shadow.h > 0 {
+            bx0 = bx0.min(shadow.x0);
+            by0 = by0.min(shadow.y0);
+            bx1 = bx1.max((shadow.x0 + shadow.w).min(width));
+            by1 = by1.max((shadow.y0 + shadow.h).min(height));
+        }
+        (bx0, by0, bx1, by1)
+    } else {
+        (0, 0, width, height)
+    };
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
     let sh_x1 = shadow.x0 + shadow.w;
     let sh_y1 = shadow.y0 + shadow.h;
-    for y in 0..height {
+    if is_porter_duff(op) {
+        let alpha_full = (alpha - 1.0).abs() < 1e-6;
+        let alpha_u32 = (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        for y in y0..y1 {
+            let row_off = y * width;
+            let d_row = &mut dst[row_off * 4..(row_off + width) * 4];
+            let s_row = &src[row_off * 4..(row_off + width) * 4];
+            let m_row = mask.map(|m| &m[row_off..row_off + width]);
+            let sh_row = if y >= shadow.y0 && y < sh_y1 && shadow.w > 0 {
+                let sy = y - shadow.y0;
+                Some(&shadow.pixels[sy * shadow.w * 4..(sy + 1) * shadow.w * 4])
+            } else {
+                None
+            };
+            for x in x0..x1 {
+                let m = m_row.map_or(255, |m| m[x]);
+                if m == 0 {
+                    continue;
+                }
+                let s = &s_row[x * 4..x * 4 + 4];
+                let sh = if let Some(sr) = sh_row {
+                    if x >= shadow.x0 && x < sh_x1 {
+                        let sx = x - shadow.x0;
+                        &sr[sx * 4..sx * 4 + 4]
+                    } else {
+                        &[0, 0, 0, 0][..]
+                    }
+                } else {
+                    &[0, 0, 0, 0][..]
+                };
+                let do_sh = !skip_transparent || sh[3] != 0;
+                let do_src = !skip_transparent || s[3] != 0;
+                if !do_sh && !do_src {
+                    continue;
+                }
+                let d = &mut d_row[x * 4..x * 4 + 4];
+                let orig = [d[0], d[1], d[2], d[3]];
+                let mut dv = orig;
+                if do_sh {
+                    let sh_p = if alpha_full {
+                        [sh[0], sh[1], sh[2], sh[3]]
+                    } else {
+                        [
+                            div255(u32::from(sh[0]) * alpha_u32),
+                            div255(u32::from(sh[1]) * alpha_u32),
+                            div255(u32::from(sh[2]) * alpha_u32),
+                            div255(u32::from(sh[3]) * alpha_u32),
+                        ]
+                    };
+                    dv = pixel_u8(sh_p, dv, op);
+                }
+                if do_src {
+                    let s_p = if alpha_full {
+                        [s[0], s[1], s[2], s[3]]
+                    } else {
+                        [
+                            div255(u32::from(s[0]) * alpha_u32),
+                            div255(u32::from(s[1]) * alpha_u32),
+                            div255(u32::from(s[2]) * alpha_u32),
+                            div255(u32::from(s[3]) * alpha_u32),
+                        ]
+                    };
+                    dv = pixel_u8(s_p, dv, op);
+                }
+                if m == 255 {
+                    d.copy_from_slice(&dv);
+                } else {
+                    let mu = u32::from(m);
+                    let inv = 255 - mu;
+                    for k in 0..4 {
+                        d[k] = div255(u32::from(dv[k]) * mu + u32::from(orig[k]) * inv);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    for y in y0..y1 {
         let row_off = y * width;
         let d_row = &mut dst[row_off * 4..(row_off + width) * 4];
         let s_row = &src[row_off * 4..(row_off + width) * 4];
@@ -64,7 +174,7 @@ pub(crate) fn apply_with_shadow(
         } else {
             None
         };
-        for x in 0..width {
+        for x in x0..x1 {
             let m = m_row.map_or(255, |m| m[x]);
             if m == 0 {
                 continue;
@@ -185,44 +295,90 @@ fn pixel_u8(s: [u8; 4], d: [u8; 4], op: Composite) -> [u8; 4] {
 /// Composites `src` onto `dst` (same size, premultiplied) with `alpha`, `op`
 /// and the clip `mask` (coverage per pixel).
 pub(crate) fn apply(dst: &mut [u8], src: &[u8], alpha: f32, op: Composite, mask: Option<&[u8]>) {
+    let width = dst.len() / 4;
+    apply_in(dst, src, width, 1, (0, 0, width, 1), alpha, op, mask);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_in(
+    dst: &mut [u8],
+    src: &[u8],
+    width: usize,
+    height: usize,
+    bounds: (usize, usize, usize, usize),
+    alpha: f32,
+    op: Composite,
+    mask: Option<&[u8]>,
+) {
     let skip_transparent = bounded(op);
-    if (alpha - 1.0).abs() < 1e-6 && is_porter_duff(op) {
-        for (i, (d, s)) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)).enumerate() {
-            let m = mask.map_or(255, |m| m[i]);
-            if m == 0 || (skip_transparent && s[3] == 0) {
-                continue;
-            }
-            let sp = [s[0], s[1], s[2], s[3]];
-            let dp = [d[0], d[1], d[2], d[3]];
-            let out = pixel_u8(sp, dp, op);
-            if m == 255 {
-                d.copy_from_slice(&out);
-            } else {
-                let mu = u32::from(m);
-                let inv = 255 - mu;
-                for k in 0..4 {
-                    d[k] = div255(u32::from(out[k]) * mu + u32::from(dp[k]) * inv);
+    let (x0, y0, x1, y1) = if skip_transparent {
+        (bounds.0.min(width), bounds.1.min(height), bounds.2.min(width), bounds.3.min(height))
+    } else {
+        (0, 0, width, height)
+    };
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    if is_porter_duff(op) {
+        let alpha_full = (alpha - 1.0).abs() < 1e-6;
+        let alpha_u32 = (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        for y in y0..y1 {
+            let row_off = y * width;
+            let d_row = &mut dst[(row_off + x0) * 4..(row_off + x1) * 4];
+            let s_row = &src[(row_off + x0) * 4..(row_off + x1) * 4];
+            let m_row = mask.map(|m| &m[row_off + x0..row_off + x1]);
+            for (i, (d, s)) in d_row.chunks_exact_mut(4).zip(s_row.chunks_exact(4)).enumerate() {
+                let m = m_row.map_or(255, |m| m[i]);
+                if m == 0 || (skip_transparent && s[3] == 0) {
+                    continue;
+                }
+                let sp = if alpha_full {
+                    [s[0], s[1], s[2], s[3]]
+                } else {
+                    [
+                        div255(u32::from(s[0]) * alpha_u32),
+                        div255(u32::from(s[1]) * alpha_u32),
+                        div255(u32::from(s[2]) * alpha_u32),
+                        div255(u32::from(s[3]) * alpha_u32),
+                    ]
+                };
+                let dp = [d[0], d[1], d[2], d[3]];
+                let out = pixel_u8(sp, dp, op);
+                if m == 255 {
+                    d.copy_from_slice(&out);
+                } else {
+                    let mu = u32::from(m);
+                    let inv = 255 - mu;
+                    for k in 0..4 {
+                        d[k] = div255(u32::from(out[k]) * mu + u32::from(dp[k]) * inv);
+                    }
                 }
             }
         }
         return;
     }
-    for (i, (d, s)) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)).enumerate() {
-        let m = mask.map_or(255, |m| m[i]);
-        if m == 0 || skip_transparent && s[3] == 0 {
-            continue;
-        }
-        let s = [unit(s[0]) * alpha, unit(s[1]) * alpha, unit(s[2]) * alpha, unit(s[3]) * alpha];
-        let dv = [unit(d[0]), unit(d[1]), unit(d[2]), unit(d[3])];
-        let out = pixel(s, dv, op);
-        if m == 255 {
-            for k in 0..4 {
-                d[k] = byte(out[k]);
+    for y in y0..y1 {
+        let row_off = y * width;
+        let d_row = &mut dst[(row_off + x0) * 4..(row_off + x1) * 4];
+        let s_row = &src[(row_off + x0) * 4..(row_off + x1) * 4];
+        let m_row = mask.map(|m| &m[row_off + x0..row_off + x1]);
+        for (i, (d, s)) in d_row.chunks_exact_mut(4).zip(s_row.chunks_exact(4)).enumerate() {
+            let m = m_row.map_or(255, |m| m[i]);
+            if m == 0 || (skip_transparent && s[3] == 0) {
+                continue;
             }
-        } else {
-            let m = unit(m);
-            for k in 0..4 {
-                d[k] = byte(dv[k] + (out[k] - dv[k]) * m);
+            let s = [unit(s[0]) * alpha, unit(s[1]) * alpha, unit(s[2]) * alpha, unit(s[3]) * alpha];
+            let dv = [unit(d[0]), unit(d[1]), unit(d[2]), unit(d[3])];
+            let out = pixel(s, dv, op);
+            if m == 255 {
+                for k in 0..4 {
+                    d[k] = byte(out[k]);
+                }
+            } else {
+                let m = unit(m);
+                for k in 0..4 {
+                    d[k] = byte(dv[k] + (out[k] - dv[k]) * m);
+                }
             }
         }
     }
@@ -464,15 +620,33 @@ pub(crate) fn shadow(src: &[u8], w: usize, h: usize, shadow: &Shadow) -> ShadowS
 /// `pad` pixels larger than the `w` by `h` bitmap on each side: blurred
 /// whole, then cut to the bitmap.
 pub(crate) fn shadow_cropped(src: &[u8], sw: usize, sh: usize, pad: usize, w: usize, h: usize, shadow: &Shadow) -> ShadowSubrect {
+    shadow_cropped_in(src, sw, sh, pad, w, h, (0, 0, sw, sh), shadow)
+}
+
+pub(crate) fn shadow_cropped_in(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    pad: usize,
+    w: usize,
+    h: usize,
+    scan: (usize, usize, usize, usize),
+    shadow: &Shadow,
+) -> ShadowSubrect {
     let sigma = shadow.blur / 2.0;
+    let sx0 = scan.0.min(sw);
+    let sy0 = scan.1.min(sh);
+    let sx1 = scan.2.min(sw);
+    let sy1 = scan.3.min(sh);
     let mut min_x = sw;
     let mut min_y = sh;
     let mut max_x = 0usize;
     let mut max_y = 0usize;
-    for y in 0..sh {
-        let row = &src[y * sw * 4..(y + 1) * sw * 4];
-        for (x, p) in row.chunks_exact(4).enumerate() {
+    for y in sy0..sy1 {
+        let row = &src[(y * sw + sx0) * 4..(y * sw + sx1) * 4];
+        for (dx, p) in row.chunks_exact(4).enumerate() {
             if p[3] != 0 {
+                let x = sx0 + dx;
                 min_x = min_x.min(x);
                 max_x = max_x.max(x + 1);
                 min_y = min_y.min(y);
@@ -580,7 +754,22 @@ fn gaussian_1d(data: &mut [f32], w: usize, h: usize, kernel: &[f32], radius: usi
                 }
                 dst[i] = acc;
             }
-            for i in interior_start..interior_end {
+            // Process 8 output pixels simultaneously so LLVM can auto-vectorize while
+            // preserving exact left-to-right kernel summation order per pixel.
+            let mut i = interior_start;
+            while i + 8 <= interior_end {
+                let mut acc = [0.0f32; 8];
+                let base_idx = i - radius;
+                for (k_idx, &kw) in kernel.iter().enumerate() {
+                    let s = &line[base_idx + k_idx..base_idx + k_idx + 8];
+                    for lane in 0..8 {
+                        acc[lane] += s[lane] * kw;
+                    }
+                }
+                dst[i..i + 8].copy_from_slice(&acc);
+                i += 8;
+            }
+            for i in i..interior_end {
                 let win = &line[i - radius..=i + radius];
                 let mut acc = 0.0f32;
                 for (v, k) in win.iter().zip(kernel.iter()) {
@@ -600,19 +789,35 @@ fn gaussian_1d(data: &mut [f32], w: usize, h: usize, kernel: &[f32], radius: usi
             }
         }
     } else {
-        // Transpose to (h x w), run contiguous horizontal convolution, transpose back.
-        let mut trans = vec![0f32; w * h];
-        for y in 0..h {
-            let row = &data[y * w..(y + 1) * w];
-            for x in 0..w {
-                trans[x * h + y] = row[x];
-            }
+        // Vertical pass directly along contiguous rows using a rolling ring buffer of
+        // `kernel.len().min(h)` rows: avoids full-matrix transposes and enables SIMD.
+        let klen = kernel.len();
+        let ring_rows = klen.min(h);
+        let mut ring = vec![0f32; ring_rows * w];
+        for sy in 0..radius.min(h) {
+            let slot = (sy % ring_rows) * w;
+            ring[slot..slot + w].copy_from_slice(&data[sy * w..(sy + 1) * w]);
         }
-        gaussian_1d(&mut trans, h, w, kernel, radius, true);
+        let r_i = radius as isize;
+        let h_i = h as isize;
         for y in 0..h {
-            let row = &mut data[y * w..(y + 1) * w];
-            for x in 0..w {
-                row[x] = trans[x * h + y];
+            if y + radius < h {
+                let sy = y + radius;
+                let slot = (sy % ring_rows) * w;
+                ring[slot..slot + w].copy_from_slice(&data[sy * w..(sy + 1) * w]);
+            }
+            let dst = &mut data[y * w..(y + 1) * w];
+            dst.fill(0.0);
+            let y_i = y as isize;
+            let lo = (y_i - r_i).max(0) as usize;
+            let hi = (y_i + r_i).min(h_i - 1) as usize;
+            for sy in lo..=hi {
+                let kw = kernel[(sy as isize - y_i + r_i) as usize];
+                let slot = (sy % ring_rows) * w;
+                let src = &ring[slot..slot + w];
+                for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                    *d += s * kw;
+                }
             }
         }
     }

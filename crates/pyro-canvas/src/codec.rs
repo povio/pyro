@@ -299,27 +299,27 @@ pub fn decode_wide_gamut_bitmap(
 ) -> Option<WideGamutBitmap> {
     match png_cicp(bytes) {
         Some([1, 8, 0, 1]) => {
-            return decode_raw_png_bitmap(bytes, page).map(|pixmap| WideGamutBitmap {
+            return decode_raw_png_u8_and_float(bytes, page).map(|(pixmap, float_pixels)| WideGamutBitmap {
                 pixmap,
                 space: DecodedColorSpace::SrgbLinear,
                 display_p3: None,
-                float_pixels: decode_raw_png_float(bytes),
+                float_pixels,
             });
         }
         Some([12, 13, 0, 1]) => {
-            return decode_raw_png_bitmap(bytes, page).map(|pixmap| WideGamutBitmap {
+            return decode_raw_png_u8_and_float(bytes, page).map(|(pixmap, float_pixels)| WideGamutBitmap {
                 pixmap,
                 space: DecodedColorSpace::DisplayP3,
                 display_p3: None,
-                float_pixels: decode_raw_png_float(bytes),
+                float_pixels,
             });
         }
         Some([12, 8, 0, 1]) => {
-            return decode_raw_png_bitmap(bytes, page).map(|pixmap| WideGamutBitmap {
+            return decode_raw_png_u8_and_float(bytes, page).map(|(pixmap, float_pixels)| WideGamutBitmap {
                 pixmap,
                 space: DecodedColorSpace::DisplayP3Linear,
                 display_p3: None,
-                float_pixels: decode_raw_png_float(bytes),
+                float_pixels,
             });
         }
         Some([primaries @ (1 | 12), 16, 0, 1]) => {
@@ -328,29 +328,31 @@ pub fn decode_wide_gamut_bitmap(
             } else {
                 DecodedColorSpace::SrgbLinear
             };
-            let float_pixels = decode_raw_png_float(bytes).map(|mut fp| {
-                const M1: f64 = 2610.0 / 16384.0;
-                const M2: f64 = 2523.0 / 4096.0 * 128.0;
-                const C1: f64 = 3424.0 / 4096.0;
-                const C2: f64 = 2413.0 / 4096.0 * 32.0;
-                const C3: f64 = 2392.0 / 4096.0 * 32.0;
-                for px in fp.chunks_exact_mut(4) {
-                    for ch in &mut px[..3] {
-                        let e = f64::from((*ch).clamp(0.0, 1.0));
-                        let em2 = e.powf(1.0 / M2);
-                        let num = (em2 - C1).max(0.0);
-                        let den = (C2 - C3 * em2).max(1e-12);
-                        let l = (num / den).powf(1.0 / M1);
-                        *ch = (l * 10000.0 / 203.0) as f32;
+            return decode_raw_png_u8_and_float(bytes, page).map(|(pixmap, float_pixels)| {
+                let float_pixels = float_pixels.map(|mut fp| {
+                    const M1: f64 = 2610.0 / 16384.0;
+                    const M2: f64 = 2523.0 / 4096.0 * 128.0;
+                    const C1: f64 = 3424.0 / 4096.0;
+                    const C2: f64 = 2413.0 / 4096.0 * 32.0;
+                    const C3: f64 = 2392.0 / 4096.0 * 32.0;
+                    for px in fp.chunks_exact_mut(4) {
+                        for ch in &mut px[..3] {
+                            let e = f64::from((*ch).clamp(0.0, 1.0));
+                            let em2 = e.powf(1.0 / M2);
+                            let num = (em2 - C1).max(0.0);
+                            let den = (C2 - C3 * em2).max(1e-12);
+                            let l = (num / den).powf(1.0 / M1);
+                            *ch = (l * 10000.0 / 203.0) as f32;
+                        }
                     }
+                    fp
+                });
+                WideGamutBitmap {
+                    pixmap,
+                    space,
+                    display_p3: None,
+                    float_pixels,
                 }
-                fp
-            });
-            return decode_raw_png_bitmap(bytes, page).map(|pixmap| WideGamutBitmap {
-                pixmap,
-                space,
-                display_p3: None,
-                float_pixels,
             });
         }
         _ => {}
@@ -407,6 +409,7 @@ pub fn decode_wide_gamut_bitmap(
         return None;
     }
     let mut rgba = img.into_rgba8().into_raw();
+    let mut srgb_rgba = rgba.clone();
     let converted_to_p3 = pyro_raster::icc::to_display_p3(&icc, &mut rgba)?;
     let p3_bitmap = rgba_to_bitmap(rgba, out_w, out_h, page)?;
     if !converted_to_p3 {
@@ -417,7 +420,8 @@ pub fn decode_wide_gamut_bitmap(
             float_pixels: None,
         });
     }
-    let srgb_bitmap = decode_bitmap(bytes, oriented, page)?;
+    pyro_raster::apply_icc_to_srgb(&icc, &mut srgb_rgba);
+    let srgb_bitmap = rgba_to_bitmap(srgb_rgba, out_w, out_h, page)?;
     Some(WideGamutBitmap {
         pixmap: srgb_bitmap,
         space: DecodedColorSpace::Srgb,
@@ -426,8 +430,9 @@ pub fn decode_wide_gamut_bitmap(
     })
 }
 
-/// Decodes a 16-bit PNG into straight RGBA `f32` samples in `[0.0, 1.0]`.
-fn decode_raw_png_float(bytes: &[u8]) -> Option<Vec<f32>> {
+/// Decodes a PNG once, returning both its raw `Bitmap` and (for 16-bit PNGs) straight RGBA `f32`
+/// samples in `[0.0, 1.0]`.
+fn decode_raw_png_u8_and_float(bytes: &[u8], page: &pyro_raster::PageRasters) -> Option<(crate::Bitmap, Option<Vec<f32>>)> {
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return None;
     }
@@ -435,7 +440,12 @@ fn decode_raw_png_float(bytes: &[u8]) -> Option<Vec<f32>> {
     decoder.set_ignore_text_chunk(true);
     let mut reader = decoder.read_info().ok()?;
     let info = reader.info();
-    if info.bit_depth != png::BitDepth::Sixteen || !valid_size(info.width, info.height) {
+    if info.bit_depth != png::BitDepth::Sixteen {
+        drop(reader);
+        return decode_raw_png_bitmap(bytes, page).map(|bmp| (bmp, None));
+    }
+    let (w, h) = (info.width, info.height);
+    if !valid_size(w, h) {
         return None;
     }
     let color = info.color_type;
@@ -445,32 +455,55 @@ fn decode_raw_png_float(bytes: &[u8]) -> Option<Vec<f32>> {
     }
     let mut buf = vec![0u8; buf_size];
     let frame = reader.next_frame(&mut buf).ok()?;
-    let samples: Vec<f32> = buf[..frame.buffer_size()]
-        .chunks_exact(2)
-        .map(|c| f32::from(u16::from_be_bytes([c[0], c[1]])) / 65535.0)
-        .collect();
+    let raw = &buf[..frame.buffer_size()];
     let pixels = (frame.width as usize) * (frame.height as usize);
-    let mut out = Vec::with_capacity(pixels * 4);
+    let mut out_f = Vec::with_capacity(pixels * 4);
+    let mut out_u8 = Vec::with_capacity(pixels * 4);
+    const INV_65535: f32 = 1.0 / 65535.0;
     match color {
-        png::ColorType::Rgba if samples.len() >= pixels * 4 => out.extend_from_slice(&samples[..pixels * 4]),
-        png::ColorType::Rgb if samples.len() >= pixels * 3 => {
-            for p in samples[..pixels * 3].chunks_exact(3) {
-                out.extend_from_slice(&[p[0], p[1], p[2], 1.0]);
+        png::ColorType::Rgba if raw.len() >= pixels * 8 => {
+            for p in raw[..pixels * 8].chunks_exact(8) {
+                for ch in p.chunks_exact(2) {
+                    let v = u16::from_be_bytes([ch[0], ch[1]]);
+                    out_f.push(f32::from(v) * INV_65535);
+                    out_u8.push((v >> 8) as u8);
+                }
             }
         }
-        png::ColorType::GrayscaleAlpha if samples.len() >= pixels * 2 => {
-            for p in samples[..pixels * 2].chunks_exact(2) {
-                out.extend_from_slice(&[p[0], p[0], p[0], p[1]]);
+        png::ColorType::Rgb if raw.len() >= pixels * 6 => {
+            for p in raw[..pixels * 6].chunks_exact(6) {
+                for ch in p.chunks_exact(2) {
+                    let v = u16::from_be_bytes([ch[0], ch[1]]);
+                    out_f.push(f32::from(v) * INV_65535);
+                    out_u8.push((v >> 8) as u8);
+                }
+                out_f.push(1.0);
+                out_u8.push(255);
             }
         }
-        png::ColorType::Grayscale if samples.len() >= pixels => {
-            for &g in &samples[..pixels] {
-                out.extend_from_slice(&[g, g, g, 1.0]);
+        png::ColorType::GrayscaleAlpha if raw.len() >= pixels * 4 => {
+            for p in raw[..pixels * 4].chunks_exact(4) {
+                let g = u16::from_be_bytes([p[0], p[1]]);
+                let a = u16::from_be_bytes([p[2], p[3]]);
+                let gf = f32::from(g) * INV_65535;
+                let gu = (g >> 8) as u8;
+                out_f.extend_from_slice(&[gf, gf, gf, f32::from(a) * INV_65535]);
+                out_u8.extend_from_slice(&[gu, gu, gu, (a >> 8) as u8]);
+            }
+        }
+        png::ColorType::Grayscale if raw.len() >= pixels * 2 => {
+            for p in raw[..pixels * 2].chunks_exact(2) {
+                let g = u16::from_be_bytes([p[0], p[1]]);
+                let gf = f32::from(g) * INV_65535;
+                let gu = (g >> 8) as u8;
+                out_f.extend_from_slice(&[gf, gf, gf, 1.0]);
+                out_u8.extend_from_slice(&[gu, gu, gu, 255]);
             }
         }
         _ => return None,
     }
-    Some(out)
+    let bitmap = rgba_to_bitmap(out_u8, frame.width, frame.height, page)?;
+    Some((bitmap, Some(out_f)))
 }
 
 /// Encodes 16-bit RGBA pixels as a PNG with an optional `cICP` chunk.
