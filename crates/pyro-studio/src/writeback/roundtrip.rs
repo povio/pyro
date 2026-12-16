@@ -59,8 +59,17 @@ pub fn apply(session: &Mutex<EditSession>, engine: &dyn FrameHost, root: &Path, 
         out.error = Some("no frame is open".into());
         return out;
     };
-    // What the overrides show now, and the page's HMR counter.
-    let expected = lock().read_back(engine, &ids).unwrap_or_default();
+    // What the overrides show now, and the page's HMR counter. A page that reloaded since the edit (a dev server's own
+    // reload, a re-render that replaced the element) no longer carries them, and what it shows then is the original:
+    // put them back first, so the value checked after the write is the edit's and not the one it replaced.
+    let expected = {
+        let mut s = lock();
+        let plain: Vec<u64> = ids.iter().copied().filter(|id| changes.iter().find(|c| c.id == *id).is_some_and(|c| !c.intent.is_structural())).collect();
+        if s.view() != crate::edit::View::Before && !plain.is_empty() {
+            let _ = s.restore(engine, &plain);
+        }
+        s.read_back(engine, &ids).unwrap_or_default()
+    };
     // Structure previews: what the page's tree looks like with them, and then without them. React
     // owns the DOM, and an update that finds nodes where it did not put them fails, so the
     // previews come off before the files are written; HMR then brings the real thing.

@@ -1776,4 +1776,135 @@ srv.serve_forever()
         drop(a);
         d.shutdown();
     }
+
+    /// Serves `index.html` from the current directory, read on every request (a dev server with no HMR).
+    const INDEX_PY: &str = r#"
+import http.server
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        b = open("index.html", "rb").read()
+        self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def log_message(self, *a): pass
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+print("  Local:   http://localhost:%d/" % srv.server_address[1], flush=True)
+srv.serve_forever()
+"#;
+
+    /// Make a variant with an unsaved edit, the variant's pages reload on their own after the edit moved onto them (what
+    /// Vite does once it has optimised the dependencies of a fresh dev server), then Save. The reloaded frames get the
+    /// moved edit back, and Save commits it once: one commit, nothing unsaved, and the page confirms the value.
+    #[test]
+    fn a_moved_edit_survives_the_variant_reloading_and_save_commits_it_once() {
+        moved_edit_then_save(false);
+    }
+
+    /// The variant's server keeps serving the page as it was at start, so after Save the page shows the old value: the
+    /// edit is in the commit all the same. It is counted once (the commit), nothing stays unsaved, the frames show what
+    /// the server gives, and the reply says what differed.
+    #[test]
+    fn a_committed_edit_the_page_does_not_confirm_is_counted_once_and_said() {
+        moved_edit_then_save(true);
+    }
+
+    fn moved_edit_then_save(stale_server: bool) {
+        let f = fixture(r#"{"dev":"python3 serve.py"}"#, "");
+        std::fs::remove_dir_all(f.app.join("node_modules")).unwrap();
+        let py = if stale_server { INDEX_PY.replace("    def do_GET(self):\n        b = open(\"index.html\", \"rb\").read()", "    first = open(\"index.html\", \"rb\").read()\n    def do_GET(self):\n        b = self.first") } else { INDEX_PY.to_string() };
+        assert!(!stale_server || py.contains("self.first"));
+        std::fs::write(f.app.join("serve.py"), py).unwrap();
+        std::fs::write(f.app.join("index.html"), PROJECT_HTML).unwrap();
+        std::fs::write(f.app.join(".gitignore"), "node_modules\n").unwrap();
+        git(&f.app, &["init", "-q", "-b", "main"]);
+        git(&f.app, &["config", "user.name", "Space Test"]);
+        git(&f.app, &["config", "user.email", "space@example.com"]);
+        git(&f.app, &["add", "."]);
+        git(&f.app, &["commit", "-qm", "main"]);
+        // The user's own app, served from the project folder.
+        let root = f.app.clone();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let root = root.clone();
+                std::thread::spawn(move || {
+                    let mut s = s;
+                    let mut b = [0u8; 4096];
+                    let _ = s.read(&mut b);
+                    let body = std::fs::read_to_string(root.join("index.html")).unwrap_or_default();
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        let (d, _data) = daemon(&f);
+        let mut a = connect(&d);
+        let url = format!("http://127.0.0.1:{port}/");
+        a.send(json!({"type": "project.open", "path": f.app, "devUrl": url}));
+        a.wait_text("project", Duration::from_secs(5));
+        let uf = open_frame(&mut a, &url, 400, 300, 1);
+        settled_background(&mut a, uf, "rgb(0, 136, 255)");
+        a.send(json!({"type": "select", "frame": uf, "x": 50.0, "y": 50.0}));
+        let sel = a.wait_text("selected", Duration::from_secs(10));
+        let target = sel["target"].clone();
+        assert!(target.is_object(), "{sel}");
+        a.send(json!({"type": "edit", "id": 1, "intents": [{"type": "set_style", "target": target, "property": "background-color", "value": "rgb(255, 0, 0)"}]}));
+        assert_eq!(a.wait_text("editDone", Duration::from_secs(10))["pending"], 1);
+
+        a.send(json!({"type": "variant.create", "name": "Red"}));
+        let v = a.wait_text("variant", Duration::from_secs(10));
+        assert_eq!(v["moved"], 1, "{v}");
+        let id = v["instance"]["id"].as_str().unwrap().to_string();
+        let ready = instance_until(&mut a, &id, "ready");
+        let vurl = ready["url"].as_str().unwrap().to_string();
+        let mut vfs = Vec::new();
+        for w in [400, 500] {
+            a.send(json!({"type": "openFrame", "instance": id, "url": "/", "width": w, "height": 300, "dpr": 1}));
+            vfs.push(a.wait_text("opened", Duration::from_secs(20))["frame"].as_u64().unwrap());
+        }
+        for &vf in &vfs {
+            assert_eq!(settled_background(&mut a, vf, "rgb(255, 0, 0)"), "rgb(255, 0, 0)", "the moved edit shows in variant frame {vf}");
+        }
+        assert_eq!(settled_background(&mut a, uf, "rgb(0, 136, 255)"), "rgb(0, 136, 255)", "the user's frame went back to saved");
+
+        // The variant's pages reload by themselves: the moved edit comes back on them.
+        for &vf in &vfs {
+            a.send(json!({"type": "navigate", "frame": vf, "url": vurl}));
+            a.wait_text("navigated", Duration::from_secs(5));
+        }
+        for &vf in &vfs {
+            assert_eq!(settled_background(&mut a, vf, "rgb(255, 0, 0)"), "rgb(255, 0, 0)", "a reloaded variant frame {vf} gets the moved edit back");
+        }
+
+        // Save: written, committed once on the variant branch, nothing left unsaved; confirmed by the page unless its
+        // server serves the old page, which the reply then says.
+        a.send(json!({"type": "commitEdits", "instance": id, "timeoutMs": 8000}));
+        let c = a.wait_text("committed", Duration::from_secs(40));
+        assert!(c["error"].is_null(), "{c}");
+        assert_eq!(c["written"], json!(["index.html"]), "{c}");
+        assert!(c["commit"].is_string(), "{c}");
+        assert_eq!(c["pending"], 0, "{c}");
+        let verified = c["verified"].as_array().unwrap();
+        assert_eq!(verified.len(), 1, "{c}");
+        if stale_server {
+            assert_eq!((verified[0]["ok"].as_bool(), verified[0]["expected"].as_str(), verified[0]["actual"].as_str()), (Some(false), Some("rgb(255, 0, 0)"), Some("rgb(0, 136, 255)")), "{c}");
+            assert_eq!(c["unconfirmed"], json!([verified[0]["change"]]), "{c}");
+            assert!(c["summary"].as_str().unwrap().contains("The page shows rgb(0, 136, 255) where the edit set rgb(255, 0, 0)."), "{c}");
+            for &vf in &vfs {
+                assert_eq!(settled_background(&mut a, vf, "rgb(0, 136, 255)"), "rgb(0, 136, 255)", "frame {vf} shows what its server gives, with no override left");
+            }
+        } else {
+            assert_eq!(verified[0]["ok"], true, "{c}");
+            assert_eq!(c["unconfirmed"], json!([]), "{c}");
+        }
+        let wt = PathBuf::from(v["instance"]["worktree"].as_str().unwrap());
+        assert!(std::fs::read_to_string(wt.join("index.html")).unwrap().contains("rgb(255, 0, 0)") || std::fs::read_to_string(wt.join("index.html")).unwrap().contains("#ff0000"));
+        assert_eq!(std::fs::read_to_string(f.app.join("index.html")).unwrap(), PROJECT_HTML, "the user's files are untouched");
+        assert_eq!(git(&f.app, &["rev-list", "--count", &format!("main..{id}")]), "1");
+        a.send(json!({"type": "instance.get", "instance": id}));
+        let i = a.wait_text("instance", Duration::from_secs(5))["instance"].clone();
+        assert_eq!((i["pending"].as_u64(), i["commits"].as_u64(), i["changes"].as_u64()), (Some(0), Some(1), Some(1)), "{i}");
+        a.send(json!({"type": "variant.discard", "branch": id}));
+        a.wait_text("variantDiscarded", Duration::from_secs(15));
+        drop(a);
+        d.shutdown();
+    }
 }

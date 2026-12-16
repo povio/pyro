@@ -1214,28 +1214,48 @@ fn commit_instance(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value) {
     let timeout = Duration::from_millis(v["timeoutMs"].as_u64().unwrap_or(8000));
     let _ = std::thread::Builder::new().name("space-daemon-commit-variant".into()).spawn(move || {
         let out = crate::writeback::roundtrip::apply(&inst.session, &inner2.host, &inst.dir, &crate::writeback::Options::default(), timeout);
-        inst.committing.store(false, Ordering::SeqCst);
         let rel = |p: &std::path::Path| p.strip_prefix(&inst.dir).unwrap_or(p).to_string_lossy().into_owned();
         let written: Vec<String> = out.written.iter().map(|p| rel(p)).collect();
         let refusals: Vec<Value> = out.plan.refusals.iter().map(|r| json!({"change": r.change, "kind": r.kind, "reason": r.reason, "at": r.at})).collect();
-        let mut summary = if let Some(e) = &out.error {
-            format!("Nothing was saved: {e}")
-        } else if written.is_empty() {
-            out.plan.refusals.first().map(|r| format!("Nothing was saved. {}", r.reason)).unwrap_or_else(|| "There is nothing to save.".into())
-        } else {
-            format!("Saved to {} on {}.", written.join(", "), inst.branch)
+        let commit = super::instances::commit_saved(&inst, &out.written, &format!("Edit {}", written.join(", ")));
+        let mut error = out.error.clone();
+        let mut summary = match (&commit, &out.error) {
+            (Ok(Some(_)), _) => format!("Saved to {} on {}.", written.join(", "), inst.branch),
+            (_, Some(e)) => format!("Nothing was saved: {e}"),
+            _ if written.is_empty() => out.plan.refusals.first().map(|r| format!("Nothing was saved. {}", r.reason)).unwrap_or_else(|| "There is nothing to save.".into()),
+            _ => format!("Saved to {} on {}.", written.join(", "), inst.branch),
         };
-        let commit = match super::instances::commit_saved(&inst, &out.written, &format!("Edit {}", written.join(", "))) {
-            Ok(c) => c,
-            Err(e) => {
-                summary = format!("{summary} The commit on {} failed: {e}", inst.branch);
-                None
+        if let Err(e) = &commit {
+            summary = format!("{summary} The commit on {} failed: {e}", inst.branch);
+        }
+        // An edit whose file was written and committed is saved: it leaves the session and is counted once, in the
+        // commit. One the page did not confirm (it showed another value, or did not take the new source in time) goes
+        // too, its override with it, so the frames show what was committed; the reply says what differed.
+        let written_ids = out.plan.written();
+        let unconfirmed: Vec<u64> = out.kept.iter().copied().filter(|id| written_ids.contains(id)).collect();
+        if matches!(commit, Ok(Some(_))) && !unconfirmed.is_empty() {
+            {
+                let mut s = inst.session.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = s.release(&inner2.host, &unconfirmed);
+                s.forget(&unconfirmed);
             }
-        };
+            for x in out.verified.iter().filter(|x| !x.ok) {
+                summary.push_str(&format!(" The page shows {} where the edit set {}.", x.actual.as_deref().unwrap_or("nothing"), x.expected.as_deref().unwrap_or("nothing")));
+            }
+            if !out.hmr {
+                let frames = inst.frames.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                crate::writeback::roundtrip::reload_frames(&inner2.host, &frames, timeout);
+                error = Some("The page did not take the new source in time, so the variant's frames were reloaded to show what was committed.".into());
+                summary.push_str(" The page did not take the new source in time, so the frames were reloaded.");
+            }
+        }
+        inst.committing.store(false, Ordering::SeqCst);
         let s = inst.session.lock().unwrap_or_else(|e| e.into_inner());
         let (can_undo, can_redo, pending) = (s.can_undo(), s.can_redo(), s.pending().len());
         drop(s);
-        reply(&conn2, &v2, json!({"type": "committed", "instance": inst.id, "written": written, "refusals": refusals, "commit": commit, "error": out.error, "summary": summary, "canUndo": can_undo, "canRedo": can_redo, "pending": pending}));
+        let verified: Vec<Value> = out.verified.iter().map(|x| json!({"change": x.change, "ok": x.ok, "expected": x.expected, "actual": x.actual})).collect();
+        reply(&conn2, &v2, json!({"type": "committed", "instance": inst.id, "written": written, "refusals": refusals, "commit": commit.ok().flatten(), "error": error, "summary": summary,
+            "canUndo": can_undo, "canRedo": can_redo, "pending": pending, "hmr": out.hmr, "verified": verified, "unconfirmed": unconfirmed}));
         super::instances::announce(&inner2, &inst);
     });
 }
@@ -1488,10 +1508,12 @@ pub(super) fn note_visited(inner: &Inner, url: &str) {
 /// server's HMR (or a reload); clients are told so they refetch layers and the selection.
 fn monitor_loop(inner: Arc<Inner>) {
     let mut last: HashMap<FrameId, u64> = HashMap::new();
+    let mut lost = HashMap::new();
     let mut tick = 0u32;
     while !inner.stop.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(250));
         tick = tick.wrapping_add(1);
+        super::instances::maintain(&inner, &mut lost);
         if let Some(limit) = inner.cfg.idle_exit {
             if inner.clients.load(Ordering::SeqCst) == 0 && inner.idle_since.lock().unwrap_or_else(|e| e.into_inner()).elapsed() >= limit {
                 inner.idle_expired.store(true, Ordering::SeqCst);

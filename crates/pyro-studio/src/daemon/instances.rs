@@ -602,6 +602,57 @@ fn carry_when_loaded(inner: &Arc<Inner>, inst: &Arc<Instance>) {
     });
 }
 
+/// A variant frame that lost its session's overrides (the page reloaded, or a re-render replaced the element) and waits to
+/// get them back: its render stamp at the last look, and how many more looks it gets.
+pub(super) struct Lost {
+    stamp: u64,
+    tries: u32,
+}
+
+/// Puts each instance session's overrides back on frames whose page no longer carries them. A fresh dev server
+/// reloads its pages on its own (Vite, once it has optimised the dependencies it found on the first load), often right
+/// after the moved edits were applied: without this the variant's frames go back to the saved look while the edits stay
+/// pending, and Save then compares the written value with what the page showed without them. A frame gets its
+/// overrides once its render stamp held still for a tick, and again until every override found its element (a page
+/// that is still rendering answers "missing"). Skipped while the instance saves.
+pub(super) fn maintain(inner: &Arc<Inner>, lost: &mut HashMap<FrameId, Lost>) {
+    let all = inner.instances.all();
+    lost.retain(|f, _| all.iter().any(|i| i.frames.lock().unwrap_or_else(|e| e.into_inner()).contains(f)));
+    for inst in all {
+        let frames = inst.frames.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if frames.is_empty() || inst.committing.load(Ordering::SeqCst) {
+            continue;
+        }
+        let mut s = inst.session.lock().unwrap_or_else(|e| e.into_inner());
+        for f in s.maintain(&inner.host) {
+            lost.entry(f).or_insert(Lost { stamp: u64::MAX, tries: 40 });
+        }
+        let mut ready = Vec::new();
+        for f in &frames {
+            let Some(l) = lost.get_mut(f) else { continue };
+            let now = crate::host::FrameHost::generation(&inner.host, *f).unwrap_or(0);
+            if now == l.stamp {
+                ready.push(*f);
+            }
+            l.stamp = now;
+        }
+        if ready.is_empty() {
+            continue;
+        }
+        let report = s.reapply(&inner.host, &ready).unwrap_or_default();
+        for f in ready {
+            let missing = report.frames.iter().find(|r| r.0 == f).map_or(0, |r| r.2);
+            let done = lost.get_mut(&f).is_none_or(|l| {
+                l.tries = l.tries.saturating_sub(1);
+                missing == 0 || l.tries == 0
+            });
+            if done {
+                lost.remove(&f);
+            }
+        }
+    }
+}
+
 // ───────────────────────────── variants ─────────────────────────────
 
 /// Makes `variant/<slug>` from HEAD, moves the user's unsaved edits onto it, and starts it.
