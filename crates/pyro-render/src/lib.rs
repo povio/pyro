@@ -2762,11 +2762,17 @@ impl Renderer {
                             .filter_map(|&(key, ms)| Some((m.node(key)?, ms)))
                             .collect();
                         m.doc.set_image_anim_times(anim_times);
-                        clear_vtt_overlays(&mut m.doc, 0);
+                        if m.has_vtt_overlays {
+                            clear_vtt_overlays(&mut m.doc, 0);
+                            m.has_vtt_overlays = false;
+                        }
                         for (key, json) in &snap.video_cues {
                             if let Some(node_id) = m.node(*key) {
                                 video_cue_nodes.push((node_id, json.as_str()));
                             }
+                        }
+                        if !video_cue_nodes.is_empty() || !snap.frame_video_cues.is_empty() {
+                            m.has_vtt_overlays = true;
                         }
                         // The focused text control's selection.
                         control = snap

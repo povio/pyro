@@ -134,6 +134,8 @@ pub(crate) struct Mirror {
     /// Whether the most recent `sync_dom_fast(..., style_only=true)` restyled only within
     /// the mutated elements/subtrees without adding background images.
     pub(crate) last_fast_style_only_safe: bool,
+    /// Whether `doc` (or a sub-document) may currently have VTT cue overlays attached.
+    pub(crate) has_vtt_overlays: bool,
     /// Cached `Painted` scene hash for `Area::Viewport` / `Area::FullPage` / `Area::Element`
     /// when `geometry_generation()` and paint options match.
     pub(crate) cached_scene_hash: Option<CachedSceneHash>,
@@ -507,6 +509,7 @@ impl Mirror {
             geometry: Default::default(),
             live_fb_meta: None,
             last_fast_style_only_safe: false,
+            has_vtt_overlays: false,
             cached_scene_hash: None,
             top,
             scrolled: Vec::new(),
@@ -656,6 +659,7 @@ impl Mirror {
             geometry: Default::default(),
             live_fb_meta: None,
             last_fast_style_only_safe: false,
+            has_vtt_overlays: false,
             cached_scene_hash: None,
             top,
             scrolled: Vec::new(),
