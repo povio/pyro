@@ -26,6 +26,7 @@ use crypto_primes::{is_prime, sieve_and_find, Flavor};
 use pyro_js::JsResult;
 use pkcs8::der::asn1::{BitStringRef, Null, UintRef};
 use pkcs8::der::{Decode, Encode};
+use std::sync::OnceLock;
 
 /// The largest modulus generated or imported (Chromium's limit).
 pub(super) const MAX_BITS: u32 = 16384;
@@ -132,6 +133,7 @@ pub(super) struct PublicKey {
     /// At 64 bits of precision (the exponent has at most 33).
     e: BoxedUint,
     params: BoxedMontyParams,
+    ring_components: OnceLock<(Vec<u8>, Vec<u8>)>,
 }
 
 impl PublicKey {
@@ -153,7 +155,7 @@ impl PublicKey {
         let n = Odd::new(n).into_option().ok_or_else(invalid)?;
         // The modulus is public: variable-time setup is fine.
         let params = BoxedMontyParams::new_vartime(n.clone());
-        Ok(PublicKey { n, e, params })
+        Ok(PublicKey { n, e, params, ring_components: OnceLock::new() })
     }
 
     /// A SubjectPublicKeyInfo with the rsaEncryption OID and NULL parameters.
@@ -202,6 +204,10 @@ impl PublicKey {
         be_bytes(&self.e)
     }
 
+    fn ring_components(&self) -> &(Vec<u8>, Vec<u8>) {
+        self.ring_components.get_or_init(|| (self.n_bytes(), self.e_bytes()))
+    }
+
     /// OS2IP of `bytes` (exactly k bytes) as a representative below n.
     fn representative(&self, bytes: &[u8]) -> Option<BoxedUint> {
         if bytes.len() != self.size() {
@@ -230,6 +236,7 @@ pub(super) struct PrivateKey {
     dq: BoxedUint,
     qinv: BoxedUint,
     blinding: std::sync::Mutex<Option<(BoxedMontyForm, BoxedMontyForm)>>,
+    ring_key: OnceLock<Option<ring::rsa::KeyPair>>,
 }
 
 impl Drop for PrivateKey {
@@ -328,6 +335,7 @@ impl PrivateKey {
             dq,
             qinv,
             blinding: std::sync::Mutex::new(None),
+            ring_key: OnceLock::new(),
         })
     }
 
@@ -394,6 +402,17 @@ impl PrivateKey {
         &self.public
     }
 
+    fn ring_key(&self) -> Option<&ring::rsa::KeyPair> {
+        self.ring_key
+            .get_or_init(|| {
+                let mut der = self.to_pkcs8().ok()?;
+                let kp = ring::rsa::KeyPair::from_pkcs8(&der).ok();
+                der.zeroize();
+                kp
+            })
+            .as_ref()
+    }
+
     /// Validate key generation options without generating any prime numbers.
     pub(super) fn generation_exponent(bits: u32, exponent: &[u8]) -> JsResult<u32> {
         let e = match trim(exponent) {
@@ -412,8 +431,16 @@ impl PrivateKey {
         let e = Self::generation_exponent(bits, exponent)?;
         loop {
             // Two top bits set in each prime: the product has exactly `bits` bits.
-            let p = generate_prime(bits / 2, e)?;
-            let q = generate_prime(bits / 2, e)?;
+            let (p, q) = if bits >= 1024 {
+                std::thread::scope(|s| {
+                    let handle = s.spawn(|| generate_prime_send(bits / 2, e));
+                    let q = generate_prime_send(bits / 2, e);
+                    let p = handle.join().map_err(|_| operation_error("RSA key generation failed"))?;
+                    Ok((p.map_err(operation_error)?, q.map_err(operation_error)?))
+                })?
+            } else {
+                (generate_prime(bits / 2, e)?, generate_prime(bits / 2, e)?)
+            };
             if p != q {
                 return PrivateKey::from_primes(&p, &q, e);
             }
@@ -494,18 +521,22 @@ impl PrivateKey {
 
 /// A prime of exactly `bits` bits with its two top bits set and `p - 1`
 /// coprime to the (prime) public exponent `e`.
-fn generate_prime(bits: u32, e: u32) -> JsResult<BoxedUint> {
-    let e = NonZero::new(Limb::from(e)).into_option().ok_or_else(|| operation_error("Invalid RSA public exponent"))?;
+fn generate_prime_send(bits: u32, e: u32) -> Result<BoxedUint, String> {
+    let e = NonZero::new(Limb::from(e)).into_option().ok_or_else(|| "Invalid RSA public exponent".to_owned())?;
     loop {
-        let factory = SmallFactorsSieveFactory::<BoxedUint>::new(Flavor::Any, bits, SetBits::TwoMsb)
-            .map_err(|e| operation_error(e.to_string()))?;
+        let factory =
+            SmallFactorsSieveFactory::<BoxedUint>::new(Flavor::Any, bits, SetBits::TwoMsb).map_err(|e| e.to_string())?;
         let prime = sieve_and_find(&mut OsRng, factory, |_, candidate| is_prime(Flavor::Any, candidate))
-            .map_err(|e| operation_error(e.to_string()))?
-            .ok_or_else(|| operation_error("RSA key generation failed"))?;
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "RSA key generation failed".to_owned())?;
         if minus_one(&prime).rem_limb(e) != Limb::ZERO {
             return Ok(prime);
         }
     }
+}
+
+fn generate_prime(bits: u32, e: u32) -> JsResult<BoxedUint> {
+    generate_prime_send(bits, e).map_err(operation_error)
 }
 
 /// `e^-1 mod m` for a small prime `e` that does not divide `m`:
@@ -695,6 +726,23 @@ fn emsa_pss_verify(hash: Hash, data: &[u8], salt_len: usize, em: &[u8], mod_bits
 
 /// RSASSA-PKCS1-v1_5 ("PKCS1") or RSA-PSS ("PSS", with `salt_len`) signing.
 pub(super) fn sign(scheme: &str, hash: Hash, salt_len: usize, key: &PrivateKey, data: &[u8]) -> JsResult<Vec<u8>> {
+    let ring_alg: Option<&'static dyn ring::signature::RsaEncoding> = match (scheme, hash) {
+        ("PKCS1", Hash::Sha256) => Some(&ring::signature::RSA_PKCS1_SHA256),
+        ("PKCS1", Hash::Sha384) => Some(&ring::signature::RSA_PKCS1_SHA384),
+        ("PKCS1", Hash::Sha512) => Some(&ring::signature::RSA_PKCS1_SHA512),
+        ("PSS", Hash::Sha256) if salt_len == hash.size() => Some(&ring::signature::RSA_PSS_SHA256),
+        ("PSS", Hash::Sha384) if salt_len == hash.size() => Some(&ring::signature::RSA_PSS_SHA384),
+        ("PSS", Hash::Sha512) if salt_len == hash.size() => Some(&ring::signature::RSA_PSS_SHA512),
+        _ => None,
+    };
+    if let Some(alg) = ring_alg {
+        if let Some(kp) = key.ring_key() {
+            let mut sig = vec![0u8; kp.public().modulus_len()];
+            kp.sign(alg, &ring::rand::SystemRandom::new(), data, &mut sig)
+                .map_err(|_| operation_error("RSA signing failed"))?;
+            return Ok(sig);
+        }
+    }
     let public = key.public();
     let em = if scheme == "PSS" {
         emsa_pss_encode(hash, data, salt_len, public.bits())?
@@ -718,6 +766,26 @@ pub(super) fn verify(
     signature: &[u8],
     data: &[u8],
 ) -> bool {
+    if (2048..=8192).contains(&key.bits()) {
+        let (n, e) = key.ring_components();
+        if e.len() >= 3 {
+            let alg: Option<&'static ring::signature::RsaParameters> = match (scheme, hash) {
+                ("PKCS1", Hash::Sha1) => Some(&ring::signature::RSA_PKCS1_2048_8192_SHA1_FOR_LEGACY_USE_ONLY),
+                ("PKCS1", Hash::Sha256) => Some(&ring::signature::RSA_PKCS1_2048_8192_SHA256),
+                ("PKCS1", Hash::Sha384) => Some(&ring::signature::RSA_PKCS1_2048_8192_SHA384),
+                ("PKCS1", Hash::Sha512) => Some(&ring::signature::RSA_PKCS1_2048_8192_SHA512),
+                ("PSS", Hash::Sha256) if salt_len == hash.size() => Some(&ring::signature::RSA_PSS_2048_8192_SHA256),
+                ("PSS", Hash::Sha384) if salt_len == hash.size() => Some(&ring::signature::RSA_PSS_2048_8192_SHA384),
+                ("PSS", Hash::Sha512) if salt_len == hash.size() => Some(&ring::signature::RSA_PSS_2048_8192_SHA512),
+                _ => None,
+            };
+            if let Some(alg) = alg {
+                return ring::signature::RsaPublicKeyComponents { n: n.as_slice(), e: e.as_slice() }
+                    .verify(alg, data, signature)
+                    .is_ok();
+            }
+        }
+    }
     let Some(s) = key.representative(signature) else { return false };
     let em = i2osp(&key.public_op(&s), key.size());
     if scheme == "PSS" {
@@ -982,5 +1050,31 @@ mod tests {
         // em_len 32 holds a 20-byte digest, the 0x01 and 0xbc, and 10 salt bytes.
         assert!(sign("PSS", Hash::Sha1, 11, &key, b"data").is_err());
         assert!(PrivateKey::from_pkcs8(&key.to_pkcs8().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn ring_rsa_2048_matches_fallback() {
+        let key = PrivateKey::generate(2048, &[1, 0, 1]).unwrap();
+        let pub_key = key.public();
+        for (scheme, hash, salt) in [
+            ("PKCS1", Hash::Sha256, 0),
+            ("PKCS1", Hash::Sha384, 0),
+            ("PKCS1", Hash::Sha512, 0),
+            ("PSS", Hash::Sha256, 32),
+            ("PSS", Hash::Sha384, 48),
+            ("PSS", Hash::Sha512, 64),
+        ] {
+            let sig = sign(scheme, hash, salt, &key, b"hello world").unwrap();
+            assert!(verify(scheme, hash, salt, pub_key, &sig, b"hello world"));
+            assert!(!verify(scheme, hash, salt, pub_key, &sig, b"hello worle"));
+            // Cross-check with crypto-bigint fallback directly.
+            let s = pub_key.representative(&sig).unwrap();
+            let em = i2osp(&pub_key.public_op(&s), pub_key.size());
+            if scheme == "PSS" {
+                assert!(emsa_pss_verify(hash, b"hello world", salt, &em, pub_key.bits()));
+            } else {
+                assert_eq!(emsa_pkcs1(hash, b"hello world", pub_key.size()).unwrap(), em);
+            }
+        }
     }
 }

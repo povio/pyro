@@ -125,12 +125,14 @@ fn blake2b_long(outlen: usize, input: &[u8]) -> Vec<u8> {
     out
 }
 
+#[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline]
 fn blamka_g(a: u64, b: u64) -> u64 {
     let mul = (a & 0xffff_ffff).wrapping_mul(b & 0xffff_ffff);
     a.wrapping_add(b).wrapping_add(mul.wrapping_mul(2))
 }
 
+#[cfg(any(not(target_arch = "aarch64"), test))]
 macro_rules! g_round {
     ($v:expr, $i0:expr, $i1:expr, $i2:expr, $i3:expr) => {{
         $v[$i0] = blamka_g($v[$i0], $v[$i1]);
@@ -144,6 +146,7 @@ macro_rules! g_round {
     }};
 }
 
+#[cfg(any(not(target_arch = "aarch64"), test))]
 fn permute_16(v: &mut [u64; 16]) {
     g_round!(v, 0, 4, 8, 12);
     g_round!(v, 1, 5, 9, 13);
@@ -158,6 +161,19 @@ fn permute_16(v: &mut [u64; 16]) {
 type Block = [u64; 128];
 
 fn compress_into(x: &Block, y: &Block, out: &mut Block, xor_out: bool) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe { compress_into_neon(x, y, out, xor_out) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        compress_into_scalar(x, y, out, xor_out);
+    }
+}
+
+#[cfg(any(not(target_arch = "aarch64"), test))]
+fn compress_into_scalar(x: &Block, y: &Block, out: &mut Block, xor_out: bool) {
     let mut r = [0u64; 128];
     for i in 0..128 {
         r[i] = x[i] ^ y[i];
@@ -187,6 +203,155 @@ fn compress_into(x: &Block, y: &Block, out: &mut Block, xor_out: bool) {
     } else {
         for i in 0..128 {
             out[i] = r[i] ^ z[i];
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn compress_into_neon(x: &Block, y: &Block, out: &mut Block, xor_out: bool) {
+    use std::arch::aarch64::*;
+
+    #[inline(always)]
+    unsafe fn blamka_g_vec(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
+        unsafe {
+            let mul = vmull_u32(vmovn_u64(a), vmovn_u64(b));
+            vaddq_u64(vaddq_u64(a, b), vshlq_n_u64::<1>(mul))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn rotr32(v: uint64x2_t) -> uint64x2_t {
+        unsafe { vreinterpretq_u64_u32(vrev64q_u32(vreinterpretq_u32_u64(v))) }
+    }
+
+    #[inline(always)]
+    unsafe fn rotr24(v: uint64x2_t) -> uint64x2_t {
+        unsafe { vorrq_u64(vshrq_n_u64::<24>(v), vshlq_n_u64::<40>(v)) }
+    }
+
+    #[inline(always)]
+    unsafe fn rotr16(v: uint64x2_t) -> uint64x2_t {
+        unsafe { vorrq_u64(vshrq_n_u64::<16>(v), vshlq_n_u64::<48>(v)) }
+    }
+
+    #[inline(always)]
+    unsafe fn rotr63(v: uint64x2_t) -> uint64x2_t {
+        unsafe { vorrq_u64(vshrq_n_u64::<63>(v), vshlq_n_u64::<1>(v)) }
+    }
+
+    #[inline(always)]
+    unsafe fn g_round_vec(a: &mut uint64x2_t, b: &mut uint64x2_t, c: &mut uint64x2_t, d: &mut uint64x2_t) {
+        unsafe {
+            *a = blamka_g_vec(*a, *b);
+            *d = rotr32(veorq_u64(*d, *a));
+            *c = blamka_g_vec(*c, *d);
+            *b = rotr24(veorq_u64(*b, *c));
+            *a = blamka_g_vec(*a, *b);
+            *d = rotr16(veorq_u64(*d, *a));
+            *c = blamka_g_vec(*c, *d);
+            *b = rotr63(veorq_u64(*b, *c));
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn permute_8x2(
+        a0: &mut uint64x2_t,
+        a1: &mut uint64x2_t,
+        b0: &mut uint64x2_t,
+        b1: &mut uint64x2_t,
+        c0: &mut uint64x2_t,
+        c1: &mut uint64x2_t,
+        d0: &mut uint64x2_t,
+        d1: &mut uint64x2_t,
+    ) {
+        unsafe {
+            g_round_vec(a0, b0, c0, d0);
+            g_round_vec(a1, b1, c1, d1);
+
+            let mut rb0 = vextq_u64::<1>(*b0, *b1);
+            let mut rb1 = vextq_u64::<1>(*b1, *b0);
+            let mut rc0 = *c1;
+            let mut rc1 = *c0;
+            let mut rd0 = vextq_u64::<1>(*d1, *d0);
+            let mut rd1 = vextq_u64::<1>(*d0, *d1);
+
+            g_round_vec(a0, &mut rb0, &mut rc0, &mut rd0);
+            g_round_vec(a1, &mut rb1, &mut rc1, &mut rd1);
+
+            *b0 = vextq_u64::<1>(rb1, rb0);
+            *b1 = vextq_u64::<1>(rb0, rb1);
+            *c0 = rc1;
+            *c1 = rc0;
+            *d0 = vextq_u64::<1>(rd0, rd1);
+            *d1 = vextq_u64::<1>(rd1, rd0);
+        }
+    }
+
+    unsafe {
+        let mut r = [vdupq_n_u64(0); 64];
+        let mut z = [vdupq_n_u64(0); 64];
+        for i in 0..64 {
+            let vx = vld1q_u64(x.as_ptr().add(i * 2));
+            let vy = vld1q_u64(y.as_ptr().add(i * 2));
+            let vr = veorq_u64(vx, vy);
+            r[i] = vr;
+            z[i] = vr;
+        }
+        for row in 0..8 {
+            let base = row * 8;
+            let (mut a0, mut a1, mut b0, mut b1, mut c0, mut c1, mut d0, mut d1) = (
+                z[base],
+                z[base + 1],
+                z[base + 2],
+                z[base + 3],
+                z[base + 4],
+                z[base + 5],
+                z[base + 6],
+                z[base + 7],
+            );
+            permute_8x2(&mut a0, &mut a1, &mut b0, &mut b1, &mut c0, &mut c1, &mut d0, &mut d1);
+            z[base] = a0;
+            z[base + 1] = a1;
+            z[base + 2] = b0;
+            z[base + 3] = b1;
+            z[base + 4] = c0;
+            z[base + 5] = c1;
+            z[base + 6] = d0;
+            z[base + 7] = d1;
+        }
+        for col in 0..8 {
+            let (mut a0, mut a1, mut b0, mut b1, mut c0, mut c1, mut d0, mut d1) = (
+                z[col],
+                z[col + 8],
+                z[col + 16],
+                z[col + 24],
+                z[col + 32],
+                z[col + 40],
+                z[col + 48],
+                z[col + 56],
+            );
+            permute_8x2(&mut a0, &mut a1, &mut b0, &mut b1, &mut c0, &mut c1, &mut d0, &mut d1);
+            z[col] = a0;
+            z[col + 8] = a1;
+            z[col + 16] = b0;
+            z[col + 24] = b1;
+            z[col + 32] = c0;
+            z[col + 40] = c1;
+            z[col + 48] = d0;
+            z[col + 56] = d1;
+        }
+        if xor_out {
+            for i in 0..64 {
+                let p = out.as_mut_ptr().add(i * 2);
+                let prev = vld1q_u64(p);
+                vst1q_u64(p, veorq_u64(prev, veorq_u64(r[i], z[i])));
+            }
+        } else {
+            for i in 0..64 {
+                let p = out.as_mut_ptr().add(i * 2);
+                vst1q_u64(p, veorq_u64(r[i], z[i]));
+            }
         }
     }
 }
@@ -508,5 +673,23 @@ mod tests {
         assert!(derive("Argon2id", &p, &n, 4, 32, 0, 0x13, &[], &[], 32).is_err());
         assert!(derive("Argon2id", &p, &n, 4, 32, 3, 0x10, &[], &[], 32).is_err());
         assert!(derive("Argon2id", &p, &n, 4, 32, 3, 0x13, &[], &[], 3).is_err());
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_compress_matches_scalar() {
+        let mut x = [0u64; 128];
+        let mut y = [0u64; 128];
+        for i in 0..128 {
+            x[i] = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1);
+            y[i] = (i as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9).wrapping_add(3);
+        }
+        for xor_out in [false, true] {
+            let mut out_scalar = [42u64; 128];
+            let mut out_neon = [42u64; 128];
+            compress_into_scalar(&x, &y, &mut out_scalar, xor_out);
+            unsafe { compress_into_neon(&x, &y, &mut out_neon, xor_out) };
+            assert_eq!(out_neon, out_scalar);
+        }
     }
 }
