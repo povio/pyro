@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::HashMap;
 
 use kurbo::Rect;
 use parley::fontique::{FontStyle, FontWeight};
@@ -131,6 +132,10 @@ thread_local! {
     /// pyro: contexts with web faces registered ([`layout_with_faces`]), by the key of their
     /// face set, least recently made first; at most [`FACED_CONTEXTS`].
     static FACED: RefCell<Vec<(u64, Context)>> = const { RefCell::new(Vec::new()) };
+    /// Cached unscaled glyph ink bounds (in font units) for non-variable fonts: `(blob_id, index, glyph_id) -> Option<Rect>`.
+    static GLYPH_INK_CACHE: RefCell<HashMap<(u64, u32, u32), Option<Rect>>> = RefCell::new(HashMap::new());
+    /// Cached unscaled `BASE` table baselines: `(blob_id, index) -> Option<(u16, Option<i16>, Option<i16>)>`.
+    static BASE_CACHE: RefCell<HashMap<(u64, u32), Option<(u16, Option<i16>, Option<i16>)>>> = RefCell::new(HashMap::new());
 }
 
 /// pyro: face sets whose contexts a thread keeps (a page that keeps adding faces replaces its
@@ -173,6 +178,16 @@ pub fn release_thread() {
     drop(context);
     let faced = FACED.with(|cell| cell.try_borrow_mut().map(|mut cell| std::mem::take(&mut *cell)).unwrap_or_default());
     drop(faced);
+    GLYPH_INK_CACHE.with(|cell| {
+        if let Ok(mut c) = cell.try_borrow_mut() {
+            c.clear();
+        }
+    });
+    BASE_CACHE.with(|cell| {
+        if let Ok(mut c) = cell.try_borrow_mut() {
+            c.clear();
+        }
+    });
 }
 
 /// HTML "text preparation": ASCII whitespace becomes spaces (one line). U+0000 is dropped: it
@@ -183,6 +198,13 @@ pub fn release_thread() {
 /// nothing, which the shaper draws as the font's missing glyph as it would them (and which,
 /// being a control, picks no font); the separators become spaces, as the shaper draws them.
 fn prepare(text: &str) -> Cow<'_, str> {
+    let needs_work = text
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'\t' | b'\n' | b'\x0c' | b'\r' | 0 | 0x0b) || b >= 0x80);
+    if !needs_work {
+        return Cow::Borrowed(text);
+    }
     let changed =
         |c: char| matches!(c, '\t' | '\n' | '\x0c' | '\r' | '\0' | '\u{b}' | '\u{85}' | '\u{2028}' | '\u{2029}');
     if !text.chars().any(changed) {
@@ -378,6 +400,7 @@ fn shape(cx: &mut Context, text: &str, style: &TextStyle<'_>, want_clusters: boo
     // the visual end of the line (`trailing_letter_trim` on the final item). Run::visual_clusters()
     // already includes letterSpacing on every cluster, whereas layout.full_width() trimmed it once.
     let mut last_trim = 0.0f64;
+    let utf16 = (want_clusters && !text.is_ascii()).then(|| utf16_offsets(text));
     for item in line.items() {
         let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
         let run = glyph_run.run();
@@ -397,15 +420,9 @@ fn shape(cx: &mut Context, text: &str, style: &TextStyle<'_>, want_clusters: boo
             glyph_run.positioned_glyphs().map(|g| vello_cpu::Glyph { id: g.id, x: g.x, y: g.y - baseline }).collect();
         let coords: Vec<i16> = bytemuck::cast_slice(run.normalized_coords()).to_vec();
         let font = run.font().clone();
-        let ink = ink_bounds(&font, run.font_size(), &coords, &glyphs);
-        out.ink = match (out.ink, ink) {
-            (Some(a), Some(b)) => Some(a.union(b)),
-            (a, b) => a.or(b),
-        };
         if want_clusters {
             // The run's clusters left to right: each takes the next glyphs of the run (a
             // continuation of a ligature none) and its advance of the line.
-            let utf16 = utf16_offsets(text);
             let mut at = f64::from(glyph_run.offset());
             let mut next = 0;
             for cluster in glyph_run.visual_clusters() {
@@ -414,18 +431,33 @@ fn shape(cx: &mut Context, text: &str, style: &TextStyle<'_>, want_clusters: boo
                 let count = cluster.glyphs().count().min(glyphs.len() - next);
                 let own = next..next + count;
                 next += count;
+                let c_ink = ink_bounds(&font, run.font_size(), &coords, &glyphs[own.clone()]);
+                out.ink = match (out.ink, c_ink) {
+                    (Some(a), Some(b)) => Some(a.union(b)),
+                    (a, b) => a.or(b),
+                };
+                let (start, end) = match &utf16 {
+                    Some(map) => (map[bytes.start.min(text.len())], map[bytes.end.min(text.len())]),
+                    None => (bytes.start.min(text.len()), bytes.end.min(text.len())),
+                };
                 out.clusters.push(ClusterBox {
-                    start: utf16[bytes.start.min(text.len())],
-                    end: utf16[bytes.end.min(text.len())],
+                    start,
+                    end,
                     x: at,
                     width: advance,
                     rtl: cluster.is_rtl(),
                     run: out.runs.len(),
-                    ink: ink_bounds(&font, run.font_size(), &coords, &glyphs[own.clone()]),
+                    ink: c_ink,
                     glyphs: own,
                 });
                 at += advance;
             }
+        } else {
+            let ink = ink_bounds(&font, run.font_size(), &coords, &glyphs);
+            out.ink = match (out.ink, ink) {
+                (Some(a), Some(b)) => Some(a.union(b)),
+                (a, b) => a.or(b),
+            };
         }
         if glyph_run.advance() != 0.0 {
             last_trim = trailing_trim;
@@ -456,34 +488,129 @@ fn utf16_offsets(text: &str) -> Vec<usize> {
 /// px (its default script: `DFLT`, else `latn`, else the first), as Chromium
 /// reads them for `measureText` and `textBaseline`.
 fn base_baselines(font: &FontData, size: f32) -> Option<Baselines> {
-    let font_ref = skrifa::FontRef::from_index(font.data.as_ref(), font.index).ok()?;
-    let upem = font_ref.head().ok()?.units_per_em();
-    if upem == 0 {
-        return None;
-    }
-    let base = font_ref.base().ok()?;
-    let axis = base.horiz_axis()?.ok()?;
-    let tags = axis.base_tag_list()?.ok()?;
-    let tags = tags.baseline_tags();
-    let scripts = axis.base_script_list().ok()?;
-    let records = scripts.base_script_records();
-    let record = [skrifa::Tag::new(b"DFLT"), skrifa::Tag::new(b"latn")]
-        .iter()
-        .find_map(|tag| records.iter().find(|r| r.base_script_tag() == *tag))
-        .or_else(|| records.first())?;
-    let script = record.base_script(scripts.offset_data()).ok()?;
-    let values = script.base_values()?.ok()?;
-    let coords = values.base_coords();
-    let scale = f64::from(size) / f64::from(upem);
-    let coord = |tag: &[u8; 4]| {
-        let i = tags.iter().position(|t| t.get() == skrifa::Tag::new(tag))?;
-        coords.get(i).ok().map(|c| f64::from(c.coordinate()) * scale)
+    let key = (font.data.id(), font.index);
+    let cached = BASE_CACHE.with(|cell| cell.borrow().get(&key).copied());
+    let (upem, hang, ideo) = match cached {
+        Some(Some(v)) => v,
+        Some(None) => return None,
+        None => {
+            let parsed = (|| {
+                let font_ref = skrifa::FontRef::from_index(font.data.as_ref(), font.index).ok()?;
+                let upem = font_ref.head().ok()?.units_per_em();
+                if upem == 0 {
+                    return None;
+                }
+                let base = font_ref.base().ok()?;
+                let axis = base.horiz_axis()?.ok()?;
+                let tags = axis.base_tag_list()?.ok()?;
+                let tags = tags.baseline_tags();
+                let scripts = axis.base_script_list().ok()?;
+                let records = scripts.base_script_records();
+                let record = [skrifa::Tag::new(b"DFLT"), skrifa::Tag::new(b"latn")]
+                    .iter()
+                    .find_map(|tag| records.iter().find(|r| r.base_script_tag() == *tag))
+                    .or_else(|| records.first())?;
+                let script = record.base_script(scripts.offset_data()).ok()?;
+                let values = script.base_values()?.ok()?;
+                let coords = values.base_coords();
+                let coord = |tag: &[u8; 4]| {
+                    let i = tags.iter().position(|t| t.get() == skrifa::Tag::new(tag))?;
+                    coords.get(i).ok().map(|c| c.coordinate())
+                };
+                Some((upem, coord(b"hang"), coord(b"ideo")))
+            })();
+            BASE_CACHE.with(|cell| {
+                let mut c = cell.borrow_mut();
+                if c.len() >= 1024 {
+                    c.clear();
+                }
+                c.insert(key, parsed);
+            });
+            parsed?
+        }
     };
-    Some(Baselines { hanging: coord(b"hang"), ideographic: coord(b"ideo") })
+    let scale = f64::from(size) / f64::from(upem);
+    Some(Baselines {
+        hanging: hang.map(|v| f64::from(v) * scale),
+        ideographic: ideo.map(|v| f64::from(v) * scale),
+    })
 }
 
 /// Ink bounds of `glyphs` (y down), from the outlines' control boxes.
 fn ink_bounds(font: &FontData, size: f32, coords: &[i16], glyphs: &[vello_cpu::Glyph]) -> Option<Rect> {
+    if glyphs.is_empty() {
+        return None;
+    }
+    if coords.is_empty() {
+        let blob_id = font.data.id();
+        let font_idx = font.index;
+        // Check cache first; lazily parse FontRef only on cache miss.
+        let mut bounds: Option<Rect> = None;
+        let mut misses = false;
+        GLYPH_INK_CACHE.with(|cell| {
+            let cache = cell.borrow();
+            for g in glyphs {
+                match cache.get(&(blob_id, font_idx, g.id)) {
+                    Some(Some(unit_r)) => {
+                        let scale = f64::from(size);
+                        let r = Rect::new(
+                            f64::from(g.x) + unit_r.x0 * scale,
+                            f64::from(g.y) - unit_r.y1 * scale,
+                            f64::from(g.x) + unit_r.x1 * scale,
+                            f64::from(g.y) - unit_r.y0 * scale,
+                        );
+                        bounds = Some(bounds.map_or(r, |b| b.union(r)));
+                    }
+                    Some(None) => {}
+                    None => {
+                        misses = true;
+                    }
+                }
+            }
+        });
+        if !misses {
+            return bounds;
+        }
+        let font_ref = skrifa::FontRef::from_index(font.data.as_ref(), font.index).ok()?;
+        let upem = f64::from(font_ref.head().ok()?.units_per_em());
+        if upem <= 0.0 {
+            return None;
+        }
+        let inv_upem = 1.0 / upem;
+        let outlines = font_ref.outline_glyphs();
+        let mut bounds: Option<Rect> = None;
+        let scale = f64::from(size);
+        GLYPH_INK_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.len() >= 8192 {
+                cache.clear();
+            }
+            for g in glyphs {
+                let key = (blob_id, font_idx, g.id);
+                let unit_r = if let Some(&cached) = cache.get(&key) {
+                    cached
+                } else {
+                    let computed = outlines.get(skrifa::GlyphId::new(g.id)).and_then(|outline| {
+                        let mut pen = BoundsPen::default();
+                        outline.draw(DrawSettings::unhinted(Size::unscaled(), LocationRef::default()), &mut pen).ok()?;
+                        pen.rect().map(|r| Rect::new(r.x0 * inv_upem, r.y0 * inv_upem, r.x1 * inv_upem, r.y1 * inv_upem))
+                    });
+                    cache.insert(key, computed);
+                    computed
+                };
+                if let Some(unit_r) = unit_r {
+                    let r = Rect::new(
+                        f64::from(g.x) + unit_r.x0 * scale,
+                        f64::from(g.y) - unit_r.y1 * scale,
+                        f64::from(g.x) + unit_r.x1 * scale,
+                        f64::from(g.y) - unit_r.y0 * scale,
+                    );
+                    bounds = Some(bounds.map_or(r, |b| b.union(r)));
+                }
+            }
+        });
+        return bounds;
+    }
     let font_ref = skrifa::FontRef::from_index(font.data.as_ref(), font.index).ok()?;
     let outlines = font_ref.outline_glyphs();
     let coords: &[skrifa::instance::NormalizedCoord] = bytemuck::cast_slice(coords);

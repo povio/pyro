@@ -97,30 +97,27 @@ pub fn decode_oriented(bytes: &[u8], oriented: bool) -> Option<Pixmap> {
         let (pixels, w, h) = unorient_raster(&raster, stored_width, stored_height, oriented)?;
         return crate::pixmap_from_straight(pixels, w, h);
     }
+    use image::ImageDecoder;
     let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(crate::MAX_SIDE);
     limits.max_image_height = Some(crate::MAX_SIDE);
     limits.max_alloc = Some(MAX_DECODE_BYTES);
     reader.limits(limits);
-    let (w, h) = reader.into_dimensions().ok()?;
+    let mut decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
     if !valid_size(w, h) {
         return None;
     }
-    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(MAX_DECODE_BYTES);
-    reader.limits(limits);
-    let image = if oriented {
-        use image::ImageDecoder;
-        let mut decoder = reader.into_decoder().ok()?;
-        let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
-        let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
-        image.apply_orientation(orientation);
-        image
+    let orientation = if oriented {
+        decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms)
     } else {
-        reader.decode().ok()?
+        image::metadata::Orientation::NoTransforms
     };
+    let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
+    if oriented {
+        image.apply_orientation(orientation);
+    }
     let rgba = image.into_rgba8();
     let (w, h) = rgba.dimensions();
     crate::pixmap_from_straight(rgba.into_raw(), w, h)
@@ -213,17 +210,20 @@ pub fn png_cicp(bytes: &[u8]) -> Option<[u8; 4]> {
 /// Decodes a PNG's raw pixel values without applying ICC/cICP color-space conversion to sRGB,
 /// preserving wide-gamut / linear-light channels for callers that track the cICP color space.
 pub fn decode_raw_png_bitmap(bytes: &[u8], page: &pyro_raster::PageRasters) -> Option<crate::Bitmap> {
-    let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
-    let (w, h) = reader.into_dimensions().ok()?;
+    use image::ImageDecoder;
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(crate::MAX_SIDE);
+    limits.max_image_height = Some(crate::MAX_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    reader.limits(limits);
+    let decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
     if !valid_size(w, h) {
         return None;
     }
     let charge = page.reserve(w as usize * h as usize * 4).ok()?;
-    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(MAX_DECODE_BYTES);
-    reader.limits(limits);
-    let rgba = reader.decode().ok()?.into_rgba8();
+    let rgba = image::DynamicImage::from_decoder(decoder).ok()?.into_rgba8();
     let (w, h) = rgba.dimensions();
     let pixmap = crate::pixmap_from_straight(rgba.into_raw(), w, h)?;
     let mut bitmap = crate::Bitmap::new(pixmap)?;
@@ -492,6 +492,21 @@ pub fn encode_rgba16_png_with_cicp(
     let bytes: Vec<u8> = rgba16.iter().flat_map(|v| v.to_be_bytes()).collect();
     w.write_image_data(&bytes).ok()?;
     w.finish().ok()?;
+    Some(out)
+}
+
+/// Encodes premultiplied RGBA rows (`width` by `height`) directly as JPEG (over black)
+/// without an intermediate unpremultiply/re-premultiply roundtrip.
+pub fn encode_premultiplied_jpeg(premul_rgba: &[u8], width: u32, height: u32, quality: f32) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+    for p in premul_rgba.chunks_exact(4) {
+        rgb.extend_from_slice(&p[..3]);
+    }
+    let quality = (quality.clamp(0.0, 1.0) * 100.0).round().max(1.0) as u8;
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
+        .encode(&rgb, width, height, image::ExtendedColorType::Rgb8)
+        .ok()?;
     Some(out)
 }
 

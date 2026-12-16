@@ -6,13 +6,15 @@
 //! page's `bezierCurveTo(1e300, ...)` finishes. Other paths are drawn as
 //! they are, at the cost of one scan of their points.
 
+use std::borrow::Cow;
+
 use kurbo::{BezPath, ParamCurve, PathEl, Point};
 
 /// Points on a curve with a control point out of range (a visible part of
 /// such a curve is then drawn as lines between them).
 const STEPS: usize = 64;
 
-pub(crate) fn guard_path(path: &BezPath, width: u32, height: u32) -> BezPath {
+pub(crate) fn guard_path<'a>(path: &'a BezPath, width: u32, height: u32) -> Cow<'a, BezPath> {
     let limit = 1e6 + 64.0 * f64::from(width.max(height));
     let out_of_range = |p: &Point| !(p.x.abs() <= limit && p.y.abs() <= limit);
     let huge = path.elements().iter().any(|el| match el {
@@ -22,7 +24,7 @@ pub(crate) fn guard_path(path: &BezPath, width: u32, height: u32) -> BezPath {
         PathEl::ClosePath => false,
     });
     if !huge {
-        return path.clone();
+        return Cow::Borrowed(path);
     }
     // Points beyond any useful range keep their direction from the origin.
     let tame = |p: Point| {
@@ -97,7 +99,7 @@ pub(crate) fn guard_path(path: &BezPath, width: u32, height: u32) -> BezPath {
             out.close_path();
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 fn flatten_into(points: &mut Vec<Point>, curve: [PathEl; 2]) {

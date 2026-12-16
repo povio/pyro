@@ -334,6 +334,14 @@ pub struct Surface {
     /// The straight-alpha RGBA of [`Surface::straight_rgba`], for the
     /// generation it was made at.
     straight: Option<(u64, Arc<Vec<u8>>)>,
+    /// The premultiplied-alpha RGBA of [`Surface::premultiplied_rgba`], for the
+    /// generation it was made at.
+    premul: Option<(u64, Arc<Vec<u8>>)>,
+    /// Reusable scratch buffers for non-batched draws and clip masks.
+    scratch_ctx: Option<Box<Batch>>,
+    scratch_pixmap: Option<Pixmap>,
+    scratch_shadow: Option<Pixmap>,
+    cached_clip: Option<(Vec<ClipPath>, Arc<Vec<u8>>)>,
     /// pyro: the surfaces `beginLayer` set aside: the bitmap, batch, and recorded ops of each
     /// enclosing level, outermost first. The fields above are the innermost layer's (transparent
     /// black when it starts), so every draw goes to the open layer without the callers knowing.
@@ -437,7 +445,21 @@ pub fn valid_size(width: u32, height: u32) -> bool {
 
 impl Surface {
     pub fn new(width: u32, height: u32) -> Surface {
-        Surface { width, height, pixmap: None, batch: None, generation: 0, straight: None, layers: Vec::new(), opaque: false }
+        Surface {
+            width,
+            height,
+            pixmap: None,
+            batch: None,
+            generation: 0,
+            straight: None,
+            premul: None,
+            scratch_ctx: None,
+            scratch_pixmap: None,
+            scratch_shadow: None,
+            cached_clip: None,
+            layers: Vec::new(),
+            opaque: false,
+        }
     }
 
     /// Makes the surface opaque: its context was created with `alpha: false`. Called before
@@ -545,6 +567,8 @@ impl Surface {
         };
         self.layers.push(parent);
         self.straight = None;
+        self.premul = None;
+        self.cached_clip = None;
     }
 
     /// HTML `endLayer()`: the innermost layer is drawn onto its parent, whole and in device
@@ -652,7 +676,7 @@ impl Surface {
                     fg.data_as_u8_slice(),
                     alpha,
                     op,
-                    mask.as_deref(),
+                    mask.as_deref().map(Vec::as_slice),
                 );
                 self.force_opaque();
                 self.changed();
@@ -683,6 +707,8 @@ impl Surface {
         self.pixmap = frame.pixmap;
         self.batch = frame.batch;
         self.straight = None;
+        self.premul = None;
+        self.cached_clip = None;
     }
 
     /// Changes whenever the pixels may have.
@@ -697,6 +723,11 @@ impl Surface {
         self.pixmap = None;
         self.batch = None;
         self.straight = None;
+        self.premul = None;
+        self.scratch_ctx = None;
+        self.scratch_pixmap = None;
+        self.scratch_shadow = None;
+        self.cached_clip = None;
         self.layers.clear();
         self.generation += 1;
         // (An opaque canvas is opaque black again: no bitmap reads as that.)
@@ -758,9 +789,10 @@ impl Surface {
 
     fn changed(&mut self) {
         self.generation += 1;
-        // The straight copy is stale: release it now rather than at the next
+        // The straight/premul copies are stale: release them now rather than at the next
         // snapshot.
         self.straight = None;
+        self.premul = None;
     }
 
     /// The bitmap as it is now (premultiplied), `None` while nothing was
@@ -811,14 +843,21 @@ impl Surface {
             return Some(Arc::new(frame.pixmap.as_ref()?.data_as_u8_slice().to_vec()));
         }
         let pixmap = self.pixmap.as_ref()?;
-        Some(Arc::new(pixmap.data_as_u8_slice().to_vec()))
+        if let Some((generation, data)) = &self.premul {
+            if *generation == self.generation {
+                return Some(data.clone());
+            }
+        }
+        let data = Arc::new(pixmap.data_as_u8_slice().to_vec());
+        self.premul = Some((self.generation, data.clone()));
+        Some(data)
     }
 
     /// Fills `path` (device coordinates).
     pub fn fill(&mut self, path: &BezPath, evenodd: bool, paint: &Paint, state: &DrawState<'_>) {
         let path = fine_flatten(guard_path(path, self.width, self.height), self.width, self.height);
         self.record_layer_op(|| LayerOp::Fill {
-            path: path.clone(),
+            path: path.as_ref().clone(),
             evenodd,
             paint: paint.clone(),
             state: OwnedDrawState::from_ref(state),
@@ -840,12 +879,12 @@ impl Surface {
         }
         let guarded = guard_path(path, self.width, self.height);
         self.record_layer_op(|| LayerOp::Stroke {
-            path: guarded.clone(),
+            path: guarded.as_ref().clone(),
             stroke: stroke.clone(),
             paint: paint.clone(),
             state: OwnedDrawState::from_ref(state),
         });
-        let user = t.inverse() * guarded;
+        let user = t.inverse() * guarded.as_ref();
         let mut stroke = stroke.clone();
         // A pen wider than the canvas many times over covers what the
         // canvas shows; the stroker's work grows with the width. pyro: the
@@ -893,7 +932,7 @@ impl Surface {
             let bounds = user.bounding_box();
             let max_dim = 16.0 * f64::from(self.width.max(self.height)).max(256.0) / scale.max(1e-3);
             if bounds.width() <= max_dim && bounds.height() <= max_dim {
-                let tol = (0.01 / scale.max(1e-3)).min(0.01);
+                let tol = (0.05 / scale.max(1e-3)).min(0.05);
                 let expanded = kurbo::stroke(user.elements().iter().copied(), &stroke, &kurbo::StrokeOpts::default(), tol);
                 let mut flat = BezPath::new();
                 kurbo::flatten(expanded.elements().iter().copied(), tol, |el| flat.push(el));
@@ -941,7 +980,8 @@ impl Surface {
             return;
         }
         // The destination as a device path, guarded like any other.
-        let path = guard_path(&(t * dst.to_path(0.1)), self.width, self.height);
+        let raw_path = t * dst.to_path(0.1);
+        let path = guard_path(&raw_path, self.width, self.height);
         self.draw(&paint, state, Affine::IDENTITY, &mut |ctx, _| ctx.fill_path(&path));
     }
 
@@ -965,7 +1005,8 @@ impl Surface {
         if !invertible(t) {
             return;
         }
-        let path = guard_path(&(t * dst.to_path(0.1)), self.width, self.height);
+        let raw_path = t * dst.to_path(0.1);
+        let path = guard_path(&raw_path, self.width, self.height);
         let paint = Paint::Color(Color::from_rgba8(0, 0, 0, 0));
         self.draw(&paint, state, Affine::IDENTITY, &mut |ctx, _| ctx.fill_path(&path));
     }
@@ -1044,13 +1085,13 @@ impl Surface {
             return;
         }
         self.flush();
-        let coverage = coverage(w, h, &mut |ctx| {
+        let coverage = coverage_with(&mut self.scratch_ctx, &mut self.scratch_pixmap, w, h, &mut |ctx| {
             ctx.set_transform(transform);
             ctx.fill_rect(&rect);
         });
         let mask = self.clip_mask(clip);
         let Some(pixmap) = self.pixmap_mut() else { return };
-        composite::clear(pixmap.data_as_u8_slice_mut(), &coverage, mask.as_deref());
+        composite::clear(pixmap.data_as_u8_slice_mut(), &coverage, mask.as_deref().map(Vec::as_slice));
         // (An opaque canvas clears to opaque black: the premultiplied colour is 0 there. Only the
         // rectangle's pixels were touched, with a pixel to spare for its antialiased edge.)
         let edge = |v: f64, limit: u16| v.clamp(0.0, f64::from(limit)) as usize;
@@ -1146,6 +1187,13 @@ impl Surface {
     /// [`Surface::encode`] with an optional PNG `cICP` color-space chunk.
     pub fn encode_with_cicp(&mut self, encoding: Encoding, cicp: Option<[u8; 4]>) -> Option<Vec<u8>> {
         let (w, h) = self.drawable()?;
+        if let Encoding::Jpeg(quality) = encoding {
+            let premul = match self.premultiplied_rgba() {
+                Some(data) => data,
+                None => Arc::new(vec![0; usize::from(w) * usize::from(h) * 4]),
+            };
+            return codec::encode_premultiplied_jpeg(&premul, u32::from(w), u32::from(h), quality);
+        }
         let rgba = match self.straight_rgba() {
             Some(data) => data,
             None => Arc::new(vec![0; usize::from(w) * usize::from(h) * 4]),
@@ -1187,32 +1235,40 @@ impl Surface {
         // to the source before the filter (and its shadow), so e.g. drop-shadow
         // uses the attenuated alpha and composites the semi-transparent source over it.
         let (emit_alpha, composite_alpha) = if filter.is_some() { (alpha, 1.0) } else { (1.0, alpha) };
-        let mut ctx = settings(w, h);
-        let mut resources = Resources::new();
-        emit(&mut ctx, &mut resources, paint, state, geometry, emit_alpha, &[], (w, h), draw);
-        let mut source = Pixmap::new(w, h);
-        ctx.flush();
-        ctx.render(&mut source, &mut resources);
+        let mut scratch = take_scratch_ctx(&mut self.scratch_ctx, w, h);
+        emit(&mut scratch.ctx, &mut scratch.resources, paint, state, geometry, emit_alpha, &[], (w, h), draw);
+        let mut source = take_scratch_pixmap(&mut self.scratch_pixmap, w, h);
+        scratch.ctx.flush();
+        scratch.ctx.render(&mut source, &mut scratch.resources);
+        scratch.ctx.reset();
+        self.scratch_ctx = Some(scratch);
         // pyro: the filter applies to the draw's output before its shadow and compositing (HTML
         // canvas drawing model).
+        let mut filtered_source = None;
         if let (Some(filter), Some(render)) = (filter, FILTER_RENDERER.get()) {
             if let Some(filtered) = render(&source, filter).filter(|p| p.width() == w && p.height() == h) {
-                source = filtered;
+                filtered_source = Some(filtered);
             }
         }
         // pyro: the shadow is cast by the whole drawing, also its parts off the bitmap that its
         // offset or blur bring onto it, so (without a filter, which needs the drawing at the
         // bitmap's size) its source is rendered apart, already offset, with room for the blur.
         let shadow_source = match shadow {
-            Some(shadow) if filter.is_none() => Some(shadow_source(paint, state, geometry, (w, h), &shadow, draw)),
+            Some(shadow) if filter.is_none() => {
+                Some(shadow_source(&mut self.scratch_shadow, paint, state, geometry, (w, h), &shadow, draw))
+            }
             _ => None,
         };
         let mask = self.clip_mask(state.clip);
         let op = state.composite;
-        let Some(pixmap) = self.pixmap_mut() else { return };
+        let src_ref = filtered_source.as_ref().unwrap_or(&source);
+        let Some(pixmap) = self.pixmap_mut() else {
+            self.scratch_pixmap = Some(source);
+            return;
+        };
         if let Some(shadow) = shadow {
             let shadow = match shadow_source {
-                Some(ShadowSource { pixmap: s, pad }) => composite::shadow_cropped(
+                Some((ref s, pad)) => composite::shadow_cropped(
                     s.data_as_u8_slice(),
                     usize::from(s.width()),
                     usize::from(s.height()),
@@ -1221,34 +1277,49 @@ impl Surface {
                     usize::from(h),
                     &shadow,
                 ),
-                None => composite::shadow(source.data_as_u8_slice(), usize::from(w), usize::from(h), &shadow),
+                None => composite::shadow(src_ref.data_as_u8_slice(), usize::from(w), usize::from(h), &shadow),
             };
             composite::apply_with_shadow(
                 pixmap.data_as_u8_slice_mut(),
                 &shadow,
-                source.data_as_u8_slice(),
+                src_ref.data_as_u8_slice(),
                 composite_alpha,
                 op,
-                mask.as_deref(),
+                mask.as_deref().map(Vec::as_slice),
             );
         } else {
-            composite::apply(pixmap.data_as_u8_slice_mut(), source.data_as_u8_slice(), composite_alpha, op, mask.as_deref());
+            composite::apply(
+                pixmap.data_as_u8_slice_mut(),
+                src_ref.data_as_u8_slice(),
+                composite_alpha,
+                op,
+                mask.as_deref().map(Vec::as_slice),
+            );
         }
+        if let Some((s, _)) = shadow_source {
+            self.scratch_shadow = Some(s);
+        }
+        self.scratch_pixmap = Some(source);
         self.force_opaque();
         self.changed();
     }
 
     /// The clipping region's coverage per pixel, `None` without clipping.
-    fn clip_mask(&self, clip: &[ClipPath]) -> Option<Vec<u8>> {
+    fn clip_mask(&mut self, clip: &[ClipPath]) -> Option<Arc<Vec<u8>>> {
         if clip.is_empty() {
             return None;
+        }
+        if let Some((cached_clip, cached_mask)) = &self.cached_clip {
+            if cached_clip.as_slice() == clip {
+                return Some(cached_mask.clone());
+            }
         }
         let (w, h) = self.drawable()?;
         let paths: Vec<ClipPath> = clip
             .iter()
-            .map(|c| ClipPath { path: guard_path(&c.path, self.width, self.height), evenodd: c.evenodd })
+            .map(|c| ClipPath { path: guard_path(&c.path, self.width, self.height).into_owned(), evenodd: c.evenodd })
             .collect();
-        Some(coverage(w, h, &mut |ctx| {
+        let mask = Arc::new(coverage_with(&mut self.scratch_ctx, &mut self.scratch_pixmap, w, h, &mut |ctx| {
             for c in &paths {
                 ctx.set_fill_rule(if c.evenodd { Fill::EvenOdd } else { Fill::NonZero });
                 ctx.push_clip_path(&c.path);
@@ -1257,26 +1328,42 @@ impl Surface {
             for _ in &paths {
                 ctx.pop_clip();
             }
-        }))
+        }));
+        self.cached_clip = Some((clip.to_vec(), mask.clone()));
+        Some(mask)
     }
 }
 
-/// A draw's shadow source: the drawing offset by the shadow's offset, on a
-/// bitmap `pad` pixels larger than the canvas on each side (the reach of the
-/// blur), so geometry off the canvas still casts its shadow onto it.
-struct ShadowSource {
-    pixmap: Pixmap,
-    pad: usize,
+fn take_scratch_ctx(slot: &mut Option<Box<Batch>>, w: u16, h: u16) -> Box<Batch> {
+    if let Some(mut b) = slot.take() {
+        if b.ctx.width() == w && b.ctx.height() == h {
+            b.ctx.reset();
+            b.ops = 0;
+            return b;
+        }
+    }
+    Box::new(Batch { ctx: settings(w, h), resources: Resources::new(), ops: 0 })
+}
+
+fn take_scratch_pixmap(slot: &mut Option<Pixmap>, w: u16, h: u16) -> Pixmap {
+    if let Some(mut p) = slot.take() {
+        if p.width() == w && p.height() == h {
+            p.data_as_u8_slice_mut().fill(0);
+            return p;
+        }
+    }
+    Pixmap::new(w, h)
 }
 
 fn shadow_source(
+    scratch_shadow: &mut Option<Pixmap>,
     paint: &Paint,
     state: &DrawState<'_>,
     geometry: Affine,
     (w, h): (u16, u16),
     shadow: &Shadow,
     draw: &mut dyn FnMut(&mut RenderContext, &mut Resources),
-) -> ShadowSource {
+) -> (Pixmap, usize) {
     let side = u32::from(w.max(h));
     // Room for the blur (three box passes of `composite::blur_box` each),
     // bounded so the bitmap stays a valid canvas size.
@@ -1290,12 +1377,12 @@ fn shadow_source(
         pad /= 2;
     }
     let (pw, ph) = ((u32::from(w) + 2 * pad) as u16, (u32::from(h) + 2 * pad) as u16);
-    let mut pixmap = Pixmap::new(pw, ph);
+    let mut pixmap = take_scratch_pixmap(scratch_shadow, pw, ph);
     // Geometry within range of the canvas (see `guard`) cannot be offset onto
     // it from farther than this.
     let far = 2.0 * (1e6 + 64.0 * f64::from(side));
     if !(shadow.offset.x.abs() <= far && shadow.offset.y.abs() <= far) {
-        return ShadowSource { pixmap, pad: pad as usize };
+        return (pixmap, pad as usize);
     }
     let shift = Affine::translate(shadow.offset + Vec2::new(f64::from(pad), f64::from(pad)));
     let shifted = DrawState { transform: shift * state.transform, ..state.clone() };
@@ -1304,19 +1391,28 @@ fn shadow_source(
     emit(&mut ctx, &mut resources, paint, &shifted, shift * geometry, 1.0, &[], (pw, ph), draw);
     ctx.flush();
     ctx.render(&mut pixmap, &mut resources);
-    ShadowSource { pixmap, pad: pad as usize }
+    (pixmap, pad as usize)
 }
 
 /// The coverage (alpha) of what `draw` fills, per pixel.
-fn coverage(w: u16, h: u16, draw: &mut dyn FnMut(&mut RenderContext)) -> Vec<u8> {
-    let mut ctx = settings(w, h);
-    ctx.set_paint(Color::WHITE);
-    draw(&mut ctx);
-    let mut pixmap = Pixmap::new(w, h);
-    let mut resources = Resources::new();
-    ctx.flush();
-    ctx.render(&mut pixmap, &mut resources);
-    pixmap.data_as_u8_slice().chunks_exact(4).map(|p| p[3]).collect()
+fn coverage_with(
+    scratch_ctx: &mut Option<Box<Batch>>,
+    scratch_pixmap: &mut Option<Pixmap>,
+    w: u16,
+    h: u16,
+    draw: &mut dyn FnMut(&mut RenderContext),
+) -> Vec<u8> {
+    let mut scratch = take_scratch_ctx(scratch_ctx, w, h);
+    scratch.ctx.set_paint(Color::WHITE);
+    draw(&mut scratch.ctx);
+    let mut pixmap = take_scratch_pixmap(scratch_pixmap, w, h);
+    scratch.ctx.flush();
+    scratch.ctx.render(&mut pixmap, &mut scratch.resources);
+    scratch.ctx.reset();
+    *scratch_ctx = Some(scratch);
+    let out = pixmap.data_as_u8_slice().chunks_exact(4).map(|p| p[3]).collect();
+    *scratch_pixmap = Some(pixmap);
+    out
 }
 
 /// Where `drawImage` puts an image of `size`: `src` clipped to the image and
@@ -1526,7 +1622,7 @@ const MAX_UNION_POINTS: usize = 50_000;
 /// a large ellipse came out a twentieth uncovered at the edge (WPT 2d.path.arc.scale.1, exact
 /// pixels). A path far larger than the canvas keeps its curves (the segment count grows with the
 /// square root of the size).
-fn fine_flatten(path: BezPath, width: u32, height: u32) -> BezPath {
+fn fine_flatten<'a>(path: std::borrow::Cow<'a, BezPath>, width: u32, height: u32) -> std::borrow::Cow<'a, BezPath> {
     if !path.elements().iter().any(|el| matches!(el, PathEl::QuadTo(..) | PathEl::CurveTo(..))) {
         return path;
     }
@@ -1536,8 +1632,8 @@ fn fine_flatten(path: BezPath, width: u32, height: u32) -> BezPath {
         return path;
     }
     let mut out = BezPath::new();
-    kurbo::flatten(path.elements().iter().copied(), 0.01, |el| out.push(el));
-    out
+    kurbo::flatten(path.elements().iter().copied(), 0.05, |el| out.push(el));
+    std::borrow::Cow::Owned(out)
 }
 
 /// Dash periods along one stroke past which dashes are dropped.
@@ -1728,6 +1824,18 @@ fn gradient_paint(g: &Gradient, alpha: f32) -> Option<peniko::Gradient> {
     if g.stops.is_empty() {
         return None;
     }
+    let alpha_bits = alpha.to_bits();
+    thread_local! {
+        static GRAD_CACHE: std::cell::RefCell<Vec<(Gradient, u32, peniko::Gradient)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if let Some(cached) = GRAD_CACHE.with(|cell| {
+        cell.borrow()
+            .iter()
+            .find(|(cg, ca, _)| *ca == alpha_bits && cg == g)
+            .map(|(_, _, p)| p.clone())
+    }) {
+        return Some(cached);
+    }
     let mut stops: Vec<(f32, Color)> = g.stops.iter().map(|(o, c)| (*o, c.multiply_alpha(alpha))).collect();
     // Stable: stops at one offset keep their order (a hard transition).
     stops.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1795,6 +1903,13 @@ fn gradient_paint(g: &Gradient, alpha: f32) -> Option<peniko::Gradient> {
     }
     let mut gradient = gradient.with_stops(&stops[..]);
     gradient.interpolation_alpha_space = peniko::InterpolationAlphaSpace::Unpremultiplied;
+    GRAD_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.len() >= 8 {
+            cache.remove(0);
+        }
+        cache.push((g.clone(), alpha_bits, gradient.clone()));
+    });
     Some(gradient)
 }
 
@@ -1805,22 +1920,45 @@ pub fn premultiply(data: &mut [u8]) {
         if a == 255 {
             continue;
         }
+        if a == 0 {
+            p[..3].fill(0);
+            continue;
+        }
         for c in &mut p[..3] {
-            *c = ((u32::from(*c) * a + 127) / 255) as u8;
+            let t = u32::from(*c) * a + 128;
+            *c = ((t + (t >> 8)) >> 8) as u8;
         }
     }
 }
 
 /// Premultiplied to straight, rounding as browsers do.
 pub fn unpremultiply(data: &mut [u8]) {
+    static RECIP: std::sync::LazyLock<[u64; 256]> = std::sync::LazyLock::new(|| {
+        let mut t = [0u64; 256];
+        let mut a = 1usize;
+        while a < 256 {
+            t[a] = (1u64 << 32) / (a as u64) + 1;
+            a += 1;
+        }
+        t
+    });
+    let recip_table = &*RECIP;
     for p in data.chunks_exact_mut(4) {
         let a = u32::from(p[3]);
         match a {
             255 => {}
             0 => p[..3].fill(0),
+            1 => {
+                p[0] = if p[0] == 0 { 0 } else { 255 };
+                p[1] = if p[1] == 0 { 0 } else { 255 };
+                p[2] = if p[2] == 0 { 0 } else { 255 };
+            }
             _ => {
+                let recip = recip_table[a as usize];
+                let half_a = a >> 1;
                 for c in &mut p[..3] {
-                    *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
+                    let n = u64::from(u32::from(*c) * 255 + half_a);
+                    *c = ((n * recip) >> 32).min(255) as u8;
                 }
             }
         }

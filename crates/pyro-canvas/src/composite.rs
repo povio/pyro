@@ -71,10 +71,95 @@ pub(crate) fn apply_with_shadow(dst: &mut [u8], shadow: &[u8], src: &[u8], alpha
     }
 }
 
+#[inline]
+fn div255(x: u32) -> u8 {
+    let t = x + 128;
+    ((t + (t >> 8)) >> 8) as u8
+}
+
+#[inline]
+fn porter_duff_u8(s: [u8; 4], d: [u8; 4], fa: u32, fb: u32) -> [u8; 4] {
+    [
+        div255(u32::from(s[0]) * fa + u32::from(d[0]) * fb).min(255),
+        div255(u32::from(s[1]) * fa + u32::from(d[1]) * fb).min(255),
+        div255(u32::from(s[2]) * fa + u32::from(d[2]) * fb).min(255),
+        div255(u32::from(s[3]) * fa + u32::from(d[3]) * fb).min(255),
+    ]
+}
+
+#[inline]
+fn is_porter_duff(op: Composite) -> bool {
+    matches!(
+        op,
+        Composite::SourceOver
+            | Composite::SourceIn
+            | Composite::SourceOut
+            | Composite::SourceAtop
+            | Composite::DestinationOver
+            | Composite::DestinationIn
+            | Composite::DestinationOut
+            | Composite::DestinationAtop
+            | Composite::Destination
+            | Composite::Copy
+            | Composite::Clear
+            | Composite::Xor
+            | Composite::Lighter
+            | Composite::PlusLighter
+    )
+}
+
+#[inline]
+fn pixel_u8(s: [u8; 4], d: [u8; 4], op: Composite) -> [u8; 4] {
+    let sa = u32::from(s[3]);
+    let da = u32::from(d[3]);
+    match op {
+        Composite::SourceOver => porter_duff_u8(s, d, 255, 255 - sa),
+        Composite::SourceIn => porter_duff_u8(s, d, da, 0),
+        Composite::SourceOut => porter_duff_u8(s, d, 255 - da, 0),
+        Composite::SourceAtop => porter_duff_u8(s, d, da, 255 - sa),
+        Composite::DestinationOver => porter_duff_u8(s, d, 255 - da, 255),
+        Composite::DestinationIn => porter_duff_u8(s, d, 0, sa),
+        Composite::DestinationOut => porter_duff_u8(s, d, 0, 255 - sa),
+        Composite::DestinationAtop => porter_duff_u8(s, d, 255 - da, sa),
+        Composite::Destination => d,
+        Composite::Copy => s,
+        Composite::Clear => [0; 4],
+        Composite::Xor => porter_duff_u8(s, d, 255 - da, 255 - sa),
+        Composite::Lighter | Composite::PlusLighter => [
+            s[0].saturating_add(d[0]),
+            s[1].saturating_add(d[1]),
+            s[2].saturating_add(d[2]),
+            s[3].saturating_add(d[3]),
+        ],
+        _ => unreachable!(),
+    }
+}
+
 /// Composites `src` onto `dst` (same size, premultiplied) with `alpha`, `op`
 /// and the clip `mask` (coverage per pixel).
 pub(crate) fn apply(dst: &mut [u8], src: &[u8], alpha: f32, op: Composite, mask: Option<&[u8]>) {
     let skip_transparent = bounded(op);
+    if (alpha - 1.0).abs() < 1e-6 && is_porter_duff(op) {
+        for (i, (d, s)) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)).enumerate() {
+            let m = mask.map_or(255, |m| m[i]);
+            if m == 0 || (skip_transparent && s[3] == 0) {
+                continue;
+            }
+            let sp = [s[0], s[1], s[2], s[3]];
+            let dp = [d[0], d[1], d[2], d[3]];
+            let out = pixel_u8(sp, dp, op);
+            if m == 255 {
+                d.copy_from_slice(&out);
+            } else {
+                let mu = u32::from(m);
+                let inv = 255 - mu;
+                for k in 0..4 {
+                    d[k] = div255(u32::from(out[k]) * mu + u32::from(dp[k]) * inv);
+                }
+            }
+        }
+        return;
+    }
     for (i, (d, s)) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)).enumerate() {
         let m = mask.map_or(255, |m| m[i]);
         if m == 0 || skip_transparent && s[3] == 0 {
@@ -250,6 +335,17 @@ fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
     }
 }
 
+fn blur_reach(sigma: f64, side: usize) -> usize {
+    if !(sigma > 0.0) {
+        return 0;
+    }
+    if sigma <= 32.0 {
+        (sigma * 3.0).ceil().max(1.0) as usize
+    } else {
+        blur_box(sigma, side) * 3 / 2 + 2
+    }
+}
+
 /// A shadow of the premultiplied `src` (`w` by `h`): its alpha, offset,
 /// blurred (Gaussian with sigma blur/2, as three box blurs) and painted with
 /// the shadow color. Premultiplied.
@@ -267,45 +363,96 @@ pub(crate) fn shadow(src: &[u8], w: usize, h: usize, shadow: &Shadow) -> Vec<u8>
     };
     let sw = w + 2 * pad;
     let sh = h + 2 * pad;
-    let mut alpha = vec![0f32; sw * sh];
+
+    // Find tight non-zero alpha bounding box in `src` (only within visible/padded region).
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    for y in 0..h {
+        let row = &src[y * w * 4..(y + 1) * w * 4];
+        for (x, p) in row.chunks_exact(4).enumerate() {
+            if p[3] != 0 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x + 1);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y + 1);
+            }
+        }
+    }
+    if min_x >= max_x || min_y >= max_y {
+        return vec![0u8; w * h * 4];
+    }
+
+    let reach = blur_reach(sigma, sw.max(sh)) as i64;
     let pad_i = pad as i64;
-    for y in 0..sh as i64 {
-        let sy = y - pad_i - oy;
+    let bx0 = (min_x as i64 + pad_i + ox - reach).clamp(0, sw as i64) as usize;
+    let by0 = (min_y as i64 + pad_i + oy - reach).clamp(0, sh as i64) as usize;
+    let bx1 = (max_x as i64 + pad_i + ox + reach).clamp(0, sw as i64) as usize;
+    let by1 = (max_y as i64 + pad_i + oy + reach).clamp(0, sh as i64) as usize;
+    if bx0 >= bx1 || by0 >= by1 {
+        return vec![0u8; w * h * 4];
+    }
+    let bw = bx1 - bx0;
+    let bh = by1 - by0;
+    let mut alpha = vec![0f32; bw * bh];
+    for ly in 0..bh {
+        let sy = (by0 + ly) as i64 - pad_i - oy;
         if sy < 0 || sy >= h as i64 {
             continue;
         }
-        for x in 0..sw as i64 {
-            let sx = x - pad_i - ox;
-            if sx < 0 || sx >= w as i64 {
-                continue;
-            }
-            alpha[(y as usize) * sw + x as usize] = unit(src[((sy as usize) * w + sx as usize) * 4 + 3]);
+        let srow = &src[(sy as usize) * w * 4..((sy as usize) + 1) * w * 4];
+        let lx_start = (pad_i + ox - bx0 as i64).max(0) as usize;
+        let lx_end = (w as i64 + pad_i + ox - bx0 as i64).clamp(0, bw as i64) as usize;
+        for lx in lx_start..lx_end {
+            let sx = ((bx0 + lx) as i64 - pad_i - ox) as usize;
+            alpha[ly * bw + lx] = unit(srow[sx * 4 + 3]);
         }
     }
-    blur(&mut alpha, sw, sh, sigma);
-    if pad == 0 {
-        return colorize(&alpha, shadow);
-    }
-    let mut cut = Vec::with_capacity(w * h);
-    for y in 0..h {
-        let start = (y + pad) * sw + pad;
-        cut.extend_from_slice(&alpha[start..start + w]);
-    }
-    colorize(&cut, shadow)
+    blur(&mut alpha, bw, bh, sigma);
+    colorize_subrect(&alpha, bw, bh, bx0, by0, pad, w, h, shadow)
 }
 
 /// pyro: the shadow of a source already offset (see `lib::shadow_source`),
 /// `pad` pixels larger than the `w` by `h` bitmap on each side: blurred
 /// whole, then cut to the bitmap.
 pub(crate) fn shadow_cropped(src: &[u8], sw: usize, sh: usize, pad: usize, w: usize, h: usize, shadow: &Shadow) -> Vec<u8> {
-    let mut alpha: Vec<f32> = src.chunks_exact(4).map(|p| unit(p[3])).collect();
-    blur(&mut alpha, sw, sh, shadow.blur / 2.0);
-    let mut cut = Vec::with_capacity(w * h);
-    for y in 0..h {
-        let start = (y + pad) * sw + pad;
-        cut.extend_from_slice(&alpha[start..start + w]);
+    let sigma = shadow.blur / 2.0;
+    let mut min_x = sw;
+    let mut min_y = sh;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    for y in 0..sh {
+        let row = &src[y * sw * 4..(y + 1) * sw * 4];
+        for (x, p) in row.chunks_exact(4).enumerate() {
+            if p[3] != 0 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x + 1);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y + 1);
+            }
+        }
     }
-    colorize(&cut, shadow)
+    if min_x >= max_x || min_y >= max_y {
+        return vec![0u8; w * h * 4];
+    }
+    let reach = blur_reach(sigma, sw.max(sh));
+    let bx0 = min_x.saturating_sub(reach);
+    let by0 = min_y.saturating_sub(reach);
+    let bx1 = (max_x + reach).min(sw);
+    let by1 = (max_y + reach).min(sh);
+    let bw = bx1 - bx0;
+    let bh = by1 - by0;
+    let mut alpha = vec![0f32; bw * bh];
+    for ly in 0..bh {
+        let srow = &src[((by0 + ly) * sw + bx0) * 4..((by0 + ly) * sw + bx1) * 4];
+        let arow = &mut alpha[ly * bw..(ly + 1) * bw];
+        for (a, p) in arow.iter_mut().zip(srow.chunks_exact(4)) {
+            *a = unit(p[3]);
+        }
+    }
+    blur(&mut alpha, bw, bh, sigma);
+    colorize_subrect(&alpha, bw, bh, bx0, by0, pad, w, h, shadow)
 }
 
 /// The width of each of the three box passes approximating a Gaussian of
@@ -366,37 +513,94 @@ fn blur(alpha: &mut [f32], w: usize, h: usize, sigma: f64) {
 }
 
 fn gaussian_1d(data: &mut [f32], w: usize, h: usize, kernel: &[f32], radius: usize, horizontal: bool) {
-    let (lines, len, stride, step) = if horizontal { (h, w, w, 1) } else { (w, h, 1, w) };
-    let mut line = vec![0f32; len];
-    let r = radius as isize;
-    let len_i = len as isize;
-    for l in 0..lines {
-        let base = l * stride;
-        for (i, v) in line.iter_mut().enumerate() {
-            *v = data[base + i * step];
-        }
-        for i in 0..len {
-            let ii = i as isize;
-            let lo = (ii - r).max(0);
-            let hi = (ii + r).min(len_i - 1);
-            let mut acc = 0.0f32;
-            for j in lo..=hi {
-                acc += line[j as usize] * kernel[(j - ii + r) as usize];
+    if horizontal {
+        let mut line = vec![0f32; w];
+        let r = radius as isize;
+        let len_i = w as isize;
+        let interior_start = radius.min(w);
+        let interior_end = w.saturating_sub(radius).max(interior_start);
+        for l in 0..h {
+            let base = l * w;
+            line.copy_from_slice(&data[base..base + w]);
+            let dst = &mut data[base..base + w];
+            for i in 0..interior_start {
+                let ii = i as isize;
+                let lo = (ii - r).max(0);
+                let hi = (ii + r).min(len_i - 1);
+                let mut acc = 0.0f32;
+                for j in lo..=hi {
+                    acc += line[j as usize] * kernel[(j - ii + r) as usize];
+                }
+                dst[i] = acc;
             }
-            data[base + i * step] = acc;
+            for i in interior_start..interior_end {
+                let win = &line[i - radius..=i + radius];
+                let mut acc = 0.0f32;
+                for (v, k) in win.iter().zip(kernel.iter()) {
+                    acc += *v * *k;
+                }
+                dst[i] = acc;
+            }
+            for i in interior_end..w {
+                let ii = i as isize;
+                let lo = (ii - r).max(0);
+                let hi = (ii + r).min(len_i - 1);
+                let mut acc = 0.0f32;
+                for j in lo..=hi {
+                    acc += line[j as usize] * kernel[(j - ii + r) as usize];
+                }
+                dst[i] = acc;
+            }
+        }
+    } else {
+        // Transpose to (h x w), run contiguous horizontal convolution, transpose back.
+        let mut trans = vec![0f32; w * h];
+        for y in 0..h {
+            let row = &data[y * w..(y + 1) * w];
+            for x in 0..w {
+                trans[x * h + y] = row[x];
+            }
+        }
+        gaussian_1d(&mut trans, h, w, kernel, radius, true);
+        for y in 0..h {
+            let row = &mut data[y * w..(y + 1) * w];
+            for x in 0..w {
+                row[x] = trans[x * h + y];
+            }
         }
     }
 }
 
-fn colorize(alpha: &[f32], shadow: &Shadow) -> Vec<u8> {
+fn colorize_subrect(
+    alpha: &[f32],
+    bw: usize,
+    bh: usize,
+    bx0: usize,
+    by0: usize,
+    pad: usize,
+    w: usize,
+    h: usize,
+    shadow: &Shadow,
+) -> Vec<u8> {
     let c = shadow.color.premultiply().components;
-    let mut out = vec![0u8; alpha.len() * 4];
-    for (o, a) in out.chunks_exact_mut(4).zip(alpha) {
-        if *a > 0.0 {
-            o[0] = byte(c[0] * a);
-            o[1] = byte(c[1] * a);
-            o[2] = byte(c[2] * a);
-            o[3] = byte(c[3] * a);
+    let mut out = vec![0u8; w * h * 4];
+    let ox0 = bx0.max(pad);
+    let oy0 = by0.max(pad);
+    let ox1 = (bx0 + bw).min(pad + w);
+    let oy1 = (by0 + bh).min(pad + h);
+    if ox0 >= ox1 || oy0 >= oy1 {
+        return out;
+    }
+    for py in oy0..oy1 {
+        let arow = &alpha[(py - by0) * bw + (ox0 - bx0)..(py - by0) * bw + (ox1 - bx0)];
+        let orow = &mut out[((py - pad) * w + (ox0 - pad)) * 4..((py - pad) * w + (ox1 - pad)) * 4];
+        for (o, &a) in orow.chunks_exact_mut(4).zip(arow) {
+            if a > 0.0 {
+                o[0] = byte(c[0] * a);
+                o[1] = byte(c[1] * a);
+                o[2] = byte(c[2] * a);
+                o[3] = byte(c[3] * a);
+            }
         }
     }
     out
