@@ -340,6 +340,8 @@ pub struct Surface {
     /// Reusable scratch buffers for non-batched draws and clip masks.
     scratch_ctx: Option<Box<Batch>>,
     scratch_pixmap: Option<Pixmap>,
+    scratch_sub_ctx: Option<Box<Batch>>,
+    scratch_sub_pixmap: Option<Pixmap>,
     scratch_shadow: Option<Pixmap>,
     scratch_shadow_ctx: Option<Box<Batch>>,
     cached_clip: Option<(Vec<ClipPath>, Arc<Vec<u8>>)>,
@@ -456,6 +458,8 @@ impl Surface {
             premul: None,
             scratch_ctx: None,
             scratch_pixmap: None,
+            scratch_sub_ctx: None,
+            scratch_sub_pixmap: None,
             scratch_shadow: None,
             scratch_shadow_ctx: None,
             cached_clip: None,
@@ -734,6 +738,8 @@ impl Surface {
         self.premul = None;
         self.scratch_ctx = None;
         self.scratch_pixmap = None;
+        self.scratch_sub_ctx = None;
+        self.scratch_sub_pixmap = None;
         self.scratch_shadow = None;
         self.scratch_shadow_ctx = None;
         self.cached_clip = None;
@@ -1344,7 +1350,7 @@ impl Surface {
             let (bw, bh) = ((dx1 - dx0) as u16, (dy1 - dy0) as u16);
             let shift = Affine::translate((-(dx0 as f64), -(dy0 as f64)));
             let shifted_state = DrawState { transform: shift * state.transform, ..state.clone() };
-            let mut sub_ctx = Box::new(Batch { ctx: settings(bw, bh), resources: Resources::new(), ops: 0 });
+            let mut sub_ctx = take_scratch_ctx(&mut self.scratch_sub_ctx, bw, bh);
             emit(
                 &mut sub_ctx.ctx,
                 &mut sub_ctx.resources,
@@ -1357,9 +1363,11 @@ impl Surface {
                 clip_pattern_band,
                 draw,
             );
-            let mut sub_pix = Pixmap::new(bw, bh);
+            let mut sub_pix = take_scratch_pixmap(&mut self.scratch_sub_pixmap, bw, bh);
             sub_ctx.ctx.flush();
             sub_ctx.ctx.render(&mut sub_pix, &mut sub_ctx.resources);
+            sub_ctx.ctx.reset();
+            self.scratch_sub_ctx = Some(sub_ctx);
             (Some(sub_pix), (dx0, dy0), usize::from(bw), None)
         } else {
             let mut scratch = take_scratch_ctx(&mut self.scratch_ctx, w, h);
@@ -1413,8 +1421,10 @@ impl Surface {
             .or(source_opt.as_ref())
             .map_or(&[], |p| p.data_as_u8_slice());
         let Some(pixmap) = self.pixmap_mut() else {
-            if !use_subrect {
-                if let Some(source) = source_opt {
+            if let Some(source) = source_opt {
+                if use_subrect {
+                    self.scratch_sub_pixmap = Some(source);
+                } else {
                     self.scratch_pixmap = Some(source);
                 }
             }
@@ -1487,11 +1497,13 @@ impl Surface {
                 mask.as_deref().map(Vec::as_slice),
             );
         }
-        if let Some(ShadowSource::Padded(s, _)) = shadow_source {
+        if let Some(ShadowSource::Padded(s, _) | ShadowSource::Subrect(s, _, _)) = shadow_source {
             self.scratch_shadow = Some(s);
         }
-        if !use_subrect {
-            if let Some(source) = source_opt {
+        if let Some(source) = source_opt {
+            if use_subrect {
+                self.scratch_sub_pixmap = Some(source);
+            } else {
                 self.scratch_pixmap = Some(source);
             }
         }
@@ -1646,11 +1658,13 @@ fn shadow_source_in(
             let (sw, sh) = (sw as u16, sh as u16);
             let shift = Affine::translate(shadow.offset - Vec2::new(sx0 as f64, sy0 as f64));
             let shifted = DrawState { transform: shift * state.transform, ..state.clone() };
-            let mut sub_ctx = Box::new(Batch { ctx: settings(sw, sh), resources: Resources::new(), ops: 0 });
+            let mut sub_ctx = take_scratch_ctx(scratch_shadow_ctx, sw, sh);
             emit(&mut sub_ctx.ctx, &mut sub_ctx.resources, paint, &shifted, shift * geometry, 1.0, &[], (sw, sh), true, draw);
-            let mut pixmap = Pixmap::new(sw, sh);
+            let mut pixmap = take_scratch_pixmap(scratch_shadow, sw, sh);
             sub_ctx.ctx.flush();
             sub_ctx.ctx.render(&mut pixmap, &mut sub_ctx.resources);
+            sub_ctx.ctx.reset();
+            *scratch_shadow_ctx = Some(sub_ctx);
             return ShadowSource::Subrect(pixmap, sx0 as isize, sy0 as isize);
         }
     }

@@ -426,9 +426,9 @@ pub(crate) fn apply_subrect_in(
                 Composite::Copy if alpha_full => {
                     for y in y0..y1 {
                         let d_off = y * width;
-                        let s_off = (y - src_oy) * src_stride - src_ox;
+                        let s_start = ((y - src_oy) * src_stride + (x0 - src_ox)) * 4;
                         dst[(d_off + x0) * 4..(d_off + x1) * 4]
-                            .copy_from_slice(&src[(s_off + x0) * 4..(s_off + x1) * 4]);
+                            .copy_from_slice(&src[s_start..s_start + (x1 - x0) * 4]);
                     }
                     return;
                 }
@@ -442,9 +442,9 @@ pub(crate) fn apply_subrect_in(
                 Composite::SourceOver if alpha_full => {
                     for y in y0..y1 {
                         let d_off = y * width;
-                        let s_off = (y - src_oy) * src_stride - src_ox;
+                        let s_start = ((y - src_oy) * src_stride + (x0 - src_ox)) * 4;
                         let d_row = &mut dst[(d_off + x0) * 4..(d_off + x1) * 4];
-                        let s_row = &src[(s_off + x0) * 4..(s_off + x1) * 4];
+                        let s_row = &src[s_start..s_start + (x1 - x0) * 4];
                         source_over_row(d_row, s_row);
                     }
                     return;
@@ -452,9 +452,9 @@ pub(crate) fn apply_subrect_in(
                 Composite::Lighter | Composite::PlusLighter if alpha_full => {
                     for y in y0..y1 {
                         let d_off = y * width;
-                        let s_off = (y - src_oy) * src_stride - src_ox;
+                        let s_start = ((y - src_oy) * src_stride + (x0 - src_ox)) * 4;
                         let d_row = &mut dst[(d_off + x0) * 4..(d_off + x1) * 4];
-                        let s_row = &src[(s_off + x0) * 4..(s_off + x1) * 4];
+                        let s_row = &src[s_start..s_start + (x1 - x0) * 4];
                         lighter_row(d_row, s_row);
                     }
                     return;
@@ -464,9 +464,9 @@ pub(crate) fn apply_subrect_in(
                     if op != Composite::Copy && op != Composite::Clear && op != Composite::Lighter && op != Composite::PlusLighter {
                         for y in y0..y1 {
                             let d_off = y * width;
-                            let s_off = (y - src_oy) * src_stride - src_ox;
+                            let s_start = ((y - src_oy) * src_stride + (x0 - src_ox)) * 4;
                             let d_row = &mut dst[(d_off + x0) * 4..(d_off + x1) * 4];
-                            let s_row = &src[(s_off + x0) * 4..(s_off + x1) * 4];
+                            let s_row = &src[s_start..s_start + (x1 - x0) * 4];
                             porter_duff_row_aarch64(d_row, s_row, alpha_u32 as u8, alpha_full, op);
                         }
                         return;
@@ -476,9 +476,9 @@ pub(crate) fn apply_subrect_in(
         }
         for y in y0..y1 {
             let d_off = y * width;
-            let s_off = (y - src_oy) * src_stride - src_ox;
+            let s_start = ((y - src_oy) * src_stride + (x0 - src_ox)) * 4;
             let d_row = &mut dst[(d_off + x0) * 4..(d_off + x1) * 4];
-            let s_row = &src[(s_off + x0) * 4..(s_off + x1) * 4];
+            let s_row = &src[s_start..s_start + (x1 - x0) * 4];
             let m_row = mask.map(|m| &m[d_off + x0..d_off + x1]);
             for (i, (d, s)) in d_row.chunks_exact_mut(4).zip(s_row.chunks_exact(4)).enumerate() {
                 let m = m_row.map_or(255, |m| m[i]);
@@ -514,18 +514,18 @@ pub(crate) fn apply_subrect_in(
     if mask.is_none() && is_fast_separable(op) {
         for y in y0..y1 {
             let d_off = y * width;
-            let s_off = (y - src_oy) * src_stride - src_ox;
+            let s_start = ((y - src_oy) * src_stride + (x0 - src_ox)) * 4;
             let d_row = &mut dst[(d_off + x0) * 4..(d_off + x1) * 4];
-            let s_row = &src[(s_off + x0) * 4..(s_off + x1) * 4];
+            let s_row = &src[s_start..s_start + (x1 - x0) * 4];
             separable_blend_row_aarch64(d_row, s_row, alpha, op);
         }
         return;
     }
     for y in y0..y1 {
         let d_off = y * width;
-        let s_off = (y - src_oy) * src_stride - src_ox;
+        let s_start = ((y - src_oy) * src_stride + (x0 - src_ox)) * 4;
         let d_row = &mut dst[(d_off + x0) * 4..(d_off + x1) * 4];
-        let s_row = &src[(s_off + x0) * 4..(s_off + x1) * 4];
+        let s_row = &src[s_start..s_start + (x1 - x0) * 4];
         let m_row = mask.map(|m| &m[d_off + x0..d_off + x1]);
         for (i, (d, s)) in d_row.chunks_exact_mut(4).zip(s_row.chunks_exact(4)).enumerate() {
             let m = m_row.map_or(255, |m| m[i]);
