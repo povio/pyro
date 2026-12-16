@@ -38,6 +38,7 @@ export function imageSize(filePath: string): [number, number] {
 }
 
 interface ParsedWav {
+  audioFormat: number;
   channels: number;
   sampleRate: number;
   bitsPerSample: number;
@@ -51,6 +52,7 @@ function parseWav(filePath: string): ParsedWav {
   if (buf.length < 12 || buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') {
     throw new Error(`Not a valid RIFF/WAVE file: ${filePath}`);
   }
+  let audioFormat = 0;
   let channels = 0;
   let sampleRate = 0;
   let bitsPerSample = 0;
@@ -65,6 +67,10 @@ function parseWav(filePath: string): ParsedWav {
     const bodyStart = offset + 8;
     const bodyEnd = Math.min(buf.length, bodyStart + size);
     if (id === 'fmt ' && size >= 16) {
+      audioFormat = buf.readUInt16LE(bodyStart);
+      if (audioFormat === 0xfffe && size >= 40) {
+        audioFormat = buf.readUInt16LE(bodyStart + 24);
+      }
       channels = buf.readUInt16LE(bodyStart + 2);
       sampleRate = buf.readUInt32LE(bodyStart + 4);
       byteRate = buf.readUInt32LE(bodyStart + 8);
@@ -75,13 +81,20 @@ function parseWav(filePath: string): ParsedWav {
     }
     offset = bodyStart + size + (size & 1);
   }
-  if (!byteRate || !pcm) {
+  if (!audioFormat || !byteRate || !pcm) {
     throw new Error(`Incomplete WAV chunks in ${filePath}`);
   }
-  return { channels, sampleRate, bitsPerSample, byteRate, blockAlign, pcm };
+  return { audioFormat, channels, sampleRate, bitsPerSample, byteRate, blockAlign, pcm };
 }
 
-function writePcmWav(outPath: string, sampleRate: number, channels: number, bitsPerSample: number, pcm: Buffer): void {
+function writePcmWav(
+  outPath: string,
+  sampleRate: number,
+  channels: number,
+  bitsPerSample: number,
+  pcm: Buffer,
+  audioFormat = 1,
+): void {
   const blockAlign = (channels * bitsPerSample) >> 3;
   const byteRate = sampleRate * blockAlign;
   const header = Buffer.alloc(44);
@@ -90,7 +103,7 @@ function writePcmWav(outPath: string, sampleRate: number, channels: number, bits
   header.write('WAVE', 8, 'ascii');
   header.write('fmt ', 12, 'ascii');
   header.writeUInt32LE(16, 16);
-  header.writeUInt16LE(1, 20); // PCM
+  header.writeUInt16LE(audioFormat, 20);
   header.writeUInt16LE(channels, 22);
   header.writeUInt32LE(sampleRate, 24);
   header.writeUInt32LE(byteRate, 28);
@@ -125,14 +138,27 @@ export function concatWavsWithGap(partPaths: string[], gapSec: number, outWav: s
   }
   const parsed = partPaths.map(parseWav);
   const first = parsed[0];
+  for (let i = 1; i < parsed.length; i++) {
+    const p = parsed[i];
+    if (
+      p.audioFormat !== first.audioFormat ||
+      p.sampleRate !== first.sampleRate ||
+      p.channels !== first.channels ||
+      p.bitsPerSample !== first.bitsPerSample
+    ) {
+      throw new Error(
+        `WAV format mismatch in ${partPaths[i]}: expected format=${first.audioFormat} ${first.sampleRate}Hz ${first.channels}ch ${first.bitsPerSample}bit, got format=${p.audioFormat} ${p.sampleRate}Hz ${p.channels}ch ${p.bitsPerSample}bit`,
+      );
+    }
+  }
   const gapFrames = Math.max(0, Math.round(gapSec * first.sampleRate));
-  const gapBuf = Buffer.alloc(gapFrames * first.blockAlign);
+  const gapBuf = Buffer.alloc(gapFrames * first.blockAlign, first.audioFormat === 1 && first.bitsPerSample === 8 ? 0x80 : 0);
   const chunks: Buffer[] = [];
   for (let i = 0; i < parsed.length; i++) {
     chunks.push(parsed[i].pcm);
     if (i < parsed.length - 1 && gapBuf.length > 0) chunks.push(gapBuf);
   }
-  writePcmWav(outWav, first.sampleRate, first.channels, first.bitsPerSample, Buffer.concat(chunks));
+  writePcmWav(outWav, first.sampleRate, first.channels, first.bitsPerSample, Buffer.concat(chunks), first.audioFormat);
 }
 
 /** Reads duration of any audio file using pure TS for WAV or `pyro audio-duration` for MP3/AAC/etc. */
