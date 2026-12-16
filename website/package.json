@@ -6,7 +6,7 @@
     "dev": "vitepress dev docs",
     "build": "bun tools/wpt-status.mjs && vitepress build docs && bun tools/wpt-status.mjs --pages",
     "preview": "vitepress preview docs",
-    "deploy": "bunx robodev@0.84.0 deploy --force",
+    "deploy": "bunx robodev@0.95.0 deploy --force",
     "status": "bun tools/wpt-status.mjs"
   },
   "devDependencies": {
