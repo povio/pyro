@@ -1029,8 +1029,13 @@ jobs:
             full_testharness=true
           fi
           merge_extra() {
-            local kind="$1" pat="$2"
-            local files=($pat)
+            local kind="$1"
+            shift
+            local files=()
+            local f
+            for f in "$@"; do
+              [ -f "$f" ] && files+=("$f")
+            done
             if [ ${#files[@]} -gt 0 ]; then
               gunzip -f "${files[@]}"
               local json_files=("${files[@]%.gz}")
@@ -1043,7 +1048,7 @@ jobs:
           merge_extra print-reftest "$RUNNER_TEMP/extra-shards/wpt-print-reftest.json.gz"
           merge_extra wdspec "$RUNNER_TEMP/extra-shards/wpt-linux-wdspec.json.gz"
           merge_extra aamtest "$RUNNER_TEMP/extra-shards/wpt-linux-aamtest.json.gz"
-          merge_extra test262 "$RUNNER_TEMP/test262-shards/wpt-linux-test262-shard-*.json.gz"
+          merge_extra test262 "$RUNNER_TEMP/test262-shards"/wpt-linux-test262-shard-*.json.gz
           for f in bench/wpt/*.json; do
             base="$(basename "$f")"
             if [ "$full_testharness" = true ] && { [ "$base" = baseline-linux.json ] || [ "$base" = baseline.json ]; }; then
