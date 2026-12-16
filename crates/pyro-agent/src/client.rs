@@ -296,6 +296,7 @@ fn connect_or_spawn(init: &SessionInitConfig) -> Result<UnixStream, String> {
         .map_err(|e| format!("spawn pyro daemon: {e}"))?;
 
     let deadline = Instant::now() + Duration::from_secs(10);
+    let mut delay_ms = 1u64;
     let result = loop {
         if let Ok(stream) = UnixStream::connect(&sock) {
             break Ok(stream);
@@ -307,7 +308,8 @@ fn connect_or_spawn(init: &SessionInitConfig) -> Result<UnixStream, String> {
             let _ = child.kill();
             break Err("timed out waiting for pyro daemon to start".into());
         }
-        std::thread::sleep(Duration::from_millis(15));
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        delay_ms = (delay_ms * 2).min(15);
     };
 
     unsafe {

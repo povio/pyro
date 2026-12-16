@@ -23,12 +23,16 @@ pub fn annotate_png(png_bytes: &[u8], boxes: &[AnnotationBox]) -> Result<Vec<u8>
     let info = reader.next_frame(&mut buf).map_err(|e| format!("read png frame: {e}"))?;
     let w = info.width as usize;
     let h = info.height as usize;
-    let bytes = &mut buf[..info.buffer_size()];
+    let frame_len = info.buffer_size();
 
-    // Convert to RGBA if needed (png EXPAND+ALPHA yields RGBA or GrayscaleAlpha).
+    // Convert to RGBA if needed (png EXPAND+ALPHA yields RGBA or GrayscaleAlpha), reusing `buf` when already RGBA.
     let mut rgba = match info.color_type {
-        png::ColorType::Rgba => bytes.to_vec(),
+        png::ColorType::Rgba => {
+            buf.truncate(frame_len);
+            buf
+        }
         png::ColorType::Rgb => {
+            let bytes = &buf[..frame_len];
             let mut out = Vec::with_capacity(w * h * 4);
             for chunk in bytes.chunks_exact(3) {
                 out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
@@ -70,17 +74,20 @@ pub fn annotate_png(png_bytes: &[u8], boxes: &[AnnotationBox]) -> Result<Vec<u8>
         );
     }
 
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(png_bytes.len());
     {
         let mut encoder = png::Encoder::new(&mut out, w as u32, h as u32);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        encoder.set_filter(png::Filter::Sub);
         let mut writer = encoder.write_header().map_err(|e| format!("encode png header: {e}"))?;
         writer.write_image_data(&rgba).map_err(|e| format!("encode png data: {e}"))?;
     }
     Ok(out)
 }
 
+#[inline]
 fn set_px(rgba: &mut [u8], w: usize, h: usize, x: usize, y: usize, color: [u8; 4]) {
     if x < w && y < h {
         let idx = (y * w + x) * 4;
@@ -89,9 +96,16 @@ fn set_px(rgba: &mut [u8], w: usize, h: usize, x: usize, y: usize, color: [u8; 4
 }
 
 fn fill_rect(rgba: &mut [u8], w: usize, h: usize, x0: usize, y0: usize, x1: usize, y1: usize, color: [u8; 4]) {
-    for y in y0..y1.min(h) {
-        for x in x0..x1.min(w) {
-            set_px(rgba, w, h, x, y, color);
+    let x_start = x0.min(w);
+    let x_end = x1.min(w);
+    if x_start >= x_end {
+        return;
+    }
+    for y in y0.min(h)..y1.min(h) {
+        let row_start = (y * w + x_start) * 4;
+        let row_end = (y * w + x_end) * 4;
+        for px in rgba[row_start..row_end].chunks_exact_mut(4) {
+            px.copy_from_slice(&color);
         }
     }
 }

@@ -114,7 +114,8 @@ async fn run_daemon(init: SessionInitConfig) -> Result<(), String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    write_meta(&meta, &init, started_at, &session.active_url());
+    let mut last_written_url = session.active_url();
+    write_meta(&meta, &init, started_at, &last_written_url);
 
     let idle_secs = init.idle_timeout_secs.unwrap_or(DEFAULT_IDLE_TIMEOUT_SECS);
     let idle_dur = Duration::from_secs(idle_secs.max(5));
@@ -181,7 +182,11 @@ async fn run_daemon(init: SessionInitConfig) -> Result<(), String> {
             let _ = w.write_all(b"\n").await;
             let _ = w.flush().await;
 
-            write_meta(&meta, &init, started_at, &session.active_url());
+            let cur_url = session.active_url();
+            if cur_url != last_written_url {
+                write_meta(&meta, &init, started_at, &cur_url);
+                last_written_url = cur_url;
+            }
             line.clear();
             if should_exit {
                 break;

@@ -77,18 +77,17 @@ fn is_interactive(node: &Value) -> bool {
 /// Render an AI-mode ARIA tree (as returned by `Pyro.run` `read: "aria", mode: "ai"`)
 /// into compact `agent-browser`-style text and a ref map.
 pub fn render_snapshot(tree: &Value, opts: &SnapshotOptions) -> RenderedSnapshot {
-    let mut lines: Vec<String> = Vec::new();
-    let mut refs: HashMap<String, RefInfo> = HashMap::new();
     let max_chars = opts.max_chars.unwrap_or(100_000);
+    let mut text = String::with_capacity(max_chars.min(4096));
+    let mut refs: HashMap<String, RefInfo> = HashMap::new();
+    let mut truncated = false;
 
     if opts.interactive {
-        collect_interactive(tree, opts.depth, 0, &mut lines, &mut refs);
+        collect_interactive(tree, opts.depth, 0, max_chars, &mut text, &mut refs, &mut truncated);
     } else {
-        render_node(tree, opts, 0, &mut lines, &mut refs);
+        render_node(tree, opts, 0, max_chars, &mut text, &mut refs, &mut truncated);
     }
 
-    let mut text = lines.join("\n");
-    let mut truncated = false;
     if text.len() > max_chars {
         let mut cut = max_chars;
         while cut > 0 && !text.is_char_boundary(cut) {
@@ -102,13 +101,29 @@ pub fn render_snapshot(tree: &Value, opts: &SnapshotOptions) -> RenderedSnapshot
     RenderedSnapshot { text, refs, truncated }
 }
 
+fn push_indent(out: &mut String, depth: usize) {
+    const SPACES: &str = "                                ";
+    let mut rem = depth * 2;
+    while rem > 0 {
+        let n = rem.min(SPACES.len());
+        out.push_str(&SPACES[..n]);
+        rem -= n;
+    }
+}
+
 fn collect_interactive(
     node: &Value,
     max_depth: Option<usize>,
     depth: usize,
-    lines: &mut Vec<String>,
+    max_chars: usize,
+    out: &mut String,
     refs: &mut HashMap<String, RefInfo>,
+    truncated: &mut bool,
 ) {
+    if out.len() > max_chars {
+        *truncated = true;
+        return;
+    }
     if let Some(limit) = max_depth {
         if depth > limit {
             return;
@@ -130,14 +145,24 @@ fn collect_interactive(
                     },
                 );
             }
-            lines.push(format_node_line(node, 0, true));
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            write_node_line(out, node, 0, true);
+            if out.len() > max_chars {
+                *truncated = true;
+                return;
+            }
         }
 
         if let Some(children) = obj.get("children").and_then(Value::as_array) {
             let next_depth = if role == "fragment" { depth } else { depth + 1 };
             for child in children {
+                if *truncated {
+                    return;
+                }
                 if child.is_object() {
-                    collect_interactive(child, max_depth, next_depth, lines, refs);
+                    collect_interactive(child, max_depth, next_depth, max_chars, out, refs, truncated);
                 }
             }
         }
@@ -148,9 +173,15 @@ fn render_node(
     node: &Value,
     opts: &SnapshotOptions,
     depth: usize,
-    lines: &mut Vec<String>,
+    max_chars: usize,
+    out: &mut String,
     refs: &mut HashMap<String, RefInfo>,
+    truncated: &mut bool,
 ) {
+    if out.len() > max_chars {
+        *truncated = true;
+        return;
+    }
     if let Some(limit) = opts.depth {
         if depth > limit {
             return;
@@ -160,8 +191,12 @@ fn render_node(
         Value::String(s) => {
             let trimmed = s.trim();
             if !trimmed.is_empty() {
-                let indent = "  ".repeat(depth);
-                lines.push(format!("{indent}- text: {}", quote_if_needed(trimmed)));
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                push_indent(out, depth);
+                out.push_str("- text: ");
+                push_quoted(out, trimmed);
             }
         }
         Value::Object(obj) => {
@@ -173,7 +208,10 @@ fn render_node(
             if role == "fragment" {
                 if let Some(children) = children {
                     for child in children {
-                        render_node(child, opts, depth, lines, refs);
+                        if *truncated {
+                            return;
+                        }
+                        render_node(child, opts, depth, max_chars, out, refs, truncated);
                     }
                 }
                 return;
@@ -200,7 +238,10 @@ fn render_node(
             if skip_wrapper {
                 if let Some(children) = children {
                     for child in children {
-                        render_node(child, opts, depth, lines, refs);
+                        if *truncated {
+                            return;
+                        }
+                        render_node(child, opts, depth, max_chars, out, refs, truncated);
                     }
                 }
                 return;
@@ -212,21 +253,32 @@ fn render_node(
                     if let Some(Value::String(text)) = children.first() {
                         let t = text.trim();
                         if !t.is_empty() && name.is_empty() {
-                            let mut line = format_node_line(node, depth, false);
-                            line.push_str(": ");
-                            line.push_str(&quote_if_needed(t));
-                            lines.push(line);
+                            if !out.is_empty() {
+                                out.push('\n');
+                            }
+                            write_node_line(out, node, depth, false);
+                            out.push_str(": ");
+                            push_quoted(out, t);
                             return;
                         }
                     }
                 }
             }
 
-            let line = format_node_line(node, depth, false);
-            lines.push(line);
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            write_node_line(out, node, depth, false);
+            if out.len() > max_chars {
+                *truncated = true;
+                return;
+            }
             if let Some(children) = children {
                 for child in children {
-                    render_node(child, opts, depth + 1, lines, refs);
+                    if *truncated {
+                        return;
+                    }
+                    render_node(child, opts, depth + 1, max_chars, out, refs, truncated);
                 }
             }
         }
@@ -234,74 +286,126 @@ fn render_node(
     }
 }
 
-fn format_node_line(node: &Value, depth: usize, ref_first: bool) -> String {
+fn write_node_line(out: &mut String, node: &Value, depth: usize, ref_first: bool) {
+    use std::fmt::Write as _;
+
     let role = node.get("role").and_then(Value::as_str).unwrap_or("generic");
     let name = node.get("name").and_then(Value::as_str).unwrap_or("");
     let ref_id = node.get("ref").and_then(Value::as_str);
 
-    let mut attrs: Vec<String> = Vec::new();
+    if ref_first {
+        if let Some(r) = ref_id {
+            out.push('@');
+            out.push_str(r);
+            out.push(' ');
+        }
+        out.push('[');
+        out.push_str(role);
+        out.push(']');
+    } else {
+        push_indent(out, depth);
+        out.push_str("- ");
+        out.push_str(role);
+    }
+
+    if !name.is_empty() {
+        out.push(' ');
+        push_quoted(out, name);
+    }
+
+    if !ref_first {
+        if let Some(r) = ref_id {
+            out.push_str(" [ref=@");
+            out.push_str(r);
+            out.push(']');
+        }
+    }
+
+    // Stream attributes directly into `out` without intermediate Vec<String>.
+    let mut has_attr = false;
+    let open_attr = |out: &mut String, has_attr: &mut bool| {
+        if *has_attr {
+            out.push(' ');
+        } else {
+            out.push_str(" [");
+            *has_attr = true;
+        }
+    };
+
     if let Some(level) = node.get("level").and_then(Value::as_u64) {
-        attrs.push(format!("level={level}"));
+        open_attr(out, &mut has_attr);
+        let _ = write!(out, "level={level}");
     }
     if let Some(checked) = node.get("checked") {
         match checked {
-            Value::Bool(true) => attrs.push("checked".into()),
-            Value::String(s) if s == "mixed" => attrs.push("checked=mixed".into()),
+            Value::Bool(true) => {
+                open_attr(out, &mut has_attr);
+                out.push_str("checked");
+            }
+            Value::String(s) if s == "mixed" => {
+                open_attr(out, &mut has_attr);
+                out.push_str("checked=mixed");
+            }
             _ => {}
         }
     }
     if node.get("disabled").and_then(Value::as_bool) == Some(true) {
-        attrs.push("disabled".into());
+        open_attr(out, &mut has_attr);
+        out.push_str("disabled");
     }
     if let Some(expanded) = node.get("expanded").and_then(Value::as_bool) {
-        attrs.push(if expanded { "expanded".into() } else { "collapsed".into() });
+        open_attr(out, &mut has_attr);
+        out.push_str(if expanded { "expanded" } else { "collapsed" });
     }
     if node.get("selected").and_then(Value::as_bool) == Some(true) {
-        attrs.push("selected".into());
+        open_attr(out, &mut has_attr);
+        out.push_str("selected");
     }
     if node.get("pressed").and_then(Value::as_bool) == Some(true) {
-        attrs.push("pressed".into());
+        open_attr(out, &mut has_attr);
+        out.push_str("pressed");
     }
     if node.get("active").and_then(Value::as_bool) == Some(true) {
-        attrs.push("focused".into());
+        open_attr(out, &mut has_attr);
+        out.push_str("focused");
     }
     if let Some(props) = node.get("props").and_then(Value::as_object) {
         if let Some(ph) = props.get("placeholder").and_then(Value::as_str) {
             if !ph.is_empty() {
-                attrs.push(format!("placeholder={}", quote_if_needed(ph)));
+                open_attr(out, &mut has_attr);
+                out.push_str("placeholder=");
+                push_quoted(out, ph);
             }
         }
         if let Some(url) = props.get("url").and_then(Value::as_str) {
             if !url.is_empty() {
-                attrs.push(format!("url={url}"));
+                open_attr(out, &mut has_attr);
+                out.push_str("url=");
+                out.push_str(url);
             }
         }
     }
-
-    let attr_str = if attrs.is_empty() {
-        String::new()
-    } else {
-        format!(" [{}]", attrs.join(" "))
-    };
-    let name_str = if name.is_empty() {
-        String::new()
-    } else {
-        format!(" {}", quote_if_needed(name))
-    };
-
-    if ref_first {
-        let prefix = ref_id.map(|r| format!("@{r} ")).unwrap_or_default();
-        format!("{prefix}[{role}]{name_str}{attr_str}")
-    } else {
-        let indent = "  ".repeat(depth);
-        let ref_tag = ref_id.map(|r| format!(" [ref=@{r}]")).unwrap_or_default();
-        format!("{indent}- {role}{name_str}{ref_tag}{attr_str}")
+    if has_attr {
+        out.push(']');
     }
 }
 
-fn quote_if_needed(s: &str) -> String {
-    let clean = s.replace('\n', " ").replace('\r', "");
-    format!("\"{}\"", clean.replace('\\', "\\\\").replace('"', "\\\""))
+fn push_quoted(out: &mut String, s: &str) {
+    out.push('"');
+    if !s.bytes().any(|b| matches!(b, b'\n' | b'\r' | b'\\' | b'"')) {
+        out.push_str(s);
+    } else {
+        for ch in s.chars() {
+            match ch {
+                '\n' => out.push(' '),
+                '\r' => {}
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                _ => out.push(ch),
+            }
+        }
+    }
+    out.push('"');
 }
 
 /// Produce a compact unified-style line diff between two snapshots.
@@ -313,60 +417,85 @@ pub fn diff_snapshots(previous: &str, current: &str) -> (String, bool) {
     let old_lines: Vec<&str> = previous.lines().collect();
     let new_lines: Vec<&str> = current.lines().collect();
 
-    // LCS-based diff capped for very large snapshots so diff stays fast.
-    if old_lines.len().saturating_mul(new_lines.len()) > 250_000 {
-        let old_set: std::collections::HashSet<&str> = old_lines.iter().copied().collect();
-        let new_set: std::collections::HashSet<&str> = new_lines.iter().copied().collect();
-        let mut out = Vec::new();
-        for l in &old_lines {
+    // Trim common prefix and suffix in O(N) before running LCS.
+    let mut prefix = 0;
+    let min_len = old_lines.len().min(new_lines.len());
+    while prefix < min_len && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1;
+    }
+    let mut old_end = old_lines.len();
+    let mut new_end = new_lines.len();
+    while old_end > prefix && new_end > prefix && old_lines[old_end - 1] == new_lines[new_end - 1] {
+        old_end -= 1;
+        new_end -= 1;
+    }
+    let old_mid = &old_lines[prefix..old_end];
+    let new_mid = &new_lines[prefix..new_end];
+
+    let mut out = String::new();
+    let push_line = |out: &mut String, sign: &str, line: &str| {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(sign);
+        out.push_str(line);
+    };
+
+    // LCS-based diff capped for very large changed regions so diff stays fast.
+    if old_mid.len().saturating_mul(new_mid.len()) > 250_000 {
+        let old_set: std::collections::HashSet<&str> = old_mid.iter().copied().collect();
+        let new_set: std::collections::HashSet<&str> = new_mid.iter().copied().collect();
+        for l in old_mid {
             if !new_set.contains(l) {
-                out.push(format!("- {l}"));
+                push_line(&mut out, "- ", l);
             }
         }
-        for l in &new_lines {
+        for l in new_mid {
             if !old_set.contains(l) {
-                out.push(format!("+ {l}"));
+                push_line(&mut out, "+ ", l);
             }
         }
-        return (out.join("\n"), true);
+        return (out, true);
     }
 
-    let n = old_lines.len();
-    let m = new_lines.len();
-    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    let n = old_mid.len();
+    let m = new_mid.len();
+    let cols = m + 1;
+    let mut dp = vec![0u32; (n + 1) * cols];
     for i in (0..n).rev() {
+        let row = i * cols;
+        let next_row = (i + 1) * cols;
         for j in (0..m).rev() {
-            if old_lines[i] == new_lines[j] {
-                dp[i][j] = dp[i + 1][j + 1] + 1;
+            if old_mid[i] == new_mid[j] {
+                dp[row + j] = dp[next_row + j + 1] + 1;
             } else {
-                dp[i][j] = dp[i + 1][j].max(dp[i][j + 1]);
+                dp[row + j] = dp[next_row + j].max(dp[row + j + 1]);
             }
         }
     }
 
-    let mut out = Vec::new();
     let (mut i, mut j) = (0, 0);
     while i < n && j < m {
-        if old_lines[i] == new_lines[j] {
+        if old_mid[i] == new_mid[j] {
             i += 1;
             j += 1;
-        } else if dp[i + 1][j] >= dp[i][j + 1] {
-            out.push(format!("- {}", old_lines[i]));
+        } else if dp[(i + 1) * cols + j] >= dp[i * cols + j + 1] {
+            push_line(&mut out, "- ", old_mid[i]);
             i += 1;
         } else {
-            out.push(format!("+ {}", new_lines[j]));
+            push_line(&mut out, "+ ", new_mid[j]);
             j += 1;
         }
     }
     while i < n {
-        out.push(format!("- {}", old_lines[i]));
+        push_line(&mut out, "- ", old_mid[i]);
         i += 1;
     }
     while j < m {
-        out.push(format!("+ {}", new_lines[j]));
+        push_line(&mut out, "+ ", new_mid[j]);
         j += 1;
     }
-    (out.join("\n"), true)
+    (out, true)
 }
 
 #[cfg(test)]

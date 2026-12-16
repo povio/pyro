@@ -52,17 +52,20 @@ impl OriginRule {
         let Some(host) = u.host_str() else {
             return false;
         };
-        let host = host.to_ascii_lowercase();
         match self {
             OriginRule::ExactOrigin { scheme, host: h, port } => {
                 u.scheme().eq_ignore_ascii_case(scheme)
-                    && host == *h
+                    && host.eq_ignore_ascii_case(h)
                     && u.port_or_known_default() == *port
             }
             OriginRule::WildcardHost { suffix } => {
-                host == *suffix || (host.ends_with(suffix) && host.as_bytes().get(host.len() - suffix.len() - 1) == Some(&b'.'))
+                host.eq_ignore_ascii_case(suffix)
+                    || (host.len() > suffix.len()
+                        && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
+                        && host.get(host.len() - suffix.len()..)
+                            .is_some_and(|s| s.eq_ignore_ascii_case(suffix)))
             }
-            OriginRule::ExactHost { host: h } => host == *h,
+            OriginRule::ExactHost { host: h } => host.eq_ignore_ascii_case(h),
         }
     }
 }
@@ -97,11 +100,13 @@ impl OriginPolicy {
 
     /// Returns `Ok(())` if `raw_url` is permitted, else `Err(reason)`.
     pub fn check(&self, raw_url: &str) -> Result<(), String> {
-        let lower = raw_url.trim().to_ascii_lowercase();
-        if lower.starts_with("javascript:") {
+        let trimmed = raw_url.trim();
+        if trimmed.get(..11).is_some_and(|p| p.eq_ignore_ascii_case("javascript:")) {
             return Err("javascript: URLs are not permitted".into());
         }
-        if lower == "about:blank" || lower.starts_with("data:") || lower.starts_with("blob:") {
+        if trimmed.eq_ignore_ascii_case("about:blank")
+            || trimmed.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:") || p.eq_ignore_ascii_case("blob:"))
+        {
             return Ok(());
         }
         let Ok(u) = Url::parse(raw_url) else {

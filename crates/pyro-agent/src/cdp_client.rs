@@ -6,13 +6,14 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
-use serde_json::{json, Value};
+use serde::Serialize;
+use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use url::Url;
 
 /// A CDP event received from the server.
@@ -27,9 +28,18 @@ pub struct CdpEvent {
 #[derive(Clone)]
 pub struct CdpClient {
     next_id: Arc<AtomicU64>,
-    tx: mpsc::UnboundedSender<String>,
+    tx: mpsc::UnboundedSender<Vec<u8>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
     events: broadcast::Sender<CdpEvent>,
+}
+
+#[derive(Serialize)]
+struct CdpRequest<'a> {
+    id: u64,
+    method: &'a str,
+    params: Value,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "sessionId")]
+    session_id: Option<&'a str>,
 }
 
 impl CdpClient {
@@ -97,23 +107,24 @@ impl CdpClient {
             }
         }
 
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (pong_tx, mut pong_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel::<CdpEvent>(1024);
 
-        // Writer task: sends masked RFC 6455 text/pong frames.
+        // Writer task: sends masked RFC 6455 text/pong frames using a reusable buffer.
         tokio::spawn(async move {
+            let mut frame_buf: Vec<u8> = Vec::with_capacity(4096);
             loop {
                 tokio::select! {
                     Some(text) = rx.recv() => {
-                        if write_client_frame(&mut write_half, 0x1, text.as_bytes()).await.is_err() {
+                        if write_client_frame(&mut write_half, &mut frame_buf, 0x1, &text).await.is_err() {
                             break;
                         }
                     }
                     Some(payload) = pong_rx.recv() => {
-                        if write_client_frame(&mut write_half, 0xA, &payload).await.is_err() {
+                        if write_client_frame(&mut write_half, &mut frame_buf, 0xA, &payload).await.is_err() {
                             break;
                         }
                     }
@@ -138,7 +149,7 @@ impl CdpClient {
                     0xA => continue, // Pong
                     0x1 | 0x2 => {
                         if fin {
-                            dispatch_cdp_message(&payload, &pending_r, &events_r).await;
+                            dispatch_cdp_message(&payload, &pending_r, &events_r);
                         } else {
                             frag_buf.clear();
                             frag_buf.extend_from_slice(&payload);
@@ -150,16 +161,17 @@ impl CdpClient {
                         if fin {
                             in_frag = false;
                             let msg = std::mem::take(&mut frag_buf);
-                            dispatch_cdp_message(&msg, &pending_r, &events_r).await;
+                            dispatch_cdp_message(&msg, &pending_r, &events_r);
                         }
                     }
                     _ => {}
                 }
             }
             // Fail any in-flight waiters on disconnect.
-            let mut map = pending_r.lock().await;
-            for (_, waiter) in map.drain() {
-                let _ = waiter.send(Err("CDP connection closed".into()));
+            if let Ok(mut map) = pending_r.lock() {
+                for (_, waiter) in map.drain() {
+                    let _ = waiter.send(Err("CDP connection closed".into()));
+                }
             }
         });
 
@@ -183,35 +195,39 @@ impl CdpClient {
         session_id: Option<&str>,
     ) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let mut msg = json!({
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        if let Some(sid) = session_id {
-            msg["sessionId"] = Value::String(sid.to_string());
-        }
+        let req = CdpRequest {
+            id,
+            method,
+            params,
+            session_id,
+        };
+        let raw = serde_json::to_vec(&req).map_err(|e| format!("serialize CDP: {e}"))?;
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
-        let raw = serde_json::to_string(&msg).map_err(|e| format!("serialize CDP: {e}"))?;
+        self.pending
+            .lock()
+            .map_err(|_| "CDP pending lock poisoned".to_string())?
+            .insert(id, tx);
         if self.tx.send(raw).is_err() {
-            self.pending.lock().await.remove(&id);
+            if let Ok(mut map) = self.pending.lock() {
+                map.remove(&id);
+            }
             return Err("CDP connection closed".into());
         }
         rx.await.map_err(|_| "CDP connection closed".to_string())?
     }
 }
 
-async fn dispatch_cdp_message(
+fn dispatch_cdp_message(
     payload: &[u8],
     pending: &Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
     events: &broadcast::Sender<CdpEvent>,
 ) {
-    let Ok(val) = serde_json::from_slice::<Value>(payload) else {
+    let Ok(mut val) = serde_json::from_slice::<Value>(payload) else {
         return;
     };
     if let Some(id) = val.get("id").and_then(Value::as_u64) {
-        if let Some(waiter) = pending.lock().await.remove(&id) {
+        let waiter = pending.lock().ok().and_then(|mut m| m.remove(&id));
+        if let Some(waiter) = waiter {
             if let Some(err) = val.get("error") {
                 let msg = err
                     .get("message")
@@ -220,14 +236,30 @@ async fn dispatch_cdp_message(
                     .to_string();
                 let _ = waiter.send(Err(msg));
             } else {
-                let _ = waiter.send(Ok(val.get("result").cloned().unwrap_or(Value::Null)));
+                let result = val
+                    .as_object_mut()
+                    .and_then(|o| o.remove("result"))
+                    .unwrap_or(Value::Null);
+                let _ = waiter.send(Ok(result));
             }
         }
     } else if let Some(method) = val.get("method").and_then(Value::as_str) {
+        let method = method.to_string();
+        let obj = val.as_object_mut();
+        let (params, session_id) = match obj {
+            Some(o) => (
+                o.remove("params").unwrap_or(Value::Null),
+                o.remove("sessionId").and_then(|v| match v {
+                    Value::String(s) => Some(s),
+                    _ => None,
+                }),
+            ),
+            None => (Value::Null, None),
+        };
         let ev = CdpEvent {
-            method: method.to_string(),
-            params: val.get("params").cloned().unwrap_or(Value::Null),
-            session_id: val.get("sessionId").and_then(Value::as_str).map(String::from),
+            method,
+            params,
+            session_id,
         };
         let _ = events.send(ev);
     }
@@ -257,33 +289,46 @@ async fn discover_ws_url(http_url: &str) -> Result<String, String> {
         .ok_or_else(|| "/json/version missing webSocketDebuggerUrl".to_string())
 }
 
+#[inline]
+fn xor_mask_in_place(buf: &mut [u8], mask: [u8; 4]) {
+    let mut chunks = buf.chunks_exact_mut(4);
+    for chunk in &mut chunks {
+        chunk[0] ^= mask[0];
+        chunk[1] ^= mask[1];
+        chunk[2] ^= mask[2];
+        chunk[3] ^= mask[3];
+    }
+    for (i, b) in chunks.into_remainder().iter_mut().enumerate() {
+        *b ^= mask[i];
+    }
+}
+
 async fn write_client_frame<W: AsyncWriteExt + Unpin>(
     w: &mut W,
+    frame_buf: &mut Vec<u8>,
     opcode: u8,
     payload: &[u8],
 ) -> std::io::Result<()> {
     let mut mask = [0u8; 4];
     let _ = getrandom::fill(&mut mask);
     let len = payload.len();
-    let mut header = Vec::with_capacity(14);
-    header.push(0x80 | (opcode & 0x0F));
+    frame_buf.clear();
+    frame_buf.reserve(14 + len);
+    frame_buf.push(0x80 | (opcode & 0x0F));
     if len < 126 {
-        header.push(0x80 | (len as u8));
+        frame_buf.push(0x80 | (len as u8));
     } else if len <= 0xFFFF {
-        header.push(0x80 | 126);
-        header.extend_from_slice(&(len as u16).to_be_bytes());
+        frame_buf.push(0x80 | 126);
+        frame_buf.extend_from_slice(&(len as u16).to_be_bytes());
     } else {
-        header.push(0x80 | 127);
-        header.extend_from_slice(&(len as u64).to_be_bytes());
+        frame_buf.push(0x80 | 127);
+        frame_buf.extend_from_slice(&(len as u64).to_be_bytes());
     }
-    header.extend_from_slice(&mask);
-    w.write_all(&header).await?;
-    let mut masked = payload.to_vec();
-    for (i, b) in masked.iter_mut().enumerate() {
-        *b ^= mask[i & 3];
-    }
-    w.write_all(&masked).await?;
-    w.flush().await
+    frame_buf.extend_from_slice(&mask);
+    let payload_start = frame_buf.len();
+    frame_buf.extend_from_slice(payload);
+    xor_mask_in_place(&mut frame_buf[payload_start..], mask);
+    w.write_all(frame_buf).await
 }
 
 async fn read_server_frame<R: AsyncReadExt + Unpin>(
@@ -319,9 +364,7 @@ async fn read_server_frame<R: AsyncReadExt + Unpin>(
     let mut payload = vec![0u8; len as usize];
     r.read_exact(&mut payload).await?;
     if let Some(m) = mask {
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= m[i & 3];
-        }
+        xor_mask_in_place(&mut payload, m);
     }
     Ok(Some((fin, opcode, payload)))
 }
