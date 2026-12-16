@@ -213,27 +213,66 @@ impl JsClass for TextEncoder {
         def.constructor(0, |s, nt, _a| s.wrap_new::<TextEncoder>((), nt, None));
         def.getter("encoding", |s, _d| Ok(s.string("utf-8")));
         def.pure_method("encode", 0, |s, _d, a| {
-            let text = if a.get(0).is_undefined() { String::new() } else { dom_string(a.get(0))? };
+            let arg = a.get(0);
+            if arg.is_undefined() {
+                return uint8_array(s, &[]);
+            }
+            let text = str_of(&arg)?;
             uint8_array(s, text.as_bytes())
         });
         def.method("encodeInto", 2, |s, _d, a| {
             a.require(2, "TextEncoder.encodeInto")?;
-            let text = dom_string(a.get(0))?;
+            let arg0 = a.get(0);
+            let text = str_of(&arg0)?;
             let value = a.get(1);
             let cap = encoding_helper(s, "encodeIntoCapacity")?.call(None, &[value])?.to_number()? as usize;
             let dest = value.as_object().expect("validated Uint8Array");
             // Largest prefix of whole code points that fits.
-            let mut end = 0;
-            let mut read16 = 0;
-            for (i, c) in text.char_indices() {
-                if i + c.len_utf8() > cap {
-                    break;
+            let (end, read16) = if text.is_ascii() {
+                let n = text.len().min(cap);
+                (n, n)
+            } else {
+                let mut end = 0;
+                let mut read16 = 0;
+                for (i, c) in text.char_indices() {
+                    if i + c.len_utf8() > cap {
+                        break;
+                    }
+                    end = i + c.len_utf8();
+                    read16 += c.len_utf16();
                 }
-                end = i + c.len_utf8();
-                read16 += c.len_utf16();
-            }
-            for (i, b) in text.as_bytes()[..end].iter().enumerate() {
-                dest.set_index(i as u32, s.number(*b as f64))?;
+                (end, read16)
+            };
+            if end > 0 {
+                let ctx = s.ctx();
+                let mut exc = std::ptr::null();
+                // SAFETY: `dest` was validated as a fixed-length Uint8Array above; we copy
+                // immediately before any further JS execution or allocation.
+                let written_direct = unsafe {
+                    let ty = sys::JSValueGetTypedArrayType(ctx, dest.as_raw() as sys::JSValueRef, &mut exc);
+                    check_exc(s, exc)?;
+                    if ty == sys::kJSTypedArrayTypeUint8Array {
+                        let len = sys::JSObjectGetTypedArrayByteLength(ctx, dest.as_raw(), &mut exc);
+                        check_exc(s, exc)?;
+                        let offset = sys::JSObjectGetTypedArrayByteOffset(ctx, dest.as_raw(), &mut exc);
+                        check_exc(s, exc)?;
+                        let ptr = sys::JSObjectGetTypedArrayBytesPtr(ctx, dest.as_raw(), &mut exc) as *mut u8;
+                        check_exc(s, exc)?;
+                        if !ptr.is_null() && end <= len {
+                            std::ptr::copy_nonoverlapping(text.as_bytes().as_ptr(), ptr.add(offset), end);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if !written_direct {
+                    for (i, b) in text.as_bytes()[..end].iter().enumerate() {
+                        dest.set_index(i as u32, s.number(*b as f64))?;
+                    }
+                }
             }
             let r = s.object();
             r.set_atom("read", s.number(read16 as f64))?;
@@ -282,21 +321,36 @@ impl JsClass for TextDecoder {
         def.getter("fatal", |s, d| Ok(s.boolean(d.fatal)));
         def.getter("ignoreBOM", |s, d| Ok(s.boolean(d.ignore_bom)));
         def.method("decode", 0, |s, d, a| {
-            // Web IDL converts the BufferSource before the options dictionary.
-            // Keep the view live until the stream getter has finished: it can
-            // change the bytes or detach the input before decoding starts.
-            let view = if a.get(0).is_undefined() {
-                None
+            let input = a.get(0);
+            let options = a.get(1);
+            // Fast path: non-shared fixed-length BufferSource without an options dictionary
+            // (no `stream` getter can run to mutate or detach the input).
+            let (last, direct_input, private) = if !input.is_undefined() && options.as_object().is_none() {
+                if encoding_helper(s, "decodeFastCheck")?.call(None, &[input])?.to_bool() {
+                    (true, Some(input), None)
+                } else {
+                    let view = encoding_helper(s, "fixedByteView")?.call(None, &[input, s.boolean(true)])?;
+                    let private = encoding_helper(s, "privateDecoderView")?.call(None, &[view])?;
+                    (true, None, Some(private))
+                }
             } else {
-                Some(encoding_helper(s, "fixedByteView")?.call(None, &[a.get(0), s.boolean(true)])?)
-            };
-            let last = match a.get(1).as_object() {
-                Some(o) => !o.get_atom("stream")?.to_bool(),
-                None => true,
-            };
-            let private = match view {
-                Some(view) => Some(encoding_helper(s, "privateDecoderView")?.call(None, &[view])?),
-                None => None,
+                // Web IDL converts the BufferSource before the options dictionary.
+                // Keep the view live until the stream getter has finished: it can
+                // change the bytes or detach the input before decoding starts.
+                let view = if input.is_undefined() {
+                    None
+                } else {
+                    Some(encoding_helper(s, "fixedByteView")?.call(None, &[input, s.boolean(true)])?)
+                };
+                let last = match options.as_object() {
+                    Some(o) => !o.get_atom("stream")?.to_bool(),
+                    None => true,
+                };
+                let private = match view {
+                    Some(view) => Some(encoding_helper(s, "privateDecoderView")?.call(None, &[view])?),
+                    None => None,
+                };
+                (last, None, private)
             };
             let decode_slice = |bytes: &[u8]| -> JsResult<String> {
                 let mut state = d.state.borrow_mut();
@@ -343,10 +397,12 @@ impl JsClass for TextDecoder {
                 }
                 Ok(text)
             };
-            let text = match private {
-                Some(private) => with_buffer_source_bytes(s, private, decode_slice)?
+            let text = match (direct_input, private) {
+                (Some(src), _) => with_buffer_source_bytes(s, src, decode_slice)?
+                    .ok_or_else(|| JsError::Type("Expected a BufferSource".into()))??,
+                (None, Some(private)) => with_buffer_source_bytes(s, private, decode_slice)?
                     .expect("privateDecoderView returns a Uint8Array")?,
-                None => decode_slice(&[])?,
+                (None, None) => decode_slice(&[])?,
             };
             Ok(s.string(&text))
         });

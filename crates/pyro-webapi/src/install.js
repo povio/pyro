@@ -426,6 +426,28 @@
     if (variable) throw new TypeError_('Resizable or growable buffers are not allowed here.');
     return true;
   };
+  // Returns true if `value` is a non-shared fixed-length BufferSource (zero-copy safe),
+  // false if it is shared (caller falls back to privateDecoderView), or throws TypeError.
+  const decodeFastCheck = value => {
+    let buffer = value;
+    if (isView(value)) {
+      buffer = apply(apply(viewName, value, []) === undefined ? dataViewBuffer : viewBuffer, value, []);
+    }
+    try {
+      apply(bufferLength, buffer, []);
+      if (resizable && apply(resizable, buffer, [])) throw new TypeError_('Expected a fixed-length buffer');
+      return true;
+    } catch (error) {
+      if (error instanceof TypeError_) throw error;
+      if (sharedLength) {
+        try {
+          apply(sharedLength, buffer, []);
+          return false;
+        } catch (_) {}
+      }
+      throw new TypeError_('Expected a BufferSource');
+    }
+  };
   // Web IDL [AllowShared] Uint8Array, without [AllowResizable].
   const encodeIntoCapacity = view => {
     if (apply(viewName, view, []) !== 'Uint8Array') throw new TypeError_('Expected a Uint8Array');
@@ -1454,7 +1476,7 @@
     highlightPrimitives,
     rtcPrimitives,
     blobParts,
-    encoding: { __proto__: null, viewBytes, encodeIntoCapacity, checkFixedBufferSource, fixedByteView, privateDecoderView, chunkTransferList, copyChunkInput, copyChunkTo, webIdlNumber: value => +value },
+    encoding: { __proto__: null, viewBytes, encodeIntoCapacity, checkFixedBufferSource, decodeFastCheck, fixedByteView, privateDecoderView, chunkTransferList, copyChunkInput, copyChunkTo, webIdlNumber: value => +value },
     mutationOptions,
     intersection: [intersectionThresholds, freeze],
     formData: [formDataPopulated, formDataIteratorPopulated],
