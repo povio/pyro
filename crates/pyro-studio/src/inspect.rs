@@ -60,6 +60,20 @@ pub struct Layer {
     pub text: String,
     /// Children that are shown in the tree.
     pub children: u32,
+    /// The React component this element is the outermost element of (nearest first when several
+    /// components render it), when the page is a React dev build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component: Option<String>,
+    /// Where the element's JSX is written, when its stack can be resolved (React dev build).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
+    /// The raw stack of the element's JSX (`_debugStack`), resolved into `source` and dropped.
+    #[serde(default, skip_serializing)]
+    pub stack: Vec<String>,
+    /// The stack of the component's own use (`<PlanCard ...>`), for a component root whose own
+    /// stack JavaScriptCore dropped (proper tail calls): its JSX is then inferred, as `inspect` does.
+    #[serde(default, skip_serializing)]
+    pub component_stack: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -186,7 +200,38 @@ const RESOLVE: &str = "let el=document.documentElement;for(const i of p){el=el&&
 
 /// The element tree of the page (without `<head>`, scripts and styles), in document order.
 pub fn layers(engine: &dyn FrameHost, frame: FrameId) -> Result<Vec<Layer>, String> {
-    q(engine, frame, LAYERS_JS.to_string())
+    #[derive(Deserialize)]
+    struct Raw {
+        origin: String,
+        layers: Vec<Layer>,
+    }
+    let raw: Raw = q(engine, frame, LAYERS_JS.to_string())?;
+    // Elements of one JSX line share a stack: resolve each distinct one once (module texts are cached too).
+    let mut seen: HashMap<Vec<String>, Option<Source>> = HashMap::new();
+    let mut inferred: HashMap<(Vec<String>, String, String), Option<Source>> = HashMap::new();
+    let mut out = raw.layers;
+    for l in &mut out {
+        let stack = std::mem::take(&mut l.stack);
+        let cstack = std::mem::take(&mut l.component_stack);
+        if !stack.is_empty() {
+            l.source = seen.entry(stack).or_insert_with_key(|st| resolve_stack(&raw.origin, st)).clone();
+        }
+        if l.source.is_none() && !cstack.is_empty() {
+            if let Some(name) = l.component.clone() {
+                let origin = &raw.origin;
+                l.source = inferred
+                    .entry((cstack, name, l.tag.clone()))
+                    .or_insert_with_key(|(st, name, tag)| {
+                        let parent = resolve_stack_in(origin, st).map(|(_, url)| url)?;
+                        let mut src = infer_host_source(origin, &parent, name, tag)?;
+                        src.inferred = true;
+                        Some(src)
+                    })
+                    .clone();
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Changes when the DOM or the styles of the frame do: refetch `layers` then.
@@ -566,8 +611,11 @@ fn resolve_stack_in(origin: &str, stack: &[String]) -> Option<(Source, String)> 
 /// after the component's definition.
 fn infer_host_source(origin: &str, parent_url: &str, name: &str, tag: &str) -> Option<Source> {
     let parent = fetch(parent_url)?;
-    let from = import_of(&parent, name)?;
-    let (_, text) = find_definition(origin, &join_url(origin, parent_url, &from)?, name, 0)?;
+    // A component defined in the module that uses it has no import: its definition is right there.
+    let (_, text) = match import_of(&parent, name) {
+        Some(from) => find_definition(origin, &join_url(origin, parent_url, &from)?, name, 0)?,
+        None => find_definition(origin, parent_url, name, 0)?,
+    };
     let def = [format!("function {name}("), format!("const {name} = "), format!("const {name}=")].iter().filter_map(|n| text.find(n.as_str())).min()?;
     let call = [format!("jsxDEV(\"{tag}\""), format!("jsx(\"{tag}\""), format!("jsxs(\"{tag}\"")].iter().filter_map(|n| text[def..].find(n.as_str())).min()? + def;
     let open = call + text[call..].find('(')?;
@@ -909,16 +957,40 @@ const skip={HEAD:1,SCRIPT:1,STYLE:1,LINK:1,META:1,TITLE:1,NOSCRIPT:1,TEMPLATE:1,
 const out=[];
 function text(el){for(const n of el.childNodes){if(n.nodeType===3){const t=n.data.replace(/\s+/g,' ').trim();if(t)return t.length>40?t.slice(0,40)+'…':t;}}return '';}
 function shown(el){return [...el.children].filter(c=>!skip[c.tagName]);}
+let fkey=null;
+// React dev builds: the component an element is the outermost element of, and the stack of its JSX.
+function react(el){
+  try{
+    if(!fkey||!el[fkey])return null;
+    const f=el[fkey];
+    const lines=x=>{const d=x&&x._debugStack;const u=d&&(d.stack||String(d));return u?String(u).split('\n').filter(Boolean).slice(0,12):[];};
+    const stack=lines(f);
+    let g=f.return,component=null,cstack=[],n=0;
+    while(g&&n<40){n++;
+      if(g.tag===5||g.tag===3||g.tag===26||g.tag===27)break;
+      const ty=g.type;
+      if(typeof ty==='function'||(ty&&typeof ty==='object'&&(ty.render||ty.type))){
+        const fn=typeof ty==='function'?ty:(ty.render||ty.type);
+        const name=ty.displayName||fn&&fn.displayName||fn&&fn.name||'';
+        if(name){component=name;cstack=lines(g);break;}
+      }
+      g=g.return;
+    }
+    return {component,stack,cstack};
+  }catch(e){return null;}
+}
 function walk(el,path,depth){
   if(out.length>=5000)return;
   const kids=shown(el);
-  out.push({path,depth,tag:el.tagName.toLowerCase(),id:el.id||'',classes:typeof el.className==='string'?el.className:(el.getAttribute('class')||''),text:text(el),children:kids.length});
+  if(!fkey){const k=Object.keys(el).find(k=>k.startsWith('__reactFiber$'));if(k)fkey=k;}
+  const r=fkey?react(el):null;
+  out.push({path,depth,tag:el.tagName.toLowerCase(),id:el.id||'',classes:typeof el.className==='string'?el.className:(el.getAttribute('class')||''),text:text(el),children:kids.length,component:r&&r.component||null,stack:r?r.stack:[],component_stack:r?r.cstack:[]});
   const all=el.children;
   for(let i=0;i<all.length;i++){const c=all[i];if(skip[c.tagName])continue;walk(c,path.concat(i),depth+1);}
 }
 const root=document.documentElement;
 for(let i=0;i<root.children.length;i++){const c=root.children[i];if(c.tagName==='BODY')walk(c,[i],0);}
-return out;
+return {origin:location.origin,layers:out};
 })()"#;
 
 const NODES_IN_RECT_JS: &str = r#"function(r){

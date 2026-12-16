@@ -241,11 +241,13 @@ Frames opened with `"keep": true` outlive their connection (the Design page reat
 | `project.open {path, devUrl?}` | `project {project:{root,devUrl,devServer}, changed, discardedEdits}`. `error` when `path` is not a folder. `project.get` just answers (`project: null` before the first open). Write-back needs it. See "Opening and switching projects". |
 | `subscribe {frame}` | `subscribed {frame}`, then pixels |
 | `navigate {url, frame?}` | `navigated {frames, url}` (no frame: all of them) |
-| `layers {frame}` | `layersList {frame, layers:[{path,depth,tag,id,classes,text,children}], generation}` |
+| `layers {frame}` | `layersList {frame, layers:[{path,depth,tag,id,classes,text,children,component?,source?}], generation}`; in a React dev build `component` is the component the element is the outermost element of (nearest first) and `source` `{file,line,column}` where its JSX is written (each distinct stack resolved once per call) |
+| `subscribe {frame}` / `unsubscribe {frame}` | `subscribed` / `unsubscribed {frame, was}`: an off-screen frame is unsubscribed, so nothing is encoded or sent for it; `subscribe` sends it whole again |
+| `pages.list` | `pages {pages:[{path,file,line,router}], router:[names], visited:[paths]}`: the app's routes read from its source (`daemon/pages.rs`: React Router `<Route path>` and object routers, TanStack `createFileRoute`, Next `app/`/`pages/` file routes), and the paths live frames have been on (`navigate` and in-page navigation, newest last, at most 50). `error` without a project |
 | `inspect {frame, node}` (`node` = child index path from `<html>`) | `inspected {frame, node, inspection:{tag,id,classes,boxes:{margin_box,border_box,padding_box,content_box,margin,border,padding},computed:[{group,name,value}],rules:[{selector,declarations:[{name,value,important,overridden}],origin,sheet,file,line,at,specificity,layer}],component:{chain,source,used_at,source_note},scroll}, target}`; `target` is the `EditIntent` target, with the element's source |
 | `hitTest {frame,x,y}` | `hit` (unchanged) |
 | `select {frame, x, y}` or `{frame, node}` or `{node:null}` | `selected` = the `selectionChanged` event below (to everyone) |
-| `edit {id, intents[], coalesce?}` | `editDone {id, ms, canUndo, canRedo, pending, frames, skipped}`; the live preview is in **every** open frame |
+| `edit {id, intents[], coalesce?, scope?}` | `editDone {id, ms, canUndo, canRedo, pending, frames, skipped}`; the live preview is in **every** open frame. `scope: "all"` (the Design page's "All N": one intent per element its JSX line makes) marks those elements so `commitEdits` writes the change where the element is written (the component, the loop body: write-back's `Choice::AllInstances`) instead of refusing a shared element |
 | `undo {id?}` / `redo {id?}` | `undone` / `redone {id, frames}` |
 | `commitEdits {timeoutMs?}` | `committed {written:[relative files], diffs:[{file,diff}], refusals:[{change,kind,reason,at}], notes, formatter, hmr, kept, error, summary, canUndo, canRedo, pending}`; `summary` is a sentence for the user. Runs on its own thread, so pixels keep flowing. Without a project: `error` "Open a project first..." |
 
@@ -257,6 +259,8 @@ Events, pushed to every authenticated connection:
 * `layersChanged {frame}`, `hmrReloaded {frames, source: commit|page, hmr?}`: the page changed without an edit of ours (dev-server HMR or a reload,
   seen as a change of the frame's generation counter more than 0.9 s after our last edit; polled every 250 ms).
 * `projectChanged {project}`, `loaded {frame, ok}`.
+* `frameNavigated {frame, url}`: a live frame's page moved by itself (a link, the app's router, seen when its generation changes);
+  `frameInfos` carry the new `url` from then on.
 
 `tag`: the `id` of an `edit`, `undo` or `redo` is echoed in the header of the first pixel message each frame gets from it; a client measures
 edit -> presented with it.
@@ -296,7 +300,8 @@ Events, pushed to every authenticated connection:
 **Frames that show a State.** A State frame is a page in the fork server, registered next to the engine's live frames, so `subscribe`, `input`, `hitTest`,
 `layers`, `inspect`, `select`, `edit`, `undo`, `redo` and `closeFrame` take its id like any other, and an edit previews on live and State frames together.
 Its id comes from its own range (1000000 and up; the engine's count from 1), and showing another State (or the live page) in a frame gives it a new id:
-the old frame is closed, the new one keeps its size, scale and `keep`. Every `frameInfos` entry has `state` (the State id, or `null` for the live page). State
+the old frame is closed, the new one keeps its size, scale and `keep`. Every `frameInfos` entry has `state` (the State id, or `null` for the live page) and `device` (`phone` up to 480 CSS px, `tablet` up to 900, else `desktop`).
+The Design page shows one row per shown State: `states.openFrame` once per device for a row, `closeFrame` for each of its frames to hide it. State
 frames are always `keep: true`. Not supported on them: `resizeFrame` (error; show the State again), `navigate` (a State has its route; the message skips them),
 input of kind `key` (not in the protocol yet). Pending edits are applied again to a newly opened State frame. After `commitEdits` writes files, the next build
 starts from a fresh load of the app.

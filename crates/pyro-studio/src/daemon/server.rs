@@ -75,6 +75,11 @@ pub(super) struct Inner {
     pub(super) states: Mutex<Option<Arc<StatesCore>>>,
     /// Frame ids of State frames: a range of their own, so they never meet the engine's.
     pub(super) next_state_frame: AtomicU32,
+    /// Paths the live frames have been on (in-page navigation included), for `pages.list`.
+    pub(super) visited: Mutex<Vec<String>>,
+    /// Elements (source `file:line:column`) whose edits were made with `scope: "all"`: Save writes them
+    /// where the element is written (the component, the loop body) instead of refusing a shared element.
+    pub(super) all_scope: Mutex<std::collections::HashSet<String>>,
     selection: Mutex<Option<Vec<u32>>>,
     pairing: Mutex<Pairing>,
     /// When the last edit, undo or redo ran: a change of a page's generation soon after is ours.
@@ -184,6 +189,8 @@ impl Daemon {
             dev: super::dev::Dev::new(),
             states: Mutex::new(None),
             next_state_frame: AtomicU32::new(super::states::STATE_FRAME_BASE),
+            visited: Mutex::new(Vec::new()),
+            all_scope: Mutex::new(std::collections::HashSet::new()),
             selection: Mutex::new(None),
             pairing: Mutex::new(Pairing { code: random_code(), fails: 0, locked_until: None, gate: PromptGate::default(), tokens: HashMap::new() }),
             last_edit: Mutex::new(Instant::now() - Duration::from_secs(60)),
@@ -829,6 +836,9 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
                     i.url = url.to_string();
                 }
             }
+            if !frames.is_empty() {
+                note_visited(inner, url);
+            }
             reply(conn, v, json!({"type": "navigated", "frames": frames, "url": url}));
         }
         "subscribe" => {
@@ -839,6 +849,18 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
             } else {
                 fail(conn, v, "no such frame");
             }
+        }
+        "pages.list" => {
+            let root = inner.project.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.root.clone());
+            let Some(root) = root else { return fail(conn, v, "Open a project first, so Space knows its pages.") };
+            let visited = inner.visited.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let (pages, router) = super::pages::routes(&root);
+            reply(conn, v, json!({"type": "pages", "pages": pages, "router": router, "visited": visited}));
+        }
+        "unsubscribe" => {
+            let Some(f) = frame_of(v) else { return };
+            let was = inner.hub.unsubscribe(conn, f);
+            reply(conn, v, json!({"type": "unsubscribed", "frame": f, "was": was}));
         }
         "project.open" => {
             let Some(path) = v["path"].as_str() else { return fail(conn, v, "path required") };
@@ -911,7 +933,16 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
             let (inner2, conn2, v2) = (inner.clone(), conn.clone(), v.clone());
             let timeout = Duration::from_millis(v["timeoutMs"].as_u64().unwrap_or(8000));
             let _ = std::thread::Builder::new().name("space-daemon-commit".into()).spawn(move || {
-                let out = crate::writeback::roundtrip::apply(&inner2.session, &inner2.host, &root, &crate::writeback::Options::default(), timeout);
+                let mut opts = crate::writeback::Options::default();
+                {
+                    let all = inner2.all_scope.lock().unwrap_or_else(|e| e.into_inner());
+                    for c in inner2.session.lock().unwrap_or_else(|e| e.into_inner()).pending() {
+                        if c.intent.target().and_then(source_key).is_some_and(|k| all.contains(&k)) {
+                            opts.choices.insert(c.id, crate::writeback::Choice::AllInstances);
+                        }
+                    }
+                }
+                let out = crate::writeback::roundtrip::apply(&inner2.session, &inner2.host, &root, &opts, timeout);
                 inner2.committing.store(false, Ordering::SeqCst);
                 *inner2.last_edit.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
                 let rel = |p: &std::path::Path| p.strip_prefix(&root).unwrap_or(p).to_string_lossy().into_owned();
@@ -944,6 +975,14 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
                 Ok(i) => i,
                 Err(e) => return fail(conn, v, &format!("intents: {e}")),
             };
+            if v["scope"].as_str() == Some("all") {
+                let mut all = inner.all_scope.lock().unwrap_or_else(|e| e.into_inner());
+                for i in &intents {
+                    if let Some(key) = i.target().and_then(source_key) {
+                        all.insert(key);
+                    }
+                }
+            }
             let frames = inner.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
             mark_next(conn, &frames, tag);
             let t = Instant::now();
@@ -1131,11 +1170,20 @@ pub(super) fn project_json(inner: &Inner) -> Value {
     }
 }
 
+/// The device class of a frame's CSS width, as the Design page labels its columns.
+pub(super) fn device_of(css_width: u32) -> &'static str {
+    match css_width {
+        0..=480 => "phone",
+        481..=900 => "tablet",
+        _ => "desktop",
+    }
+}
+
 pub(super) fn frame_infos(inner: &Inner) -> Vec<Value> {
     let live = inner.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let infos = inner.infos.lock().unwrap_or_else(|e| e.into_inner());
     live.iter()
-        .filter_map(|f| infos.get(f).map(|i| json!({"frame": f, "url": i.url, "cssWidth": i.width, "cssHeight": i.height, "dpr": i.dpr, "mobile": i.mobile, "width": (f64::from(i.width) * i.dpr).round() as u32, "height": (f64::from(i.height) * i.dpr).round() as u32, "keep": i.keep, "state": i.state})))
+        .filter_map(|f| infos.get(f).map(|i| json!({"frame": f, "url": i.url, "cssWidth": i.width, "cssHeight": i.height, "dpr": i.dpr, "mobile": i.mobile, "width": (f64::from(i.width) * i.dpr).round() as u32, "height": (f64::from(i.height) * i.dpr).round() as u32, "keep": i.keep, "state": i.state, "device": device_of(i.width)})))
         .collect()
 }
 
@@ -1158,6 +1206,47 @@ pub(super) fn selection_json(inner: &Inner) -> Value {
         return json!({"path": null});
     }
     json!({"path": path, "target": target, "rects": rects})
+}
+
+/// The page in `frame` changed: when it is on another address now (a link, the app's router), the
+/// frame's `url` follows and everyone hears `frameNavigated {frame, url}`. Live frames only (a State has its route).
+fn track_url(inner: &Inner, frame: FrameId) {
+    let showing_state = inner.infos.lock().unwrap_or_else(|e| e.into_inner()).get(&frame).map(|i| i.state.is_some());
+    if showing_state != Some(false) {
+        return;
+    }
+    let Ok(href) = inner.host.query(frame, "location.href".into()) else { return };
+    let Ok(url) = serde_json::from_str::<String>(&href) else { return };
+    let moved = {
+        let mut infos = inner.infos.lock().unwrap_or_else(|e| e.into_inner());
+        match infos.get_mut(&frame) {
+            Some(i) if i.url != url && url.starts_with("http") => {
+                i.url = url.clone();
+                true
+            }
+            _ => false,
+        }
+    };
+    if moved {
+        note_visited(inner, &url);
+        inner.hub.broadcast(&json!({"type": "frameNavigated", "frame": frame, "url": url}).to_string());
+    }
+}
+
+/// `file:line:column` of where an edit target is written, when known.
+fn source_key(t: &crate::edit::Target) -> Option<String> {
+    t.source.as_ref().map(|s| format!("{}:{}:{}", s.file, s.line, s.column))
+}
+
+/// Remembers the path of `url` for `pages.list` (at most 50, newest last).
+pub(super) fn note_visited(inner: &Inner, url: &str) {
+    let path = super::pages::path_of(url);
+    let mut v = inner.visited.lock().unwrap_or_else(|e| e.into_inner());
+    v.retain(|p| *p != path);
+    v.push(path);
+    if v.len() > 50 {
+        v.remove(0);
+    }
 }
 
 /// Watches the pages: a change of a frame's generation that no edit of ours explains is the dev
@@ -1188,6 +1277,9 @@ fn monitor_loop(inner: Arc<Inner>) {
             if last.insert(f, g).is_some_and(|old| old != g) {
                 changed.push(f);
             }
+        }
+        for f in &changed {
+            track_url(&inner, *f);
         }
         if changed.is_empty() || inner.last_edit.lock().unwrap_or_else(|e| e.into_inner()).elapsed() < Duration::from_millis(900) {
             continue;

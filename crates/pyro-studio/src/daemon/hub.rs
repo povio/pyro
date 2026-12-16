@@ -253,6 +253,11 @@ impl Hub {
         conn.cv.notify_all();
     }
 
+    /// Stops sending `frame` to `conn` (an off-screen frame); a later `subscribe` sends it whole again.
+    pub fn unsubscribe(&self, conn: &Arc<Conn>, frame: FrameId) -> bool {
+        conn.lock().subs.remove(&frame).is_some()
+    }
+
     pub fn forget(&self, frame: FrameId) {
         self.frames.lock().unwrap_or_else(|e| e.into_inner()).remove(&frame);
         self.dprs.lock().unwrap_or_else(|e| e.into_inner()).remove(&frame);

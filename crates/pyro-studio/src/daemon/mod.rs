@@ -8,12 +8,14 @@
 //!   while the client is behind.
 //! * `states`: the `states.*` messages: a project's States over the core's `StatesCore`, and frames that show them.
 //! * `dev`: the open project's dev server: found running, or started in the user's login environment, with `devServer` events.
+//! * `pages`: the app's routes, read from its source (React Router, TanStack Router, Next.js file routes).
 //! * `service`: `install`/`uninstall`/`status`/`code` (the macOS LaunchAgent), the pairing code file and the pairing dialog.
 //! * `server`: HTTP (`/health`, CORS), the WebSocket upgrade, auth, and the JSON commands.
 
 pub mod dev;
 pub mod encode;
 pub mod hub;
+pub mod pages;
 pub mod proto;
 pub mod server;
 pub mod service;
