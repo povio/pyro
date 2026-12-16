@@ -59,10 +59,12 @@ pub fn scene_hash<S: std::hash::BuildHasher>(
             }
             RenderCommand::PopLayer => h.update(&[3]),
             RenderCommand::Stroke(c) => {
-                h.update(&[4, c.style.join as u8, c.style.start_cap as u8, c.style.end_cap as u8]);
-                for v in [c.style.width, c.style.miter_limit, c.style.dash_offset] {
-                    h.update(&v.to_bits().to_le_bytes());
-                }
+                let mut hdr = [0u8; 28];
+                hdr[0..4].copy_from_slice(&[4, c.style.join as u8, c.style.start_cap as u8, c.style.end_cap as u8]);
+                hdr[4..12].copy_from_slice(&c.style.width.to_bits().to_le_bytes());
+                hdr[12..20].copy_from_slice(&c.style.miter_limit.to_bits().to_le_bytes());
+                hdr[20..28].copy_from_slice(&c.style.dash_offset.to_bits().to_le_bytes());
+                h.update(&hdr);
                 for v in c.style.dash_pattern.iter() {
                     h.update(&v.to_bits().to_le_bytes());
                 }
@@ -123,11 +125,13 @@ pub fn scene_hash<S: std::hash::BuildHasher>(
                 }
             }
             RenderCommand::BoxShadow(c) => {
-                h.update(&[7]);
-                affine(&mut h, &c.transform);
-                for v in [c.rect.x0, c.rect.y0, c.rect.x1, c.rect.y1, c.radius, c.std_dev] {
-                    h.update(&v.to_bits().to_le_bytes());
+                let mut buf = [0u8; 49];
+                buf[0] = 7;
+                for (i, v) in [c.rect.x0, c.rect.y0, c.rect.x1, c.rect.y1, c.radius, c.std_dev].into_iter().enumerate() {
+                    buf[1 + i * 8..1 + (i + 1) * 8].copy_from_slice(&v.to_bits().to_le_bytes());
                 }
+                h.update(&buf);
+                affine(&mut h, &c.transform);
                 color(&mut h, &c.brush);
             }
         }
@@ -206,12 +210,22 @@ fn paint<S: std::hash::BuildHasher>(h: &mut Xxh3, p: &Paint, blob_hashes: &mut H
                 }
             }
             h.update(&(g.stops.0.len() as u32).to_le_bytes());
+            let mut sbuf = [0u8; 210]; // 10 stops * 21 bytes
+            let mut spos = 0usize;
             for stop in &g.stops.0 {
-                h.update(&stop.offset.to_bits().to_le_bytes());
-                for c in stop.color.components {
-                    h.update(&c.to_bits().to_le_bytes());
+                sbuf[spos..spos + 4].copy_from_slice(&stop.offset.to_bits().to_le_bytes());
+                for (ci, c) in stop.color.components.into_iter().enumerate() {
+                    sbuf[spos + 4 + ci * 4..spos + 8 + ci * 4].copy_from_slice(&c.to_bits().to_le_bytes());
                 }
-                h.update(&[stop.color.cs as u8]);
+                sbuf[spos + 20] = stop.color.cs as u8;
+                spos += 21;
+                if spos == sbuf.len() {
+                    h.update(&sbuf);
+                    spos = 0;
+                }
+            }
+            if spos > 0 {
+                h.update(&sbuf[..spos]);
             }
         }
         Paint::Image(i) => {

@@ -1057,9 +1057,17 @@ impl Mirror {
 
         scratch.index.clear();
         scratch.index.reserve(new.len().saturating_sub(scratch.index.capacity()));
+        let mut has_textarea = false;
         for (i, n) in new.iter().enumerate() {
             if scratch.index.insert(n.key, i).is_some() {
                 return Err(Rebuild::Malformed);
+            }
+            if !has_textarea {
+                if let TreeKind::Element { name, .. } = &n.kind {
+                    if name.local == blitz_dom::local_name!("textarea") {
+                        has_textarea = true;
+                    }
+                }
             }
         }
         let top = children_of_into(tree, &mut scratch.kids);
@@ -1100,17 +1108,19 @@ impl Mirror {
             if !(content_dirty || children_dirty) {
                 continue;
             }
-            let mut j = i as u32;
             let mut outer = None;
             // The textarea of a changed text node.
-            while j != TOP {
-                let node = &new[j as usize];
-                if let TreeKind::Element { name, .. } = &node.kind {
-                    if name.local == blitz_dom::local_name!("textarea") {
-                        outer = Some(node.key);
+            if has_textarea {
+                let mut j = i as u32;
+                while j != TOP {
+                    let node = &new[j as usize];
+                    if let TreeKind::Element { name, .. } = &node.kind {
+                        if name.local == blitz_dom::local_name!("textarea") {
+                            outer = Some(node.key);
+                        }
                     }
+                    j = node.parent;
                 }
-                j = node.parent;
             }
             if let TreeKind::Element { name, attrs } = &n.kind {
                 if name.local == blitz_dom::local_name!("input") {
@@ -1472,14 +1482,15 @@ impl Mirror {
                     for n in sub {
                         let want = kids_of.remove(&n.key).unwrap_or_default();
                         let id = lookup_node(dom_slots, extra_nodes, n.key).expect("entry");
+                        if children_match(m.doc, keys, id, &want) {
+                            continue;
+                        }
                         let old_kids: Vec<u64> =
                             m.child_ids(id).iter().filter_map(|&cid| key_of_in(keys, cid)).collect();
                         for old in missing_from(&old_kids, &want) {
                             dropped.push((old, Some(n.key)));
                         }
-                        if old_kids != want {
-                            mutations += reorder(&mut m, id, &want, keys, dom_slots, extra_nodes);
-                        }
+                        mutations += reorder(&mut m, id, &want, keys, dom_slots, extra_nodes);
                     }
                     // The parent's own list.
                     let pid = match parent {
@@ -1693,8 +1704,10 @@ fn update_known_dirty(m: &mut DocumentMutator<'_>, id: NodeId, kind: &TreeKind) 
     match kind {
         TreeKind::Text(t) => m.set_node_text(id, t),
         TreeKind::Element { name: tag, attrs } => {
-            let nonce = m.doc.snapshot_nonce().to_owned();
-            let incoming_reserved = attrs.iter().any(|(n, _)| is_reserved_attr(&nonce, n));
+            let incoming_reserved = {
+                let nonce = m.doc.snapshot_nonce();
+                attrs.iter().any(|(n, _)| is_reserved_attr(nonce, n))
+            };
             let el = m.doc.get_node(id).and_then(|n| n.element_data());
             let has_reserved = el.is_some_and(|e| !e.attrs.reserved_slice().is_empty());
             let has_checkbox = el.is_some_and(|e| e.checkbox_input_checked().is_some());
@@ -1733,6 +1746,7 @@ fn update_known_dirty(m: &mut DocumentMutator<'_>, id: NodeId, kind: &TreeKind) 
                     m.set_attribute(id, name.clone(), value);
                 }
             } else {
+                let nonce = m.doc.snapshot_nonce().to_owned();
                 let current: Vec<(QualName, String)> = el.map(|e| e.attrs.wire(&nonce)).unwrap_or_default();
                 for (name, _) in &current {
                     if !attrs.iter().any(|(n, _)| n == name) {

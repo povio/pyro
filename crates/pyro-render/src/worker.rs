@@ -124,18 +124,24 @@ pub enum RawFormat {
 }
 
 impl ImageFormat {
+    /// Encodes a borrowed `image` without copying `image.data`.
+    fn encode_ref(self, image: &RgbaImage) -> Result<Vec<u8>, String> {
+        match self {
+            ImageFormat::Png => Ok(encode_png(image)),
+            ImageFormat::Jpeg(q) => encode_jpeg(image, q),
+            ImageFormat::Raw(RawFormat::Rgba) => Ok(image.data.clone()),
+            ImageFormat::Raw(RawFormat::Rgb24) => Ok(encode_rgb24(image)),
+            ImageFormat::Raw(RawFormat::Yuv420p) => Ok(encode_yuv420p(image, image.width, image.height)),
+            ImageFormat::Yuv420p { width, height } => Ok(encode_yuv420p(image, width, height)),
+        }
+    }
+
     /// Encodes `image`, returning the encoded bytes and (when the format did
     /// not consume `image.data` directly) the buffer so the renderer can reuse it.
     fn encode_recycle(self, image: RgbaImage) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
         match self {
-            ImageFormat::Png => Ok((encode_png(&image), Some(image.data))),
-            ImageFormat::Jpeg(q) => Ok((encode_jpeg(&image, q)?, Some(image.data))),
             ImageFormat::Raw(RawFormat::Rgba) => Ok((image.data, None)),
-            ImageFormat::Raw(RawFormat::Rgb24) => Ok((encode_rgb24(&image), Some(image.data))),
-            ImageFormat::Raw(RawFormat::Yuv420p) => {
-                Ok((encode_yuv420p(&image, image.width, image.height), Some(image.data)))
-            }
-            ImageFormat::Yuv420p { width, height } => Ok((encode_yuv420p(&image, width, height), Some(image.data))),
+            other => Ok((other.encode_ref(&image)?, Some(image.data))),
         }
     }
 }
@@ -664,14 +670,28 @@ pub fn raster_dirty_tile(
         }
     }
     let page = tile.page;
-    let (image, scene_hash, mut timings) = r.raster_dirty_tile(tile).map_err(|e| e.to_string())?;
-    let (width, height) = (image.width, image.height);
-    let t = Instant::now();
-    let (mut bytes, recycled) = format.encode_recycle(image)?;
-    if let Some(buf) = recycled {
-        r.recycle_rgba(buf);
-    }
-    timings.encode = t.elapsed();
+    let (width, height) = (tile.full_width, tile.full_height);
+    let (mut bytes, scene_hash, mut timings) = if matches!(format, ImageFormat::Raw(RawFormat::Rgba)) {
+        let (image, scene_hash, mut timings) = r.raster_dirty_tile(tile).map_err(|e| e.to_string())?;
+        let t = Instant::now();
+        let (bytes, recycled) = format.encode_recycle(image)?;
+        if let Some(buf) = recycled {
+            r.recycle_rgba(buf);
+        }
+        timings.encode = t.elapsed();
+        (bytes, scene_hash, timings)
+    } else {
+        let (encoded, scene_hash, mut timings) = r
+            .raster_dirty_tile_with(tile, |image| {
+                let t = Instant::now();
+                let res = format.encode_ref(image);
+                (res, t.elapsed())
+            })
+            .map_err(|e| e.to_string())?;
+        let (res, encode_elapsed) = encoded;
+        timings.encode = encode_elapsed;
+        (res?, scene_hash, timings)
+    };
     let size = bytes.len();
     if let Some(path) = out {
         let t = Instant::now();

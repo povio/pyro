@@ -1452,6 +1452,9 @@ fn render_svg_document_scene(
     use blitz_dom::HtmlParserProvider as _;
     let vp_w = width.ceil().max(1.0) as u32;
     let vp_h = height.ceil().max(1.0) as u32;
+    thread_local! {
+        static SVG_FONT_CTX: FontContext = process_fonts();
+    }
     let mut config = DocumentConfig {
         viewport: Some(blitz_traits::shell::Viewport::new(
             vp_w,
@@ -1461,7 +1464,7 @@ fn render_svg_document_scene(
         )),
         base_url: None,
         document_url: None,
-        font_ctx: Some(process_fonts()),
+        font_ctx: Some(SVG_FONT_CTX.with(|c| c.clone())),
         xml_document: true,
         raster_budget: page.clone(),
         html_parser_provider: Some(Arc::new(SvgImageParser)),
@@ -3010,10 +3013,13 @@ impl Renderer {
         // Where the image starts in the document (CSS px) and its size in device px.
         let (origin, scale, w, h) = match area {
             Area::Viewport => {
-                doc.set_viewport_scroll(blitz_dom::Point { x: snap.scroll_x, y: snap.scroll_y });
-                // Scroll markers and buttons follow the viewport's scroll (`:target-current`).
-                if doc.tracks_scroll_states() {
-                    doc.resolve(0.0);
+                let target_scroll = blitz_dom::Point { x: snap.scroll_x, y: snap.scroll_y };
+                if doc.viewport_scroll() != target_scroll {
+                    doc.set_viewport_scroll(target_scroll);
+                    // Scroll markers and buttons follow the viewport's scroll (`:target-current`).
+                    if doc.tracks_scroll_states() {
+                        doc.resolve(0.0);
+                    }
                 }
                 ((0.0, 0.0), dpr, physical(vw as f64), physical(vh as f64))
             }
@@ -5872,8 +5878,12 @@ impl Renderer {
     }
 
     /// Rasterizes a `DirtyTile` onto `self.cpu_dirty`, blits it into `self.live_fb`,
-    /// and returns the updated full-viewport `RgbaImage`.
-    pub fn raster_dirty_tile(&mut self, tile: DirtyTile) -> Result<(RgbaImage, u64, Timings), RenderError> {
+    /// and passes the full-viewport `&RgbaImage` to `f` without copying `fb.pixels`.
+    pub fn raster_dirty_tile_with<R>(
+        &mut self,
+        tile: DirtyTile,
+        f: impl FnOnce(&RgbaImage) -> R,
+    ) -> Result<(R, u64, Timings), RenderError> {
         let fb = self
             .live_fb
             .as_mut()
@@ -5914,10 +5924,31 @@ impl Renderer {
             timings.raster = t_raster.elapsed();
         }
         let out_hash = fb.scene_hash;
-        let mut data = std::mem::take(&mut self.scratch_rgba);
-        data.resize(fb.pixels.len(), 0);
-        data.copy_from_slice(&fb.pixels);
-        Ok((RgbaImage { width: tile.full_width, height: tile.full_height, data }, out_hash, timings))
+        let mut fb_owned = self.live_fb.take().expect("checked above");
+        let image = RgbaImage {
+            width: fb_owned.width,
+            height: fb_owned.height,
+            data: std::mem::take(&mut fb_owned.pixels),
+        };
+        let res = f(&image);
+        fb_owned.pixels = image.data;
+        self.live_fb = Some(fb_owned);
+        Ok((res, out_hash, timings))
+    }
+
+    /// Rasterizes a `DirtyTile` onto `self.cpu_dirty`, blits it into `self.live_fb`,
+    /// and returns the updated full-viewport `RgbaImage`.
+    pub fn raster_dirty_tile(&mut self, tile: DirtyTile) -> Result<(RgbaImage, u64, Timings), RenderError> {
+        let mut scratch = std::mem::take(&mut self.scratch_rgba);
+        let res = self.raster_dirty_tile_with(tile, |image| {
+            scratch.resize(image.data.len(), 0);
+            scratch.copy_from_slice(&image.data);
+            RgbaImage { width: image.width, height: image.height, data: scratch }
+        });
+        match res {
+            Ok((image, hash, timings)) => Ok((image, hash, timings)),
+            Err(e) => Err(e),
+        }
     }
 
     /// Tries to produce a `DirtyTile` for an `Area::Viewport` capture directly from the
@@ -6267,9 +6298,12 @@ impl Renderer {
         };
         let (origin, scale, w, h) = match area {
             Area::Viewport => {
-                doc.set_viewport_scroll(blitz_dom::Point { x: opts.scroll_x, y: opts.scroll_y });
-                if doc.tracks_scroll_states() {
-                    doc.resolve(0.0);
+                let target_scroll = blitz_dom::Point { x: opts.scroll_x, y: opts.scroll_y };
+                if doc.viewport_scroll() != target_scroll {
+                    doc.set_viewport_scroll(target_scroll);
+                    if doc.tracks_scroll_states() {
+                        doc.resolve(0.0);
+                    }
                 }
                 ((0.0, 0.0), dpr, physical(vw as f64), physical(vh as f64))
             }
@@ -6823,9 +6857,12 @@ impl Renderer {
             }
         };
         doc.commit_anchor_frame();
-        doc.set_viewport_scroll(blitz_dom::Point { x: snap.scroll_x, y: snap.scroll_y });
-        if doc.tracks_scroll_states() {
-            doc.resolve(0.0);
+        let target_scroll = blitz_dom::Point { x: snap.scroll_x, y: snap.scroll_y };
+        if doc.viewport_scroll() != target_scroll {
+            doc.set_viewport_scroll(target_scroll);
+            if doc.tracks_scroll_states() {
+                doc.resolve(0.0);
+            }
         }
 
         let default = if doc.page_color_scheme_is_dark() { [18, 18, 18, 255] } else { [255; 4] };
@@ -7218,14 +7255,33 @@ const UNPREMUL_RECIP: [u64; 256] = {
 };
 
 fn unpremultiply(data: &mut [u8]) {
-    for p in data.chunks_exact_mut(4) {
+    #[inline(always)]
+    fn unpremul_pixel(p: &mut [u8]) {
         let a = p[3] as usize;
-        if a != 0 && a != 255 {
+        if a.wrapping_add(1) > 1 {
             let recip = UNPREMUL_RECIP[a];
             p[0] = ((p[0] as u64 * recip + (1 << 23)) >> 24).min(255) as u8;
             p[1] = ((p[1] as u64 * recip + (1 << 23)) >> 24).min(255) as u8;
             p[2] = ((p[2] as u64 * recip + (1 << 23)) >> 24).min(255) as u8;
         }
+    }
+    let mut chunks = data.chunks_exact_mut(16);
+    for chunk in &mut chunks {
+        // Fast-skip 4 pixels at once when all alphas are 0 or 255 (`a.wrapping_add(1) <= 1`).
+        if chunk[3].wrapping_add(1) <= 1
+            && chunk[7].wrapping_add(1) <= 1
+            && chunk[11].wrapping_add(1) <= 1
+            && chunk[15].wrapping_add(1) <= 1
+        {
+            continue;
+        }
+        unpremul_pixel(&mut chunk[0..4]);
+        unpremul_pixel(&mut chunk[4..8]);
+        unpremul_pixel(&mut chunk[8..12]);
+        unpremul_pixel(&mut chunk[12..16]);
+    }
+    for p in chunks.into_remainder().chunks_exact_mut(4) {
+        unpremul_pixel(p);
     }
 }
 
@@ -8446,15 +8502,13 @@ fn collect_dirty_tracked_styles(
     if mutated_els.is_empty() {
         return tracked_styles;
     }
+    let mut seen = rustc_hash::FxHashSet::default();
     let mut stack = Vec::new();
     for &el_id in mutated_els {
-        if !tracked_styles.iter().any(|&(id, _, _)| id == el_id) {
+        if seen.insert(el_id) {
             stack.push(el_id);
         }
         while let Some(nid) = stack.pop() {
-            if tracked_styles.iter().any(|&(id, _, _)| id == nid) {
-                continue;
-            }
             let Some(node) = doc.get_node(nid) else { continue };
             let ptr = node.primary_styles().map_or(0, |s| (&*s) as *const _ as usize);
             let had_bg = node
@@ -8462,7 +8516,9 @@ fn collect_dirty_tracked_styles(
                 .is_some_and(|s| !s.get_background().background_image.0.is_empty());
             tracked_styles.push((nid, ptr, had_bg));
             for &child in &node.children {
-                stack.push(child);
+                if seen.insert(child) {
+                    stack.push(child);
+                }
             }
         }
     }
@@ -8556,6 +8612,10 @@ fn collect_safe_subtree_styles(
 ) -> bool {
     const MAX_SUBTREE_ELEMENTS: usize = 64;
     let mut stack = vec![target_id];
+    let mut seen = rustc_hash::FxHashSet::default();
+    for &(existing, ..) in out.iter() {
+        seen.insert(existing);
+    }
     let mut count = 0usize;
     while let Some(id) = stack.pop() {
         let Some(node) = doc.get_node(id) else { return false };
@@ -8575,7 +8635,7 @@ fn collect_safe_subtree_styles(
             if !style_is_dirty_safe(&style, is_target) {
                 return false;
             }
-            if !out.iter().any(|&(existing, ..)| existing == id) {
+            if seen.insert(id) {
                 let ptr = (&*style as *const _) as usize;
                 out.push((id, ptr, is_target));
             }

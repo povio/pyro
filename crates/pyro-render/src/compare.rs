@@ -1154,27 +1154,60 @@ fn channel_diff(a: &[u8], b: &[u8]) -> u8 {
     a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0)
 }
 
+#[inline]
+fn fade_gray(p: &[u8]) -> [u8; 4] {
+    let l = ((p[0] as u32 + p[1] as u32 + p[2] as u32) / 3) as u8;
+    let f = 192 + l / 4;
+    [f, f, f, 255]
+}
+
 /// Differing pixels red over a faded gray copy of `actual`. Sizes may
 /// differ: the image covers both, area outside one of them counts as
 /// differing.
 pub fn diff_image(actual: &RgbaImage, expected: &RgbaImage, tolerance: u8) -> RgbaImage {
     let (w, h) = (actual.width.max(expected.width), actual.height.max(expected.height));
-    let px = |img: &RgbaImage, x: u32, y: u32| -> Option<[u8; 4]> {
-        (x < img.width && y < img.height).then(|| {
-            let i = (y as usize * img.width as usize + x as usize) * 4;
-            [img.data[i], img.data[i + 1], img.data[i + 2], img.data[i + 3]]
-        })
-    };
-    let mut data = Vec::with_capacity(w as usize * h as usize * 4);
-    for y in 0..h {
-        for x in 0..w {
-            match (px(actual, x, y), px(expected, x, y)) {
-                (Some(a), Some(b)) if channel_diff(&a, &b) <= tolerance => {
-                    let l = ((a[0] as u32 + a[1] as u32 + a[2] as u32) / 3) as u8;
-                    let f = 192 + l / 4;
-                    data.extend_from_slice(&[f, f, f, 255]);
+    let mut data = vec![0u8; w as usize * h as usize * 4];
+    if actual.width == expected.width && actual.height == expected.height {
+        for ((ca, cb), out) in actual.data.chunks(64).zip(expected.data.chunks(64)).zip(data.chunks_mut(64)) {
+            if ca == cb {
+                for (p, dst) in ca.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+                    dst.copy_from_slice(&fade_gray(p));
                 }
-                _ => data.extend_from_slice(&[255, 0, 0, 255]),
+                continue;
+            }
+            for ((pa, pb), dst) in ca.chunks_exact(4).zip(cb.chunks_exact(4)).zip(out.chunks_exact_mut(4)) {
+                if channel_diff(pa, pb) <= tolerance {
+                    dst.copy_from_slice(&fade_gray(pa));
+                } else {
+                    dst.copy_from_slice(&[255, 0, 0, 255]);
+                }
+            }
+        }
+        return RgbaImage { width: w, height: h, data };
+    }
+    let min_w = actual.width.min(expected.width) as usize;
+    let min_h = actual.height.min(expected.height) as usize;
+    let a_stride = actual.width as usize * 4;
+    let e_stride = expected.width as usize * 4;
+    let d_stride = w as usize * 4;
+    for y in 0..h as usize {
+        let d_row = &mut data[y * d_stride..(y + 1) * d_stride];
+        if y < min_h {
+            let a_row = &actual.data[y * a_stride..y * a_stride + min_w * 4];
+            let e_row = &expected.data[y * e_stride..y * e_stride + min_w * 4];
+            for ((pa, pb), dst) in a_row.chunks_exact(4).zip(e_row.chunks_exact(4)).zip(d_row[..min_w * 4].chunks_exact_mut(4)) {
+                if channel_diff(pa, pb) <= tolerance {
+                    dst.copy_from_slice(&fade_gray(pa));
+                } else {
+                    dst.copy_from_slice(&[255, 0, 0, 255]);
+                }
+            }
+            for dst in d_row[min_w * 4..].chunks_exact_mut(4) {
+                dst.copy_from_slice(&[255, 0, 0, 255]);
+            }
+        } else {
+            for dst in d_row.chunks_exact_mut(4) {
+                dst.copy_from_slice(&[255, 0, 0, 255]);
             }
         }
     }
