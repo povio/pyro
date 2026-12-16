@@ -29,44 +29,91 @@ pub(crate) fn bounded(op: Composite) -> bool {
     )
 }
 
-/// Composites `shadow` and then `src` onto `dst` (same size, premultiplied) in f32
+/// Tight sub-rectangle of a rendered shadow (`w` by `h` premultiplied RGBA8 at `(x0, y0)`).
+pub(crate) struct ShadowSubrect {
+    pub(crate) pixels: Vec<u8>,
+    pub(crate) x0: usize,
+    pub(crate) y0: usize,
+    pub(crate) w: usize,
+    pub(crate) h: usize,
+}
+
+/// Composites `shadow` and then `src` onto `dst` (`width` by `height`, premultiplied) in f32
 /// without an intermediate 8-bit quantization between the shadow and the source.
-pub(crate) fn apply_with_shadow(dst: &mut [u8], shadow: &[u8], src: &[u8], alpha: f32, op: Composite, mask: Option<&[u8]>) {
+pub(crate) fn apply_with_shadow(
+    dst: &mut [u8],
+    shadow: &ShadowSubrect,
+    src: &[u8],
+    width: usize,
+    height: usize,
+    alpha: f32,
+    op: Composite,
+    mask: Option<&[u8]>,
+) {
     let skip_transparent = bounded(op);
-    for (i, ((d, sh), s)) in dst.chunks_exact_mut(4).zip(shadow.chunks_exact(4)).zip(src.chunks_exact(4)).enumerate() {
-        let m = mask.map_or(255, |m| m[i]);
-        let do_sh = m != 0 && (!skip_transparent || sh[3] != 0);
-        let do_src = m != 0 && (!skip_transparent || s[3] != 0);
-        if !do_sh && !do_src {
-            continue;
-        }
-        let mut dv = [unit(d[0]), unit(d[1]), unit(d[2]), unit(d[3])];
-        if do_sh {
-            let sh_v = [unit(sh[0]) * alpha, unit(sh[1]) * alpha, unit(sh[2]) * alpha, unit(sh[3]) * alpha];
-            let out = pixel(sh_v, dv, op);
-            if m == 255 {
-                dv = out;
+    let sh_x1 = shadow.x0 + shadow.w;
+    let sh_y1 = shadow.y0 + shadow.h;
+    for y in 0..height {
+        let row_off = y * width;
+        let d_row = &mut dst[row_off * 4..(row_off + width) * 4];
+        let s_row = &src[row_off * 4..(row_off + width) * 4];
+        let m_row = mask.map(|m| &m[row_off..row_off + width]);
+        let sh_row = if y >= shadow.y0 && y < sh_y1 && shadow.w > 0 {
+            let sy = y - shadow.y0;
+            Some(&shadow.pixels[sy * shadow.w * 4..(sy + 1) * shadow.w * 4])
+        } else {
+            None
+        };
+        for x in 0..width {
+            let m = m_row.map_or(255, |m| m[x]);
+            if m == 0 {
+                continue;
+            }
+            let s = &s_row[x * 4..x * 4 + 4];
+            let sh = if let Some(sr) = sh_row {
+                if x >= shadow.x0 && x < sh_x1 {
+                    let sx = x - shadow.x0;
+                    &sr[sx * 4..sx * 4 + 4]
+                } else {
+                    &[0, 0, 0, 0][..]
+                }
             } else {
-                let mf = unit(m);
-                for k in 0..4 {
-                    dv[k] += (out[k] - dv[k]) * mf;
+                &[0, 0, 0, 0][..]
+            };
+            let do_sh = !skip_transparent || sh[3] != 0;
+            let do_src = !skip_transparent || s[3] != 0;
+            if !do_sh && !do_src {
+                continue;
+            }
+            let d = &mut d_row[x * 4..x * 4 + 4];
+            let mut dv = [unit(d[0]), unit(d[1]), unit(d[2]), unit(d[3])];
+            if do_sh {
+                let sh_v = [unit(sh[0]) * alpha, unit(sh[1]) * alpha, unit(sh[2]) * alpha, unit(sh[3]) * alpha];
+                let out = pixel(sh_v, dv, op);
+                if m == 255 {
+                    dv = out;
+                } else {
+                    let mf = unit(m);
+                    for k in 0..4 {
+                        dv[k] += (out[k] - dv[k]) * mf;
+                    }
                 }
             }
-        }
-        if do_src {
-            let s_v = [unit(s[0]) * alpha, unit(s[1]) * alpha, unit(s[2]) * alpha, unit(s[3]) * alpha];
-            let out = pixel(s_v, dv, op);
-            if m == 255 {
-                dv = out;
-            } else {
-                let mf = unit(m);
-                for k in 0..4 {
-                    dv[k] += (out[k] - dv[k]) * mf;
+            if do_src {
+                let s_v = [unit(s[0]) * alpha, unit(s[1]) * alpha, unit(s[2]) * alpha, unit(s[3]) * alpha];
+                let out = pixel(s_v, dv, op);
+                if m == 255 {
+                    dv = out;
+                } else {
+                    let mf = unit(m);
+                    for k in 0..4 {
+                        dv[k] += (out[k] - dv[k]) * mf;
+                    }
                 }
             }
-        }
-        for k in 0..4 {
-            d[k] = byte(dv[k]);
+            for k in 0..4 {
+                d[k] = byte(dv[k]);
+            }
         }
     }
 }
@@ -349,7 +396,7 @@ fn blur_reach(sigma: f64, side: usize) -> usize {
 /// A shadow of the premultiplied `src` (`w` by `h`): its alpha, offset,
 /// blurred (Gaussian with sigma blur/2, as three box blurs) and painted with
 /// the shadow color. Premultiplied.
-pub(crate) fn shadow(src: &[u8], w: usize, h: usize, shadow: &Shadow) -> Vec<u8> {
+pub(crate) fn shadow(src: &[u8], w: usize, h: usize, shadow: &Shadow) -> ShadowSubrect {
     // An offset past the bitmap moves the shadow off it; clamped so the
     // arithmetic below cannot overflow.
     let (wf, hf) = (w as f64 + 1.0, h as f64 + 1.0);
@@ -381,7 +428,7 @@ pub(crate) fn shadow(src: &[u8], w: usize, h: usize, shadow: &Shadow) -> Vec<u8>
         }
     }
     if min_x >= max_x || min_y >= max_y {
-        return vec![0u8; w * h * 4];
+        return ShadowSubrect { pixels: Vec::new(), x0: 0, y0: 0, w: 0, h: 0 };
     }
 
     let reach = blur_reach(sigma, sw.max(sh)) as i64;
@@ -391,7 +438,7 @@ pub(crate) fn shadow(src: &[u8], w: usize, h: usize, shadow: &Shadow) -> Vec<u8>
     let bx1 = (max_x as i64 + pad_i + ox + reach).clamp(0, sw as i64) as usize;
     let by1 = (max_y as i64 + pad_i + oy + reach).clamp(0, sh as i64) as usize;
     if bx0 >= bx1 || by0 >= by1 {
-        return vec![0u8; w * h * 4];
+        return ShadowSubrect { pixels: Vec::new(), x0: 0, y0: 0, w: 0, h: 0 };
     }
     let bw = bx1 - bx0;
     let bh = by1 - by0;
@@ -416,7 +463,7 @@ pub(crate) fn shadow(src: &[u8], w: usize, h: usize, shadow: &Shadow) -> Vec<u8>
 /// pyro: the shadow of a source already offset (see `lib::shadow_source`),
 /// `pad` pixels larger than the `w` by `h` bitmap on each side: blurred
 /// whole, then cut to the bitmap.
-pub(crate) fn shadow_cropped(src: &[u8], sw: usize, sh: usize, pad: usize, w: usize, h: usize, shadow: &Shadow) -> Vec<u8> {
+pub(crate) fn shadow_cropped(src: &[u8], sw: usize, sh: usize, pad: usize, w: usize, h: usize, shadow: &Shadow) -> ShadowSubrect {
     let sigma = shadow.blur / 2.0;
     let mut min_x = sw;
     let mut min_y = sh;
@@ -434,7 +481,7 @@ pub(crate) fn shadow_cropped(src: &[u8], sw: usize, sh: usize, pad: usize, w: us
         }
     }
     if min_x >= max_x || min_y >= max_y {
-        return vec![0u8; w * h * 4];
+        return ShadowSubrect { pixels: Vec::new(), x0: 0, y0: 0, w: 0, h: 0 };
     }
     let reach = blur_reach(sigma, sw.max(sh));
     let bx0 = min_x.saturating_sub(reach);
@@ -581,19 +628,21 @@ fn colorize_subrect(
     w: usize,
     h: usize,
     shadow: &Shadow,
-) -> Vec<u8> {
+) -> ShadowSubrect {
     let c = shadow.color.premultiply().components;
-    let mut out = vec![0u8; w * h * 4];
     let ox0 = bx0.max(pad);
     let oy0 = by0.max(pad);
     let ox1 = (bx0 + bw).min(pad + w);
     let oy1 = (by0 + bh).min(pad + h);
     if ox0 >= ox1 || oy0 >= oy1 {
-        return out;
+        return ShadowSubrect { pixels: Vec::new(), x0: 0, y0: 0, w: 0, h: 0 };
     }
+    let ow = ox1 - ox0;
+    let oh = oy1 - oy0;
+    let mut out = vec![0u8; ow * oh * 4];
     for py in oy0..oy1 {
         let arow = &alpha[(py - by0) * bw + (ox0 - bx0)..(py - by0) * bw + (ox1 - bx0)];
-        let orow = &mut out[((py - pad) * w + (ox0 - pad)) * 4..((py - pad) * w + (ox1 - pad)) * 4];
+        let orow = &mut out[(py - oy0) * ow * 4..(py - oy0 + 1) * ow * 4];
         for (o, &a) in orow.chunks_exact_mut(4).zip(arow) {
             if a > 0.0 {
                 o[0] = byte(c[0] * a);
@@ -603,7 +652,7 @@ fn colorize_subrect(
             }
         }
     }
-    out
+    ShadowSubrect { pixels: out, x0: ox0 - pad, y0: oy0 - pad, w: ow, h: oh }
 }
 
 /// A box blur of window `[i - before, i + after]` divided by `d` along rows

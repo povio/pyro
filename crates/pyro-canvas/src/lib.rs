@@ -341,6 +341,7 @@ pub struct Surface {
     scratch_ctx: Option<Box<Batch>>,
     scratch_pixmap: Option<Pixmap>,
     scratch_shadow: Option<Pixmap>,
+    scratch_shadow_ctx: Option<Box<Batch>>,
     cached_clip: Option<(Vec<ClipPath>, Arc<Vec<u8>>)>,
     /// pyro: the surfaces `beginLayer` set aside: the bitmap, batch, and recorded ops of each
     /// enclosing level, outermost first. The fields above are the innermost layer's (transparent
@@ -456,6 +457,7 @@ impl Surface {
             scratch_ctx: None,
             scratch_pixmap: None,
             scratch_shadow: None,
+            scratch_shadow_ctx: None,
             cached_clip: None,
             layers: Vec::new(),
             opaque: false,
@@ -674,6 +676,8 @@ impl Surface {
                     pixmap.data_as_u8_slice_mut(),
                     &sh_bytes,
                     fg.data_as_u8_slice(),
+                    usize::from(w),
+                    usize::from(h),
                     alpha,
                     op,
                     mask.as_deref().map(Vec::as_slice),
@@ -727,6 +731,7 @@ impl Surface {
         self.scratch_ctx = None;
         self.scratch_pixmap = None;
         self.scratch_shadow = None;
+        self.scratch_shadow_ctx = None;
         self.cached_clip = None;
         self.layers.clear();
         self.generation += 1;
@@ -1254,9 +1259,16 @@ impl Surface {
         // offset or blur bring onto it, so (without a filter, which needs the drawing at the
         // bitmap's size) its source is rendered apart, already offset, with room for the blur.
         let shadow_source = match shadow {
-            Some(shadow) if filter.is_none() => {
-                Some(shadow_source(&mut self.scratch_shadow, paint, state, geometry, (w, h), &shadow, draw))
-            }
+            Some(shadow) if filter.is_none() => Some(shadow_source(
+                &mut self.scratch_shadow,
+                &mut self.scratch_shadow_ctx,
+                paint,
+                state,
+                geometry,
+                (w, h),
+                &shadow,
+                draw,
+            )),
             _ => None,
         };
         let mask = self.clip_mask(state.clip);
@@ -1283,6 +1295,8 @@ impl Surface {
                 pixmap.data_as_u8_slice_mut(),
                 &shadow,
                 src_ref.data_as_u8_slice(),
+                usize::from(w),
+                usize::from(h),
                 composite_alpha,
                 op,
                 mask.as_deref().map(Vec::as_slice),
@@ -1357,6 +1371,7 @@ fn take_scratch_pixmap(slot: &mut Option<Pixmap>, w: u16, h: u16) -> Pixmap {
 
 fn shadow_source(
     scratch_shadow: &mut Option<Pixmap>,
+    scratch_shadow_ctx: &mut Option<Box<Batch>>,
     paint: &Paint,
     state: &DrawState<'_>,
     geometry: Affine,
@@ -1386,11 +1401,12 @@ fn shadow_source(
     }
     let shift = Affine::translate(shadow.offset + Vec2::new(f64::from(pad), f64::from(pad)));
     let shifted = DrawState { transform: shift * state.transform, ..state.clone() };
-    let mut ctx = settings(pw, ph);
-    let mut resources = Resources::new();
-    emit(&mut ctx, &mut resources, paint, &shifted, shift * geometry, 1.0, &[], (pw, ph), draw);
-    ctx.flush();
-    ctx.render(&mut pixmap, &mut resources);
+    let mut scratch = take_scratch_ctx(scratch_shadow_ctx, pw, ph);
+    emit(&mut scratch.ctx, &mut scratch.resources, paint, &shifted, shift * geometry, 1.0, &[], (pw, ph), draw);
+    scratch.ctx.flush();
+    scratch.ctx.render(&mut pixmap, &mut scratch.resources);
+    scratch.ctx.reset();
+    *scratch_shadow_ctx = Some(scratch);
     (pixmap, pad as usize)
 }
 

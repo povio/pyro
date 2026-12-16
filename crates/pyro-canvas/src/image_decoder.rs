@@ -332,19 +332,40 @@ fn webp_track(bytes: &[u8], finished: bool, index: u32) -> Result<Option<Track>,
     let mut count = 0u32;
     let mut timestamp = 0i64;
     let mut ready = None;
-    for frame in decoder.into_frames() {
-        let frame = match frame {
-            Ok(f) => f,
-            Err(_) if !finished => return Ok(None),
-            Err(e) => return Err(e.to_string()),
+    let mut pos = 12usize;
+    while let Some(hdr) = bytes.get(pos..pos + 8) {
+        let fourcc = &hdr[..4];
+        let size = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        let padded = size + (size & 1);
+        let Some(payload_end) = pos.checked_add(8).and_then(|p| p.checked_add(size)) else {
+            return Err("invalid WebP chunk length".into());
         };
-        let (num, den) = frame.delay().numer_denom_ms();
-        let delay = if den == 0 { 0 } else { (u64::from(num) * 1000) / u64::from(den) };
-        if count == index {
-            ready = Some((timestamp, Some(delay)));
+        if payload_end > bytes.len() {
+            if !finished {
+                return Ok(None);
+            }
+            return Err("incomplete WebP chunk".into());
         }
-        timestamp += delay as i64;
-        count = count.checked_add(1).ok_or("too many WebP frames")?;
+        if fourcc == b"ANMF" {
+            if size < 16 {
+                return Err("invalid WebP ANMF chunk".into());
+            }
+            let payload = &bytes[pos + 8..payload_end];
+            let dur_ms = u32::from_le_bytes([payload[12], payload[13], payload[14], 0]);
+            let delay = u64::from(dur_ms) * 1000;
+            if count == index {
+                ready = Some((timestamp, Some(delay)));
+            }
+            timestamp += delay as i64;
+            count = count.checked_add(1).ok_or("too many WebP frames")?;
+        }
+        let Some(next) = pos.checked_add(8).and_then(|p| p.checked_add(padded)) else {
+            return Err("invalid WebP chunk length".into());
+        };
+        pos = next.min(bytes.len());
+    }
+    if !finished && pos < bytes.len() {
+        return Ok(None);
     }
     if count == 0 {
         return incomplete(finished);
