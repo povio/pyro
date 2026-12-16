@@ -431,38 +431,107 @@ fn to_rgba_8bit_fast(p: &Picture<'_>, transfer: OutputTransfer) -> Vec<u8> {
             let srgb_lut = &*LINEAR_TO_SRGB;
 
             let w = p.width;
-            for row in 0..p.height {
-                let y_row = &p.y.data[row * p.y.stride..row * p.y.stride + w];
-                let line = &mut out[row * w * 4..(row + 1) * w * 4];
-                if let Some((u, v)) = &p.uv {
-                    let crow = row >> p.ss.1;
-                    let cw = ((w - 1) >> p.ss.0) + 1;
-                    let u_row = &u.data[crow * u.stride..crow * u.stride + cw];
-                    let v_row = &v.data[crow * v.stride..crow * v.stride + cw];
-                    for (col, px) in line.chunks_exact_mut(4).enumerate() {
-                        let cx = col >> p.ss.0;
-                        let cb = i32::from(u_row[cx]) - 128;
-                        let cr = i32::from(v_row[cx]) - 128;
-                        let luma = (i32::from(y_row[col]) - y_off) * cy + ROUND;
-                        let rl = to_lin[((luma + crv * cr) >> SHIFT).clamp(0, 4095) as usize];
-                        let gl = to_lin[((luma - cgu * cb - cgv * cr) >> SHIFT).clamp(0, 4095) as usize];
-                        let bl = to_lin[((luma + cbu * cb) >> SHIFT).clamp(0, 4095) as usize];
-                        let sr = 0.9395420 * rl + 0.0501813 * gl + 0.0102767 * bl;
-                        let sg = 0.0177722 * rl + 0.9657928 * gl + 0.0164349 * bl;
-                        let sb = -0.0016216 * rl - 0.0043698 * gl + 1.0059914 * bl;
-                        px[0] = srgb_lut[((sr.clamp(0.0, 1.0) * 8191.0 + 0.5) as usize).min(8191)];
-                        px[1] = srgb_lut[((sg.clamp(0.0, 1.0) * 8191.0 + 0.5) as usize).min(8191)];
-                        px[2] = srgb_lut[((sb.clamp(0.0, 1.0) * 8191.0 + 0.5) as usize).min(8191)];
-                        px[3] = 255;
+            let write_bt601_px = |px: &mut [u8], luma: i32, r_uv: i32, g_uv: i32, b_uv: i32| {
+                let rl = to_lin[((luma + r_uv) >> SHIFT).clamp(0, 4095) as usize];
+                let gl = to_lin[((luma + g_uv) >> SHIFT).clamp(0, 4095) as usize];
+                let bl = to_lin[((luma + b_uv) >> SHIFT).clamp(0, 4095) as usize];
+                let sr = 0.9395420 * rl + 0.0501813 * gl + 0.0102767 * bl;
+                let sg = 0.0177722 * rl + 0.9657928 * gl + 0.0164349 * bl;
+                let sb = -0.0016216 * rl - 0.0043698 * gl + 1.0059914 * bl;
+                px[0] = srgb_lut[((sr.clamp(0.0, 1.0) * 8191.0 + 0.5) as usize).min(8191)];
+                px[1] = srgb_lut[((sg.clamp(0.0, 1.0) * 8191.0 + 0.5) as usize).min(8191)];
+                px[2] = srgb_lut[((sb.clamp(0.0, 1.0) * 8191.0 + 0.5) as usize).min(8191)];
+                px[3] = 255;
+            };
+            match (&p.uv, p.ss) {
+                (Some((u, v)), (1, 1)) => {
+                    let pairs = w / 2;
+                    let odd_x = w & 1 != 0;
+                    let mut row = 0;
+                    while row + 1 < p.height {
+                        let y0 = &p.y.data[row * p.y.stride..row * p.y.stride + w];
+                        let y1 = &p.y.data[(row + 1) * p.y.stride..(row + 1) * p.y.stride + w];
+                        let crow = row >> 1;
+                        let cw = (w + 1) >> 1;
+                        let u_row = &u.data[crow * u.stride..crow * u.stride + cw];
+                        let v_row = &v.data[crow * v.stride..crow * v.stride + cw];
+                        let (line0, line1) = out[row * w * 4..(row + 2) * w * 4].split_at_mut(w * 4);
+                        for cx in 0..pairs {
+                            let cb = i32::from(u_row[cx]) - 128;
+                            let cr = i32::from(v_row[cx]) - 128;
+                            let r_uv = crv * cr + ROUND;
+                            let g_uv = -cgu * cb - cgv * cr + ROUND;
+                            let b_uv = cbu * cb + ROUND;
+                            let x = cx * 2;
+                            let l00 = (i32::from(y0[x]) - y_off) * cy;
+                            let l01 = (i32::from(y0[x + 1]) - y_off) * cy;
+                            let l10 = (i32::from(y1[x]) - y_off) * cy;
+                            let l11 = (i32::from(y1[x + 1]) - y_off) * cy;
+                            write_bt601_px(&mut line0[x * 4..x * 4 + 4], l00, r_uv, g_uv, b_uv);
+                            write_bt601_px(&mut line0[x * 4 + 4..x * 4 + 8], l01, r_uv, g_uv, b_uv);
+                            write_bt601_px(&mut line1[x * 4..x * 4 + 4], l10, r_uv, g_uv, b_uv);
+                            write_bt601_px(&mut line1[x * 4 + 4..x * 4 + 8], l11, r_uv, g_uv, b_uv);
+                        }
+                        if odd_x {
+                            let x = w - 1;
+                            let cx = x >> 1;
+                            let cb = i32::from(u_row[cx]) - 128;
+                            let cr = i32::from(v_row[cx]) - 128;
+                            let r_uv = crv * cr + ROUND;
+                            let g_uv = -cgu * cb - cgv * cr + ROUND;
+                            let b_uv = cbu * cb + ROUND;
+                            let l0 = (i32::from(y0[x]) - y_off) * cy;
+                            let l1 = (i32::from(y1[x]) - y_off) * cy;
+                            write_bt601_px(&mut line0[x * 4..x * 4 + 4], l0, r_uv, g_uv, b_uv);
+                            write_bt601_px(&mut line1[x * 4..x * 4 + 4], l1, r_uv, g_uv, b_uv);
+                        }
+                        row += 2;
                     }
-                } else {
-                    for (col, px) in line.chunks_exact_mut(4).enumerate() {
-                        let l = to_lin[(((i32::from(y_row[col]) - y_off) * cy + ROUND) >> SHIFT).clamp(0, 4095) as usize];
-                        let v = srgb_lut[((l.clamp(0.0, 1.0) * 8191.0 + 0.5) as usize).min(8191)];
-                        px[0] = v;
-                        px[1] = v;
-                        px[2] = v;
-                        px[3] = 255;
+                    if row < p.height {
+                        let y0 = &p.y.data[row * p.y.stride..row * p.y.stride + w];
+                        let crow = row >> 1;
+                        let cw = (w + 1) >> 1;
+                        let u_row = &u.data[crow * u.stride..crow * u.stride + cw];
+                        let v_row = &v.data[crow * v.stride..crow * v.stride + cw];
+                        let line0 = &mut out[row * w * 4..(row + 1) * w * 4];
+                        for (col, px) in line0.chunks_exact_mut(4).enumerate() {
+                            let cx = col >> 1;
+                            let cb = i32::from(u_row[cx]) - 128;
+                            let cr = i32::from(v_row[cx]) - 128;
+                            let luma = (i32::from(y0[col]) - y_off) * cy + ROUND;
+                            write_bt601_px(px, luma, crv * cr, -cgu * cb - cgv * cr, cbu * cb);
+                        }
+                    }
+                }
+                (Some((u, v)), (ssx, ssy)) => {
+                    for row in 0..p.height {
+                        let y_row = &p.y.data[row * p.y.stride..row * p.y.stride + w];
+                        let crow = row >> ssy;
+                        let cw = ((w - 1) >> ssx) + 1;
+                        let u_row = &u.data[crow * u.stride..crow * u.stride + cw];
+                        let v_row = &v.data[crow * v.stride..crow * v.stride + cw];
+                        let line = &mut out[row * w * 4..(row + 1) * w * 4];
+                        for (col, px) in line.chunks_exact_mut(4).enumerate() {
+                            let cx = col >> ssx;
+                            let cb = i32::from(u_row[cx]) - 128;
+                            let cr = i32::from(v_row[cx]) - 128;
+                            let luma = (i32::from(y_row[col]) - y_off) * cy + ROUND;
+                            write_bt601_px(px, luma, crv * cr, -cgu * cb - cgv * cr, cbu * cb);
+                        }
+                    }
+                }
+                (None, _) => {
+                    for row in 0..p.height {
+                        let y_row = &p.y.data[row * p.y.stride..row * p.y.stride + w];
+                        let line = &mut out[row * w * 4..(row + 1) * w * 4];
+                        for (col, px) in line.chunks_exact_mut(4).enumerate() {
+                            let l = to_lin[(((i32::from(y_row[col]) - y_off) * cy + ROUND) >> SHIFT).clamp(0, 4095) as usize];
+                            let v = srgb_lut[((l.clamp(0.0, 1.0) * 8191.0 + 0.5) as usize).min(8191)];
+                            px[0] = v;
+                            px[1] = v;
+                            px[2] = v;
+                            px[3] = 255;
+                        }
                     }
                 }
             }
@@ -570,8 +639,41 @@ static BT2020_TO_LINEAR: std::sync::LazyLock<[f32; 4096]> = std::sync::LazyLock:
     })
 });
 
+fn planes_fit(p: &Picture<'_>) -> bool {
+    if p.width == 0 || p.height == 0 {
+        return false;
+    }
+    let bps = if p.depth > 8 { 2 } else { 1 };
+    let y_need = (p.height - 1) * p.y.stride + p.width * bps;
+    if p.y.data.len() < y_need {
+        return false;
+    }
+    if let Some((u, v)) = &p.uv {
+        let cw = ((p.width - 1) >> p.ss.0) + 1;
+        let ch = ((p.height - 1) >> p.ss.1) + 1;
+        let u_need = (ch - 1) * u.stride + cw * bps;
+        let v_need = (ch - 1) * v.stride + cw * bps;
+        if u.data.len() < u_need || v.data.len() < v_need {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline(always)]
+fn read_sample_row(row: &[u8], x: usize, wide: bool) -> i32 {
+    if wide {
+        i32::from(u16::from_le_bytes([row[x * 2], row[x * 2 + 1]]))
+    } else {
+        i32::from(row[x])
+    }
+}
+
 /// Converts a BT.2020 (non-constant luminance) picture to `(srgb_rgba, display_p3_rgba)`.
 pub fn to_rgba_bt2020(p: &Picture<'_>) -> (Vec<u8>, Vec<u8>) {
+    if planes_fit(p) {
+        return to_rgba_bt2020_fast(p);
+    }
     let (kr, kb) = Matrix::Bt2020.coefficients();
     let kg = 1.0 - kr - kb;
     let max = ((1u32 << p.depth) - 1) as f32;
@@ -631,6 +733,152 @@ pub fn to_rgba_bt2020(p: &Picture<'_>) -> (Vec<u8>, Vec<u8>) {
             ppx[1] = to_srgb(-0.0652975 * r + 1.0757879 * g - 0.0104905 * b);
             ppx[2] = to_srgb(0.0028218 * r - 0.0195985 * g + 1.0167767 * b);
             ppx[3] = 255;
+        }
+    }
+    (srgb_out, p3_out)
+}
+
+fn to_rgba_bt2020_fast(p: &Picture<'_>) -> (Vec<u8>, Vec<u8>) {
+    let (kr, kb) = Matrix::Bt2020.coefficients();
+    let kg = 1.0 - kr - kb;
+    let max = ((1u32 << p.depth) - 1) as f32;
+    let shift_bits = p.depth.saturating_sub(8) as i32;
+    let (y_off, y_scale, c_scale) = if p.full_range {
+        (0, 1.0f32, 1.0f32)
+    } else {
+        (16 << shift_bits, 255.0 / 219.0, 255.0 / 224.0)
+    };
+    let half = 128 << shift_bits;
+    let wide = p.depth > 8;
+    let bps = if wide { 2 } else { 1 };
+
+    const SHIFT: i32 = 10;
+    const ROUND: i32 = 1 << (SHIFT - 1);
+    let scale = (4095.0 / max) * ((1 << SHIFT) as f32);
+    let cy = (y_scale * scale).round() as i32;
+    let crv = (2.0 * (1.0 - kr) * c_scale * scale).round() as i32;
+    let cbu = (2.0 * (1.0 - kb) * c_scale * scale).round() as i32;
+    let cgv = (2.0 * kr * (1.0 - kr) * c_scale / kg * scale).round() as i32;
+    let cgu = (2.0 * kb * (1.0 - kb) * c_scale / kg * scale).round() as i32;
+
+    let lut = &*BT2020_TO_LINEAR;
+    let srgb_lut = &*LINEAR_TO_SRGB;
+    let write_px = |spx: &mut [u8], ppx: &mut [u8], luma: i32, r_uv: i32, g_uv: i32, b_uv: i32| {
+        let r = lut[((luma + r_uv) >> SHIFT).clamp(0, 4095) as usize];
+        let g = lut[((luma + g_uv) >> SHIFT).clamp(0, 4095) as usize];
+        let b = lut[((luma + b_uv) >> SHIFT).clamp(0, 4095) as usize];
+
+        let sr = 1.6604910 * r - 0.5876411 * g - 0.0728499 * b;
+        let sg = -0.1245505 * r + 1.1328999 * g - 0.0083494 * b;
+        let sb = -0.0181508 * r - 0.1005789 * g + 1.1187297 * b;
+        spx[0] = srgb_lut[((sr.clamp(0.0, 1.0) * 8191.0 + 0.5) as usize).min(8191)];
+        spx[1] = srgb_lut[((sg.clamp(0.0, 1.0) * 8191.0 + 0.5) as usize).min(8191)];
+        spx[2] = srgb_lut[((sb.clamp(0.0, 1.0) * 8191.0 + 0.5) as usize).min(8191)];
+        spx[3] = 255;
+
+        let pr = 1.3435782 * r - 0.2821797 * g - 0.0613986 * b;
+        let pg = -0.0652975 * r + 1.0757879 * g - 0.0104905 * b;
+        let pb = 0.0028218 * r - 0.0195985 * g + 1.0167767 * b;
+        ppx[0] = srgb_lut[((pr.clamp(0.0, 1.0) * 8191.0 + 0.5) as usize).min(8191)];
+        ppx[1] = srgb_lut[((pg.clamp(0.0, 1.0) * 8191.0 + 0.5) as usize).min(8191)];
+        ppx[2] = srgb_lut[((pb.clamp(0.0, 1.0) * 8191.0 + 0.5) as usize).min(8191)];
+        ppx[3] = 255;
+    };
+
+    let w = p.width;
+    let len = w * p.height * 4;
+    let mut srgb_out = vec![0u8; len];
+    let mut p3_out = vec![0u8; len];
+
+    match (&p.uv, p.ss) {
+        (Some((u, v)), (1, 1)) => {
+            let pairs = w / 2;
+            let odd_x = w & 1 != 0;
+            let cw = (w + 1) >> 1;
+            let mut row = 0;
+            while row + 1 < p.height {
+                let y0 = &p.y.data[row * p.y.stride..row * p.y.stride + w * bps];
+                let y1 = &p.y.data[(row + 1) * p.y.stride..(row + 1) * p.y.stride + w * bps];
+                let crow = row >> 1;
+                let u_row = &u.data[crow * u.stride..crow * u.stride + cw * bps];
+                let v_row = &v.data[crow * v.stride..crow * v.stride + cw * bps];
+                let (sline0, sline1) = srgb_out[row * w * 4..(row + 2) * w * 4].split_at_mut(w * 4);
+                let (pline0, pline1) = p3_out[row * w * 4..(row + 2) * w * 4].split_at_mut(w * 4);
+                for cx in 0..pairs {
+                    let cb = read_sample_row(u_row, cx, wide) - half;
+                    let cr = read_sample_row(v_row, cx, wide) - half;
+                    let r_uv = crv * cr + ROUND;
+                    let g_uv = -cgu * cb - cgv * cr + ROUND;
+                    let b_uv = cbu * cb + ROUND;
+                    let x = cx * 2;
+                    let l00 = (read_sample_row(y0, x, wide) - y_off) * cy;
+                    let l01 = (read_sample_row(y0, x + 1, wide) - y_off) * cy;
+                    let l10 = (read_sample_row(y1, x, wide) - y_off) * cy;
+                    let l11 = (read_sample_row(y1, x + 1, wide) - y_off) * cy;
+                    write_px(&mut sline0[x * 4..x * 4 + 4], &mut pline0[x * 4..x * 4 + 4], l00, r_uv, g_uv, b_uv);
+                    write_px(&mut sline0[x * 4 + 4..x * 4 + 8], &mut pline0[x * 4 + 4..x * 4 + 8], l01, r_uv, g_uv, b_uv);
+                    write_px(&mut sline1[x * 4..x * 4 + 4], &mut pline1[x * 4..x * 4 + 4], l10, r_uv, g_uv, b_uv);
+                    write_px(&mut sline1[x * 4 + 4..x * 4 + 8], &mut pline1[x * 4 + 4..x * 4 + 8], l11, r_uv, g_uv, b_uv);
+                }
+                if odd_x {
+                    let x = w - 1;
+                    let cx = x >> 1;
+                    let cb = read_sample_row(u_row, cx, wide) - half;
+                    let cr = read_sample_row(v_row, cx, wide) - half;
+                    let r_uv = crv * cr + ROUND;
+                    let g_uv = -cgu * cb - cgv * cr + ROUND;
+                    let b_uv = cbu * cb + ROUND;
+                    let l0 = (read_sample_row(y0, x, wide) - y_off) * cy;
+                    let l1 = (read_sample_row(y1, x, wide) - y_off) * cy;
+                    write_px(&mut sline0[x * 4..x * 4 + 4], &mut pline0[x * 4..x * 4 + 4], l0, r_uv, g_uv, b_uv);
+                    write_px(&mut sline1[x * 4..x * 4 + 4], &mut pline1[x * 4..x * 4 + 4], l1, r_uv, g_uv, b_uv);
+                }
+                row += 2;
+            }
+            if row < p.height {
+                let y0 = &p.y.data[row * p.y.stride..row * p.y.stride + w * bps];
+                let crow = row >> 1;
+                let u_row = &u.data[crow * u.stride..crow * u.stride + cw * bps];
+                let v_row = &v.data[crow * v.stride..crow * v.stride + cw * bps];
+                let sline = &mut srgb_out[row * w * 4..(row + 1) * w * 4];
+                let pline = &mut p3_out[row * w * 4..(row + 1) * w * 4];
+                for col in 0..w {
+                    let cx = col >> 1;
+                    let cb = read_sample_row(u_row, cx, wide) - half;
+                    let cr = read_sample_row(v_row, cx, wide) - half;
+                    let luma = (read_sample_row(y0, col, wide) - y_off) * cy + ROUND;
+                    write_px(&mut sline[col * 4..col * 4 + 4], &mut pline[col * 4..col * 4 + 4], luma, crv * cr, -cgu * cb - cgv * cr, cbu * cb);
+                }
+            }
+        }
+        (Some((u, v)), (ssx, ssy)) => {
+            let cw = ((w - 1) >> ssx) + 1;
+            for row in 0..p.height {
+                let y_row = &p.y.data[row * p.y.stride..row * p.y.stride + w * bps];
+                let crow = row >> ssy;
+                let u_row = &u.data[crow * u.stride..crow * u.stride + cw * bps];
+                let v_row = &v.data[crow * v.stride..crow * v.stride + cw * bps];
+                let sline = &mut srgb_out[row * w * 4..(row + 1) * w * 4];
+                let pline = &mut p3_out[row * w * 4..(row + 1) * w * 4];
+                for col in 0..w {
+                    let cx = col >> ssx;
+                    let cb = read_sample_row(u_row, cx, wide) - half;
+                    let cr = read_sample_row(v_row, cx, wide) - half;
+                    let luma = (read_sample_row(y_row, col, wide) - y_off) * cy + ROUND;
+                    write_px(&mut sline[col * 4..col * 4 + 4], &mut pline[col * 4..col * 4 + 4], luma, crv * cr, -cgu * cb - cgv * cr, cbu * cb);
+                }
+            }
+        }
+        (None, _) => {
+            for row in 0..p.height {
+                let y_row = &p.y.data[row * p.y.stride..row * p.y.stride + w * bps];
+                let sline = &mut srgb_out[row * w * 4..(row + 1) * w * 4];
+                let pline = &mut p3_out[row * w * 4..(row + 1) * w * 4];
+                for col in 0..w {
+                    let luma = (read_sample_row(y_row, col, wide) - y_off) * cy + ROUND;
+                    write_px(&mut sline[col * 4..col * 4 + 4], &mut pline[col * 4..col * 4 + 4], luma, 0, 0, 0);
+                }
+            }
         }
     }
     (srgb_out, p3_out)

@@ -228,6 +228,29 @@ impl TrackBuffer {
         self.group_highest = None;
     }
 
+    fn remove_matching_in_dts_window(
+        &mut self,
+        min_dts: f64,
+        max_dts: f64,
+        mut remove: impl FnMut(&Sample) -> bool,
+    ) {
+        let lo = self.samples.partition_point(|v| v.sample.dts < min_dts);
+        let mut any = false;
+        for stored in &self.samples[lo..] {
+            let s = &stored.sample;
+            if s.dts > max_dts {
+                break;
+            }
+            if remove(s) {
+                any = true;
+                break;
+            }
+        }
+        if any {
+            self.remove_matching(remove);
+        }
+    }
+
     fn remove_matching(&mut self, mut remove: impl FnMut(&Sample) -> bool) {
         // The following dependent pictures cannot be decoded without their
         // reference. Follow decode order, including for reordered pictures.
@@ -283,7 +306,9 @@ impl TrackBuffer {
                     }
                 }
             }
-            self.remove_matching(|old| {
+            let min_dts = start.min(sample.pts) - self.max_reorder - self.max_duration - 1.0;
+            let max_dts = end + self.max_reorder + 1.0;
+            self.remove_matching_in_dts_window(min_dts, max_dts, |old| {
                 (old.pts + TIME_EPSILON >= start && old.pts + TIME_EPSILON < end)
                     || (first
                         && old.pts < sample.pts
