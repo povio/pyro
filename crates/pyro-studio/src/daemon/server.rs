@@ -987,7 +987,15 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
             mark_next(conn, &frames, tag);
             let t = Instant::now();
             *inner.last_edit.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-            let r = inner.session.lock().unwrap_or_else(|e| e.into_inner()).apply(&inner.host, intents, v["coalesce"].as_bool().unwrap_or(false));
+            let r = {
+                let mut s = inner.session.lock().unwrap_or_else(|e| e.into_inner());
+                // An edit made while Before shows lands on the overrides: they come back on first.
+                if s.view() == crate::edit::View::Before {
+                    let _ = s.set_view(&inner.host, crate::edit::View::After);
+                    inner.hub.broadcast(&json!({"type": "editViewChanged", "by": conn_id, "view": "after"}).to_string());
+                }
+                s.apply(&inner.host, intents, v["coalesce"].as_bool().unwrap_or(false))
+            };
             let ms = t.elapsed().as_secs_f64() * 1000.0;
             match r {
                 Ok(rep) => {
@@ -995,6 +1003,53 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
                     reply(conn, v, json!({"type": "editDone", "id": tag, "ms": ms, "canUndo": can_undo, "canRedo": can_redo, "pending": pending, "frames": rep.frames.iter().map(|(f, ok, miss)| json!([f, ok, miss])).collect::<Vec<_>>(), "skipped": rep.skipped.iter().map(|(f, e)| json!([f, e])).collect::<Vec<_>>()}));
                     // Everyone else's panels follow; the sender has its own reply.
                     inner.hub.broadcast(&json!({"type": "editApplied", "kind": "edit", "by": conn_id, "id": tag, "intents": v["intents"], "canUndo": can_undo, "canRedo": can_redo, "pending": pending, "selection": selection_json(inner)}).to_string());
+                }
+                Err(e) => fail(conn, v, &e),
+            }
+        }
+        "edits.view" => {
+            // Before: every override off in every frame (the page as its source says); After: on. Split is the
+            // client's: it shows After and keeps the Before pixels it saw.
+            let view = match v["view"].as_str() {
+                Some("before") => crate::edit::View::Before,
+                Some("after") => crate::edit::View::After,
+                Some("split") => crate::edit::View::Split,
+                _ => return fail(conn, v, "view: before, after or split"),
+            };
+            let tag = v["id"].as_u64().unwrap_or(0) as u32;
+            let frames = inner.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            mark_next(conn, &frames, tag);
+            let r = inner.session.lock().unwrap_or_else(|e| e.into_inner()).set_view(&inner.host, view);
+            match r {
+                Ok(rep) => {
+                    let name = v["view"].as_str().unwrap_or("after");
+                    reply(conn, v, json!({"type": "editView", "id": tag, "view": name, "frames": rep.frames.iter().map(|(f, ok, miss)| json!([f, ok, miss])).collect::<Vec<_>>()}));
+                    inner.hub.broadcast(&json!({"type": "editViewChanged", "by": conn_id, "view": name}).to_string());
+                }
+                Err(e) => fail(conn, v, &e),
+            }
+        }
+        "tokens.list" => {
+            // The design tokens (custom properties declared on the root, Tailwind v4 `@theme` included) as `frame`
+            // (default: the first live frame) shows them, with the file that declares each, relative to the project.
+            let f = frame_of(v).or_else(|| inner.live.lock().unwrap_or_else(|e| e.into_inner()).first().copied());
+            let Some(f) = f else { return fail(conn, v, "Open a frame first.") };
+            let root = inner.project.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.root.clone());
+            let r = inner.session.lock().unwrap_or_else(|e| e.into_inner()).tokens(&inner.host, f);
+            match r {
+                Ok(tokens) => {
+                    let list: Vec<Value> = tokens
+                        .into_iter()
+                        .map(|t| {
+                            let file = t.file.map(|p| match &root {
+                                Some(r) => Path::new(&p).strip_prefix(r).map(|x| x.to_string_lossy().into_owned()).unwrap_or(p),
+                                None => p,
+                            });
+                            json!({"name": t.name, "group": t.group, "value": t.value, "dark": t.dark, "resolved": t.resolved, "usage": t.usage,
+                                "file": file, "line": t.line, "old": t.changed.as_ref().map(|c| c.0.clone()), "new": t.changed.map(|c| c.1)})
+                        })
+                        .collect();
+                    reply(conn, v, json!({"type": "tokens", "frame": f, "tokens": list}));
                 }
                 Err(e) => fail(conn, v, &e),
             }

@@ -116,8 +116,11 @@ impl Collect {
     }
 }
 
+/// A fresh folder per call: tests run in parallel in one process, so the pid alone collides.
 fn tmp(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("pyro-frames-it-{tag}-{}", std::process::id()));
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let d = std::env::temp_dir().join(format!("pyro-frames-it-{tag}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
