@@ -699,6 +699,9 @@ pub(super) struct ExpandedKey {
     s1: Vec<Poly>,
     s2: Vec<Poly>,
     t0: Vec<Poly>,
+    s1_hat: Vec<Poly>,
+    s2_hat: Vec<Poly>,
+    t0_hat: Vec<Poly>,
     pk: Vec<u8>,
 }
 
@@ -736,15 +739,17 @@ fn expand_seed(p: &Params, seed: &[u8]) -> JsResult<ExpandedKey> {
     let tr_vec = shake256_parts(&[&pk], 64);
     let mut tr = [0u8; 64];
     tr.copy_from_slice(&tr_vec);
-    Ok(ExpandedKey { rho, k_seed, tr, a_hat, s1, s2, t0, pk })
+    let s2_hat: Vec<Poly> = s2.iter().map(|poly| ntt(&poly_from_signed(poly))).collect();
+    let t0_hat: Vec<Poly> = t0.iter().map(|poly| ntt(&poly_from_signed(poly))).collect();
+    Ok(ExpandedKey { rho, k_seed, tr, a_hat, s1, s2, t0, s1_hat, s2_hat, t0_hat, pk })
 }
 
 /// Algorithm 7: ML-DSA.Sign_internal(sk, M', rnd).
 fn sign_internal(p: &Params, key: &ExpandedKey, m_prime: &[u8], rnd: &[u8; 32]) -> Vec<u8> {
     let a_hat = &key.a_hat;
-    let s1_hat: Vec<Poly> = key.s1.iter().map(|poly| ntt(&poly_from_signed(poly))).collect();
-    let s2_hat: Vec<Poly> = key.s2.iter().map(|poly| ntt(&poly_from_signed(poly))).collect();
-    let t0_hat: Vec<Poly> = key.t0.iter().map(|poly| ntt(&poly_from_signed(poly))).collect();
+    let s1_hat = &key.s1_hat;
+    let s2_hat = &key.s2_hat;
+    let t0_hat = &key.t0_hat;
 
     let mu = shake256_parts(&[&key.tr, m_prime], 64);
     let rho_pp_vec = Zeroizing::new(shake256_parts(&[&key.k_seed, rnd, &mu], 64));
@@ -929,6 +934,7 @@ pub(super) fn sign_expanded(name: &str, key: &ExpandedKey, message: &[u8], conte
 }
 
 /// Algorithm 2: ML-DSA.Sign(sk, M, ctx) with hedged randomness.
+#[cfg(test)]
 pub(super) fn sign(name: &str, seed: &[u8], message: &[u8], context: &[u8]) -> JsResult<Vec<u8>> {
     let p = params(name)?;
     let m_prime = build_m_prime(message, context)?;

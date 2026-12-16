@@ -425,30 +425,60 @@ impl Point {
         }
     }
 
+    fn neg(&self) -> Point {
+        Point { x: self.x.neg(), y: self.y, z: self.z }
+    }
+
+    /// Public-scalar multiplication (used by Ed448 verify) via 5-bit wNAF.
     fn scalar_mul(&self, scalar_le: &[u8; 57]) -> Point {
-        let mut table = [Point::IDENTITY; 16];
-        table[1] = *self;
-        for i in 2..16 {
-            table[i] = if i % 2 == 0 {
-                table[i / 2].double()
-            } else {
-                table[i - 1].add(self)
-            };
+        let p2 = self.double();
+        let mut table = [Point::IDENTITY; 8];
+        table[0] = *self;
+        for i in 1..8 {
+            table[i] = table[i - 1].add(&p2);
         }
-        let mut acc = Point::IDENTITY;
-        let mut started = false;
-        for &byte in scalar_le.iter().rev() {
-            for shift in [4u32, 0u32] {
-                let nib = ((byte >> shift) & 0x0f) as usize;
-                if started {
-                    acc = acc.double().double().double().double();
-                    if nib != 0 {
-                        acc = acc.add(&table[nib]);
-                    }
-                } else if nib != 0 {
-                    acc = table[nib];
-                    started = true;
+
+        // Convert 57-byte little-endian scalar to 5-bit wNAF digits in [-15, 15].
+        let mut naf = [0i8; 457];
+        let mut window = (scalar_le[0] as u32)
+            | ((scalar_le[1] as u32) << 8)
+            | ((scalar_le[2] as u32) << 16)
+            | ((scalar_le[3] as u32) << 24);
+        let mut next_bit = 32usize;
+        let mut i = 0usize;
+        while i < 457 {
+            if (window & 1) != 0 {
+                let mut d = (window & 31) as i32;
+                if d >= 16 {
+                    d -= 32;
+                    window = (window as i32 - d) as u32;
+                } else {
+                    window -= d as u32;
                 }
+                naf[i] = d as i8;
+            }
+            window >>= 1;
+            let bit = if next_bit < 456 {
+                ((scalar_le[next_bit / 8] >> (next_bit % 8)) & 1) as u32
+            } else {
+                0
+            };
+            window |= bit << 31;
+            next_bit += 1;
+            i += 1;
+        }
+
+        let Some(top) = naf.iter().rposition(|&d| d != 0) else {
+            return Point::IDENTITY;
+        };
+        let d_top = naf[top];
+        let mut acc = if d_top > 0 { table[(d_top as usize - 1) / 2] } else { table[((-d_top) as usize - 1) / 2].neg() };
+        for &d in naf[..top].iter().rev() {
+            acc = acc.double();
+            if d > 0 {
+                acc = acc.add(&table[(d as usize - 1) / 2]);
+            } else if d < 0 {
+                acc = acc.add(&table[((-d) as usize - 1) / 2].neg());
             }
         }
         acc

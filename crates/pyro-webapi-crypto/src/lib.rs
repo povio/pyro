@@ -88,6 +88,19 @@ enum CachedKey {
     MlKem(mlkem::CachedDecapsKey),
     Hybrid(hybrid::CachedDecapsKey),
     Aes(Aes),
+    RingAead(ring::aead::LessSafeKey),
+    P256Sign(p256::ecdsa::SigningKey),
+    P256Verify(p256::ecdsa::VerifyingKey),
+    P256Secret(p256::SecretKey),
+    P256Public(p256::PublicKey),
+    P384Sign(p384::ecdsa::SigningKey),
+    P384Verify(p384::ecdsa::VerifyingKey),
+    P384Secret(p384::SecretKey),
+    P384Public(p384::PublicKey),
+    P521Sign(p521::ecdsa::SigningKey),
+    P521Verify(p521::ecdsa::VerifyingKey),
+    P521Secret(p521::SecretKey),
+    P521Public(p521::PublicKey),
 }
 
 impl KeyMaterial {
@@ -415,8 +428,7 @@ fn xor_into(out: &mut [u8], keystream: &[u8]) {
 }
 
 /// AES-CBC with PKCS #7 padding.
-fn aes_cbc(encrypt: bool, key: &[u8], iv: &[u8], data: &[u8]) -> JsResult<Vec<u8>> {
-    let cipher = Aes::new(key)?;
+fn aes_cbc_with(cipher: &Aes, encrypt: bool, iv: &[u8], data: &[u8]) -> JsResult<Vec<u8>> {
     let mut chain: [u8; 16] = iv.try_into().map_err(|_| operation_error("The AES-CBC iv must be 16 bytes"))?;
     if encrypt {
         let pad = 16 - data.len() % 16;
@@ -474,10 +486,14 @@ fn aes_cbc(encrypt: bool, key: &[u8], iv: &[u8], data: &[u8]) -> JsResult<Vec<u8
     }
 }
 
+#[cfg(test)]
+fn aes_cbc(encrypt: bool, key: &[u8], iv: &[u8], data: &[u8]) -> JsResult<Vec<u8>> {
+    aes_cbc_with(&Aes::new(key)?, encrypt, iv, data)
+}
+
 /// AES-CTR: the rightmost `length` bits of `counter` count blocks, wrapping
 /// within those bits; a counter that would repeat is an OperationError.
-fn aes_ctr(key: &[u8], counter: &[u8], length: u32, data: &[u8]) -> JsResult<Vec<u8>> {
-    let cipher = Aes::new(key)?;
+fn aes_ctr_with(cipher: &Aes, counter: &[u8], length: u32, data: &[u8]) -> JsResult<Vec<u8>> {
     let counter: [u8; 16] = counter.try_into().map_err(|_| operation_error("The AES-CTR counter must be 16 bytes"))?;
     if length == 0 || length > 128 {
         return Err(operation_error("The AES-CTR length must be between 1 and 128"));
@@ -514,6 +530,11 @@ fn aes_ctr(key: &[u8], counter: &[u8], length: u32, data: &[u8]) -> JsResult<Vec
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+fn aes_ctr(key: &[u8], counter: &[u8], length: u32, data: &[u8]) -> JsResult<Vec<u8>> {
+    aes_ctr_with(&Aes::new(key)?, counter, length, data)
 }
 
 fn gcm_ghash(h: &[u8; 16], aad: &[u8], data: &[u8]) -> [u8; 16] {
@@ -560,38 +581,35 @@ fn gcm_ctr(cipher: &Aes, mut j: [u8; 16], data: &mut [u8]) {
 
 /// AES-GCM (NIST SP 800-38D) for any IV length and the tag lengths Web
 /// Crypto allows; the tag follows the ciphertext.
-fn aes_gcm(encrypt: bool, key: &[u8], iv: &[u8], data: &[u8], aad: &[u8], tag_bytes: usize) -> JsResult<Vec<u8>> {
+fn aes_gcm_ring(ring_key: &ring::aead::LessSafeKey, encrypt: bool, iv: &[u8], data: &[u8], aad: &[u8]) -> JsResult<Vec<u8>> {
+    use ring::aead::{Aad, Nonce};
+    let nonce = Nonce::try_assume_unique_for_key(iv).map_err(|_| operation_error("Invalid AES-GCM iv"))?;
+    let aad = Aad::from(aad);
+    if encrypt {
+        let mut out = Vec::with_capacity(data.len() + 16);
+        out.extend_from_slice(data);
+        ring_key
+            .seal_in_place_append_tag(nonce, aad, &mut out)
+            .map_err(|_| operation_error("AES-GCM encryption failed"))?;
+        Ok(out)
+    } else {
+        if data.len() < 16 {
+            return Err(operation_error("The AES-GCM ciphertext is shorter than its tag"));
+        }
+        let mut out = data.to_vec();
+        let plain_len = ring_key
+            .open_in_place(nonce, aad, &mut out)
+            .map_err(|_| operation_error("The AES-GCM authentication tag does not match"))?
+            .len();
+        out.truncate(plain_len);
+        Ok(out)
+    }
+}
+
+fn aes_gcm_fallback(cipher: &Aes, encrypt: bool, iv: &[u8], data: &[u8], aad: &[u8], tag_bytes: usize) -> JsResult<Vec<u8>> {
     if iv.is_empty() {
         return Err(operation_error("The AES-GCM iv must not be empty"));
     }
-    if iv.len() == 12 && tag_bytes == 16 && (key.len() == 16 || key.len() == 32) {
-        use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM, AES_256_GCM};
-        let alg = if key.len() == 16 { &AES_128_GCM } else { &AES_256_GCM };
-        let unbound = UnboundKey::new(alg, key).map_err(|_| operation_error("Invalid AES-GCM key"))?;
-        let nonce = Nonce::try_assume_unique_for_key(iv).map_err(|_| operation_error("Invalid AES-GCM iv"))?;
-        let ring_key = LessSafeKey::new(unbound);
-        let aad = Aad::from(aad);
-        if encrypt {
-            let mut out = Vec::with_capacity(data.len() + 16);
-            out.extend_from_slice(data);
-            ring_key
-                .seal_in_place_append_tag(nonce, aad, &mut out)
-                .map_err(|_| operation_error("AES-GCM encryption failed"))?;
-            return Ok(out);
-        } else {
-            if data.len() < 16 {
-                return Err(operation_error("The AES-GCM ciphertext is shorter than its tag"));
-            }
-            let mut out = data.to_vec();
-            let plain_len = ring_key
-                .open_in_place(nonce, aad, &mut out)
-                .map_err(|_| operation_error("The AES-GCM authentication tag does not match"))?
-                .len();
-            out.truncate(plain_len);
-            return Ok(out);
-        }
-    }
-    let cipher = Aes::new(key)?;
     let mut h = [0u8; 16];
     cipher.encrypt(&mut h);
     let j0: [u8; 16] = if iv.len() == 12 {
@@ -606,7 +624,7 @@ fn aes_gcm(encrypt: bool, key: &[u8], iv: &[u8], data: &[u8], aad: &[u8], tag_by
     cipher.encrypt(&mut tag_mask);
     if encrypt {
         let mut out = data.to_vec();
-        gcm_ctr(&cipher, j0, &mut out);
+        gcm_ctr(cipher, j0, &mut out);
         let mut tag = gcm_ghash(&h, aad, &out);
         xor_into(&mut tag, &tag_mask);
         out.extend_from_slice(&tag[..tag_bytes]);
@@ -623,9 +641,22 @@ fn aes_gcm(encrypt: bool, key: &[u8], iv: &[u8], data: &[u8], aad: &[u8], tag_by
             return Err(operation_error("The AES-GCM authentication tag does not match"));
         }
         let mut out = body.to_vec();
-        gcm_ctr(&cipher, j0, &mut out);
+        gcm_ctr(cipher, j0, &mut out);
         Ok(out)
     }
+}
+
+#[cfg(test)]
+fn aes_gcm(encrypt: bool, key: &[u8], iv: &[u8], data: &[u8], aad: &[u8], tag_bytes: usize) -> JsResult<Vec<u8>> {
+    if iv.is_empty() {
+        return Err(operation_error("The AES-GCM iv must not be empty"));
+    }
+    if iv.len() == 12 && tag_bytes == 16 && (key.len() == 16 || key.len() == 32) {
+        let alg = if key.len() == 16 { &ring::aead::AES_128_GCM } else { &ring::aead::AES_256_GCM };
+        let unbound = ring::aead::UnboundKey::new(alg, key).map_err(|_| operation_error("Invalid AES-GCM key"))?;
+        return aes_gcm_ring(&ring::aead::LessSafeKey::new(unbound), encrypt, iv, data, aad);
+    }
+    aes_gcm_fallback(&Aes::new(key)?, encrypt, iv, data, aad, tag_bytes)
 }
 
 fn aes_kw(wrap: bool, key: &[u8], data: &[u8]) -> JsResult<Vec<u8>> {
@@ -774,24 +805,44 @@ macro_rules! nist_curve {
                 let key = SecretKey::random(&mut rand_core::OsRng);
                 Ok((pkcs8(&key)?, spki(&key.public_key())?))
             }
-            /// `prehash` is the message digest, left-padded to the field size
-            /// when shorter (its integer value is what ECDSA signs).
-            pub(super) fn sign(der: &[u8], prehash: &[u8]) -> JsResult<Vec<u8>> {
-                let key = SigningKey::from_bytes(&secret(der)?.to_bytes())
-                    .map_err(|_| data_error("Invalid EC private key"))?;
+            pub(super) fn parse_signing(der: &[u8]) -> JsResult<SigningKey> {
+                SigningKey::from_bytes(&secret(der)?.to_bytes()).map_err(|_| data_error("Invalid EC private key"))
+            }
+            pub(super) fn sign_cached(key: &SigningKey, prehash: &[u8]) -> JsResult<Vec<u8>> {
                 let signature: Signature =
                     key.sign_prehash(prehash).map_err(|e: $c::ecdsa::Error| JsError::dom("OperationError", e.to_string()))?;
                 Ok(signature.to_bytes().to_vec())
             }
-            pub(super) fn verify(spki: &[u8], prehash: &[u8], signature: &[u8]) -> JsResult<bool> {
-                let key = VerifyingKey::from_sec1_bytes(public(spki)?.to_encoded_point(false).as_bytes())
-                    .map_err(|_| data_error("Invalid EC public key"))?;
-                let Ok(signature) = Signature::from_slice(signature) else { return Ok(false) };
-                Ok(key.verify_prehash(prehash, &signature).is_ok())
+            pub(super) fn parse_verifying(spki: &[u8]) -> JsResult<VerifyingKey> {
+                VerifyingKey::from_sec1_bytes(public(spki)?.to_encoded_point(false).as_bytes())
+                    .map_err(|_| data_error("Invalid EC public key"))
             }
+            pub(super) fn verify_cached(key: &VerifyingKey, prehash: &[u8], signature: &[u8]) -> bool {
+                let Ok(signature) = Signature::from_slice(signature) else { return false };
+                key.verify_prehash(prehash, &signature).is_ok()
+            }
+            pub(super) fn parse_secret(der: &[u8]) -> JsResult<SecretKey> {
+                secret(der)
+            }
+            pub(super) fn parse_public(spki: &[u8]) -> JsResult<PublicKey> {
+                public(spki)
+            }
+            pub(super) fn derive_cached(priv_key: &SecretKey, pub_key: &PublicKey) -> Vec<u8> {
+                $c::ecdh::diffie_hellman(priv_key.to_nonzero_scalar(), pub_key.as_affine()).raw_secret_bytes().to_vec()
+            }
+            /// `prehash` is the message digest, left-padded to the field size
+            /// when shorter (its integer value is what ECDSA signs).
+            #[cfg_attr(not(test), allow(dead_code))]
+            pub(super) fn sign(der: &[u8], prehash: &[u8]) -> JsResult<Vec<u8>> {
+                sign_cached(&parse_signing(der)?, prehash)
+            }
+            #[cfg(test)]
+            pub(super) fn verify(spki: &[u8], prehash: &[u8], signature: &[u8]) -> JsResult<bool> {
+                Ok(verify_cached(&parse_verifying(spki)?, prehash, signature))
+            }
+            #[cfg(test)]
             pub(super) fn derive(der: &[u8], spki: &[u8]) -> JsResult<Vec<u8>> {
-                let shared = $c::ecdh::diffie_hellman(secret(der)?.to_nonzero_scalar(), public(spki)?.as_affine());
-                Ok(shared.raw_secret_bytes().to_vec())
+                Ok(derive_cached(&secret(der)?, &public(spki)?))
             }
         }
     };
@@ -1211,6 +1262,7 @@ fn rsa_oaep(encrypt: bool, hash: Hash, label: &[u8], der: &[u8], data: &[u8]) ->
     }
 }
 
+#[cfg(test)]
 fn sign_asym(kind: &str, curve: &str, hash: Hash, salt: usize, der: &[u8], data: &[u8], context: &[u8]) -> JsResult<Vec<u8>> {
     match kind {
         "EC" => on_curve!(curve, sign(der, &ecdsa_prehash(curve, hash, data))),
@@ -1226,6 +1278,7 @@ fn sign_asym(kind: &str, curve: &str, hash: Hash, salt: usize, der: &[u8], data:
     }
 }
 
+#[cfg(test)]
 fn verify_asym(
     kind: &str,
     curve: &str,
@@ -1252,6 +1305,7 @@ fn verify_asym(
     }
 }
 
+#[cfg(test)]
 fn derive_asym(kind: &str, curve: &str, private: &[u8], public: &[u8]) -> JsResult<Vec<u8>> {
     match kind {
         "EC" => on_curve!(curve, derive(private, public)),
@@ -1406,14 +1460,20 @@ pub fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     // becomes a key (unwrapKey) and stays native.
     native!("chacha20Poly1305", |s, a| {
         use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
-        let key = UnboundKey::new(&CHACHA20_POLY1305, &key_bytes(s, a.get(1))?)
-            .map_err(|_| operation_error("ChaCha20-Poly1305 requires a 256-bit key"))?;
+        let key_mat = s.unwrap::<KeyHandle>(a.get(1)).ok_or_else(|| JsError::Type("expected key material".into()))?;
+        let cached = key_mat.get_or_init(|b| {
+            let unbound = UnboundKey::new(&CHACHA20_POLY1305, b)
+                .map_err(|_| operation_error("ChaCha20-Poly1305 requires a 256-bit key"))?;
+            Ok(CachedKey::RingAead(LessSafeKey::new(unbound)))
+        })?;
+        let CachedKey::RingAead(key) = cached else {
+            return Err(operation_error("Invalid ChaCha20-Poly1305 key"));
+        };
         // Web Crypto supplies the caller's IV for each operation.
         let nonce = Nonce::try_assume_unique_for_key(&bytes_arg(s, a.get(2))?)
             .map_err(|_| operation_error("ChaCha20-Poly1305 requires a 96-bit IV"))?;
         let mut bytes = bytes_arg(s, a.get(3))?;
         let aad = Aad::from(bytes_arg(s, a.get(4))?);
-        let key = LessSafeKey::new(key);
         if a.get(0).to_bool() {
             key.seal_in_place_append_tag(nonce, aad, &mut bytes)
                 .map_err(|_| operation_error("ChaCha20-Poly1305 encryption failed"))?;
@@ -1428,24 +1488,51 @@ pub fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         }
     });
     native!("aesCbc", |s, a| {
-        let out =
-            aes_cbc(a.get(0).to_bool(), &key_bytes(s, a.get(1))?, &bytes_arg(s, a.get(2))?, &bytes_arg(s, a.get(3))?)?;
+        let key_mat = s.unwrap::<KeyHandle>(a.get(1)).ok_or_else(|| JsError::Type("expected key material".into()))?;
+        let cached = key_mat.get_or_init(|b| Ok(CachedKey::Aes(Aes::new(b)?)))?;
+        let CachedKey::Aes(aes) = cached else {
+            return Err(operation_error("Invalid AES key"));
+        };
+        let out = aes_cbc_with(aes, a.get(0).to_bool(), &bytes_arg(s, a.get(2))?, &bytes_arg(s, a.get(3))?)?;
         emit(s, out, a.get(4))
     });
     native!("aesCtr", |s, a| {
-        let out =
-            aes_ctr(&key_bytes(s, a.get(0))?, &bytes_arg(s, a.get(1))?, u32_arg(a.get(2))?, &bytes_arg(s, a.get(3))?)?;
+        let key_mat = s.unwrap::<KeyHandle>(a.get(0)).ok_or_else(|| JsError::Type("expected key material".into()))?;
+        let cached = key_mat.get_or_init(|b| Ok(CachedKey::Aes(Aes::new(b)?)))?;
+        let CachedKey::Aes(aes) = cached else {
+            return Err(operation_error("Invalid AES key"));
+        };
+        let out = aes_ctr_with(aes, &bytes_arg(s, a.get(1))?, u32_arg(a.get(2))?, &bytes_arg(s, a.get(3))?)?;
         emit(s, out, a.get(4))
     });
     native!("aesGcm", |s, a| {
-        let out = aes_gcm(
-            a.get(0).to_bool(),
-            &key_bytes(s, a.get(1))?,
-            &bytes_arg(s, a.get(2))?,
-            &bytes_arg(s, a.get(3))?,
-            &bytes_arg(s, a.get(4))?,
-            u32_arg(a.get(5))? as usize,
-        )?;
+        let encrypt = a.get(0).to_bool();
+        let key_mat = s.unwrap::<KeyHandle>(a.get(1)).ok_or_else(|| JsError::Type("expected key material".into()))?;
+        let iv = bytes_arg(s, a.get(2))?;
+        let data = bytes_arg(s, a.get(3))?;
+        let aad = bytes_arg(s, a.get(4))?;
+        let tag_bytes = u32_arg(a.get(5))? as usize;
+        if iv.is_empty() {
+            return Err(operation_error("The AES-GCM iv must not be empty"));
+        }
+        let out = if iv.len() == 12 && tag_bytes == 16 && (key_mat.bytes.len() == 16 || key_mat.bytes.len() == 32) {
+            let cached = key_mat.get_or_init(|b| {
+                let alg = if b.len() == 16 { &ring::aead::AES_128_GCM } else { &ring::aead::AES_256_GCM };
+                let unbound =
+                    ring::aead::UnboundKey::new(alg, b).map_err(|_| operation_error("Invalid AES-GCM key"))?;
+                Ok(CachedKey::RingAead(ring::aead::LessSafeKey::new(unbound)))
+            })?;
+            let CachedKey::RingAead(ring_key) = cached else {
+                return Err(operation_error("Invalid AES-GCM key"));
+            };
+            aes_gcm_ring(ring_key, encrypt, &iv, &data, &aad)?
+        } else {
+            let cached = key_mat.get_or_init(|b| Ok(CachedKey::Aes(Aes::new(b)?)))?;
+            let CachedKey::Aes(aes) = cached else {
+                return Err(operation_error("Invalid AES key"));
+            };
+            aes_gcm_fallback(aes, encrypt, &iv, &data, &aad, tag_bytes)?
+        };
         emit(s, out, a.get(6))
     });
     native!("aesOcb", |s, a| {
@@ -1529,6 +1616,27 @@ pub fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         let data = bytes_arg(s, a.get(5))?;
         let context = if a.get(6).is_undefined() { Vec::new() } else { bytes_arg(s, a.get(6))? };
         let out = match kind.as_str() {
+            "EC" => {
+                let prehash = ecdsa_prehash(&curve, hash, &data);
+                match curve.as_str() {
+                    "P-256" => {
+                        let cached = key_mat.get_or_init(|b| Ok(CachedKey::P256Sign(p256_ops::parse_signing(b)?)))?;
+                        let CachedKey::P256Sign(k) = cached else { return Err(data_error("Invalid EC private key")) };
+                        p256_ops::sign_cached(k, &prehash)?
+                    }
+                    "P-384" => {
+                        let cached = key_mat.get_or_init(|b| Ok(CachedKey::P384Sign(p384_ops::parse_signing(b)?)))?;
+                        let CachedKey::P384Sign(k) = cached else { return Err(data_error("Invalid EC private key")) };
+                        p384_ops::sign_cached(k, &prehash)?
+                    }
+                    "P-521" => {
+                        let cached = key_mat.get_or_init(|b| Ok(CachedKey::P521Sign(p521_ops::parse_signing(b)?)))?;
+                        let CachedKey::P521Sign(k) = cached else { return Err(data_error("Invalid EC private key")) };
+                        p521_ops::sign_cached(k, &prehash)?
+                    }
+                    other => return Err(JsError::dom("NotSupportedError", format!("Unsupported curve '{other}'"))),
+                }
+            }
             "PKCS1" | "PSS" => {
                 let cached = key_mat.get_or_init(|b| Ok(CachedKey::RsaPrivate(rsa_private(b)?)))?;
                 let CachedKey::RsaPrivate(key) = cached else { return Err(data_error("Invalid RSA private key")) };
@@ -1539,7 +1647,13 @@ pub fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
                 let CachedKey::MlDsa(key) = cached else { return Err(data_error("Invalid ML-DSA private key")) };
                 mldsa::sign_expanded(&curve, key, &data, &context)?
             }
-            _ => sign_asym(&kind, &curve, hash, salt, &key_mat.bytes, &data, &context)?,
+            "Ed25519" => {
+                use ed25519_dalek::Signer;
+                let seed: [u8; 32] = (&key_mat.bytes[..]).try_into().map_err(|_| data_error("Invalid Ed25519 private key"))?;
+                ed25519_dalek::SigningKey::from_bytes(&seed).sign(&data).to_bytes().to_vec()
+            }
+            "Ed448" => curve448::ed448_sign(&key_mat.bytes, &data, &context)?,
+            _ => return Err(JsError::dom("NotSupportedError", "Unsupported algorithm")),
         };
         buffer(s, &out)
     });
@@ -1553,12 +1667,46 @@ pub fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         let data = bytes_arg(s, a.get(6))?;
         let context = if a.get(7).is_undefined() { Vec::new() } else { bytes_arg(s, a.get(7))? };
         let ok = match kind.as_str() {
+            "EC" => {
+                let prehash = ecdsa_prehash(&curve, hash, &data);
+                match curve.as_str() {
+                    "P-256" => {
+                        let cached = key_mat.get_or_init(|b| Ok(CachedKey::P256Verify(p256_ops::parse_verifying(b)?)))?;
+                        let CachedKey::P256Verify(k) = cached else { return Err(data_error("Invalid EC public key")) };
+                        p256_ops::verify_cached(k, &prehash, &sig)
+                    }
+                    "P-384" => {
+                        let cached = key_mat.get_or_init(|b| Ok(CachedKey::P384Verify(p384_ops::parse_verifying(b)?)))?;
+                        let CachedKey::P384Verify(k) = cached else { return Err(data_error("Invalid EC public key")) };
+                        p384_ops::verify_cached(k, &prehash, &sig)
+                    }
+                    "P-521" => {
+                        let cached = key_mat.get_or_init(|b| Ok(CachedKey::P521Verify(p521_ops::parse_verifying(b)?)))?;
+                        let CachedKey::P521Verify(k) = cached else { return Err(data_error("Invalid EC public key")) };
+                        p521_ops::verify_cached(k, &prehash, &sig)
+                    }
+                    other => return Err(JsError::dom("NotSupportedError", format!("Unsupported curve '{other}'"))),
+                }
+            }
             "PKCS1" | "PSS" => {
                 let cached = key_mat.get_or_init(|b| Ok(CachedKey::RsaPublic(rsa_public(b)?)))?;
                 let CachedKey::RsaPublic(key) = cached else { return Err(data_error("Invalid RSA public key")) };
                 rsa::verify(&kind, hash, salt, key, &sig, &data)
             }
-            _ => verify_asym(&kind, &curve, hash, salt, &key_mat.bytes, &sig, &data, &context)?,
+            "Ed25519" => {
+                let public: [u8; 32] = (&key_mat.bytes[..]).try_into().map_err(|_| data_error("Invalid Ed25519 public key"))?;
+                if let (Ok(key), Ok(sig)) = (
+                    ed25519_dalek::VerifyingKey::from_bytes(&public),
+                    ed25519_dalek::Signature::from_slice(&sig),
+                ) {
+                    key.verify_strict(&data, &sig).is_ok()
+                } else {
+                    false
+                }
+            }
+            "Ed448" => curve448::ed448_verify(&key_mat.bytes, &sig, &data, &context)?,
+            "ML-DSA" => mldsa::verify(&curve, &key_mat.bytes, &sig, &data, &context)?,
+            _ => return Err(JsError::dom("NotSupportedError", "Unsupported algorithm")),
         };
         Ok(s.boolean(ok))
     });
@@ -1605,8 +1753,50 @@ pub fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     });
     // deriveAsym(kind, curve, private key, peer public key) -> the shared secret as key material.
     native!("deriveAsym", |s, a| {
-        let out =
-            derive_asym(&str_arg(a.get(0))?, &str_arg(a.get(1))?, &key_bytes(s, a.get(2))?, &key_bytes(s, a.get(3))?)?;
+        let kind = str_arg(a.get(0))?;
+        let curve = str_arg(a.get(1))?;
+        let priv_mat = s.unwrap::<KeyHandle>(a.get(2)).ok_or_else(|| JsError::Type("expected key material".into()))?;
+        let pub_mat = s.unwrap::<KeyHandle>(a.get(3)).ok_or_else(|| JsError::Type("expected key material".into()))?;
+        let out = match kind.as_str() {
+            "EC" => match curve.as_str() {
+                "P-256" => {
+                    let sk = priv_mat.get_or_init(|b| Ok(CachedKey::P256Secret(p256_ops::parse_secret(b)?)))?;
+                    let pk = pub_mat.get_or_init(|b| Ok(CachedKey::P256Public(p256_ops::parse_public(b)?)))?;
+                    let (CachedKey::P256Secret(s_k), CachedKey::P256Public(p_k)) = (sk, pk) else {
+                        return Err(data_error("Invalid EC key"));
+                    };
+                    p256_ops::derive_cached(s_k, p_k)
+                }
+                "P-384" => {
+                    let sk = priv_mat.get_or_init(|b| Ok(CachedKey::P384Secret(p384_ops::parse_secret(b)?)))?;
+                    let pk = pub_mat.get_or_init(|b| Ok(CachedKey::P384Public(p384_ops::parse_public(b)?)))?;
+                    let (CachedKey::P384Secret(s_k), CachedKey::P384Public(p_k)) = (sk, pk) else {
+                        return Err(data_error("Invalid EC key"));
+                    };
+                    p384_ops::derive_cached(s_k, p_k)
+                }
+                "P-521" => {
+                    let sk = priv_mat.get_or_init(|b| Ok(CachedKey::P521Secret(p521_ops::parse_secret(b)?)))?;
+                    let pk = pub_mat.get_or_init(|b| Ok(CachedKey::P521Public(p521_ops::parse_public(b)?)))?;
+                    let (CachedKey::P521Secret(s_k), CachedKey::P521Public(p_k)) = (sk, pk) else {
+                        return Err(data_error("Invalid EC key"));
+                    };
+                    p521_ops::derive_cached(s_k, p_k)
+                }
+                other => return Err(JsError::dom("NotSupportedError", format!("Unsupported curve '{other}'"))),
+            },
+            "X25519" => {
+                let secret: [u8; 32] = (&priv_mat.bytes[..]).try_into().map_err(|_| data_error("Invalid X25519 private key"))?;
+                let peer: [u8; 32] = (&pub_mat.bytes[..]).try_into().map_err(|_| data_error("Invalid X25519 public key"))?;
+                let shared = x25519_dalek::StaticSecret::from(secret).diffie_hellman(&x25519_dalek::PublicKey::from(peer));
+                if !shared.was_contributory() {
+                    return Err(operation_error("The X25519 shared secret is all zeros"));
+                }
+                shared.as_bytes().to_vec()
+            }
+            "X448" => curve448::x448_derive(&priv_mat.bytes, &pub_mat.bytes)?,
+            _ => return Err(JsError::dom("NotSupportedError", "Unsupported algorithm")),
+        };
         key_handle(s, out)
     });
     Ok(n)
