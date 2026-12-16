@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { formatSrtTime, imageSize, parseSrt, parseVideoScript, renderVideo, splitSentences, ttsCacheKey, wavDuration, writeSilentWav } from '../src/video/index.js';
+import { concatWavsWithGap, formatSrtTime, imageSize, parseSrt, parseVideoScript, renderVideo, splitSentences, ttsCacheKey, wavDuration, writeSilentWav } from '../src/video/index.js';
 import { main as videoCliMain } from '../src/video/cli.js';
 
 const hasFfprobe = spawnSync('ffprobe', ['-version'], { stdio: 'ignore' }).status === 0;
@@ -96,6 +96,57 @@ describe('video script, media, & TTS helpers', () => {
     pngHeader.writeUInt32BE(3528, 20);
     fs.writeFileSync(pngPath, pngHeader);
     expect(imageSize(pngPath)).toEqual([6048, 3528]);
+  });
+
+  test('concatWavsWithGap preserves IEEE float32 format tag (Kokoro) and PCM int16 format tag', () => {
+    const dir = makeTmpDir();
+    const makeFloatWav = (filePath: string, samples: number[]) => {
+      const pcm = Buffer.alloc(samples.length * 4);
+      for (let i = 0; i < samples.length; i++) pcm.writeFloatLE(samples[i], i * 4);
+      const header = Buffer.alloc(44);
+      header.write('RIFF', 0, 'ascii');
+      header.writeUInt32LE(36 + pcm.length, 4);
+      header.write('WAVE', 8, 'ascii');
+      header.write('fmt ', 12, 'ascii');
+      header.writeUInt32LE(16, 16);
+      header.writeUInt16LE(3, 20); // IEEE float
+      header.writeUInt16LE(1, 22);
+      header.writeUInt32LE(24000, 24);
+      header.writeUInt32LE(24000 * 4, 28);
+      header.writeUInt16LE(4, 32);
+      header.writeUInt16LE(32, 34);
+      header.write('data', 36, 'ascii');
+      header.writeUInt32LE(pcm.length, 40);
+      fs.writeFileSync(filePath, Buffer.concat([header, pcm]));
+    };
+
+    const wavA = path.join(dir, 'a.wav');
+    const wavB = path.join(dir, 'b.wav');
+    const outFloat = path.join(dir, 'out-float.wav');
+    makeFloatWav(wavA, new Array(2400).fill(0.25)); // 0.1s
+    makeFloatWav(wavB, new Array(2400).fill(-0.5)); // 0.1s
+    concatWavsWithGap([wavA, wavB], 0.1, outFloat);
+
+    const outBuf = fs.readFileSync(outFloat);
+    expect(outBuf.readUInt16LE(20)).toBe(3); // IEEE float preserved
+    expect(outBuf.readUInt16LE(22)).toBe(1);
+    expect(outBuf.readUInt32LE(24)).toBe(24000);
+    expect(outBuf.readUInt16LE(34)).toBe(32);
+    expect(wavDuration(outFloat)).toBeCloseTo(0.3, 4);
+    expect(outBuf.readFloatLE(44)).toBeCloseTo(0.25, 5);
+    expect(outBuf.readFloatLE(44 + 2400 * 4)).toBe(0); // silence gap
+    expect(outBuf.readFloatLE(44 + 4800 * 4)).toBeCloseTo(-0.5, 5);
+
+    const pcmA = path.join(dir, 'p1.wav');
+    const pcmB = path.join(dir, 'p2.wav');
+    const outPcm = path.join(dir, 'out-pcm.wav');
+    writeSilentWav(pcmA, 0.1, 24000);
+    writeSilentWav(pcmB, 0.1, 24000);
+    concatWavsWithGap([pcmA, pcmB], 0.05, outPcm);
+    const outPcmBuf = fs.readFileSync(outPcm);
+    expect(outPcmBuf.readUInt16LE(20)).toBe(1);
+    expect(outPcmBuf.readUInt16LE(34)).toBe(16);
+    expect(wavDuration(outPcm)).toBeCloseTo(0.25, 4);
   });
 
   test('video CLI --help returns 0', async () => {
