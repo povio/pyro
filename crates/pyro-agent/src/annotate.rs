@@ -42,6 +42,16 @@ pub fn annotate_png(png_bytes: &[u8], boxes: &[AnnotationBox]) -> Result<Vec<u8>
         _ => return Ok(png_bytes.to_vec()),
     };
 
+    annotate_rgba(&mut rgba, w, h, boxes)
+}
+
+/// Draw red bounding boxes + high-contrast `@eN` badges directly onto an
+/// in-memory `w * h * 4` RGBA pixel buffer and encode as PNG.
+pub fn annotate_rgba(rgba: &mut [u8], w: usize, h: usize, boxes: &[AnnotationBox]) -> Result<Vec<u8>, String> {
+    if rgba.len() < w.saturating_mul(h).saturating_mul(4) {
+        return Err(format!("rgba buffer too small for {w}x{h}"));
+    }
+
     for b in boxes {
         let x0 = (b.x.round() as isize).clamp(0, w.saturating_sub(1) as isize) as usize;
         let y0 = (b.y.round() as isize).clamp(0, h.saturating_sub(1) as isize) as usize;
@@ -52,7 +62,7 @@ pub fn annotate_png(png_bytes: &[u8], boxes: &[AnnotationBox]) -> Result<Vec<u8>
         }
         // 2px border in high-contrast crimson (#e11d48).
         let border = [225u8, 29, 72, 255];
-        draw_rect_outline(&mut rgba, w, h, x0, y0, x1, y1, 2, border);
+        draw_rect_outline(rgba, w, h, x0, y0, x1, y1, 2, border);
 
         // Label badge at top-left of the box.
         let scale = 2usize;
@@ -61,9 +71,9 @@ pub fn annotate_png(png_bytes: &[u8], boxes: &[AnnotationBox]) -> Result<Vec<u8>
         let badge_h = 7 * scale + pad * 2;
         let by = y0.saturating_sub(badge_h).max(0);
         let bx = x0.min(w.saturating_sub(badge_w));
-        fill_rect(&mut rgba, w, h, bx, by, (bx + badge_w).min(w), (by + badge_h).min(h), border);
+        fill_rect(rgba, w, h, bx, by, (bx + badge_w).min(w), (by + badge_h).min(h), border);
         draw_text(
-            &mut rgba,
+            rgba,
             w,
             h,
             bx + pad,
@@ -74,7 +84,7 @@ pub fn annotate_png(png_bytes: &[u8], boxes: &[AnnotationBox]) -> Result<Vec<u8>
         );
     }
 
-    let mut out = Vec::with_capacity(png_bytes.len());
+    let mut out = Vec::with_capacity((w * h) / 4);
     {
         let mut encoder = png::Encoder::new(&mut out, w as u32, h as u32);
         encoder.set_color(png::ColorType::Rgba);
@@ -82,7 +92,7 @@ pub fn annotate_png(png_bytes: &[u8], boxes: &[AnnotationBox]) -> Result<Vec<u8>
         encoder.set_compression(png::Compression::Fast);
         encoder.set_filter(png::Filter::Sub);
         let mut writer = encoder.write_header().map_err(|e| format!("encode png header: {e}"))?;
-        writer.write_image_data(&rgba).map_err(|e| format!("encode png data: {e}"))?;
+        writer.write_image_data(&rgba[..w * h * 4]).map_err(|e| format!("encode png data: {e}"))?;
     }
     Ok(out)
 }

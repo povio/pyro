@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::annotate::{annotate_png, AnnotationBox};
+use crate::annotate::{annotate_png, annotate_rgba, AnnotationBox};
 use crate::cdp_client::{CdpClient, CdpEvent};
 use crate::profiles::{
     default_profile_dir, delete_profile, list_profiles, load_profile, load_state_file, save_profile,
@@ -18,7 +18,7 @@ use crate::profiles::{
 };
 use crate::protocol::{CommandRequest, CommandResponse, SessionInitConfig};
 use crate::security::SecurityGuard;
-use crate::snapshot::{diff_snapshots, render_snapshot, RefInfo, SnapshotOptions};
+use crate::snapshot::{diff_snapshots, render_snapshot, RefInfo, RenderedSnapshot, SnapshotOptions};
 
 const CONSOLE_LIMIT: usize = 500;
 const REQUEST_LIMIT: usize = 500;
@@ -373,21 +373,60 @@ impl AgentSession {
     }
 
     fn snapshot_read_step(&self, selector: Option<&str>) -> Value {
+        self.snapshot_read_step_with_opts(
+            selector,
+            &SnapshotOptions { interactive: true, ..Default::default() },
+            false,
+        )
+    }
+
+    fn snapshot_read_step_with_opts(
+        &self,
+        selector: Option<&str>,
+        opts: &SnapshotOptions,
+        include_boxes: bool,
+    ) -> Value {
         let mut loc = json!({ "css": selector.unwrap_or("body") });
         if let Some(tab) = self.tabs.get(self.active_tab) {
             if let Some(ref frame_sel) = tab.frame_selector {
                 loc["frame"] = json!({ "css": frame_sel });
             }
         }
-        json!({
-            "read": {
-                "locator": loc,
-                "read": "aria",
-                "mode": "ai",
-                "as": "tree",
-                "timeout": self.action_timeout_ms
+        if self.init.ws.is_none() {
+            let mut agent = json!({
+                "interactive": opts.interactive,
+                "compact": opts.compact,
+            });
+            if let Some(d) = opts.depth {
+                agent["depth"] = json!(d);
             }
-        })
+            if let Some(m) = opts.max_chars {
+                agent["maxChars"] = json!(m);
+            }
+            if include_boxes {
+                agent["includeBoxes"] = json!(true);
+            }
+            json!({
+                "read": {
+                    "locator": loc,
+                    "read": "aria",
+                    "mode": "agent",
+                    "agent": agent,
+                    "as": "tree",
+                    "timeout": self.action_timeout_ms
+                }
+            })
+        } else {
+            json!({
+                "read": {
+                    "locator": loc,
+                    "read": "aria",
+                    "mode": "ai",
+                    "as": "tree",
+                    "timeout": self.action_timeout_ms
+                }
+            })
+        }
     }
 
     fn apply_meta_from_reads(&mut self, res: &Value) -> (String, String) {
@@ -410,11 +449,27 @@ impl AgentSession {
         &mut self,
         res: &Value,
         opts: &SnapshotOptions,
-    ) -> Result<crate::snapshot::RenderedSnapshot, String> {
+    ) -> Result<RenderedSnapshot, String> {
         let tree = res
             .pointer("/reads/tree")
             .ok_or("snapshot returned no ARIA tree")?;
-        let rendered = render_snapshot(tree, opts);
+        if let Some(err) = tree.get("error").and_then(Value::as_str) {
+            return Err(err.to_string());
+        }
+        let rendered = if let Some(text) = tree.get("text").and_then(Value::as_str) {
+            let refs: HashMap<String, RefInfo> = tree
+                .get("refs")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let truncated = tree.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+            RenderedSnapshot {
+                text: text.to_string(),
+                refs,
+                truncated,
+            }
+        } else {
+            render_snapshot(tree, opts)
+        };
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             tab.refs = rendered.refs.clone();
         }
@@ -626,14 +681,47 @@ impl AgentSession {
         &mut self,
         opts: &SnapshotOptions,
         selector: Option<&str>,
-    ) -> Result<crate::snapshot::RenderedSnapshot, String> {
+    ) -> Result<RenderedSnapshot, String> {
         let sid = self.current_sid()?;
-        let step = self.snapshot_read_step(selector);
+        let step = self.snapshot_read_step_with_opts(selector, opts, false);
         let res = self
             .cdp
             .send("Pyro.run", json!({ "steps": [step] }), Some(&sid))
             .await?;
         self.apply_snapshot_from_reads(&res, opts)
+    }
+
+    async fn take_snapshot_with_boxes(
+        &mut self,
+        opts: &SnapshotOptions,
+        selector: Option<&str>,
+        scale: f64,
+    ) -> Result<(RenderedSnapshot, Vec<AnnotationBox>), String> {
+        let sid = self.current_sid()?;
+        let step = self.snapshot_read_step_with_opts(selector, opts, true);
+        let res = self
+            .cdp
+            .send("Pyro.run", json!({ "steps": [step] }), Some(&sid))
+            .await?;
+        let rendered = self.apply_snapshot_from_reads(&res, opts)?;
+        let mut boxes = Vec::new();
+        if let Some(arr) = res.pointer("/reads/tree/boxes").and_then(Value::as_array) {
+            boxes.reserve(arr.len());
+            for b in arr {
+                let w = b.get("width").and_then(Value::as_f64).unwrap_or(0.0);
+                let h = b.get("height").and_then(Value::as_f64).unwrap_or(0.0);
+                if w > 0.0 && h > 0.0 {
+                    boxes.push(AnnotationBox {
+                        label: b.get("ref").and_then(Value::as_str).unwrap_or("").to_string(),
+                        x: b.get("x").and_then(Value::as_f64).unwrap_or(0.0) * scale,
+                        y: b.get("y").and_then(Value::as_f64).unwrap_or(0.0) * scale,
+                        width: w * scale,
+                        height: h * scale,
+                    });
+                }
+            }
+        }
+        Ok((rendered, boxes))
     }
 
     async fn cmd_snapshot(&mut self, id: u64, args: &Value) -> Result<CommandResponse, String> {
@@ -650,7 +738,7 @@ impl AgentSession {
             .cdp
             .send(
                 "Pyro.run",
-                json!({ "steps": [self.snapshot_read_step(selector), Self::meta_eval_step()] }),
+                json!({ "steps": [self.snapshot_read_step_with_opts(selector, &opts, false), Self::meta_eval_step()] }),
                 Some(&sid),
             )
             .await?;
@@ -1280,7 +1368,8 @@ impl AgentSession {
         let scale_mode = args.get("scale").and_then(Value::as_str).unwrap_or("device");
         let element = args.get("element").and_then(Value::as_str);
 
-        let mut params = json!({ "format": "png" });
+        let use_raw_rgba = annotate && self.init.ws.is_none();
+        let mut params = json!({ "format": if use_raw_rgba { "rgba" } else { "png" } });
         if full_page {
             params["captureBeyondViewport"] = Value::Bool(true);
         }
@@ -1330,82 +1419,104 @@ impl AgentSession {
             .map_err(|e| format!("decode screenshot base64: {e}"))?;
 
         if annotate {
-            let snap = self
-                .take_snapshot(&SnapshotOptions { interactive: true, ..Default::default() }, None)
-                .await?;
             let scale = if scale_mode == "css" { 1.0 } else { self.dpr };
-            let mut keys: Vec<&String> = snap.refs.keys().collect();
-            keys.sort();
-            let selected: Vec<&String> = keys.into_iter().take(64).collect();
-            let mut boxes = Vec::with_capacity(selected.len());
-            if !selected.is_empty() {
-                let steps: Vec<Value> = selected
-                    .iter()
-                    .enumerate()
-                    .map(|(i, r)| {
-                        json!({
-                            "read": {
-                                "locator": { "ariaRef": r },
-                                "read": "box",
-                                "as": format!("b{i}"),
-                                "timeout": 200
-                            }
+            let boxes = if self.init.ws.is_none() {
+                let (_snap, boxes) = self
+                    .take_snapshot_with_boxes(
+                        &SnapshotOptions { interactive: true, ..Default::default() },
+                        None,
+                        scale,
+                    )
+                    .await?;
+                boxes
+            } else {
+                let snap = self
+                    .take_snapshot(&SnapshotOptions { interactive: true, ..Default::default() }, None)
+                    .await?;
+                let mut keys: Vec<&String> = snap.refs.keys().collect();
+                keys.sort();
+                let selected: Vec<&String> = keys.into_iter().take(64).collect();
+                let mut boxes = Vec::with_capacity(selected.len());
+                if !selected.is_empty() {
+                    let steps: Vec<Value> = selected
+                        .iter()
+                        .enumerate()
+                        .map(|(i, r)| {
+                            json!({
+                                "read": {
+                                    "locator": { "ariaRef": r },
+                                    "read": "box",
+                                    "as": format!("b{i}"),
+                                    "timeout": 200
+                                }
+                            })
                         })
-                    })
-                    .collect();
-                if let Ok(bres) = self
-                    .cdp
-                    .send("Pyro.run", json!({ "steps": steps }), Some(&sid))
-                    .await
-                {
-                    if let Some(reads) = bres.get("reads").and_then(Value::as_object) {
-                        for (i, r) in selected.iter().enumerate() {
-                            let key = format!("b{i}");
-                            if let Some(b) = reads.get(&key) {
-                                let w = b.get("width").and_then(Value::as_f64).unwrap_or(0.0);
-                                let h = b.get("height").and_then(Value::as_f64).unwrap_or(0.0);
-                                if w > 0.0 && h > 0.0 {
-                                    boxes.push(AnnotationBox {
-                                        label: format!("@{r}"),
-                                        x: b.get("x").and_then(Value::as_f64).unwrap_or(0.0) * scale,
-                                        y: b.get("y").and_then(Value::as_f64).unwrap_or(0.0) * scale,
-                                        width: w * scale,
-                                        height: h * scale,
-                                    });
+                        .collect();
+                    if let Ok(bres) = self
+                        .cdp
+                        .send("Pyro.run", json!({ "steps": steps }), Some(&sid))
+                        .await
+                    {
+                        if let Some(reads) = bres.get("reads").and_then(Value::as_object) {
+                            for (i, r) in selected.iter().enumerate() {
+                                let key = format!("b{i}");
+                                if let Some(b) = reads.get(&key) {
+                                    let w = b.get("width").and_then(Value::as_f64).unwrap_or(0.0);
+                                    let h = b.get("height").and_then(Value::as_f64).unwrap_or(0.0);
+                                    if w > 0.0 && h > 0.0 {
+                                        boxes.push(AnnotationBox {
+                                            label: format!("@{r}"),
+                                            x: b.get("x").and_then(Value::as_f64).unwrap_or(0.0) * scale,
+                                            y: b.get("y").and_then(Value::as_f64).unwrap_or(0.0) * scale,
+                                            width: w * scale,
+                                            height: h * scale,
+                                        });
+                                    }
                                 }
                             }
                         }
-                    }
-                } else {
-                    // Fallback if any single ref disappeared between snapshot and box read.
-                    for r in selected {
-                        if let Ok(bres) = self
-                            .cdp
-                            .send(
-                                "Pyro.run",
-                                json!({ "steps": [{ "read": { "locator": { "ariaRef": r }, "read": "box", "as": "b", "timeout": 200 } }] }),
-                                Some(&sid),
-                            )
-                            .await
-                        {
-                            if let Some(b) = bres.pointer("/reads/b") {
-                                let w = b.get("width").and_then(Value::as_f64).unwrap_or(0.0);
-                                let h = b.get("height").and_then(Value::as_f64).unwrap_or(0.0);
-                                if w > 0.0 && h > 0.0 {
-                                    boxes.push(AnnotationBox {
-                                        label: format!("@{r}"),
-                                        x: b.get("x").and_then(Value::as_f64).unwrap_or(0.0) * scale,
-                                        y: b.get("y").and_then(Value::as_f64).unwrap_or(0.0) * scale,
-                                        width: w * scale,
-                                        height: h * scale,
-                                    });
+                    } else {
+                        // Fallback if any single ref disappeared between snapshot and box read.
+                        for r in selected {
+                            if let Ok(bres) = self
+                                .cdp
+                                .send(
+                                    "Pyro.run",
+                                    json!({ "steps": [{ "read": { "locator": { "ariaRef": r }, "read": "box", "as": "b", "timeout": 200 } }] }),
+                                    Some(&sid),
+                                )
+                                .await
+                            {
+                                if let Some(b) = bres.pointer("/reads/b") {
+                                    let w = b.get("width").and_then(Value::as_f64).unwrap_or(0.0);
+                                    let h = b.get("height").and_then(Value::as_f64).unwrap_or(0.0);
+                                    if w > 0.0 && h > 0.0 {
+                                        boxes.push(AnnotationBox {
+                                            label: format!("@{r}"),
+                                            x: b.get("x").and_then(Value::as_f64).unwrap_or(0.0) * scale,
+                                            y: b.get("y").and_then(Value::as_f64).unwrap_or(0.0) * scale,
+                                            width: w * scale,
+                                            height: h * scale,
+                                        });
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                boxes
+            };
+            if use_raw_rgba {
+                let w = res.pointer("/pyro/width").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let h = res.pointer("/pyro/height").and_then(Value::as_u64).unwrap_or(0) as usize;
+                if w > 0 && h > 0 {
+                    bytes = annotate_rgba(&mut bytes, w, h, &boxes)?;
+                } else {
+                    bytes = annotate_png(&bytes, &boxes)?;
+                }
+            } else {
+                bytes = annotate_png(&bytes, &boxes)?;
             }
-            bytes = annotate_png(&bytes, &boxes)?;
         }
 
         let sha = format!("{:x}", Sha256::digest(&bytes));

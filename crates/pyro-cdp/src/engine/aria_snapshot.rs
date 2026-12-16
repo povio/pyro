@@ -21,7 +21,7 @@ use pyro_dom::layout::Layout;
 use pyro_dom::{Dom, NodeId, NodeKind};
 use pyro_webapi::PageDom;
 use serde::ser::{SerializeMap, SerializeSeq};
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
 use super::driver::{
@@ -383,14 +383,57 @@ pub(super) fn aria_tree(dom: &Dom, layout: &Layout, doc: NodeId, root: NodeId) -
     aria_node(dom, layout, doc, root).map(|n| serde_json::to_value(&n).unwrap_or(Value::Null))
 }
 
-/// The AI-mode tree under `root` (`ariaSnapshot({ mode: "ai" })`), new refs
-/// named `{prefix}e{n}`, and the `<iframe>`s it gave a ref. It becomes the
-/// document's last snapshot for `ref_node`.
-pub(super) fn aria_tree_ai(
+/// Options for `mode: "agent"` direct `agent-browser` snapshot formatting.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct AgentSnapshotOptions {
+    #[serde(default)]
+    pub interactive: bool,
+    #[serde(default)]
+    pub compact: bool,
+    #[serde(default)]
+    pub depth: Option<usize>,
+    #[serde(default)]
+    pub max_chars: Option<usize>,
+    #[serde(default)]
+    pub include_boxes: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AgentRefInfo {
+    pub ref_id: String,
+    pub role: &'static str,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AgentBox {
+    #[serde(rename = "ref")]
+    pub ref_id: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AgentSnapshotOutput {
+    pub text: String,
+    pub refs: std::collections::HashMap<String, AgentRefInfo>,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub boxes: Vec<AgentBox>,
+}
+
+fn walk_ai_with<R>(
     page: &Rc<PageDom>,
     root: NodeId,
     prefix: &str,
-) -> Result<(Value, Vec<(String, NodeId)>), String> {
+    f: impl FnOnce(&AriaNode, &Dom, &Layout, &Ai<'_>) -> R,
+) -> Result<R, String> {
     let refs = REFS.with(|r| {
         let mut r = r.borrow_mut();
         r.retain(|d| d.page.strong_count() > 0);
@@ -412,10 +455,64 @@ pub(super) fn aria_tree_ai(
     let mut top = AriaNode::new("fragment", String::new());
     w.visit(&mut top, root);
     let ai = w.ai.take().expect("ai walk");
+    let res = match w.finish_node(top) {
+        Ok(node) => Ok(f(&node, &dom, &layout, &ai)),
+        Err(e) => Err(e),
+    };
     REFS.with(|r| r.borrow_mut().push(ai.refs));
-    let node = w.finish_node(top)?;
-    let tree = serde_json::to_value(&node).unwrap_or(Value::Null);
-    Ok((tree, ai.iframes))
+    res
+}
+
+/// The AI-mode tree under `root` (`ariaSnapshot({ mode: "ai" })`), new refs
+/// named `{prefix}e{n}`, and the `<iframe>`s it gave a ref. It becomes the
+/// document's last snapshot for `ref_node`.
+pub(super) fn aria_tree_ai(
+    page: &Rc<PageDom>,
+    root: NodeId,
+    prefix: &str,
+) -> Result<(Value, Vec<(String, NodeId)>), String> {
+    walk_ai_with(page, root, prefix, |node, _dom, _layout, ai| {
+        let tree = serde_json::to_value(node).unwrap_or(Value::Null);
+        (tree, ai.iframes.clone())
+    })
+}
+
+/// Direct `agent-browser` snapshot rendering without building an intermediate
+/// `serde_json::Value` tree.
+pub(super) fn aria_tree_agent(
+    page: &Rc<PageDom>,
+    root: NodeId,
+    prefix: &str,
+    opts: &AgentSnapshotOptions,
+) -> Result<AgentSnapshotOutput, String> {
+    walk_ai_with(page, root, prefix, |node, dom, layout, ai| {
+        let mut out = render_agent_snapshot(node, opts);
+        if opts.include_boxes && !out.refs.is_empty() {
+            let mut keys: Vec<&String> = out.refs.keys().collect();
+            keys.sort();
+            keys.truncate(64);
+            let mut boxes = Vec::with_capacity(keys.len());
+            for r in keys {
+                if let Some(&id) = ai.refs.last.get(r) {
+                    if !layout.in_hidden_contents(dom, id) {
+                        if let Some(rect) = layout.client_rect(dom, id) {
+                            if rect.width > 0.0 && rect.height > 0.0 {
+                                boxes.push(AgentBox {
+                                    ref_id: format!("@{r}"),
+                                    x: rect.x,
+                                    y: rect.y,
+                                    width: rect.width,
+                                    height: rect.height,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            out.boxes = boxes;
+        }
+        out
+    })
 }
 
 impl<'a, 'p> Walk<'a, 'p> {
@@ -878,4 +975,359 @@ fn normalize_generic(node: &mut AriaNode) {
         }
     }
     node.children = out;
+}
+
+const AGENT_INTERACTIVE_ROLES: &[&str] = &[
+    "link",
+    "button",
+    "textbox",
+    "searchbox",
+    "checkbox",
+    "radio",
+    "switch",
+    "combobox",
+    "listbox",
+    "option",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "slider",
+    "spinbutton",
+    "tab",
+    "treeitem",
+    "select",
+    "input",
+];
+
+#[inline]
+fn agent_is_interactive(node: &AriaNode) -> bool {
+    AGENT_INTERACTIVE_ROLES.contains(&node.role) || (node.aria_ref.is_some() && node.pointer)
+}
+
+fn render_agent_snapshot(root: &AriaNode, opts: &AgentSnapshotOptions) -> AgentSnapshotOutput {
+    let max_chars = opts.max_chars.unwrap_or(100_000);
+    let mut text = String::with_capacity(max_chars.min(4096));
+    let mut refs = std::collections::HashMap::new();
+    let mut truncated = false;
+
+    if opts.interactive {
+        agent_collect_interactive(root, opts.depth, 0, max_chars, &mut text, &mut refs, &mut truncated);
+    } else {
+        agent_render_node(root, opts, 0, max_chars, &mut text, &mut refs, &mut truncated);
+    }
+
+    if text.len() > max_chars {
+        let mut cut = max_chars;
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+        text.push_str("\n… (snapshot truncated; use -i, -c, -d, or -s to narrow)");
+        truncated = true;
+    }
+
+    AgentSnapshotOutput {
+        text,
+        refs,
+        truncated,
+        boxes: Vec::new(),
+    }
+}
+
+fn agent_push_indent(out: &mut String, depth: usize) {
+    const SPACES: &str = "                                ";
+    let mut rem = depth * 2;
+    while rem > 0 {
+        let n = rem.min(SPACES.len());
+        out.push_str(&SPACES[..n]);
+        rem -= n;
+    }
+}
+
+fn agent_collect_interactive(
+    node: &AriaNode,
+    max_depth: Option<usize>,
+    depth: usize,
+    max_chars: usize,
+    out: &mut String,
+    refs: &mut std::collections::HashMap<String, AgentRefInfo>,
+    truncated: &mut bool,
+) {
+    if out.len() > max_chars {
+        *truncated = true;
+        return;
+    }
+    if let Some(limit) = max_depth {
+        if depth > limit {
+            return;
+        }
+    }
+    if node.role != "fragment" && agent_is_interactive(node) {
+        if let Some(ref r) = node.aria_ref {
+            refs.insert(
+                r.clone(),
+                AgentRefInfo {
+                    ref_id: r.clone(),
+                    role: node.role,
+                    name: node.name.clone(),
+                },
+            );
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        agent_write_node_line(out, node, 0, true);
+        if out.len() > max_chars {
+            *truncated = true;
+            return;
+        }
+    }
+
+    let next_depth = if node.role == "fragment" { depth } else { depth + 1 };
+    for child in &node.children {
+        if *truncated {
+            return;
+        }
+        if let Child::Node(child_node) = child {
+            agent_collect_interactive(child_node, max_depth, next_depth, max_chars, out, refs, truncated);
+        }
+    }
+}
+
+fn agent_render_node(
+    node: &AriaNode,
+    opts: &AgentSnapshotOptions,
+    depth: usize,
+    max_chars: usize,
+    out: &mut String,
+    refs: &mut std::collections::HashMap<String, AgentRefInfo>,
+    truncated: &mut bool,
+) {
+    if out.len() > max_chars {
+        *truncated = true;
+        return;
+    }
+    if let Some(limit) = opts.depth {
+        if depth > limit {
+            return;
+        }
+    }
+
+    if node.role == "fragment" {
+        for child in &node.children {
+            if *truncated {
+                return;
+            }
+            agent_render_child(child, opts, depth, max_chars, out, refs, truncated);
+        }
+        return;
+    }
+
+    if let Some(ref r) = node.aria_ref {
+        refs.insert(
+            r.clone(),
+            AgentRefInfo {
+                ref_id: r.clone(),
+                role: node.role,
+                name: node.name.clone(),
+            },
+        );
+    }
+
+    let skip_wrapper = opts.compact
+        && node.role == "generic"
+        && node.name.is_empty()
+        && !agent_is_interactive(node)
+        && !node.active;
+
+    if skip_wrapper {
+        for child in &node.children {
+            if *truncated {
+                return;
+            }
+            agent_render_child(child, opts, depth, max_chars, out, refs, truncated);
+        }
+        return;
+    }
+
+    if node.name.is_empty() {
+        let mut non_space = node.children.iter().filter(|c| !matches!(c, Child::Space));
+        if let (Some(Child::Text(text)), None) = (non_space.next(), non_space.next()) {
+            let t = text.trim();
+            if !t.is_empty() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                agent_write_node_line(out, node, depth, false);
+                out.push_str(": ");
+                agent_push_quoted(out, t);
+                return;
+            }
+        }
+    }
+
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    agent_write_node_line(out, node, depth, false);
+    if out.len() > max_chars {
+        *truncated = true;
+        return;
+    }
+    for child in &node.children {
+        if *truncated {
+            return;
+        }
+        agent_render_child(child, opts, depth + 1, max_chars, out, refs, truncated);
+    }
+}
+
+fn agent_render_child(
+    child: &Child,
+    opts: &AgentSnapshotOptions,
+    depth: usize,
+    max_chars: usize,
+    out: &mut String,
+    refs: &mut std::collections::HashMap<String, AgentRefInfo>,
+    truncated: &mut bool,
+) {
+    match child {
+        Child::Space => {}
+        Child::Text(s) => {
+            if out.len() > max_chars {
+                *truncated = true;
+                return;
+            }
+            if let Some(limit) = opts.depth {
+                if depth > limit {
+                    return;
+                }
+            }
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                agent_push_indent(out, depth);
+                out.push_str("- text: ");
+                agent_push_quoted(out, trimmed);
+            }
+        }
+        Child::Node(n) => agent_render_node(n, opts, depth, max_chars, out, refs, truncated),
+    }
+}
+
+fn agent_write_node_line(out: &mut String, node: &AriaNode, depth: usize, ref_first: bool) {
+    use std::fmt::Write as _;
+
+    if ref_first {
+        if let Some(ref r) = node.aria_ref {
+            out.push('@');
+            out.push_str(r);
+            out.push(' ');
+        }
+        out.push('[');
+        out.push_str(node.role);
+        out.push(']');
+    } else {
+        agent_push_indent(out, depth);
+        out.push_str("- ");
+        out.push_str(node.role);
+    }
+
+    if !node.name.is_empty() {
+        out.push(' ');
+        agent_push_quoted(out, &node.name);
+    }
+
+    if !ref_first {
+        if let Some(ref r) = node.aria_ref {
+            out.push_str(" [ref=@");
+            out.push_str(r);
+            out.push(']');
+        }
+    }
+
+    let mut has_attr = false;
+    let open_attr = |out: &mut String, has_attr: &mut bool| {
+        if *has_attr {
+            out.push(' ');
+        } else {
+            out.push_str(" [");
+            *has_attr = true;
+        }
+    };
+
+    if let Some(level) = node.level {
+        open_attr(out, &mut has_attr);
+        let _ = write!(out, "level={level}");
+    }
+    if let Some(checked) = node.checked {
+        match checked {
+            TriState::True => {
+                open_attr(out, &mut has_attr);
+                out.push_str("checked");
+            }
+            TriState::Mixed => {
+                open_attr(out, &mut has_attr);
+                out.push_str("checked=mixed");
+            }
+            TriState::False => {}
+        }
+    }
+    if node.disabled == Some(true) {
+        open_attr(out, &mut has_attr);
+        out.push_str("disabled");
+    }
+    if let Some(expanded) = node.expanded {
+        open_attr(out, &mut has_attr);
+        out.push_str(if expanded { "expanded" } else { "collapsed" });
+    }
+    if node.selected == Some(true) {
+        open_attr(out, &mut has_attr);
+        out.push_str("selected");
+    }
+    if matches!(node.pressed, Some(TriState::True)) {
+        open_attr(out, &mut has_attr);
+        out.push_str("pressed");
+    }
+    if node.active {
+        open_attr(out, &mut has_attr);
+        out.push_str("focused");
+    }
+    if let Some(ref ph) = node.placeholder {
+        if !ph.is_empty() {
+            open_attr(out, &mut has_attr);
+            out.push_str("placeholder=");
+            agent_push_quoted(out, ph);
+        }
+    }
+    if let Some(ref url) = node.url {
+        if !url.is_empty() {
+            open_attr(out, &mut has_attr);
+            out.push_str("url=");
+            out.push_str(url);
+        }
+    }
+    if has_attr {
+        out.push(']');
+    }
+}
+
+fn agent_push_quoted(out: &mut String, s: &str) {
+    out.push('"');
+    if !s.bytes().any(|b| matches!(b, b'\n' | b'\r' | b'\\' | b'"')) {
+        out.push_str(s);
+    } else {
+        for ch in s.chars() {
+            match ch {
+                '\n' => out.push(' '),
+                '\r' => {}
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                _ => out.push(ch),
+            }
+        }
+    }
+    out.push('"');
 }

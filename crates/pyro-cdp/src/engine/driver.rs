@@ -760,6 +760,8 @@ enum Step {
         all: bool,
         /// `aria` in AI mode: frame seqs by frame id (`QueryParams`).
         ai: Option<Box<std::collections::HashMap<String, u32>>>,
+        /// `aria` in agent mode: direct `agent-browser` snapshot formatting.
+        agent: Option<Box<super::aria_snapshot::AgentSnapshotOptions>>,
     },
     /// Renders the page (or an area, or an element) and compares it with a
     /// baseline image (`screenshot.rs`).
@@ -7464,11 +7466,15 @@ struct QueryParams {
     /// Read from every matching element into an array (no waiting).
     #[serde(default)]
     all: bool,
-    /// `aria`: `"ai"` for Playwright's AI snapshot (`"default"` otherwise).
+    /// `aria`: `"ai"` for Playwright's AI snapshot, `"agent"` for direct
+    /// `agent-browser` snapshot formatting (`"default"` otherwise).
     mode: Option<String>,
     /// `aria` in AI mode: each frame's Playwright `seq` by frame id; refs
     /// in a frame with seq `n > 0` are named `f{n}e…`.
     frame_seqs: Option<std::collections::HashMap<String, u32>>,
+    /// `aria` in agent mode: formatting options.
+    #[serde(default)]
+    agent: Option<super::aria_snapshot::AgentSnapshotOptions>,
     timeout: Option<u64>,
 }
 
@@ -8080,13 +8086,20 @@ impl StepParams {
             StepParams::Check(p) => p.step(),
             StepParams::Read(p) => {
                 let read = p.read()?;
-                let ai = match p.mode.as_deref() {
-                    None | Some("default") => None,
-                    Some("ai") if read == Read::Aria => Some(Box::new(p.frame_seqs.unwrap_or_default())),
-                    Some(_) => return Err(CdpError::invalid_params("mode must be default, or ai for an aria read")),
+                let (ai, agent) = match p.mode.as_deref() {
+                    None | Some("default") => (None, None),
+                    Some("ai") if read == Read::Aria => (Some(Box::new(p.frame_seqs.unwrap_or_default())), None),
+                    Some("agent") if read == Read::Aria => {
+                        (None, Some(Box::new(p.agent.unwrap_or_default())))
+                    }
+                    Some(_) => {
+                        return Err(CdpError::invalid_params(
+                            "mode must be default, ai, or agent for an aria read",
+                        ))
+                    }
                 };
                 Ok((
-                    Step::Read { locator: p.locator, read, key: p.key, property: p.property, all: p.all, ai },
+                    Step::Read { locator: p.locator, read, key: p.key, property: p.property, all: p.all, ai, agent },
                     p.timeout,
                 ))
             }
@@ -8226,6 +8239,10 @@ impl EngineHost {
             let attempt = self.read_aria_ai(pid, &page, locator, seqs)?;
             return Ok((attempt, page));
         }
+        if let Step::Read { read: Read::Aria, agent: Some(opts), .. } = step {
+            let attempt = self.read_aria_agent(&page, locator, opts)?;
+            return Ok((attempt, page));
+        }
         let attempt = self.attempt_in(pid, &page, step)?;
         Ok((attempt, page))
     }
@@ -8273,6 +8290,25 @@ impl EngineHost {
             .collect();
         tree["iframes"] = Value::Array(frames);
         Ok(Attempt::Done(tree))
+    }
+
+    fn read_aria_agent(
+        &mut self,
+        page: &Rc<PageDom>,
+        locator: &Locator,
+        opts: &super::aria_snapshot::AgentSnapshotOptions,
+    ) -> CdpResult<Attempt> {
+        let Some(el) = locator.resolve_single(page, &self.waiters.selectors)? else {
+            return Ok(Attempt::Retry(format!("{} matched no element", locator.describe())));
+        };
+        let out = match super::aria_snapshot::aria_tree_agent(page, el, "", opts) {
+            Ok(o) => o,
+            Err(e) => return Ok(Attempt::Done(json!({ "error": e }))),
+        };
+        match serde_json::value::to_raw_value(&out) {
+            Ok(raw) => Ok(Attempt::DoneRaw(raw)),
+            Err(_) => Ok(Attempt::Done(serde_json::to_value(&out).unwrap_or(Value::Null))),
+        }
     }
 
     fn attempt_in(&mut self, pid: PageId, page: &Rc<PageDom>, step: &Step) -> CdpResult<Attempt> {
@@ -9699,7 +9735,29 @@ impl EngineHost {
                     _ => Err(CdpError::server(format!("{} matched no element", p.locator.describe()))),
                 };
             }
-            Some(_) => return Err(CdpError::invalid_params("mode must be default, or ai for an aria read")),
+            Some("agent") if read == Read::Aria => {
+                let opts = p.agent.unwrap_or_default();
+                return match self.read_aria_agent(&page, &p.locator, &opts)? {
+                    Attempt::DoneRaw(raw) => {
+                        self.collector.push(Queued::Frame(msg::result_frame(
+                            cmd.command.id,
+                            &QueryValue { value: &*raw },
+                            Some(cmd.session_id),
+                        )));
+                        Ok(None)
+                    }
+                    Attempt::Done(v) => {
+                        self.collector.push(Queued::Frame(msg::result_frame(
+                            cmd.command.id,
+                            &QueryValue { value: v },
+                            Some(cmd.session_id),
+                        )));
+                        Ok(None)
+                    }
+                    _ => Err(CdpError::server(format!("{} matched no element", p.locator.describe()))),
+                };
+            }
+            Some(_) => return Err(CdpError::invalid_params("mode must be default, ai, or agent for an aria read")),
         }
         if read == Read::Count {
             let found = p.locator.resolve(&page, &self.waiters.selectors)?;
