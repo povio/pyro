@@ -160,9 +160,8 @@ fn mul_mod_mont(a: i32, b_mont: i32) -> i32 {
 }
 
 #[inline(always)]
-fn mul_mod(a: i32, b: i32) -> i32 {
-    let ab_r = mont_reduce((a as i64) * (b as i64));
-    mont_reduce((ab_r as i64) * (R2_MOD_Q as i64))
+fn to_mont(a: i32) -> i32 {
+    mul_mod_mont(a, R2_MOD_Q)
 }
 
 #[inline(always)]
@@ -177,8 +176,201 @@ fn reduce_q(a: i32) -> i32 {
     v
 }
 
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use super::{N, Q, Q_INV};
+    use std::arch::aarch64::*;
+
+    #[inline(always)]
+    unsafe fn mont_reduce_x4(lo: int64x2_t, hi: int64x2_t) -> int32x4_t {
+        unsafe {
+            let a_lo = vuzp1q_s32(vreinterpretq_s32_s64(lo), vreinterpretq_s32_s64(hi));
+            let t = vmulq_s32(a_lo, vdupq_n_s32(Q_INV));
+            let q_vec = vdupq_n_s32(Q);
+            let tq_lo = vmull_s32(vget_low_s32(t), vget_low_s32(q_vec));
+            let tq_hi = vmull_high_s32(t, q_vec);
+            let diff_lo = vsubq_s64(lo, tq_lo);
+            let diff_hi = vsubq_s64(hi, tq_hi);
+            let r = vuzp2q_s32(vreinterpretq_s32_s64(diff_lo), vreinterpretq_s32_s64(diff_hi));
+            let mask = vreinterpretq_s32_u32(vcltzq_s32(r));
+            vaddq_s32(r, vandq_s32(mask, q_vec))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn mul_mod_mont_x4(a: int32x4_t, b_mont: int32x4_t) -> int32x4_t {
+        unsafe {
+            let lo = vmull_s32(vget_low_s32(a), vget_low_s32(b_mont));
+            let hi = vmull_high_s32(a, b_mont);
+            mont_reduce_x4(lo, hi)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn add_mod_x4(a: int32x4_t, b: int32x4_t) -> int32x4_t {
+        unsafe {
+            let q_vec = vdupq_n_s32(Q);
+            let s = vaddq_s32(a, b);
+            let ge = vreinterpretq_s32_u32(vcgeq_s32(s, q_vec));
+            vsubq_s32(s, vandq_s32(ge, q_vec))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn sub_mod_x4(a: int32x4_t, b: int32x4_t) -> int32x4_t {
+        unsafe {
+            let q_vec = vdupq_n_s32(Q);
+            let d = vsubq_s32(a, b);
+            let lt = vreinterpretq_s32_u32(vcltzq_s32(d));
+            vaddq_s32(d, vandq_s32(lt, q_vec))
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn ntt(f: &[i32; N]) -> [i32; N] {
+        unsafe {
+            let mut w = *f;
+            let mut m = 0usize;
+            let mut len = 128usize;
+            while len >= 4 {
+                let mut start = 0usize;
+                while start < N {
+                    m += 1;
+                    let z_vec = vdupq_n_s32(super::ZETAS_MONT[m]);
+                    let mut j = start;
+                    let end = start + len;
+                    while j < end {
+                        let wj = vld1q_s32(w.as_ptr().add(j));
+                        let wjl = vld1q_s32(w.as_ptr().add(j + len));
+                        let t = mul_mod_mont_x4(wjl, z_vec);
+                        vst1q_s32(w.as_mut_ptr().add(j + len), sub_mod_x4(wj, t));
+                        vst1q_s32(w.as_mut_ptr().add(j), add_mod_x4(wj, t));
+                        j += 4;
+                    }
+                    start += 2 * len;
+                }
+                len >>= 1;
+            }
+            while len >= 1 {
+                let mut start = 0usize;
+                while start < N {
+                    m += 1;
+                    let z = super::ZETAS_MONT[m];
+                    for j in start..start + len {
+                        let t = super::mul_mod_mont(w[j + len], z);
+                        w[j + len] = super::sub_mod(w[j], t);
+                        w[j] = super::add_mod(w[j], t);
+                    }
+                    start += 2 * len;
+                }
+                len >>= 1;
+            }
+            w
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn inv_ntt(f: &[i32; N]) -> [i32; N] {
+        unsafe {
+            let mut w = *f;
+            let mut m = N;
+            let mut len = 1usize;
+            while len < 4 {
+                let mut start = 0usize;
+                while start < N {
+                    m -= 1;
+                    let z = Q - super::ZETAS_MONT[m];
+                    for j in start..start + len {
+                        let t = w[j];
+                        w[j] = super::add_mod(t, w[j + len]);
+                        w[j + len] = super::mul_mod_mont(super::sub_mod(t, w[j + len]), z);
+                    }
+                    start += 2 * len;
+                }
+                len <<= 1;
+            }
+            while len < N {
+                let mut start = 0usize;
+                while start < N {
+                    m -= 1;
+                    let z_vec = vdupq_n_s32(Q - super::ZETAS_MONT[m]);
+                    let mut j = start;
+                    let end = start + len;
+                    while j < end {
+                        let wj = vld1q_s32(w.as_ptr().add(j));
+                        let wjl = vld1q_s32(w.as_ptr().add(j + len));
+                        vst1q_s32(w.as_mut_ptr().add(j), add_mod_x4(wj, wjl));
+                        vst1q_s32(w.as_mut_ptr().add(j + len), mul_mod_mont_x4(sub_mod_x4(wj, wjl), z_vec));
+                        j += 4;
+                    }
+                    start += 2 * len;
+                }
+                len <<= 1;
+            }
+            let inv_n = vdupq_n_s32(super::INV_N_MONT);
+            let mut i = 0usize;
+            while i < N {
+                let v = vld1q_s32(w.as_ptr().add(i));
+                vst1q_s32(w.as_mut_ptr().add(i), mul_mod_mont_x4(v, inv_n));
+                i += 4;
+            }
+            w
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn poly_mul_ntt_mont(a: &[i32; N], b_mont: &[i32; N]) -> [i32; N] {
+        unsafe {
+            let mut out = [0i32; N];
+            let mut i = 0usize;
+            while i < N {
+                let va = vld1q_s32(a.as_ptr().add(i));
+                let vb = vld1q_s32(b_mont.as_ptr().add(i));
+                vst1q_s32(out.as_mut_ptr().add(i), mul_mod_mont_x4(va, vb));
+                i += 4;
+            }
+            out
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn mat_vec_mul_ntt_into(a_hat_mont: &[Vec<[i32; N]>], v_hat: &[[i32; N]], out: &mut [[i32; N]]) {
+        unsafe {
+            for (r, row) in a_hat_mont.iter().enumerate() {
+                let dst = &mut out[r];
+                let mut i = 0usize;
+                while i < N {
+                    let mut acc_lo = vdupq_n_s64(0);
+                    let mut acc_hi = vdupq_n_s64(0);
+                    for (s, a_rs) in row.iter().enumerate() {
+                        let av = vld1q_s32(a_rs.as_ptr().add(i));
+                        let vv = vld1q_s32(v_hat[s].as_ptr().add(i));
+                        acc_lo = vmlal_s32(acc_lo, vget_low_s32(av), vget_low_s32(vv));
+                        acc_hi = vmlal_high_s32(acc_hi, av, vv);
+                    }
+                    vst1q_s32(dst.as_mut_ptr().add(i), mont_reduce_x4(acc_lo, acc_hi));
+                    i += 4;
+                }
+            }
+        }
+    }
+}
+
 /// Forward NTT (FIPS 204 Algorithm 41). Expects inputs in `[0, Q)`.
 fn ntt(f: &Poly) -> Poly {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe { neon::ntt(f) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        ntt_scalar(f)
+    }
+}
+
+#[cfg(any(not(target_arch = "aarch64"), test))]
+fn ntt_scalar(f: &Poly) -> Poly {
     let mut w = *f;
     let mut m = 0usize;
     let mut len = 128usize;
@@ -201,6 +393,19 @@ fn ntt(f: &Poly) -> Poly {
 
 /// Inverse NTT (FIPS 204 Algorithm 42). Returns coefficients in `[0, Q)`.
 fn inv_ntt(f: &Poly) -> Poly {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe { neon::inv_ntt(f) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        inv_ntt_scalar(f)
+    }
+}
+
+#[cfg(any(not(target_arch = "aarch64"), test))]
+fn inv_ntt_scalar(f: &Poly) -> Poly {
     let mut w = *f;
     let mut m = N;
     let mut len = 1usize;
@@ -232,12 +437,26 @@ fn poly_from_signed(p: &Poly) -> Poly {
     out
 }
 
-fn poly_mul_ntt(a: &Poly, b: &Poly) -> Poly {
-    let mut out = [0i32; N];
-    for i in 0..N {
-        out[i] = mul_mod(a[i], b[i]);
+fn poly_to_mont(p: &mut Poly) {
+    for c in p.iter_mut() {
+        *c = to_mont(*c);
     }
-    out
+}
+
+fn poly_mul_ntt_mont(a: &Poly, b_mont: &Poly) -> Poly {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe { neon::poly_mul_ntt_mont(a, b_mont) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut out = [0i32; N];
+        for i in 0..N {
+            out[i] = mul_mod_mont(a[i], b_mont[i]);
+        }
+        out
+    }
 }
 
 fn poly_add_mod(a: &Poly, b: &Poly) -> Poly {
@@ -256,8 +475,21 @@ fn poly_sub_mod(a: &Poly, b: &Poly) -> Poly {
     out
 }
 
-fn mat_vec_mul_ntt_into(a_hat: &[Vec<Poly>], v_hat: &[Poly], out: &mut [Poly]) {
-    for (r, row) in a_hat.iter().enumerate() {
+fn mat_vec_mul_ntt_into(a_hat_mont: &[Vec<Poly>], v_hat: &[Poly], out: &mut [Poly]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe { neon::mat_vec_mul_ntt_into(a_hat_mont, v_hat, out) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        mat_vec_mul_ntt_into_scalar(a_hat_mont, v_hat, out);
+    }
+}
+
+#[cfg(any(not(target_arch = "aarch64"), test))]
+fn mat_vec_mul_ntt_into_scalar(a_hat_mont: &[Vec<Poly>], v_hat: &[Poly], out: &mut [Poly]) {
+    for (r, row) in a_hat_mont.iter().enumerate() {
         let mut acc = [0i64; N];
         for (s, a_rs) in row.iter().enumerate() {
             let v = &v_hat[s];
@@ -267,15 +499,14 @@ fn mat_vec_mul_ntt_into(a_hat: &[Vec<Poly>], v_hat: &[Poly], out: &mut [Poly]) {
         }
         let dst = &mut out[r];
         for i in 0..N {
-            let reduced = mont_reduce(acc[i]);
-            dst[i] = mont_reduce((reduced as i64) * (R2_MOD_Q as i64));
+            dst[i] = mont_reduce(acc[i]);
         }
     }
 }
 
-fn mat_vec_mul_ntt(a_hat: &[Vec<Poly>], v_hat: &[Poly]) -> Vec<Poly> {
-    let mut out = vec![[0i32; N]; a_hat.len()];
-    mat_vec_mul_ntt_into(a_hat, v_hat, &mut out);
+fn mat_vec_mul_ntt(a_hat_mont: &[Vec<Poly>], v_hat: &[Poly]) -> Vec<Poly> {
+    let mut out = vec![[0i32; N]; a_hat_mont.len()];
+    mat_vec_mul_ntt_into(a_hat_mont, v_hat, &mut out);
     out
 }
 
@@ -406,7 +637,7 @@ fn expand_a(rho: &[u8; 32], k: usize, l: usize) -> Vec<Vec<Poly>> {
                 for chunk in buf.chunks_exact(3) {
                     let z = (chunk[0] as u32) | ((chunk[1] as u32) << 8) | (((chunk[2] & 0x7f) as u32) << 16);
                     if z < Q as u32 {
-                        a[r][s][j] = z as i32;
+                        a[r][s][j] = to_mont(z as i32);
                         j += 1;
                         if j == N {
                             break;
@@ -720,8 +951,11 @@ fn expand_seed(p: &Params, seed: &[u8]) -> JsResult<ExpandedKey> {
 
     let a_hat = expand_a(&rho, p.k, p.l);
     let (s1, s2) = expand_s(&rho_prime, p);
-    let s1_hat: Vec<Poly> = s1.iter().map(|poly| ntt(&poly_from_signed(poly))).collect();
+    let mut s1_hat: Vec<Poly> = s1.iter().map(|poly| ntt(&poly_from_signed(poly))).collect();
     let as1_hat = mat_vec_mul_ntt(&a_hat, &s1_hat);
+    for poly in &mut s1_hat {
+        poly_to_mont(poly);
+    }
 
     let mut t1 = vec![[0i32; N]; p.k];
     let mut t0 = vec![[0i32; N]; p.k];
@@ -739,8 +973,22 @@ fn expand_seed(p: &Params, seed: &[u8]) -> JsResult<ExpandedKey> {
     let tr_vec = shake256_parts(&[&pk], 64);
     let mut tr = [0u8; 64];
     tr.copy_from_slice(&tr_vec);
-    let s2_hat: Vec<Poly> = s2.iter().map(|poly| ntt(&poly_from_signed(poly))).collect();
-    let t0_hat: Vec<Poly> = t0.iter().map(|poly| ntt(&poly_from_signed(poly))).collect();
+    let s2_hat: Vec<Poly> = s2
+        .iter()
+        .map(|poly| {
+            let mut h = ntt(&poly_from_signed(poly));
+            poly_to_mont(&mut h);
+            h
+        })
+        .collect();
+    let t0_hat: Vec<Poly> = t0
+        .iter()
+        .map(|poly| {
+            let mut h = ntt(&poly_from_signed(poly));
+            poly_to_mont(&mut h);
+            h
+        })
+        .collect();
     Ok(ExpandedKey { rho, k_seed, tr, a_hat, s1, s2, t0, s1_hat, s2_hat, t0_hat, pk })
 }
 
@@ -796,7 +1044,7 @@ fn sign_internal(p: &Params, key: &ExpandedKey, m_prime: &[u8], rnd: &[u8; 32]) 
         let c_hat = ntt(&poly_from_signed(&c));
 
         for r in 0..p.l {
-            let cs1 = inv_ntt(&poly_mul_ntt(&c_hat, &s1_hat[r]));
+            let cs1 = inv_ntt(&poly_mul_ntt_mont(&c_hat, &s1_hat[r]));
             for i in 0..N {
                 z[r][i] = y[r][i] + mod_pm_q(cs1[i]);
             }
@@ -806,7 +1054,7 @@ fn sign_internal(p: &Params, key: &ExpandedKey, m_prime: &[u8], rnd: &[u8; 32]) 
         }
 
         for r in 0..p.k {
-            let cs2 = inv_ntt(&poly_mul_ntt(&c_hat, &s2_hat[r]));
+            let cs2 = inv_ntt(&poly_mul_ntt_mont(&c_hat, &s2_hat[r]));
             w_minus_cs2[r] = poly_sub_mod(&w[r], &cs2);
             for i in 0..N {
                 r0[r][i] = low_bits(w_minus_cs2[r][i], p.gamma2);
@@ -817,7 +1065,7 @@ fn sign_internal(p: &Params, key: &ExpandedKey, m_prime: &[u8], rnd: &[u8; 32]) 
         }
 
         for r in 0..p.k {
-            let raw = inv_ntt(&poly_mul_ntt(&c_hat, &t0_hat[r]));
+            let raw = inv_ntt(&poly_mul_ntt_mont(&c_hat, &t0_hat[r]));
             for i in 0..N {
                 ct0[r][i] = mod_pm_q(raw[i]);
             }
@@ -865,7 +1113,7 @@ fn verify_internal_expanded(p: &Params, key: &ExpandedPublicKey, m_prime: &[u8],
 
     let mut w1_prime = vec![[0i32; N]; p.k];
     for r in 0..p.k {
-        let ct1_hat = poly_mul_ntt(&c_hat, &key.t1_shifted_hat[r]);
+        let ct1_hat = poly_mul_ntt_mont(&c_hat, &key.t1_shifted_hat[r]);
         let w_approx = inv_ntt(&poly_sub_mod(&az_hat[r], &ct1_hat));
         for i in 0..N {
             w1_prime[r][i] = use_hint(h[r][i], w_approx[i], p.gamma2);
@@ -899,7 +1147,9 @@ pub(super) fn expand_public(name: &str, pk: &[u8]) -> JsResult<ExpandedPublicKey
             for i in 0..N {
                 shifted[i] = poly[i] << D;
             }
-            ntt(&shifted)
+            let mut h = ntt(&shifted);
+            poly_to_mont(&mut h);
+            h
         })
         .collect();
     Ok(ExpandedPublicKey { a_hat, tr, t1_shifted_hat })
@@ -1107,6 +1357,27 @@ mod tests {
         }
         let hat = ntt(&poly);
         assert_eq!(inv_ntt(&hat), poly);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_ntt_and_mat_vec_match_scalar() {
+        let mut poly = [0i32; N];
+        for i in 0..N {
+            poly[i] = ((i * 123457 + 89) as i32) % Q;
+        }
+        let hat_scalar = ntt_scalar(&poly);
+        let hat_neon = unsafe { neon::ntt(&poly) };
+        assert_eq!(hat_neon, hat_scalar);
+        assert_eq!(unsafe { neon::inv_ntt(&hat_neon) }, inv_ntt_scalar(&hat_scalar));
+
+        let a_hat = expand_a(&[0x55u8; 32], 4, 4);
+        let v_hat = vec![hat_neon; 4];
+        let mut out_scalar = vec![[0i32; N]; 4];
+        let mut out_neon = vec![[0i32; N]; 4];
+        mat_vec_mul_ntt_into_scalar(&a_hat, &v_hat, &mut out_scalar);
+        unsafe { neon::mat_vec_mul_ntt_into(&a_hat, &v_hat, &mut out_neon) };
+        assert_eq!(out_neon, out_scalar);
     }
 
     #[test]

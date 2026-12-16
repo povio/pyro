@@ -561,34 +561,75 @@ pub(super) fn derive(
 
     let parallel = p > 1 && segment_length >= 64;
     let shared = SharedBlocks(blocks.as_mut_ptr());
-    for pass in 0..passes {
-        for slice in 0..4usize {
-            let data_independent =
-                variant == Variant::Argon2i || (variant == Variant::Argon2id && pass == 0 && slice < 2);
-            let starting_index = if pass == 0 && slice == 0 { 2 } else { 0 };
-            if parallel {
-                let ptr = &shared;
-                std::thread::scope(|scope| {
-                    for lane in 0..p {
-                        scope.spawn(move || unsafe {
-                            fill_lane_segment(
-                                ptr.0,
-                                p,
-                                segment_length,
-                                lane_length,
-                                memory_blocks,
-                                passes,
-                                variant,
-                                pass,
-                                slice,
-                                lane,
-                                data_independent,
-                                starting_index,
-                            );
-                        });
+    let run_lane_all_passes = |lane: usize, barrier: Option<&std::sync::Barrier>| {
+        for pass in 0..passes {
+            for slice in 0..4usize {
+                let data_independent =
+                    variant == Variant::Argon2i || (variant == Variant::Argon2id && pass == 0 && slice < 2);
+                let starting_index = if pass == 0 && slice == 0 { 2 } else { 0 };
+                unsafe {
+                    fill_lane_segment(
+                        shared.0,
+                        p,
+                        segment_length,
+                        lane_length,
+                        memory_blocks,
+                        passes,
+                        variant,
+                        pass,
+                        slice,
+                        lane,
+                        data_independent,
+                        starting_index,
+                    );
+                }
+                if let Some(b) = barrier {
+                    b.wait();
+                }
+            }
+        }
+    };
+    if parallel {
+        let barrier = std::sync::Barrier::new(p);
+        let ptr = &shared;
+        std::thread::scope(|scope| {
+            for lane in 1..p {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    for pass in 0..passes {
+                        for slice in 0..4usize {
+                            let data_independent =
+                                variant == Variant::Argon2i || (variant == Variant::Argon2id && pass == 0 && slice < 2);
+                            let starting_index = if pass == 0 && slice == 0 { 2 } else { 0 };
+                            unsafe {
+                                fill_lane_segment(
+                                    ptr.0,
+                                    p,
+                                    segment_length,
+                                    lane_length,
+                                    memory_blocks,
+                                    passes,
+                                    variant,
+                                    pass,
+                                    slice,
+                                    lane,
+                                    data_independent,
+                                    starting_index,
+                                );
+                            }
+                            barrier.wait();
+                        }
                     }
                 });
-            } else {
+            }
+            run_lane_all_passes(0, Some(&barrier));
+        });
+    } else {
+        for pass in 0..passes {
+            for slice in 0..4usize {
+                let data_independent =
+                    variant == Variant::Argon2i || (variant == Variant::Argon2id && pass == 0 && slice < 2);
+                let starting_index = if pass == 0 && slice == 0 { 2 } else { 0 };
                 for lane in 0..p {
                     unsafe {
                         fill_lane_segment(

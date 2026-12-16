@@ -1662,60 +1662,61 @@ pub fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         let hash = if a.get(2).is_undefined() { Hash::Sha256 } else { Hash::parse(a.get(2))? };
         let salt = u32_arg(a.get(3))? as usize;
         let key_mat = s.unwrap::<KeyHandle>(a.get(4)).ok_or_else(|| JsError::Type("expected key material".into()))?;
-        let data = bytes_arg(s, a.get(5))?;
         let context = if a.get(6).is_undefined() { Vec::new() } else { bytes_arg(s, a.get(6))? };
-        let out = match kind.as_str() {
-            "EC" => {
-                let prehash = ecdsa_prehash(&curve, hash, &data);
-                match curve.as_str() {
-                    "P-256" => {
-                        let cached = key_mat.get_or_init(|b| Ok(CachedKey::P256Sign(p256_ops::parse_signing(b)?)))?;
-                        let CachedKey::P256Sign(k) = cached else { return Err(data_error("Invalid EC private key")) };
-                        p256_ops::sign_cached(k, &prehash)?
+        let out = with_bytes_arg(s, a.get(5), |data| -> JsResult<Vec<u8>> {
+            Ok(match kind.as_str() {
+                "EC" => {
+                    let prehash = ecdsa_prehash(&curve, hash, data);
+                    match curve.as_str() {
+                        "P-256" => {
+                            let cached = key_mat.get_or_init(|b| Ok(CachedKey::P256Sign(p256_ops::parse_signing(b)?)))?;
+                            let CachedKey::P256Sign(k) = cached else { return Err(data_error("Invalid EC private key")) };
+                            p256_ops::sign_cached(k, &prehash)?
+                        }
+                        "P-384" => {
+                            let cached = key_mat.get_or_init(|b| Ok(CachedKey::P384Sign(p384_ops::parse_signing(b)?)))?;
+                            let CachedKey::P384Sign(k) = cached else { return Err(data_error("Invalid EC private key")) };
+                            p384_ops::sign_cached(k, &prehash)?
+                        }
+                        "P-521" => {
+                            let cached = key_mat.get_or_init(|b| Ok(CachedKey::P521Sign(p521_ops::parse_signing(b)?)))?;
+                            let CachedKey::P521Sign(k) = cached else { return Err(data_error("Invalid EC private key")) };
+                            p521_ops::sign_cached(k, &prehash)?
+                        }
+                        other => return Err(JsError::dom("NotSupportedError", format!("Unsupported curve '{other}'"))),
                     }
-                    "P-384" => {
-                        let cached = key_mat.get_or_init(|b| Ok(CachedKey::P384Sign(p384_ops::parse_signing(b)?)))?;
-                        let CachedKey::P384Sign(k) = cached else { return Err(data_error("Invalid EC private key")) };
-                        p384_ops::sign_cached(k, &prehash)?
-                    }
-                    "P-521" => {
-                        let cached = key_mat.get_or_init(|b| Ok(CachedKey::P521Sign(p521_ops::parse_signing(b)?)))?;
-                        let CachedKey::P521Sign(k) = cached else { return Err(data_error("Invalid EC private key")) };
-                        p521_ops::sign_cached(k, &prehash)?
-                    }
-                    other => return Err(JsError::dom("NotSupportedError", format!("Unsupported curve '{other}'"))),
                 }
-            }
-            "PKCS1" | "PSS" => {
-                let cached = key_mat.get_or_init(|b| Ok(CachedKey::RsaPrivate(rsa_private(b)?)))?;
-                let CachedKey::RsaPrivate(key) = cached else { return Err(data_error("Invalid RSA private key")) };
-                rsa::sign(&kind, hash, salt, key, &data)?
-            }
-            "ML-DSA" => {
-                let cached = key_mat.get_or_init(|b| Ok(CachedKey::MlDsa(Box::new(mldsa::expand_key(&curve, b)?))))?;
-                let CachedKey::MlDsa(key) = cached else { return Err(data_error("Invalid ML-DSA private key")) };
-                mldsa::sign_expanded(&curve, key, &data, &context)?
-            }
-            "Ed25519" => {
-                use ed25519_dalek::Signer;
-                let cached = key_mat.get_or_init(|b| {
-                    let seed: [u8; 32] = b.try_into().map_err(|_| data_error("Invalid Ed25519 private key"))?;
-                    Ok(CachedKey::Ed25519Sign(ed25519_dalek::SigningKey::from_bytes(&seed)))
-                })?;
-                let CachedKey::Ed25519Sign(key) = cached else {
-                    return Err(data_error("Invalid Ed25519 private key"));
-                };
-                key.sign(&data).to_bytes().to_vec()
-            }
-            "Ed448" => {
-                let cached = key_mat.get_or_init(|b| Ok(CachedKey::Ed448Sign(Box::new(curve448::ed448_expand_signing(b)?))))?;
-                let CachedKey::Ed448Sign(key) = cached else {
-                    return Err(data_error("Invalid Ed448 private key"));
-                };
-                curve448::ed448_sign_cached(key, &data, &context)?
-            }
-            _ => return Err(JsError::dom("NotSupportedError", "Unsupported algorithm")),
-        };
+                "PKCS1" | "PSS" => {
+                    let cached = key_mat.get_or_init(|b| Ok(CachedKey::RsaPrivate(rsa_private(b)?)))?;
+                    let CachedKey::RsaPrivate(key) = cached else { return Err(data_error("Invalid RSA private key")) };
+                    rsa::sign(&kind, hash, salt, key, data)?
+                }
+                "ML-DSA" => {
+                    let cached = key_mat.get_or_init(|b| Ok(CachedKey::MlDsa(Box::new(mldsa::expand_key(&curve, b)?))))?;
+                    let CachedKey::MlDsa(key) = cached else { return Err(data_error("Invalid ML-DSA private key")) };
+                    mldsa::sign_expanded(&curve, key, data, &context)?
+                }
+                "Ed25519" => {
+                    use ed25519_dalek::Signer;
+                    let cached = key_mat.get_or_init(|b| {
+                        let seed: [u8; 32] = b.try_into().map_err(|_| data_error("Invalid Ed25519 private key"))?;
+                        Ok(CachedKey::Ed25519Sign(ed25519_dalek::SigningKey::from_bytes(&seed)))
+                    })?;
+                    let CachedKey::Ed25519Sign(key) = cached else {
+                        return Err(data_error("Invalid Ed25519 private key"));
+                    };
+                    key.sign(data).to_bytes().to_vec()
+                }
+                "Ed448" => {
+                    let cached = key_mat.get_or_init(|b| Ok(CachedKey::Ed448Sign(Box::new(curve448::ed448_expand_signing(b)?))))?;
+                    let CachedKey::Ed448Sign(key) = cached else {
+                        return Err(data_error("Invalid Ed448 private key"));
+                    };
+                    curve448::ed448_sign_cached(key, data, &context)?
+                }
+                _ => return Err(JsError::dom("NotSupportedError", "Unsupported algorithm")),
+            })
+        })??;
         buffer(s, &out)
     });
     native!("verifyAsym", |s, a| {
@@ -1725,67 +1726,68 @@ pub fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         let salt = u32_arg(a.get(3))? as usize;
         let key_mat = s.unwrap::<KeyHandle>(a.get(4)).ok_or_else(|| JsError::Type("expected key material".into()))?;
         let sig = bytes_arg(s, a.get(5))?;
-        let data = bytes_arg(s, a.get(6))?;
         let context = if a.get(7).is_undefined() { Vec::new() } else { bytes_arg(s, a.get(7))? };
-        let ok = match kind.as_str() {
-            "EC" => {
-                let prehash = ecdsa_prehash(&curve, hash, &data);
-                match curve.as_str() {
-                    "P-256" => {
-                        let cached = key_mat.get_or_init(|b| Ok(CachedKey::P256Verify(p256_ops::parse_verifying(b)?)))?;
-                        let CachedKey::P256Verify(k) = cached else { return Err(data_error("Invalid EC public key")) };
-                        p256_ops::verify_cached(k, &prehash, &sig)
+        let ok = with_bytes_arg(s, a.get(6), |data| -> JsResult<bool> {
+            Ok(match kind.as_str() {
+                "EC" => {
+                    let prehash = ecdsa_prehash(&curve, hash, data);
+                    match curve.as_str() {
+                        "P-256" => {
+                            let cached = key_mat.get_or_init(|b| Ok(CachedKey::P256Verify(p256_ops::parse_verifying(b)?)))?;
+                            let CachedKey::P256Verify(k) = cached else { return Err(data_error("Invalid EC public key")) };
+                            p256_ops::verify_cached(k, &prehash, &sig)
+                        }
+                        "P-384" => {
+                            let cached = key_mat.get_or_init(|b| Ok(CachedKey::P384Verify(p384_ops::parse_verifying(b)?)))?;
+                            let CachedKey::P384Verify(k) = cached else { return Err(data_error("Invalid EC public key")) };
+                            p384_ops::verify_cached(k, &prehash, &sig)
+                        }
+                        "P-521" => {
+                            let cached = key_mat.get_or_init(|b| Ok(CachedKey::P521Verify(p521_ops::parse_verifying(b)?)))?;
+                            let CachedKey::P521Verify(k) = cached else { return Err(data_error("Invalid EC public key")) };
+                            p521_ops::verify_cached(k, &prehash, &sig)
+                        }
+                        other => return Err(JsError::dom("NotSupportedError", format!("Unsupported curve '{other}'"))),
                     }
-                    "P-384" => {
-                        let cached = key_mat.get_or_init(|b| Ok(CachedKey::P384Verify(p384_ops::parse_verifying(b)?)))?;
-                        let CachedKey::P384Verify(k) = cached else { return Err(data_error("Invalid EC public key")) };
-                        p384_ops::verify_cached(k, &prehash, &sig)
-                    }
-                    "P-521" => {
-                        let cached = key_mat.get_or_init(|b| Ok(CachedKey::P521Verify(p521_ops::parse_verifying(b)?)))?;
-                        let CachedKey::P521Verify(k) = cached else { return Err(data_error("Invalid EC public key")) };
-                        p521_ops::verify_cached(k, &prehash, &sig)
-                    }
-                    other => return Err(JsError::dom("NotSupportedError", format!("Unsupported curve '{other}'"))),
                 }
-            }
-            "PKCS1" | "PSS" => {
-                let cached = key_mat.get_or_init(|b| Ok(CachedKey::RsaPublic(rsa_public(b)?)))?;
-                let CachedKey::RsaPublic(key) = cached else { return Err(data_error("Invalid RSA public key")) };
-                rsa::verify(&kind, hash, salt, key, &sig, &data)
-            }
-            "Ed25519" => {
-                let cached = key_mat.get_or_init(|b| {
-                    let public: [u8; 32] = b.try_into().map_err(|_| data_error("Invalid Ed25519 public key"))?;
-                    Ok(CachedKey::Ed25519Verify(ed25519_dalek::VerifyingKey::from_bytes(&public).ok()))
-                })?;
-                let CachedKey::Ed25519Verify(key) = cached else {
-                    return Err(data_error("Invalid Ed25519 public key"));
-                };
-                if let (Some(key), Ok(sig)) = (key.as_ref(), ed25519_dalek::Signature::from_slice(&sig)) {
-                    key.verify_strict(&data, &sig).is_ok()
-                } else {
-                    false
+                "PKCS1" | "PSS" => {
+                    let cached = key_mat.get_or_init(|b| Ok(CachedKey::RsaPublic(rsa_public(b)?)))?;
+                    let CachedKey::RsaPublic(key) = cached else { return Err(data_error("Invalid RSA public key")) };
+                    rsa::verify(&kind, hash, salt, key, &sig, data)
                 }
-            }
-            "Ed448" => {
-                let cached =
-                    key_mat.get_or_init(|b| Ok(CachedKey::Ed448Verify(Box::new(curve448::ed448_parse_verifying(b)?))))?;
-                let CachedKey::Ed448Verify(key) = cached else {
-                    return Err(data_error("Invalid Ed448 public key"));
-                };
-                curve448::ed448_verify_cached(key, &sig, &data, &context)?
-            }
-            "ML-DSA" => {
-                let cached =
-                    key_mat.get_or_init(|b| Ok(CachedKey::MlDsaPublic(Box::new(mldsa::expand_public(&curve, b)?))))?;
-                let CachedKey::MlDsaPublic(key) = cached else {
-                    return Err(data_error("Invalid ML-DSA public key"));
-                };
-                mldsa::verify_expanded(&curve, key, &sig, &data, &context)?
-            }
-            _ => return Err(JsError::dom("NotSupportedError", "Unsupported algorithm")),
-        };
+                "Ed25519" => {
+                    let cached = key_mat.get_or_init(|b| {
+                        let public: [u8; 32] = b.try_into().map_err(|_| data_error("Invalid Ed25519 public key"))?;
+                        Ok(CachedKey::Ed25519Verify(ed25519_dalek::VerifyingKey::from_bytes(&public).ok()))
+                    })?;
+                    let CachedKey::Ed25519Verify(key) = cached else {
+                        return Err(data_error("Invalid Ed25519 public key"));
+                    };
+                    if let (Some(key), Ok(sig)) = (key.as_ref(), ed25519_dalek::Signature::from_slice(&sig)) {
+                        key.verify_strict(data, &sig).is_ok()
+                    } else {
+                        false
+                    }
+                }
+                "Ed448" => {
+                    let cached =
+                        key_mat.get_or_init(|b| Ok(CachedKey::Ed448Verify(Box::new(curve448::ed448_parse_verifying(b)?))))?;
+                    let CachedKey::Ed448Verify(key) = cached else {
+                        return Err(data_error("Invalid Ed448 public key"));
+                    };
+                    curve448::ed448_verify_cached(key, &sig, data, &context)?
+                }
+                "ML-DSA" => {
+                    let cached =
+                        key_mat.get_or_init(|b| Ok(CachedKey::MlDsaPublic(Box::new(mldsa::expand_public(&curve, b)?))))?;
+                    let CachedKey::MlDsaPublic(key) = cached else {
+                        return Err(data_error("Invalid ML-DSA public key"));
+                    };
+                    mldsa::verify_expanded(&curve, key, &sig, data, &context)?
+                }
+                _ => return Err(JsError::dom("NotSupportedError", "Unsupported algorithm")),
+            })
+        })??;
         Ok(s.boolean(ok))
     });
     native!("rsaOaep", |s, a| {
