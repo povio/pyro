@@ -75,6 +75,17 @@ impl H264 {
         out.push(Decoded { tag, image, display_p3: None, native_yuv: None });
     }
 
+    fn apply_sps(&mut self, nal: &[u8]) {
+        let info = super::sps::parse(trim_zeros(nal));
+        if let Some(colour) = info.and_then(sps_colour_of) {
+            self.vui_colour = Some(colour);
+        }
+        if self.follow_sps {
+            self.vui_native = info.is_some_and(|i| i.bt709_limited);
+            self.no_reorder = info.is_some_and(|i| i.reorder.map_or(i.profile == 66, |n| n == 0));
+        }
+    }
+
     /// Reads the SPS NAL units of an Annex B access unit (WebCodecs only).
     fn scan_sps(&mut self, unit: &[u8]) {
         let mut at = 0;
@@ -83,14 +94,7 @@ impl H264 {
             let nal = &unit[start..end];
             if nal.first().is_some_and(|b| b & 0x1f == 7) {
                 // Trailing zero bytes belong to the next start code, not the SPS.
-                let info = super::sps::parse(trim_zeros(nal));
-                if let Some(colour) = info.and_then(sps_colour_of) {
-                    self.vui_colour = Some(colour);
-                }
-                if self.follow_sps {
-                    self.vui_native = info.is_some_and(|i| i.bt709_limited);
-                    self.no_reorder = info.is_some_and(|i| i.reorder.map_or(i.profile == 66, |n| n == 0));
-                }
+                self.apply_sps(nal);
             }
             at = end;
         }
@@ -220,7 +224,12 @@ impl Decoder for H264 {
         self.unit.clear();
         let mut idr = false;
         let mut recovery = false;
+        let ps_len = self.parameter_sets.len();
+        let need_sps = self.follow_sps || self.vui_colour.is_none();
         if self.length_size != 0 {
+            if ps_len != 0 {
+                self.unit.extend_from_slice(&self.parameter_sets);
+            }
             // Container samples use length-prefixed NAL units. Packet callers
             // validate framing before this step; Player retains its existing
             // tolerance for a partial final sample.
@@ -229,15 +238,16 @@ impl Decoder for H264 {
                 let len = sample[at..at + self.length_size].iter().fold(0usize, |v, &b| (v << 8) | usize::from(b));
                 at += self.length_size;
                 let Some(nal) = sample.get(at..at + len) else { break };
-                idr |= nal.first().is_some_and(|b| b & 0x1f == 5);
+                let nal_type = nal.first().map_or(0, |b| b & 0x1f);
+                idr |= nal_type == 5;
                 // A recovery point picture starts decoding like an IDR one: it needs the parameter sets.
-                recovery |= nal.first().is_some_and(|b| b & 0x1f == 6) && super::packet::sei_recovery_point(nal);
+                recovery |= nal_type == 6 && super::packet::sei_recovery_point(nal);
+                if need_sps && nal_type == 7 {
+                    self.apply_sps(nal);
+                }
                 self.unit.extend_from_slice(&[0, 0, 0, 1]);
                 self.unit.extend_from_slice(nal);
                 at += len;
-            }
-            if (idr || recovery) && !self.parameter_sets.is_empty() {
-                self.unit.splice(0..0, self.parameter_sets.iter().copied());
             }
         } else if self.packet_mode && (!self.started || self.concealing) {
             (idr, recovery) = annex_b_random_access(sample);
@@ -258,13 +268,16 @@ impl Decoder for H264 {
         }
         let mut dst = [null_mut::<u8>(); 3];
         let mut info = SBufferInfo { uiInBsTimeStamp: tag, ..Default::default() };
-        if self.follow_sps || self.vui_colour.is_none() {
-            // Detach the scratch so `scan_sps` can borrow `self`.
-            let unit = std::mem::take(&mut self.unit);
-            self.scan_sps(if self.length_size == 0 { sample } else { &unit });
-            self.unit = unit;
+        if self.length_size == 0 && need_sps {
+            self.scan_sps(sample);
         }
-        let unit = if self.length_size == 0 { sample } else { &self.unit };
+        let unit = if self.length_size == 0 {
+            sample
+        } else if idr || recovery {
+            &self.unit
+        } else {
+            &self.unit[ps_len..]
+        };
         // SAFETY: the decoder reads `unit` and writes plane pointers and info.
         let state = unsafe {
             self.decoder.raw_api().decode_frame_no_delay(unit.as_ptr(), unit.len() as i32, dst.as_mut_ptr(), &mut info)

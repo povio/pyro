@@ -92,13 +92,18 @@ fn full_iv(iv: &[u8]) -> Option<[u8; 16]> {
 
 /// The counter block incremented by one: an 8-byte IV leaves the low 64 bits
 /// as the counter (ISO/IEC 23001-7 9.2), a 16-byte IV counts over all 128.
+#[inline(always)]
 fn increment(counter: &mut [u8; 16], iv_len: usize) {
-    let low = if iv_len == 8 { 8 } else { 0 };
-    for byte in counter[low..].iter_mut().rev() {
-        *byte = byte.wrapping_add(1);
-        if *byte != 0 {
-            break;
-        }
+    if iv_len == 8 {
+        let low = u64::from_be_bytes([
+            counter[8], counter[9], counter[10], counter[11],
+            counter[12], counter[13], counter[14], counter[15],
+        ])
+        .wrapping_add(1);
+        counter[8..16].copy_from_slice(&low.to_be_bytes());
+    } else {
+        let full = u128::from_be_bytes(*counter).wrapping_add(1);
+        *counter = full.to_be_bytes();
     }
 }
 
@@ -111,16 +116,37 @@ struct Ctr<'a> {
 }
 
 impl Ctr<'_> {
-    fn apply(&mut self, data: &mut [u8]) {
-        for byte in data {
-            if self.used == 16 {
-                self.stream = self.counter;
-                self.cipher.encrypt_block(&mut self.stream);
-                increment(&mut self.counter, self.iv_len);
-                self.used = 0;
+    fn apply(&mut self, mut data: &mut [u8]) {
+        if self.used < 16 {
+            let n = (16 - self.used).min(data.len());
+            for (b, s) in data[..n].iter_mut().zip(&self.stream[self.used..self.used + n]) {
+                *b ^= *s;
             }
-            *byte ^= self.stream[self.used];
-            self.used += 1;
+            self.used += n;
+            data = &mut data[n..];
+        }
+        if data.is_empty() {
+            return;
+        }
+        let mut chunks = data.chunks_exact_mut(16);
+        for chunk in &mut chunks {
+            let mut stream = self.counter;
+            self.cipher.encrypt_block(&mut stream);
+            increment(&mut self.counter, self.iv_len);
+            let c = u128::from_ne_bytes(chunk.try_into().unwrap());
+            let s = u128::from_ne_bytes(stream);
+            chunk.copy_from_slice(&(c ^ s).to_ne_bytes());
+        }
+        let tail = chunks.into_remainder();
+        if !tail.is_empty() {
+            let tail_len = tail.len();
+            self.stream = self.counter;
+            self.cipher.encrypt_block(&mut self.stream);
+            increment(&mut self.counter, self.iv_len);
+            for (b, s) in tail.iter_mut().zip(&self.stream[..tail_len]) {
+                *b ^= *s;
+            }
+            self.used = tail_len;
         }
     }
 
@@ -133,14 +159,11 @@ impl Ctr<'_> {
 
 fn cbc_decrypt(cipher: &dyn BlockCipher, chain: &mut [u8; 16], data: &mut [u8]) {
     for chunk in data.chunks_exact_mut(16) {
-        let mut cipher_block = [0u8; 16];
-        cipher_block.copy_from_slice(chunk);
+        let cipher_block: [u8; 16] = chunk.try_into().unwrap();
         let mut plain = cipher_block;
         cipher.decrypt_block(&mut plain);
-        for (p, c) in plain.iter_mut().zip(chain.iter()) {
-            *p ^= c;
-        }
-        chunk.copy_from_slice(&plain);
+        let x = u128::from_ne_bytes(plain) ^ u128::from_ne_bytes(*chain);
+        chunk.copy_from_slice(&x.to_ne_bytes());
         *chain = cipher_block;
     }
 }
@@ -167,26 +190,21 @@ fn for_each_encrypted_run(range: &mut [u8], crypt: usize, skip: usize, mut f: im
 /// map does not add up to the sample size or its IV has no valid size.
 pub fn decrypt(enc: &SampleEnc, cipher: &dyn BlockCipher, data: &[u8]) -> Option<Vec<u8>> {
     let iv = full_iv(&enc.iv)?;
-    let mut out = data.to_vec();
-    let ranges: Vec<(usize, usize)> = if enc.subsamples.is_empty() {
-        vec![(0, data.len())]
-    } else {
+    if !enc.subsamples.is_empty() {
         let mut at = 0usize;
-        let mut ranges = Vec::with_capacity(enc.subsamples.len());
         for &(clear, protected) in &enc.subsamples {
             let start = at.checked_add(usize::from(clear))?;
             let end = start.checked_add(protected as usize)?;
             if end > data.len() {
                 return None;
             }
-            ranges.push((start, end));
             at = end;
         }
         if at != data.len() {
             return None;
         }
-        ranges
-    };
+    }
+    let mut out = data.to_vec();
     let (crypt, skip) = if enc.scheme.patterned() {
         // A pattern of (0, 0) is "no pattern": every whole block.
         if enc.crypt_blocks == 0 && enc.skip_blocks == 0 {
@@ -200,27 +218,50 @@ pub fn decrypt(enc: &SampleEnc, cipher: &dyn BlockCipher, data: &[u8]) -> Option
     if enc.scheme.ctr() {
         // The keystream runs through the protected bytes of every subsample.
         let mut ctr = Ctr { cipher, counter: iv, iv_len: enc.iv.len(), stream: [0; 16], used: 16 };
-        for (start, end) in ranges {
-            let range = &mut out[start..end];
+        if enc.subsamples.is_empty() {
             if enc.scheme.patterned() {
-                for_each_encrypted_run(range, crypt, skip, |run| {
+                for_each_encrypted_run(&mut out, crypt, skip, |run| {
                     ctr.align();
                     ctr.apply(run);
                 });
             } else {
-                ctr.apply(range);
+                ctr.apply(&mut out);
+            }
+        } else {
+            let mut at = 0usize;
+            for &(clear, protected) in &enc.subsamples {
+                let start = at + usize::from(clear);
+                let end = start + protected as usize;
+                let range = &mut out[start..end];
+                if enc.scheme.patterned() {
+                    for_each_encrypted_run(range, crypt, skip, |run| {
+                        ctr.align();
+                        ctr.apply(run);
+                    });
+                } else {
+                    ctr.apply(range);
+                }
+                at = end;
             }
         }
     } else {
         // cbc1 chains across the protected ranges of the sample; cbcs starts
         // every subsample's protected range from the IV again.
         let mut chain = iv;
-        for (start, end) in ranges {
-            if enc.scheme == Scheme::Cbcs {
-                chain = iv;
+        if enc.subsamples.is_empty() {
+            for_each_encrypted_run(&mut out, crypt, skip, |run| cbc_decrypt(cipher, &mut chain, run));
+        } else {
+            let mut at = 0usize;
+            for &(clear, protected) in &enc.subsamples {
+                if enc.scheme == Scheme::Cbcs {
+                    chain = iv;
+                }
+                let start = at + usize::from(clear);
+                let end = start + protected as usize;
+                let range = &mut out[start..end];
+                for_each_encrypted_run(range, crypt, skip, |run| cbc_decrypt(cipher, &mut chain, run));
+                at = end;
             }
-            let range = &mut out[start..end];
-            for_each_encrypted_run(range, crypt, skip, |run| cbc_decrypt(cipher, &mut chain, run));
         }
     }
     Some(out)

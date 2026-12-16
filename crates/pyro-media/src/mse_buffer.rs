@@ -304,7 +304,9 @@ impl TrackBuffer {
     fn ranges(&self) -> Vec<(f64, f64)> {
         let mut sorted: Vec<_> =
             self.samples.iter().map(|s| (s.sample.pts, s.sample.pts + s.sample.duration)).collect();
-        sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if !sorted.windows(2).all(|w| w[0].0 <= w[1].0) {
+            sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
         // A frame starting within half the track's longest frame after the range's end belongs to
         // that range. Chrome's SourceBufferStream appends a frame to the range it follows within
         // its fudge room (a multiple of the largest interbuffer distance), so the rounding between

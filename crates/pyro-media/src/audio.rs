@@ -214,37 +214,62 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
     const HALF: f64 = 16.0;
     const PHASES: usize = 256;
     let half = (HALF / cutoff).ceil() as isize;
-    // The kernel sampled every 1/PHASES input frames over [-half, half].
-    let span = 2 * half as usize * PHASES + 1;
-    let table: Vec<f64> = (0..=span)
-        .map(|i| {
-            let x = i as f64 / PHASES as f64 - half as f64;
-            cutoff * sinc(cutoff * x) * window(x / half as f64)
-        })
-        .collect();
-    let kernel = |x: f64| {
-        let at = (x + half as f64) * PHASES as f64;
-        let i = at.floor();
-        let (i, f) = (i as usize, at - i);
-        match (table.get(i), table.get(i + 1)) {
-            (Some(a), Some(b)) => a + (b - a) * f,
-            _ => 0.0,
+    let taps = (2 * half) as usize;
+    // Polyphase filter bank: `(PHASES + 1)` phases of `taps` contiguous weights.
+    let mut table = vec![0.0f32; (PHASES + 1) * taps];
+    for p in 0..=PHASES {
+        let frac = p as f64 / PHASES as f64;
+        let row = &mut table[p * taps..(p + 1) * taps];
+        let mut sum = 0.0f64;
+        for (k, w) in row.iter_mut().enumerate() {
+            let x = frac + (half as f64 - 1.0 - k as f64);
+            let val = cutoff * sinc(cutoff * x) * window(x / half as f64);
+            *w = val as f32;
+            sum += val;
         }
-    };
+        if sum.abs() > 1e-12 {
+            let inv = (1.0 / sum) as f32;
+            for w in row.iter_mut() {
+                *w *= inv;
+            }
+        }
+    }
+
     let mut out = Vec::with_capacity(out_len);
+    let len_isize = input.len() as isize;
     for i in 0..out_len {
         let center = i as f64 * ratio;
         let base = center.floor() as isize;
-        let mut acc = 0.0f64;
-        let mut norm = 0.0f64;
-        for j in (base - half + 1)..=(base + half) {
-            let k = kernel(center - j as f64);
-            norm += k;
-            if j >= 0 && (j as usize) < input.len() {
-                acc += f64::from(input[j as usize]) * k;
+        let phase_f = (center - base as f64) * PHASES as f64;
+        let p = (phase_f as usize).min(PHASES - 1);
+        let alpha = (phase_f - p as f64) as f32;
+        let start = base - half + 1;
+        let end = base + half;
+        let w0 = &table[p * taps..(p + 1) * taps];
+        let w1 = &table[(p + 1) * taps..(p + 2) * taps];
+
+        if start >= 0 && end < len_isize {
+            let src = &input[start as usize..start as usize + taps];
+            let mut acc0 = 0.0f32;
+            let mut acc1 = 0.0f32;
+            for ((&s, &a), &b) in src.iter().zip(w0).zip(w1) {
+                acc0 += s * a;
+                acc1 += s * b;
             }
+            out.push(acc0 + (acc1 - acc0) * alpha);
+        } else {
+            let mut acc = 0.0f32;
+            let mut norm = 0.0f32;
+            for (k, (&a, &b)) in w0.iter().zip(w1).enumerate() {
+                let j = start + k as isize;
+                let w = a + (b - a) * alpha;
+                norm += w;
+                if j >= 0 && j < len_isize {
+                    acc += input[j as usize] * w;
+                }
+            }
+            out.push(if norm.abs() > 1e-6 { acc / norm } else { 0.0 });
         }
-        out.push(if norm.abs() > 1e-12 { (acc / norm) as f32 } else { 0.0 });
     }
     out
 }
