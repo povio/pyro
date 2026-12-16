@@ -688,10 +688,14 @@ impl RealmInner {
         self.helper_cache.borrow_mut().insert(name, p);
         Ok(f)
     }
-    fn helper<'s>(&self, scope: &Scope<'s>, name: &str) -> JsResult<Object<'s>> {
+    fn helper<'s>(&self, scope: &Scope<'s>, name: &'static str) -> JsResult<Object<'s>> {
         let h = self.helpers.borrow();
         let h = h.as_ref().ok_or(JsError::ContextDestroyed)?.get(scope);
-        h.as_object().expect("helpers object").get(name)?.as_object().ok_or(JsError::Type("missing helper".into()))
+        h.as_object()
+            .expect("helpers object")
+            .get_atom(name)?
+            .as_object()
+            .ok_or(JsError::Type("missing helper".into()))
     }
 
     /// Entry `id` of interface list `list` (0 prototypes, 1 constructor
@@ -1896,6 +1900,7 @@ impl<'s> Scope<'s> {
         if !self.realm.engine.caps.modules {
             return Err(JsError::Unsupported(&"ES modules (JSScript module SPI)"));
         }
+        let _pool = crate::autorelease::Pool::new();
         self.realm.inline_modules.borrow_mut().insert(url.to_string(), source.to_string());
         // Module top-level code runs with this realm as the entry realm (as
         // classic scripts do), e.g. for postMessage's incumbent window.
@@ -3836,14 +3841,15 @@ fn make_context(realm: &Realm) -> JsResult<()> {
         let scope = realm.scope()?;
         let helpers = scope.eval(HELPERS_JS, Some("lightpanda://internal/helpers.js"), 1)?;
         *realm.inner.helpers.borrow_mut() = Some(Persistent::new(&scope, helpers));
-        let dom_exc = helpers.as_object().expect("helpers").get("DOMException")?;
+        let dom_exc = helpers.as_object().expect("helpers").get_atom("DOMException")?;
         *realm.inner.dom_exception.borrow_mut() = Some(Persistent::new(&scope, dom_exc));
         // Before any native function is made (interface members included).
-        let function = scope.global().get_atom("Function")?.as_object().expect("Function");
+        let global = scope.global();
+        let function = global.get_atom("Function")?.as_object().expect("Function");
         *realm.inner.function_proto.borrow_mut() = Some(Persistent::new(&scope, function.get_atom("prototype")?));
-        install_classes(&scope)?;
-        let object_proto = scope.global().get("Object")?.as_object().expect("Object").get("prototype")?;
+        let object_proto = global.get_atom("Object")?.as_object().expect("Object").get_atom("prototype")?;
         *realm.inner.object_proto.borrow_mut() = Some(Persistent::new(&scope, object_proto));
+        install_classes(&scope, object_proto)?;
         install_console(&scope)?;
         install_rejection_tracking(&scope)?;
         if engine.caps.modules {
@@ -3867,11 +3873,10 @@ fn make_context(realm: &Realm) -> JsResult<()> {
 /// data properties of the global, so descriptors and identities match eager
 /// installation. The global class chain is populated here (its members are
 /// copied onto the global).
-fn install_classes(scope: &Scope<'_>) -> JsResult<()> {
+fn install_classes(scope: &Scope<'_>, object_proto: Value<'_>) -> JsResult<()> {
     let realm = scope.realm;
     let reg = realm.engine.classes.borrow();
     let global = scope.global();
-    let object_proto = global.get("Object")?.as_object().expect("Object").get("prototype")?;
     let install = realm.helper(scope, "installInterfaces")?;
     let populate = make_native_fn(scope, "populate", populate_tramp);
     let keys = MemberKeys::new(Some(realm));
@@ -3936,11 +3941,12 @@ fn install_classes(scope: &Scope<'_>) -> JsResult<()> {
         let legacy_factory = realm.helper(scope, "legacyFactory")?;
         for (id, name, length, call) in factories {
             let native = make_member_fn(scope.ctx, &realm.engine, reg.member, call, None, name, length, &keys)?;
+            let js_name = unsafe { Value::from_raw(scope.ctx, sys::JSValueMakeString(scope.ctx, crate::string::atom_raw(name))) };
             legacy_factory.call(
                 None,
                 &[
                     global.value(),
-                    scope.string(name),
+                    js_name,
                     native.value(),
                     scope.number(length as f64),
                     scope.number(id as f64),
@@ -4067,15 +4073,15 @@ fn install_classes(scope: &Scope<'_>) -> JsResult<()> {
         // and its dispatch takes the lean path for the global's payload.
         if let (Some(install), false) = (sys::spi::get().set_custom_accessor, target.is_null()) {
             for (_, name, slot, has_set) in global_pure.into_iter().filter(|e| !on_instance || e.0 != gid) {
-                let n = JsString::new(name);
+                let n = crate::string::atom_raw(name);
                 let setter = has_set.then(|| crate::accessors::SETTERS[usize::from(slot)]);
                 let getter = Some(crate::accessors::GETTERS[usize::from(slot)]);
                 // SAFETY: the live global behind this realm's proxy; the copy
                 // is configurable.
                 unsafe {
                     let mut exc = ptr::null();
-                    sys::JSObjectDeleteProperty(scope.ctx, target, n.as_raw(), &mut exc);
-                    install(scope.ctx, target, n.as_raw(), getter, setter, sys::kJSPropertyAttributeNone);
+                    sys::JSObjectDeleteProperty(scope.ctx, target, n, &mut exc);
+                    install(scope.ctx, target, n, getter, setter, sys::kJSPropertyAttributeNone);
                 }
             }
         }
@@ -4088,13 +4094,13 @@ fn install_classes(scope: &Scope<'_>) -> JsResult<()> {
         // object as custom values over the copies; the leaf class's own are done below, after.
         if let (Some(install), false) = (sys::spi::get().set_custom_value, target.is_null()) {
             for (_, name, slot) in global_values.iter().filter(|e| e.0 != gid) {
-                let n = JsString::new(name);
+                let n = crate::string::atom_raw(name);
                 let getter = Some(crate::accessors::GETTERS[usize::from(*slot)]);
                 // SAFETY: the live global behind this realm's proxy; the copy is configurable.
                 unsafe {
                     let mut exc = ptr::null();
-                    sys::JSObjectDeleteProperty(scope.ctx, target, n.as_raw(), &mut exc);
-                    install(scope.ctx, target, n.as_raw(), getter, None, sys::kJSPropertyAttributeDontEnum);
+                    sys::JSObjectDeleteProperty(scope.ctx, target, n, &mut exc);
+                    install(scope.ctx, target, n, getter, None, sys::kJSPropertyAttributeDontEnum);
                 }
             }
         }
@@ -4112,35 +4118,36 @@ fn install_classes(scope: &Scope<'_>) -> JsResult<()> {
             // One helper call defines all of them (a window has ~100 `on*` handlers).
             let accessors = realm.helper(scope, "accessors")?;
             let function_proto = scope.function_prototype()?;
-            // (Rooted: the collector may run while the next functions are made.)
-            let (mut names, mut getters, mut setters, mut configs) =
-                (crate::RootedVec::new(), crate::RootedVec::new(), crate::RootedVec::new(), crate::RootedVec::new());
-            for spec in global_accessors {
+            // Keep the four arrays on the stack so JSC's conservative scan
+            // roots every inserted function without per-element JSValueProtect.
+            let (names, getters, setters, configs) =
+                (scope.array(&[])?, scope.array(&[])?, scope.array(&[])?, scope.array(&[])?);
+            for (i, spec) in global_accessors.into_iter().enumerate() {
+                let idx = i as u32;
                 let getter = make_member_fn(scope.ctx, &realm.engine, member_class, spec.get, None, spec.name, 0, &keys)?;
                 if let Some(proto) = function_proto {
-                    getter.set_prototype(proto);
+                    unsafe { sys::JSObjectSetPrototype(scope.ctx, getter.raw, proto.raw) };
                 }
                 let setter = if let Some(call) = spec.set {
                     let setter = make_member_fn(scope.ctx, &realm.engine, member_class, call, None, spec.name, 1, &keys)?;
-                    if let Some(proto) = function_proto { setter.set_prototype(proto); }
+                    if let Some(proto) = function_proto {
+                        unsafe { sys::JSObjectSetPrototype(scope.ctx, setter.raw, proto.raw) };
+                    }
                     setter.value()
                 } else {
                     scope.undefined()
                 };
-                names.push(scope, scope.string(spec.name));
-                getters.push(scope, getter.value());
-                setters.push(scope, setter);
-                configs.push(scope, scope.boolean(spec.configurable));
+                let js_name = unsafe {
+                    Value::from_raw(scope.ctx, sys::JSValueMakeString(scope.ctx, crate::string::atom_raw(spec.name)))
+                };
+                names.set_index(idx, js_name)?;
+                getters.set_index(idx, getter.value())?;
+                setters.set_index(idx, setter)?;
+                configs.set_index(idx, scope.boolean(spec.configurable))?;
             }
             accessors.call(
                 None,
-                &[
-                    global.value(),
-                    rooted_array(scope, &names)?.value(),
-                    rooted_array(scope, &getters)?.value(),
-                    rooted_array(scope, &setters)?.value(),
-                    rooted_array(scope, &configs)?.value(),
-                ],
+                &[global.value(), names.value(), getters.value(), setters.value(), configs.value()],
             )?;
         }
     }
@@ -4300,7 +4307,7 @@ fn materialize(scope: &Scope<'_>, id: ClassId) -> JsResult<()> {
 /// population after disposal consults (`populate_disposed`).
 fn mirror_populated(scope: &Scope<'_>, id: ClassId) -> JsResult<()> {
     let helpers = scope.realm.helpers.borrow().as_ref().ok_or(JsError::ContextDestroyed)?.get(scope);
-    let flags = helpers.as_object().expect("helpers").get("populated")?.as_object().expect("populated array");
+    let flags = helpers.as_object().expect("helpers").get_atom("populated")?.as_object().expect("populated array");
     flags.set_index(id, scope.boolean(true))
 }
 
@@ -4324,7 +4331,10 @@ fn copy_global_members(scope: &Scope<'_>, id: ClassId) -> JsResult<()> {
     if !global_own_only {
         let names_array = scope.array(&[])?;
         for (i, n) in names.iter().enumerate() {
-            names_array.set_index(i as u32, scope.string(n))?;
+            let js_name = unsafe {
+                Value::from_raw(scope.ctx, sys::JSValueMakeString(scope.ctx, crate::string::atom_raw(n)))
+            };
+            names_array.set_index(i as u32, js_name)?;
         }
         let proto = realm.interface_object(scope, 0, id)?;
         realm.helper(scope, "copyMembers")?.call(None, &[scope.global().value(), proto, names_array.value()])?;
@@ -4368,7 +4378,7 @@ fn make_member_fn(
     class: sys::JSClassRef,
     call: class::MemberCall,
     pure: Option<class::MethodHFn>,
-    name: &str,
+    name: &'static str,
     length: u32,
     keys: &MemberKeys,
 ) -> JsResult<Object<'static>> {
@@ -4391,8 +4401,8 @@ fn make_member_fn(
             }
             None => engine.member_payloads.borrow_mut().push(payload),
         }
-        let n = JsString::new(name);
-        let f = unsafe { make(ctx, n.as_raw(), length, Some(class::member_call_data), data) };
+        let n = crate::string::atom_raw(name);
+        let f = unsafe { make(ctx, n, length, Some(class::member_call_data), data) };
         if f.is_null() {
             return Err(JsError::Type("cannot create function".into()));
         }
@@ -4408,8 +4418,7 @@ fn make_member_fn(
         let len = sys::JSValueMakeNumber(ctx, length as f64);
         sys::JSObjectSetProperty(ctx, f.raw, keys.length.as_raw(), len, attrs, &mut exc);
         check(ctx, exc)?;
-        let v = JsString::new(name);
-        let nm = sys::JSValueMakeString(ctx, v.as_raw());
+        let nm = sys::JSValueMakeString(ctx, crate::string::atom_raw(name));
         sys::JSObjectSetProperty(ctx, f.raw, keys.name.as_raw(), nm, attrs, &mut exc);
         check(ctx, exc)?;
     }
@@ -4427,7 +4436,7 @@ struct MemberKeys<'a> {
 
 impl<'a> MemberKeys<'a> {
     fn new(realm: Option<&'a Rc<RealmInner>>) -> MemberKeys<'a> {
-        MemberKeys { length: JsString::new("length"), name: JsString::new("name"), realm }
+        MemberKeys { length: crate::atom("length"), name: crate::atom("name"), realm }
     }
 }
 
@@ -4478,10 +4487,10 @@ fn install_members_raw(
     };
     // SAFETY (all raw constructors below): ctx is the live callback/scope context.
     let num = |n: f64| unsafe { Value::from_raw(ctx, sys::JSValueMakeNumber(ctx, n)) };
-    let string = |t: &str| unsafe { Value::from_raw(ctx, sys::JSValueMakeString(ctx, JsString::new(t).as_raw())) };
+    let string = |t: &'static str| unsafe { Value::from_raw(ctx, sys::JSValueMakeString(ctx, crate::string::atom_raw(t))) };
     let undefined = unsafe { Value::from_raw(ctx, sys::JSValueMakeUndefined(ctx)) };
-    let helper = |name: &str| -> JsResult<Object<'_>> {
-        helpers.get(name)?.as_object().ok_or_else(|| JsError::Type("missing helper".into()))
+    let helper = |name: &'static str| -> JsResult<Object<'_>> {
+        helpers.get_atom(name)?.as_object().ok_or_else(|| JsError::Type("missing helper".into()))
     };
     // A live realm's own Function.prototype; a disposed one's global's.
     let cached = realm.and_then(|r| r.function_proto.borrow().as_ref().map(Persistent::as_raw));
@@ -4490,19 +4499,19 @@ fn install_members_raw(
         Some(p) => Some(unsafe { Value::from_raw(ctx, p) }),
         None => unsafe {
             let global = Object::from_raw(ctx, sys::JSContextGetGlobalObject(ctx));
-            global.get("Function")?.as_object().map(|f| f.get("prototype")).transpose()?
+            global.get_atom("Function")?.as_object().map(|f| f.get_atom("prototype")).transpose()?
         },
     };
     let member_class = engine.classes.borrow().member;
     let keys = MemberKeys::new(realm);
-    let native_pure = |name: &str, length: u32, call: class::MemberCall, pure: Option<class::MethodHFn>| -> JsResult<Object<'_>> {
+    let native_pure = |name: &'static str, length: u32, call: class::MemberCall, pure: Option<class::MethodHFn>| -> JsResult<Object<'_>> {
         let f = make_member_fn(ctx, engine, member_class, call, pure, name, length, &keys)?;
         if let Some(p) = function_proto {
-            f.set_prototype(p);
+            unsafe { sys::JSObjectSetPrototype(ctx, f.raw, p.raw) };
         }
         Ok(f)
     };
-    let native = |name: &str, length: u32, call: class::MemberCall| native_pure(name, length, call, None);
+    let native = |name: &'static str, length: u32, call: class::MemberCall| native_pure(name, length, call, None);
     let members = helper("members")?;
     // Where custom accessors go: for the global's own members, the object
     // behind its proxy.

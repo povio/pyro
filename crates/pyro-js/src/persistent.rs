@@ -248,7 +248,17 @@ impl RootedVec {
     }
 
     /// Raw values for a call; every element stays protected by `self`.
-    pub(crate) fn raw(&self) -> Vec<sys::JSValueRef> {
-        self.items.iter().map(|p| p.as_raw()).collect()
+    /// Uses an inline stack buffer for up to 8 arguments.
+    pub(crate) fn with_raw<R>(&self, f: impl FnOnce(&[sys::JSValueRef]) -> R) -> R {
+        if self.items.len() <= 8 {
+            let mut inline = [ptr::null(); 8];
+            for (slot, p) in inline.iter_mut().zip(&self.items) {
+                *slot = p.as_raw();
+            }
+            f(&inline[..self.items.len()])
+        } else {
+            let raw: Vec<sys::JSValueRef> = self.items.iter().map(|p| p.as_raw()).collect();
+            f(&raw)
+        }
     }
 }

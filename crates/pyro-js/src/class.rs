@@ -2159,6 +2159,11 @@ unsafe fn this_data<'a, C: JsClass>(
             let realm = unsafe { &(*h).realm_ref };
             return Ok((d, (!crate::realm::is_scope_realm(realm, scope)).then_some(realm)));
         }
+        // A wrapper instance of another class (not this realm's global) is
+        // neither a WindowProxy nor a foreign global, so fail immediately.
+        if !this.is_null() && h != scope.global_payload() && unsafe { (*h).kind == Kind::Instance } {
+            return Err(JsError::Type("Illegal invocation".into()));
+        }
     }
     // A WindowProxy of an accessible (same-origin) popup stands for its Window: the Window's
     // attribute getters and methods run on it (`Object.getOwnPropertyDescriptor(self,
@@ -2762,8 +2767,16 @@ unsafe fn ctor_invoke(
     let ctx = scope.ctx;
     let new_target = a.get(0).as_object().ok_or_else(|| JsError::Type("Illegal constructor".into()))?;
     let list = a.get(1).as_object().ok_or_else(|| JsError::Type("Illegal constructor".into()))?;
-    let len = list.get("length")?.to_number()? as usize;
+    let len = list.get_atom("length")?.to_number()? as usize;
     // Arguments stay reachable through `list` (a live argument array).
+    if len <= 8 {
+        let mut inline = [ptr::null(); 8];
+        for (i, slot) in inline[..len].iter_mut().enumerate() {
+            *slot = list.get_index(i as u32)?.raw;
+        }
+        let args = Args { ctx, raw: &inline[..len] };
+        return f(scope, new_target, args).map(|o| o.raw as sys::JSValueRef);
+    }
     let mut raw = Vec::with_capacity(len);
     for i in 0..len {
         raw.push(list.get_index(i as u32)?.raw);
@@ -2789,7 +2802,27 @@ where
 {
     let data = unsafe { hook_data::<C>(scope, h) }?;
     let f = unsafe { conjure::<F>() };
-    Ok(f(scope, data, &String::from_utf16_lossy(name))?.map(|v| v.raw))
+    const STACK: usize = 128;
+    if name.len() <= STACK {
+        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); STACK];
+        let mut all_ascii = true;
+        for (i, &u) in name.iter().enumerate() {
+            if u >= 0x80 {
+                all_ascii = false;
+                break;
+            }
+            buf[i].write(u as u8);
+        }
+        if all_ascii {
+            // SAFETY: `buf[..name.len()]` was initialized with ASCII bytes (< 0x80).
+            let s = unsafe {
+                std::str::from_utf8_unchecked(std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), name.len()))
+            };
+            return Ok(f(scope, data, s)?.map(|v| v.raw));
+        }
+    }
+    let owned = crate::string::utf16_to_string(name);
+    Ok(f(scope, data, &owned)?.map(|v| v.raw))
 }
 
 unsafe fn named_utf16_erased<C, F>(scope: &Scope<'_>, h: *mut Header, name: &[u16]) -> JsResult<Option<sys::JSValueRef>>
@@ -3284,21 +3317,32 @@ unsafe extern "C" fn set_by_index_hook(
     unsafe {
         guard_in(ctx, wrapper_realm(object), exc, false, |scope| {
             let Some(hc) = hook_ctx(scope, object) else { return Ok(false) };
+            let mut buf = [0u16; 10];
+            let mut n = index;
+            let mut pos = buf.len();
+            loop {
+                pos -= 1;
+                buf[pos] = u16::from(b'0' + (n % 10) as u8);
+                n /= 10;
+                if n == 0 {
+                    break;
+                }
+            }
+            let name = &buf[pos..];
             let Some(f) = hc.named_set else {
                 // A legacy platform object refuses the write the way a
                 // read-only property does (see `set_property_hook`): the
                 // ordinary put that follows stops at the placeholder.
                 if hc.legacy && hc.indexed.is_some() {
-                    let name = JsString::new(&index.to_string());
-                    if !has_ordinary_property(scope, object, name.as_raw()) {
-                        leave_placeholder(scope, object, name.as_raw());
+                    let js_name = JsString::from_utf16(name);
+                    if !has_ordinary_property(scope, object, js_name.as_raw()) {
+                        leave_placeholder(scope, object, js_name.as_raw());
                         return Ok(false);
                     }
                 }
                 return Ok(true);
             };
-            let name: Vec<u16> = index.to_string().encode_utf16().collect();
-            let set = |scope: &Scope<'_>| f(scope, hc.header, &name, value);
+            let set = |scope: &Scope<'_>| f(scope, hc.header, name, value);
             if let Some(realm) = hc.foreign_realm(scope) {
                 return in_receiver_realm(realm, set);
             }
@@ -3325,6 +3369,14 @@ pub(crate) unsafe extern "C" fn member_call_data(
                 return v;
             }
         }
+        // Read `this`'s header once for same-realm fast invoke, avoiding a second
+        // `JSObjectGetPrivate(this)` inside `method_invoke` / `setter_invoke` / `getter_invoke`.
+        let this_h = if !this.is_null() {
+            let h = sys::JSObjectGetPrivate(this) as *mut Header;
+            if !h.is_null() && (*h).tag == PayloadTag::Wrapper { h } else { ptr::null_mut() }
+        } else {
+            ptr::null_mut()
+        };
         // The function's own realm is the one JSC calls it in. Upgraded here,
         // with no reference into the cell kept: the call may dispose the realm,
         // which clears it.
@@ -3338,6 +3390,13 @@ pub(crate) unsafe extern "C" fn member_call_data(
                 return Err(JsError::Type("Illegal invocation".into()));
             }
             let call = (*payload).call;
+            if !this_h.is_null() && crate::realm::is_scope_realm(&(*this_h).realm_ref, scope) {
+                if let Some(invoke_h) = call.invoke_h {
+                    if let Some(res) = invoke_h(scope, this_h, this, Args::from_raw(ctx, argc, argv), call.f) {
+                        return res;
+                    }
+                }
+            }
             (call.invoke)(scope, this, Args::from_raw(ctx, argc, argv), call.f)
         })
     }

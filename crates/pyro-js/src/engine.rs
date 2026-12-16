@@ -807,6 +807,7 @@ pub(crate) struct CallbackTls {
     pub entry: Cell<sys::JSContextRef>,
     /// Entries are being logged ([`record_entries`]): a JS Self-Profiling `Profiler` runs on this thread.
     recording: Cell<bool>,
+    entered_last: Cell<usize>,
     creation_turn_observed: Cell<bool>,
     creation_turn: Cell<u64>,
 }
@@ -818,6 +819,7 @@ thread_local! {
         const { CallbackTls {
             depth: Cell::new(0), terminating: Cell::new(false), entry: Cell::new(std::ptr::null()),
             recording: Cell::new(false),
+            entered_last: Cell::new(0),
             creation_turn_observed: Cell::new(false), creation_turn: Cell::new(1),
         } };
     /// Asked at each watchdog poll while JavaScript runs on this thread;
@@ -832,8 +834,10 @@ pub(crate) struct EntryGuard(sys::JSContextRef);
 impl EntryGuard {
     #[inline]
     pub(crate) fn enter(ctx: sys::JSContextRef) -> Self {
-        note_entered(ctx);
         let tls = callback_tls();
+        if tls.entered_last.get() != ctx as usize {
+            note_entered(ctx, tls);
+        }
         let outer = tls.entry.replace(ctx);
         if tls.recording.get() {
             log_entry(ctx);
@@ -911,26 +915,22 @@ pub fn recording_entries() -> bool {
 thread_local! {
     /// The contexts native code entered (a Rust-to-JavaScript call) since [`reset_entered`], by
     /// address: which documents' script ran in a task (long task and long animation frame
-    /// attribution). Bounded; `ENTERED_LAST` skips the list for repeated entries of one context.
+    /// attribution). Bounded.
     static ENTERED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
-    static ENTERED_LAST: Cell<usize> = const { Cell::new(0) };
 }
 
 /// The most contexts remembered between two [`reset_entered`] calls (more than a page set has).
 const ENTERED_MAX: usize = 64;
 
-#[inline]
-fn note_entered(ctx: sys::JSContextRef) {
+#[cold]
+#[inline(never)]
+fn note_entered(ctx: sys::JSContextRef, tls: &CallbackTls) {
     let ctx = ctx as usize;
-    let _ = ENTERED_LAST.try_with(|last| {
-        if last.get() != ctx {
-            last.set(ctx);
-            let _ = ENTERED.try_with(|list| {
-                let mut list = list.borrow_mut();
-                if list.len() < ENTERED_MAX && !list.contains(&ctx) {
-                    list.push(ctx);
-                }
-            });
+    tls.entered_last.set(ctx);
+    let _ = ENTERED.try_with(|list| {
+        let mut list = list.borrow_mut();
+        if list.len() < ENTERED_MAX && !list.contains(&ctx) {
+            list.push(ctx);
         }
     });
 }
@@ -939,7 +939,7 @@ fn note_entered(ctx: sys::JSContextRef) {
 /// at the boundaries of the units of work it attributes script to (event-loop tasks).
 pub fn reset_entered() {
     let _ = SETTLES.try_with(|list| list.borrow_mut().clear());
-    let _ = ENTERED_LAST.try_with(|last| last.set(0));
+    callback_tls().entered_last.set(0);
     let _ = ENTERED.try_with(|list| list.borrow_mut().clear());
 }
 
