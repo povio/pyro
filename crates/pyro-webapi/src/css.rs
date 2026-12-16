@@ -224,6 +224,9 @@ pub struct StyleData {
     source: StyleSource,
     // Owned by a live CSSOM wrapper, never by ordinary DOM elements.
     edits: RefCell<Option<Box<DeclarationEdits>>>,
+    /// Cached `(source_text, quirks, parsed_block)` for fast repeated
+    /// `getPropertyValue` / `getPropertyPriority` reads without re-parsing.
+    read_cache: RefCell<Option<(String, bool, DeclarationBlock)>>,
 }
 
 struct DeclarationEdits {
@@ -273,7 +276,7 @@ impl DeclarationEdits {
             }
             None => None,
         };
-        if self.slots.len() == 4 { self.slots.remove(0); }
+        if self.slots.len() == 16 { self.slots.remove(0); }
         self.slots.push((name.to_owned(), canonical, semantic));
         Some(self.slots.len() - 1)
     }
@@ -357,7 +360,7 @@ enum StyleSource {
 }
 
 impl StyleData {
-    fn new(source: StyleSource) -> Self { Self { source, edits: RefCell::default() } }
+    fn new(source: StyleSource) -> Self { Self { source, edits: RefCell::default(), read_cache: RefCell::default() } }
     pub(crate) fn new_computed(computed: crate::layout_api::ComputedData) -> Self {
         Self::new(StyleSource::Computed(computed))
     }
@@ -694,35 +697,122 @@ impl StyleData {
             block
         })
     }
+    fn with_read_source<R>(&self, f: impl FnOnce(&str, Option<&TypedStyleValues>) -> R) -> R {
+        match &self.source {
+            StyleSource::Inline(el) => {
+                crate::csp::resolve_inline_styles(&el.page);
+                let dom = el.page.dom.borrow();
+                if dom.style_attribute_blocked(el.id) {
+                    return f("", None);
+                }
+                let Ok(e) = dom.element(el.id) else { return f("", None) };
+                let text = e.semantic_inline_style()
+                    .or_else(|| e.attr_local(&markup5ever::local_name!("style")))
+                    .unwrap_or("");
+                f(text, e.typed_style_values())
+            }
+            StyleSource::Rule { owner, .. } if owner.access().is_err() => f("", None),
+            StyleSource::Rule { node, .. } => match &node.kind {
+                RuleKind::Style { block, .. } | RuleKind::Declarations(block) => {
+                    let b = block.borrow();
+                    let tv = node.typed_values.borrow();
+                    f(&b, tv.as_ref())
+                }
+                RuleKind::FunctionDeclarations(block)
+                | RuleKind::PrivateDeclarations(block)
+                | RuleKind::Private { block, .. } => f(&block.borrow(), None),
+                RuleKind::Other { text, .. } => {
+                    let text = text.borrow();
+                    let Some((_, body)) = split_block(&text) else { return f("", None) };
+                    if is_page(node) {
+                        f(&page_parts(body).0, None)
+                    } else {
+                        f(body.trim(), None)
+                    }
+                }
+                _ => f("", None),
+            },
+            StyleSource::Computed(_) => f("", None),
+        }
+    }
+
+    fn with_cached_block<R>(&self, text: &str, f: impl FnOnce(&DeclarationBlock) -> R) -> Option<R> {
+        if text.bytes().any(|b| matches!(b, b'(' | b'"' | b'\'' | b'\\')) {
+            return None;
+        }
+        let quirks = self.quirks();
+        {
+            let cache = self.read_cache.borrow();
+            if let Some((cached_text, cached_quirks, block)) = &*cache {
+                if *cached_quirks == quirks && cached_text == text {
+                    return Some(f(block));
+                }
+            }
+        }
+        let block = DeclarationBlock::parse_with_quirks(text, quirks);
+        let res = f(&block);
+        *self.read_cache.borrow_mut() = Some((text.to_owned(), quirks, block));
+        Some(res)
+    }
+
     /// `getPropertyValue(name)`. Only the declarations that can change the
     /// answer are parsed.
     fn get(&self, name: &str) -> String {
-        let (text, _, typed) = self.text_and_backing();
-        if self.is_function_descriptors() { return FunctionDescriptorBlock::parse(&text).get(name); }
-        if self.is_private_block() { return PrivateBlock::parse(&text).get(name); }
-        if let Some((_, value)) = typed.as_ref().and_then(|v| v.iter().find(|(n, _)| n == name)) {
-            return value.clone();
+        if self.is_function_descriptors() {
+            return FunctionDescriptorBlock::parse(&self.text()).get(name);
         }
-        if let Some(rule) = self.declaration_rule() { return DeclarationBlock::parse_in_rule(&text, rule).value(name); }
-        if let Some(block) = self.font_block(&text) { return block.get(name); }
-        if text.is_empty() {
-            return String::new();
+        if self.is_private_block() {
+            return PrivateBlock::parse(&self.text()).get(name);
         }
-        if unparsed(name) {
-            return parse_declarations(&text).into_iter().find(|d| d.name == name).map(|d| d.value).unwrap_or_default();
-        }
-        Self::relevant(&text, name).map(|text| DeclarationBlock::parse_with_quirks(&text, self.quirks()).value(name)).unwrap_or_default()
+        let decl_rule = self.declaration_rule();
+        let is_font = self.is_font_face();
+        let quirks = self.quirks();
+        self.with_read_source(|text, typed| {
+            if let Some((_, value)) = typed.and_then(|v| v.iter().find(|(n, _)| n == name)) {
+                return value.clone();
+            }
+            if text.is_empty() {
+                return String::new();
+            }
+            if let Some(rule) = decl_rule {
+                return DeclarationBlock::parse_in_rule(text, rule).value(name);
+            }
+            if is_font {
+                if let Some(block) = self.font_block(text) {
+                    return block.get(name);
+                }
+            }
+            if unparsed(name) {
+                return parse_declarations(text).into_iter().find(|d| d.name == name).map(|d| d.value).unwrap_or_default();
+            }
+            if let Some(val) = self.with_cached_block(text, |b| b.value(name)) {
+                return val;
+            }
+            Self::relevant(text, name).map(|t| DeclarationBlock::parse_with_quirks(&t, quirks).value(name)).unwrap_or_default()
+        })
     }
     /// `getPropertyPriority(name) == "important"`.
     fn important(&self, name: &str) -> bool {
-        if self.is_function_descriptors() || self.is_private_block() { return false; }
-        let text = self.text();
-        if let Some(rule) = self.declaration_rule() { return DeclarationBlock::parse_in_rule(&text, rule).important(name); }
-        if self.is_font_face() { return false; }
-        if unparsed(name) {
-            return parse_declarations(&text).iter().any(|d| d.name == name && d.important);
+        if self.is_function_descriptors() || self.is_private_block() || self.is_font_face() {
+            return false;
         }
-        Self::relevant(&text, name).is_some_and(|text| DeclarationBlock::parse_with_quirks(&text, self.quirks()).important(name))
+        let decl_rule = self.declaration_rule();
+        let quirks = self.quirks();
+        self.with_read_source(|text, _| {
+            if text.is_empty() {
+                return false;
+            }
+            if let Some(rule) = decl_rule {
+                return DeclarationBlock::parse_in_rule(text, rule).important(name);
+            }
+            if unparsed(name) {
+                return parse_declarations(text).iter().any(|d| d.name == name && d.important);
+            }
+            if let Some(imp) = self.with_cached_block(text, |b| b.important(name)) {
+                return imp;
+            }
+            Self::relevant(text, name).is_some_and(|t| DeclarationBlock::parse_with_quirks(&t, quirks).important(name))
+        })
     }
     /// The declarations of `text` as written, but those of no property.
     fn written(text: &str) -> Vec<Declaration> {

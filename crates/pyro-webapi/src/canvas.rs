@@ -3414,7 +3414,7 @@ fn draw_image<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResult<Value
         return Err(JsError::Type(format!("Failed to execute 'drawImage' on 'CanvasRenderingContext2D': Valid arities are: [3, 5, 9], but {n} arguments provided.").into()));
     }
     let Some(source) = image_source(s, &c.page, a.get(0), what, false, Some(c.target), true, c.space, false)? else { return Ok(s.undefined()) };
-    let v = finite_args_from(&a, 1, if n >= 9 { 8 } else { n - 1 })?;
+    let v = finite_args_from_8(&a, 1, if n >= 9 { 8 } else { n - 1 })?;
     let Some(v) = v else { return Ok(s.undefined()) };
     // HTML: the source is converted to the canvas's color space.
     let space = c.pixel_space(source.space);
@@ -3571,7 +3571,7 @@ fn draw_element_image<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResu
         return Err(JsError::dom("InvalidStateError", "Failed to execute 'drawElementImage': The ElementImage is closed."));
     }
     // WebIDL: the numbers are converted (their valueOf run) before the method's steps can throw.
-    let v = finite_args_from(&a, 1, if n >= 9 { 8 } else { n - 1 })?;
+    let v = finite_args_from_8(&a, 1, if n >= 9 { 8 } else { n - 1 })?;
     let mut paint_scale = 1.0;
     let image = match (snapshot, element, canvas) {
         (Some(mut image), _, _) => {
@@ -3710,12 +3710,28 @@ fn draw_element_image<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResu
     module_helper(s, c, "matrix", &args)
 }
 
-fn finite_args_from(a: &Args<'_>, from: usize, n: usize) -> JsResult<Option<Vec<f64>>> {
-    let mut v = Vec::with_capacity(n);
-    for i in from..from + n {
-        v.push(a.get(i).to_number()?);
+struct Args8 {
+    buf: [f64; 8],
+    len: usize,
+}
+
+impl std::ops::Deref for Args8 {
+    type Target = [f64];
+    fn deref(&self) -> &[f64] {
+        &self.buf[..self.len]
     }
-    Ok(v.iter().all(|x| x.is_finite()).then_some(v))
+}
+
+fn finite_args_from_8(a: &Args<'_>, from: usize, n: usize) -> JsResult<Option<Args8>> {
+    debug_assert!(n <= 8);
+    let mut buf = [0.0f64; 8];
+    let mut all_finite = true;
+    for i in 0..n {
+        let x = a.get(from + i).to_number()?;
+        buf[i] = x;
+        all_finite &= x.is_finite();
+    }
+    Ok(all_finite.then_some(Args8 { buf, len: n }))
 }
 
 /// `getImageData(sx, sy, sw, sh, settings)`.
@@ -3733,7 +3749,14 @@ fn get_image_data<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResult<V
     let space = space_member(a.get(4), c.space)?;
     // ImageDataSettings.pixelFormat (validated by canvas2d.js): float data
     // is made from the 8-bit pixels.
-    let format = module_helper(s, c, "pixelFormatOf", &[a.get(4)])?;
+    let settings = a.get(4);
+    let (format, is_float16) = if settings.is_undefined() || settings.is_null() {
+        (s.string("rgba-unorm8"), false)
+    } else {
+        let f = module_helper(s, c, "pixelFormatOf", &[settings])?;
+        let is_fp = c.float16 && f.to_string().is_ok_and(|s| s == "rgba-float16");
+        (f, is_fp)
+    };
     if !c.clean.get() {
         return Err(security_error());
     }
@@ -3749,7 +3772,7 @@ fn get_image_data<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResult<V
         return Err(JsError::Range("Out of memory at ImageData creation.".into()));
     }
     c.sync_size();
-    if c.float16 && format.to_string().is_ok_and(|f| f == "rgba-float16") {
+    if is_float16 {
         if let Some(ref fp) = *c.float_pixels.borrow() {
             let (cw, ch) = {
                 let s = c.surface.borrow();
@@ -3844,14 +3867,24 @@ fn put_image_data<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResult<V
 
 // ---- The context ----------------------------------------------------------
 
-fn finite_args(a: &Args<'_>, n: usize) -> JsResult<Option<Vec<f64>>> {
-    finite_args_from(a, 0, n)
+fn finite_args<const N: usize>(a: &Args<'_>) -> JsResult<Option<[f64; N]>> {
+    let mut v = [0.0f64; N];
+    let mut all_finite = true;
+    for (i, slot) in v.iter_mut().enumerate() {
+        let x = a.get(i).to_number()?;
+        *slot = x;
+        all_finite &= x.is_finite();
+    }
+    Ok(all_finite.then_some(v))
 }
 
 /// Web IDL `double` arguments: non-finite values throw.
-fn doubles(a: &Args<'_>, n: usize, what: &str) -> JsResult<Vec<f64>> {
-    a.require(n, what)?;
-    let v = (0..n).map(|i| a.get(i).to_number()).collect::<JsResult<Vec<_>>>()?;
+fn doubles<const N: usize>(a: &Args<'_>, what: &str) -> JsResult<[f64; N]> {
+    a.require(N, what)?;
+    let mut v = [0.0f64; N];
+    for (i, slot) in v.iter_mut().enumerate() {
+        *slot = a.get(i).to_number()?;
+    }
     if v.iter().any(|x| !x.is_finite()) {
         return Err(JsError::Type(format!("Failed to execute '{what}': The provided double value is non-finite.").into()));
     }
@@ -4500,8 +4533,8 @@ impl ContextData {
         });
         def.method("setTransform", 0, |s, c, a| {
             let m = if a.len() >= 6 {
-                let Some(v) = finite_args(&a, 6)? else { return Ok(s.undefined()) };
-                [v[0], v[1], v[2], v[3], v[4], v[5]]
+                let Some(v) = finite_args::<6>(&a)? else { return Ok(s.undefined()) };
+                v
             } else {
                 let array = module_helper(s, c, "matrix2D", &[a.get(0)])?;
                 let array = array.as_object().ok_or(JsError::ContextDestroyed)?;
@@ -4523,15 +4556,15 @@ impl ContextData {
         });
         def.method("transform", 6, |s, c, a| {
             a.require(6, "CanvasRenderingContext2D.transform")?;
-            if let Some(v) = finite_args(&a, 6)? {
+            if let Some(v) = finite_args::<6>(&a)? {
                 let mut state = c.state.borrow_mut();
-                state.transform *= Affine::new([v[0], v[1], v[2], v[3], v[4], v[5]]);
+                state.transform *= Affine::new(v);
             }
             Ok(s.undefined())
         });
         def.method("translate", 2, |s, c, a| {
             a.require(2, "CanvasRenderingContext2D.translate")?;
-            if let Some(v) = finite_args(&a, 2)? {
+            if let Some(v) = finite_args::<2>(&a)? {
                 let mut state = c.state.borrow_mut();
                 state.transform *= Affine::translate((v[0], v[1]));
             }
@@ -4539,7 +4572,7 @@ impl ContextData {
         });
         def.method("rotate", 1, |s, c, a| {
             a.require(1, "CanvasRenderingContext2D.rotate")?;
-            if let Some(v) = finite_args(&a, 1)? {
+            if let Some(v) = finite_args::<1>(&a)? {
                 let mut state = c.state.borrow_mut();
                 state.transform *= Affine::rotate(v[0]);
             }
@@ -4547,7 +4580,7 @@ impl ContextData {
         });
         def.method("scale", 2, |s, c, a| {
             a.require(2, "CanvasRenderingContext2D.scale")?;
-            if let Some(v) = finite_args(&a, 2)? {
+            if let Some(v) = finite_args::<2>(&a)? {
                 let mut state = c.state.borrow_mut();
                 state.transform *= Affine::scale_non_uniform(v[0], v[1]);
             }
@@ -4567,7 +4600,7 @@ impl ContextData {
             ($name:literal, $n:literal, |$b:ident, $v:ident| $body:expr) => {
                 def.method($name, $n, |s, c, a| {
                     a.require($n, concat!("CanvasRenderingContext2D.", $name))?;
-                    if let Some($v) = finite_args(&a, $n)? {
+                    if let Some($v) = finite_args::<$n>(&a)? {
                         let t = c.state.borrow().transform;
                         let mut path = c.path.borrow_mut();
                         let mut $b = Builder { path: &mut path, t };
@@ -4584,7 +4617,7 @@ impl ContextData {
         path_method!("rect", 4, |b, v| b.rect(v[0], v[1], v[2], v[3]));
         def.method("arcTo", 5, |s, c, a| {
             a.require(5, "CanvasRenderingContext2D.arcTo")?;
-            let Some(v) = finite_args(&a, 5)? else { return Ok(s.undefined()) };
+            let Some(v) = finite_args::<5>(&a)? else { return Ok(s.undefined()) };
             if v[4] < 0.0 {
                 return Err(JsError::dom("IndexSizeError", format!("The radius provided ({}) is negative.", v[4])));
             }
@@ -4594,7 +4627,7 @@ impl ContextData {
         });
         def.method("arc", 5, |s, c, a| {
             a.require(5, "CanvasRenderingContext2D.arc")?;
-            let Some(v) = finite_args(&a, 5)? else { return Ok(s.undefined()) };
+            let Some(v) = finite_args::<5>(&a)? else { return Ok(s.undefined()) };
             if v[2] < 0.0 {
                 return Err(JsError::dom("IndexSizeError", format!("The radius provided ({}) is negative.", v[2])));
             }
@@ -4605,7 +4638,7 @@ impl ContextData {
         });
         def.method("ellipse", 7, |s, c, a| {
             a.require(7, "CanvasRenderingContext2D.ellipse")?;
-            let Some(v) = finite_args(&a, 7)? else { return Ok(s.undefined()) };
+            let Some(v) = finite_args::<7>(&a)? else { return Ok(s.undefined()) };
             if v[2] < 0.0 || v[3] < 0.0 {
                 let which = if v[2] < 0.0 { "major" } else { "minor" };
                 let r = if v[2] < 0.0 { v[2] } else { v[3] };
@@ -4623,7 +4656,7 @@ impl ContextData {
             a.require(4, "CanvasRenderingContext2D.roundRect")?;
             let radii = if a.get(4).is_undefined() { s.number(0.0) } else { a.get(4) };
             let radii = module_helper(s, c, "roundRectRadii", &[radii])?;
-            let (Some(v), Some(radii)) = (finite_args(&a, 4)?, radii.as_object()) else { return Ok(s.undefined()) };
+            let (Some(v), Some(radii)) = (finite_args::<4>(&a)?, radii.as_object()) else { return Ok(s.undefined()) };
             let mut r = [0.0; 8];
             for (i, slot) in r.iter_mut().enumerate() {
                 *slot = radii.get_index(i as u32)?.to_number()?;
@@ -4659,7 +4692,7 @@ impl ContextData {
         });
         def.method("fillRect", 4, |s, c, a| {
             a.require(4, "CanvasRenderingContext2D.fillRect")?;
-            let Some(v) = finite_args(&a, 4)? else { return Ok(s.undefined()) };
+            let Some(v) = finite_args::<4>(&a)? else { return Ok(s.undefined()) };
             if v[2] == 0.0 || v[3] == 0.0 {
                 return Ok(s.undefined());
             }
@@ -4717,7 +4750,7 @@ impl ContextData {
         });
         def.method("strokeRect", 4, |s, c, a| {
             a.require(4, "CanvasRenderingContext2D.strokeRect")?;
-            let Some(v) = finite_args(&a, 4)? else { return Ok(s.undefined()) };
+            let Some(v) = finite_args::<4>(&a)? else { return Ok(s.undefined()) };
             let t = c.state.borrow().transform;
             let mut path = Path::default();
             let mut b = Builder { path: &mut path, t };
@@ -4739,7 +4772,7 @@ impl ContextData {
         });
         def.method("clearRect", 4, |s, c, a| {
             a.require(4, "CanvasRenderingContext2D.clearRect")?;
-            if let Some(v) = finite_args(&a, 4)? {
+            if let Some(v) = finite_args::<4>(&a)? {
                 c.sync_size();
                 let state = c.state.borrow();
                 let rect = Rect::new(v[0], v[1], v[0] + v[2], v[1] + v[3]);
@@ -4782,11 +4815,11 @@ impl ContextData {
 
         // Styles.
         def.method("createLinearGradient", 4, |s, c, a| {
-            let v = doubles(&a, 4, "CanvasRenderingContext2D.createLinearGradient")?;
+            let v = doubles::<4>(&a, "CanvasRenderingContext2D.createLinearGradient")?;
             gradient(s, c, "linear", &v)
         });
         def.method("createRadialGradient", 6, |s, c, a| {
-            let v = doubles(&a, 6, "CanvasRenderingContext2D.createRadialGradient")?;
+            let v = doubles::<6>(&a, "CanvasRenderingContext2D.createRadialGradient")?;
             if v[2] < 0.0 || v[5] < 0.0 {
                 let r = if v[2] < 0.0 { v[2] } else { v[5] };
                 return Err(JsError::dom("IndexSizeError", format!("The radius provided ({r}) is negative.")));
@@ -4794,7 +4827,7 @@ impl ContextData {
             gradient(s, c, "radial", &v)
         });
         def.method("createConicGradient", 3, |s, c, a| {
-            let v = doubles(&a, 3, "CanvasRenderingContext2D.createConicGradient")?;
+            let v = doubles::<3>(&a, "CanvasRenderingContext2D.createConicGradient")?;
             gradient(s, c, "conic", &v)
         });
         def.method("createPattern", 2, |s, c, a| {

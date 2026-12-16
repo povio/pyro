@@ -1944,6 +1944,10 @@ pub struct ComputedData {
     el: crate::collections::NodeHold,
     /// The `pseudoElt` argument, parsed.
     pseudo: pyro_dom::stylo::PseudoArg,
+    /// Cached `(style_stamp, has_display, custom_names)` so iterating
+    /// `getComputedStyle(el)` does not re-query `display` and custom property
+    /// names on every index.
+    list_cache: std::cell::RefCell<Option<((u64, u64, u32, u32), bool, Option<Rc<Vec<String>>>)>>,
 }
 
 impl ComputedData {
@@ -2207,14 +2211,30 @@ impl JsClass for ComputedStyle {
 
 pub(crate) fn computed_length(c: &ComputedData) -> usize {
     let names = computed_names(c);
-    if names.is_empty() { 0 } else { names.len() + computed_custom_names(c).len() }
+    if names.is_empty() { 0 } else { names.len() + computed_custom_names_cached(c).len() }
 }
 
-/// The property names a computed style lists.
-fn computed_custom_names(c: &ComputedData) -> Vec<String> {
-    let Some(page) = c.rendered_document() else { return Vec::new() };
+/// The property names a computed style lists (cached per style stamp).
+fn computed_custom_names_cached(c: &ComputedData) -> Rc<Vec<String>> {
+    let Some(page) = c.rendered_document() else { return Rc::new(Vec::new()) };
     let dom = page.dom.borrow();
-    let names = page.layout().style().computed_custom_names(&dom, c.el.id, &c.pseudo);
+    let layout = page.layout();
+    let stamp = layout.style().observation_stamp(&dom);
+    {
+        let cache = c.list_cache.borrow();
+        if let Some((cached_stamp, has_display, Some(names))) = &*cache {
+            if *cached_stamp == stamp {
+                return if *has_display { names.clone() } else { Rc::new(Vec::new()) };
+            }
+        }
+    }
+    let has_display = !layout.computed_style_value(&dom, c.el.id, "display").is_empty();
+    let names = Rc::new(if has_display {
+        layout.style().computed_custom_names(&dom, c.el.id, &c.pseudo)
+    } else {
+        Vec::new()
+    });
+    *c.list_cache.borrow_mut() = Some((stamp, has_display, Some(names.clone())));
     names
 }
 
@@ -2222,7 +2242,7 @@ pub(crate) fn computed_item<'s>(scope: &Scope<'s>, computed: &ComputedData, inde
     let names = computed_names(computed);
     if let Some(name) = names.get(index) { return Some(scope.string(name)); }
     if names.is_empty() { return None; }
-    computed_custom_names(computed).get(index - names.len()).map(|name| scope.string(name))
+    computed_custom_names_cached(computed).get(index - names.len()).map(|name| scope.string(name))
 }
 
 fn computed_names(c: &ComputedData) -> &'static [&'static str] {
@@ -2231,7 +2251,19 @@ fn computed_names(c: &ComputedData) -> &'static [&'static str] {
     }
     let Some(page) = c.rendered_document() else { return &[] };
     let dom = page.dom.borrow();
-    if page.layout().computed_style_value(&dom, c.el.id, "display").is_empty() {
+    let layout = page.layout();
+    let stamp = layout.style().observation_stamp(&dom);
+    {
+        let cache = c.list_cache.borrow();
+        if let Some((cached_stamp, has_display, _)) = &*cache {
+            if *cached_stamp == stamp {
+                return if *has_display { listed_longhands() } else { &[] };
+            }
+        }
+    }
+    let has_display = !layout.computed_style_value(&dom, c.el.id, "display").is_empty();
+    *c.list_cache.borrow_mut() = Some((stamp, has_display, None));
+    if !has_display {
         return &[];
     }
     listed_longhands()
@@ -2250,7 +2282,11 @@ pub fn get_computed_style<'s>(
         pyro_dom::stylo::parse_pseudo_arg(&dom_string(pseudo_elt)?)
     };
     let obj = s.wrap::<ComputedStyle>(
-        crate::css::StyleData::new_computed(ComputedData { el: crate::collections::NodeHold::new(page, el)?, pseudo }),
+        crate::css::StyleData::new_computed(ComputedData {
+            el: crate::collections::NodeHold::new(page, el)?,
+            pseudo,
+            list_cache: std::cell::RefCell::new(None),
+        }),
         None,
     )?;
     let proto = s.class_prototype::<crate::css::CssStyleProperties>()?;

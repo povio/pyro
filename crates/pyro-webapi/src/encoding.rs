@@ -4,6 +4,7 @@
 //! obtained from JSC is used immediately, before any call that could run JS
 //! or allocate on the JS heap (which might move or detach the buffer).
 
+use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -32,7 +33,7 @@ pub(crate) fn encode_with_ncr(enc: &'static encoding_rs::Encoding, input: &str, 
             encoding_rs::EncoderResult::InputEmpty => return out,
             encoding_rs::EncoderResult::OutputFull => {}
             encoding_rs::EncoderResult::Unmappable(c) => {
-                out.extend_from_slice(format!("{prefix}{}{suffix}", c as u32).as_bytes());
+                let _ = write!(out, "{prefix}{}{suffix}", c as u32);
             }
         }
     }
@@ -124,7 +125,8 @@ pub(crate) fn install(s: &Scope<'_>, helpers: Value<'_>) -> JsResult<()> {
 
 pub(crate) fn encoding_helper<'s>(s: &Scope<'s>, name: &'static str) -> JsResult<pyro_js::Object<'s>> {
     let page = crate::target::page_of(s)?;
-    let helpers = page.encoding_helpers.borrow().get(&s.realm_id()).cloned()
+    let map = page.encoding_helpers.borrow();
+    let helpers = map.get(&s.realm_id())
         .ok_or_else(|| JsError::Type("Encoding bindings are not installed".into()))?;
     Ok(helpers.get(s).as_object().expect("encoding helpers").get_atom(name)?.as_object().expect("encoding function"))
 }
@@ -323,6 +325,9 @@ impl JsClass for TextDecoder {
 
 /// `btoa(data)`: Latin-1 string -> base64.
 pub fn btoa(input: &str) -> JsResult<String> {
+    if input.is_ascii() {
+        return Ok(base64::engine::general_purpose::STANDARD.encode(input.as_bytes()));
+    }
     let mut bytes = Vec::with_capacity(input.len());
     for c in input.chars() {
         let cp = c as u32;
@@ -339,14 +344,19 @@ pub fn btoa(input: &str) -> JsResult<String> {
 
 /// `atob(data)`: forgiving-base64 decode -> Latin-1 string.
 pub fn atob(input: &str) -> JsResult<String> {
-    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    let mut cleaned = cleaned;
+    let owned_cleaned;
+    let mut cleaned: &[u8] = if input.as_bytes().iter().any(u8::is_ascii_whitespace) {
+        owned_cleaned = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect::<Vec<u8>>();
+        &owned_cleaned
+    } else {
+        input.as_bytes()
+    };
     // At most two `=` of padding, and only to a multiple of four.
     if cleaned.len().is_multiple_of(4) {
         if cleaned.ends_with(b"==") {
-            cleaned.truncate(cleaned.len() - 2);
+            cleaned = &cleaned[..cleaned.len() - 2];
         } else if cleaned.ends_with(b"=") {
-            cleaned.pop();
+            cleaned = &cleaned[..cleaned.len() - 1];
         }
     }
     if cleaned.len() % 4 == 1 || cleaned.iter().any(|b| !(b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')) {
@@ -360,8 +370,12 @@ pub fn atob(input: &str) -> JsResult<String> {
             .with_decode_padding_mode(base64::engine::DecodePaddingMode::RequireNone),
     );
     let bytes = engine
-        .decode(&cleaned)
+        .decode(cleaned)
         .map_err(|_| JsError::dom("InvalidCharacterError", "The string to be decoded is not correctly encoded."))?;
+    if bytes.is_ascii() {
+        // SAFETY: ASCII bytes are valid UTF-8.
+        return Ok(unsafe { String::from_utf8_unchecked(bytes) });
+    }
     Ok(bytes.into_iter().map(|b| b as char).collect())
 }
 

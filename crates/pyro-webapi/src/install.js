@@ -1446,7 +1446,9 @@
     });
   };
 
+  const childUnscopables = unscopable(child);
   return {
+    defineProperty,
     intrinsics,
     datasetProxy,
     highlightPrimitives,
@@ -1483,7 +1485,7 @@
     ],
     wasmStreaming,
     // Element's own [Unscopable] `slot` (DOM) joins ChildNode's and ParentNode's.
-    unscopables: [unscopable([...child, ...parent, 'slot']), unscopable(child), unscopable(child), unscopable([...parent, 'fullscreen']), unscopable(parent)],
+    unscopables: [unscopable([...child, ...parent, 'slot']), childUnscopables, childUnscopables, unscopable([...parent, 'fullscreen']), unscopable(parent)],
     // An enumerable, configurable getter on the global (pyro-browser's
     // `window[0]`.. frame indices).
     accessor: (global, key, get) => defineProperty(global, key, { get, enumerable: true, configurable: true }),

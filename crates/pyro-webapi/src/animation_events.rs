@@ -206,6 +206,9 @@ pub(crate) struct State {
     /// The style stamp at which `layout_flush` already synced layout and
     /// verified there were no active animations/transitions.
     idle_layout_stamp: Cell<Option<Stamp>>,
+    /// Cached `is_document_object` nodes (`dom.version_raw()`, owners) so
+    /// repeated `layout_flush` calls skip walking the full DOM.
+    object_owners_cache: RefCell<Option<(u64, Vec<NodeId>)>>,
     queued: Cell<bool>,
     pending_script: RefCell<Vec<u64>>,
     pending_script_cancels: RefCell<Vec<Planned>>,
@@ -1753,17 +1756,26 @@ fn finish_overlay_exits(page: &Rc<PageDom>) {
 pub(crate) fn layout_flush(page: &Rc<PageDom>, el: NodeId) {
     // Embedded `<object>` / `<embed>` documents contribute their SVG intrinsic size to the
     // parent box; refresh their frame documents even when only the child DOM mutated.
+    let state = &page.animation_events;
     if let (Ok(dom), Some(hooks)) = (page.dom.try_borrow(), page.hooks()) {
         if dom.object_or_embed_seen() {
-            let owners: Vec<NodeId> = dom
-                .document_element(page.document())
-                .ok()
-                .flatten()
-                .and_then(|root| dom.descendants(root).ok())
-                .into_iter()
-                .flatten()
-                .filter(|&node| dom.is_document_object(node))
-                .collect();
+            let version = dom.version_raw();
+            let mut cache = state.object_owners_cache.borrow_mut();
+            let needs_scan = cache.as_ref().is_none_or(|(v, _)| *v != version);
+            if needs_scan {
+                let owners: Vec<NodeId> = dom
+                    .document_element(page.document())
+                    .ok()
+                    .flatten()
+                    .and_then(|root| dom.descendants(root).ok())
+                    .into_iter()
+                    .flatten()
+                    .filter(|&node| dom.is_document_object(node))
+                    .collect();
+                *cache = Some((version, owners));
+            }
+            let owners = cache.as_ref().map(|(_, o)| o.clone()).unwrap_or_default();
+            drop(cache);
             drop(dom);
             if !owners.is_empty() {
                 hooks.refresh_frame_documents(&owners);
@@ -1773,7 +1785,6 @@ pub(crate) fn layout_flush(page: &Rc<PageDom>, el: NodeId) {
     // Fast path: repeated layout reads (`getBoundingClientRect`, `offset*`,
     // `client*`) within the same unchanged DOM/style stamp when no animations
     // or transitions are tracked and layout is already synced.
-    let state = &page.animation_events;
     if let (Ok(dom), Some(layout)) = (page.dom.try_borrow(), page.try_layout()) {
         let stamp = layout.style().observation_stamp(&dom);
         if state.idle_layout_stamp.get() == Some(stamp)
