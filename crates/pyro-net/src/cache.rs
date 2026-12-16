@@ -39,7 +39,8 @@
 //! - responses carrying `Set-Cookie`;
 //! - persistence across processes.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 
 use bytes::Bytes;
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
@@ -100,26 +101,36 @@ impl Directives {
                 }
                 any = true;
                 let (name, arg) = match part.split_once('=') {
-                    Some((n, a)) => (n.trim().to_ascii_lowercase(), Some(a.trim().trim_matches('"'))),
-                    None => (part.to_ascii_lowercase(), None),
+                    Some((n, a)) => (n.trim(), Some(a.trim().trim_matches('"'))),
+                    None => (part, None),
                 };
                 let seconds = || arg.and_then(|a| a.parse::<u64>().ok());
-                match name.as_str() {
-                    "no-store" => d.no_store = true,
+                if name.eq_ignore_ascii_case("no-store") {
+                    d.no_store = true;
+                } else if name.eq_ignore_ascii_case("no-cache") {
                     // Field-qualified no-cache is treated as unqualified: conservative.
-                    "no-cache" => d.no_cache = true,
-                    "max-age" => d.max_age = Some(if d.max_age.is_some() { None } else { seconds() }),
-                    "s-maxage" if !request => d.s_maxage = Some(if d.s_maxage.is_some() { None } else { seconds() }),
-                    "public" if !request => d.public = true,
-                    "stale-while-revalidate" if !request => d.stale_while_revalidate = seconds(),
-                    "private" if !request => d.private = true,
-                    "must-revalidate" if !request => d.must_revalidate = true,
-                    "min-fresh" if request => d.min_fresh = seconds(),
+                    d.no_cache = true;
+                } else if name.eq_ignore_ascii_case("max-age") {
+                    d.max_age = Some(if d.max_age.is_some() { None } else { seconds() });
+                } else if !request && name.eq_ignore_ascii_case("s-maxage") {
+                    d.s_maxage = Some(if d.s_maxage.is_some() { None } else { seconds() });
+                } else if !request && name.eq_ignore_ascii_case("public") {
+                    d.public = true;
+                } else if !request && name.eq_ignore_ascii_case("stale-while-revalidate") {
+                    d.stale_while_revalidate = seconds();
+                } else if !request && name.eq_ignore_ascii_case("private") {
+                    d.private = true;
+                } else if !request && name.eq_ignore_ascii_case("must-revalidate") {
+                    d.must_revalidate = true;
+                } else if request && name.eq_ignore_ascii_case("min-fresh") {
+                    d.min_fresh = seconds();
+                } else if request && name.eq_ignore_ascii_case("max-stale") {
                     // A bare `max-stale` takes any staleness; an invalid argument takes none.
-                    "max-stale" if request => d.max_stale = Some(if arg.is_none() { None } else { Some(seconds().unwrap_or(0)) }),
-                    "immutable" if !request => d.immutable = true,
-                    "only-if-cached" if request => d.only_if_cached = true,
-                    _ => {}
+                    d.max_stale = Some(if arg.is_none() { None } else { Some(seconds().unwrap_or(0)) });
+                } else if !request && name.eq_ignore_ascii_case("immutable") {
+                    d.immutable = true;
+                } else if request && name.eq_ignore_ascii_case("only-if-cached") {
+                    d.only_if_cached = true;
                 }
             }
         }
@@ -433,6 +444,8 @@ pub(crate) struct HttpCache {
     max_entry_bytes: usize,
     tick: u64,
     next_id: u64,
+    lru: BinaryHeap<Reverse<(u64, u64)>>,
+    id_to_key: HashMap<u64, String>,
 }
 
 impl HttpCache {
@@ -447,6 +460,8 @@ impl HttpCache {
             max_entry_bytes: max_entry_bytes.min(max_bytes),
             tick: 0,
             next_id: 0,
+            lru: BinaryHeap::new(),
+            id_to_key: HashMap::new(),
         }
     }
 
@@ -467,6 +482,8 @@ impl HttpCache {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.nvs_index.clear();
+        self.lru.clear();
+        self.id_to_key.clear();
         self.bytes = 0;
     }
 
@@ -544,22 +561,27 @@ impl HttpCache {
         // this URL equivalent to its own. The latter is served only while fresh: a revalidation
         // would have to name the entry by its stored URL (`update_from_304`).
         let exact = key(url);
-        let via_nvs = if self.entries.get(exact).is_some_and(|v| v.iter().any(|e| e.serves(partition, request, credentialed))) {
-            None
-        } else {
-            self.nvs_match(partition, url, request, credentialed)
-        };
-        // Under another URL's key only an entry whose own variance makes the URLs equivalent answers.
-        let by_nvs = via_nvs.is_some();
-        let Some(entry) = self.entries.get_mut(via_nvs.as_deref().unwrap_or(exact)).and_then(|v| {
-            v.iter_mut().find(|e| {
-                e.serves(partition, request, credentialed)
-                    && (!by_nvs || e.nvs.as_ref().is_some_and(|(nvs, stored)| nvs.equivalent(stored, url)))
-            })
-        }) else {
-            return Lookup::Miss;
+        let mut by_nvs = false;
+        let entry = match self.entries.get_mut(exact).and_then(|v| v.iter_mut().find(|e| e.serves(partition, request, credentialed))) {
+            Some(entry) => entry,
+            None => {
+                let Some(nvs_key) = self.nvs_match(partition, url, request, credentialed) else {
+                    return Lookup::Miss;
+                };
+                by_nvs = true;
+                let Some(entry) = self.entries.get_mut(&nvs_key).and_then(|v| {
+                    v.iter_mut().find(|e| {
+                        e.serves(partition, request, credentialed)
+                            && e.nvs.as_ref().is_some_and(|(nvs, stored)| nvs.equivalent(stored, url))
+                    })
+                }) else {
+                    return Lookup::Miss;
+                };
+                entry
+            }
         };
         entry.used = tick;
+        let entry_id = entry.id;
         let age = entry.current_age(now);
         let lifetime = entry.freshness_lifetime(self.shared);
         let outcome = {
@@ -628,6 +650,7 @@ impl HttpCache {
         if by_nvs && !matches!(outcome, Lookup::Hit(_)) {
             return Lookup::Miss;
         }
+        self.lru.push(Reverse((tick, entry_id)));
         outcome
     }
 
@@ -836,7 +859,9 @@ impl HttpCache {
                     && (entry.partial.is_none() || e.partial == entry.partial)
             })
         {
-            self.bytes -= variants.remove(i).size;
+            let removed = variants.remove(i);
+            self.bytes -= removed.size;
+            self.id_to_key.remove(&removed.id);
         }
         // The variants one partition keeps are capped, not the ones the URL has in all: another
         // site's inserts must not evict this one's (a side channel, and a way to flush them).
@@ -848,11 +873,15 @@ impl HttpCache {
                 .min_by_key(|(_, e)| e.used)
                 .map(|(i, _)| i)
                 .unwrap();
-            self.bytes -= variants.remove(lru).size;
+            let removed = variants.remove(lru);
+            self.bytes -= removed.size;
+            self.id_to_key.remove(&removed.id);
         }
         self.bytes += entry.size;
         let indexed = entry.nvs.is_some();
         variants.push(entry);
+        self.id_to_key.insert(id, k.to_owned());
+        self.lru.push(Reverse((used, id)));
         if indexed {
             self.index_nvs(url, k);
         }
@@ -902,11 +931,14 @@ impl HttpCache {
         entry.response_time = response_time;
         self.tick += 1;
         entry.used = self.tick;
+        let updated_id = entry.id;
+        let updated_used = entry.used;
         let old = entry.size;
         entry.size = entry.body.len() + header_bytes(&entry.headers) + k.len() + ENTRY_OVERHEAD;
         let age = entry.current_age(response_time);
         let cached = entry.cached(age);
         self.bytes = self.bytes - old + entry.size;
+        self.lru.push(Reverse((updated_used, updated_id)));
         self.evict();
         Some(cached)
     }
@@ -947,20 +979,32 @@ impl HttpCache {
 
     fn evict(&mut self) {
         while self.bytes > self.max_bytes {
-            let Some((k, i)) = self
-                .entries
-                .iter()
-                .flat_map(|(k, v)| v.iter().enumerate().map(move |(i, e)| (e.used, k, i)))
-                .min_by_key(|(used, _, _)| *used)
-                .map(|(_, k, i)| (k.clone(), i))
-            else {
-                break;
+            let Some(Reverse((used, id))) = self.lru.pop() else { break };
+            let Some(k) = self.id_to_key.get(&id).cloned() else { continue };
+            let Some(variants) = self.entries.get_mut(&k) else {
+                self.id_to_key.remove(&id);
+                continue;
             };
-            let variants = self.entries.get_mut(&k).unwrap();
+            let Some(i) = variants.iter().position(|e| e.id == id) else {
+                self.id_to_key.remove(&id);
+                continue;
+            };
+            if variants[i].used != used {
+                continue;
+            }
             self.bytes -= variants.remove(i).size;
+            self.id_to_key.remove(&id);
             if variants.is_empty() {
                 self.entries.remove(&k);
                 self.forget_key(&k);
+            }
+        }
+        if self.lru.len() > self.id_to_key.len().saturating_mul(4).max(1024) {
+            self.lru.clear();
+            for variants in self.entries.values() {
+                for e in variants {
+                    self.lru.push(Reverse((e.used, e.id)));
+                }
             }
         }
     }
@@ -1104,7 +1148,7 @@ fn vary_names(headers: &HeaderMap) -> Option<Vec<HeaderName>> {
             if name.eq_ignore_ascii_case("accept-encoding") || name.eq_ignore_ascii_case("available-dictionary") {
                 continue;
             }
-            if let Ok(n) = HeaderName::from_bytes(name.to_ascii_lowercase().as_bytes()) {
+            if let Ok(n) = HeaderName::from_bytes(name.as_bytes()) {
                 if !out.contains(&n) {
                     out.push(n);
                 }

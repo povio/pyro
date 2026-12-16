@@ -7,6 +7,8 @@
 //! (including private suffixes), pinned through the psl dependency lockfile.
 
 use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -121,6 +123,7 @@ pub enum CookieChange {
 #[derive(Default)]
 pub struct CookieJar {
     by_domain: FxHashMap<String, Vec<Cookie>>,
+    creation_heap: BinaryHeap<Reverse<(u64, String)>>,
     count: usize,
     seq: u64,
     observer_sequence: u64,
@@ -810,6 +813,9 @@ impl CookieJar {
             return true;
         }
         let change = (!self.observers.is_empty() && !c.http_only).then(|| CookieChange::Changed(c.clone()));
+        if previous.is_none() {
+            self.creation_heap.push(Reverse((c.creation, c.domain.clone())));
+        }
         list.push(c);
         self.count += 1;
         if list.len() > MAX_PER_DOMAIN {
@@ -829,20 +835,24 @@ impl CookieJar {
     }
 
     fn evict_oldest(&mut self) {
-        let victim = self
-            .by_domain
-            .iter()
-            .flat_map(|(d, l)| l.iter().map(move |c| (c.creation, d.clone())))
-            .min_by_key(|(c, _)| *c);
-        if let Some((creation, d)) = victim {
-            let list = self.by_domain.get_mut(&d).expect("victim in jar");
-            let index = list.iter().position(|c| c.creation == creation).expect("victim in domain");
+        while let Some(Reverse((creation, d))) = self.creation_heap.pop() {
+            let Some(list) = self.by_domain.get_mut(&d) else { continue };
+            let Some(index) = list.iter().position(|c| c.creation == creation) else { continue };
             let evicted = list.remove(index);
             if list.is_empty() {
                 self.by_domain.remove(&d);
             }
             self.count -= 1;
             self.notify(CookieChange::Deleted(evicted));
+            break;
+        }
+        if self.creation_heap.len() > self.count.saturating_mul(4).max(1024) {
+            self.creation_heap.clear();
+            for (d, list) in &self.by_domain {
+                for c in list {
+                    self.creation_heap.push(Reverse((c.creation, d.clone())));
+                }
+            }
         }
     }
 
@@ -879,46 +889,66 @@ impl CookieJar {
         let Some(host) = host_str(url) else { return Vec::new() };
         let secure_ok = is_trustworthy(url);
         let path = url.path();
-        // Purge expired cookies in the candidate domains first.
-        let mut domains: Vec<&str> = vec![&host];
-        if !is_ip(&host) {
+        // Purge expired cookies in the candidate domains first without allocating unless needed.
+        let ip = is_ip(&host);
+        let has_observers = !self.observers.is_empty();
+        let mut expired: Vec<Cookie> = Vec::new();
+        let mut purge_domain = |d: &str| {
+            if let Some(l) = self.by_domain.get_mut(d) {
+                if l.iter().any(|c| c.expires.is_some_and(|e| e <= now)) {
+                    let before = l.len();
+                    l.retain(|c| {
+                        let live = c.expires.is_none_or(|e| e > now);
+                        if !live && has_observers && !c.http_only {
+                            expired.push(c.clone());
+                        }
+                        live
+                    });
+                    self.count -= before - l.len();
+                    if l.is_empty() {
+                        self.by_domain.remove(d);
+                    }
+                }
+            }
+        };
+        purge_domain(&host);
+        if !ip {
             let mut rest: &str = &host;
             while let Some(i) = rest.find('.') {
                 rest = &rest[i + 1..];
-                domains.push(rest);
-            }
-        }
-        let mut expired = Vec::new();
-        for d in &domains {
-            if let Some(l) = self.by_domain.get_mut(*d) {
-                let before = l.len();
-                l.retain(|c| {
-                    let live = c.expires.is_none_or(|e| e > now);
-                    if !live && !self.observers.is_empty() && !c.http_only {
-                        expired.push(c.clone());
-                    }
-                    live
-                });
-                self.count -= before - l.len();
-                if l.is_empty() {
-                    self.by_domain.remove(*d);
-                }
+                purge_domain(rest);
             }
         }
         for c in expired {
             self.notify(CookieChange::Deleted(c));
         }
-        let mut out: Vec<&Cookie> = domains
-            .iter()
-            .filter_map(|d| self.by_domain.get(*d))
-            .flat_map(|l| l.iter())
-            .filter(|c| c.in_partition(partition, ancestor) && domain_match(&host, c))
-            .filter(|c| path_match(path, &c.path))
-            .filter(|c| !c.secure || secure_ok)
-            .filter(|c| !(c.http_only && access == Access::Script))
-            .filter(|c| c.same_site_allows(site))
-            .collect();
-        out.sort_by(|a, b| b.path.len().cmp(&a.path.len()).then(a.creation.cmp(&b.creation)));
+        let mut out: Vec<&Cookie> = Vec::new();
+        let mut collect_domain = |d: &str| {
+            if let Some(l) = self.by_domain.get(d) {
+                for c in l {
+                    if c.in_partition(partition, ancestor)
+                        && domain_match(&host, c)
+                        && path_match(path, &c.path)
+                        && (!c.secure || secure_ok)
+                        && !(c.http_only && access == Access::Script)
+                        && c.same_site_allows(site)
+                    {
+                        out.push(c);
+                    }
+                }
+            }
+        };
+        collect_domain(&host);
+        if !ip {
+            let mut rest: &str = &host;
+            while let Some(i) = rest.find('.') {
+                rest = &rest[i + 1..];
+                collect_domain(rest);
+            }
+        }
+        if out.len() > 1 {
+            out.sort_by(|a, b| b.path.len().cmp(&a.path.len()).then(a.creation.cmp(&b.creation)));
+        }
         out
     }
 

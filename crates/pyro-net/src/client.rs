@@ -511,6 +511,11 @@ impl Shared {
     fn emit(&self, ev: NetEvent) {
         self.observers.emit(ev);
     }
+    fn emit_with(&self, f: impl FnOnce() -> NetEvent) {
+        if self.observers.observed() {
+            self.observers.emit(f());
+        }
+    }
     fn observed(&self) -> bool {
         self.observers.observed()
     }
@@ -529,23 +534,28 @@ impl Shared {
         }
         // Opaque Response Blocking of a response held whole (an interceptor's, a static file's).
         let body = if orb_check_whole(&self.orb_media, req, &head, &body)? { Bytes::new() } else { body };
-        self.emit(NetEvent::ResponseReceived {
-            id,
-            head: Box::new(head.clone()),
-            destination: req.destination,
-            frame_id: req.frame_id.clone(),
-            loader_id: req.loader_id.clone(),
-            timestamp: self.now(),
-        });
+        let observed = self.observed();
+        if observed {
+            self.emit(NetEvent::ResponseReceived {
+                id,
+                head: Box::new(head.clone()),
+                destination: req.destination,
+                frame_id: req.frame_id.clone(),
+                loader_id: req.loader_id.clone(),
+                timestamp: self.now(),
+            });
+        }
         sink(ResponseEvent::Response(head));
         let len = body.len() as u64;
         if !body.is_empty() {
-            if self.observed() {
+            if observed {
                 self.emit(NetEvent::DataReceived { id, data: body.clone(), timestamp: self.now() });
             }
             sink(ResponseEvent::Data(body));
         }
-        self.emit(NetEvent::LoadingFinished { id, encoded_len: len, timestamp: self.now() });
+        if observed {
+            self.emit(NetEvent::LoadingFinished { id, encoded_len: len, timestamp: self.now() });
+        }
         sink(ResponseEvent::Finished { encoded_len: len, decoded_len: len });
         Ok(())
     }
@@ -630,9 +640,13 @@ impl Shared {
             // follow a third-party embed. The main frame's origin speaks for its frames: its own set goes to a
             // frame of that origin embedded by a document of it, anything else only by delegation below.
             let framed = matches!(req.destination, Destination::Iframe | Destination::Object | Destination::Embed);
+            let target_origin_cell = std::cell::OnceCell::new();
+            let target_origin = || -> &str {
+                target_origin_cell.get_or_init(|| req.url.origin().ascii_serialization()).as_str()
+            };
             let own_set_allowed = if framed {
-                let target = req.url.origin().ascii_serialization();
-                req.defaults.ch_top_origin.as_deref() == Some(target.as_str()) && req.defaults.embedder_origin.as_deref() == Some(target.as_str())
+                let target = target_origin();
+                req.defaults.ch_top_origin.as_deref() == Some(target) && req.defaults.embedder_origin.as_deref() == Some(target)
             } else {
                 req.destination == Destination::Document || same_origin
             };
@@ -643,8 +657,7 @@ impl Shared {
             // Another origin's request: the hints the requesting top-level document's own `Permissions-Policy`
             // header delegates to it (a document that names no `ch-*` feature delegates nothing).
             if let Some(delegation) = req.defaults.ch_delegation.as_deref() {
-                let target_origin = req.url.origin().ascii_serialization();
-                if (!same_origin || framed || delegation.top_origin != target_origin)
+                if (!same_origin || framed || delegation.top_origin != target_origin())
                     && req.destination != Destination::Document
                     && !req.cross_site_prefetch
                     && !req.defaults.no_accept_ch
@@ -659,11 +672,11 @@ impl Shared {
                     let denied = req.defaults.ch_denied.as_deref().map_or(&[][..], |v| v.as_slice());
                     // The requesting document: for a nested navigation the embedding one (the request itself has no
                     // origin), else the request's own; with neither, the request is the browser's own to its origin.
-                    let target = req.url.origin().ascii_serialization();
-                    let doc_origin = if framed { req.defaults.embedder_origin.clone() } else { req.origin.clone() };
-                    let doc_origin = doc_origin.or_else(|| (!framed && same_origin).then(|| target.clone()));
-                    let to_own_origin = doc_origin.as_deref() == Some(target.as_str());
-                    meta.add_to(&req.url, doc_origin.as_deref(), to_own_origin, framed, default_agent, denied, req.defaults.ch_viewport, req.defaults.ch_width, &mut h);
+                    let doc_origin = if framed { req.defaults.embedder_origin.as_deref() } else { req.origin.as_deref() };
+                    let target = target_origin();
+                    let doc_origin = doc_origin.or_else(|| (!framed && same_origin).then_some(target));
+                    let to_own_origin = doc_origin == Some(target);
+                    meta.add_to(&req.url, doc_origin, to_own_origin, framed, default_agent, denied, req.defaults.ch_viewport, req.defaults.ch_width, &mut h);
                 }
             }
         }
@@ -945,9 +958,7 @@ fn response_head(
     kind: ResponseKind,
     redirected: bool,
 ) -> ResponseHead {
-    // Fetch "extract a MIME type" over every Content-Type value, not just the first line.
-    let (mime, charset) = extract_mime_type(&headers);
-    let multipart_boundary = crate::request::extract_mime_boundary(&headers);
+    let (mime, charset, multipart_boundary) = crate::request::extract_mime_info(&headers);
     ResponseHead {
         url: url.clone(),
         status,
@@ -1593,7 +1604,7 @@ impl LocalPause {
             frame_id: req.frame_id.clone(),
             loader_id: req.loader_id.clone(),
         };
-        shared.emit(NetEvent::RequestWillBeSent {
+        shared.emit_with(|| NetEvent::RequestWillBeSent {
             id,
             request: Box::new(info()),
             redirect_response: None,
@@ -2055,7 +2066,8 @@ struct Io {
     /// Built at the first request made while certificate errors are ignored.
     insecure: std::cell::OnceCell<(HttpClient, ProbeConnector<BaseConnector>)>,
     /// Partitioned connection pools keyed by Fetch network partition key + credentials mode.
-    partitions: std::cell::RefCell<HashMap<PoolKey, PoolEntry>>,
+    partitions: std::cell::RefCell<HashMap<PoolKey, (PoolEntry, u64)>>,
+    partition_tick: std::cell::Cell<u64>,
     /// The HTTP/2 connections of `client` and of `insecure`.
     sessions: Arc<H2Sessions>,
     insecure_sessions: Arc<H2Sessions>,
@@ -2109,6 +2121,7 @@ fn io_main(
             connector,
             insecure: std::cell::OnceCell::new(),
             partitions: std::cell::RefCell::new(HashMap::new()),
+            partition_tick: std::cell::Cell::new(0),
             sessions,
             insecure_sessions: Arc::new(H2Sessions::default()),
             preflight: Mutex::new(PreflightCache::default()),
@@ -2733,11 +2746,7 @@ impl Decoder {
     fn push(&mut self, chunk: &[u8]) -> Result<Bytes, NetError> {
         Ok(match self.write(chunk)? {
             None => Bytes::copy_from_slice(chunk),
-            Some(out) => {
-                let decoded = Bytes::copy_from_slice(out);
-                out.clear();
-                decoded
-            }
+            Some(out) => Bytes::from(std::mem::take(out)),
         })
     }
 
@@ -3191,18 +3200,23 @@ impl Io {
             let (c, s, conn) = self.pooled_entry();
             return (c.clone(), s.clone(), conn.clone());
         };
+        let tick = self.partition_tick.get().wrapping_add(1);
+        self.partition_tick.set(tick);
         let mut partitions = self.partitions.borrow_mut();
-        if let Some(existing) = partitions.get(key) {
+        if let Some((existing, used)) = partitions.get_mut(key) {
+            *used = tick;
             return existing.clone();
         }
         if partitions.len() >= 64 {
-            partitions.clear();
+            if let Some(oldest) = partitions.iter().min_by_key(|(_, (_, u))| *u).map(|(k, _)| k.clone()) {
+                partitions.remove(&oldest);
+            }
         }
         let sessions = Arc::new(H2Sessions::default());
         let tls = if key.insecure { self.shared.tls.insecure() } else { self.shared.tls.verified() };
         let (client, connector) = http_client(&self.shared.config, &tls, self.shared.proxy.clone(), sessions.clone());
         let entry = (client, sessions, connector);
-        partitions.insert(key.clone(), entry.clone());
+        partitions.insert(key.clone(), (entry.clone(), tick));
         entry
     }
 
@@ -3366,10 +3380,11 @@ impl Io {
                 loader_id: req.loader_id.clone(),
             };
             if decided.is_none() && !std::mem::take(&mut restarted) {
-                self.shared.emit(NetEvent::RequestWillBeSent {
+                let redirect_resp = redirect_response.take();
+                self.shared.emit_with(|| NetEvent::RequestWillBeSent {
                     id,
                     request: Box::new(info(&headers)),
-                    redirect_response: redirect_response.take().map(Box::new),
+                    redirect_response: redirect_resp.map(Box::new),
                     timestamp: self.shared.now(),
                     wall_time: wall_time(),
                 });
@@ -4657,14 +4672,17 @@ impl Io {
             if let Some(reason) = reason {
                 head.status_text = reason;
             }
-            self.shared.emit(NetEvent::ResponseReceived {
-                id,
-                head: Box::new(head.clone()),
-                destination: req.destination,
-                frame_id: req.frame_id.clone(),
-                loader_id: req.loader_id.clone(),
-                timestamp: self.shared.now(),
-            });
+            let observed = self.shared.observed();
+            if observed {
+                self.shared.emit(NetEvent::ResponseReceived {
+                    id,
+                    head: Box::new(head.clone()),
+                    destination: req.destination,
+                    frame_id: req.frame_id.clone(),
+                    loader_id: req.loader_id.clone(),
+                    timestamp: self.shared.now(),
+                });
+            }
             // Opaque Response Blocking: an opaque response to a script, style sheet, image,
             // media element or no-cors fetch is held back until its first bytes decide.
             let mut orb = match orb_begin(&self.shared.orb_media, &req, &head)? {
@@ -4693,7 +4711,6 @@ impl Io {
             // Body.
             let mut body = resp.into_body();
             let (mut encoded, mut decoded) = (0u64, 0u64);
-            let observed = self.shared.observed();
             while let Some(frame) = body.frame().await {
                 let frame = frame.map_err(|e| {
                     if is_eof_error(Some(&e)) {
@@ -4733,7 +4750,7 @@ impl Io {
                     orb_data(&mut orb, sink, out)?;
                 }
             }
-            let tail = Bytes::copy_from_slice(&decoder.finish()?);
+            let tail = Bytes::from(decoder.finish()?);
             if !tail.is_empty() {
                 decoded += tail.len() as u64;
                 if decoded as usize > max_body {
@@ -4774,7 +4791,9 @@ impl Io {
                     s.with(|c| c.insert(None, &url, sent, credentialed, status, &response, body, request_time, response_time, protocol, encoded));
                 }
             }
-            self.shared.emit(NetEvent::LoadingFinished { id, encoded_len: encoded, timestamp: self.shared.now() });
+            if observed {
+                self.shared.emit(NetEvent::LoadingFinished { id, encoded_len: encoded, timestamp: self.shared.now() });
+            }
             // A blocked `fetch()` (its body dropped) reports no size: Resource Timing would otherwise
             // show the size of the other site's response when it sends `Timing-Allow-Origin`, which
             // is a length oracle on a response ORB exists to hide (Chrome reports 0, 0, 0).
@@ -4919,23 +4938,28 @@ impl Io {
         // The stored response may come from a CORS or same-origin request: Opaque Response
         // Blocking judges it again for this no-cors one.
         let body = if orb_check_whole(&self.shared.orb_media, req, &head, &body)? { Bytes::new() } else { body };
-        self.shared.emit(NetEvent::ResponseReceived {
-            id,
-            head: Box::new(head.clone()),
-            destination: req.destination,
-            frame_id: req.frame_id.clone(),
-            loader_id: req.loader_id.clone(),
-            timestamp: self.shared.now(),
-        });
+        let observed = self.shared.observed();
+        if observed {
+            self.shared.emit(NetEvent::ResponseReceived {
+                id,
+                head: Box::new(head.clone()),
+                destination: req.destination,
+                frame_id: req.frame_id.clone(),
+                loader_id: req.loader_id.clone(),
+                timestamp: self.shared.now(),
+            });
+        }
         deliver(sink, ResponseEvent::Response(head));
         let decoded_len = body.len() as u64;
         if !body.is_empty() {
-            if self.shared.observed() {
+            if observed {
                 self.shared.emit(NetEvent::DataReceived { id, data: body.clone(), timestamp: self.shared.now() });
             }
             deliver(sink, ResponseEvent::Data(body));
         }
-        self.shared.emit(NetEvent::LoadingFinished { id, encoded_len, timestamp: self.shared.now() });
+        if observed {
+            self.shared.emit(NetEvent::LoadingFinished { id, encoded_len, timestamp: self.shared.now() });
+        }
         deliver(sink, ResponseEvent::Finished { encoded_len, decoded_len });
         Ok(())
     }
@@ -4958,16 +4982,21 @@ impl Io {
         sink: &SharedSink,
         head: ResponseHead,
     ) -> Result<(), NetError> {
-        self.shared.emit(NetEvent::ResponseReceived {
-            id,
-            head: Box::new(head.clone()),
-            destination: req.destination,
-            frame_id: req.frame_id.clone(),
-            loader_id: req.loader_id.clone(),
-            timestamp: self.shared.now(),
-        });
+        let observed = self.shared.observed();
+        if observed {
+            self.shared.emit(NetEvent::ResponseReceived {
+                id,
+                head: Box::new(head.clone()),
+                destination: req.destination,
+                frame_id: req.frame_id.clone(),
+                loader_id: req.loader_id.clone(),
+                timestamp: self.shared.now(),
+            });
+        }
         deliver(sink, ResponseEvent::Response(head));
-        self.shared.emit(NetEvent::LoadingFinished { id, encoded_len: 0, timestamp: self.shared.now() });
+        if observed {
+            self.shared.emit(NetEvent::LoadingFinished { id, encoded_len: 0, timestamp: self.shared.now() });
+        }
         deliver(sink, ResponseEvent::Finished { encoded_len: 0, decoded_len: 0 });
         Ok(())
     }
@@ -4993,23 +5022,28 @@ impl Io {
         encoded_len: u64,
     ) -> Result<(), NetError> {
         let decoded_len = body.len() as u64;
-        self.shared.emit(NetEvent::ResponseReceived {
-            id,
-            head: Box::new(head.clone()),
-            destination: req.destination,
-            frame_id: req.frame_id.clone(),
-            loader_id: req.loader_id.clone(),
-            timestamp: self.shared.now(),
-        });
+        let observed = self.shared.observed();
+        if observed {
+            self.shared.emit(NetEvent::ResponseReceived {
+                id,
+                head: Box::new(head.clone()),
+                destination: req.destination,
+                frame_id: req.frame_id.clone(),
+                loader_id: req.loader_id.clone(),
+                timestamp: self.shared.now(),
+            });
+        }
         deliver(sink, ResponseEvent::Response(head));
         if !body.is_empty() {
             deliver(sink, ResponseEvent::Data(body));
         }
-        self.shared.emit(NetEvent::LoadingFinished {
-            id,
-            encoded_len,
-            timestamp: self.shared.now(),
-        });
+        if observed {
+            self.shared.emit(NetEvent::LoadingFinished {
+                id,
+                encoded_len,
+                timestamp: self.shared.now(),
+            });
+        }
         deliver(sink, ResponseEvent::Finished { encoded_len, decoded_len });
         Ok(())
     }

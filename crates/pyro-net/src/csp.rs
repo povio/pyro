@@ -899,25 +899,33 @@ fn is_scheme(s: &str) -> bool {
 /// CSP3 §6.7.2.8 "scheme-part matching" (`expression` lowercase), with Chrome's
 /// http(s)-to-ws(s) mapping.
 fn scheme_part_matches(expression: &str, scheme: &str) -> bool {
-    expression == scheme
-        || match expression {
-            "http" => matches!(scheme, "https" | "ws" | "wss"),
-            "https" => scheme == "wss",
-            "ws" => matches!(scheme, "wss" | "http" | "https"),
-            "wss" => scheme == "https",
-            _ => false,
-        }
+    if expression.eq_ignore_ascii_case(scheme) {
+        return true;
+    }
+    if expression.eq_ignore_ascii_case("http") {
+        matches!(scheme, "https" | "ws" | "wss")
+    } else if expression.eq_ignore_ascii_case("https") {
+        scheme == "wss"
+    } else if expression.eq_ignore_ascii_case("ws") {
+        matches!(scheme, "wss" | "http" | "https")
+    } else if expression.eq_ignore_ascii_case("wss") {
+        scheme == "https"
+    } else {
+        false
+    }
 }
 
-/// CSP3 §6.7.2.9 "host-part matching" (both lowercase).
+/// CSP3 §6.7.2.9 "host-part matching" (case-insensitive ASCII).
 fn host_part_matches(pattern: &str, host: &str) -> bool {
     if pattern == "*" {
         return true;
     }
     if let Some(rest) = pattern.strip_prefix("*.") {
-        return host.len() > rest.len() + 1 && host.ends_with(rest) && host.as_bytes()[host.len() - rest.len() - 1] == b'.';
+        return host.len() > rest.len() + 1
+            && host[host.len() - rest.len()..].eq_ignore_ascii_case(rest)
+            && host.as_bytes()[host.len() - rest.len() - 1] == b'.';
     }
-    pattern == host
+    pattern.eq_ignore_ascii_case(host)
 }
 
 /// CSP3 §6.7.2.10 "port-part matching", with Chrome's upgrade of port 80 to 443.
@@ -985,18 +993,18 @@ pub fn url_matches_expression(expression: &str, url: &Url, self_origin: Option<&
     // scheme-source: "scheme:".
     if let Some(name) = expression.strip_suffix(':') {
         if is_scheme(name) {
-            return scheme_part_matches(&name.to_ascii_lowercase(), scheme);
+            return scheme_part_matches(name, scheme);
         }
         return false;
     }
     // host-source: [ scheme "://" ] host [ ":" port ] [ path ].
     let (expression_scheme, rest) = match expression.find("://") {
-        Some(i) if is_scheme(&expression[..i]) => (Some(expression[..i].to_ascii_lowercase()), &expression[i + 3..]),
+        Some(i) if is_scheme(&expression[..i]) => (Some(&expression[..i]), &expression[i + 3..]),
         Some(_) => return false,
         None => (None, expression),
     };
     let host_end = rest.find([':', '/']).unwrap_or(rest.len());
-    let host_pattern = rest[..host_end].to_ascii_lowercase();
+    let host_pattern = &rest[..host_end];
     if host_pattern.is_empty()
         || !host_pattern.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'*'))
     {
@@ -1014,7 +1022,7 @@ pub fn url_matches_expression(expression: &str, url: &Url, self_origin: Option<&
     };
     let path = tail;
     let Some(host) = url.host_str() else { return false };
-    let scheme_ok = match (&expression_scheme, self_origin) {
+    let scheme_ok = match (expression_scheme, self_origin) {
         (Some(s), _) => scheme_part_matches(s, scheme),
         (None, Some(origin)) => scheme_part_matches(&origin.scheme, scheme),
         // An opaque origin: only the HTTP(S) schemes.
@@ -1023,7 +1031,7 @@ pub fn url_matches_expression(expression: &str, url: &Url, self_origin: Option<&
     if !scheme_ok {
         return false;
     }
-    if !host_part_matches(&host_pattern, &host.to_ascii_lowercase()) {
+    if !host_part_matches(host_pattern, host) {
         return false;
     }
     if !port_part_matches(port, url) {

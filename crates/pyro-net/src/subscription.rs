@@ -216,7 +216,10 @@ struct Registry {
 }
 
 #[derive(Default)]
-pub(crate) struct Subscriptions(Mutex<Registry>);
+pub(crate) struct Subscriptions {
+    registry: Mutex<Registry>,
+    has_observers: AtomicBool,
+}
 
 impl Subscriptions {
     pub(crate) fn subscribe(&self, limits: SubscriptionLimits, wake: Option<NetWake>) -> NetSubscription {
@@ -227,10 +230,11 @@ impl Subscriptions {
             wake_due: AtomicBool::new(false),
         });
         let closed = {
-            let mut registry = self.0.lock().unwrap();
+            let mut registry = self.registry.lock().unwrap();
             registry.observers.retain(|o| o.upgrade().is_some_and(|o| o.open()));
             if !registry.closed {
                 registry.observers.push(Arc::downgrade(&observer));
+                self.has_observers.store(true, Ordering::Release);
             }
             registry.closed
         };
@@ -241,20 +245,29 @@ impl Subscriptions {
     }
 
     fn active(&self) -> Vec<Arc<Observer>> {
-        let mut registry = self.0.lock().unwrap();
+        if !self.has_observers.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut registry = self.registry.lock().unwrap();
         let mut active = Vec::with_capacity(registry.observers.len());
         registry.observers.retain(|weak| {
             let Some(observer) = weak.upgrade().filter(|o| o.open()) else { return false };
             active.push(observer);
             true
         });
+        self.has_observers.store(!active.is_empty(), Ordering::Release);
         active
     }
 
     pub(crate) fn observed(&self) -> bool {
-        let mut registry = self.0.lock().unwrap();
+        if !self.has_observers.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut registry = self.registry.lock().unwrap();
         registry.observers.retain(|o| o.upgrade().is_some_and(|o| o.open()));
-        !registry.observers.is_empty()
+        let any = !registry.observers.is_empty();
+        self.has_observers.store(any, Ordering::Release);
+        any
     }
 
     pub(crate) fn emit(&self, event: NetEvent) {
@@ -275,8 +288,9 @@ impl Subscriptions {
     }
 
     pub(crate) fn close(&self) {
+        self.has_observers.store(false, Ordering::Release);
         let active = {
-            let mut registry = self.0.lock().unwrap();
+            let mut registry = self.registry.lock().unwrap();
             registry.closed = true;
             std::mem::take(&mut registry.observers)
         };

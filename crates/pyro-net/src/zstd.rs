@@ -89,10 +89,16 @@ impl Zstd {
         if input.is_empty() {
             return Ok(());
         }
-        self.pending.extend_from_slice(input);
+        let was_empty = self.pending.is_empty();
+        let buf: &[u8] = if was_empty {
+            input
+        } else {
+            self.pending.extend_from_slice(input);
+            &self.pending
+        };
         let mut pos = 0;
         loop {
-            let rest = &self.pending[pos..];
+            let rest = &buf[pos..];
             match self.state {
                 State::Skip(left) => {
                     let take = (rest.len() as u64).min(left);
@@ -169,7 +175,13 @@ impl Zstd {
                 }
             }
         }
-        self.pending.drain(..pos);
+        if was_empty {
+            if pos < input.len() {
+                self.pending.extend_from_slice(&input[pos..]);
+            }
+        } else {
+            self.pending.drain(..pos);
+        }
         Ok(())
     }
 

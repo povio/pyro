@@ -830,6 +830,32 @@ pub fn extract_mime_boundary(headers: &http::HeaderMap) -> Option<String> {
         .last()
 }
 
+/// Extracts `(essence, charset, boundary)` from `Content-Type` headers in a single pass.
+pub fn extract_mime_info(headers: &http::HeaderMap) -> (String, Option<String>, Option<String>) {
+    let mut combined = String::new();
+    let mut boundary: Option<String> = None;
+    for line in headers.get_all(http::header::CONTENT_TYPE) {
+        if !combined.is_empty() {
+            combined.push_str(", ");
+        }
+        if let Ok(s) = line.to_str() {
+            combined.push_str(s);
+            if let Some(b) = parse_content_type_boundary(s) {
+                boundary = Some(b);
+            }
+        } else {
+            for &b in line.as_bytes() {
+                combined.push(b as char);
+            }
+        }
+    }
+    if combined.is_empty() {
+        return (String::new(), None, None);
+    }
+    let (mime, charset) = extract_mime_type_from_combined(&combined);
+    (mime, charset, boundary)
+}
+
 /// Fetch "extract a MIME type" from a response's header list, as (essence, charset): every
 /// `Content-Type` value split at commas outside quoted strings, the last one that parses
 /// winning, with a charset kept from an earlier value of the same essence; ("", None) when none
@@ -849,10 +875,14 @@ pub fn extract_mime_type(headers: &http::HeaderMap) -> (String, Option<String>) 
     if combined.is_empty() {
         return Default::default();
     }
+    extract_mime_type_from_combined(&combined)
+}
+
+fn extract_mime_type_from_combined(combined: &str) -> (String, Option<String>) {
     let mut essence: Option<String> = None;
     let mut charset: Option<String> = None;
     let mut found: Option<(String, Option<String>)> = None;
-    for value in split_header_value(&combined) {
+    for value in split_header_value(combined) {
         let Some((value_essence, value_charset)) = parse_mime_type(value) else { continue };
         if value_essence == "*/*" {
             continue;
