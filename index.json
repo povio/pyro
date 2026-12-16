@@ -1,0 +1,19 @@
+[
+  {
+    "sha": "1291d611adf775bf779dd368aca818d69c04e1b0",
+    "shortSha": "1291d611a",
+    "date": "2026-12-16T18:15:28+01:00",
+    "subject": "ci(bench,docs): auto-update website benchmarks on main runs (#561)",
+    "host": "Ubuntu 24.04.5 LTS x64 (4 CPUs, AMD EPYC 9V74 80-Core Processor)",
+    "event": "push",
+    "runId": "49856717183",
+    "keyMetrics": {
+      "dom2k": 12.9033,
+      "targetLifecycle": 0.9422,
+      "pwFlow": 35.1657,
+      "getByRole": 0.45,
+      "mutate2k": 2.49,
+      "pdfAvoid": 4.6412
+    }
+  }
+]
