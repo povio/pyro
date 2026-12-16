@@ -539,7 +539,16 @@ const END: &str = "__SPACE_ENV_END__";
 
 pub(crate) fn capture_env(shell: &Path, timeout: Duration) -> Option<Vec<(String, String)>> {
     let mut cmd = Command::new(shell);
-    cmd.args(["-l", "-i", "-c", &format!("echo {BEGIN}; env; echo {END}")]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0);
+    cmd.args(["-l", "-i", "-c", &format!("echo {BEGIN}; env; echo {END}")]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    // Its own session, not just its own process group: the service is often started from a terminal (T3 Code types the
+    // command into a hidden shell), and an interactive shell in a background group of that terminal is stopped by SIGTTOU /
+    // SIGTTIN as soon as its rc files touch the tty (prompt themes, zle). It then never exits and every first start waited
+    // the whole timeout (20 s) before the dev server was even launched. With no controlling terminal it runs straight through.
+    // SAFETY: `setsid` is async-signal-safe and touches no memory; the new session's id is the child's pid, so the
+    // group kill below still reaches everything it started.
+    unsafe {
+        cmd.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+    }
     let mut child = cmd.spawn().ok()?;
     let mut out = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
