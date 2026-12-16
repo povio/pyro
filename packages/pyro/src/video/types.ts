@@ -2,6 +2,19 @@ export type ResolutionPreset = 'fhd' | 'qhd' | '1440p' | '4k';
 
 export type TtsProvider = 'auto' | 'kokoro' | 'edge' | 'none';
 
+export interface VideoTheme {
+  /** CSS background for the canvas (default neutral dark radial gradient). */
+  background?: string;
+  /** Primary text and title color (default '#f8fafc'). */
+  text?: string;
+  /** Accent color for subtitles and step labels (default '#94a3b8'). */
+  accent?: string;
+  /** Spotlight dim color around the focused region (default 'rgba(9,11,16,.64)'). */
+  dim?: string;
+  /** CSS font-family stack (default '"Avenir Next","Helvetica Neue",system-ui,sans-serif'). */
+  font?: string;
+}
+
 export interface TtsConfig {
   /** TTS engine: 'auto' (Kokoro first, Edge-TTS fallback), 'kokoro', 'edge', or 'none' (silent). */
   provider?: TtsProvider;
@@ -20,11 +33,13 @@ export interface TtsConfig {
 }
 
 export interface VideoSceneInput {
-  /** Title card heading (renders centered mascot + title card instead of a UI shot). */
+  /** Title card heading (renders centered title card instead of a UI shot). */
   card?: string;
   /** Optional subtitle shown below the card heading. */
   sub?: string;
-  /** Optional custom mascot image path (relative to script dir or absolute). Defaults to a built-in mascot SVG/PNG. */
+  /** Optional logo/image path shown above the card heading (none by default). */
+  logo?: string;
+  /** Backward-compatible alias for `logo`. */
   mascot?: string;
   /** Shot name prefix for `shots/<shot>-full.{jpg,png}` and `shots/<shot>-zoom.png`, or generated name for live capture. */
   shot?: string;
@@ -65,6 +80,8 @@ export interface VideoScript {
   drift?: number;
   /** Number of parallel Pyro render connections / chunk workers (default min(8, cpus)). */
   workers?: number;
+  /** Visual theme (background, text, accent, spotlight dim, font). */
+  theme?: VideoTheme;
   /** Text-to-speech configuration. */
   tts?: TtsConfig;
   /** Also encode a secondary 1440p MP4 capped under 19.5 MB (when output is 4k). */
@@ -90,6 +107,8 @@ export interface RenderVideoOptions {
   drift?: number;
   /** Parallel render workers (overrides `script.workers`). */
   workers?: number;
+  /** Visual theme overrides (merged over `script.theme`). */
+  theme?: VideoTheme;
   /** TTS overrides (merged over `script.tts`). */
   tts?: TtsConfig;
   /** Also produce a secondary `<name>-1440p.mp4` under 19.5 MB. */
@@ -198,6 +217,14 @@ export function parseVideoScript(raw: unknown): VideoScript {
     throw new Error('Invalid video script: "workers" must be a positive integer');
   }
 
+  if (obj.theme !== undefined) {
+    assertObject(obj.theme, 'video script theme');
+    for (const k of ['background', 'text', 'accent', 'dim', 'font'] as const) {
+      if (obj.theme[k] !== undefined && typeof obj.theme[k] !== 'string') {
+        throw new Error(`Invalid video script: "theme.${k}" must be a string`);
+      }
+    }
+  }
   return {
     ...(typeof obj.title === 'string' ? { title: obj.title } : {}),
     ...(typeof obj.name === 'string' ? { name: obj.name } : {}),
@@ -205,6 +232,7 @@ export function parseVideoScript(raw: unknown): VideoScript {
     ...(obj.fps !== undefined ? { fps: obj.fps } : {}),
     ...(obj.drift !== undefined ? { drift: obj.drift } : {}),
     ...(obj.workers !== undefined ? { workers: obj.workers } : {}),
+    ...(obj.theme !== undefined ? { theme: obj.theme as VideoTheme } : {}),
     ...(obj.tts !== undefined ? { tts: obj.tts as TtsConfig } : {}),
     ...(typeof obj.also1440p === 'boolean' ? { also1440p: obj.also1440p } : {}),
     scenes,

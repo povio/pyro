@@ -14,6 +14,7 @@ import {
   type RenderVideoResult,
   type ResolutionPreset,
   type VideoSceneInput,
+  type VideoTheme,
 } from './types.js';
 
 const FPS_DEFAULT = 30;
@@ -24,12 +25,13 @@ const XF = 0.45;
 const DRIFT = 0.06;
 const MIN_CHUNK_FRAMES = 45;
 
-const FALLBACK_MASCOT_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="256" height="256">
-  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#ff5a36"/><stop offset="100%" stop-color="#dc1f26"/></linearGradient></defs>
-  <rect width="128" height="128" rx="30" fill="#162238" stroke="#3b82f6" stroke-width="4"/>
-  <path d="M64 20c14 18 28 31 28 50a28 28 0 1 1-56 0c0-19 14-32 28-50z" fill="url(#g)"/>
-  <path d="M64 49c8 10 14 17 14 27a14 14 0 1 1-28 0c0-10 6-17 14-27z" fill="#ffd166"/>
-</svg>`;
+const DEFAULT_THEME: Required<VideoTheme> = {
+  background: 'radial-gradient(ellipse at 50% 0%,#1e2430 0%,#0b0e14 75%)',
+  text: '#f8fafc',
+  accent: '#94a3b8',
+  dim: 'rgba(9,11,16,.64)',
+  font: '"Avenir Next","Helvetica Neue",system-ui,sans-serif',
+};
 
 interface Geom {
   iw: number;
@@ -93,23 +95,23 @@ const clamp = (v: number) => Math.max(0, Math.min(1, v));
 const ease = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
 const span = (t: number, a: number, b: number) => ease(clamp((t - a) / (b - a)));
 
-function buildCss(w: number, h: number): string {
+function buildCss(w: number, h: number, theme: Required<VideoTheme>): string {
   const k = w / 1920;
   const px = (v: number) => `${(v * k).toFixed(2)}px`;
   const stage = { x: 60 * k, y: 36 * k, w: 1800 * k, h: 850 * k };
   return `*{margin:0;box-sizing:border-box}
-body{width:${w}px;height:${h}px;overflow:hidden;position:relative;font-family:"Avenir Next","Helvetica Neue",sans-serif;color:#f3f6fb;
-background:radial-gradient(ellipse at 50% 0%,#1d2c47 0%,#0c1422 75%)}
+body{width:${w}px;height:${h}px;overflow:hidden;position:relative;font-family:${theme.font};color:${theme.text};
+background:${theme.background}}
 #stage{position:absolute;left:${stage.x}px;top:${stage.y}px;width:${stage.w}px;height:${stage.h}px;overflow:hidden;border-radius:${px(14)}}
 #box{position:absolute;left:0;top:0;transform-origin:0 0;will-change:transform}
 #box img{position:absolute;display:block}
 #spot{position:absolute;display:none}
 #crisp{position:absolute;display:none}
-#step{position:absolute;left:${px(64)};top:${(stage.y + stage.h + 18 * k).toFixed(2)}px;font-size:${px(24)};font-weight:600;letter-spacing:${px(0.6)};color:#8fb0e6;text-transform:uppercase}
+#step{position:absolute;left:${px(64)};top:${(stage.y + stage.h + 18 * k).toFixed(2)}px;font-size:${px(24)};font-weight:600;letter-spacing:${px(0.6)};color:${theme.accent};text-transform:uppercase}
 #cap{position:absolute;left:${px(150)};right:${px(150)};top:${(stage.y + stage.h + 52 * k).toFixed(2)}px;height:${px(130)};display:flex;align-items:flex-start;justify-content:center;text-align:center;
 font-size:${px(40)};line-height:1.3;font-weight:500;text-shadow:0 2px 8px rgba(0,0,0,.6)}
 #card{position:absolute;inset:0 0 ${px(200)} 0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:${px(24)}}
-#card h1{font-size:${px(84)};font-weight:600}#card p{font-size:${px(40)};color:#8fb0e6}
+#card h1{font-size:${px(84)};font-weight:600}#card p{font-size:${px(40)};color:${theme.accent}}
 #mascot{height:${px(330)};filter:drop-shadow(0 18px 30px rgba(0,0,0,.45))}`;
 }
 
@@ -153,7 +155,8 @@ function computeShotFrame(
 function buildSceneHtml(
   sc: VideoSceneInput,
   css: string,
-  mascotUrl: string,
+  dimColor: string,
+  logoUrl?: string,
   fullUrl?: string,
   zoomUrl?: string,
   geom?: Geom,
@@ -199,13 +202,14 @@ function buildSceneHtml(
 </script>`;
 
   if (sc.card) {
-    return `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><div id="card"><img id="mascot" src="${mascotUrl}"><h1>${esc(sc.card)}</h1>${sc.sub ? `<p>${esc(sc.sub)}</p>` : ''}</div><div id="cap"></div>${stepperScript}</body></html>`;
+    const logoTag = logoUrl ? `<img id="mascot" src="${logoUrl}">` : '';
+    return `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><div id="card">${logoTag}<h1>${esc(sc.card)}</h1>${sc.sub ? `<p>${esc(sc.sub)}</p>` : ''}</div><div id="cap"></div>${stepperScript}</body></html>`;
   }
 
   const g = geom!;
   const shadowSpread = Math.max(g.iw, g.ih);
   const boxStyle = `left:${g.x0}px;top:${g.y0}px;width:${g.x1 - g.x0}px;height:${g.y1 - g.y0}px;border-radius:${radius}px;opacity:0`;
-  const spotStyle = `${boxStyle};box-shadow:0 0 0 ${shadowSpread}px rgba(9,15,27,.62)`;
+  const spotStyle = `${boxStyle};box-shadow:0 0 0 ${shadowSpread}px ${dimColor}`;
   return `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><div id="stage"><div id="box" style="width:${g.iw}px;height:${g.ih}px">
     <img src="${fullUrl}" style="left:0;top:0;width:${g.iw}px;height:${g.ih}px">
     <img id="crisp" src="${zoomUrl}" style="${boxStyle}"><div id="spot" style="${spotStyle}"></div>
@@ -224,16 +228,12 @@ function resolveShotFile(shotsDir: string, shotName: string, kind: 'full' | 'zoo
   throw new Error(`Missing shot asset in ${shotsDir}: expected ${candidates.join(' or ')}`);
 }
 
-function resolveMascotPath(workDir: string, custom?: string): string | null {
-  const candidates = [
-    ...(custom ? [path.resolve(workDir, custom)] : []),
-    path.join(workDir, 'assets', 'mascot.png'),
-    path.join(workDir, 'mascot.png'),
-  ];
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
+function resolveLogoPath(workDir: string, custom: string): string {
+  const resolved = path.resolve(workDir, custom);
+  if (!fs.existsSync(resolved)) {
+    throw new Error(`Card logo/mascot file not found: ${resolved}`);
   }
-  return null;
+  return resolved;
 }
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -433,7 +433,12 @@ export async function renderVideo(opts: RenderVideoOptions): Promise<RenderVideo
     const captureSec = (performance.now() - capT0) / 1000;
 
     // 3. Prepare scene metadata, panning geometry, and localhost HTTP asset routes.
-    const css = buildCss(W, H);
+    const theme: Required<VideoTheme> = {
+      ...DEFAULT_THEME,
+      ...(script.theme ?? {}),
+      ...(opts.theme ?? {}),
+    };
+    const css = buildCss(W, H, theme);
     const prepared: PreparedScene[] = [];
     const pageOf = (sc: VideoSceneInput) => (sc.card ? null : (sc.page ?? sc.shot));
 
@@ -449,17 +454,16 @@ export async function renderVideo(opts: RenderVideoOptions): Promise<RenderVideo
       let from: Geom | undefined;
       let fullUrl: string | undefined;
       let zoomUrl: string | undefined;
-      let mascotUrl = '/__mascot_default.svg';
+      let logoUrl: string | undefined;
 
       if (sc.card) {
-        const mascotFile = resolveMascotPath(workDir, sc.mascot);
-        if (mascotFile) {
-          const ext = path.extname(mascotFile).toLowerCase() || '.png';
-          const routePath = `/__mascot_${id}${ext}`;
-          routes.set(routePath, { filePath: mascotFile, mime: MIME_BY_EXT[ext] ?? 'image/png' });
-          mascotUrl = routePath;
-        } else {
-          routes.set('/__mascot_default.svg', { body: Buffer.from(FALLBACK_MASCOT_SVG), mime: 'image/svg+xml' });
+        const explicitLogo = sc.logo ?? sc.mascot;
+        if (explicitLogo) {
+          const logoFile = resolveLogoPath(workDir, explicitLogo);
+          const ext = path.extname(logoFile).toLowerCase() || '.png';
+          const routePath = `/__logo_${id}${ext}`;
+          routes.set(routePath, { filePath: logoFile, mime: MIME_BY_EXT[ext] ?? 'image/png' });
+          logoUrl = routePath;
         }
       } else {
         const fullPath = resolveShotFile(shotsDir, sc.shot!, 'full');
@@ -480,7 +484,7 @@ export async function renderVideo(opts: RenderVideoOptions): Promise<RenderVideo
       }
 
       const radius = sc.radius ?? 6;
-      const html = buildSceneHtml(sc, css, mascotUrl, fullUrl, zoomUrl, geom, radius);
+      const html = buildSceneHtml(sc, css, theme.dim, logoUrl, fullUrl, zoomUrl, geom, radius);
       const htmlRoute = `/scene-${id}.html`;
       routes.set(htmlRoute, { body: Buffer.from(html), mime: 'text/html; charset=utf-8' });
 

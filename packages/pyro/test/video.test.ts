@@ -42,15 +42,19 @@ describe('video script, media, & TTS helpers', () => {
       fps: 30,
       drift: 0,
       workers: 4,
+      theme: { background: '#0f172a', accent: '#38bdf8' },
       tts: { provider: 'kokoro', speed: 1.28 },
       scenes: [
+        { card: 'Intro', logo: 'logo.png', text: 'Welcome.' },
         { url: 'http://127.0.0.1:3000/app', selector: '.card', step: '1 · Card', text: 'Look at the card.' },
       ],
     });
     expect(script.resolution).toBe('qhd');
     expect(script.drift).toBe(0);
     expect(script.workers).toBe(4);
-    expect(script.scenes[0].selector).toBe('.card');
+    expect(script.theme?.accent).toBe('#38bdf8');
+    expect(script.scenes[0].logo).toBe('logo.png');
+    expect(script.scenes[1].selector).toBe('.card');
   });
 
   test('parseVideoScript rejects invalid inputs', () => {

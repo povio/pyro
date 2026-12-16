@@ -11,4 +11,5 @@ export {
   type TtsProvider,
   type VideoSceneInput,
   type VideoScript,
+  type VideoTheme,
 } from './types.js';

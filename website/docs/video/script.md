@@ -57,6 +57,7 @@ You can write `script.json` either as a full config object or as a compact array
 | `fps` | `30` | Output frame rate. |
 | `drift` | `0.06` | Subtle close-up zoom drift (`0` enables static-frame deduplication during holds). |
 | `workers` | `min(8, CPUs)` | Parallel Pyro browser/render connections and chunk workers. |
+| `theme` | neutral dark | `{ background, text, accent, dim, font }` CSS overrides for canvas, captions, and spotlight dim. |
 | `tts` | `{ provider: "auto" }` | TTS configuration ([see TTS & caching](/video/tts)). |
 | `also1440p` | `false` | When `resolution` is `"4k"`, also encodes `<name>-1440p.mp4` capped under 19.5 MB. |
 | `scenes` | required | Ordered array of title cards and shot scenes. |
@@ -69,7 +70,7 @@ You can write `script.json` either as a full config object or as a compact array
 | --- | --- |
 | `card` | Main title heading. |
 | `sub` | Optional subtitle line. |
-| `mascot` | Optional image path (defaults to `assets/mascot.png`, `mascot.png`, or a built-in Pyro badge). |
+| `logo` | Optional image path (`png`/`svg`/`jpg`) shown above the heading (none by default; `mascot` also accepted). |
 | `text` | Narration & caption text. |
 
 **UI shot scene (live `url` or static `shot`):**

@@ -63,6 +63,8 @@ Because `script.json` lives in your repository, you can re-render walkthroughs l
 
    For static shots, place `shots/<shot>-full.jpg` (or `.png`) and `shots/<shot>-zoom.png` alongside `script.json`. Coordinates in `region` are `[x0, y0, x1, y1]` in full-shot pixels, and `radius` is the corner radius in full-shot pixels (e.g. CSS `12px * 4 = 48` for 6K captures).
 
+   Title cards (`card`) show centered typography on a neutral dark gradient by default (no logo or mascot image unless you explicitly pass `"logo": "path/to/logo.png"`). You can customize colors and typography via a top-level `"theme": { "background", "text", "accent", "dim", "font" }` block.
+
    See [references/capture.md](references/capture.md) for authenticated capture workflows using `pyro profile` and `pyro screenshot`.
 
 4. **Render the MP4:**
