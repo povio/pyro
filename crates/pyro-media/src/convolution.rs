@@ -125,6 +125,40 @@ struct PartitionState {
     overlap: Vec<f32>,
 }
 
+#[inline]
+fn complex_mac_slice(work: &mut [Complex32], input: &[Complex32], kernel: &[Complex32]) {
+    let len = work.len().min(input.len()).min(kernel.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let mut i = 0;
+        let w_ptr = work.as_mut_ptr() as *mut f32;
+        let in_ptr = input.as_ptr() as *const f32;
+        let k_ptr = kernel.as_ptr() as *const f32;
+        // SAFETY: `Complex32` is `#[repr(C)]` `(f32, f32)` and `i + 4 <= len` keeps 8-float `vld2q_f32`/`vst2q_f32` in bounds.
+        unsafe {
+            while i + 4 <= len {
+                let xv = vld2q_f32(in_ptr.add(i * 2));
+                let hv = vld2q_f32(k_ptr.add(i * 2));
+                let wv = vld2q_f32(w_ptr.add(i * 2));
+                let re = vfmsq_f32(vfmaq_f32(wv.0, xv.0, hv.0), xv.1, hv.1);
+                let im = vfmaq_f32(vfmaq_f32(wv.1, xv.0, hv.1), xv.1, hv.0);
+                vst2q_f32(w_ptr.add(i * 2), float32x4x2_t(re, im));
+                i += 4;
+            }
+            while i < len {
+                *work.get_unchecked_mut(i) += *input.get_unchecked(i) * *kernel.get_unchecked(i);
+                i += 1;
+            }
+            return;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for ((out, x), h) in work[..len].iter_mut().zip(&input[..len]).zip(&kernel[..len]) {
+        *out += x * h;
+    }
+}
+
 impl PartitionState {
     fn new(p: &Partition) -> Self {
         let zeros = vec![Complex32::default(); p.size];
@@ -175,9 +209,7 @@ impl PartitionState {
             // Bin 0 packs DC (re) and Nyquist (im), which are purely real and multiply component-wise.
             self.work[0].re += input[0].re * kernel[0].re;
             self.work[0].im += input[0].im * kernel[0].im;
-            for ((out, x), h) in self.work[1..].iter_mut().zip(&input[1..]).zip(&kernel[1..]) {
-                *out += x * h;
-            }
+            complex_mac_slice(&mut self.work[1..], &input[1..], &kernel[1..]);
             slot = slot.checked_sub(1).unwrap_or(self.input.len() - 1);
         }
         rfft_inverse(&mut self.work, &*p.inverse, &p.twiddles, &mut self.scratch);
