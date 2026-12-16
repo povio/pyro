@@ -12,12 +12,12 @@ struct TrieNode {
     children: BTreeMap<Vec<u8>, TrieNode>,
 }
 
-const TABLE_SIZE: usize = 16384;
+const TABLE_SIZE: usize = 32768;
 const TABLE_MASK: usize = TABLE_SIZE - 1;
 const ROOT_PARENT: u16 = u16::MAX - 1;
 
 #[inline]
-fn hash_edge(parent: u16, b: &[u8]) -> usize {
+fn hash_edge_64(parent: u16, b: &[u8]) -> u64 {
     let len = b.len();
     let mut h = (parent as u64).wrapping_mul(0x517c_c1b7_2722_0a95) ^ (len as u64);
     if len >= 8 {
@@ -57,7 +57,16 @@ fn hash_edge(parent: u16, b: &[u8]) -> usize {
         let w = (b[0] as u64) | ((b[len >> 1] as u64) << 8) | ((b[len - 1] as u64) << 16);
         h = (h ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
-    ((h ^ (h >> 32)) as usize) & TABLE_MASK
+    h = (h ^ (h >> 32)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^ (h >> 31)
+}
+
+#[inline]
+fn pack_inline_label(b: &[u8]) -> u64 {
+    let mut buf = [0u8; 8];
+    let n = b.len().min(8);
+    buf[..n].copy_from_slice(&b[..n]);
+    u64::from_le_bytes(buf)
 }
 
 fn main() {
@@ -94,16 +103,20 @@ fn main() {
 
     #[derive(Clone, Copy)]
     struct Entry {
+        inline_label: u64,
         label_and_flags: u32,
         parent: u16,
         id: u16,
     }
 
-    let mut labels_blob: Vec<u8> = Vec::with_capacity(60_000);
+    let mut labels_blob: Vec<u8> = Vec::with_capacity(30_000);
     let mut label_offsets: HashMap<Vec<u8>, u32> = HashMap::new();
 
     let mut intern_label = |label: &[u8]| -> (u32, u8) {
         let len = u8::try_from(label.len()).expect("label too long");
+        if label.len() <= 8 {
+            return (0, len);
+        }
         if let Some(&off) = label_offsets.get(label) {
             return (off, len);
         }
@@ -113,14 +126,15 @@ fn main() {
         (off, len)
     };
 
-    let mut table = vec![
-        Entry {
-            label_and_flags: 0,
-            parent: u16::MAX,
-            id: 0,
-        };
-        TABLE_SIZE
-    ];
+    let empty_entry = Entry {
+        inline_label: 0,
+        label_and_flags: 0,
+        parent: u16::MAX,
+        id: 0,
+    };
+    let mut table = vec![empty_entry; TABLE_SIZE];
+    let mut table_slots = vec![(0usize, 0usize); TABLE_SIZE];
+    let mut tld2 = vec![empty_entry; 26 * 26];
 
     let mut next_id: u16 = 0;
     let mut queue: VecDeque<(&TrieNode, u16)> = VecDeque::new();
@@ -140,15 +154,52 @@ fn main() {
                 | ((has_children as u32) << 3);
             let label_and_flags = label_off | ((label_len as u32) << 20) | (flags << 26);
 
-            let mut slot = hash_edge(parent_id, label);
-            while table[slot].parent != u16::MAX {
-                slot = (slot + 1) & TABLE_MASK;
-            }
-            table[slot] = Entry {
+            let entry = Entry {
+                inline_label: pack_inline_label(label),
                 label_and_flags,
                 parent: parent_id,
                 id,
             };
+
+            if parent_id == ROOT_PARENT && label.len() == 2 {
+                let c0 = label[0].wrapping_sub(b'a');
+                let c1 = label[1].wrapping_sub(b'a');
+                if c0 < 26 && c1 < 26 {
+                    tld2[(c0 as usize) * 26 + (c1 as usize)] = entry;
+                }
+            }
+
+            let h = hash_edge_64(parent_id, label);
+            let s1 = (h as usize) & TABLE_MASK;
+            let s2 = ((h >> 16) as usize) & TABLE_MASK;
+
+            let mut cur_entry = entry;
+            let mut cur_slots = (s1, s2);
+            let mut prev_slot = usize::MAX;
+            let mut placed = false;
+            for _ in 0..512 {
+                if table[cur_slots.0].parent == u16::MAX {
+                    table[cur_slots.0] = cur_entry;
+                    table_slots[cur_slots.0] = cur_slots;
+                    placed = true;
+                    break;
+                }
+                if table[cur_slots.1].parent == u16::MAX {
+                    table[cur_slots.1] = cur_entry;
+                    table_slots[cur_slots.1] = cur_slots;
+                    placed = true;
+                    break;
+                }
+                let target = if prev_slot == cur_slots.0 {
+                    cur_slots.1
+                } else {
+                    cur_slots.0
+                };
+                std::mem::swap(&mut cur_entry, &mut table[target]);
+                std::mem::swap(&mut cur_slots, &mut table_slots[target]);
+                prev_slot = target;
+            }
+            assert!(placed, "cuckoo insertion failed");
 
             if has_children {
                 queue.push_back((child, id));
@@ -172,12 +223,23 @@ fn main() {
     }
     writeln!(out, "];").unwrap();
 
+    writeln!(out, "static TLD2: [Entry; 676] = [").unwrap();
+    for e in &tld2 {
+        writeln!(
+            out,
+            "    Entry {{ inline_label: {}, label_and_flags: {}, parent: {}, id: {} }},",
+            e.inline_label, e.label_and_flags, e.parent, e.id
+        )
+        .unwrap();
+    }
+    writeln!(out, "];").unwrap();
+
     writeln!(out, "static TABLE: [Entry; {}] = [", TABLE_SIZE).unwrap();
     for e in &table {
         writeln!(
             out,
-            "    Entry {{ label_and_flags: {}, parent: {}, id: {} }},",
-            e.label_and_flags, e.parent, e.id
+            "    Entry {{ inline_label: {}, label_and_flags: {}, parent: {}, id: {} }},",
+            e.inline_label, e.label_and_flags, e.parent, e.id
         )
         .unwrap();
     }

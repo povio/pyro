@@ -2,12 +2,13 @@
 
 include!(concat!(env!("OUT_DIR"), "/psl_table.rs"));
 
-const TABLE_MASK: usize = 16384 - 1;
+const TABLE_MASK: usize = 32768 - 1;
 const ROOT_PARENT: u16 = u16::MAX - 1;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct Entry {
+    inline_label: u64,
     // bits 0..20: label_off
     // bits 20..26: label_len
     // bit 26: is_suffix
@@ -38,6 +39,18 @@ impl Entry {
     }
 
     #[inline(always)]
+    fn matches(self, parent: u16, label: &[u8]) -> bool {
+        if self.parent != parent || self.label_len() != label.len() {
+            return false;
+        }
+        if label.len() <= 8 {
+            self.inline_label == pack_inline_label(label)
+        } else {
+            self.label() == label
+        }
+    }
+
+    #[inline(always)]
     fn is_suffix(self) -> bool {
         (self.label_and_flags & (1 << 26)) != 0
     }
@@ -59,7 +72,30 @@ impl Entry {
 }
 
 #[inline(always)]
-fn hash_edge(parent: u16, b: &[u8]) -> usize {
+fn pack_inline_label(b: &[u8]) -> u64 {
+    let len = b.len();
+    if len == 8 {
+        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+    } else if len >= 4 {
+        let lo = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64;
+        let hi = u32::from_le_bytes([b[len - 4], b[len - 3], b[len - 2], b[len - 1]]) as u64;
+        lo | (hi << ((len - 4) * 8))
+    } else if len > 0 {
+        let mut v = b[0] as u64;
+        if len >= 2 {
+            v |= (b[1] as u64) << 8;
+        }
+        if len == 3 {
+            v |= (b[2] as u64) << 16;
+        }
+        v
+    } else {
+        0
+    }
+}
+
+#[inline(always)]
+fn hash_edge_64(parent: u16, b: &[u8]) -> u64 {
     let len = b.len();
     let mut h = (parent as u64).wrapping_mul(0x517c_c1b7_2722_0a95) ^ (len as u64);
     if len >= 8 {
@@ -99,22 +135,27 @@ fn hash_edge(parent: u16, b: &[u8]) -> usize {
         let w = (b[0] as u64) | ((b[len >> 1] as u64) << 8) | ((b[len - 1] as u64) << 16);
         h = (h ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
-    ((h ^ (h >> 32)) as usize) & TABLE_MASK
+    h = (h ^ (h >> 32)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^ (h >> 31)
 }
 
 #[inline(always)]
 fn lookup_edge(parent: u16, label: &[u8]) -> Option<Entry> {
-    let mut slot = hash_edge(parent, label);
-    loop {
-        let entry = TABLE[slot];
-        if entry.parent == u16::MAX {
-            return None;
-        }
-        if entry.parent == parent && entry.label_len() == label.len() && entry.label() == label {
-            return Some(entry);
-        }
-        slot = (slot + 1) & TABLE_MASK;
+    let h = hash_edge_64(parent, label);
+    let s1 = (h as usize) & TABLE_MASK;
+    let e1 = TABLE[s1];
+    if e1.parent == u16::MAX {
+        return None;
     }
+    if e1.matches(parent, label) {
+        return Some(e1);
+    }
+    let s2 = ((h >> 16) as usize) & TABLE_MASK;
+    let e2 = TABLE[s2];
+    if e2.matches(parent, label) {
+        return Some(e2);
+    }
+    None
 }
 
 #[inline(always)]
@@ -139,8 +180,26 @@ fn lookup_suffix_and_domain(body: &[u8]) -> (usize, Option<usize>) {
         None => (0, body),
     };
 
-    let Some(mut node) = lookup_edge(ROOT_PARENT, tld) else {
-        return (tld.len(), None);
+    let mut node = if tld.len() == 2 {
+        let c0 = tld[0].wrapping_sub(b'a');
+        let c1 = tld[1].wrapping_sub(b'a');
+        if c0 < 26 && c1 < 26 {
+            let e = TLD2[(c0 as usize) * 26 + (c1 as usize)];
+            if e.parent == u16::MAX {
+                return (2, None);
+            }
+            e
+        } else {
+            let Some(e) = lookup_edge(ROOT_PARENT, tld) else {
+                return (tld.len(), None);
+            };
+            e
+        }
+    } else {
+        let Some(e) = lookup_edge(ROOT_PARENT, tld) else {
+            return (tld.len(), None);
+        };
+        e
     };
 
     let mut current_len = tld.len();
