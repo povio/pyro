@@ -172,6 +172,8 @@ pub fn install_with(fetchers: FetcherFactory) {
             fetchers: fetchers.clone(),
             referenced_images: Default::default(),
             last_image_owners_stamp: Default::default(),
+            last_interaction: Default::default(),
+            uses_scroll_markers: Default::default(),
         }) as Rc<dyn GeometrySource>
     })));
 }
@@ -232,6 +234,19 @@ fn request_options(options: &pyro_render::FetchOptions) -> pyro_dom::layout::Sub
         referrer: options.referrer.as_ref().map(|url| url.as_str().to_owned()),
         referrer_policy: options.referrer_policy.clone(),
     }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct InteractionState {
+    hovered: Option<u64>,
+    focused: Option<u64>,
+    active: Option<u64>,
+    focus_visible: bool,
+    vertical_scroll_disabled: bool,
+    navigation_urls: (Option<String>, Option<String>, Option<String>),
+    marker_group: Option<(u64, bool)>,
+    selection: Option<(u64, u64)>,
+    style_only: bool,
 }
 
 #[derive(Clone)]
@@ -300,6 +315,8 @@ pub struct BlitzGeometry {
     /// references is released ([`BlitzGeometry::retain_referenced_images`]).
     referenced_images: RefCell<rustc_hash::FxHashSet<pyro_dom::layout::LayoutBodyKey>>,
     last_image_owners_stamp: std::cell::Cell<Option<(u64, u64)>>,
+    last_interaction: RefCell<Option<InteractionState>>,
+    uses_scroll_markers: std::cell::Cell<bool>,
 }
 
 impl Drop for BlitzGeometry {
@@ -584,115 +601,6 @@ impl BlitzGeometry {
         Some((snap, base))
     }
 
-    /// The document as a keyed node list for this page's Blitz document.
-    fn snapshot(&self, dom: &Dom, style: &StyleEngine) -> Option<Snapshot> {
-        let t = pyro_render::profiling::on().then(Instant::now);
-        let doc = style.document();
-        let base = self.document_base(dom, doc);
-        let location = dom.document_url_parsed(doc).ok().flatten().map_or("", url::Url::as_str);
-        let quirks_mode = dom.is_quirks_mode(doc);
-        let limited_quirks_mode = dom.is_limited_quirks_mode(doc);
-        *self.snapshot_base.borrow_mut() = (base.text.clone(), location.to_owned());
-        self.snapshot_quirks.set((quirks_mode, limited_quirks_mode));
-        self.snapshot_adopted_version.set(style.adopted_version());
-        let sheets = RefCell::new(HashMap::new());
-        let tree = {
-            let (style_text, stylesheet_href) = Self::render_opts(dom, style, base.parsed.as_ref(), Some(&sheets));
-            let adopted = |scope: NodeId| style.adopted_sheets(scope);
-            let opts = RenderHtml {
-                style_text: &style_text,
-                stylesheet_href: &stylesheet_href,
-                mark: None,
-                adopted: style.has_adopted().then_some(&adopted as _),
-            };
-            Arc::new(Tree::from(dom.render_tree(doc, &opts).ok()?))
-        };
-        let sheets = sheets.into_inner();
-        let v = style.viewport();
-        let dom_frames = dom.frame_table(doc);
-        let frames = if dom_frames.entries.is_empty() {
-            self.had_frames.set(false);
-            std::sync::Arc::new(pyro_render::FrameTableData { nonce: dom_frames.nonce, entries: Default::default() })
-        } else {
-            self.had_frames.set(true);
-            frame_table(dom_frames)
-        };
-        let snap = Snapshot {
-            raster_budget: dom.document_data(doc).ok()?.raster_budget.clone(),
-            frames,
-            html: String::new(),
-            document_url: (!location.is_empty() && location != base.text).then(|| location.to_owned()),
-            base_url: base.text.clone(),
-            sheets,
-            width: v.width,
-            height: v.height,
-            device_scale_factor: v.device_scale_factor,
-            dark: v.color_scheme == pyro_dom::media::ColorScheme::Dark,
-            print: v.print,
-            input: pyro_render::InputCapabilities {
-                pointer: match v.pointer {
-                    pyro_dom::media::Pointer::None => pyro_render::Pointer::None,
-                    pyro_dom::media::Pointer::Fine => pyro_render::Pointer::Fine,
-                    pyro_dom::media::Pointer::Coarse => pyro_render::Pointer::Coarse,
-                },
-                hover: v.hover,
-            },
-            scroll_x: 0.0,
-            media_environment: pyro_render::media_environment(v),
-            scroll_y: 0.0,
-            resource_scope: format!("geometry-{}-{}", self.page, self.resource_document()),
-            live: Some(Live { page: self.page, tree, clip: None, interaction: None }),
-            background: None,
-            canvases: Vec::new(),
-            element_scroll: None,
-            sticky_offsets: None,
-            scroll_targets: None,
-            popover_anchors: dom.popover_anchor_keys(),
-            canvas_drawn_transforms: Vec::new(),
-            animations: None,
-            frame_animations: Vec::new(),
-            transition_frames: Vec::new(),
-            paint_worklets: Vec::new(),
-            layout_worklets: Vec::new(),
-            frame_layout_worklets: Vec::new(),
-            content_visibility: None,
-            xml_document: dom.is_xml_document(doc),
-            iso_8859_8: dom.is_iso_8859_8(doc),
-            charset: Some(dom.charset(doc).to_owned()),
-            quirks_mode,
-            limited_quirks_mode,
-            frame_margin_width: dom.frame_margins(doc).0,
-            frame_margin_height: dom.frame_margins(doc).1,
-            vertical_scroll_disabled: dom.vertical_scroll_disabled(doc),
-            navigation_urls: dom.navigation_urls().clone(),
-            active: dom.activated(doc).map(pyro_dom::snapshot::render_key),
-            visited_urls: Vec::new(),
-            focus_visible: dom.focus_visible(doc),
-            content_language: dom.content_language(doc).map(str::to_owned),
-            registered_properties: style
-                .registered_properties()
-                .iter()
-                .map(|p| (p.name.clone(), p.syntax.clone(), p.inherits, p.initial_value.clone()))
-                .collect(),
-            selection: None,
-            highlights: Vec::new(),
-            control_selection: None,
-            selected_replaced: Vec::new(),
-            highlighted_replaced: Vec::new(),
-            caret: None,
-            url_target: dom.url_target_element(doc).map(pyro_dom::snapshot::render_key),
-            image_time_ms: 0.0,
-            image_anim_times: Vec::new(),
-            video_cues: Vec::new(),
-            frame_video_cues: Vec::new(),
-            delta: None,
-        };
-        if let Some(t) = t {
-            SNAPSHOT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        }
-        Some(snap)
-    }
-
     /// Helper to update canvas placeholders only when they change or transition to empty.
     fn sync_canvas_placeholders(&self, r: &mut Renderer, dom: &Dom) {
         let sizes = dom.canvas_placeholder_sizes();
@@ -714,12 +622,40 @@ impl BlitzGeometry {
         let active = dom.activated(doc).map(pyro_dom::snapshot::render_key);
         let focus_visible = dom.focus_visible(doc);
         let vertical_scroll_disabled = dom.vertical_scroll_disabled(doc);
-        let navigation_urls = dom.navigation_urls().clone();
+        let nav_urls_ref = dom.navigation_urls();
         let marker_group = dom.marker_focus(doc).map(|(owner, ring)| (pyro_dom::snapshot::render_key(owner), ring));
         // pyro: what the selection holds relevant to the user (`content-visibility: auto`).
         let selection = dom
             .selection_nodes()
             .map(|(first, last)| (pyro_dom::snapshot::render_key(first), pyro_dom::snapshot::render_key(last)));
+        if !self.uses_scroll_markers.get() {
+            if let Some(prev) = self.last_interaction.borrow().as_ref() {
+                if prev.hovered == hovered
+                    && prev.focused == focused
+                    && prev.active == active
+                    && prev.focus_visible == focus_visible
+                    && prev.vertical_scroll_disabled == vertical_scroll_disabled
+                    && prev.navigation_urls == *nav_urls_ref
+                    && prev.marker_group == marker_group
+                    && prev.selection == selection
+                    && (!prev.style_only || style_only)
+                {
+                    return;
+                }
+            }
+        }
+        let navigation_urls = nav_urls_ref.clone();
+        *self.last_interaction.borrow_mut() = Some(InteractionState {
+            hovered,
+            focused,
+            active,
+            focus_visible,
+            vertical_scroll_disabled,
+            navigation_urls: navigation_urls.clone(),
+            marker_group,
+            selection,
+            style_only,
+        });
         RENDERER.with(|r| {
             if let Ok(mut r) = r.try_borrow_mut() {
                 if let Some(r) = r.as_mut() {
@@ -728,7 +664,9 @@ impl BlitzGeometry {
                     dom.set_selection_tracked(r.has_content_visibility_auto(self.page));
                     r.set_content_visibility_selection(self.page, selection);
                     r.set_interaction_states(self.page, hovered, focused, active, focus_visible, vertical_scroll_disabled, navigation_urls, style_only);
-                    if r.uses_scroll_markers(self.page) {
+                    let uses_markers = r.uses_scroll_markers(self.page);
+                    self.uses_scroll_markers.set(uses_markers);
+                    if uses_markers {
                         let target_states = r.scroll_target_states(self.page);
                         dom.set_scroll_target_states(
                             doc,
@@ -938,64 +876,40 @@ impl BlitzGeometry {
             }
         }
         *self.sheets.borrow_mut() = Self::sheet_hashes(dom, style);
+        self.last_interaction.borrow_mut().take();
         let fetcher = self.fetcher.borrow().clone();
-        let has_mirror = RENDERER.with(|r| {
-            r.try_borrow().ok().is_some_and(|r| r.as_ref().is_some_and(|r| r.has_mirror(self.page)))
+        let Some((snap, base)) = self.snapshot_header(dom, style) else { return };
+        let timings = RENDERER.with(|r| {
+            let mut r = r.try_borrow_mut().ok()?;
+            guarded(r.get_or_insert_with(new_layout_renderer), self.page, |r| {
+                r.set_page_classic_scrollbars(self.page, v.classic_scrollbars);
+                self.sync_canvas_placeholders(r, dom);
+                let mut visit_fn = |cb: &mut dyn FnMut(pyro_dom::snapshot::VisitNode<'_>)| {
+                    let t = pyro_render::profiling::on().then(Instant::now);
+                    let sheets = RefCell::new(HashMap::new());
+                    {
+                        let (style_text, stylesheet_href) = Self::render_opts(dom, style, base.parsed.as_ref(), Some(&sheets));
+                        let adopted = |scope: NodeId| style.adopted_sheets(scope);
+                        let opts = RenderHtml {
+                            style_text: &style_text,
+                            stylesheet_href: &stylesheet_href,
+                            mark: None,
+                            adopted: style.has_adopted().then_some(&adopted as _),
+                        };
+                        let _ = dom.visit_render_tree(style.document(), &opts, cb);
+                    }
+                    if let Some(t) = t {
+                        SNAPSHOT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    sheets.into_inner()
+                };
+                if style_only {
+                    r.sync_style_direct(&snap, &fetcher, &mut visit_fn).ok()
+                } else {
+                    r.sync_layout_direct(&snap, &fetcher, &mut visit_fn).ok()
+                }
+            })
         });
-        let same_base_for_rebuild = last.is_some() && {
-            let base = self.document_base(dom, style.document());
-            let location = dom.document_url_parsed(style.document()).ok().flatten().map_or("", url::Url::as_str);
-            let previous = self.snapshot_base.borrow();
-            previous.0 == base.text && previous.1 == location
-        };
-        let timings = if !has_mirror || !same_base_for_rebuild {
-            let Some((snap, base)) = self.snapshot_header(dom, style) else { return };
-            RENDERER.with(|r| {
-                let mut r = r.try_borrow_mut().ok()?;
-                guarded(r.get_or_insert_with(new_layout_renderer), self.page, |r| {
-                    r.set_page_classic_scrollbars(self.page, v.classic_scrollbars);
-                    self.sync_canvas_placeholders(r, dom);
-                    let mut visit_fn = |cb: &mut dyn FnMut(pyro_dom::snapshot::VisitNode<'_>)| {
-                        let t = pyro_render::profiling::on().then(Instant::now);
-                        let sheets = RefCell::new(HashMap::new());
-                        {
-                            let (style_text, stylesheet_href) = Self::render_opts(dom, style, base.parsed.as_ref(), Some(&sheets));
-                            let adopted = |scope: NodeId| style.adopted_sheets(scope);
-                            let opts = RenderHtml {
-                                style_text: &style_text,
-                                stylesheet_href: &stylesheet_href,
-                                mark: None,
-                                adopted: style.has_adopted().then_some(&adopted as _),
-                            };
-                            let _ = dom.visit_render_tree(style.document(), &opts, cb);
-                        }
-                        if let Some(t) = t {
-                            SNAPSHOT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                        }
-                        sheets.into_inner()
-                    };
-                    if style_only {
-                        r.sync_style_direct(&snap, &fetcher, &mut visit_fn).ok()
-                    } else {
-                        r.sync_layout_direct(&snap, &fetcher, &mut visit_fn).ok()
-                    }
-                })
-            })
-        } else {
-            let Some(snap) = self.snapshot(dom, style) else { return };
-            RENDERER.with(|r| {
-                let mut r = r.try_borrow_mut().ok()?;
-                guarded(r.get_or_insert_with(new_layout_renderer), self.page, |r| {
-                    r.set_page_classic_scrollbars(self.page, v.classic_scrollbars);
-                    self.sync_canvas_placeholders(r, dom);
-                    if style_only {
-                        r.sync_style(&snap, &fetcher).ok()
-                    } else {
-                        r.sync_layout(&snap, &fetcher).ok()
-                    }
-                })
-            })
-        };
         if let Some(t) = timings {
             self.last_image_owners_stamp.set(None);
             self.retain_referenced_images();
@@ -1661,6 +1575,60 @@ impl GeometrySource for BlitzGeometry {
             profile::add(2, t.elapsed());
         }
         w
+    }
+
+    fn visit_geometry(
+        &self,
+        on_box: &mut dyn FnMut(u64, ExternalBox),
+        on_sticky: &mut dyn FnMut(u64, ExternalSticky),
+    ) -> Option<(f64, f64)> {
+        let t = profile::on().then(Instant::now);
+        let mut on_b = |k: u64, b: pyro_render::LayoutBox| on_box(k, external(b));
+        let mut on_s = |k: u64, s: pyro_render::StickyBox| on_sticky(k, external_sticky(s));
+        let (w, h, scene) = RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.visit_page_layout(self.page, &mut on_b, &mut on_s))?;
+        READ_NS.fetch_add(scene.as_nanos() as u64, Ordering::Relaxed);
+        if let Some(t) = t {
+            profile::add(2, t.elapsed());
+        }
+        Some((w, h))
+    }
+
+    fn visit_words(
+        &self,
+        within: Option<u64>,
+        on_word: &mut dyn FnMut(u64, ExternalWord),
+    ) -> Option<()> {
+        let t_prof = profile::on().then(Instant::now);
+        let t_read = pyro_render::profiling::on().then(Instant::now);
+        let mut on_w = |k: u64, w: pyro_render::TextWord| {
+            on_word(
+                k,
+                ExternalWord {
+                    x: w.x,
+                    y: w.y,
+                    width: w.width,
+                    height: w.height,
+                    fixed: w.fixed,
+                    vertical_edges: w.vertical_edges,
+                    edges: w.edges,
+                },
+            );
+        };
+        let res = RENDERER.with(|r| {
+            let r = r.try_borrow().ok()?;
+            let r = r.as_ref()?;
+            match within {
+                Some(key) => r.visit_subtree_words(self.page, key, &mut on_w),
+                None => r.visit_page_words(self.page, &mut on_w),
+            }
+        });
+        if let Some(t) = t_read {
+            READ_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        if let Some(t) = t_prof {
+            profile::add(2, t.elapsed());
+        }
+        res
     }
 
     fn sticky_element(&self, key: u64) -> Option<ExternalSticky> {
@@ -2451,6 +2419,8 @@ mod tests {
             fetchers: Rc::new(|_| std::sync::Arc::new(NoFetch)),
             referenced_images: Default::default(),
             last_image_owners_stamp: Default::default(),
+            last_interaction: Default::default(),
+            uses_scroll_markers: Default::default(),
         };
         assert_eq!(g.base_url.borrow().text, "about:blank");
         assert_eq!(g.base_url.borrow().parsed.as_ref().map(|u| u.as_str()), Some("about:blank"));

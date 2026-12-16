@@ -1243,7 +1243,7 @@ impl Layout {
             }
         }
         let started = flow_stats::enabled().then(std::time::Instant::now);
-        let result = Rc::new(source.geometry().map(|g| LayoutResult::from_external(dom, g)).unwrap_or_default());
+        let result = Rc::new(LayoutResult::from_source(dom, &**source).unwrap_or_default());
         if let Some(t) = started {
             flow_stats::record(None, self.sync_key(dom), t.elapsed());
         }
@@ -1262,7 +1262,7 @@ impl Layout {
             }
         }
         let started = flow_stats::enabled().then(std::time::Instant::now);
-        let result = Rc::new(source.text_words().map(|w| TextResult::from_words(dom, w)).unwrap_or_default());
+        let result = Rc::new(TextResult::from_source(dom, &**source, None).unwrap_or_default());
         if let Some(t) = started {
             flow_stats::record(None, self.sync_key(dom), t.elapsed());
         }
@@ -1283,8 +1283,8 @@ impl Layout {
                 return r.clone();
             }
         }
-        match source.subtree_words(crate::snapshot::render_key(within)) {
-            Some(words) => Rc::new(TextResult::from_words(dom, words)),
+        match TextResult::from_source(dom, &**source, Some(crate::snapshot::render_key(within))) {
+            Some(tr) => Rc::new(tr),
             None => self.text_result(dom),
         }
     }

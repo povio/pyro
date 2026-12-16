@@ -2469,7 +2469,7 @@ impl Renderer {
         live: &Live,
         fetcher: &Arc<dyn Fetcher>,
         style_only: bool,
-        visit_fn: Option<&mut dyn FnMut(&mut dyn FnMut(pyro_dom::snapshot::VisitNode<'_>)) -> HashMap<String, String>>,
+        mut visit_fn: Option<&mut dyn FnMut(&mut dyn FnMut(pyro_dom::snapshot::VisitNode<'_>)) -> HashMap<String, String>>,
     ) -> MirrorStats {
         let classic = self.effective_classic_scrollbars(live.page);
         let mut key = viewport_key(snap);
@@ -2503,9 +2503,10 @@ impl Renderer {
                 }
                 m.doc.set_navigation_urls(navigation_urls_of(&snap.navigation_urls));
                 m.doc.set_frame_table(snap.frames.clone());
-                let res = match &snap.delta {
-                    Some(ops) => m.apply_delta(ops),
-                    None => m.apply(&live.tree, &snap.sheets),
+                let res = match (&snap.delta, visit_fn.as_deref_mut()) {
+                    (Some(ops), _) => m.apply_delta(ops),
+                    (None, Some(vf)) => m.apply_from_visit(vf),
+                    (None, None) => m.apply(&live.tree, &snap.sheets),
                 };
                 match res {
                     Ok(mutations) => {
@@ -5569,6 +5570,74 @@ impl Renderer {
         let g = &m.geometry;
         let within = m.node(key)?;
         Some(g.subtree_words(&m.doc, within).into_iter().filter_map(|w| Some((m.key_of(w.node)?, w))).collect())
+    }
+
+    /// Zero-alloc visitor variant of [`Self::page_layout`]: streams `(key, box)` and
+    /// `(key, sticky)` directly to callbacks and returns `(document_width, document_height, scene_duration)`.
+    pub fn visit_page_layout(
+        &self,
+        page: u64,
+        on_box: &mut dyn FnMut(u64, LayoutBox),
+        on_sticky: &mut dyn FnMut(u64, StickyBox),
+    ) -> Option<(f64, f64, std::time::Duration)> {
+        let t = Instant::now();
+        let m = self.mirrors.get(&page)?;
+        let g = &m.geometry;
+        let doc = &m.doc;
+        let mut stack: Vec<_> = doc.try_root_element().map(|root| root.id).into_iter().collect();
+        let mut children: Vec<blitz_dom::NodeId> = Vec::new();
+        while let Some(id) = stack.pop() {
+            let Some(node) = doc.get_node(id) else { continue };
+            if node.children.len() > 1 {
+                children.clear();
+                children.extend_from_slice(&node.children);
+                hit::order_items(doc, id, &mut children);
+                stack.extend(children.iter().rev().copied());
+            } else if let Some(&only) = node.children.first() {
+                stack.push(only);
+            }
+            if !node.is_element() {
+                continue;
+            }
+            let rendered = node.primary_styles().is_some_and(|s| !s.clone_display().is_none());
+            if !rendered {
+                continue;
+            }
+            let (Some(key), Some(b)) = (m.key_of(id), g.element_box(doc, id)) else { continue };
+            if b.position == BoxPosition::Sticky {
+                let (mut s, cb) = g.sticky_box(doc, id);
+                s.cb = cb.and_then(|cb| m.key_of(cb));
+                on_sticky(key, s);
+            }
+            on_box(key, b);
+        }
+        let (document_width, document_height) = self.document_size(page)?;
+        Some((document_width, document_height, t.elapsed()))
+    }
+
+    /// Zero-alloc visitor variant of [`Self::page_words`].
+    pub fn visit_page_words(&self, page: u64, on_word: &mut dyn FnMut(u64, TextWord)) -> Option<()> {
+        let m = self.mirrors.get(&page)?;
+        let g = &m.geometry;
+        g.visit_text_words(&m.doc, |w| {
+            if let Some(key) = m.key_of(w.node) {
+                on_word(key, w);
+            }
+        });
+        Some(())
+    }
+
+    /// Zero-alloc visitor variant of [`Self::subtree_words`].
+    pub fn visit_subtree_words(&self, page: u64, key: u64, on_word: &mut dyn FnMut(u64, TextWord)) -> Option<()> {
+        let m = self.mirrors.get(&page)?;
+        let g = &m.geometry;
+        let within = m.node(key)?;
+        g.visit_subtree_words(&m.doc, within, |w| {
+            if let Some(key) = m.key_of(w.node) {
+                on_word(key, w);
+            }
+        });
+        Some(())
     }
 
     /// The `position: sticky` elements of `page`'s persistent document as

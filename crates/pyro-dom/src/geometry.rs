@@ -1064,6 +1064,36 @@ pub trait GeometrySource {
     fn subtree_words(&self, _key: u64) -> Option<Vec<(u64, ExternalWord)>> {
         None
     }
+    /// Zero-alloc visitor variant of [`Self::geometry`].
+    fn visit_geometry(
+        &self,
+        on_box: &mut dyn FnMut(u64, ExternalBox),
+        on_sticky: &mut dyn FnMut(u64, ExternalSticky),
+    ) -> Option<(f64, f64)> {
+        let g = self.geometry()?;
+        for (k, b) in g.boxes {
+            on_box(k, b);
+        }
+        for (k, s) in g.sticky {
+            on_sticky(k, s);
+        }
+        Some((g.document_width, g.document_height))
+    }
+    /// Zero-alloc visitor variant of [`Self::text_words`] / [`Self::subtree_words`].
+    fn visit_words(
+        &self,
+        within: Option<u64>,
+        on_word: &mut dyn FnMut(u64, ExternalWord),
+    ) -> Option<()> {
+        let words = match within {
+            Some(key) => self.subtree_words(key)?,
+            None => self.text_words()?,
+        };
+        for (k, w) in words {
+            on_word(k, w);
+        }
+        Some(())
+    }
     /// The `position: sticky` elements as of the last sync, with their
     /// inputs: [`ExternalGeometry::sticky`] without the boxes.
     fn sticky_elements(&self) -> Vec<(u64, ExternalSticky)> {
@@ -1641,6 +1671,30 @@ impl TextResult {
         }
         out
     }
+
+    pub fn from_source(dom: &Dom, source: &dyn GeometrySource, within: Option<u64>) -> Option<TextResult> {
+        let mut out = TextResult::default();
+        let mut seen = FxHashSet::default();
+        source.visit_words(within, &mut |key, w| {
+            let Some(node) = node_of(dom, key) else { return };
+            let (Some(first), Some(last)) = (w.edges.first(), w.edges.last()) else { return };
+            let rect = Rect { x: w.x, y: w.y, width: w.width, height: w.height };
+            let (start, end) = (first.0.min(last.0), first.0.max(last.0));
+            let union = out.texts.entry(node).or_insert((rect, w.fixed));
+            if seen.insert(node) {
+                *union = (rect, w.fixed);
+            } else {
+                let r = union.0;
+                let (x0, y0) = (r.x.min(rect.x), r.y.min(rect.y));
+                let (x1, y1) = ((r.x + r.width).max(rect.x + rect.width), (r.y + r.height).max(rect.y + rect.height));
+                union.0 = Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+            }
+            let idx = out.text_runs.len();
+            out.text_runs.push(TextRun { node, start, end, rect, fixed: w.fixed, vertical_edges: w.vertical_edges, edges: w.edges.into() });
+            out.text_runs_by_node.entry(node).or_default().push(idx);
+        })?;
+        Some(out)
+    }
 }
 
 /// One stacking level of a paint key: (layer, z-index, box order).
@@ -1709,6 +1763,29 @@ impl LayoutResult {
             }
         }
         out
+    }
+
+    pub fn from_source(dom: &Dom, source: &dyn GeometrySource) -> Option<LayoutResult> {
+        let mut out = LayoutResult::default();
+        let mut sticky = FxHashMap::default();
+        let mut i = 0u32;
+        let (document_width, document_height) = source.visit_geometry(
+            &mut |key, b| {
+                if let Some(el) = node_of(dom, key) {
+                    i += 1;
+                    out.insert_box(dom, el, LayoutBox::from_external(&b, i));
+                }
+            },
+            &mut |key, s| {
+                if let Some(el) = node_of(dom, key) {
+                    sticky.insert(el, s);
+                }
+            },
+        )?;
+        out.sticky = sticky;
+        out.document_width = document_width;
+        out.document_height = document_height;
+        Some(out)
     }
 
     /// Adds `el`'s box, inheriting the positioned layer from the nearest

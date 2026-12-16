@@ -1282,6 +1282,283 @@ impl Mirror {
         self.debug_check_keys();
         Ok(mutations)
     }
+
+    /// Zero-copy [`Self::apply`] using `Dom::visit_render_tree`: compares borrowed `VisitNode`
+    /// data directly against the existing mirror and only allocates `TreeKind` for new or
+    /// changed nodes.
+    pub(crate) fn apply_from_visit(
+        &mut self,
+        visit_fn: &mut dyn FnMut(&mut dyn FnMut(pyro_dom::snapshot::VisitNode<'_>)) -> HashMap<String, String>,
+    ) -> Result<u32, Rebuild> {
+        use pyro_dom::snapshot::VisitNode;
+        self.evict_all_parked();
+        let Mirror { doc, keys, dom_slots, extra_nodes, top: old_top, scratch, .. } = self;
+
+        let nonce = doc.snapshot_nonce().to_owned();
+        let mut new_keys: Vec<u64> = Vec::new();
+        let mut parents: Vec<u32> = Vec::new();
+        let mut kinds: Vec<Option<TreeKind>> = Vec::new();
+        let mut content_dirty: Vec<bool> = Vec::new();
+        let mut is_textarea_node: Vec<bool> = Vec::new();
+        let mut kids: Vec<Vec<u64>> = Vec::new();
+        let mut top: Vec<u64> = Vec::new();
+        let mut links: Vec<(u64, String, String)> = Vec::new();
+        let mut has_textarea = false;
+        let mut malformed = false;
+
+        scratch.index.clear();
+        scratch.replace.clear();
+
+        let sheets = visit_fn(&mut |vn| {
+            if malformed {
+                return;
+            }
+            let (key, parent) = match &vn {
+                VisitNode::Text { key, parent, .. } => (*key, *parent),
+                VisitNode::Element { key, parent, .. } => (*key, *parent),
+            };
+            let idx = new_keys.len();
+            if scratch.index.insert(key, idx).is_some() {
+                malformed = true;
+                return;
+            }
+            new_keys.push(key);
+            parents.push(parent);
+            kids.push(Vec::new());
+            match parent {
+                TOP => top.push(key),
+                p => kids[p as usize].push(key),
+            }
+
+            let existing = lookup_node(dom_slots, extra_nodes, key);
+            let mut is_ta = false;
+            if let VisitNode::Element { name, attrs, .. } = &vn {
+                if name.local == blitz_dom::local_name!("textarea") {
+                    has_textarea = true;
+                    is_ta = true;
+                } else if name.local == blitz_dom::local_name!("link") {
+                    let sheet = attrs
+                        .iter()
+                        .find(|a| blitz_dom::engine_field(&nonce, &a.name).as_deref() == Some(blitz_dom::SHEET_ATTRIBUTE))
+                        .map(|a| a.value.as_ref());
+                    let url = attrs
+                        .iter()
+                        .find(|a| a.name.local == blitz_dom::local_name!("href"))
+                        .map(|a| a.value.as_ref());
+                    if let (Some(s), Some(u)) = (sheet, url) {
+                        links.push((key, s.to_owned(), u.to_owned()));
+                    }
+                } else if name.local == blitz_dom::local_name!("input") {
+                    if let Some(id) = existing {
+                        let is_type = |a: &QualName| a.local == blitz_dom::local_name!("type");
+                        let now = attrs.iter().find(|a| is_type(&a.name)).map(|a| a.value.to_ascii_lowercase());
+                        let before = doc.get_node(id).and_then(|node| {
+                            node.element_data()?
+                                .attrs
+                                .iter()
+                                .find(|a| is_type(&a.name))
+                                .map(|a| a.value.to_ascii_lowercase())
+                        });
+                        if now != before {
+                            scratch.replace.insert(key);
+                        }
+                    }
+                }
+            }
+            is_textarea_node.push(is_ta);
+
+            let (dirty, need_kind) = match existing {
+                Some(id) if same_kind_visit(doc, id, &vn) => {
+                    let cd = differs_visit(doc, id, &vn);
+                    (cd, cd || is_ta)
+                }
+                _ => (true, true),
+            };
+            content_dirty.push(dirty);
+            kinds.push(need_kind.then(|| visit_to_tree_kind(&vn)));
+        });
+
+        if malformed {
+            return Err(Rebuild::Malformed);
+        }
+
+        let changed_sheets: Vec<String> = sheets
+            .iter()
+            .filter(|(url, text)| self.sheets.get(*url) != Some(text))
+            .map(|(u, _)| u.clone())
+            .collect();
+
+        // Gone, or now a node of another kind under the same key.
+        let mut old_len = 0usize;
+        scratch.removed.clear();
+        for &(id, key) in keys.iter() {
+            if id == NodeId::default() {
+                continue;
+            }
+            old_len += 1;
+            let gone = match scratch.index.get(&key) {
+                None => true,
+                Some(&i) => {
+                    // If `kinds[i]` is `Some` only because `same_kind_visit` was false (or new/dirty),
+                    // check `same_kind` when `kinds[i]` is `Some` and `!content_dirty[i]` wasn't verified.
+                    match &kinds[i] {
+                        Some(k) => !same_kind(doc, id, k),
+                        None => false, // `None` guarantees `same_kind_visit` was true.
+                    }
+                }
+            };
+            if gone {
+                scratch.removed.insert(key);
+            }
+        }
+
+        // The `<textarea>` of a changed text node or child list.
+        if has_textarea {
+            for (i, &key) in new_keys.iter().enumerate() {
+                let cd = content_dirty[i];
+                let ch_dirty = match lookup_node(dom_slots, extra_nodes, key) {
+                    None => true,
+                    Some(id) => !children_match(doc, keys, id, &kids[i]),
+                };
+                if !(cd || ch_dirty) {
+                    continue;
+                }
+                let mut outer = None;
+                let mut j = i as u32;
+                while j != TOP {
+                    if is_textarea_node[j as usize] {
+                        outer = Some(new_keys[j as usize]);
+                    }
+                    j = parents[j as usize];
+                }
+                if let Some(k) = outer.filter(|&k| lookup_node(dom_slots, extra_nodes, k).is_some()) {
+                    scratch.replace.insert(k);
+                }
+            }
+        }
+
+        scratch.removed.extend(scratch.replace.iter().copied());
+        let created_count = new_keys
+            .iter()
+            .filter(|k| lookup_node(dom_slots, extra_nodes, **k).is_none() || scratch.removed.contains(*k))
+            .count();
+        if (scratch.removed.len() + created_count) * 2 > new_keys.len().max(old_len) {
+            return Err(Rebuild::Changes);
+        }
+
+        let mut mutations = 0u32;
+        let mut m = doc.mutate();
+
+        // 1. Drop removed subtrees, keeping surviving moved nodes.
+        let mut drop_by_parent: FxHashMap<Option<NodeId>, Vec<NodeId>> = FxHashMap::default();
+        let mut parent_order: Vec<Option<NodeId>> = Vec::new();
+        for key in &scratch.removed {
+            let Some(id) = lookup_node(dom_slots, extra_nodes, *key) else { continue };
+            let Some(node) = m.doc.get_node(id) else { continue };
+            let parent_removed = node
+                .parent
+                .and_then(|pid| key_of_in(keys, pid))
+                .is_some_and(|p| scratch.removed.contains(&p));
+            if parent_removed {
+                continue;
+            }
+            let parent_id = node.parent;
+            let mut stack: Vec<NodeId> = node.children.iter().copied().collect();
+            while let Some(cid) = stack.pop() {
+                if let Some(ckey) = key_of_in(keys, cid) {
+                    if scratch.removed.contains(&ckey) {
+                        if let Some(cn) = m.doc.get_node(cid) {
+                            stack.extend(cn.children.iter().copied());
+                        }
+                    } else {
+                        m.remove_node(cid);
+                    }
+                }
+            }
+            drop_by_parent
+                .entry(parent_id)
+                .or_insert_with(|| {
+                    parent_order.push(parent_id);
+                    Vec::new()
+                })
+                .push(id);
+            mutations += 1;
+        }
+        for parent_id in parent_order {
+            let ids = drop_by_parent.remove(&parent_id).unwrap();
+            match (parent_id, ids.len() > 1) {
+                (Some(pid), true) => m.remove_and_drop_children(pid, &ids),
+                _ => {
+                    for id in ids {
+                        m.remove_and_drop_node(id);
+                    }
+                }
+            }
+        }
+        for key in &scratch.removed {
+            if let Some(id) = lookup_node(dom_slots, extra_nodes, *key) {
+                if (*key >> 62) == 1 {
+                    m.doc.mark_adopted_stylesheet(id, false);
+                }
+                set_key(keys, dom_slots, extra_nodes, id, None);
+            }
+        }
+
+        // 2. Create new nodes, update changed ones.
+        scratch.created.clear();
+        for (i, &key) in new_keys.iter().enumerate() {
+            match lookup_node(dom_slots, extra_nodes, key) {
+                None => {
+                    scratch.created.insert(key);
+                    let kind = kinds[i].as_ref().expect("created node has kind");
+                    let id = create_with_key(&mut m, key, kind);
+                    set_key(keys, dom_slots, extra_nodes, id, Some(key));
+                    mutations += 1;
+                }
+                Some(id) => {
+                    if content_dirty[i] {
+                        let kind = kinds[i].as_ref().expect("dirty node has kind");
+                        update_known_dirty(&mut m, id, kind);
+                        mutations += 1;
+                    }
+                }
+            }
+        }
+
+        // 3. Children in order, parents first.
+        let root = m.doc.root_node().id;
+        let renewed = |want: &[u64]| want.iter().any(|k| scratch.created.contains(k));
+        if *old_top != top || renewed(&top) {
+            mutations += reorder(&mut m, root, &top, keys, dom_slots, extra_nodes);
+            *old_top = top;
+        }
+        for (i, &key) in new_keys.iter().enumerate() {
+            let want = &kids[i];
+            let id = lookup_node(dom_slots, extra_nodes, key).expect("entry");
+            if !children_match(m.doc, keys, id, want) || renewed(want) {
+                mutations += reorder(&mut m, id, want, keys, dom_slots, extra_nodes);
+            }
+        }
+
+        // 4. Linked sheets whose text changed.
+        if !changed_sheets.is_empty() {
+            let href = QualName::new(None, blitz_dom::ns!(), blitz_dom::local_name!("href"));
+            for (key, sheet, url) in links {
+                if changed_sheets.iter().any(|s| s == &sheet) {
+                    if let Some(id) = lookup_node(dom_slots, extra_nodes, key) {
+                        m.set_attribute(id, href.clone(), &url);
+                        mutations += 1;
+                    }
+                }
+            }
+        }
+        drop(m);
+        self.sheets = sheets;
+        self.tree = None;
+        *self.hit_special_nodes.borrow_mut() = None;
+        self.debug_check_keys();
+        Ok(mutations)
+    }
 }
 
 impl Mirror {
@@ -1691,7 +1968,63 @@ fn differs(doc: &BaseDocument, id: NodeId, kind: &TreeKind) -> bool {
     }
 }
 
-/// Brings an existing node to `kind` (same element name or both text),
+#[inline]
+fn same_kind_visit(doc: &BaseDocument, id: NodeId, vn: &pyro_dom::snapshot::VisitNode<'_>) -> bool {
+    use pyro_dom::snapshot::VisitNode;
+    let Some(node) = doc.get_node(id) else { return false };
+    match vn {
+        VisitNode::Text { .. } => node.text_data().is_some(),
+        VisitNode::Element { name, .. } => node.element_data().is_some_and(|el| el.name == **name),
+    }
+}
+
+fn differs_visit(doc: &BaseDocument, id: NodeId, vn: &pyro_dom::snapshot::VisitNode<'_>) -> bool {
+    use pyro_dom::snapshot::VisitNode;
+    let Some(node) = doc.get_node(id) else { return true };
+    match vn {
+        VisitNode::Text { text, .. } => node.text_data().is_none_or(|t| t.content != *text),
+        VisitNode::Element { attrs, .. } => match node.element_data() {
+            None => true,
+            Some(el) => {
+                let nonce = doc.snapshot_nonce();
+                fn val_of<'a>(a: &'a pyro_dom::snapshot::RAttr<'_>) -> &'a str {
+                    if a.valueless { "" } else { a.value.as_ref() }
+                }
+                let has_reserved = !el.attrs.reserved_slice().is_empty();
+                if !has_reserved && !attrs.iter().any(|a| is_reserved_attr(nonce, &a.name)) {
+                    let have = el.attrs.as_slice();
+                    if have.len() == attrs.len()
+                        && have.iter().zip(attrs.iter()).all(|(a, b)| a.name == *b.name && a.value == val_of(b))
+                    {
+                        return false;
+                    }
+                    return have.iter().any(|a| !attrs.iter().any(|b| *b.name == a.name))
+                        || attrs.iter().any(|b| !have.iter().any(|a| a.name == *b.name && a.value == val_of(b)));
+                }
+                let have = el.attrs.wire(nonce);
+                have.iter().any(|(a, _)| !attrs.iter().any(|b| *b.name == *a))
+                    || attrs.iter().any(|b| !have.iter().any(|(a, w)| *a == *b.name && w == val_of(b)))
+            }
+        },
+    }
+}
+
+fn visit_to_tree_kind(vn: &pyro_dom::snapshot::VisitNode<'_>) -> TreeKind {
+    use pyro_dom::snapshot::VisitNode;
+    match vn {
+        VisitNode::Text { text, .. } => TreeKind::Text((*text).to_owned()),
+        VisitNode::Element { name, attrs, .. } => TreeKind::Element {
+            name: (*name).clone(),
+            attrs: attrs
+                .iter()
+                .map(|a| {
+                    let v = if a.valueless { String::new() } else { a.value.to_string() };
+                    (a.name.clone().into_owned(), v)
+                })
+                .collect(),
+        },
+    }
+}
 /// comparing against what Blitz holds now. Returns whether it changed it.
 fn update(m: &mut DocumentMutator<'_>, id: NodeId, kind: &TreeKind) -> bool {
     if !differs(m.doc, id, kind) {

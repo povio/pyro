@@ -2727,12 +2727,18 @@ impl Geometry {
         out
     }
 
-    /// The words [`Geometry::text_words`] reports for the text nodes in
-    /// `within`'s subtree, in the same order, with others: the words of the
-    /// inline formatting contexts inside it (in the flat tree pyro-dom mirrors,
-    /// where a slotted node lies below its host) and of the one it lies in.
-    /// Only those contexts are read, not the document.
-    pub(crate) fn subtree_words(&self, doc: &BaseDocument, within: NodeId) -> Vec<TextWord> {
+    pub(crate) fn visit_text_words(&self, doc: &BaseDocument, mut on_word: impl FnMut(TextWord)) {
+        let mut buf = Vec::new();
+        for (id, _) in doc.tree().iter() {
+            buf.clear();
+            self.root_words(doc, id, &mut buf);
+            for w in buf.drain(..) {
+                on_word(w);
+            }
+        }
+    }
+
+    fn subtree_word_roots(&self, doc: &BaseDocument, within: NodeId) -> Vec<NodeId> {
         let mut roots = Vec::new();
         // The context `within` lies in when it is inline content (or no box,
         // `display: contents`): the nearest ancestor that is an inline root,
@@ -2771,11 +2777,31 @@ impl Geometry {
         // `text_words`' order: the slab's.
         roots.sort_unstable_by_key(|id| id.as_u64() as u32);
         roots.dedup();
+        roots
+    }
+
+    /// The words [`Geometry::text_words`] reports for the text nodes in
+    /// `within`'s subtree, in the same order, with others: the words of the
+    /// inline formatting contexts inside it (in the flat tree pyro-dom mirrors,
+    /// where a slotted node lies below its host) and of the one it lies in.
+    /// Only those contexts are read, not the document.
+    pub(crate) fn subtree_words(&self, doc: &BaseDocument, within: NodeId) -> Vec<TextWord> {
         let mut out = Vec::new();
-        for id in roots {
+        for id in self.subtree_word_roots(doc, within) {
             self.root_words(doc, id, &mut out);
         }
         out
+    }
+
+    pub(crate) fn visit_subtree_words(&self, doc: &BaseDocument, within: NodeId, mut on_word: impl FnMut(TextWord)) {
+        let mut buf = Vec::new();
+        for id in self.subtree_word_roots(doc, within) {
+            buf.clear();
+            self.root_words(doc, id, &mut buf);
+            for w in buf.drain(..) {
+                on_word(w);
+            }
+        }
     }
 
     /// The words of inline formatting context `id` (nothing when it is not
