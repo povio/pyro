@@ -487,9 +487,8 @@ impl Surface {
 
     /// Opaque black, premultiplied: what an opaque canvas starts and clears to.
     fn opaque_black(pixmap: &mut Pixmap) {
-        for pixel in pixmap.data_as_u8_slice_mut().chunks_exact_mut(4) {
-            pixel.copy_from_slice(&[0, 0, 0, 255]);
-        }
+        let black = u32::from_ne_bytes([0, 0, 0, 255]);
+        bytemuck::cast_slice_mut::<u8, u32>(pixmap.data_as_u8_slice_mut()).fill(black);
     }
 
     /// An opaque canvas's bitmap after a draw that may have made pixels transparent (`copy`,
@@ -511,12 +510,17 @@ impl Surface {
         let width = usize::from(pixmap.width());
         let data = pixmap.data_as_u8_slice_mut();
         match area {
-            None => data.chunks_exact_mut(4).for_each(|pixel| pixel[3] = 255),
+            None => force_opaque_slice(data),
             Some((x0, y0, x1, y1)) => {
                 let height = data.len() / 4 / width.max(1);
+                let x0 = x0.min(width);
+                let x1 = x1.min(width);
+                if x0 >= x1 {
+                    return;
+                }
                 for y in y0.min(height)..y1.min(height) {
-                    let row = &mut data[(y * width + x0.min(width)) * 4..(y * width + x1.min(width)) * 4];
-                    row.chunks_exact_mut(4).for_each(|pixel| pixel[3] = 255);
+                    let row = &mut data[(y * width + x0) * 4..(y * width + x1) * 4];
+                    force_opaque_slice(row);
                 }
             }
         }
@@ -1109,23 +1113,59 @@ impl Surface {
             self.changed();
             return;
         }
+        let (x0, y0, x1, y1) = device_bounds_in(Some(device), usize::from(w), usize::from(h));
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let opaque = self.opaque && self.layers.is_empty();
+        if clip.is_empty()
+            && axis_aligned
+            && device.x0.fract() == 0.0
+            && device.y0.fract() == 0.0
+            && device.x1.fract() == 0.0
+            && device.y1.fract() == 0.0
+        {
+            let cx0 = (device.x0 as i64).clamp(0, i64::from(w)) as usize;
+            let cy0 = (device.y0 as i64).clamp(0, i64::from(h)) as usize;
+            let cx1 = (device.x1 as i64).clamp(0, i64::from(w)) as usize;
+            let cy1 = (device.y1 as i64).clamp(0, i64::from(h)) as usize;
+            if cx0 < cx1 && cy0 < cy1 {
+                self.flush();
+                let Some(pixmap) = self.pixmap_mut() else { return };
+                let uw = usize::from(w);
+                let data = pixmap.data_as_u8_slice_mut();
+                if opaque {
+                    let black = u32::from_ne_bytes([0, 0, 0, 255]);
+                    for y in cy0..cy1 {
+                        let row = &mut data[(y * uw + cx0) * 4..(y * uw + cx1) * 4];
+                        bytemuck::cast_slice_mut::<u8, u32>(row).fill(black);
+                    }
+                } else {
+                    for y in cy0..cy1 {
+                        data[(y * uw + cx0) * 4..(y * uw + cx1) * 4].fill(0);
+                    }
+                }
+                self.changed();
+                return;
+            }
+        }
         self.flush();
-        let coverage = coverage_with(&mut self.scratch_ctx, &mut self.scratch_pixmap, w, h, &mut |ctx| {
-            ctx.set_transform(transform);
+        let (bw, bh) = ((x1 - x0) as u16, (y1 - y0) as u16);
+        let shift = Affine::translate((-(x0 as f64), -(y0 as f64)));
+        let coverage = coverage_with(&mut self.scratch_ctx, &mut self.scratch_pixmap, bw, bh, &mut |ctx| {
+            ctx.set_transform(shift * transform);
             ctx.fill_rect(&rect);
         });
         let mask = self.clip_mask(clip);
         let Some(pixmap) = self.pixmap_mut() else { return };
-        composite::clear(pixmap.data_as_u8_slice_mut(), &coverage, mask.as_deref().map(Vec::as_slice));
-        // (An opaque canvas clears to opaque black: the premultiplied colour is 0 there. Only the
-        // rectangle's pixels were touched, with a pixel to spare for its antialiased edge.)
-        let edge = |v: f64, limit: u16| v.clamp(0.0, f64::from(limit)) as usize;
-        self.force_opaque_in(Some((
-            edge(device.x0.floor() - 1.0, w),
-            edge(device.y0.floor() - 1.0, h),
-            edge(device.x1.ceil() + 1.0, w),
-            edge(device.y1.ceil() + 1.0, h),
-        )));
+        composite::clear_subrect(
+            pixmap.data_as_u8_slice_mut(),
+            usize::from(w),
+            (x0, y0, x1, y1),
+            &coverage,
+            mask.as_deref().map(Vec::as_slice),
+        );
+        self.force_opaque_in(Some((x0, y0, x1, y1)));
         self.changed();
     }
 
@@ -1284,42 +1324,83 @@ impl Surface {
         // to the source before the filter (and its shadow), so e.g. drop-shadow
         // uses the attenuated alpha and composites the semi-transparent source over it.
         let (emit_alpha, composite_alpha) = if filter.is_some() { (alpha, 1.0) } else { (1.0, alpha) };
-        let mut scratch = take_scratch_ctx(&mut self.scratch_ctx, w, h);
-        emit(
-            &mut scratch.ctx,
-            &mut scratch.resources,
-            paint,
-            state,
-            geometry,
-            emit_alpha,
-            &[],
-            (w, h),
-            clip_pattern_band,
-            draw,
-        );
-        let mut source = take_scratch_pixmap(&mut self.scratch_pixmap, w, h);
-        scratch.ctx.flush();
-        scratch.ctx.render(&mut source, &mut scratch.resources);
-        scratch.ctx.reset();
-        self.scratch_ctx = Some(scratch);
-        // pyro: the filter applies to the draw's output before its shadow and compositing (HTML
-        // canvas drawing model).
-        let mut filtered_source = None;
-        if let (Some(filter), Some(render)) = (filter, FILTER_RENDERER.get()) {
-            if let Some(filtered) = render(&source, filter).filter(|p| p.width() == w && p.height() == h) {
-                filtered_source = Some(filtered);
-            }
+        let uw = usize::from(w);
+        let uh = usize::from(h);
+        let op = state.composite;
+        let dirty_bounds = if filter.is_some() { (0, 0, uw, uh) } else { device_bounds_in(bounds, uw, uh) };
+        let (dx0, dy0, dx1, dy1) = dirty_bounds;
+        if filter.is_none() && composite::bounded(op) && shadow.is_none() && (dx0 >= dx1 || dy0 >= dy1) {
+            return;
         }
+        let use_subrect = filter.is_none()
+            && composite::bounded(op)
+            && dx0 < dx1
+            && dy0 < dy1
+            && (dx1 - dx0) * (dy1 - dy0) <= (uw * uh) / 2;
+        let empty_src = filter.is_none() && composite::bounded(op) && (dx0 >= dx1 || dy0 >= dy1);
+        let (source_opt, src_origin, src_stride, filtered_source) = if empty_src {
+            (None, (0, 0), 0, None)
+        } else if use_subrect {
+            let (bw, bh) = ((dx1 - dx0) as u16, (dy1 - dy0) as u16);
+            let shift = Affine::translate((-(dx0 as f64), -(dy0 as f64)));
+            let shifted_state = DrawState { transform: shift * state.transform, ..state.clone() };
+            let mut sub_ctx = Box::new(Batch { ctx: settings(bw, bh), resources: Resources::new(), ops: 0 });
+            emit(
+                &mut sub_ctx.ctx,
+                &mut sub_ctx.resources,
+                paint,
+                &shifted_state,
+                shift * geometry,
+                emit_alpha,
+                &[],
+                (bw, bh),
+                clip_pattern_band,
+                draw,
+            );
+            let mut sub_pix = Pixmap::new(bw, bh);
+            sub_ctx.ctx.flush();
+            sub_ctx.ctx.render(&mut sub_pix, &mut sub_ctx.resources);
+            (Some(sub_pix), (dx0, dy0), usize::from(bw), None)
+        } else {
+            let mut scratch = take_scratch_ctx(&mut self.scratch_ctx, w, h);
+            emit(
+                &mut scratch.ctx,
+                &mut scratch.resources,
+                paint,
+                state,
+                geometry,
+                emit_alpha,
+                &[],
+                (w, h),
+                clip_pattern_band,
+                draw,
+            );
+            let mut source = take_scratch_pixmap(&mut self.scratch_pixmap, w, h);
+            scratch.ctx.flush();
+            scratch.ctx.render(&mut source, &mut scratch.resources);
+            scratch.ctx.reset();
+            self.scratch_ctx = Some(scratch);
+            // pyro: the filter applies to the draw's output before its shadow and compositing (HTML
+            // canvas drawing model).
+            let mut filtered_source = None;
+            if let (Some(filter), Some(render)) = (filter, FILTER_RENDERER.get()) {
+                if let Some(filtered) = render(&source, filter).filter(|p| p.width() == w && p.height() == h) {
+                    filtered_source = Some(filtered);
+                }
+            }
+            (Some(source), (0, 0), uw, filtered_source)
+        };
         // pyro: the shadow is cast by the whole drawing, also its parts off the bitmap that its
         // offset or blur bring onto it, so (without a filter, which needs the drawing at the
         // bitmap's size) its source is rendered apart, already offset, with room for the blur.
         let shadow_source = match shadow {
-            Some(shadow) if filter.is_none() => Some(shadow_source(
+            Some(shadow) if filter.is_none() => Some(shadow_source_in(
                 &mut self.scratch_shadow,
                 &mut self.scratch_shadow_ctx,
                 paint,
                 state,
                 geometry,
+                bounds,
                 (w, h),
                 &shadow,
                 draw,
@@ -1327,18 +1408,35 @@ impl Surface {
             _ => None,
         };
         let mask = self.clip_mask(state.clip);
-        let op = state.composite;
-        let src_ref = filtered_source.as_ref().unwrap_or(&source);
+        let src_bytes: &[u8] = filtered_source
+            .as_ref()
+            .or(source_opt.as_ref())
+            .map_or(&[], |p| p.data_as_u8_slice());
         let Some(pixmap) = self.pixmap_mut() else {
-            self.scratch_pixmap = Some(source);
+            if !use_subrect {
+                if let Some(source) = source_opt {
+                    self.scratch_pixmap = Some(source);
+                }
+            }
             return;
         };
-        let uw = usize::from(w);
-        let uh = usize::from(h);
-        let dirty_bounds = if filter.is_some() { (0, 0, uw, uh) } else { device_bounds_in(bounds, uw, uh) };
         if let Some(shadow) = shadow {
             let shadow = match shadow_source {
-                Some((ref s, pad)) => {
+                Some(ShadowSource::Empty) => composite::ShadowSubrect { pixels: Vec::new(), x0: 0, y0: 0, w: 0, h: 0 },
+                Some(ShadowSource::Subrect(ref s, sx0, sy0)) => {
+                    let (sw, sh) = (usize::from(s.width()), usize::from(s.height()));
+                    composite::shadow_subrect_at(
+                        s.data_as_u8_slice(),
+                        sw,
+                        sh,
+                        (sx0, sy0),
+                        uw,
+                        uh,
+                        (0, 0, sw, sh),
+                        &shadow,
+                    )
+                }
+                Some(ShadowSource::Padded(ref s, pad)) => {
                     let (sw, sh) = (usize::from(s.width()), usize::from(s.height()));
                     let scan = bounds.map_or((0, 0, sw, sh), |r| {
                         let shifted = Rect::new(
@@ -1360,12 +1458,14 @@ impl Surface {
                         &shadow,
                     )
                 }
-                None => composite::shadow(src_ref.data_as_u8_slice(), uw, uh, &shadow),
+                None => composite::shadow(src_bytes, uw, uh, &shadow),
             };
-            composite::apply_with_shadow_in(
+            composite::apply_with_shadow_subrect_in(
                 pixmap.data_as_u8_slice_mut(),
                 &shadow,
-                src_ref.data_as_u8_slice(),
+                src_bytes,
+                src_origin,
+                src_stride,
                 uw,
                 uh,
                 dirty_bounds,
@@ -1374,9 +1474,11 @@ impl Surface {
                 mask.as_deref().map(Vec::as_slice),
             );
         } else {
-            composite::apply_in(
+            composite::apply_subrect_in(
                 pixmap.data_as_u8_slice_mut(),
-                src_ref.data_as_u8_slice(),
+                src_bytes,
+                src_origin,
+                src_stride,
                 uw,
                 uh,
                 dirty_bounds,
@@ -1385,11 +1487,15 @@ impl Surface {
                 mask.as_deref().map(Vec::as_slice),
             );
         }
-        if let Some((s, _)) = shadow_source {
+        if let Some(ShadowSource::Padded(s, _)) = shadow_source {
             self.scratch_shadow = Some(s);
         }
-        self.scratch_pixmap = Some(source);
-        self.force_opaque();
+        if !use_subrect {
+            if let Some(source) = source_opt {
+                self.scratch_pixmap = Some(source);
+            }
+        }
+        self.force_opaque_in(composite::bounded(op).then_some(dirty_bounds));
         self.changed();
     }
 
@@ -1456,16 +1562,62 @@ fn take_scratch_pixmap(slot: &mut Option<Pixmap>, w: u16, h: u16) -> Pixmap {
     Pixmap::new(w, h)
 }
 
-fn shadow_source(
+fn force_opaque_slice(data: &mut [u8]) {
+    let mut offset = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let chunks = data.len() / 64;
+        if chunks > 0 {
+            // SAFETY: `chunks * 64 <= data.len()`, pointer is valid for 64-byte reads/writes.
+            unsafe {
+                force_opaque_neon(data.as_mut_ptr(), chunks);
+            }
+            offset = chunks * 64;
+        }
+    }
+    for pixel in data[offset..].chunks_exact_mut(4) {
+        pixel[3] = 255;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn force_opaque_neon(mut ptr: *mut u8, chunks: usize) {
+    use std::arch::aarch64::*;
+    unsafe {
+        let mask = vreinterpretq_u8_u32(vdupq_n_u32(u32::from_ne_bytes([0, 0, 0, 255])));
+        for _ in 0..chunks {
+            let p0 = vld1q_u8(ptr);
+            let p1 = vld1q_u8(ptr.add(16));
+            let p2 = vld1q_u8(ptr.add(32));
+            let p3 = vld1q_u8(ptr.add(48));
+            vst1q_u8(ptr, vorrq_u8(p0, mask));
+            vst1q_u8(ptr.add(16), vorrq_u8(p1, mask));
+            vst1q_u8(ptr.add(32), vorrq_u8(p2, mask));
+            vst1q_u8(ptr.add(48), vorrq_u8(p3, mask));
+            ptr = ptr.add(64);
+        }
+    }
+}
+
+enum ShadowSource {
+    Empty,
+    Subrect(Pixmap, isize, isize),
+    Padded(Pixmap, usize),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shadow_source_in(
     scratch_shadow: &mut Option<Pixmap>,
     scratch_shadow_ctx: &mut Option<Box<Batch>>,
     paint: &Paint,
     state: &DrawState<'_>,
     geometry: Affine,
+    bounds: Option<Rect>,
     (w, h): (u16, u16),
     shadow: &Shadow,
     draw: &mut dyn FnMut(&mut RenderContext, &mut Resources),
-) -> (Pixmap, usize) {
+) -> ShadowSource {
     let side = u32::from(w.max(h));
     // Room for the blur (three box passes of `composite::blur_box` each),
     // bounded so the bitmap stays a valid canvas size.
@@ -1473,6 +1625,35 @@ fn shadow_source(
     let box_reach = (composite::blur_box(sigma, usize::try_from(side).unwrap_or(usize::MAX)) * 3 / 2 + 1) as u32;
     let gauss_reach = if sigma > 0.0 && sigma <= 32.0 { (sigma * 3.0).ceil() as u32 + 1 } else { 0 };
     let reach = box_reach.max(gauss_reach);
+    // Geometry within range of the canvas (see `guard`) cannot be offset onto
+    // it from farther than this.
+    let far = 2.0 * (1e6 + 64.0 * f64::from(side));
+    if !(shadow.offset.x.abs() <= far && shadow.offset.y.abs() <= far) {
+        return ShadowSource::Empty;
+    }
+    if let Some(r) = bounds.filter(|r| r.x0.is_finite() && r.y0.is_finite() && r.x1.is_finite() && r.y1.is_finite()) {
+        let reach_i = i64::from(reach);
+        let sx0 = ((r.x0 + shadow.offset.x).floor() - 2.0).max(-reach_i as f64) as i64;
+        let sy0 = ((r.y0 + shadow.offset.y).floor() - 2.0).max(-reach_i as f64) as i64;
+        let sx1 = ((r.x1 + shadow.offset.x).ceil() + 2.0).min(f64::from(w) + reach_i as f64) as i64;
+        let sy1 = ((r.y1 + shadow.offset.y).ceil() + 2.0).min(f64::from(h) + reach_i as f64) as i64;
+        if sx0 >= sx1 || sy0 >= sy1 {
+            return ShadowSource::Empty;
+        }
+        let sw = (sx1 - sx0) as u32;
+        let sh = (sy1 - sy0) as u32;
+        if u64::from(sw) * u64::from(sh) <= (u64::from(w) * u64::from(h)) / 2 && valid_size(sw, sh) {
+            let (sw, sh) = (sw as u16, sh as u16);
+            let shift = Affine::translate(shadow.offset - Vec2::new(sx0 as f64, sy0 as f64));
+            let shifted = DrawState { transform: shift * state.transform, ..state.clone() };
+            let mut sub_ctx = Box::new(Batch { ctx: settings(sw, sh), resources: Resources::new(), ops: 0 });
+            emit(&mut sub_ctx.ctx, &mut sub_ctx.resources, paint, &shifted, shift * geometry, 1.0, &[], (sw, sh), true, draw);
+            let mut pixmap = Pixmap::new(sw, sh);
+            sub_ctx.ctx.flush();
+            sub_ctx.ctx.render(&mut pixmap, &mut sub_ctx.resources);
+            return ShadowSource::Subrect(pixmap, sx0 as isize, sy0 as isize);
+        }
+    }
     let room = (MAX_SIDE - side) / 2;
     let mut pad = reach.min(room);
     while pad > 0 && !valid_size(u32::from(w) + 2 * pad, u32::from(h) + 2 * pad) {
@@ -1480,12 +1661,6 @@ fn shadow_source(
     }
     let (pw, ph) = ((u32::from(w) + 2 * pad) as u16, (u32::from(h) + 2 * pad) as u16);
     let mut pixmap = take_scratch_pixmap(scratch_shadow, pw, ph);
-    // Geometry within range of the canvas (see `guard`) cannot be offset onto
-    // it from farther than this.
-    let far = 2.0 * (1e6 + 64.0 * f64::from(side));
-    if !(shadow.offset.x.abs() <= far && shadow.offset.y.abs() <= far) {
-        return (pixmap, pad as usize);
-    }
     let shift = Affine::translate(shadow.offset + Vec2::new(f64::from(pad), f64::from(pad)));
     let shifted = DrawState { transform: shift * state.transform, ..state.clone() };
     let mut scratch = take_scratch_ctx(scratch_shadow_ctx, pw, ph);
@@ -1494,7 +1669,7 @@ fn shadow_source(
     scratch.ctx.render(&mut pixmap, &mut scratch.resources);
     scratch.ctx.reset();
     *scratch_shadow_ctx = Some(scratch);
-    (pixmap, pad as usize)
+    ShadowSource::Padded(pixmap, pad as usize)
 }
 
 /// The coverage (alpha) of what `draw` fills, per pixel.

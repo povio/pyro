@@ -699,3 +699,33 @@ fn text_layout_cache_matches_uncached() {
     assert_eq!(a.runs.len(), b.runs.len());
     assert_eq!(a.runs[0].glyphs.len(), b.runs[0].glyphs.len());
 }
+
+#[test]
+fn neon_separable_blend_modes_match_scalar() {
+    let ops = [
+        Composite::Multiply,
+        Composite::Screen,
+        Composite::Darken,
+        Composite::Lighten,
+        Composite::Difference,
+        Composite::Exclusion,
+    ];
+    let src: Vec<u8> = (0..4096).map(|i| ((i * 73 + 11) % 256) as u8).collect();
+    let dst_init: Vec<u8> = (0..4096).map(|i| ((i * 41 + 7) % 256) as u8).collect();
+    for op in ops {
+        for alpha in [1.0f32, 0.5] {
+            let mut dst_simd = dst_init.clone();
+            composite::apply(&mut dst_simd, &src, alpha, op, None);
+            // Force scalar path by passing an all-255 mask.
+            let mask = vec![255u8; 1024];
+            let mut dst_scalar = dst_init.clone();
+            composite::apply(&mut dst_scalar, &src, alpha, op, Some(&mask));
+            for (i, (a, b)) in dst_simd.iter().zip(&dst_scalar).enumerate() {
+                assert!(
+                    a.abs_diff(*b) <= 1,
+                    "op={op:?} alpha={alpha} byte={i}: simd={a} scalar={b}"
+                );
+            }
+        }
+    }
+}

@@ -50,14 +50,28 @@ pub(crate) fn apply_with_shadow(
     op: Composite,
     mask: Option<&[u8]>,
 ) {
-    apply_with_shadow_in(dst, shadow, src, width, height, (0, 0, width, height), alpha, op, mask);
+    apply_with_shadow_subrect_in(
+        dst,
+        shadow,
+        src,
+        (0, 0),
+        width,
+        width,
+        height,
+        (0, 0, width, height),
+        alpha,
+        op,
+        mask,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn apply_with_shadow_in(
+pub(crate) fn apply_with_shadow_subrect_in(
     dst: &mut [u8],
     shadow: &ShadowSubrect,
     src: &[u8],
+    src_origin: (usize, usize),
+    src_stride: usize,
     width: usize,
     height: usize,
     bounds: (usize, usize, usize, usize),
@@ -65,6 +79,30 @@ pub(crate) fn apply_with_shadow_in(
     op: Composite,
     mask: Option<&[u8]>,
 ) {
+    if is_porter_duff(op) && bounded(op) && mask.is_none() {
+        if shadow.w > 0 && shadow.h > 0 {
+            let sh_bounds = (
+                shadow.x0.min(width),
+                shadow.y0.min(height),
+                (shadow.x0 + shadow.w).min(width),
+                (shadow.y0 + shadow.h).min(height),
+            );
+            apply_subrect_in(
+                dst,
+                &shadow.pixels,
+                (shadow.x0, shadow.y0),
+                shadow.w,
+                width,
+                height,
+                sh_bounds,
+                alpha,
+                op,
+                None,
+            );
+        }
+        apply_subrect_in(dst, src, src_origin, src_stride, width, height, bounds, alpha, op, None);
+        return;
+    }
     let skip_transparent = bounded(op);
     let (x0, y0, x1, y1) = if skip_transparent {
         let mut bx0 = bounds.0.min(width);
@@ -86,13 +124,23 @@ pub(crate) fn apply_with_shadow_in(
     }
     let sh_x1 = shadow.x0 + shadow.w;
     let sh_y1 = shadow.y0 + shadow.h;
+    let (src_ox, src_oy) = src_origin;
+    let src_row_for = |y: usize| -> Option<&[u8]> {
+        if y < src_oy {
+            return None;
+        }
+        let sy = y - src_oy;
+        let start = sy.checked_mul(src_stride)?.checked_mul(4)?;
+        let end = start.checked_add(src_stride.checked_mul(4)?)?;
+        src.get(start..end)
+    };
     if is_porter_duff(op) {
         let alpha_full = (alpha - 1.0).abs() < 1e-6;
         let alpha_u32 = (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
         for y in y0..y1 {
             let row_off = y * width;
             let d_row = &mut dst[row_off * 4..(row_off + width) * 4];
-            let s_row = &src[row_off * 4..(row_off + width) * 4];
+            let s_row = src_row_for(y);
             let m_row = mask.map(|m| &m[row_off..row_off + width]);
             let sh_row = if y >= shadow.y0 && y < sh_y1 && shadow.w > 0 {
                 let sy = y - shadow.y0;
@@ -105,7 +153,16 @@ pub(crate) fn apply_with_shadow_in(
                 if m == 0 {
                     continue;
                 }
-                let s = &s_row[x * 4..x * 4 + 4];
+                let s = if let Some(sr) = s_row {
+                    if x >= src_ox && x < src_ox + src_stride {
+                        let sx = x - src_ox;
+                        &sr[sx * 4..sx * 4 + 4]
+                    } else {
+                        &[0, 0, 0, 0][..]
+                    }
+                } else {
+                    &[0, 0, 0, 0][..]
+                };
                 let sh = if let Some(sr) = sh_row {
                     if x >= shadow.x0 && x < sh_x1 {
                         let sx = x - shadow.x0;
@@ -166,7 +223,7 @@ pub(crate) fn apply_with_shadow_in(
     for y in y0..y1 {
         let row_off = y * width;
         let d_row = &mut dst[row_off * 4..(row_off + width) * 4];
-        let s_row = &src[row_off * 4..(row_off + width) * 4];
+        let s_row = src_row_for(y);
         let m_row = mask.map(|m| &m[row_off..row_off + width]);
         let sh_row = if y >= shadow.y0 && y < sh_y1 && shadow.w > 0 {
             let sy = y - shadow.y0;
@@ -179,7 +236,16 @@ pub(crate) fn apply_with_shadow_in(
             if m == 0 {
                 continue;
             }
-            let s = &s_row[x * 4..x * 4 + 4];
+            let s = if let Some(sr) = s_row {
+                if x >= src_ox && x < src_ox + src_stride {
+                    let sx = x - src_ox;
+                    &sr[sx * 4..sx * 4 + 4]
+                } else {
+                    &[0, 0, 0, 0][..]
+                }
+            } else {
+                &[0, 0, 0, 0][..]
+            };
             let sh = if let Some(sr) = sh_row {
                 if x >= shadow.x0 && x < sh_x1 {
                     let sx = x - shadow.x0;
@@ -310,6 +376,22 @@ pub(crate) fn apply_in(
     op: Composite,
     mask: Option<&[u8]>,
 ) {
+    apply_subrect_in(dst, src, (0, 0), width, width, height, bounds, alpha, op, mask);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_subrect_in(
+    dst: &mut [u8],
+    src: &[u8],
+    src_origin: (usize, usize),
+    src_stride: usize,
+    width: usize,
+    height: usize,
+    bounds: (usize, usize, usize, usize),
+    alpha: f32,
+    op: Composite,
+    mask: Option<&[u8]>,
+) {
     if op == Composite::Destination {
         return;
     }
@@ -322,6 +404,20 @@ pub(crate) fn apply_in(
     if x0 >= x1 || y0 >= y1 {
         return;
     }
+    let (src_ox, src_oy) = src_origin;
+    let (x0, y0, x1, y1) = if skip_transparent {
+        (
+            x0.max(src_ox),
+            y0.max(src_oy),
+            x1.min(src_ox + src_stride),
+            y1.min(src_oy + src.len() / (src_stride.max(1) * 4)),
+        )
+    } else {
+        (x0, y0, x1, y1)
+    };
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
     if is_porter_duff(op) {
         let alpha_full = (alpha - 1.0).abs() < 1e-6;
         let alpha_u32 = (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
@@ -329,9 +425,10 @@ pub(crate) fn apply_in(
             match op {
                 Composite::Copy if alpha_full => {
                     for y in y0..y1 {
-                        let row_off = y * width;
-                        dst[(row_off + x0) * 4..(row_off + x1) * 4]
-                            .copy_from_slice(&src[(row_off + x0) * 4..(row_off + x1) * 4]);
+                        let d_off = y * width;
+                        let s_off = (y - src_oy) * src_stride - src_ox;
+                        dst[(d_off + x0) * 4..(d_off + x1) * 4]
+                            .copy_from_slice(&src[(s_off + x0) * 4..(s_off + x1) * 4]);
                     }
                     return;
                 }
@@ -344,18 +441,20 @@ pub(crate) fn apply_in(
                 }
                 Composite::SourceOver if alpha_full => {
                     for y in y0..y1 {
-                        let row_off = y * width;
-                        let d_row = &mut dst[(row_off + x0) * 4..(row_off + x1) * 4];
-                        let s_row = &src[(row_off + x0) * 4..(row_off + x1) * 4];
+                        let d_off = y * width;
+                        let s_off = (y - src_oy) * src_stride - src_ox;
+                        let d_row = &mut dst[(d_off + x0) * 4..(d_off + x1) * 4];
+                        let s_row = &src[(s_off + x0) * 4..(s_off + x1) * 4];
                         source_over_row(d_row, s_row);
                     }
                     return;
                 }
                 Composite::Lighter | Composite::PlusLighter if alpha_full => {
                     for y in y0..y1 {
-                        let row_off = y * width;
-                        let d_row = &mut dst[(row_off + x0) * 4..(row_off + x1) * 4];
-                        let s_row = &src[(row_off + x0) * 4..(row_off + x1) * 4];
+                        let d_off = y * width;
+                        let s_off = (y - src_oy) * src_stride - src_ox;
+                        let d_row = &mut dst[(d_off + x0) * 4..(d_off + x1) * 4];
+                        let s_row = &src[(s_off + x0) * 4..(s_off + x1) * 4];
                         lighter_row(d_row, s_row);
                     }
                     return;
@@ -364,9 +463,10 @@ pub(crate) fn apply_in(
                     #[cfg(target_arch = "aarch64")]
                     if op != Composite::Copy && op != Composite::Clear && op != Composite::Lighter && op != Composite::PlusLighter {
                         for y in y0..y1 {
-                            let row_off = y * width;
-                            let d_row = &mut dst[(row_off + x0) * 4..(row_off + x1) * 4];
-                            let s_row = &src[(row_off + x0) * 4..(row_off + x1) * 4];
+                            let d_off = y * width;
+                            let s_off = (y - src_oy) * src_stride - src_ox;
+                            let d_row = &mut dst[(d_off + x0) * 4..(d_off + x1) * 4];
+                            let s_row = &src[(s_off + x0) * 4..(s_off + x1) * 4];
                             porter_duff_row_aarch64(d_row, s_row, alpha_u32 as u8, alpha_full, op);
                         }
                         return;
@@ -375,10 +475,11 @@ pub(crate) fn apply_in(
             }
         }
         for y in y0..y1 {
-            let row_off = y * width;
-            let d_row = &mut dst[(row_off + x0) * 4..(row_off + x1) * 4];
-            let s_row = &src[(row_off + x0) * 4..(row_off + x1) * 4];
-            let m_row = mask.map(|m| &m[row_off + x0..row_off + x1]);
+            let d_off = y * width;
+            let s_off = (y - src_oy) * src_stride - src_ox;
+            let d_row = &mut dst[(d_off + x0) * 4..(d_off + x1) * 4];
+            let s_row = &src[(s_off + x0) * 4..(s_off + x1) * 4];
+            let m_row = mask.map(|m| &m[d_off + x0..d_off + x1]);
             for (i, (d, s)) in d_row.chunks_exact_mut(4).zip(s_row.chunks_exact(4)).enumerate() {
                 let m = m_row.map_or(255, |m| m[i]);
                 if m == 0 || (skip_transparent && s[3] == 0) {
@@ -409,11 +510,23 @@ pub(crate) fn apply_in(
         }
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    if mask.is_none() && is_fast_separable(op) {
+        for y in y0..y1 {
+            let d_off = y * width;
+            let s_off = (y - src_oy) * src_stride - src_ox;
+            let d_row = &mut dst[(d_off + x0) * 4..(d_off + x1) * 4];
+            let s_row = &src[(s_off + x0) * 4..(s_off + x1) * 4];
+            separable_blend_row_aarch64(d_row, s_row, alpha, op);
+        }
+        return;
+    }
     for y in y0..y1 {
-        let row_off = y * width;
-        let d_row = &mut dst[(row_off + x0) * 4..(row_off + x1) * 4];
-        let s_row = &src[(row_off + x0) * 4..(row_off + x1) * 4];
-        let m_row = mask.map(|m| &m[row_off + x0..row_off + x1]);
+        let d_off = y * width;
+        let s_off = (y - src_oy) * src_stride - src_ox;
+        let d_row = &mut dst[(d_off + x0) * 4..(d_off + x1) * 4];
+        let s_row = &src[(s_off + x0) * 4..(s_off + x1) * 4];
+        let m_row = mask.map(|m| &m[d_off + x0..d_off + x1]);
         for (i, (d, s)) in d_row.chunks_exact_mut(4).zip(s_row.chunks_exact(4)).enumerate() {
             let m = m_row.map_or(255, |m| m[i]);
             if m == 0 || (skip_transparent && s[3] == 0) {
@@ -710,16 +823,191 @@ unsafe fn source_over_row_neon(mut dst: *mut u8, mut src: *const u8, chunks: usi
     }
 }
 
-/// `clearRect`: `dst` loses the rectangle's `coverage` within the clip.
-pub(crate) fn clear(dst: &mut [u8], coverage: &[u8], mask: Option<&[u8]>) {
-    for (i, (d, c)) in dst.chunks_exact_mut(4).zip(coverage).enumerate() {
-        let c = u32::from(*c) * u32::from(mask.map_or(255, |m| m[i])) / 255;
-        match c {
-            0 => {}
-            255 => d.fill(0),
-            c => {
-                for v in d.iter_mut() {
-                    *v = ((u32::from(*v) * (255 - c) + 127) / 255) as u8;
+#[inline]
+fn is_fast_separable(op: Composite) -> bool {
+    matches!(
+        op,
+        Composite::Multiply
+            | Composite::Screen
+            | Composite::Darken
+            | Composite::Lighten
+            | Composite::Difference
+            | Composite::Exclusion
+    )
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn separable_blend_row_aarch64(d_row: &mut [u8], s_row: &[u8], alpha: f32, op: Composite) {
+    let mut offset = 0;
+    let chunks = d_row.len() / 32;
+    if chunks > 0 {
+        // SAFETY: `chunks * 32 <= d_row.len() == s_row.len()`, pointers are valid for 32-byte reads/writes.
+        unsafe {
+            separable_blend_row_neon(d_row.as_mut_ptr(), s_row.as_ptr(), chunks, alpha, op);
+        }
+        offset = chunks * 32;
+    }
+    for (d, s) in d_row[offset..].chunks_exact_mut(4).zip(s_row[offset..].chunks_exact(4)) {
+        if s[3] == 0 {
+            continue;
+        }
+        let sv = [unit(s[0]) * alpha, unit(s[1]) * alpha, unit(s[2]) * alpha, unit(s[3]) * alpha];
+        let dv = [unit(d[0]), unit(d[1]), unit(d[2]), unit(d[3])];
+        let out = blend(sv, dv, op);
+        for k in 0..4 {
+            d[k] = byte(out[k]);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn separable_blend_row_neon(
+    mut dst: *mut u8,
+    mut src: *const u8,
+    chunks: usize,
+    alpha: f32,
+    op: Composite,
+) {
+    use std::arch::aarch64::*;
+    #[target_feature(enable = "neon")]
+    #[inline]
+    unsafe fn load_f32x4(v: uint8x8_t, scale: float32x4_t) -> (float32x4_t, float32x4_t) {
+        let u16v = vmovl_u8(v);
+        let lo = vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16v))), scale);
+        let hi = vmulq_f32(vcvtq_f32_u32(vmovl_high_u16(u16v)), scale);
+        (lo, hi)
+    }
+    #[target_feature(enable = "neon")]
+    #[inline]
+    unsafe fn store_u8x8(
+        lo: float32x4_t,
+        hi: float32x4_t,
+        zero: float32x4_t,
+        one: float32x4_t,
+        v255: float32x4_t,
+        half: float32x4_t,
+    ) -> uint8x8_t {
+        let c_lo = vfmaq_f32(half, vminq_f32(vmaxq_f32(lo, zero), one), v255);
+        let c_hi = vfmaq_f32(half, vminq_f32(vmaxq_f32(hi, zero), one), v255);
+        let q_lo = vqmovn_u32(vcvtq_u32_f32(c_lo));
+        let q_hi = vqmovn_u32(vcvtq_u32_f32(c_hi));
+        vqmovn_u16(vcombine_u16(q_lo, q_hi))
+    }
+    #[target_feature(enable = "neon")]
+    #[inline]
+    unsafe fn blend_chan(
+        sc: float32x4_t,
+        dc: float32x4_t,
+        sa: float32x4_t,
+        da: float32x4_t,
+        inv_sa: float32x4_t,
+        inv_da: float32x4_t,
+        two: float32x4_t,
+        op: Composite,
+    ) -> float32x4_t {
+        match op {
+            Composite::Multiply => {
+                vfmaq_f32(vfmaq_f32(vmulq_f32(sc, dc), sc, inv_da), dc, inv_sa)
+            }
+            Composite::Screen => vfmsq_f32(vaddq_f32(sc, dc), sc, dc),
+            Composite::Darken => {
+                let m = vminq_f32(vmulq_f32(sc, da), vmulq_f32(dc, sa));
+                vfmaq_f32(vfmaq_f32(m, sc, inv_da), dc, inv_sa)
+            }
+            Composite::Lighten => {
+                let m = vmaxq_f32(vmulq_f32(sc, da), vmulq_f32(dc, sa));
+                vfmaq_f32(vfmaq_f32(m, sc, inv_da), dc, inv_sa)
+            }
+            Composite::Difference => {
+                let diff = vabdq_f32(vmulq_f32(dc, sa), vmulq_f32(sc, da));
+                vfmaq_f32(vfmaq_f32(diff, sc, inv_da), dc, inv_sa)
+            }
+            Composite::Exclusion => {
+                vfmsq_f32(vaddq_f32(sc, dc), vmulq_f32(two, sc), dc)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    unsafe {
+        let inv255 = vdupq_n_f32(1.0 / 255.0);
+        let src_scale = vdupq_n_f32(alpha * (1.0 / 255.0));
+        let zero = vdupq_n_f32(0.0);
+        let one = vdupq_n_f32(1.0);
+        let two = vdupq_n_f32(2.0);
+        let v255 = vdupq_n_f32(255.0);
+        let half = vdupq_n_f32(0.5);
+
+        for _ in 0..chunks {
+            let s = vld4_u8(src);
+            if vmaxv_u8(s.3) != 0 {
+                let d = vld4_u8(dst);
+                let (sr_lo, sr_hi) = load_f32x4(s.0, src_scale);
+                let (sg_lo, sg_hi) = load_f32x4(s.1, src_scale);
+                let (sb_lo, sb_hi) = load_f32x4(s.2, src_scale);
+                let (sa_lo, sa_hi) = load_f32x4(s.3, src_scale);
+
+                let (dr_lo, dr_hi) = load_f32x4(d.0, inv255);
+                let (dg_lo, dg_hi) = load_f32x4(d.1, inv255);
+                let (db_lo, db_hi) = load_f32x4(d.2, inv255);
+                let (da_lo, da_hi) = load_f32x4(d.3, inv255);
+
+                let inv_sa_lo = vsubq_f32(one, sa_lo);
+                let inv_sa_hi = vsubq_f32(one, sa_hi);
+                let inv_da_lo = vsubq_f32(one, da_lo);
+                let inv_da_hi = vsubq_f32(one, da_hi);
+
+                let or_lo = blend_chan(sr_lo, dr_lo, sa_lo, da_lo, inv_sa_lo, inv_da_lo, two, op);
+                let or_hi = blend_chan(sr_hi, dr_hi, sa_hi, da_hi, inv_sa_hi, inv_da_hi, two, op);
+                let og_lo = blend_chan(sg_lo, dg_lo, sa_lo, da_lo, inv_sa_lo, inv_da_lo, two, op);
+                let og_hi = blend_chan(sg_hi, dg_hi, sa_hi, da_hi, inv_sa_hi, inv_da_hi, two, op);
+                let ob_lo = blend_chan(sb_lo, db_lo, sa_lo, da_lo, inv_sa_lo, inv_da_lo, two, op);
+                let ob_hi = blend_chan(sb_hi, db_hi, sa_hi, da_hi, inv_sa_hi, inv_da_hi, two, op);
+                let oa_lo = vfmaq_f32(sa_lo, da_lo, inv_sa_lo);
+                let oa_hi = vfmaq_f32(sa_hi, da_hi, inv_sa_hi);
+
+                let out = uint8x8x4_t(
+                    store_u8x8(or_lo, or_hi, zero, one, v255, half),
+                    store_u8x8(og_lo, og_hi, zero, one, v255, half),
+                    store_u8x8(ob_lo, ob_hi, zero, one, v255, half),
+                    store_u8x8(oa_lo, oa_hi, zero, one, v255, half),
+                );
+                vst4_u8(dst, out);
+            }
+            src = src.add(32);
+            dst = dst.add(32);
+        }
+    }
+}
+
+/// `clearRect` restricted to `bounds` `(x0, y0, x1, y1)` where `coverage` has dimensions `(x1 - x0) x (y1 - y0)`.
+pub(crate) fn clear_subrect(
+    dst: &mut [u8],
+    width: usize,
+    bounds: (usize, usize, usize, usize),
+    coverage: &[u8],
+    mask: Option<&[u8]>,
+) {
+    let (x0, y0, x1, y1) = bounds;
+    let bw = x1.saturating_sub(x0);
+    if bw == 0 || y0 >= y1 {
+        return;
+    }
+    for y in y0..y1 {
+        let d_row = &mut dst[(y * width + x0) * 4..(y * width + x1) * 4];
+        let c_row = &coverage[(y - y0) * bw..(y - y0 + 1) * bw];
+        let m_row = mask.map(|m| &m[y * width + x0..y * width + x1]);
+        for (i, (d, &c)) in d_row.chunks_exact_mut(4).zip(c_row).enumerate() {
+            let c = u32::from(c) * u32::from(m_row.map_or(255, |m| m[i])) / 255;
+            match c {
+                0 => {}
+                255 => d.fill(0),
+                c => {
+                    for v in d.iter_mut() {
+                        *v = ((u32::from(*v) * (255 - c) + 127) / 255) as u8;
+                    }
                 }
             }
         }
@@ -1022,6 +1310,20 @@ pub(crate) fn shadow_cropped_in(
     scan: (usize, usize, usize, usize),
     shadow: &Shadow,
 ) -> ShadowSubrect {
+    shadow_subrect_at(src, sw, sh, (-(pad as isize), -(pad as isize)), w, h, scan, shadow)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn shadow_subrect_at(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    src_origin: (isize, isize),
+    w: usize,
+    h: usize,
+    scan: (usize, usize, usize, usize),
+    shadow: &Shadow,
+) -> ShadowSubrect {
     let sigma = shadow.blur / 2.0;
     let sx0 = scan.0.min(sw);
     let sy0 = scan.1.min(sh);
@@ -1046,7 +1348,7 @@ pub(crate) fn shadow_cropped_in(
     if min_x >= max_x || min_y >= max_y {
         return ShadowSubrect { pixels: Vec::new(), x0: 0, y0: 0, w: 0, h: 0 };
     }
-    let reach = blur_reach(sigma, sw.max(sh));
+    let reach = blur_reach(sigma, w.max(h).max(sw).max(sh));
     let bx0 = min_x.saturating_sub(reach);
     let by0 = min_y.saturating_sub(reach);
     let bx1 = (max_x + reach).min(sw);
@@ -1062,7 +1364,7 @@ pub(crate) fn shadow_cropped_in(
         }
     }
     blur(&mut alpha, bw, bh, sigma);
-    colorize_subrect(&alpha, bw, bh, bx0, by0, pad, w, h, shadow)
+    colorize_subrect_at(&alpha, bw, bh, bx0, by0, src_origin, w, h, shadow)
 }
 
 /// The width of each of the three box passes approximating a Gaussian of
@@ -1223,19 +1525,38 @@ fn colorize_subrect(
     h: usize,
     shadow: &Shadow,
 ) -> ShadowSubrect {
+    colorize_subrect_at(alpha, bw, bh, bx0, by0, (-(pad as isize), -(pad as isize)), w, h, shadow)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn colorize_subrect_at(
+    alpha: &[f32],
+    bw: usize,
+    bh: usize,
+    bx0: usize,
+    by0: usize,
+    src_origin: (isize, isize),
+    w: usize,
+    h: usize,
+    shadow: &Shadow,
+) -> ShadowSubrect {
     let c = shadow.color.premultiply().components;
-    let ox0 = bx0.max(pad);
-    let oy0 = by0.max(pad);
-    let ox1 = (bx0 + bw).min(pad + w);
-    let oy1 = (by0 + bh).min(pad + h);
+    let cx0 = src_origin.0 + bx0 as isize;
+    let cy0 = src_origin.1 + by0 as isize;
+    let ox0 = cx0.max(0).min(w as isize) as usize;
+    let oy0 = cy0.max(0).min(h as isize) as usize;
+    let ox1 = (cx0 + bw as isize).max(0).min(w as isize) as usize;
+    let oy1 = (cy0 + bh as isize).max(0).min(h as isize) as usize;
     if ox0 >= ox1 || oy0 >= oy1 {
         return ShadowSubrect { pixels: Vec::new(), x0: 0, y0: 0, w: 0, h: 0 };
     }
     let ow = ox1 - ox0;
     let oh = oy1 - oy0;
+    let ax_off = (ox0 as isize - cx0) as usize;
     let mut out = vec![0u8; ow * oh * 4];
     for py in oy0..oy1 {
-        let arow = &alpha[(py - by0) * bw + (ox0 - bx0)..(py - by0) * bw + (ox1 - bx0)];
+        let ay = (py as isize - cy0) as usize;
+        let arow = &alpha[ay * bw + ax_off..ay * bw + ax_off + ow];
         let orow = &mut out[(py - oy0) * ow * 4..(py - oy0 + 1) * ow * 4];
         for (o, &a) in orow.chunks_exact_mut(4).zip(arow) {
             if a > 0.0 {
@@ -1246,7 +1567,7 @@ fn colorize_subrect(
             }
         }
     }
-    ShadowSubrect { pixels: out, x0: ox0 - pad, y0: oy0 - pad, w: ow, h: oh }
+    ShadowSubrect { pixels: out, x0: ox0, y0: oy0, w: ow, h: oh }
 }
 
 /// A box blur of window `[i - before, i + after]` divided by `d` along rows
