@@ -905,7 +905,7 @@ fn decode_reserved(
             return Ok(raster);
         }
     }
-    if format == RasterFormat::Image(image::ImageFormat::Gif) {
+    if format == RasterFormat::Image(image::ImageFormat::Gif) && gif::is_animated(bytes) {
         #[cfg(any(test, feature = "test-budgets"))]
         PIXEL_DECODES.update(|count| count + 1);
         if let Ok(Some(raster)) = contained(image::ImageFormat::Gif, || gif::decode_animated_gif(bytes, &mut charge_slot)) {
@@ -919,35 +919,26 @@ fn decode_reserved(
             return Ok(raster);
         }
     }
-    if format == RasterFormat::Jxl {
-        #[cfg(any(test, feature = "test-budgets"))]
-        PIXEL_DECODES.update(|count| count + 1);
-        if jxl::is_jxl(bytes) {
-            if let Ok(Some(raster)) = jxl::decode_animated_jxl(bytes, &mut charge_slot) {
-                return Ok(raster);
-            }
-        } else if jxl::is_avif(bytes) {
-            if let Ok(Some(raster)) = jxl::decode_animated_avif(bytes, &mut charge_slot) {
-                return Ok(raster);
-            }
-        }
-    }
-    let charge = charge_slot.ok_or_else(limit)?;
-    let available = charge.1;
     let mut source = None;
     let mut already_oriented = false;
     let (mut image, profile, orientation) = if format == RasterFormat::Jxl {
         #[cfg(any(test, feature = "test-budgets"))]
         PIXEL_DECODES.update(|count| count + 1);
-        let (width, height, exif_orientation, oriented, rgba) = jxl::decode_jxl_rgba(bytes, available)?;
-        already_oriented = oriented;
-        if rgba_bytes(width.into(), height.into())? != available {
-            return Err(limit());
+        let max_alloc = charge_slot.as_ref().ok_or_else(limit)?.1;
+        match jxl::decode_imageio(bytes, &mut charge_slot, max_alloc)? {
+            jxl::ImageIoDecoded::Animated(raster) => return Ok(raster),
+            jxl::ImageIoDecoded::Still { width, height, exif_orientation, oriented, rgba } => {
+                already_oriented = oriented;
+                if rgba_bytes(width.into(), height.into())? != max_alloc {
+                    return Err(limit());
+                }
+                let pixels = image::RgbaImage::from_raw(width, height, rgba).ok_or_else(limit)?;
+                let orientation = Orientation::from_exif(exif_orientation).unwrap_or(Orientation::NoTransforms);
+                (image::DynamicImage::ImageRgba8(pixels), None, orientation)
+            }
         }
-        let pixels = image::RgbaImage::from_raw(width, height, rgba).ok_or_else(limit)?;
-        let orientation = Orientation::from_exif(exif_orientation).unwrap_or(Orientation::NoTransforms);
-        (image::DynamicImage::ImageRgba8(pixels), None, orientation)
     } else if bytes.starts_with(&[0xff, 0xd8]) {
+        let available = charge_slot.as_ref().ok_or_else(limit)?.1;
         let (image, orientation, own) = decode_jpeg_noting(bytes, available + scratch.1, true, jpeg_dims)?;
         if rgba_bytes(image.width().into(), image.height().into())? != available { return Err(limit()); }
         if own && orientation == Orientation::NoTransforms {
@@ -955,6 +946,7 @@ fn decode_reserved(
         }
         (image, None, orientation)
     } else {
+        let available = charge_slot.as_ref().ok_or_else(limit)?.1;
         let img_format = match format {
             RasterFormat::Image(f) => f,
             RasterFormat::Jxl => unreachable!(),
@@ -1031,6 +1023,7 @@ fn decode_reserved(
     } else {
         image.into_rgba8().into_raw()
     };
+    let charge = charge_slot.ok_or_else(limit)?;
     if pixels.capacity() != charge.1 { return Err(limit()); }
     // The source is charged to the page the pixels are (it is freed with them); a page with no
     // room for it prints the pixels.

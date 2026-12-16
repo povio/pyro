@@ -70,30 +70,44 @@ pub fn jxl_geometry(bytes: &[u8]) -> ImageResult<(u32, u32, u8)> {
     }
 }
 
-pub(crate) fn decode_jxl_rgba(bytes: &[u8], max_alloc: usize) -> ImageResult<(u32, u32, u8, bool, Vec<u8>)> {
+pub(crate) enum ImageIoDecoded {
+    Animated(Raster),
+    Still {
+        width: u32,
+        height: u32,
+        exif_orientation: u8,
+        oriented: bool,
+        rgba: Vec<u8>,
+    },
+}
+
+pub(crate) fn decode_imageio(
+    bytes: &[u8],
+    charge_slot: &mut Option<Reservation>,
+    max_alloc: usize,
+) -> ImageResult<ImageIoDecoded> {
+    if is_jxl(bytes) {
+        return jxl_rs::decode_jxl(bytes, charge_slot, max_alloc);
+    }
+    if is_avif(bytes) {
+        #[cfg(target_os = "macos")]
+        {
+            return macos::decode_avif(bytes, charge_slot, max_alloc);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (charge_slot, max_alloc);
+            return Err(unsupported());
+        }
+    }
     #[cfg(target_os = "macos")]
     {
-        if is_jxl(bytes) {
-            if let Some((w, h, o, rgba)) = jxl_rs::decode_rgba_if_preferred(bytes, max_alloc)? {
-                return Ok((w, h, o, true, rgba));
-            }
-        }
-        return match macos::decode_rgba(bytes, max_alloc) {
-            Ok((w, h, o, rgba)) => Ok((w, h, o, false, rgba)),
-            Err(_err) if is_jxl(bytes) => {
-                let (w, h, o, rgba) = jxl_rs::decode_rgba(bytes, max_alloc)?;
-                Ok((w, h, o, true, rgba))
-            }
-            Err(err) => Err(err),
-        };
+        let _ = (charge_slot, max_alloc);
+        Err(macos::decode_err("not a JPEG XL or AVIF image"))
     }
     #[cfg(not(target_os = "macos"))]
     {
-        if is_jxl(bytes) {
-            let (w, h, o, rgba) = jxl_rs::decode_rgba(bytes, max_alloc)?;
-            return Ok((w, h, o, true, rgba));
-        }
-        let _ = max_alloc;
+        let _ = (charge_slot, max_alloc);
         Err(unsupported())
     }
 }
@@ -111,34 +125,6 @@ pub(crate) fn is_animated_avif(bytes: &[u8]) -> bool {
     {
         let _ = bytes;
         false
-    }
-}
-
-pub(crate) fn decode_animated_jxl(
-    bytes: &[u8],
-    charge_slot: &mut Option<Reservation>,
-) -> ImageResult<Option<Raster>> {
-    if !is_jxl(bytes) {
-        return Ok(None);
-    }
-    jxl_rs::decode_animated(bytes, charge_slot)
-}
-
-pub(crate) fn decode_animated_avif(
-    bytes: &[u8],
-    charge_slot: &mut Option<Reservation>,
-) -> ImageResult<Option<Raster>> {
-    #[cfg(target_os = "macos")]
-    {
-        if !is_avif(bytes) {
-            return Ok(None);
-        }
-        return macos::decode_animated_avif(bytes, charge_slot);
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (bytes, charge_slot);
-        Ok(None)
     }
 }
 
@@ -384,7 +370,7 @@ mod macos {
         }
     }
 
-    fn decode_err(msg: &'static str) -> ImageError {
+    pub(super) fn decode_err(msg: &'static str) -> ImageError {
         ImageError::Decoding(image::error::DecodingError::new(
             image::error::ImageFormatHint::Name("JPEG XL".into()),
             msg,
@@ -501,16 +487,113 @@ mod macos {
                 px[2] = 0;
             } else if a < 255 {
                 let inv_a = 255.0f32 / f32::from(a);
-                px[0] = (f32::from(px[0]) * inv_a).round().min(255.0) as u8;
-                px[1] = (f32::from(px[1]) * inv_a).round().min(255.0) as u8;
-                px[2] = (f32::from(px[2]) * inv_a).round().min(255.0) as u8;
+                px[0] = (f32::from(px[0]) * inv_a + 0.5) as u8;
+                px[1] = (f32::from(px[1]) * inv_a + 0.5) as u8;
+                px[2] = (f32::from(px[2]) * inv_a + 0.5) as u8;
             }
+        }
+    }
+
+    fn unpremultiply_f32_to_rgba8(float_buf: &[f32], expected_rgba: usize) -> Vec<u8> {
+        let mut rgba = vec![0u8; expected_rgba];
+        for (dst, px) in rgba.chunks_exact_mut(4).zip(float_buf.chunks_exact(4)) {
+            let a = px[3];
+            if !a.is_finite() || a <= 0.0 {
+                // Already zeroed.
+            } else if a >= 1.0 {
+                dst[0] = f32_to_u8(px[0]);
+                dst[1] = f32_to_u8(px[1]);
+                dst[2] = f32_to_u8(px[2]);
+                dst[3] = 255;
+            } else {
+                let inv_a = 1.0 / a;
+                dst[0] = f32_to_u8(px[0] * inv_a);
+                dst[1] = f32_to_u8(px[1] * inv_a);
+                dst[2] = f32_to_u8(px[2] * inv_a);
+                dst[3] = f32_to_u8(a);
+            }
+        }
+        rgba
+    }
+
+    fn draw_cg_image(
+        draw_img: &CfGuard,
+        w_usize: usize,
+        h_usize: usize,
+        expected_rgba: usize,
+        color_space: &CfGuard,
+        use_8bit: bool,
+        float_buf: &mut Vec<f32>,
+    ) -> ImageResult<Vec<u8>> {
+        let rect = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize { width: w_usize as f64, height: h_usize as f64 },
+        };
+        if use_8bit {
+            let mut rgba = vec![0u8; expected_rgba];
+            let bytes_per_row = w_usize.checked_mul(4).ok_or_else(limit)?;
+            // SAFETY: `rgba` is sized `w * h * 4` bytes and outlives `ctx`.
+            let ctx = CfGuard::new(unsafe {
+                CGBitmapContextCreate(
+                    rgba.as_mut_ptr().cast(),
+                    w_usize,
+                    h_usize,
+                    8,
+                    bytes_per_row,
+                    color_space.as_ptr(),
+                    K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
+                )
+            })
+            .ok_or_else(|| decode_err("CGBitmapContextCreate failed"))?;
+            // SAFETY: `ctx` and `draw_img` are valid.
+            unsafe {
+                CGContextSetBlendMode(ctx.as_ptr(), K_CG_BLEND_MODE_COPY);
+                CGContextDrawImage(ctx.as_ptr(), rect, draw_img.as_ptr());
+            }
+            drop(ctx);
+            unpremultiply_rgba8(&mut rgba);
+            Ok(rgba)
+        } else {
+            let float_count = w_usize
+                .checked_mul(h_usize)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(limit)?;
+            let bytes_per_row = w_usize.checked_mul(16).ok_or_else(limit)?;
+            if float_buf.len() != float_count {
+                float_buf.resize(float_count, 0.0f32);
+            }
+            let bitmap_info =
+                K_CG_BITMAP_FLOAT_COMPONENTS | K_CG_BITMAP_BYTE_ORDER_32_HOST | K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST;
+            // SAFETY: `float_buf` is allocated with `width * height * 4` f32s (`bytes_per_row * height` bytes),
+            // and outlives `ctx`.
+            let ctx = CfGuard::new(unsafe {
+                CGBitmapContextCreate(
+                    float_buf.as_mut_ptr().cast(),
+                    w_usize,
+                    h_usize,
+                    32,
+                    bytes_per_row,
+                    color_space.as_ptr(),
+                    bitmap_info,
+                )
+            })
+            .ok_or_else(|| decode_err("CGBitmapContextCreate failed"))?;
+            // SAFETY: `ctx` and `draw_img` are valid CGContextRef and CGImageRef.
+            unsafe {
+                CGContextSetBlendMode(ctx.as_ptr(), K_CG_BLEND_MODE_COPY);
+                CGContextDrawImage(ctx.as_ptr(), rect, draw_img.as_ptr());
+            }
+            drop(ctx);
+            Ok(unpremultiply_f32_to_rgba8(float_buf, expected_rgba))
         }
     }
 
     pub(super) fn decode_rgba_at(bytes: &[u8], index: usize, max_alloc: usize) -> ImageResult<(u32, u32, u8, Vec<u8>)> {
         let src = create_source(bytes)?;
+        decode_rgba_from_src(&src, index, max_alloc)
+    }
 
+    fn decode_rgba_from_src(src: &CfGuard, index: usize, max_alloc: usize) -> ImageResult<(u32, u32, u8, Vec<u8>)> {
         // Read orientation and profile name metadata before decoding pixels.
         let mut orientation = 1u8;
         let mut profile_name = None;
@@ -572,91 +655,13 @@ mod macos {
             img
         };
 
-        let rect = CGRect {
-            origin: CGPoint { x: 0.0, y: 0.0 },
-            size: CGSize { width: f64::from(width), height: f64::from(height) },
-        };
-
         let use_8bit = bpc <= 8
             && (is_quicktime_nclc_srgb
                 || is_rec2020_709
                 || profile_name.as_deref().is_none_or(|n| n.contains("sRGB")));
 
-        let mut rgba = if use_8bit {
-            let mut rgba = vec![0u8; expected_rgba];
-            let bytes_per_row = w_usize.checked_mul(4).ok_or_else(limit)?;
-            // SAFETY: `rgba` is sized `w * h * 4` bytes and outlives `ctx`.
-            let ctx = CfGuard::new(unsafe {
-                CGBitmapContextCreate(
-                    rgba.as_mut_ptr().cast(),
-                    w_usize,
-                    h_usize,
-                    8,
-                    bytes_per_row,
-                    color_space.as_ptr(),
-                    K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
-                )
-            })
-            .ok_or_else(|| decode_err("CGBitmapContextCreate failed"))?;
-            // SAFETY: `ctx` and `draw_img` are valid.
-            unsafe {
-                CGContextSetBlendMode(ctx.as_ptr(), K_CG_BLEND_MODE_COPY);
-                CGContextDrawImage(ctx.as_ptr(), rect, draw_img.as_ptr());
-            }
-            drop(ctx);
-            unpremultiply_rgba8(&mut rgba);
-            rgba
-        } else {
-            let float_count = w_usize
-                .checked_mul(h_usize)
-                .and_then(|n| n.checked_mul(4))
-                .ok_or_else(limit)?;
-            let bytes_per_row = w_usize.checked_mul(16).ok_or_else(limit)?;
-            let mut float_buf = vec![0.0f32; float_count];
-            let bitmap_info =
-                K_CG_BITMAP_FLOAT_COMPONENTS | K_CG_BITMAP_BYTE_ORDER_32_HOST | K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST;
-            // SAFETY: `float_buf` is allocated with `width * height * 4` f32s (`bytes_per_row * height` bytes),
-            // and outlives `ctx`.
-            let ctx = CfGuard::new(unsafe {
-                CGBitmapContextCreate(
-                    float_buf.as_mut_ptr().cast(),
-                    w_usize,
-                    h_usize,
-                    32,
-                    bytes_per_row,
-                    color_space.as_ptr(),
-                    bitmap_info,
-                )
-            })
-            .ok_or_else(|| decode_err("CGBitmapContextCreate failed"))?;
-            // SAFETY: `ctx` and `draw_img` are valid CGContextRef and CGImageRef.
-            unsafe {
-                CGContextSetBlendMode(ctx.as_ptr(), K_CG_BLEND_MODE_COPY);
-                CGContextDrawImage(ctx.as_ptr(), rect, draw_img.as_ptr());
-            }
-            drop(ctx);
-
-            // Unpremultiply float sRGB pixels into straight RGBA8.
-            let mut rgba = Vec::with_capacity(expected_rgba);
-            for px in float_buf.chunks_exact(4) {
-                let a = px[3];
-                if !a.is_finite() || a <= 0.0 {
-                    rgba.extend_from_slice(&[0, 0, 0, 0]);
-                } else if a >= 1.0 {
-                    rgba.push(f32_to_u8(px[0]));
-                    rgba.push(f32_to_u8(px[1]));
-                    rgba.push(f32_to_u8(px[2]));
-                    rgba.push(255);
-                } else {
-                    let inv_a = 1.0 / a;
-                    rgba.push(f32_to_u8(px[0] * inv_a));
-                    rgba.push(f32_to_u8(px[1] * inv_a));
-                    rgba.push(f32_to_u8(px[2] * inv_a));
-                    rgba.push(f32_to_u8(a));
-                }
-            }
-            rgba
-        };
+        let mut float_buf = Vec::new();
+        let mut rgba = draw_cg_image(&draw_img, w_usize, h_usize, expected_rgba, &color_space, use_8bit, &mut float_buf)?;
         if is_rec2020_709 {
             if let Ok(profile) = moxcms::ColorProfile::new_bt2020().encode() {
                 crate::icc::to_srgb(&profile, &mut rgba);
@@ -666,14 +671,14 @@ mod macos {
         Ok((width, height, orientation, rgba))
     }
 
-    #[inline]
+    #[inline(always)]
     fn f32_to_u8(v: f32) -> u8 {
         if !v.is_finite() || v <= 0.0 {
             0
         } else if v >= 1.0 {
             255
         } else {
-            (v * 255.0).round() as u8
+            (v * 255.0 + 0.5) as u8
         }
     }
 
@@ -791,13 +796,10 @@ mod macos {
     }
 
     /// Decodes an animated GIF or AVIF sequence via macOS ImageIO.
-    fn decode_animated_imageio(
-        bytes: &[u8],
-        max_frames: usize,
+    fn decode_animated_imageio_from_src(
+        src: &CfGuard,
+        count: usize,
     ) -> Option<(u32, u32, u32, Vec<(Vec<u8>, u32)>)> {
-        let src = create_source_unchecked(bytes).ok()?;
-        // SAFETY: `src.as_ptr()` is a valid CGImageSourceRef.
-        let count = unsafe { CGImageSourceGetCount(src.as_ptr()) }.min(max_frames);
         if count < 2 {
             return None;
         }
@@ -818,17 +820,30 @@ mod macos {
         }
         // SAFETY: `kCGColorSpaceSRGB` is a valid CoreGraphics constant.
         let color_space = CfGuard::new(unsafe { CGColorSpaceCreateWithName(kCGColorSpaceSRGB) })?;
-        let bitmap_info =
-            K_CG_BITMAP_FLOAT_COMPONENTS | K_CG_BITMAP_BYTE_ORDER_32_HOST | K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST;
         let (mut canvas_w, mut canvas_h) = (0u32, 0u32);
         let mut out_frames = Vec::with_capacity(count);
         let mut float_buf: Vec<f32> = Vec::new();
+        // SAFETY: ImageIO constants are valid.
+        let (k_gif, k_unclamped, k_delay, k_profile) = unsafe {
+            (
+                kCGImagePropertyGIFDictionary,
+                kCGImagePropertyGIFUnclampedDelayTime,
+                kCGImagePropertyGIFDelayTime,
+                kCGImagePropertyProfileName,
+            )
+        };
 
         for i in 0..count {
             // SAFETY: `src.as_ptr()` is a valid CGImageSourceRef and `i < count`.
             let img = CfGuard::new(unsafe { CGImageSourceCreateImageAtIndex(src.as_ptr(), i, ptr::null()) })?;
             // SAFETY: `img.as_ptr()` is a valid CGImageRef.
-            let (w_usize, h_usize) = unsafe { (CGImageGetWidth(img.as_ptr()), CGImageGetHeight(img.as_ptr())) };
+            let (w_usize, h_usize, bpc) = unsafe {
+                (
+                    CGImageGetWidth(img.as_ptr()),
+                    CGImageGetHeight(img.as_ptr()),
+                    CGImageGetBitsPerComponent(img.as_ptr()),
+                )
+            };
             let w = u32::try_from(w_usize).ok()?;
             let h = u32::try_from(h_usize).ok()?;
             if w == 0 || h == 0 {
@@ -841,64 +856,14 @@ mod macos {
                 return None;
             }
             let expected_rgba = rgba_bytes(w.into(), h.into()).ok()?;
-            let float_count = w_usize.checked_mul(h_usize)?.checked_mul(4)?;
-            let bytes_per_row = w_usize.checked_mul(16)?;
-            if float_buf.len() != float_count {
-                float_buf.resize(float_count, 0.0f32);
-            }
-            // SAFETY: `float_buf` has `w * h * 4` f32s and outlives `ctx`.
-            let ctx = CfGuard::new(unsafe {
-                CGBitmapContextCreate(
-                    float_buf.as_mut_ptr().cast(),
-                    w_usize,
-                    h_usize,
-                    32,
-                    bytes_per_row,
-                    color_space.as_ptr(),
-                    bitmap_info,
-                )
-            })?;
-            let rect = CGRect {
-                origin: CGPoint { x: 0.0, y: 0.0 },
-                size: CGSize { width: f64::from(w), height: f64::from(h) },
-            };
-            // SAFETY: `ctx` and `img` are valid.
-            unsafe {
-                CGContextSetBlendMode(ctx.as_ptr(), K_CG_BLEND_MODE_COPY);
-                CGContextDrawImage(ctx.as_ptr(), rect, img.as_ptr());
-            }
-            drop(ctx);
-
-            let mut rgba = Vec::with_capacity(expected_rgba);
-            for px in float_buf.chunks_exact(4) {
-                let a = px[3];
-                if !a.is_finite() || a <= 0.0 {
-                    rgba.extend_from_slice(&[0, 0, 0, 0]);
-                } else if a >= 1.0 {
-                    rgba.push(f32_to_u8(px[0]));
-                    rgba.push(f32_to_u8(px[1]));
-                    rgba.push(f32_to_u8(px[2]));
-                    rgba.push(255);
-                } else {
-                    let inv_a = 1.0 / a;
-                    rgba.push(f32_to_u8(px[0] * inv_a));
-                    rgba.push(f32_to_u8(px[1] * inv_a));
-                    rgba.push(f32_to_u8(px[2] * inv_a));
-                    rgba.push(f32_to_u8(a));
-                }
-            }
 
             let mut delay_ms = 0u32;
+            let mut profile_name = None;
             // SAFETY: `src.as_ptr()` is valid.
             if let Some(props) = CfGuard::new(unsafe { CGImageSourceCopyPropertiesAtIndex(src.as_ptr(), i, ptr::null()) }) {
-                // SAFETY: ImageIO constants are valid.
-                let (k_gif, k_unclamped, k_delay) = unsafe {
-                    (
-                        kCGImagePropertyGIFDictionary,
-                        kCGImagePropertyGIFUnclampedDelayTime,
-                        kCGImagePropertyGIFDelayTime,
-                    )
-                };
+                if bpc <= 8 {
+                    profile_name = dict_string(props.as_ptr(), k_profile);
+                }
                 // SAFETY: `props` is a valid CFDictionaryRef.
                 let gif_dict = unsafe { CFDictionaryGetValue(props.as_ptr(), k_gif) };
                 let avis_dict = k_avis
@@ -914,6 +879,9 @@ mod macos {
                     }
                 }
             }
+
+            let use_8bit = bpc <= 8 && profile_name.as_deref().is_none_or(|n| n.contains("sRGB"));
+            let rgba = draw_cg_image(&img, w_usize, h_usize, expected_rgba, &color_space, use_8bit, &mut float_buf).ok()?;
             out_frames.push((rgba, delay_ms));
         }
         Some((canvas_w, canvas_h, num_plays, out_frames))
@@ -925,59 +893,75 @@ mod macos {
         bytes: &[u8],
         max_frames: usize,
     ) -> Option<(u32, u32, Vec<(Vec<u8>, u32)>)> {
-        let (w, h, _, frames) = decode_animated_imageio(bytes, max_frames)?;
+        let src = create_source_unchecked(bytes).ok()?;
+        // SAFETY: `src.as_ptr()` is a valid CGImageSourceRef.
+        let count = unsafe { CGImageSourceGetCount(src.as_ptr()) }.min(max_frames);
+        let (w, h, _, frames) = decode_animated_imageio_from_src(&src, count)?;
         Some((w, h, frames))
     }
 
-    pub(super) fn decode_animated_avif(
+    pub(super) fn decode_avif(
         bytes: &[u8],
         charge_slot: &mut Option<crate::Reservation>,
-    ) -> ImageResult<Option<crate::Raster>> {
+        max_alloc: usize,
+    ) -> ImageResult<super::ImageIoDecoded> {
         use std::sync::Arc;
         use linebender_resource_handle::Blob;
         use crate::apng::{AnimatedFrame, AnimatedRaster};
         use crate::Pixels;
 
         const MAX_AVIF_FRAMES: usize = 64;
-        let Some((w, h, num_plays, raw_frames)) = decode_animated_imageio(bytes, MAX_AVIF_FRAMES) else {
-            return Ok(None);
-        };
-        let frame_bytes = rgba_bytes(w.into(), h.into())?;
-        let anchor_charge = charge_slot.take().ok_or_else(limit)?;
-        if frame_bytes != anchor_charge.1 {
-            *charge_slot = Some(anchor_charge);
-            return Err(limit());
+        let src = create_source(bytes)?;
+        // SAFETY: `src.as_ptr()` is a valid CGImageSourceRef.
+        let count = unsafe { CGImageSourceGetCount(src.as_ptr()) };
+        if count >= 2 {
+            if let Some((w, h, num_plays, raw_frames)) = decode_animated_imageio_from_src(&src, count.min(MAX_AVIF_FRAMES)) {
+                let frame_bytes = rgba_bytes(w.into(), h.into())?;
+                let anchor_charge = charge_slot.take().ok_or_else(limit)?;
+                if frame_bytes != anchor_charge.1 {
+                    *charge_slot = Some(anchor_charge);
+                    return Err(limit());
+                }
+                let mut extra_charges = Vec::with_capacity(raw_frames.len().saturating_sub(1));
+                for (rgba, _) in raw_frames.iter().skip(1) {
+                    extra_charges.push(anchor_charge.reserve_more(rgba.capacity())?);
+                }
+                let mut total_duration_ms = 0u64;
+                let mut frames = Vec::with_capacity(raw_frames.len());
+                let mut iter = raw_frames.into_iter();
+                let (first_rgba, first_raw_delay) = iter.next().unwrap();
+                let first_delay = if first_raw_delay == 0 { 100 } else { first_raw_delay.max(10) };
+                total_duration_ms = total_duration_ms.saturating_add(u64::from(first_delay));
+                let first_blob = Blob::new(Arc::new(Pixels(first_rgba, anchor_charge, Default::default())));
+                frames.push(AnimatedFrame { blob: first_blob.clone(), delay_ms: first_delay });
+                for ((rgba, raw_delay), extra) in iter.zip(extra_charges) {
+                    let delay_ms = if raw_delay == 0 { 100 } else { raw_delay.max(10) };
+                    total_duration_ms = total_duration_ms.saturating_add(u64::from(delay_ms));
+                    let blob = Blob::new(Arc::new(Pixels(rgba, extra, Default::default())));
+                    frames.push(AnimatedFrame { blob, delay_ms });
+                }
+                return Ok(super::ImageIoDecoded::Animated(crate::Raster {
+                    width: w,
+                    height: h,
+                    blob: first_blob,
+                    orientation: 1,
+                    animation: Some(Arc::new(AnimatedRaster {
+                        frames,
+                        num_plays,
+                        total_duration_ms,
+                    })),
+                    density: (1.0, 1.0),
+                }));
+            }
         }
-        let mut extra_charges = Vec::with_capacity(raw_frames.len().saturating_sub(1));
-        for (rgba, _) in raw_frames.iter().skip(1) {
-            extra_charges.push(anchor_charge.reserve_more(rgba.capacity())?);
-        }
-        let mut total_duration_ms = 0u64;
-        let mut frames = Vec::with_capacity(raw_frames.len());
-        let mut iter = raw_frames.into_iter();
-        let (first_rgba, first_raw_delay) = iter.next().unwrap();
-        let first_delay = if first_raw_delay == 0 { 100 } else { first_raw_delay.max(10) };
-        total_duration_ms = total_duration_ms.saturating_add(u64::from(first_delay));
-        let first_blob = Blob::new(Arc::new(Pixels(first_rgba, anchor_charge, Default::default())));
-        frames.push(AnimatedFrame { blob: first_blob.clone(), delay_ms: first_delay });
-        for ((rgba, raw_delay), extra) in iter.zip(extra_charges) {
-            let delay_ms = if raw_delay == 0 { 100 } else { raw_delay.max(10) };
-            total_duration_ms = total_duration_ms.saturating_add(u64::from(delay_ms));
-            let blob = Blob::new(Arc::new(Pixels(rgba, extra, Default::default())));
-            frames.push(AnimatedFrame { blob, delay_ms });
-        }
-        Ok(Some(crate::Raster {
-            width: w,
-            height: h,
-            blob: first_blob,
-            orientation: 1,
-            animation: Some(Arc::new(AnimatedRaster {
-                frames,
-                num_plays,
-                total_duration_ms,
-            })),
-            density: (1.0, 1.0),
-        }))
+        let (width, height, exif_orientation, rgba) = decode_rgba_from_src(&src, 0, max_alloc)?;
+        Ok(super::ImageIoDecoded::Still {
+            width,
+            height,
+            exif_orientation,
+            oriented: false,
+            rgba,
+        })
     }
 }
 
@@ -1044,14 +1028,14 @@ mod jxl_rs {
         Ok((dec, input, info))
     }
 
-    #[inline]
+    #[inline(always)]
     fn f32_to_u8(v: f32) -> u8 {
         if !v.is_finite() || v <= 0.0 {
             0
         } else if v >= 1.0 {
             255
         } else {
-            (v * 255.0).round() as u8
+            (v * 255.0 + 0.5) as u8
         }
     }
 
@@ -1130,9 +1114,9 @@ mod jxl_rs {
             tone_map.intensity_target
         };
         let peak_norm = peak_nits / SDR_WHITE;
-        let mut rgba = Vec::with_capacity(expected_rgba);
+        let mut rgba = vec![0u8; expected_rgba];
         let stride = if is_gray { 2 } else { 4 };
-        for px in buf.chunks_exact(stride) {
+        for (dst, px) in rgba.chunks_exact_mut(4).zip(buf.chunks_exact(stride)) {
             let (r, g, b, a) = if is_gray {
                 let l = pq_to_nits(px[0]);
                 (l, l, l, px[1])
@@ -1168,10 +1152,10 @@ mod jxl_rs {
             } else {
                 (0.0, 0.0, 0.0)
             };
-            rgba.push(f32_to_u8(ro));
-            rgba.push(f32_to_u8(go));
-            rgba.push(f32_to_u8(bo));
-            rgba.push(f32_to_u8(a));
+            dst[0] = f32_to_u8(ro);
+            dst[1] = f32_to_u8(go);
+            dst[2] = f32_to_u8(bo);
+            dst[3] = f32_to_u8(a);
         }
         rgba
     }
@@ -1494,24 +1478,29 @@ mod jxl_rs {
                     if let Some(tone_map) = pq {
                         return Ok(pq_to_srgb_rgba(&self.f32_buf, true, tone_map, expected_rgba));
                     }
-                    let mut rgba = Vec::with_capacity(expected_rgba);
+                    let mut rgba = vec![0u8; expected_rgba];
                     if let Some(tf) = transform {
                         let mut dst = vec![0.0f32; pixel_count * 4];
                         if tf.transform(&self.f32_buf, &mut dst).is_ok() {
-                            for (dst_px, src_px) in
-                                dst.chunks_exact(4).zip(self.f32_buf.chunks_exact(2))
+                            for ((out_px, dst_px), src_px) in rgba
+                                .chunks_exact_mut(4)
+                                .zip(dst.chunks_exact(4))
+                                .zip(self.f32_buf.chunks_exact(2))
                             {
-                                rgba.push(f32_to_u8(dst_px[0]));
-                                rgba.push(f32_to_u8(dst_px[1]));
-                                rgba.push(f32_to_u8(dst_px[2]));
-                                rgba.push(f32_to_u8(src_px[1]));
+                                out_px[0] = f32_to_u8(dst_px[0]);
+                                out_px[1] = f32_to_u8(dst_px[1]);
+                                out_px[2] = f32_to_u8(dst_px[2]);
+                                out_px[3] = f32_to_u8(src_px[1]);
                             }
                             return Ok(rgba);
                         }
                     }
-                    for px in self.f32_buf.chunks_exact(2) {
+                    for (out_px, px) in rgba.chunks_exact_mut(4).zip(self.f32_buf.chunks_exact(2)) {
                         let v = f32_to_u8(px[0]);
-                        rgba.extend_from_slice(&[v, v, v, f32_to_u8(px[1])]);
+                        out_px[0] = v;
+                        out_px[1] = v;
+                        out_px[2] = v;
+                        out_px[3] = f32_to_u8(px[1]);
                     }
                     Ok(rgba)
                 }
@@ -1519,26 +1508,28 @@ mod jxl_rs {
                     if let Some(tone_map) = pq {
                         return Ok(pq_to_srgb_rgba(&self.f32_buf, false, tone_map, expected_rgba));
                     }
-                    let mut rgba = Vec::with_capacity(expected_rgba);
+                    let mut rgba = vec![0u8; expected_rgba];
                     if let Some(tf) = transform {
                         let mut dst = vec![0.0f32; pixel_count * 4];
                         if tf.transform(&self.f32_buf, &mut dst).is_ok() {
-                            for (dst_px, src_px) in
-                                dst.chunks_exact(4).zip(self.f32_buf.chunks_exact(4))
+                            for ((out_px, dst_px), src_px) in rgba
+                                .chunks_exact_mut(4)
+                                .zip(dst.chunks_exact(4))
+                                .zip(self.f32_buf.chunks_exact(4))
                             {
-                                rgba.push(f32_to_u8(dst_px[0]));
-                                rgba.push(f32_to_u8(dst_px[1]));
-                                rgba.push(f32_to_u8(dst_px[2]));
-                                rgba.push(f32_to_u8(src_px[3]));
+                                out_px[0] = f32_to_u8(dst_px[0]);
+                                out_px[1] = f32_to_u8(dst_px[1]);
+                                out_px[2] = f32_to_u8(dst_px[2]);
+                                out_px[3] = f32_to_u8(src_px[3]);
                             }
                             return Ok(rgba);
                         }
                     }
-                    for px in self.f32_buf.chunks_exact(4) {
-                        rgba.push(f32_to_u8(px[0]));
-                        rgba.push(f32_to_u8(px[1]));
-                        rgba.push(f32_to_u8(px[2]));
-                        rgba.push(f32_to_u8(px[3]));
+                    for (out_px, px) in rgba.chunks_exact_mut(4).zip(self.f32_buf.chunks_exact(4)) {
+                        out_px[0] = f32_to_u8(px[0]);
+                        out_px[1] = f32_to_u8(px[1]);
+                        out_px[2] = f32_to_u8(px[2]);
+                        out_px[3] = f32_to_u8(px[3]);
                     }
                     Ok(rgba)
                 }
@@ -1546,13 +1537,13 @@ mod jxl_rs {
                     has_alpha,
                     transform,
                 } => {
-                    let mut cmyk = Vec::with_capacity(pixel_count * 4);
-                    for px in self.f32_buf.chunks_exact(4) {
+                    let mut cmyk = vec![0.0f32; pixel_count * 4];
+                    for (dst_px, px) in cmyk.chunks_exact_mut(4).zip(self.f32_buf.chunks_exact(4)) {
                         // JXL encodes CMYK as `1.0 - ink`; `moxcms` expects ink in `[0, 1]`.
-                        cmyk.push(1.0 - px[0]);
-                        cmyk.push(1.0 - px[1]);
-                        cmyk.push(1.0 - px[2]);
-                        cmyk.push(1.0 - px[3]);
+                        dst_px[0] = 1.0 - px[0];
+                        dst_px[1] = 1.0 - px[1];
+                        dst_px[2] = 1.0 - px[2];
+                        dst_px[3] = 1.0 - px[3];
                     }
                     let mut rgb = vec![0.0f32; pixel_count * 3];
                     let converted = transform
@@ -1567,17 +1558,16 @@ mod jxl_rs {
                             rgb_px[2] = (1.0 - cmyk_px[2]) * (1.0 - k);
                         }
                     }
-                    let mut rgba = Vec::with_capacity(expected_rgba);
-                    for (idx, rgb_px) in rgb.chunks_exact(3).enumerate() {
-                        let a = if *has_alpha {
+                    let mut rgba = vec![0u8; expected_rgba];
+                    for (idx, (out_px, rgb_px)) in rgba.chunks_exact_mut(4).zip(rgb.chunks_exact(3)).enumerate() {
+                        out_px[0] = f32_to_u8(rgb_px[0]);
+                        out_px[1] = f32_to_u8(rgb_px[1]);
+                        out_px[2] = f32_to_u8(rgb_px[2]);
+                        out_px[3] = if *has_alpha {
                             f32_to_u8(self.alpha_f32_buf[idx])
                         } else {
                             255
                         };
-                        rgba.push(f32_to_u8(rgb_px[0]));
-                        rgba.push(f32_to_u8(rgb_px[1]));
-                        rgba.push(f32_to_u8(rgb_px[2]));
-                        rgba.push(a);
                     }
                     Ok(rgba)
                 }
@@ -1643,19 +1633,136 @@ mod jxl_rs {
         decode_opened(dec, input, info, max_alloc)
     }
 
-    #[cfg(target_os = "macos")]
-    pub(super) fn decode_rgba_if_preferred(
+    pub(super) fn decode_jxl(
         bytes: &[u8],
+        charge_slot: &mut Option<Reservation>,
         max_alloc: usize,
-    ) -> ImageResult<Option<(u32, u32, u8, Vec<u8>)>> {
+    ) -> ImageResult<super::ImageIoDecoded> {
         let sample_limit = max_alloc.checked_mul(2);
-        let Ok((dec, input, info)) = open_decoder(bytes, true, false, sample_limit) else {
-            return Ok(None);
+        let opened = open_decoder(bytes, true, false, sample_limit);
+        let (dec, input, info) = match opened {
+            Ok(v) => v,
+            Err(err) => {
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = err;
+                    let (width, height, exif_orientation, rgba) = super::macos::decode_rgba(bytes, max_alloc)?;
+                    return Ok(super::ImageIoDecoded::Still {
+                        width,
+                        height,
+                        exif_orientation,
+                        oriented: false,
+                        rgba,
+                    });
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    return Err(err);
+                }
+            }
         };
-        if !prefer_rust_from_info(&dec, &info) {
-            return Ok(None);
+
+        if info.animation.is_some() {
+            if let Ok(Some(raster)) = decode_animated_opened(dec, input, info, charge_slot) {
+                return Ok(super::ImageIoDecoded::Animated(raster));
+            }
+            // Animation had < 2 frames or failed; fall through to still decode.
+            return decode_jxl_still(bytes, max_alloc);
         }
-        decode_opened(dec, input, info, max_alloc).map(Some)
+
+        #[cfg(target_os = "macos")]
+        {
+            if prefer_rust_from_info(&dec, &info) {
+                let (width, height, exif_orientation, rgba) = decode_opened(dec, input, info, max_alloc)?;
+                return Ok(super::ImageIoDecoded::Still {
+                    width,
+                    height,
+                    exif_orientation,
+                    oriented: true,
+                    rgba,
+                });
+            }
+            drop(dec);
+            match super::macos::decode_rgba(bytes, max_alloc) {
+                Ok((width, height, exif_orientation, rgba)) => Ok(super::ImageIoDecoded::Still {
+                    width,
+                    height,
+                    exif_orientation,
+                    oriented: false,
+                    rgba,
+                }),
+                Err(_) => {
+                    let (width, height, exif_orientation, rgba) = decode_rgba(bytes, max_alloc)?;
+                    Ok(super::ImageIoDecoded::Still {
+                        width,
+                        height,
+                        exif_orientation,
+                        oriented: true,
+                        rgba,
+                    })
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let (width, height, exif_orientation, rgba) = decode_opened(dec, input, info, max_alloc)?;
+            Ok(super::ImageIoDecoded::Still {
+                width,
+                height,
+                exif_orientation,
+                oriented: true,
+                rgba,
+            })
+        }
+    }
+
+    fn decode_jxl_still(bytes: &[u8], max_alloc: usize) -> ImageResult<super::ImageIoDecoded> {
+        #[cfg(target_os = "macos")]
+        {
+            let sample_limit = max_alloc.checked_mul(2);
+            if let Ok((dec, input, info)) = open_decoder(bytes, true, false, sample_limit) {
+                if prefer_rust_from_info(&dec, &info) {
+                    let (width, height, exif_orientation, rgba) = decode_opened(dec, input, info, max_alloc)?;
+                    return Ok(super::ImageIoDecoded::Still {
+                        width,
+                        height,
+                        exif_orientation,
+                        oriented: true,
+                        rgba,
+                    });
+                }
+            }
+            match super::macos::decode_rgba(bytes, max_alloc) {
+                Ok((width, height, exif_orientation, rgba)) => Ok(super::ImageIoDecoded::Still {
+                    width,
+                    height,
+                    exif_orientation,
+                    oriented: false,
+                    rgba,
+                }),
+                Err(_) => {
+                    let (width, height, exif_orientation, rgba) = decode_rgba(bytes, max_alloc)?;
+                    Ok(super::ImageIoDecoded::Still {
+                        width,
+                        height,
+                        exif_orientation,
+                        oriented: true,
+                        rgba,
+                    })
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let (width, height, exif_orientation, rgba) = decode_rgba(bytes, max_alloc)?;
+            Ok(super::ImageIoDecoded::Still {
+                width,
+                height,
+                exif_orientation,
+                oriented: true,
+                rgba,
+            })
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -1731,11 +1838,12 @@ mod jxl_rs {
         dec.scanned_frames().len() > 1
     }
 
-    pub(super) fn decode_animated(
-        bytes: &[u8],
+    fn decode_animated_opened(
+        mut dec: JxlDecoder,
+        mut input: &[u8],
+        info: JxlBasicInfo,
         charge_slot: &mut Option<Reservation>,
     ) -> ImageResult<Option<Raster>> {
-        let (mut dec, mut input, info) = open_decoder(bytes, true, false, None)?;
         let Some(anim) = &info.animation else {
             return Ok(None);
         };
