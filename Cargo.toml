@@ -139,11 +139,6 @@ incremental = true
 [profile.test-fast.package.pyro-webapi]
 codegen-units = 64
 
-# See [profile.dev.package.pyro-psl]: its generated tables cost ~16 s of
-# single-core codegen when optimized, and lookups are negligible in tests.
-[profile.test-fast.package.pyro-psl]
-opt-level = 0
-
 # CI WPT and native-test profile: release-fast without LTO, non-incremental so sccache can cache
 # every object, and without debug info. Defined here instead of repeating CARGO_PROFILE_WPTITER_*
 # env vars across workflows. Same reftest results as release-fast.
@@ -154,22 +149,10 @@ codegen-units = 16
 incremental = false
 debug = false
 
-[profile.wptiter.package.pyro-psl]
-opt-level = 0
-
 [profile.dev]
 # Backtraces keep file:line; debuggers lose local variables. Cuts clean builds
 # and target/ size; incremental rebuilds are unaffected.
 debug = "line-tables-only"
-
-# Generated public suffix list. At opt-level 2 LLVM spends ~16 s on its
-# tables on one core; at -O0 it builds in ~3 s and the lookup cost in dev and
-# tests is negligible. Every test binary and the main binary link against it,
-# so it must not become the last job: today the pyro-dom -> pyro-cdp chain ends
-# at about the same time, so a clean build gains ~1 s of wall time and ~13 s
-# of CPU on an M1 Max.
-[profile.dev.package.pyro-psl]
-opt-level = 0
 
 [profile.dev.package."*"]
 opt-level = 2
