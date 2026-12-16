@@ -324,9 +324,10 @@ pub(crate) fn apply_in(
     }
     if is_porter_duff(op) {
         let alpha_full = (alpha - 1.0).abs() < 1e-6;
-        if mask.is_none() && alpha_full {
+        let alpha_u32 = (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        if mask.is_none() {
             match op {
-                Composite::Copy => {
+                Composite::Copy if alpha_full => {
                     for y in y0..y1 {
                         let row_off = y * width;
                         dst[(row_off + x0) * 4..(row_off + x1) * 4]
@@ -334,14 +335,14 @@ pub(crate) fn apply_in(
                     }
                     return;
                 }
-                Composite::Clear => {
+                Composite::Clear if alpha_full => {
                     for y in y0..y1 {
                         let row_off = y * width;
                         dst[(row_off + x0) * 4..(row_off + x1) * 4].fill(0);
                     }
                     return;
                 }
-                Composite::SourceOver => {
+                Composite::SourceOver if alpha_full => {
                     for y in y0..y1 {
                         let row_off = y * width;
                         let d_row = &mut dst[(row_off + x0) * 4..(row_off + x1) * 4];
@@ -350,10 +351,29 @@ pub(crate) fn apply_in(
                     }
                     return;
                 }
-                _ => {}
+                Composite::Lighter | Composite::PlusLighter if alpha_full => {
+                    for y in y0..y1 {
+                        let row_off = y * width;
+                        let d_row = &mut dst[(row_off + x0) * 4..(row_off + x1) * 4];
+                        let s_row = &src[(row_off + x0) * 4..(row_off + x1) * 4];
+                        lighter_row(d_row, s_row);
+                    }
+                    return;
+                }
+                _ => {
+                    #[cfg(target_arch = "aarch64")]
+                    if op != Composite::Copy && op != Composite::Clear && op != Composite::Lighter && op != Composite::PlusLighter {
+                        for y in y0..y1 {
+                            let row_off = y * width;
+                            let d_row = &mut dst[(row_off + x0) * 4..(row_off + x1) * 4];
+                            let s_row = &src[(row_off + x0) * 4..(row_off + x1) * 4];
+                            porter_duff_row_aarch64(d_row, s_row, alpha_u32 as u8, alpha_full, op);
+                        }
+                        return;
+                    }
+                }
             }
         }
-        let alpha_u32 = (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
         for y in y0..y1 {
             let row_off = y * width;
             let d_row = &mut dst[(row_off + x0) * 4..(row_off + x1) * 4];
@@ -412,6 +432,184 @@ pub(crate) fn apply_in(
                     d[k] = byte(dv[k] + (out[k] - dv[k]) * m);
                 }
             }
+        }
+    }
+}
+
+#[inline]
+fn lighter_row(d_row: &mut [u8], s_row: &[u8]) {
+    let mut offset = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let chunks = d_row.len() / 64;
+        if chunks > 0 {
+            // SAFETY: `chunks * 64 <= d_row.len() == s_row.len()`, pointers are valid for 64-byte reads/writes.
+            unsafe {
+                lighter_row_neon(d_row.as_mut_ptr(), s_row.as_ptr(), chunks);
+            }
+            offset = chunks * 64;
+        }
+    }
+    for (d, s) in d_row[offset..].iter_mut().zip(&s_row[offset..]) {
+        *d = d.saturating_add(*s);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn lighter_row_neon(mut dst: *mut u8, mut src: *const u8, chunks: usize) {
+    use std::arch::aarch64::*;
+    unsafe {
+        for _ in 0..chunks {
+            let d0 = vld1q_u8(dst);
+            let d1 = vld1q_u8(dst.add(16));
+            let d2 = vld1q_u8(dst.add(32));
+            let d3 = vld1q_u8(dst.add(48));
+            let s0 = vld1q_u8(src);
+            let s1 = vld1q_u8(src.add(16));
+            let s2 = vld1q_u8(src.add(32));
+            let s3 = vld1q_u8(src.add(48));
+            vst1q_u8(dst, vqaddq_u8(d0, s0));
+            vst1q_u8(dst.add(16), vqaddq_u8(d1, s1));
+            vst1q_u8(dst.add(32), vqaddq_u8(d2, s2));
+            vst1q_u8(dst.add(48), vqaddq_u8(d3, s3));
+            src = src.add(64);
+            dst = dst.add(64);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn porter_duff_row_aarch64(d_row: &mut [u8], s_row: &[u8], alpha_u8: u8, alpha_full: bool, op: Composite) {
+    let mut offset = 0;
+    let chunks = d_row.len() / 64;
+    if chunks > 0 {
+        // SAFETY: `chunks * 64 <= d_row.len() == s_row.len()`, pointers are valid for 64-byte reads/writes.
+        unsafe {
+            porter_duff_row_neon(d_row.as_mut_ptr(), s_row.as_ptr(), chunks, alpha_u8, alpha_full, op);
+        }
+        offset = chunks * 64;
+    }
+    let alpha_u32 = u32::from(alpha_u8);
+    let skip_transparent = bounded(op);
+    for (d, s) in d_row[offset..].chunks_exact_mut(4).zip(s_row[offset..].chunks_exact(4)) {
+        if skip_transparent && s[3] == 0 {
+            continue;
+        }
+        let sp = if alpha_full {
+            [s[0], s[1], s[2], s[3]]
+        } else {
+            [
+                div255(u32::from(s[0]) * alpha_u32),
+                div255(u32::from(s[1]) * alpha_u32),
+                div255(u32::from(s[2]) * alpha_u32),
+                div255(u32::from(s[3]) * alpha_u32),
+            ]
+        };
+        let out = pixel_u8(sp, [d[0], d[1], d[2], d[3]], op);
+        d.copy_from_slice(&out);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn porter_duff_row_neon(
+    mut dst: *mut u8,
+    mut src: *const u8,
+    chunks: usize,
+    alpha_u8: u8,
+    alpha_full: bool,
+    op: Composite,
+) {
+    use std::arch::aarch64::*;
+    #[target_feature(enable = "neon")]
+    #[inline]
+    unsafe fn scale_chan(sc: uint8x16_t, alpha: uint8x8_t, c128: uint16x8_t) -> uint8x16_t {
+        let t_lo = vaddq_u16(vmull_u8(vget_low_u8(sc), alpha), c128);
+        let r_lo = vshrn_n_u16::<8>(vaddq_u16(t_lo, vshrq_n_u16::<8>(t_lo)));
+        let t_hi = vaddq_u16(vmull_u8(vget_high_u8(sc), alpha), c128);
+        let r_hi = vshrn_n_u16::<8>(vaddq_u16(t_hi, vshrq_n_u16::<8>(t_hi)));
+        vcombine_u8(r_lo, r_hi)
+    }
+    #[target_feature(enable = "neon")]
+    #[inline]
+    unsafe fn blend_chan_vec(
+        sc: uint8x16_t,
+        dc: uint8x16_t,
+        fa: uint8x16_t,
+        fb: uint8x16_t,
+        c128: uint16x8_t,
+        max_val: uint16x8_t,
+    ) -> uint8x16_t {
+        let x_lo = vminq_u16(
+            vqaddq_u16(
+                vmull_u8(vget_low_u8(sc), vget_low_u8(fa)),
+                vmull_u8(vget_low_u8(dc), vget_low_u8(fb)),
+            ),
+            max_val,
+        );
+        let t_lo = vaddq_u16(x_lo, c128);
+        let r_lo = vshrn_n_u16::<8>(vaddq_u16(t_lo, vshrq_n_u16::<8>(t_lo)));
+
+        let x_hi = vminq_u16(
+            vqaddq_u16(
+                vmull_u8(vget_high_u8(sc), vget_high_u8(fa)),
+                vmull_u8(vget_high_u8(dc), vget_high_u8(fb)),
+            ),
+            max_val,
+        );
+        let t_hi = vaddq_u16(x_hi, c128);
+        let r_hi = vshrn_n_u16::<8>(vaddq_u16(t_hi, vshrq_n_u16::<8>(t_hi)));
+
+        vcombine_u8(r_lo, r_hi)
+    }
+
+    unsafe {
+        let v255_q8 = vdupq_n_u8(255);
+        let v0_q8 = vdupq_n_u8(0);
+        let alpha_8 = vdup_n_u8(alpha_u8);
+        let c128 = vdupq_n_u16(128);
+        let max_val = vdupq_n_u16(65025);
+        let skip_transparent = bounded(op);
+
+        for _ in 0..chunks {
+            let mut s = vld4q_u8(src);
+            if skip_transparent && vmaxvq_u8(s.3) == 0 {
+                src = src.add(64);
+                dst = dst.add(64);
+                continue;
+            }
+            if !alpha_full {
+                s.0 = scale_chan(s.0, alpha_8, c128);
+                s.1 = scale_chan(s.1, alpha_8, c128);
+                s.2 = scale_chan(s.2, alpha_8, c128);
+                s.3 = scale_chan(s.3, alpha_8, c128);
+            }
+            let d = vld4q_u8(dst);
+            let sa = s.3;
+            let da = d.3;
+            let (fa, fb) = match op {
+                Composite::SourceOver => (v255_q8, vsubq_u8(v255_q8, sa)),
+                Composite::SourceIn => (da, v0_q8),
+                Composite::SourceOut => (vsubq_u8(v255_q8, da), v0_q8),
+                Composite::SourceAtop => (da, vsubq_u8(v255_q8, sa)),
+                Composite::DestinationOver => (vsubq_u8(v255_q8, da), v255_q8),
+                Composite::DestinationIn => (v0_q8, sa),
+                Composite::DestinationOut => (v0_q8, vsubq_u8(v255_q8, sa)),
+                Composite::DestinationAtop => (vsubq_u8(v255_q8, da), sa),
+                Composite::Xor => (vsubq_u8(v255_q8, da), vsubq_u8(v255_q8, sa)),
+                _ => unreachable!(),
+            };
+            let out = uint8x16x4_t(
+                blend_chan_vec(s.0, d.0, fa, fb, c128, max_val),
+                blend_chan_vec(s.1, d.1, fa, fb, c128, max_val),
+                blend_chan_vec(s.2, d.2, fa, fb, c128, max_val),
+                blend_chan_vec(s.3, d.3, fa, fb, c128, max_val),
+            );
+            vst4q_u8(dst, out);
+            src = src.add(64);
+            dst = dst.add(64);
         }
     }
 }
@@ -555,8 +753,71 @@ fn pixel(s: [f32; 4], d: [f32; 4], op: Composite) -> [f32; 4] {
 
 /// Source-over with a blend mode (W3C Compositing and Blending §5):
 /// `co = cs (1 - ad) + cd (1 - as) + as ad B(Cd, Cs)`.
+#[inline]
 fn blend(s: [f32; 4], d: [f32; 4], op: Composite) -> [f32; 4] {
     let (sa, da) = (s[3], d[3]);
+    let out_a = sa + da * (1.0 - sa);
+    // Separable modes whose `sa * da` factor cancels the `1/sa` and `1/da` unpremultiply
+    // divisions in premultiplied space (exact, branch-free, vectorizable).
+    match op {
+        Composite::Multiply => {
+            let inv_da = 1.0 - da;
+            let inv_sa = 1.0 - sa;
+            return [
+                s[0] * inv_da + d[0] * inv_sa + s[0] * d[0],
+                s[1] * inv_da + d[1] * inv_sa + s[1] * d[1],
+                s[2] * inv_da + d[2] * inv_sa + s[2] * d[2],
+                out_a,
+            ];
+        }
+        Composite::Screen => {
+            return [
+                s[0] + d[0] - s[0] * d[0],
+                s[1] + d[1] - s[1] * d[1],
+                s[2] + d[2] - s[2] * d[2],
+                out_a,
+            ];
+        }
+        Composite::Darken => {
+            let inv_da = 1.0 - da;
+            let inv_sa = 1.0 - sa;
+            return [
+                s[0] * inv_da + d[0] * inv_sa + (s[0] * da).min(d[0] * sa),
+                s[1] * inv_da + d[1] * inv_sa + (s[1] * da).min(d[1] * sa),
+                s[2] * inv_da + d[2] * inv_sa + (s[2] * da).min(d[2] * sa),
+                out_a,
+            ];
+        }
+        Composite::Lighten => {
+            let inv_da = 1.0 - da;
+            let inv_sa = 1.0 - sa;
+            return [
+                s[0] * inv_da + d[0] * inv_sa + (s[0] * da).max(d[0] * sa),
+                s[1] * inv_da + d[1] * inv_sa + (s[1] * da).max(d[1] * sa),
+                s[2] * inv_da + d[2] * inv_sa + (s[2] * da).max(d[2] * sa),
+                out_a,
+            ];
+        }
+        Composite::Difference => {
+            let inv_da = 1.0 - da;
+            let inv_sa = 1.0 - sa;
+            return [
+                s[0] * inv_da + d[0] * inv_sa + (d[0] * sa - s[0] * da).abs(),
+                s[1] * inv_da + d[1] * inv_sa + (d[1] * sa - s[1] * da).abs(),
+                s[2] * inv_da + d[2] * inv_sa + (d[2] * sa - s[2] * da).abs(),
+                out_a,
+            ];
+        }
+        Composite::Exclusion => {
+            return [
+                s[0] + d[0] - 2.0 * s[0] * d[0],
+                s[1] + d[1] - 2.0 * s[1] * d[1],
+                s[2] + d[2] - 2.0 * s[2] * d[2],
+                out_a,
+            ];
+        }
+        _ => {}
+    }
     let straight = |p: [f32; 4]| {
         if p[3] > 0.0 {
             [p[0] / p[3], p[1] / p[3], p[2] / p[3]]
@@ -576,7 +837,7 @@ fn blend(s: [f32; 4], d: [f32; 4], op: Composite) -> [f32; 4] {
     for k in 0..3 {
         out[k] = s[k] * (1.0 - da) + d[k] * (1.0 - sa) + sa * da * mixed[k];
     }
-    out[3] = sa + da * (1.0 - sa);
+    out[3] = out_a;
     out
 }
 

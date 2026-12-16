@@ -2094,7 +2094,7 @@ pub fn unpremultiply(data: &mut [u8]) {
         if chunks > 0 {
             // SAFETY: `chunks * 64 <= data.len()`, pointer is valid for 64-byte reads/writes.
             unsafe {
-                unpremultiply_neon(data.as_mut_ptr(), chunks, recip_table);
+                unpremultiply_neon(data.as_mut_ptr(), chunks);
             }
             offset = chunks * 64;
         }
@@ -2128,10 +2128,38 @@ fn unpremultiply_scalar(data: &mut [u8], recip_table: &[u64; 256]) {
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn unpremultiply_neon(mut ptr: *mut u8, chunks: usize, recip_table: &[u64; 256]) {
+unsafe fn unpremultiply_neon(mut ptr: *mut u8, chunks: usize) {
     use std::arch::aarch64::*;
+    #[target_feature(enable = "neon")]
+    #[inline]
+    unsafe fn unpremul_chan(
+        c: uint8x16_t,
+        half_a: uint8x16_t,
+        v255: uint8x16_t,
+        nz_mask: uint8x16_t,
+        a_f0: float32x4_t,
+        a_f1: float32x4_t,
+        a_f2: float32x4_t,
+        a_f3: float32x4_t,
+    ) -> uint8x16_t {
+        let lo16 = vaddw_u8(vmull_u8(vget_low_u8(c), vget_low_u8(v255)), vget_low_u8(half_a));
+        let hi16 = vaddw_u8(vmull_high_u8(c, v255), vget_high_u8(half_a));
+        let q0 = vcvtq_u32_f32(vdivq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16))), a_f0));
+        let q1 = vcvtq_u32_f32(vdivq_f32(vcvtq_f32_u32(vmovl_high_u16(lo16)), a_f1));
+        let q2 = vcvtq_u32_f32(vdivq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16))), a_f2));
+        let q3 = vcvtq_u32_f32(vdivq_f32(vcvtq_f32_u32(vmovl_high_u16(hi16)), a_f3));
+        let out_lo = vqmovn_u32(q0);
+        let out_lo = vcombine_u16(out_lo, vqmovn_u32(q1));
+        let out_hi = vqmovn_u32(q2);
+        let out_hi = vcombine_u16(out_hi, vqmovn_u32(q3));
+        let out = vcombine_u8(vqmovn_u16(out_lo), vqmovn_u16(out_hi));
+        vandq_u8(out, nz_mask)
+    }
+
     unsafe {
         let zero = vdupq_n_u8(0);
+        let one = vdupq_n_u8(1);
+        let v255 = vdupq_n_u8(255);
         for _ in 0..chunks {
             let mut px = vld4q_u8(ptr);
             if vminvq_u8(px.3) != 255 {
@@ -2141,8 +2169,20 @@ unsafe fn unpremultiply_neon(mut ptr: *mut u8, chunks: usize, recip_table: &[u64
                     px.2 = zero;
                     vst4q_u8(ptr, px);
                 } else {
-                    let slice = std::slice::from_raw_parts_mut(ptr, 64);
-                    unpremultiply_scalar(slice, recip_table);
+                    let a = px.3;
+                    let nz_mask = vmvnq_u8(vceqq_u8(a, zero));
+                    let a_nz = vmaxq_u8(a, one);
+                    let half_a = vshrq_n_u8::<1>(a);
+                    let a_lo16 = vmovl_u8(vget_low_u8(a_nz));
+                    let a_hi16 = vmovl_high_u8(a_nz);
+                    let a_f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(a_lo16)));
+                    let a_f1 = vcvtq_f32_u32(vmovl_high_u16(a_lo16));
+                    let a_f2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(a_hi16)));
+                    let a_f3 = vcvtq_f32_u32(vmovl_high_u16(a_hi16));
+                    px.0 = unpremul_chan(px.0, half_a, v255, nz_mask, a_f0, a_f1, a_f2, a_f3);
+                    px.1 = unpremul_chan(px.1, half_a, v255, nz_mask, a_f0, a_f1, a_f2, a_f3);
+                    px.2 = unpremul_chan(px.2, half_a, v255, nz_mask, a_f0, a_f1, a_f2, a_f3);
+                    vst4q_u8(ptr, px);
                 }
             }
             ptr = ptr.add(64);

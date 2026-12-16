@@ -621,6 +621,60 @@ fn neon_premultiply_and_source_over_match_scalar() {
 }
 
 #[test]
+fn neon_unpremultiply_and_porter_duff_match_scalar() {
+    static RECIP: std::sync::LazyLock<[u64; 256]> = std::sync::LazyLock::new(|| {
+        let mut t = [0u64; 256];
+        let mut a = 1usize;
+        while a < 256 {
+            t[a] = (1u64 << 32) / (a as u64) + 1;
+            a += 1;
+        }
+        t
+    });
+    let mut data = Vec::with_capacity(256 * 256 * 4);
+    for a in 0..=255u8 {
+        for c in 0..=255u8 {
+            data.extend_from_slice(&[c, c.wrapping_add(17), 255 - c, a]);
+        }
+    }
+    let mut scalar = data.clone();
+    unpremultiply_scalar(&mut scalar, &RECIP);
+    let mut simd = data.clone();
+    unpremultiply(&mut simd);
+    assert_eq!(simd, scalar);
+
+    // Check Porter-Duff with globalAlpha = 0.5 and Lighter.
+    let mut dst_simd = vec![120u8; 4096];
+    let src: Vec<u8> = (0..4096).map(|i| ((i * 73) % 256) as u8).collect();
+    let mut dst_scalar = dst_simd.clone();
+    composite::apply(&mut dst_simd, &src, 0.5, Composite::SourceOver, None);
+    let alpha_u32 = (0.5f32 * 255.0 + 0.5) as u32;
+    for (d, s) in dst_scalar.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        if s[3] == 0 {
+            continue;
+        }
+        let sp = [0, 1, 2, 3].map(|k| {
+            let t = u32::from(s[k]) * alpha_u32 + 128;
+            ((t + (t >> 8)) >> 8) as u8
+        });
+        let inv = 255 - u32::from(sp[3]);
+        for k in 0..4 {
+            let t = u32::from(sp[k]) * 255 + u32::from(d[k]) * inv + 128;
+            d[k] = (((t + (t >> 8)) >> 8) as u32).min(255) as u8;
+        }
+    }
+    assert_eq!(dst_simd, dst_scalar);
+
+    let mut l_simd = vec![200u8; 4096];
+    let mut l_scalar = l_simd.clone();
+    composite::apply(&mut l_simd, &src, 1.0, Composite::Lighter, None);
+    for (d, s) in l_scalar.iter_mut().zip(&src) {
+        *d = d.saturating_add(*s);
+    }
+    assert_eq!(l_simd, l_scalar);
+}
+
+#[test]
 fn text_layout_cache_matches_uncached() {
     let style = text::TextStyle {
         family: "sans-serif",
