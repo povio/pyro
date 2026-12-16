@@ -1234,11 +1234,17 @@ impl DocumentMutator<'_> {
     fn batch_detach_from_parent(&mut self, parent_id: NodeId, removing: &[NodeId], drop_nodes: bool) {
         let mut set = style::FxHashSet::default();
         set.reserve(removing.len());
+        let mut detached = Vec::with_capacity(removing.len());
         let mut any_element = false;
         let mut min_idx = usize::MAX;
-        let mut detached_count = 0usize;
+        // Pass 1: run relative-selector invalidation while `parent.children` and
+        // all `removing` nodes are still alive in the tree (`Node::forward` /
+        // `Node::backward` read sibling `NodeId`s out of `parent.children`).
         for &node_id in removing {
-            if self.doc.nodes.get(node_id).and_then(|n| n.parent) != Some(parent_id) {
+            if self.doc.nodes.get(node_id).is_none() {
+                continue;
+            }
+            if self.doc.nodes[node_id].parent != Some(parent_id) {
                 if drop_nodes {
                     self.remove_and_drop_node(node_id);
                 } else {
@@ -1249,21 +1255,14 @@ impl DocumentMutator<'_> {
             if !set.insert(node_id) {
                 continue;
             }
+            detached.push(node_id);
             any_element |= self.doc.nodes[node_id].is_element();
             if let Some(hint) = self.doc.nodes[node_id].child_index() {
                 min_idx = min_idx.min(hint);
             }
             self.doc.invalidate_relative_selectors_for_removal(node_id);
-            self.process_removed_subtree(node_id);
-            self.doc.unlist_hoisted_leaving(node_id);
-            if drop_nodes {
-                let _ = self.doc.drop_node_ignoring_parent(node_id);
-            } else {
-                self.doc.nodes[node_id].parent = None;
-            }
-            detached_count += 1;
         }
-        if detached_count == 0 {
+        if detached.is_empty() {
             return;
         }
         let parent_is_in_doc = self.doc.nodes[parent_id].flags.is_in_document();
@@ -1294,21 +1293,32 @@ impl DocumentMutator<'_> {
                 .child_index_hint
                 .store(idx as u32, std::sync::atomic::Ordering::Relaxed);
         }
+        // Pass 2: tear down and optionally drop the detached nodes now that
+        // `parent.children` no longer references them.
+        for &node_id in &detached {
+            self.process_removed_subtree(node_id);
+            self.doc.unlist_hoisted_leaving(node_id);
+            if drop_nodes {
+                let _ = self.doc.drop_node_ignoring_parent(node_id);
+            } else {
+                self.doc.nodes[node_id].parent = None;
+            }
+        }
         if parent_is_in_doc {
             self.restyle_for_child_list_change(parent_id, first_removed_idx..first_removed_idx, any_element);
             if self.doc.nodes[parent_id].data.is_element_with_tag_name(&local_name!("slot")) {
                 self.doc.invalidate_slot_dependents(parent_id);
             }
-            for &node_id in removing {
-                if set.contains(&node_id) {
-                    devtools!(
-                        self,
-                        MutationRecord::NodeRemoved(NodeRemoved { parent_id, node_id })
-                    );
-                }
+            for &node_id in &detached {
+                let _ = node_id;
+                devtools!(
+                    self,
+                    MutationRecord::NodeRemoved(NodeRemoved { parent_id, node_id })
+                );
             }
         }
         self.maybe_record_node(parent_id);
+        self.doc.bump_text_content_version();
     }
 
     /// Like [`Self::remove_and_drop_node`], but calls `on_drop` with the id of

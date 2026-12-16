@@ -13903,3 +13903,75 @@ fn virtual_time_jumps_past_timers_despite_preexisting_long_poll_and_sse() {
     assert_eq!(r_await["result"]["reads"]["awaited"], "awaited", "{r_await}");
     assert!(await_elapsed < Duration::from_millis(250), "Phase::Await virtual time failed to jump ({await_elapsed:?}): {r_await}");
 }
+
+#[test]
+fn dialog_hidden_and_region_within_heading_visible() {
+    let mut h = Harness::new();
+    load_html(
+        &mut h,
+        r#"<!doctype html>
+        <style>.box:has(.item) { border: 1px solid #000; }</style>
+        <div class="box" id="list">
+            <div class="item">1</div>
+            <div class="item">2</div>
+            <div class="item">3</div>
+        </div>
+        <dialog id="dlg" open><h2>Upload</h2><button id="close">Close</button></dialog>
+        <section aria-labelledby="sec-h">
+            <h2 id="sec-h">What we need from you</h2>
+            <h3>Retained text request</h3>
+        </section>"#,
+    );
+
+    let r = h.page(
+        "Pyro.expect",
+        json!({
+            "locator": {"role": "dialog"},
+            "assert": "visible",
+            "timeout": 2000
+        }),
+    );
+    assert!(r.get("error").is_none(), "dialog should initially be visible: {r}");
+
+    let r = h.page(
+        "Pyro.expect",
+        json!({
+            "locator": {
+                "exact": true,
+                "name": "Retained text request",
+                "role": "heading",
+                "within": {
+                    "exact": true,
+                    "name": "What we need from you",
+                    "role": "region"
+                }
+            },
+            "assert": "visible",
+            "timeout": 2000
+        }),
+    );
+    assert!(r.get("error").is_none(), "heading within section[aria-labelledby] should be visible: {r}");
+
+    // Close the <dialog>, batch-remove multiple children inside :has(), and
+    // dynamically insert a <div role="region" aria-label="..."> after the
+    // semantic index is already materialized.
+    let r = h.page(
+        "Pyro.run",
+        json!({
+            "timeout": 2000,
+            "steps": [
+                {"eval": {"expression": "document.getElementById('dlg').close(); document.getElementById('list').replaceChildren();"}},
+                {"check": {"locator": {"role": "dialog"}, "assert": "hidden"}},
+                {"eval": {"expression": "const reg = document.createElement('div'); reg.setAttribute('role', 'region'); reg.setAttribute('aria-label', 'Dynamic region'); const hd = document.createElement('h3'); hd.textContent = 'Dynamic heading'; reg.appendChild(hd); document.body.appendChild(reg);"}},
+                {"check": {"locator": {"exact": true, "name": "Dynamic heading", "role": "heading", "within": {"exact": true, "name": "Dynamic region", "role": "region"}}, "assert": "visible"}}
+            ]
+        }),
+    );
+    assert!(r.get("error").is_none(), "dialog hidden / dynamic region within heading failed: {r}");
+
+    #[cfg(feature = "render")]
+    {
+        let shot = h.page("Page.captureScreenshot", json!({}));
+        assert!(shot.get("error").is_none(), "screenshot after batch detach in :has() failed: {shot}");
+    }
+}
