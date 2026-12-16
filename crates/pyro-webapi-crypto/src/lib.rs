@@ -108,6 +108,7 @@ enum CachedKey {
     Ed448Sign(Box<curve448::Ed448SigningKey>),
     Ed448Verify(Box<curve448::Ed448VerifyingKey>),
     Aes(Aes),
+    AesGcm { ring: Option<ring::aead::LessSafeKey>, aes: std::cell::OnceCell<Aes> },
     RingAead(ring::aead::LessSafeKey),
     P256Sign(p256::ecdsa::SigningKey),
     P256Verify(p256::ecdsa::VerifyingKey),
@@ -1543,23 +1544,44 @@ pub fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         if iv.is_empty() {
             return Err(operation_error("The AES-GCM iv must not be empty"));
         }
-        let out = if iv.len() == 12 && tag_bytes == 16 && (key_mat.bytes.len() == 16 || key_mat.bytes.len() == 32) {
-            let cached = key_mat.get_or_init(|b| {
+        let cached = key_mat.get_or_init(|b| {
+            let ring = if b.len() == 16 || b.len() == 32 {
                 let alg = if b.len() == 16 { &ring::aead::AES_128_GCM } else { &ring::aead::AES_256_GCM };
                 let unbound =
                     ring::aead::UnboundKey::new(alg, b).map_err(|_| operation_error("Invalid AES-GCM key"))?;
-                Ok(CachedKey::RingAead(ring::aead::LessSafeKey::new(unbound)))
-            })?;
-            let CachedKey::RingAead(ring_key) = cached else {
-                return Err(operation_error("Invalid AES-GCM key"));
+                Some(ring::aead::LessSafeKey::new(unbound))
+            } else {
+                None
             };
-            with_bytes_arg(s, a.get(3), |data| aes_gcm_ring(ring_key, encrypt, &iv, data, &aad))??
+            Ok(CachedKey::AesGcm { ring, aes: std::cell::OnceCell::new() })
+        })?;
+        let CachedKey::AesGcm { ring, aes } = cached else {
+            return Err(operation_error("Invalid AES-GCM key"));
+        };
+        let out = if iv.len() == 12 && tag_bytes == 16 {
+            if let Some(ring_key) = ring {
+                with_bytes_arg(s, a.get(3), |data| aes_gcm_ring(ring_key, encrypt, &iv, data, &aad))??
+            } else {
+                let aes_key = match aes.get() {
+                    Some(k) => k,
+                    None => {
+                        let k = Aes::new(&key_mat.bytes)?;
+                        let _ = aes.set(k);
+                        aes.get().unwrap()
+                    }
+                };
+                with_bytes_arg(s, a.get(3), |data| aes_gcm_fallback(aes_key, encrypt, &iv, data, &aad, tag_bytes))??
+            }
         } else {
-            let cached = key_mat.get_or_init(|b| Ok(CachedKey::Aes(Aes::new(b)?)))?;
-            let CachedKey::Aes(aes) = cached else {
-                return Err(operation_error("Invalid AES key"));
+            let aes_key = match aes.get() {
+                Some(k) => k,
+                None => {
+                    let k = Aes::new(&key_mat.bytes)?;
+                    let _ = aes.set(k);
+                    aes.get().unwrap()
+                }
             };
-            with_bytes_arg(s, a.get(3), |data| aes_gcm_fallback(aes, encrypt, &iv, data, &aad, tag_bytes))??
+            with_bytes_arg(s, a.get(3), |data| aes_gcm_fallback(aes_key, encrypt, &iv, data, &aad, tag_bytes))??
         };
         emit(s, out, a.get(6))
     });
