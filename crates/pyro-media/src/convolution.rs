@@ -12,8 +12,60 @@ type Block = [f32; QUANTUM];
 struct Partition {
     size: usize,
     kernels: Vec<Vec<Complex32>>,
+    twiddles: Vec<Complex32>,
     forward: Arc<dyn Fft<f32>>,
     inverse: Arc<dyn Fft<f32>>,
+}
+
+/// Packs `2 * size` real samples into `size` complex values, runs the half-size
+/// forward FFT, and unpacks the `size + 1` real-input spectrum bins into
+/// `buf[0..size]` (with DC in `buf[0].re` and Nyquist in `buf[0].im`).
+fn rfft_forward(buf: &mut [Complex32], forward: &dyn Fft<f32>, twiddles: &[Complex32], scratch: &mut [Complex32]) {
+    forward.process_with_scratch(buf, scratch);
+    let n = buf.len();
+    let dc = buf[0].re + buf[0].im;
+    let nyq = buf[0].re - buf[0].im;
+    buf[0] = Complex32::new(dc, nyq);
+    for k in 1..n / 2 {
+        let a = buf[k];
+        let b = buf[n - k].conj();
+        let even = (a + b) * 0.5;
+        let odd = Complex32::new(a.im - b.im, b.re - a.re) * 0.5;
+        let w = twiddles[k];
+        buf[k] = even + w * odd;
+        buf[n - k] = (even - w * odd).conj();
+    }
+    if n >= 2 {
+        buf[n / 2] = buf[n / 2].conj();
+    }
+}
+
+/// Packs `buf[0..size]` (DC/Nyquist in `buf[0]`, positive bins in `1..size`)
+/// into a half-size complex spectrum (scaled by 2 to match `1 / (2 * size)`
+/// kernel normalization) and runs the half-size inverse FFT, yielding
+/// `2 * size` interleaved real samples `(even, odd)` in `buf`.
+fn rfft_inverse(buf: &mut [Complex32], inverse: &dyn Fft<f32>, twiddles: &[Complex32], scratch: &mut [Complex32]) {
+    let n = buf.len();
+    let dc = buf[0].re;
+    let nyq = buf[0].im;
+    buf[0] = Complex32::new(dc + nyq, dc - nyq);
+    for k in 1..n / 2 {
+        let a = buf[k];
+        let b = buf[n - k].conj();
+        let sum = a + b;
+        let diff = a - b;
+        // i * conj(twiddles[k]) * diff
+        let w = twiddles[k].conj();
+        let rot = w * diff;
+        let odd = Complex32::new(-rot.im, rot.re);
+        buf[k] = sum + odd;
+        buf[n - k] = (sum - odd).conj();
+    }
+    if n >= 2 {
+        let mid = buf[n / 2].conj();
+        buf[n / 2] = mid * 2.0;
+    }
+    inverse.process_with_scratch(buf, scratch);
 }
 
 struct Kernel {
@@ -32,19 +84,31 @@ impl Kernel {
             // At the largest partition size continue with a frequency-domain
             // delay line. This bounds the cost of any individual FFT.
             let end = if size == MAX_PARTITION { ir.len() } else { (offset + size).min(ir.len()) };
-            let forward = planner.plan_fft_forward(2 * size);
-            let inverse = planner.plan_fft_inverse(2 * size);
+            let forward = planner.plan_fft_forward(size);
+            let inverse = planner.plan_fft_inverse(size);
+            let twiddles: Vec<Complex32> = (0..size / 2)
+                .map(|k| {
+                    let angle = -std::f32::consts::PI * (k as f32) / (size as f32);
+                    Complex32::new(angle.cos(), angle.sin())
+                })
+                .collect();
+            let mut scratch = vec![Complex32::default(); forward.get_inplace_scratch_len()];
             let mut kernels = Vec::new();
             let normalization = scale / (2 * size) as f32;
             for taps in ir[offset..end].chunks(size) {
-                let mut spectrum = vec![Complex32::default(); 2 * size];
-                for (bin, tap) in spectrum.iter_mut().zip(taps) {
-                    bin.re = tap * normalization;
+                let mut spectrum = vec![Complex32::default(); size];
+                for (i, &tap) in taps.iter().enumerate() {
+                    let val = tap * normalization;
+                    if i & 1 == 0 {
+                        spectrum[i >> 1].re = val;
+                    } else {
+                        spectrum[i >> 1].im = val;
+                    }
                 }
-                forward.process(&mut spectrum);
+                rfft_forward(&mut spectrum, &*forward, &twiddles, &mut scratch);
                 kernels.push(spectrum);
             }
-            partitions.push(Partition { size, kernels, forward, inverse });
+            partitions.push(Partition { size, kernels, twiddles, forward, inverse });
             offset = end;
         }
         Self { head, partitions }
@@ -63,7 +127,7 @@ struct PartitionState {
 
 impl PartitionState {
     fn new(p: &Partition) -> Self {
-        let zeros = vec![Complex32::default(); 2 * p.size];
+        let zeros = vec![Complex32::default(); p.size];
         let scratch_len = p.forward.get_inplace_scratch_len().max(p.inverse.get_inplace_scratch_len());
         Self {
             index: 0,
@@ -80,9 +144,16 @@ impl PartitionState {
         let mut offset = 0;
         while offset < src.len() {
             let count = (p.size - self.filled).min(src.len() - offset);
+            let slot = &mut self.input[self.index];
             for index in 0..count {
-                dst[offset + index] += self.pending[self.filled + index];
-                self.input[self.index][self.filled + index] = Complex32::new(src[offset + index], 0.);
+                let pos = self.filled + index;
+                dst[offset + index] += self.pending[pos];
+                let sample = src[offset + index];
+                if pos & 1 == 0 {
+                    slot[pos >> 1].re = sample;
+                } else {
+                    slot[pos >> 1].im = sample;
+                }
             }
             offset += count;
             self.filled += count;
@@ -95,20 +166,29 @@ impl PartitionState {
     fn finish_partition(&mut self, p: &Partition) {
         self.filled = 0;
         let newest = &mut self.input[self.index];
-        newest[p.size..].fill(Complex32::default());
-        p.forward.process_with_scratch(newest, &mut self.scratch);
+        newest[p.size / 2..].fill(Complex32::default());
+        rfft_forward(newest, &*p.forward, &p.twiddles, &mut self.scratch);
         self.work.fill(Complex32::default());
         let mut slot = self.index;
         for kernel in &p.kernels {
-            for ((out, x), h) in self.work.iter_mut().zip(&self.input[slot]).zip(kernel) {
+            let input = &self.input[slot];
+            // Bin 0 packs DC (re) and Nyquist (im), which are purely real and multiply component-wise.
+            self.work[0].re += input[0].re * kernel[0].re;
+            self.work[0].im += input[0].im * kernel[0].im;
+            for ((out, x), h) in self.work[1..].iter_mut().zip(&input[1..]).zip(&kernel[1..]) {
                 *out += x * h;
             }
             slot = slot.checked_sub(1).unwrap_or(self.input.len() - 1);
         }
-        p.inverse.process_with_scratch(&mut self.work, &mut self.scratch);
-        for i in 0..p.size {
-            self.pending[i] = self.work[i].re + self.overlap[i];
-            self.overlap[i] = self.work[p.size + i].re;
+        rfft_inverse(&mut self.work, &*p.inverse, &p.twiddles, &mut self.scratch);
+        let half = p.size / 2;
+        for i in 0..half {
+            let z0 = self.work[i];
+            let z1 = self.work[half + i];
+            self.pending[2 * i] = z0.re + self.overlap[2 * i];
+            self.pending[2 * i + 1] = z0.im + self.overlap[2 * i + 1];
+            self.overlap[2 * i] = z1.re;
+            self.overlap[2 * i + 1] = z1.im;
         }
         self.index = (self.index + 1) % self.input.len();
     }
@@ -130,7 +210,18 @@ impl Path {
         samples[..QUANTUM].copy_from_slice(&self.previous);
         samples[QUANTUM..QUANTUM + src.len()].copy_from_slice(src);
         self.previous.copy_from_slice(&samples[src.len()..src.len() + QUANTUM]);
-        for &(k, value) in &self.kernel.head {
+        let mut chunks = self.kernel.head.chunks_exact(4);
+        for chunk in &mut chunks {
+            let [(k0, v0), (k1, v1), (k2, v2), (k3, v3)] = *chunk else { unreachable!() };
+            let s0 = &samples[QUANTUM - k0..];
+            let s1 = &samples[QUANTUM - k1..];
+            let s2 = &samples[QUANTUM - k2..];
+            let s3 = &samples[QUANTUM - k3..];
+            for i in 0..dst.len() {
+                dst[i] += s0[i] * v0 + s1[i] * v1 + s2[i] * v2 + s3[i] * v3;
+            }
+        }
+        for &(k, value) in chunks.remainder() {
             for (output, input) in dst.iter_mut().zip(&samples[QUANTUM - k..]) {
                 *output += input * value;
             }

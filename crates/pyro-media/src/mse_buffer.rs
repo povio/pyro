@@ -235,19 +235,52 @@ impl TrackBuffer {
         mut remove: impl FnMut(&Sample) -> bool,
     ) {
         let lo = self.samples.partition_point(|v| v.sample.dts < min_dts);
-        let mut any = false;
-        for stored in &self.samples[lo..] {
+        let mut first_match = None;
+        for (offset, stored) in self.samples[lo..].iter().enumerate() {
             let s = &stored.sample;
             if s.dts > max_dts {
                 break;
             }
             if remove(s) {
-                any = true;
+                first_match = Some(lo + offset);
                 break;
             }
         }
-        if any {
-            self.remove_matching(remove);
+        let Some(first) = first_match else { return };
+
+        // Compact only the affected slice `[first..]` until past `max_dts` and at a keyframe.
+        let mut dependent = false;
+        let mut removed = 0usize;
+        let mut removed_max_end = 0.0f64;
+        let mut write = first;
+        let mut read = first;
+        let len = self.samples.len();
+        while read < len {
+            let s = &self.samples[read].sample;
+            if s.dts > max_dts && s.key {
+                break;
+            }
+            dependent = remove(s) || (dependent && !s.key);
+            if dependent {
+                removed += s.data.len();
+                removed_max_end = removed_max_end.max(s.pts + s.duration);
+            } else {
+                if write != read {
+                    self.samples.swap(write, read);
+                }
+                write += 1;
+            }
+            read += 1;
+        }
+        if write < read {
+            self.samples.drain(write..read);
+        }
+        self.sample_bytes -= removed;
+        if self.samples.capacity() > self.samples.len().saturating_mul(3).max(32) {
+            self.samples.shrink_to_fit();
+        }
+        if removed_max_end >= self.end - TIME_EPSILON {
+            self.end = self.samples.iter().map(|v| v.sample.pts + v.sample.duration).fold(0., f64::max);
         }
     }
 
@@ -300,7 +333,12 @@ impl TrackBuffer {
             // instead of losing the whole frame (a 12 ms hole at every append of the config-change
             // tests). A frame that starts a rounding error before it is replaced.
             if first && !video {
-                for old in self.samples.iter_mut().map(|s| &mut s.sample) {
+                let lo = self.samples.partition_point(|v| v.sample.dts < sample.pts - self.max_duration - self.max_reorder - 1.0);
+                let hi_dts = sample.pts + self.max_reorder + 1.0;
+                for old in self.samples[lo..].iter_mut().map(|s| &mut s.sample) {
+                    if old.dts > hi_dts {
+                        break;
+                    }
                     if old.pts < sample.pts - 1e-6 && old.pts + old.duration > sample.pts + TIME_EPSILON {
                         old.duration = sample.pts - old.pts;
                     }
@@ -531,7 +569,7 @@ impl CodedBuffer {
                     self.configure(tracks, duration)?;
                     initialized = true;
                 }
-                Event::Samples(mut samples) => {
+                Event::Samples(samples) => {
                     if !self.initialized() || self.pending_init {
                         return Err(BufferError::Invalid);
                     }
@@ -539,13 +577,18 @@ impl CodedBuffer {
                     if !self.can_append(bytes) {
                         return Err(BufferError::Quota);
                     }
-                    let mut idx = 0;
-                    while idx < samples.len() {
-                        let min_pts = samples[idx..].iter().map(|x| x.pts).filter(|p| p.is_finite()).fold(f64::INFINITY, f64::min);
+                    let mut suffix_min = vec![f64::INFINITY; samples.len()];
+                    let mut min_pts = f64::INFINITY;
+                    for (i, s) in samples.iter().enumerate().rev() {
+                        if s.pts.is_finite() {
+                            min_pts = min_pts.min(s.pts);
+                        }
+                        suffix_min[i] = min_pts;
+                    }
+                    for (idx, sample) in samples.into_iter().enumerate() {
+                        let min_pts = suffix_min[idx];
                         let min_pts = min_pts.is_finite().then_some(min_pts);
-                        let sample = std::mem::replace(&mut samples[idx], Sample { track_id: 0, key: false, pts: 0., dts: 0., duration: 0., data: bytes::Bytes::new(), enc: None });
                         self.process_sample_at(sample, min_pts)?;
-                        idx += 1;
                     }
                 }
             }
