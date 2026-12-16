@@ -9697,26 +9697,44 @@ impl Layout {
     /// pointer-events / text-transform from the cascade, custom properties,
     /// font-size in px, other properties from the generic cascade
     /// (`StyleEngine::computed_value`), width/height from a declared absolute
+    /// Whether `el` is in a rendered document and flat tree so its computed style can be queried.
+    #[inline]
+    pub fn can_compute_style(&self, dom: &Dom, el: NodeId) -> bool {
+        self.owned(dom, el).is_some() && dom.is_connected(el).unwrap_or(false) && dom.in_flat_tree(el)
+    }
+
     /// length or the laid-out box, else the initial value.
     pub fn computed_style_value(&self, dom: &Dom, el: NodeId, name: &str) -> String {
+        self.computed_style_value_cow(dom, el, name).into_owned()
+    }
+
+    /// [`Self::computed_style_value`] returning `Cow::Borrowed` for static CSS keywords and defaults.
+    pub fn computed_style_value_cow(&self, dom: &Dom, el: NodeId, name: &str) -> std::borrow::Cow<'static, str> {
         // Chromium computes no style outside a rendered document: an element
         // that is disconnected, or in a document without a browsing context
         // (DOMParser, createHTMLDocument, template contents), reads "" for
         // every property.
-        if self.owned(dom, el).is_none() || !dom.is_connected(el).unwrap_or(false) || !dom.in_flat_tree(el) {
-            return String::new();
+        if !self.can_compute_style(dom, el) {
+            return std::borrow::Cow::Borrowed("");
         }
+        self.computed_style_value_resolved_cow(dom, el, name)
+    }
+
+    /// [`Self::computed_style_value_cow`] when the caller has already verified [`Self::can_compute_style`]
+    /// for `(dom, el)` at the current observation stamp.
+    pub fn computed_style_value_resolved_cow(&self, dom: &Dom, el: NodeId, name: &str) -> std::borrow::Cow<'static, str> {
+        use std::borrow::Cow;
         let custom = name.starts_with("--");
         let name = resolved_property_name(name);
         let name: &str = &name;
-        if matches!(name, "page-orientation" | "size") { return String::new(); }
+        if matches!(name, "page-orientation" | "size") { return Cow::Borrowed(""); }
         // pyro: a running CSS transition's value now (the layout engine samples none), serialized
         // as this function serializes the after-change style with that value in it
         if !self.style.style_overridden() {
             match self.style.transition_value(el, name) {
-                Some(crate::animation::TransitionValue::Text(v) | crate::animation::TransitionValue::TaintedText(v)) => return v,
+                Some(crate::animation::TransitionValue::Text(v) | crate::animation::TransitionValue::TaintedText(v)) => return Cow::Owned(v),
                 Some(crate::animation::TransitionValue::Style(style)) => {
-                    if let Some(v) = self.style.with_style_override(el, style, || self.computed_style_value(dom, el, name)) {
+                    if let Some(v) = self.style.with_style_override(el, style, || self.computed_style_value_resolved_cow(dom, el, name)) {
                         return v;
                     }
                 }
@@ -9729,48 +9747,51 @@ impl Layout {
             name
         };
         match name {
-            "display" if self.style.has_display_none(dom, el) => return "none".into(),
-            "display" => return self.style.computed_display(dom, el).unwrap_or_default(),
-            "color" => return self.style.computed_color(dom, el).unwrap_or_default(),
-            "visibility" => return self.style.computed_visibility(dom, el).map(str::to_owned).unwrap_or_default(),
-            "pointer-events" if self.style.has_pointer_events_none(dom, el) => return "none".into(),
+            "display" if self.style.has_display_none(dom, el) => return Cow::Borrowed("none"),
+            "display" => return Cow::Owned(self.style.computed_display(dom, el).unwrap_or_default()),
+            "color" => return Cow::Owned(self.style.computed_color(dom, el).unwrap_or_default()),
+            "visibility" => return Cow::Borrowed(self.style.computed_visibility(dom, el).unwrap_or("")),
+            "pointer-events" if self.style.has_pointer_events_none(dom, el) => return Cow::Borrowed("none"),
             "text-transform" => {
-                return self.style.computed_value(dom, el, "text-transform")
-                    .unwrap_or_else(|| self.style.text_transform(dom, el).keyword().into());
+                return Cow::Owned(
+                    self.style
+                        .computed_value(dom, el, "text-transform")
+                        .unwrap_or_else(|| self.style.text_transform(dom, el).keyword().into()),
+                );
             }
             "overflow-x" | "overflow-y" | "overflow" => {
                 let x = self.style.used_value(dom, el, "overflow-x");
                 let y = self.style.used_value(dom, el, "overflow-y");
                 let (x, y) = crate::style::computed_overflow_keywords(x.as_deref(), y.as_deref());
-                return match name {
+                return Cow::Owned(match name {
                     "overflow-x" => x,
                     "overflow-y" => y,
                     _ if x == y => x,
                     _ => format!("{x} {y}"),
-                };
+                });
             }
             _ => {}
         }
         if custom {
             if let Some(v) = self.style.custom_property_value(dom, el, name) {
-                return v;
+                return Cow::Owned(v);
             }
             // When Stylo styled this element and the property is absent, it is guaranteed-invalid
             // (e.g. syntax: '*' with an undefined var() or cycle), not unset to initial_value.
             if self.style.stylo_style(dom, el).is_some() {
-                return String::new();
+                return Cow::Borrowed("");
             }
-            return self.style.registered_property(name).and_then(|r| r.initial_value.clone()).unwrap_or_default();
+            return self.style.registered_property(name).and_then(|r| r.initial_value.clone()).map(Cow::Owned).unwrap_or(Cow::Borrowed(""));
         }
         if name == "font-size" {
             // The cascade (stylesheets, em/%/rem, keywords) when any author value applies; else the inline/attribute walk.
-            return self
+            return Cow::Owned(self
                 .style
                 .computed_value(dom, el, "font-size")
-                .unwrap_or_else(|| format!("{}px", self.style.computed_font_size(dom, Some(el))));
+                .unwrap_or_else(|| format!("{}px", self.style.computed_font_size(dom, Some(el)))));
         }
         if let Some(v) = self.style.timing_value(dom, el, name) {
-            return v;
+            return Cow::Owned(v);
         }
         let (declared, zoom) = self.style.computed_value_with_zoom(dom, el, name).unzip();
         if name == "line-height"
@@ -9782,7 +9803,7 @@ impl Layout {
                 .and_then(|source| source.resolved_style_value(crate::snapshot::render_key(el), "line-height"))
                 .filter(|value| !value.is_empty())
             {
-                return value;
+                return Cow::Owned(value);
             }
         }
         if !self.style.style_overridden()
@@ -9801,7 +9822,7 @@ impl Layout {
                 .and_then(|source| source.resolved_style_value(crate::snapshot::render_key(el), name))
                 .filter(|value| !value.is_empty())
             {
-                return value;
+                return Cow::Owned(value);
             }
         }
         // pyro: an SVG element below the outermost `<svg>` has no CSS box, so its percentage
@@ -9809,7 +9830,7 @@ impl Layout {
         // (css-transforms-1 "transform-box"; WPT css-transforms `transform-origin-014`, `transform-percent-009`)
         if matches!(name, "transform-origin" | "transform") {
             if let Some(value) = self.svg_transform_value(dom, el, name) {
-                return value;
+                return Cow::Owned(value);
             }
         }
         // Resolve percentages against the renderer's actual reference box, also
@@ -9820,14 +9841,14 @@ impl Layout {
                 let style = self.style.stylo_style(dom, el)?;
                 source.resolved_transform_value(crate::snapshot::render_key(el), name, &style)
             }) {
-                return value;
+                return Cow::Owned(value);
             }
         }
         // pyro: a list keeps no function that does nothing (`perspective(none)`, an identity matrix: what
         // composing and interpolating lists leave), as Chromium's one resolved matrix shows none of them
         if name == "transform" {
             if let Some(value) = declared.as_deref().and_then(without_identity_transforms) {
-                return value;
+                return Cow::Owned(value);
             }
         }
         // CSS Grid 3: intrinsic auto-repeat (`repeat(auto-fill|auto-fit, <intrinsic>)`) resolves to
@@ -9839,7 +9860,7 @@ impl Layout {
                 .is_some_and(|display| display.ends_with("grid-lanes"))
             && self.style.is_intrinsic_auto_repeat_template(dom, el, name)
         {
-            return "none".into();
+            return Cow::Borrowed("none");
         }
         // pyro: a grid container's template resolves to its used tracks, each listed (css-grid-1 §7.2.6), and a
         // subgrid's to `subgrid` with each of its lines' names (css-grid-2 §7.2.6.2): only its layout knows
@@ -9856,7 +9877,7 @@ impl Layout {
                 .and_then(|source| source.resolved_style_value(crate::snapshot::render_key(el), name))
                 .filter(|value| !value.is_empty())
             {
-                return value;
+                return Cow::Owned(value);
             }
         }
         // pyro: a grid container with no explicit template (`grid-template: none`) reports the shorthand from
@@ -9870,46 +9891,46 @@ impl Layout {
                 .computed_display(dom, el)
                 .is_some_and(|display| display.ends_with("grid") || display.ends_with("grid-lanes"))
         {
-            let rows = self.computed_style_value(dom, el, "grid-template-rows");
-            let columns = self.computed_style_value(dom, el, "grid-template-columns");
+            let rows = self.computed_style_value_resolved_cow(dom, el, "grid-template-rows");
+            let columns = self.computed_style_value_resolved_cow(dom, el, "grid-template-columns");
             if rows != "none" || columns != "none" {
-                return format!("{rows} / {columns}");
+                return Cow::Owned(format!("{rows} / {columns}"));
             }
         }
         if name == "width" || name == "height" {
             if !self.is_visible(dom, el) {
                 // No box (display: none, or inside one): the computed value,
                 // as Chromium reports it (`7px`, `50%`, `auto`).
-                return declared.unwrap_or_else(|| "auto".into());
+                return declared.map(Cow::Owned).unwrap_or(Cow::Borrowed("auto"));
             }
             if self.style.style_overridden() && declared.as_deref().is_some_and(|v| v.starts_with("calc-size(") || v.contains('%') || matches!(v, "auto" | "min-content" | "max-content" | "fit-content" | "stretch")) {
                 if let Some(size) = self.synced_geometry_source(dom).and_then(|source| {
                     let sampled = self.style.stylo_style(dom, el)?;
                     source.sampled_calc_size(crate::snapshot::render_key(el), name == "width", &sampled)
                 }) {
-                    return format!("{}px", crate::computed::fmt_num(f64::from(size)));
+                    return Cow::Owned(format!("{}px", crate::computed::fmt_num(f64::from(size))));
                 }
             }
             // SVG 2: elements inside non-rendered SVG containers (e.g. `<pattern>`, `<defs>`,
             // `<radialGradient>`) generate no layout boxes, so their computed value stands.
             if crate::svg_geometry::has_non_rendered_svg_ancestor(dom, el) {
-                return declared.unwrap_or_else(|| "auto".into());
+                return declared.map(Cow::Owned).unwrap_or(Cow::Borrowed("auto"));
             }
             // SVG 2 geometry: a `rect`, `image` or `foreignObject` reports its used size (a percentage
             // resolved against the viewport, `auto` as 0).
             if let Some(value) = crate::svg_geometry::resolved_geometry_value(dom, self, el, name, declared.as_deref()) {
-                return value;
+                return Cow::Owned(value);
             }
             // Inner SVG elements other than `rect`/`image`/`foreignObject` (e.g. `<g>`, `<text>`,
             // nested `<svg>`) have no CSS layout box for `width`/`height`: the computed value stands.
             if dom.element(el).ok().is_some_and(|e| e.namespace() == &markup5ever::ns!(svg))
                 && dom.parent(el).ok().flatten().and_then(|p| dom.element(p).ok()).is_some_and(|p| p.namespace() == &markup5ever::ns!(svg))
             {
-                return declared.unwrap_or_else(|| "auto".into());
+                return declared.map(Cow::Owned).unwrap_or(Cow::Borrowed("auto"));
             }
             // `display: contents` generates no box: the computed value stands (CSSOM resolved value).
             if self.computed(dom, el).display_contents {
-                return declared.unwrap_or_else(|| "auto".into());
+                return declared.map(Cow::Owned).unwrap_or(Cow::Borrowed("auto"));
             }
             // Descendants of a replaced element (via CSS `content: <image>` or HTML replaced/void
             // controls/media) generate no box (css-content-3, css-pseudo `pseudo-replaced-elements`).
@@ -9918,14 +9939,14 @@ impl Layout {
                 let mut cur = dom.parent_element(el).ok().flatten();
                 while let Some(anc) = cur {
                     if self.is_replaced_or_control_element(dom, anc, false) {
-                        return declared.unwrap_or_else(|| "auto".into());
+                        return declared.map(Cow::Owned).unwrap_or(Cow::Borrowed("auto"));
                     }
                     if let Some(anc_style) = self.style.stylo_style(dom, anc) {
                         if matches!(
                             &anc_style.get_counters().content,
                             Content::Items(items) if matches!(&items.items[..items.alt_start.min(items.items.len())], [ContentItem::Image(_)])
                         ) {
-                            return declared.unwrap_or_else(|| "auto".into());
+                            return declared.map(Cow::Owned).unwrap_or(Cow::Borrowed("auto"));
                         }
                     }
                     cur = dom.parent_element(anc).ok().flatten();
@@ -9949,7 +9970,7 @@ impl Layout {
                 });
                 if !atomic {
                     if let Some(declared) = declared.clone() {
-                        return declared;
+                        return Cow::Owned(declared);
                     }
                 }
             }
@@ -9969,10 +9990,10 @@ impl Layout {
                         .and_then(|source| source.resolved_style_value(crate::snapshot::render_key(el), name))
                         .filter(|value| value.ends_with("px"))
                     {
-                        return used;
+                        return Cow::Owned(used);
                     }
                 }
-                return px;
+                return Cow::Owned(px);
             }
             // pyro: a box a multi-column container shows in columns has the size of its one box in
             // the strip (a column wide, its whole block size tall), not the union of its fragments
@@ -9986,11 +10007,11 @@ impl Layout {
                     .and_then(|source| source.resolved_style_value(key, name))
                     .filter(|value| value.ends_with("px"))
                 {
-                    return used;
+                    return Cow::Owned(used);
                 }
             }
             // The used size: content box, or border box under `box-sizing: border-box`.
-            let Some(b) = self.layout_box(dom, el) else { return "auto".into() };
+            let Some(b) = self.layout_box(dom, el) else { return Cow::Borrowed("auto") };
             if !self.style.style_overridden() {
                 use style::values::computed::{Rotate, Scale, Translate};
                 let mut cur = Some(el);
@@ -10014,7 +10035,7 @@ impl Layout {
                         .and_then(|source| source.resolved_style_value(crate::snapshot::render_key(el), name))
                         .filter(|value| value.ends_with("px"))
                     {
-                        return used;
+                        return Cow::Owned(used);
                     }
                 }
             }
@@ -10023,7 +10044,7 @@ impl Layout {
                 if name == "width" { (b.rect.width, LEFT, RIGHT) } else { (b.rect.height, TOP, BOTTOM) };
             let inset =
                 if border_box { 0.0 } else { b.border[start] + b.border[end] + b.padding[start] + b.padding[end] };
-            return format!("{}px", crate::computed::fmt_num((size - inset).max(0.0)));
+            return Cow::Owned(format!("{}px", crate::computed::fmt_num((size - inset).max(0.0))));
         }
         // pyro: an `auto` or percentage margin of a rendered box resolves to its used value (Blink
         // reports the used margin then; WPT css-flexbox `auto-margins-001`)
@@ -10041,7 +10062,7 @@ impl Layout {
                         })
                         .filter(|used| !used.is_empty())
                     {
-                        return used;
+                        return Cow::Owned(used);
                     }
                 }
                 // An `auto` margin of a position-area / anchor-center box with a valid anchor is 0.
@@ -10050,24 +10071,24 @@ impl Layout {
                         .and_then(|source| source.resolved_style_value(crate::snapshot::render_key(el), name))
                         .filter(|used| used == "0px");
                     if let Some(zero) = zero {
-                        return zero;
+                        return Cow::Owned(zero);
                     }
                 }
                 if let Some(q) = self.box_quads(dom, el) {
-                    return format!("{}px", crate::computed::fmt_num(q.margin[side]));
+                    return Cow::Owned(format!("{}px", crate::computed::fmt_num(q.margin[side])));
                 }
             }
         }
         if let Some(v) = declared.as_deref().and_then(|v| self.resolved_value(dom, el, name, v, zoom.unwrap_or(1.0))) {
-            return v;
+            return Cow::Owned(v);
         }
         if let Some(v) = declared {
-            return v;
+            return Cow::Owned(v);
         }
         if let Some(v) = self.style.inline_style_value(dom, el, name) {
-            return v;
+            return Cow::Owned(v);
         }
-        default_property_value(dom, el, name).to_owned()
+        Cow::Borrowed(default_property_value(dom, el, name))
     }
 }
 

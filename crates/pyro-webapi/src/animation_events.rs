@@ -390,6 +390,11 @@ impl State {
         self.report_keys.get()
     }
 
+    #[inline]
+    pub(crate) fn is_idle_at(&self, dom: &pyro_dom::Dom, stamp: Stamp) -> bool {
+        self.idle_flush_stamp.get() == Some(stamp) && !dom.smil_seen() && !self.listed.get()
+    }
+
     pub(crate) fn clear(&self) {
         for timeline in self.animations.take().into_iter().chain(self.transitions.take()) {
             timeline.live.set(false);

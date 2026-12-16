@@ -59,9 +59,15 @@ pub fn fixed_buffer_source_bytes(s: &Scope<'_>, v: Value<'_>) -> JsResult<Option
     buffer_source_bytes(s, v)
 }
 
-/// Copies the bytes viewed by an ArrayBuffer, TypedArray or DataView.
-/// Returns `None` when `v` is not a BufferSource.
-pub fn buffer_source_bytes(s: &Scope<'_>, v: Value<'_>) -> JsResult<Option<Vec<u8>>> {
+/// Passes a zero-copy byte slice of an ArrayBuffer, TypedArray or DataView to `f`.
+/// Returns `Ok(None)` when `v` is not a BufferSource.
+///
+/// `f` MUST NOT execute JS or allocate on the JS heap (which could move or detach the buffer).
+pub fn with_buffer_source_bytes<R>(
+    s: &Scope<'_>,
+    v: Value<'_>,
+    f: impl FnOnce(&[u8]) -> R,
+) -> JsResult<Option<R>> {
     let Some(obj) = v.as_object() else { return Ok(None) };
     let ctx = s.ctx();
     let mut exc = std::ptr::null();
@@ -71,17 +77,20 @@ pub fn buffer_source_bytes(s: &Scope<'_>, v: Value<'_>) -> JsResult<Option<Vec<u
     match ty {
         sys::kJSTypedArrayTypeArrayBuffer => {
             let mut exc = std::ptr::null();
-            // SAFETY: obj is an ArrayBuffer; pointer/length are read and the
-            // bytes copied before any further JS execution.
+            // SAFETY: obj is an ArrayBuffer; pointer/length are read and `f`
+            // runs immediately before any further JS execution.
             unsafe {
                 let len = sys::JSObjectGetArrayBufferByteLength(ctx, obj.as_raw(), &mut exc);
                 check_exc(s, exc)?;
+                if len == 0 {
+                    return Ok(Some(f(&[])));
+                }
                 let ptr = sys::JSObjectGetArrayBufferBytesPtr(ctx, obj.as_raw(), &mut exc) as *const u8;
                 check_exc(s, exc)?;
-                if ptr.is_null() || len == 0 {
-                    return Ok(Some(Vec::new()));
+                if ptr.is_null() {
+                    return Ok(Some(f(&[])));
                 }
-                Ok(Some(std::slice::from_raw_parts(ptr, len).to_vec()))
+                Ok(Some(f(std::slice::from_raw_parts(ptr, len))))
             }
         }
         sys::kJSTypedArrayTypeNone => {
@@ -91,30 +100,45 @@ pub fn buffer_source_bytes(s: &Scope<'_>, v: Value<'_>) -> JsResult<Option<Vec<u
             if view.is_null() {
                 return Ok(None);
             }
-            buffer_source_bytes(s, view)
+            with_buffer_source_bytes(s, view, f)
         }
         _ => {
             let mut exc = std::ptr::null();
             // SAFETY: obj is a typed array; JSObjectGetTypedArrayBytesPtr
             // returns the backing store start; add the view byteOffset.
-            // Copied immediately after obtaining the pointer.
+            // `f` runs immediately before any further JS execution.
             unsafe {
                 let len = sys::JSObjectGetTypedArrayByteLength(ctx, obj.as_raw(), &mut exc);
                 check_exc(s, exc)?;
                 if len == 0 {
-                    return Ok(Some(Vec::new()));
+                    return Ok(Some(f(&[])));
                 }
                 let offset = sys::JSObjectGetTypedArrayByteOffset(ctx, obj.as_raw(), &mut exc);
                 check_exc(s, exc)?;
                 let ptr = sys::JSObjectGetTypedArrayBytesPtr(ctx, obj.as_raw(), &mut exc) as *const u8;
                 check_exc(s, exc)?;
                 if ptr.is_null() {
-                    return Ok(Some(Vec::new()));
+                    return Ok(Some(f(&[])));
                 }
-                Ok(Some(std::slice::from_raw_parts(ptr.add(offset), len).to_vec()))
+                Ok(Some(f(std::slice::from_raw_parts(ptr.add(offset), len))))
             }
         }
     }
+}
+
+/// Type-erased [`with_buffer_source_bytes`] for [`pyro_webapi_crypto::BufferHost`].
+pub fn with_buffer_source_bytes_dyn(
+    s: &Scope<'_>,
+    v: Value<'_>,
+    f: &mut dyn FnMut(&[u8]),
+) -> JsResult<bool> {
+    Ok(with_buffer_source_bytes(s, v, f)?.is_some())
+}
+
+/// Copies the bytes viewed by an ArrayBuffer, TypedArray or DataView.
+/// Returns `None` when `v` is not a BufferSource.
+pub fn buffer_source_bytes(s: &Scope<'_>, v: Value<'_>) -> JsResult<Option<Vec<u8>>> {
+    with_buffer_source_bytes(s, v, |bytes| bytes.to_vec())
 }
 
 /// Buffer conversions use the realm's original typed-array and DataView intrinsics.
@@ -270,54 +294,60 @@ impl JsClass for TextDecoder {
                 Some(o) => !o.get_atom("stream")?.to_bool(),
                 None => true,
             };
-            let bytes = match view {
-                Some(view) => {
-                    let private = encoding_helper(s, "privateDecoderView")?.call(None, &[view])?;
-                    buffer_source_bytes(s, private)?.expect("privateDecoderView returns a Uint8Array")
-                }
-                None => Vec::new(),
+            let private = match view {
+                Some(view) => Some(encoding_helper(s, "privateDecoderView")?.call(None, &[view])?),
+                None => None,
             };
-            let mut state = d.state.borrow_mut();
-            let input = if state.pending.is_empty() {
-                bytes
-            } else {
-                let mut combined = std::mem::take(&mut state.pending);
-                combined.extend_from_slice(&bytes);
-                combined
-            };
-            let decoder = state.decoder.get_or_insert_with(|| {
-                if d.ignore_bom {
-                    d.encoding.new_decoder_without_bom_handling()
+            let decode_slice = |bytes: &[u8]| -> JsResult<String> {
+                let mut state = d.state.borrow_mut();
+                let mut combined;
+                let input: &[u8] = if state.pending.is_empty() {
+                    bytes
                 } else {
-                    // Only the encoding's own BOM is dropped; it never switches encoding.
-                    d.encoding.new_decoder_with_bom_removal()
-                }
-            });
-            let capacity = decoder.max_utf8_buffer_length(input.len()).unwrap_or(input.len());
-            let mut text = String::with_capacity(capacity);
-            let malformed = if d.fatal {
-                let (result, read) = decoder.decode_to_string_without_replacement(&input, &mut text, last);
-                if matches!(result, encoding_rs::DecoderResult::Malformed(..)) {
-                    if !last && read < input.len() && input[read] < 0x80 {
-                        state.pending.push(input[read]);
+                    combined = std::mem::take(&mut state.pending);
+                    combined.extend_from_slice(bytes);
+                    &combined
+                };
+                let decoder = state.decoder.get_or_insert_with(|| {
+                    if d.ignore_bom {
+                        d.encoding.new_decoder_without_bom_handling()
+                    } else {
+                        // Only the encoding's own BOM is dropped; it never switches encoding.
+                        d.encoding.new_decoder_with_bom_removal()
                     }
-                    true
+                });
+                let capacity = decoder.max_utf8_buffer_length(input.len()).unwrap_or(input.len());
+                let mut text = String::with_capacity(capacity);
+                let malformed = if d.fatal {
+                    let (result, read) = decoder.decode_to_string_without_replacement(input, &mut text, last);
+                    if matches!(result, encoding_rs::DecoderResult::Malformed(..)) {
+                        if !last && read < input.len() && input[read] < 0x80 {
+                            state.pending.push(input[read]);
+                        }
+                        true
+                    } else {
+                        false
+                    }
                 } else {
+                    let _ = decoder.decode_to_string(input, &mut text, last);
                     false
+                };
+                // A streaming error can leave the decoder in a valid shifted state
+                // (such as ISO-2022-JP Roman). A final call starts the next stream afresh.
+                if last {
+                    state.decoder = None;
+                    state.pending.clear();
                 }
-            } else {
-                let _ = decoder.decode_to_string(&input, &mut text, last);
-                false
+                if malformed {
+                    return Err(JsError::Type("The encoded data was not valid.".into()));
+                }
+                Ok(text)
             };
-            // A streaming error can leave the decoder in a valid shifted state
-            // (such as ISO-2022-JP Roman). A final call starts the next stream afresh.
-            if last {
-                state.decoder = None;
-                state.pending.clear();
-            }
-            if malformed {
-                return Err(JsError::Type("The encoded data was not valid.".into()));
-            }
+            let text = match private {
+                Some(private) => with_buffer_source_bytes(s, private, decode_slice)?
+                    .expect("privateDecoderView returns a Uint8Array")?,
+                None => decode_slice(&[])?,
+            };
             Ok(s.string(&text))
         });
     }

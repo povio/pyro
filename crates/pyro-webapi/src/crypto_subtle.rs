@@ -17,6 +17,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
         engine,
         pyro_webapi_crypto::BufferHost {
             buffer_source_bytes: crate::encoding::buffer_source_bytes,
+            with_buffer_source_bytes: crate::encoding::with_buffer_source_bytes_dyn,
             array_buffer: crate::encoding::array_buffer,
             uint8_array: crate::encoding::uint8_array,
         },

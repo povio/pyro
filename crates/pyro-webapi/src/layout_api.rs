@@ -1948,6 +1948,9 @@ pub struct ComputedData {
     /// `getComputedStyle(el)` does not re-query `display` and custom property
     /// names on every index.
     list_cache: std::cell::RefCell<Option<((u64, u64, u32, u32), bool, Option<Rc<Vec<String>>>)>>,
+    /// Cached `(observation_stamp, can_compute)` for same-document element queries
+    /// when `animation_events` is already idle at that stamp.
+    resolved_cache: std::cell::Cell<Option<((u64, u64, u32, u32), bool)>>,
 }
 
 impl ComputedData {
@@ -1956,41 +1959,67 @@ impl ComputedData {
     }
 
     /// The computed value of `name` for the element or its pseudo-element.
-    pub(crate) fn value(&self, s: &Scope<'_>, name: &str) -> String {
+    pub(crate) fn value(&self, s: &Scope<'_>, name: &str) -> std::borrow::Cow<'static, str> {
         use pyro_dom::stylo::PseudoArg;
+        use std::borrow::Cow;
         if matches!(self.pseudo, PseudoArg::Invalid) {
-            return String::new();
+            return Cow::Borrowed("");
         }
         let home = &self.el.page;
-        if !home.is_nested_frame()
-            && home.dom.borrow().owner_document(self.el.id).ok().flatten() == Some(home.document())
-        {
-            return match &self.pseudo {
-                PseudoArg::Element => {
-                    crate::animation_events::observe(home, self.el.id);
-                    home.layout().computed_style_value(&home.dom.borrow(), self.el.id, name)
-                }
-                PseudoArg::Pseudo(pseudo) => {
-                    if pseudo.transition_argument().is_some()
-                        || *pseudo == pyro_dom::stylo::PseudoElement::ViewTransition
-                    {
-                        crate::view_transition::sync_if_active(s, home, self.el.id);
+        if !home.is_nested_frame() {
+            if matches!(self.pseudo, PseudoArg::Element) {
+                let dom = home.dom.borrow();
+                let layout = home.layout();
+                let stamp = layout.style().observation_stamp(&dom);
+                if home.animation_events.is_idle_at(&dom, stamp) {
+                    if let Some((cached_stamp, can_compute)) = self.resolved_cache.get() {
+                        if cached_stamp == stamp {
+                            return if can_compute {
+                                layout.computed_style_value_resolved_cow(&dom, self.el.id, name)
+                            } else {
+                                Cow::Borrowed("")
+                            };
+                        }
                     }
-                    crate::animation_events::observe(home, self.el.id);
-                    home.layout().computed_pseudo_style_value(&home.dom.borrow(), self.el.id, pseudo, name)
+                    if dom.owner_document(self.el.id).ok().flatten() == Some(home.document()) {
+                        let can_compute = layout.can_compute_style(&dom, self.el.id);
+                        self.resolved_cache.set(Some((stamp, can_compute)));
+                        return if can_compute {
+                            layout.computed_style_value_resolved_cow(&dom, self.el.id, name)
+                        } else {
+                            Cow::Borrowed("")
+                        };
+                    }
                 }
-                PseudoArg::NestedPseudo(outer, inner) => {
-                    crate::animation_events::observe(home, self.el.id);
-                    home.layout().computed_nested_pseudo_style_value(&home.dom.borrow(), self.el.id, outer, inner, name)
-                }
-                PseudoArg::Invalid => String::new(),
-            };
+            }
+            if home.dom.borrow().owner_document(self.el.id).ok().flatten() == Some(home.document()) {
+                return match &self.pseudo {
+                    PseudoArg::Element => {
+                        crate::animation_events::observe(home, self.el.id);
+                        home.layout().computed_style_value_cow(&home.dom.borrow(), self.el.id, name)
+                    }
+                    PseudoArg::Pseudo(pseudo) => {
+                        if pseudo.transition_argument().is_some()
+                            || *pseudo == pyro_dom::stylo::PseudoElement::ViewTransition
+                        {
+                            crate::view_transition::sync_if_active(s, home, self.el.id);
+                        }
+                        crate::animation_events::observe(home, self.el.id);
+                        Cow::Owned(home.layout().computed_pseudo_style_value(&home.dom.borrow(), self.el.id, pseudo, name))
+                    }
+                    PseudoArg::NestedPseudo(outer, inner) => {
+                        crate::animation_events::observe(home, self.el.id);
+                        Cow::Owned(home.layout().computed_nested_pseudo_style_value(&home.dom.borrow(), self.el.id, outer, inner, name))
+                    }
+                    PseudoArg::Invalid => Cow::Borrowed(""),
+                };
+            }
         }
-        let Some(page) = self.rendered_document() else { return String::new() };
+        let Some(page) = self.rendered_document() else { return Cow::Borrowed("") };
         match &self.pseudo {
             PseudoArg::Element => {
                 crate::animation_events::observe(&page, self.el.id);
-                page.layout().computed_style_value(&page.dom.borrow(), self.el.id, name)
+                page.layout().computed_style_value_cow(&page.dom.borrow(), self.el.id, name)
             }
             PseudoArg::Pseudo(pseudo) => {
                 // A style flush too: the pseudo-element's transitions start at it.
@@ -2000,13 +2029,13 @@ impl ComputedData {
                     crate::view_transition::sync_if_active(s, &page, self.el.id);
                 }
                 crate::animation_events::observe(&page, self.el.id);
-                page.layout().computed_pseudo_style_value(&page.dom.borrow(), self.el.id, pseudo, name)
+                Cow::Owned(page.layout().computed_pseudo_style_value(&page.dom.borrow(), self.el.id, pseudo, name))
             }
             PseudoArg::NestedPseudo(outer, inner) => {
                 crate::animation_events::observe(&page, self.el.id);
-                page.layout().computed_nested_pseudo_style_value(&page.dom.borrow(), self.el.id, outer, inner, name)
+                Cow::Owned(page.layout().computed_nested_pseudo_style_value(&page.dom.borrow(), self.el.id, outer, inner, name))
             }
-            PseudoArg::Invalid => String::new(),
+            PseudoArg::Invalid => Cow::Borrowed(""),
         }
     }
 }
@@ -2286,6 +2315,7 @@ pub fn get_computed_style<'s>(
             el: crate::collections::NodeHold::new(page, el)?,
             pseudo,
             list_cache: std::cell::RefCell::new(None),
+            resolved_cache: std::cell::Cell::new(None),
         }),
         None,
     )?;

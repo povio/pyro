@@ -43,6 +43,7 @@ mod rsa;
 #[derive(Clone, Copy)]
 pub struct BufferHost {
     pub buffer_source_bytes: for<'s> fn(&Scope<'s>, Value<'s>) -> JsResult<Option<Vec<u8>>>,
+    pub with_buffer_source_bytes: for<'s> fn(&Scope<'s>, Value<'s>, &mut dyn FnMut(&[u8])) -> JsResult<bool>,
     pub array_buffer: for<'s> fn(&Scope<'s>, &[u8]) -> JsResult<Value<'s>>,
     pub uint8_array: for<'s> fn(&Scope<'s>, &[u8]) -> JsResult<Value<'s>>,
 }
@@ -63,6 +64,20 @@ pub fn operation_error(message: impl Into<String>) -> JsError {
 
 fn bytes_arg(s: &Scope<'_>, v: Value<'_>) -> JsResult<Vec<u8>> {
     (host().buffer_source_bytes)(s, v)?.ok_or_else(|| JsError::Type("expected a BufferSource".into()))
+}
+
+fn with_bytes_arg<R>(s: &Scope<'_>, v: Value<'_>, f: impl FnOnce(&[u8]) -> R) -> JsResult<R> {
+    let mut f = Some(f);
+    let mut out = None;
+    let ok = (host().with_buffer_source_bytes)(s, v, &mut |bytes| {
+        if let Some(f) = f.take() {
+            out = Some(f(bytes));
+        }
+    })?;
+    if !ok {
+        return Err(JsError::Type("expected a BufferSource".into()));
+    }
+    Ok(out.expect("with_buffer_source_bytes invokes callback once when returning true"))
 }
 
 fn buffer<'s>(s: &Scope<'s>, bytes: &[u8]) -> JsResult<Value<'s>> {
@@ -1428,13 +1443,16 @@ pub fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     native!("utf8Encode", |s, a| buffer(s, a.get(0).to_string()?.as_bytes()));
     // parseJwk(key material or bytes) -> the JsonWebKey a wrapped key's plaintext holds (see parse_jwk).
     native!("parseJwk", |s, a| parse_jwk(s, a.get(0)));
-    native!("digest", |s, a| buffer(s, &Hash::parse(a.get(0))?.digest(&bytes_arg(s, a.get(1))?)));
+    native!("digest", |s, a| {
+        let hash = Hash::parse(a.get(0))?;
+        let out = with_bytes_arg(s, a.get(1), |data| hash.digest(data))?;
+        buffer(s, &out)
+    });
     // keccak(name, data, outputBytes, first, second, domain[, signature]): SHA-3, cSHAKE, TurboSHAKE,
     // KangarooTwelve and KMAC (keccak.rs). With a signature it is KMAC verification: a boolean. KMAC's `first` is
     // its key (key material), the other algorithms' a byte string.
     native!("keccak", |s, a| {
         let name = str_arg(a.get(0))?;
-        let data = bytes_arg(s, a.get(1))?;
         let length = u32_arg(a.get(2))? as usize;
         // The output is built in memory: 16 MiB is far beyond any use of a digest or MAC.
         if length > 1 << 24 {
@@ -1443,7 +1461,7 @@ pub fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         let first = if name.starts_with("KMAC") { key_bytes(s, a.get(3))?.to_vec() } else { bytes_arg(s, a.get(3))? };
         let second = bytes_arg(s, a.get(4))?;
         let domain = u32_arg(a.get(5))? as u8;
-        let out = keccak::compute(&name, &data, length, &first, &second, domain)
+        let out = with_bytes_arg(s, a.get(1), |data| keccak::compute(&name, data, length, &first, &second, domain))?
             .ok_or_else(|| JsError::dom("NotSupportedError", format!("Unrecognized algorithm '{name}'")))?;
         if a.get(6).is_undefined() {
             buffer(s, &out)
@@ -1454,11 +1472,13 @@ pub fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     native!("hmac", |s, a| {
         let hash = Hash::parse(a.get(0))?;
         let key = key_bytes(s, a.get(1))?;
-        let data = bytes_arg(s, a.get(2))?;
         if a.get(3).is_undefined() {
-            buffer(s, &hmac(hash, &key, &data))
+            let out = with_bytes_arg(s, a.get(2), |data| hmac(hash, &key, data))?;
+            buffer(s, &out)
         } else {
-            Ok(s.boolean(hmac_verify(hash, &key, &data, &bytes_arg(s, a.get(3))?)))
+            let sig = bytes_arg(s, a.get(3))?;
+            let ok = with_bytes_arg(s, a.get(2), |data| hmac_verify(hash, &key, data, &sig))?;
+            Ok(s.boolean(ok))
         }
     });
     // The ciphers: (encrypt, key material, iv, data, [additional data, tag bytes,] keep). `keep`: the plaintext
@@ -1498,7 +1518,9 @@ pub fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         let CachedKey::Aes(aes) = cached else {
             return Err(operation_error("Invalid AES key"));
         };
-        let out = aes_cbc_with(aes, a.get(0).to_bool(), &bytes_arg(s, a.get(2))?, &bytes_arg(s, a.get(3))?)?;
+        let encrypt = a.get(0).to_bool();
+        let iv = bytes_arg(s, a.get(2))?;
+        let out = with_bytes_arg(s, a.get(3), |data| aes_cbc_with(aes, encrypt, &iv, data))??;
         emit(s, out, a.get(4))
     });
     native!("aesCtr", |s, a| {
@@ -1507,14 +1529,15 @@ pub fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         let CachedKey::Aes(aes) = cached else {
             return Err(operation_error("Invalid AES key"));
         };
-        let out = aes_ctr_with(aes, &bytes_arg(s, a.get(1))?, u32_arg(a.get(2))?, &bytes_arg(s, a.get(3))?)?;
+        let counter = bytes_arg(s, a.get(1))?;
+        let bits = u32_arg(a.get(2))?;
+        let out = with_bytes_arg(s, a.get(3), |data| aes_ctr_with(aes, &counter, bits, data))??;
         emit(s, out, a.get(4))
     });
     native!("aesGcm", |s, a| {
         let encrypt = a.get(0).to_bool();
         let key_mat = s.unwrap::<KeyHandle>(a.get(1)).ok_or_else(|| JsError::Type("expected key material".into()))?;
         let iv = bytes_arg(s, a.get(2))?;
-        let data = bytes_arg(s, a.get(3))?;
         let aad = bytes_arg(s, a.get(4))?;
         let tag_bytes = u32_arg(a.get(5))? as usize;
         if iv.is_empty() {
@@ -1530,13 +1553,13 @@ pub fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             let CachedKey::RingAead(ring_key) = cached else {
                 return Err(operation_error("Invalid AES-GCM key"));
             };
-            aes_gcm_ring(ring_key, encrypt, &iv, &data, &aad)?
+            with_bytes_arg(s, a.get(3), |data| aes_gcm_ring(ring_key, encrypt, &iv, data, &aad))??
         } else {
             let cached = key_mat.get_or_init(|b| Ok(CachedKey::Aes(Aes::new(b)?)))?;
             let CachedKey::Aes(aes) = cached else {
                 return Err(operation_error("Invalid AES key"));
             };
-            aes_gcm_fallback(aes, encrypt, &iv, &data, &aad, tag_bytes)?
+            with_bytes_arg(s, a.get(3), |data| aes_gcm_fallback(aes, encrypt, &iv, data, &aad, tag_bytes))??
         };
         emit(s, out, a.get(6))
     });
@@ -1546,18 +1569,17 @@ pub fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         let CachedKey::Aes(aes) = cached else {
             return Err(operation_error("Invalid AES key"));
         };
-        let out = ocb::ocb(
-            aes,
-            a.get(0).to_bool(),
-            &bytes_arg(s, a.get(2))?,
-            &bytes_arg(s, a.get(4))?,
-            &bytes_arg(s, a.get(3))?,
-            u32_arg(a.get(5))? as usize,
-        )?;
+        let encrypt = a.get(0).to_bool();
+        let iv = bytes_arg(s, a.get(2))?;
+        let aad = bytes_arg(s, a.get(4))?;
+        let tag_bytes = u32_arg(a.get(5))? as usize;
+        let out = with_bytes_arg(s, a.get(3), |data| ocb::ocb(aes, encrypt, &iv, &aad, data, tag_bytes))??;
         emit(s, out, a.get(6))
     });
     native!("aesKw", |s, a| {
-        let out = aes_kw(a.get(0).to_bool(), &key_bytes(s, a.get(1))?, &bytes_arg(s, a.get(2))?)?;
+        let wrap = a.get(0).to_bool();
+        let key = key_bytes(s, a.get(1))?;
+        let out = with_bytes_arg(s, a.get(2), |data| aes_kw(wrap, &key, data))??;
         emit(s, out, a.get(3))
     });
     // pbkdf2(hash, password key, salt, iterations, bytes, keep) and hkdf(hash, key, salt, info, bytes, keep).
