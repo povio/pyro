@@ -577,3 +577,71 @@ fn subpixel_y_above_64_and_rotated_tile_boundary_rects_match_exact() {
         }
     }
 }
+
+#[test]
+fn neon_premultiply_and_source_over_match_scalar() {
+    let mut data = Vec::with_capacity(256 * 4 * 4);
+    for a in 0..=255u8 {
+        for c in [0u8, 1, 64, 127, 200, 255] {
+            data.extend_from_slice(&[c, c.wrapping_mul(3), 255 - c, a]);
+        }
+    }
+    let mut scalar = data.clone();
+    for p in scalar.chunks_exact_mut(4) {
+        let a = u32::from(p[3]);
+        if a == 255 {
+            continue;
+        }
+        if a == 0 {
+            p[..3].fill(0);
+            continue;
+        }
+        for c in &mut p[..3] {
+            let t = u32::from(*c) * a + 128;
+            *c = ((t + (t >> 8)) >> 8) as u8;
+        }
+    }
+    let mut simd = data;
+    premultiply(&mut simd);
+    assert_eq!(simd, scalar);
+
+    let mut dst_simd = vec![100u8; simd.len()];
+    let mut dst_scalar = dst_simd.clone();
+    composite::apply(&mut dst_simd, &simd, 1.0, Composite::SourceOver, None);
+    for (d, s) in dst_scalar.chunks_exact_mut(4).zip(simd.chunks_exact(4)) {
+        let sa = u32::from(s[3]);
+        let inv = 255 - sa;
+        for k in 0..4 {
+            let x = u32::from(s[k]) * 255 + u32::from(d[k]) * inv;
+            let t = x + 128;
+            d[k] = (((t + (t >> 8)) >> 8) as u32).min(255) as u8;
+        }
+    }
+    assert_eq!(dst_simd, dst_scalar);
+}
+
+#[test]
+fn text_layout_cache_matches_uncached() {
+    let style = text::TextStyle {
+        family: "sans-serif",
+        size: 16.0,
+        weight: 400.0,
+        stretch: 1.0,
+        italic: false,
+        letter_spacing: 0.5,
+        word_spacing: 1.0,
+        lang: Some("en"),
+        variant_caps: "normal",
+        kerning: true,
+        rtl: None,
+    };
+    text::release_thread();
+    let a = text::layout("Hello, Canvas 2D!", &style);
+    let b = text::layout("Hello, Canvas 2D!", &style);
+    assert_eq!(a.width, b.width);
+    assert_eq!(a.ascent, b.ascent);
+    assert_eq!(a.descent, b.descent);
+    assert_eq!(a.ink, b.ink);
+    assert_eq!(a.runs.len(), b.runs.len());
+    assert_eq!(a.runs[0].glyphs.len(), b.runs[0].glyphs.len());
+}

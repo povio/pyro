@@ -136,6 +136,87 @@ thread_local! {
     static GLYPH_INK_CACHE: RefCell<HashMap<(u64, u32, u32), Option<Rect>>> = RefCell::new(HashMap::new());
     /// Cached unscaled `BASE` table baselines: `(blob_id, index) -> Option<(u16, Option<i16>, Option<i16>)>`.
     static BASE_CACHE: RefCell<HashMap<(u64, u32), Option<(u16, Option<i16>, Option<i16>)>>> = RefCell::new(HashMap::new());
+    /// Thread-local cache of recent shaped `TextLayout`s to avoid re-running Parley on repeated
+    /// `measureText`/`fillText` pairs and steady-state text draws.
+    static LAYOUT_CACHE: RefCell<Vec<LayoutCacheEntry>> = const { RefCell::new(Vec::new()) };
+}
+
+const LAYOUT_CACHE_CAP: usize = 64;
+const LAYOUT_CACHE_MAX_BYTES: usize = 512;
+
+struct LayoutCacheEntry {
+    hash: u64,
+    text: String,
+    family: String,
+    lang: Option<String>,
+    variant_caps: String,
+    size_bits: u32,
+    weight_bits: u32,
+    stretch_bits: u32,
+    letter_spacing_bits: u32,
+    word_spacing_bits: u32,
+    italic: bool,
+    kerning: bool,
+    rtl: Option<bool>,
+    face_key: u64,
+    clusters: bool,
+    layout: TextLayout,
+}
+
+impl LayoutCacheEntry {
+    fn matches(&self, text: &str, style: &TextStyle<'_>, face_key: u64, clusters: bool) -> bool {
+        self.face_key == face_key
+            && self.clusters == clusters
+            && self.italic == style.italic
+            && self.kerning == style.kerning
+            && self.rtl == style.rtl
+            && self.size_bits == style.size.to_bits()
+            && self.weight_bits == style.weight.to_bits()
+            && self.stretch_bits == style.stretch.to_bits()
+            && self.letter_spacing_bits == style.letter_spacing.to_bits()
+            && self.word_spacing_bits == style.word_spacing.to_bits()
+            && self.text == text
+            && self.family == style.family
+            && self.lang.as_deref() == style.lang
+            && self.variant_caps == style.variant_caps
+    }
+}
+
+fn layout_cache_hash(text: &str, style: &TextStyle<'_>, face_key: u64, clusters: bool) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x100000001b3);
+    };
+    mix(text.as_bytes());
+    mix(style.family.as_bytes());
+    if let Some(l) = style.lang {
+        mix(l.as_bytes());
+    }
+    mix(style.variant_caps.as_bytes());
+    let nums = [
+        style.size.to_bits(),
+        style.weight.to_bits(),
+        style.stretch.to_bits(),
+        style.letter_spacing.to_bits(),
+        style.word_spacing.to_bits(),
+    ];
+    mix(bytemuck::cast_slice(&nums));
+    mix(&face_key.to_ne_bytes());
+    let flags = u8::from(style.italic)
+        | (u8::from(style.kerning) << 1)
+        | (u8::from(clusters) << 2)
+        | match style.rtl {
+            None => 0,
+            Some(false) => 1 << 3,
+            Some(true) => 2 << 3,
+        };
+    mix(&[flags]);
+    h
 }
 
 /// pyro: face sets whose contexts a thread keeps (a page that keeps adding faces replaces its
@@ -184,6 +265,11 @@ pub fn release_thread() {
         }
     });
     BASE_CACHE.with(|cell| {
+        if let Ok(mut c) = cell.try_borrow_mut() {
+            c.clear();
+        }
+    });
+    LAYOUT_CACHE.with(|cell| {
         if let Ok(mut c) = cell.try_borrow_mut() {
             c.clear();
         }
@@ -242,6 +328,26 @@ pub fn layout_with_clusters(text: &str, style: &TextStyle<'_>, key: u64, faces: 
 }
 
 fn layout_in(original: &str, style: &TextStyle<'_>, key: u64, faces: &[WebFace], clusters: bool) -> TextLayout {
+    let face_key = if faces.is_empty() { 0 } else { key };
+    let cacheable = original.len() <= LAYOUT_CACHE_MAX_BYTES;
+    let hash = if cacheable {
+        let h = layout_cache_hash(original, style, face_key, clusters);
+        let hit = LAYOUT_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            let pos = cache.iter().rposition(|e| e.hash == h && e.matches(original, style, face_key, clusters))?;
+            let last = cache.len() - 1;
+            if pos != last {
+                cache.swap(pos, last);
+            }
+            Some(cache[last].layout.clone())
+        });
+        if let Some(layout) = hit {
+            return layout;
+        }
+        h
+    } else {
+        0
+    };
     let text = prepare(original);
     let mut out = if faces.is_empty() {
         CONTEXT.with(|cell| {
@@ -292,6 +398,32 @@ fn layout_in(original: &str, style: &TextStyle<'_>, key: u64, faces: &[WebFace],
             c.start = map[c.start.min(last)];
             c.end = map[c.end.min(last)];
         }
+    }
+    if cacheable {
+        LAYOUT_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.len() >= LAYOUT_CACHE_CAP {
+                cache.remove(0);
+            }
+            cache.push(LayoutCacheEntry {
+                hash,
+                text: original.to_owned(),
+                family: style.family.to_owned(),
+                lang: style.lang.map(str::to_owned),
+                variant_caps: style.variant_caps.to_owned(),
+                size_bits: style.size.to_bits(),
+                weight_bits: style.weight.to_bits(),
+                stretch_bits: style.stretch.to_bits(),
+                letter_spacing_bits: style.letter_spacing.to_bits(),
+                word_spacing_bits: style.word_spacing.to_bits(),
+                italic: style.italic,
+                kerning: style.kerning,
+                rtl: style.rtl,
+                face_key,
+                clusters,
+                layout: out.clone(),
+            });
+        });
     }
     out
 }

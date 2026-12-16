@@ -890,7 +890,11 @@ impl Surface {
             paint: paint.clone(),
             state: OwnedDrawState::from_ref(state),
         });
-        let user = t.inverse() * guarded.as_ref();
+        let user: std::borrow::Cow<'_, BezPath> = if t == Affine::IDENTITY {
+            std::borrow::Cow::Borrowed(guarded.as_ref())
+        } else {
+            std::borrow::Cow::Owned(t.inverse() * guarded.as_ref())
+        };
         let mut stroke = stroke.clone();
         // A pen wider than the canvas many times over covers what the
         // canvas shows; the stroker's work grows with the width. pyro: the
@@ -990,10 +994,18 @@ impl Surface {
             return;
         }
         // The destination as a device path, guarded like any other.
-        let raw_path = t * dst.to_path(0.1);
+        let mut raw_path = BezPath::new();
+        raw_path.move_to(t * Point::new(dst.x0, dst.y0));
+        raw_path.line_to(t * Point::new(dst.x1, dst.y0));
+        raw_path.line_to(t * Point::new(dst.x1, dst.y1));
+        raw_path.line_to(t * Point::new(dst.x0, dst.y1));
+        raw_path.close_path();
         let path = guard_path(&raw_path, self.width, self.height);
+        let clip_pattern_band = !matches!(path, std::borrow::Cow::Borrowed(_));
         let bounds = Some(path.bounding_box());
-        self.draw(&paint, state, Affine::IDENTITY, bounds, &mut |ctx, _| ctx.fill_path(&path));
+        self.draw_with_opts(&paint, state, Affine::IDENTITY, bounds, clip_pattern_band, &mut |ctx, _| {
+            ctx.fill_path(&path)
+        });
     }
 
     /// `drawImage` of a `width` by `height` source without a bitmap (a canvas
@@ -1224,6 +1236,18 @@ impl Surface {
         bounds: Option<Rect>,
         draw: &mut dyn FnMut(&mut RenderContext, &mut Resources),
     ) {
+        self.draw_with_opts(paint, state, geometry, bounds, true, draw);
+    }
+
+    fn draw_with_opts(
+        &mut self,
+        paint: &Paint,
+        state: &DrawState<'_>,
+        geometry: Affine,
+        bounds: Option<Rect>,
+        clip_pattern_band: bool,
+        draw: &mut dyn FnMut(&mut RenderContext, &mut Resources),
+    ) {
         if !state.alpha.is_finite() || state.alpha <= 0.0 && state.composite == Composite::SourceOver {
             return;
         }
@@ -1238,7 +1262,18 @@ impl Surface {
             let batch = self
                 .batch
                 .get_or_insert_with(|| Box::new(Batch { ctx: settings(w, h), resources: Resources::new(), ops: 0 }));
-            emit(&mut batch.ctx, &mut batch.resources, paint, state, geometry, state.alpha, state.clip, (w, h), draw);
+            emit(
+                &mut batch.ctx,
+                &mut batch.resources,
+                paint,
+                state,
+                geometry,
+                state.alpha,
+                state.clip,
+                (w, h),
+                clip_pattern_band,
+                draw,
+            );
             batch.ops += 1;
             self.changed();
             return;
@@ -1250,7 +1285,18 @@ impl Surface {
         // uses the attenuated alpha and composites the semi-transparent source over it.
         let (emit_alpha, composite_alpha) = if filter.is_some() { (alpha, 1.0) } else { (1.0, alpha) };
         let mut scratch = take_scratch_ctx(&mut self.scratch_ctx, w, h);
-        emit(&mut scratch.ctx, &mut scratch.resources, paint, state, geometry, emit_alpha, &[], (w, h), draw);
+        emit(
+            &mut scratch.ctx,
+            &mut scratch.resources,
+            paint,
+            state,
+            geometry,
+            emit_alpha,
+            &[],
+            (w, h),
+            clip_pattern_band,
+            draw,
+        );
         let mut source = take_scratch_pixmap(&mut self.scratch_pixmap, w, h);
         scratch.ctx.flush();
         scratch.ctx.render(&mut source, &mut scratch.resources);
@@ -1443,7 +1489,7 @@ fn shadow_source(
     let shift = Affine::translate(shadow.offset + Vec2::new(f64::from(pad), f64::from(pad)));
     let shifted = DrawState { transform: shift * state.transform, ..state.clone() };
     let mut scratch = take_scratch_ctx(scratch_shadow_ctx, pw, ph);
-    emit(&mut scratch.ctx, &mut scratch.resources, paint, &shifted, shift * geometry, 1.0, &[], (pw, ph), draw);
+    emit(&mut scratch.ctx, &mut scratch.resources, paint, &shifted, shift * geometry, 1.0, &[], (pw, ph), true, draw);
     scratch.ctx.flush();
     scratch.ctx.render(&mut pixmap, &mut scratch.resources);
     scratch.ctx.reset();
@@ -1743,6 +1789,7 @@ fn emit(
     alpha: f32,
     clip: &[ClipPath],
     (w, h): (u16, u16),
+    clip_pattern_band: bool,
     draw: &mut dyn FnMut(&mut RenderContext, &mut Resources),
 ) {
     if !invertible(geometry) {
@@ -1789,7 +1836,7 @@ fn emit(
                 };
                 // A pattern that does not repeat on an axis is transparent
                 // past its image there: clip to the image's band.
-                if !p.repeat_x || !p.repeat_y {
+                if clip_pattern_band && (!p.repeat_x || !p.repeat_y) {
                     let inverse = to_device.inverse();
                     let canvas = inverse.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
                     let (iw, ih) = (f64::from(p.image.width()), f64::from(p.image.height()));
@@ -1972,7 +2019,19 @@ fn gradient_paint(g: &Gradient, alpha: f32) -> Option<peniko::Gradient> {
 
 /// Straight to premultiplied, rounding as browsers do.
 pub fn premultiply(data: &mut [u8]) {
-    for p in data.chunks_exact_mut(4) {
+    let mut offset = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let chunks = data.len() / 64;
+        if chunks > 0 {
+            // SAFETY: `chunks * 64 <= data.len()`, pointer is valid for 64-byte reads/writes.
+            unsafe {
+                premultiply_neon(data.as_mut_ptr(), chunks);
+            }
+            offset = chunks * 64;
+        }
+    }
+    for p in data[offset..].chunks_exact_mut(4) {
         let a = u32::from(p[3]);
         if a == 255 {
             continue;
@@ -1984,6 +2043,34 @@ pub fn premultiply(data: &mut [u8]) {
         for c in &mut p[..3] {
             let t = u32::from(*c) * a + 128;
             *c = ((t + (t >> 8)) >> 8) as u8;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn premultiply_neon(mut ptr: *mut u8, chunks: usize) {
+    use std::arch::aarch64::*;
+    #[target_feature(enable = "neon")]
+    #[inline]
+    unsafe fn mul_chan(c: uint8x16_t, a: uint8x16_t, c128: uint16x8_t) -> uint8x16_t {
+        let t_lo = vaddq_u16(vmull_u8(vget_low_u8(c), vget_low_u8(a)), c128);
+        let r_lo = vshrn_n_u16::<8>(vaddq_u16(t_lo, vshrq_n_u16::<8>(t_lo)));
+        let t_hi = vaddq_u16(vmull_u8(vget_high_u8(c), vget_high_u8(a)), c128);
+        let r_hi = vshrn_n_u16::<8>(vaddq_u16(t_hi, vshrq_n_u16::<8>(t_hi)));
+        vcombine_u8(r_lo, r_hi)
+    }
+    unsafe {
+        let c128 = vdupq_n_u16(128);
+        for _ in 0..chunks {
+            let mut px = vld4q_u8(ptr);
+            if vminvq_u8(px.3) != 255 {
+                px.0 = mul_chan(px.0, px.3, c128);
+                px.1 = mul_chan(px.1, px.3, c128);
+                px.2 = mul_chan(px.2, px.3, c128);
+                vst4q_u8(ptr, px);
+            }
+            ptr = ptr.add(64);
         }
     }
 }
@@ -2000,6 +2087,23 @@ pub fn unpremultiply(data: &mut [u8]) {
         t
     });
     let recip_table = &*RECIP;
+    let mut offset = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let chunks = data.len() / 64;
+        if chunks > 0 {
+            // SAFETY: `chunks * 64 <= data.len()`, pointer is valid for 64-byte reads/writes.
+            unsafe {
+                unpremultiply_neon(data.as_mut_ptr(), chunks, recip_table);
+            }
+            offset = chunks * 64;
+        }
+    }
+    unpremultiply_scalar(&mut data[offset..], recip_table);
+}
+
+#[inline]
+fn unpremultiply_scalar(data: &mut [u8], recip_table: &[u64; 256]) {
     for p in data.chunks_exact_mut(4) {
         let a = u32::from(p[3]);
         match a {
@@ -2018,6 +2122,30 @@ pub fn unpremultiply(data: &mut [u8]) {
                     *c = ((n * recip) >> 32).min(255) as u8;
                 }
             }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn unpremultiply_neon(mut ptr: *mut u8, chunks: usize, recip_table: &[u64; 256]) {
+    use std::arch::aarch64::*;
+    unsafe {
+        let zero = vdupq_n_u8(0);
+        for _ in 0..chunks {
+            let mut px = vld4q_u8(ptr);
+            if vminvq_u8(px.3) != 255 {
+                if vmaxvq_u8(px.3) == 0 {
+                    px.0 = zero;
+                    px.1 = zero;
+                    px.2 = zero;
+                    vst4q_u8(ptr, px);
+                } else {
+                    let slice = std::slice::from_raw_parts_mut(ptr, 64);
+                    unpremultiply_scalar(slice, recip_table);
+                }
+            }
+            ptr = ptr.add(64);
         }
     }
 }
