@@ -922,11 +922,14 @@ fn decode_reserved(
     if format == RasterFormat::Jxl {
         #[cfg(any(test, feature = "test-budgets"))]
         PIXEL_DECODES.update(|count| count + 1);
-        if let Ok(Some(raster)) = jxl::decode_animated_jxl(bytes, &mut charge_slot) {
-            return Ok(raster);
-        }
-        if let Ok(Some(raster)) = jxl::decode_animated_avif(bytes, &mut charge_slot) {
-            return Ok(raster);
+        if jxl::is_jxl(bytes) {
+            if let Ok(Some(raster)) = jxl::decode_animated_jxl(bytes, &mut charge_slot) {
+                return Ok(raster);
+            }
+        } else if jxl::is_avif(bytes) {
+            if let Ok(Some(raster)) = jxl::decode_animated_avif(bytes, &mut charge_slot) {
+                return Ok(raster);
+            }
         }
     }
     let charge = charge_slot.ok_or_else(limit)?;

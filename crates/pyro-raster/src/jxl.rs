@@ -56,13 +56,10 @@ pub fn jxl_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 pub fn jxl_geometry(bytes: &[u8]) -> ImageResult<(u32, u32, u8)> {
     #[cfg(target_os = "macos")]
     {
-        return macos::geometry(bytes).or_else(|err| {
-            if is_jxl(bytes) {
-                jxl_rs::geometry(bytes)
-            } else {
-                Err(err)
-            }
-        });
+        if is_jxl(bytes) {
+            return jxl_rs::geometry(bytes).or_else(|_| macos::geometry(bytes));
+        }
+        return macos::geometry(bytes);
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -76,9 +73,10 @@ pub fn jxl_geometry(bytes: &[u8]) -> ImageResult<(u32, u32, u8)> {
 pub(crate) fn decode_jxl_rgba(bytes: &[u8], max_alloc: usize) -> ImageResult<(u32, u32, u8, bool, Vec<u8>)> {
     #[cfg(target_os = "macos")]
     {
-        if is_jxl(bytes) && jxl_rs::prefer_rust_on_macos(bytes) {
-            let (w, h, o, rgba) = jxl_rs::decode_rgba(bytes, max_alloc)?;
-            return Ok((w, h, o, true, rgba));
+        if is_jxl(bytes) {
+            if let Some((w, h, o, rgba)) = jxl_rs::decode_rgba_if_preferred(bytes, max_alloc)? {
+                return Ok((w, h, o, true, rgba));
+            }
         }
         return match macos::decode_rgba(bytes, max_alloc) {
             Ok((w, h, o, rgba)) => Ok((w, h, o, false, rgba)),
@@ -292,8 +290,14 @@ mod macos {
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
+        static kCFAllocatorNull: CFAllocatorRef;
         fn CFRelease(cf: CFTypeRef);
-        fn CFDataCreate(allocator: CFAllocatorRef, bytes: *const u8, length: isize) -> CFDataRef;
+        fn CFDataCreateWithBytesNoCopy(
+            allocator: CFAllocatorRef,
+            bytes: *const u8,
+            length: isize,
+            bytes_deallocator: CFAllocatorRef,
+        ) -> CFDataRef;
         fn CFDictionaryGetValue(dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
         fn CFNumberGetValue(number: CFNumberRef, the_type: isize, value_ptr: *mut c_void) -> bool;
         fn CFStringGetCString(
@@ -417,18 +421,26 @@ mod macos {
         std::str::from_utf8(&buf[..nul]).ok().map(str::to_owned)
     }
 
-    fn create_source(bytes: &[u8]) -> ImageResult<CfGuard> {
-        if !super::is_imageio_format(bytes) {
-            return Err(decode_err("not a JPEG XL or AVIF image"));
-        }
+    fn create_source_unchecked(bytes: &[u8]) -> ImageResult<CfGuard> {
         let len = isize::try_from(bytes.len()).map_err(|_| limit())?;
-        // SAFETY: `bytes.as_ptr()` is valid for `len` bytes; `CFDataCreate` copies them.
-        let data = CfGuard::new(unsafe { CFDataCreate(ptr::null(), bytes.as_ptr(), len) })
-            .ok_or_else(|| decode_err("CFDataCreate failed"))?;
+        // SAFETY: `bytes.as_ptr()` is valid for `len` bytes and outlives the returned
+        // `CGImageSourceRef` (and any `CGImageRef` drawn synchronously from it);
+        // `kCFAllocatorNull` avoids copying the entire encoded file buffer.
+        let data = CfGuard::new(unsafe {
+            CFDataCreateWithBytesNoCopy(ptr::null(), bytes.as_ptr(), len, kCFAllocatorNull)
+        })
+        .ok_or_else(|| decode_err("CFDataCreateWithBytesNoCopy failed"))?;
         // SAFETY: `data.as_ptr()` is a valid CFDataRef.
         let src = CfGuard::new(unsafe { CGImageSourceCreateWithData(data.as_ptr(), ptr::null()) })
             .ok_or_else(|| decode_err("CGImageSourceCreateWithData failed"))?;
         Ok(src)
+    }
+
+    fn create_source(bytes: &[u8]) -> ImageResult<CfGuard> {
+        if !super::is_imageio_format(bytes) {
+            return Err(decode_err("not a JPEG XL or AVIF image"));
+        }
+        create_source_unchecked(bytes)
     }
 
     pub(super) fn geometry(bytes: &[u8]) -> ImageResult<(u32, u32, u8)> {
@@ -783,11 +795,7 @@ mod macos {
         bytes: &[u8],
         max_frames: usize,
     ) -> Option<(u32, u32, u32, Vec<(Vec<u8>, u32)>)> {
-        let len = isize::try_from(bytes.len()).ok()?;
-        // SAFETY: `bytes.as_ptr()` is valid for `len` bytes.
-        let data = CfGuard::new(unsafe { CFDataCreate(ptr::null(), bytes.as_ptr(), len) })?;
-        // SAFETY: `data.as_ptr()` is a valid CFDataRef.
-        let src = CfGuard::new(unsafe { CGImageSourceCreateWithData(data.as_ptr(), ptr::null()) })?;
+        let src = create_source_unchecked(bytes).ok()?;
         // SAFETY: `src.as_ptr()` is a valid CGImageSourceRef.
         let count = unsafe { CGImageSourceGetCount(src.as_ptr()) }.min(max_frames);
         if count < 2 {
@@ -1047,21 +1055,46 @@ mod jxl_rs {
         }
     }
 
-    #[inline]
-    fn pq_to_nits(e: f32) -> f32 {
-        let e = e.clamp(0.0, 1.0) as f64;
+    const LUT_SIZE: usize = 4096;
+
+    static PQ_TO_NITS_LUT: std::sync::LazyLock<[f32; LUT_SIZE + 1]> = std::sync::LazyLock::new(|| {
         const M1: f64 = 2610.0 / 16384.0;
         const M2: f64 = (2523.0 / 4096.0) * 128.0;
         const C1: f64 = 3424.0 / 4096.0;
         const C2: f64 = (2413.0 / 4096.0) * 32.0;
         const C3: f64 = (2392.0 / 4096.0) * 32.0;
-        let ep = e.powf(1.0 / M2);
-        let num = (ep - C1).max(0.0);
-        let den = C2 - C3 * ep;
-        if den <= 0.0 {
-            return 10000.0;
-        }
-        ((num / den).powf(1.0 / M1) * 10000.0) as f32
+        std::array::from_fn(|i| {
+            let e = (i as f64) / (LUT_SIZE as f64);
+            let ep = e.powf(1.0 / M2);
+            let num = (ep - C1).max(0.0);
+            let den = C2 - C3 * ep;
+            if den <= 0.0 {
+                10000.0
+            } else {
+                ((num / den).powf(1.0 / M1) * 10000.0) as f32
+            }
+        })
+    });
+
+    static LINEAR_TO_SRGB_LUT: std::sync::LazyLock<[f32; LUT_SIZE + 1]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|i| {
+            let c = (i as f64) / (LUT_SIZE as f64);
+            if c <= 0.003_130_8 {
+                (12.92 * c) as f32
+            } else {
+                (1.055 * c.powf(1.0 / 2.4) - 0.055) as f32
+            }
+        })
+    });
+
+    #[inline]
+    fn pq_to_nits(e: f32) -> f32 {
+        let lut = &*PQ_TO_NITS_LUT;
+        let x = e.clamp(0.0, 1.0) * (LUT_SIZE as f32);
+        let idx = (x as usize).min(LUT_SIZE - 1);
+        let frac = x - (idx as f32);
+        let a = lut[idx];
+        a + (lut[idx + 1] - a) * frac
     }
 
     #[inline]
@@ -1070,7 +1103,12 @@ mod jxl_rs {
         if c <= 0.003_130_8 {
             12.92 * c
         } else {
-            1.055 * c.powf(1.0 / 2.4) - 0.055
+            let lut = &*LINEAR_TO_SRGB_LUT;
+            let x = c * (LUT_SIZE as f32);
+            let idx = (x as usize).min(LUT_SIZE - 1);
+            let frac = x - (idx as f32);
+            let a = lut[idx];
+            a + (lut[idx + 1] - a) * frac
         }
     }
 
@@ -1553,9 +1591,12 @@ mod jxl_rs {
         Ok((info.size.0 as u32, info.size.1 as u32, orientation))
     }
 
-    pub(super) fn decode_rgba(bytes: &[u8], max_alloc: usize) -> ImageResult<(u32, u32, u8, Vec<u8>)> {
-        let sample_limit = max_alloc.checked_mul(2);
-        let (mut dec, mut input, info) = open_decoder(bytes, true, false, sample_limit)?;
+    fn decode_opened(
+        mut dec: JxlDecoder,
+        mut input: &[u8],
+        info: JxlBasicInfo,
+        max_alloc: usize,
+    ) -> ImageResult<(u32, u32, u8, Vec<u8>)> {
         let w = info.size.0 as u32;
         let h = info.size.1 as u32;
         let expected_rgba = rgba_bytes(w.into(), h.into())?;
@@ -1596,11 +1637,29 @@ mod jxl_rs {
         Ok((w, h, orientation, rgba))
     }
 
+    pub(super) fn decode_rgba(bytes: &[u8], max_alloc: usize) -> ImageResult<(u32, u32, u8, Vec<u8>)> {
+        let sample_limit = max_alloc.checked_mul(2);
+        let (dec, input, info) = open_decoder(bytes, true, false, sample_limit)?;
+        decode_opened(dec, input, info, max_alloc)
+    }
+
     #[cfg(target_os = "macos")]
-    pub(super) fn prefer_rust_on_macos(bytes: &[u8]) -> bool {
-        let Ok((dec, _input, info)) = open_decoder(bytes, true, false, None) else {
-            return false;
+    pub(super) fn decode_rgba_if_preferred(
+        bytes: &[u8],
+        max_alloc: usize,
+    ) -> ImageResult<Option<(u32, u32, u8, Vec<u8>)>> {
+        let sample_limit = max_alloc.checked_mul(2);
+        let Ok((dec, input, info)) = open_decoder(bytes, true, false, sample_limit) else {
+            return Ok(None);
         };
+        if !prefer_rust_from_info(&dec, &info) {
+            return Ok(None);
+        }
+        decode_opened(dec, input, info, max_alloc).map(Some)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn prefer_rust_from_info(dec: &JxlDecoder, info: &JxlBasicInfo) -> bool {
         if info.extra_channels.iter().any(|c| c.ec_type == ExtraChannel::Black) {
             return true;
         }

@@ -65,12 +65,33 @@ impl SrgbProfileTransform {
 /// directly to RGBA8 sRGB, preserving 16-bit shadow precision (e.g. for linear-light 16-bit PNGs).
 /// Returns `None` when the profile is not a convertible RGB profile or is already sRGB.
 pub fn to_srgb_16(icc: &[u8], rgba16: &[u16]) -> Option<Vec<u8>> {
-    // Check non-identity via the 8-bit probe first so sRGB profiles stay untouched.
-    transform_to_srgb(icc)?;
-    let profile = ColorProfile::new_from_slice(icc).ok()?;
-    let srgb = ColorProfile::new_srgb();
-    let transform =
-        profile.create_transform_16bit(Layout::Rgba, &srgb, Layout::Rgba, TransformOptions::default()).ok()?;
+    let key = (xxhash_rust::xxh3::xxh3_64(icc), icc.len());
+    let cached = {
+        let cache = ICC16_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.get(&key).filter(|entry| entry.icc.as_ref() == icc).map(|entry| entry.transform.clone())
+    };
+    let transform = match cached {
+        Some(hit) => hit,
+        None => {
+            // Check non-identity via the 8-bit probe first so sRGB profiles stay untouched.
+            let built = if transform_to_srgb(icc).is_some() {
+                ColorProfile::new_from_slice(icc).ok().and_then(|profile| {
+                    let srgb = ColorProfile::new_srgb();
+                    profile
+                        .create_transform_16bit(Layout::Rgba, &srgb, Layout::Rgba, TransformOptions::default())
+                        .ok()
+                })
+            } else {
+                None
+            };
+            let mut cache = ICC16_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= MAX_ICC_CACHE {
+                cache.clear();
+            }
+            cache.insert(key, CachedTransform16 { icc: icc.into(), transform: built.clone() });
+            built
+        }
+    }?;
     let mut dst = vec![0u16; rgba16.len()];
     transform.transform(rgba16, &mut dst).ok()?;
     Some(dst.into_iter().map(|v| ((u32::from(v) * 255 + 32768) / 65535) as u8).collect())
@@ -109,7 +130,17 @@ struct CachedTransform {
     transform: Option<Transform>,
 }
 
+type Transform16 = Arc<dyn TransformExecutor<u16> + Send + Sync>;
+
+struct CachedTransform16 {
+    icc: Box<[u8]>,
+    transform: Option<Transform16>,
+}
+
 static ICC_CACHE: LazyLock<Mutex<FxHashMap<(u64, usize, TransformKind), CachedTransform>>> =
+    LazyLock::new(|| Mutex::new(FxHashMap::default()));
+
+static ICC16_CACHE: LazyLock<Mutex<FxHashMap<(u64, usize), CachedTransform16>>> =
     LazyLock::new(|| Mutex::new(FxHashMap::default()));
 
 fn cached_transform(
@@ -180,7 +211,8 @@ pub fn is_non_srgb_rgb(icc: &[u8]) -> bool {
 
 /// Whether `icc` is a CMYK ICC profile `moxcms` reads.
 pub fn is_cmyk(icc: &[u8]) -> bool {
-    ColorProfile::new_from_slice(icc).is_ok_and(|p| p.color_space == DataColorSpace::Cmyk)
+    icc.get(16..20) == Some(b"CMYK")
+        && ColorProfile::new_from_slice(icc).is_ok_and(|p| p.color_space == DataColorSpace::Cmyk)
 }
 
 fn cmyk_transform(icc: &[u8], kind: TransformKind, dst_profile: fn() -> ColorProfile, cmyk: &[u8]) -> Option<Vec<u8>> {
