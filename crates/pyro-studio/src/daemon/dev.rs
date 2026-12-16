@@ -183,7 +183,7 @@ pub(super) fn begin(inner: &Arc<Inner>, root: PathBuf, skip_find: bool) {
 pub(super) fn stop_started(inner: &Inner) {
     inner.dev.bump();
     inner.dev.servers.stop_all(None);
-    forget_pids(&inner.cfg.data_dir);
+    forget_pids_except(&inner.cfg.data_dir, &inner.instances.pids());
 }
 
 pub(super) fn stop(inner: &Arc<Inner>) {
@@ -317,7 +317,7 @@ fn save_pids(dir: &Path, pids: &[(u32, String)]) {
     }
 }
 
-fn remember_pid(dir: &Path, pid: u32, command: &str) {
+pub(super) fn remember_pid(dir: &Path, pid: u32, command: &str) {
     let mut all = load_pids(dir);
     all.retain(|(p, _)| *p != pid);
     all.push((pid, command.to_string()));
@@ -326,6 +326,20 @@ fn remember_pid(dir: &Path, pid: u32, command: &str) {
 
 fn forget_pids(dir: &Path) {
     save_pids(dir, &[]);
+}
+
+/// Forgets one pid (an instance's server that stopped).
+pub(super) fn forget_pid(dir: &Path, pid: u32) {
+    let mut all = load_pids(dir);
+    all.retain(|(p, _)| *p != pid);
+    save_pids(dir, &all);
+}
+
+/// Forgets every pid but the instances' (their servers outlive a restart of the project's own).
+fn forget_pids_except(dir: &Path, keep: &[u32]) {
+    let mut all = load_pids(dir);
+    all.retain(|(p, _)| keep.contains(p));
+    save_pids(dir, &all);
 }
 
 /// At start: a previous run of this service that crashed left its dev servers behind (their pids are in `<data-dir>/dev-pids.json`).

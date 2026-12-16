@@ -100,6 +100,27 @@ impl Collect {
         let (g, _) = self.0 .1.wait_timeout_while(g, Duration::from_secs(20), |p| p.loaded < n).unwrap();
         assert!(g.loaded >= n, "page did not load");
     }
+    /// Waits until the frame shows `want` and has stopped changing (the repaint after a change may come late when the
+    /// machine is busy: reading the last pixels too early would see the ones before it). Returns the hash it ended on.
+    fn settle_eq(&self, f: FrameId, want: u64) -> u64 {
+        self.settle_until(f, |h| h == want)
+    }
+
+    /// Waits until the frame shows something other than `not`, and has stopped changing.
+    fn settle_ne(&self, f: FrameId, not: u64) -> u64 {
+        self.settle_until(f, |h| h != not)
+    }
+
+    fn settle_until(&self, f: FrameId, ok: impl Fn(u64) -> bool) -> u64 {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let h = self.settle(f);
+            if ok(h) || Instant::now() >= end {
+                return h;
+            }
+        }
+    }
+
     /// Waits until the frame's pixels stop changing; their hash.
     fn settle(&self, f: FrameId) -> u64 {
         let end = Instant::now() + Duration::from_secs(20);
@@ -293,17 +314,17 @@ fn edit_scenario(fx: &Fixture, f: FrameId, kind: &str) {
     let note = locate(host, f, &[1, 1]);
     let b = host.render_stats(f).unwrap_or_default();
     s.apply(host, vec![EditIntent::SetStyle { target: note, property: "color".into(), value: "rgb(0, 128, 0)".into() }], false).unwrap();
-    let green = fx.sink.settle(f);
+    let green = fx.sink.settle_ne(f, start);
     let a = host.render_stats(f).unwrap_or_default();
     eprintln!("[{kind}] text colour edit: tiles +{}, fulls +{}", a.tiles - b.tiles, a.fulls - b.fulls);
     assert_ne!(green, start);
     assert!(a.tiles > b.tiles && a.fulls == b.fulls, "{kind}: a text colour edit is a dirty tile: {b:?} -> {a:?}");
     s.undo(host).unwrap();
-    assert_eq!(fx.sink.settle(f), start, "{kind}: undo gives the start back");
+    assert_eq!(fx.sink.settle_eq(f, start), start, "{kind}: undo gives the start back");
 
     let before_stats = host.render_stats(f).unwrap_or_default();
     s.apply(host, vec![EditIntent::SetStyle { target: t.clone(), property: "background-color".into(), value: "rgb(255, 0, 0)".into() }], false).unwrap();
-    let red = fx.sink.settle(f);
+    let red = fx.sink.settle_ne(f, start);
     assert_ne!(red, start, "{kind}: the edit paints");
     assert_eq!(style("document.getElementById('c1').style.backgroundColor"), "\"rgb(255, 0, 0)\"");
     let stats = host.render_stats(f).unwrap_or_default();
@@ -328,7 +349,7 @@ fn edit_scenario(fx: &Fixture, f: FrameId, kind: &str) {
     assert_eq!(style("document.querySelector('h1').textContent"), "\"Hello\"");
     assert_eq!(style("document.getElementById('c1').getAttribute('data-note')"), "\"x\"");
     assert_eq!(style("getComputedStyle(document.getElementById('c1')).borderTopLeftRadius"), "\"30px\"");
-    let edited = fx.sink.settle(f);
+    let edited = fx.sink.settle_ne(f, red);
     assert_ne!(edited, red);
 
     // Undo each step: back to the start, pixel for pixel.
@@ -336,7 +357,7 @@ fn edit_scenario(fx: &Fixture, f: FrameId, kind: &str) {
         s.undo(host).unwrap();
     }
     assert!(s.pending().is_empty() && !s.can_undo());
-    assert_eq!(fx.sink.settle(f), start, "{kind}: pixels back to the start after undo");
+    assert_eq!(fx.sink.settle_eq(f, start), start, "{kind}: pixels back to the start after undo");
     assert_eq!(style("document.getElementById('c1').getAttribute('style')"), "null");
     assert_eq!(style("document.getElementById('c1').className"), "\"card\"");
     assert_eq!(style("document.querySelector('h1').textContent"), "\"Title\"");
@@ -345,7 +366,7 @@ fn edit_scenario(fx: &Fixture, f: FrameId, kind: &str) {
         s.redo(host).unwrap();
     }
     assert_eq!(s.pending().len(), 5);
-    assert_eq!(fx.sink.settle(f), edited, "{kind}: redo gives the edited pixels back");
+    assert_eq!(fx.sink.settle_eq(f, edited), edited, "{kind}: redo gives the edited pixels back");
     // Revert one change, clear the rest.
     let id = s.pending()[0].id;
     s.revert(host, id).unwrap();
@@ -353,37 +374,37 @@ fn edit_scenario(fx: &Fixture, f: FrameId, kind: &str) {
     assert_eq!(style("document.getElementById('c1').style.backgroundColor"), "\"\"");
     s.clear(host).unwrap();
     assert!(s.pending().is_empty() && !s.can_undo() && !s.can_redo());
-    assert_eq!(fx.sink.settle(f), start, "{kind}: clear gives the start back");
+    assert_eq!(fx.sink.settle_eq(f, start), start, "{kind}: clear gives the start back");
 
     // Forced hover, active, focus-visible and focus.
     for (state, what) in [(Forced::Hover, ":hover"), (Forced::Active, ":active"), (Forced::FocusVisible, ":focus-visible"), (Forced::Focus, ":focus")] {
         assert!(s.force_state(host, f, vec![1, 0], state), "{kind}: {state:?}");
         assert_eq!(style(&format!("document.getElementById('c1').matches('{what}')")), "true", "{kind}: {what} matches while forced");
         if state != Forced::Focus {
-            assert_ne!(fx.sink.settle(f), start, "{kind}: {what} paints differently");
+            assert_ne!(fx.sink.settle_ne(f, start), start, "{kind}: {what} paints differently");
         }
         s.force_state(host, f, vec![1, 0], Forced::None);
         assert_eq!(style(&format!("document.getElementById('c1').matches('{what}')")), "false", "{kind}: {what} released");
     }
-    assert_eq!(fx.sink.settle(f), start, "{kind}: released states give the start back");
+    assert_eq!(fx.sink.settle_eq(f, start), start, "{kind}: released states give the start back");
     // Dark: the scheme and the page's own `.dark` class.
     s.set_dark(host, f, Some(true));
     assert_eq!(style("matchMedia('(prefers-color-scheme: dark)').matches"), "true");
     assert_eq!(style("document.documentElement.classList.contains('dark')"), "true");
-    assert_ne!(fx.sink.settle(f), start);
+    assert_ne!(fx.sink.settle_ne(f, start), start);
     s.set_dark(host, f, None);
     assert_eq!(style("matchMedia('(prefers-color-scheme: dark)').matches"), "false");
-    assert_eq!(fx.sink.settle(f), start, "{kind}: light again");
+    assert_eq!(fx.sink.settle_eq(f, start), start, "{kind}: light again");
 
     // Before and After.
     s.apply(host, vec![EditIntent::SetStyle { target: t.clone(), property: "background-color".into(), value: "red".into() }], false).unwrap();
-    let after = fx.sink.settle(f);
+    let after = fx.sink.settle_ne(f, start);
     s.set_view(host, View::Before).unwrap();
-    assert_eq!(fx.sink.settle(f), start, "{kind}: Before shows the originals");
+    assert_eq!(fx.sink.settle_eq(f, start), start, "{kind}: Before shows the originals");
     s.set_view(host, View::After).unwrap();
-    assert_eq!(fx.sink.settle(f), after, "{kind}: After shows the edit");
+    assert_eq!(fx.sink.settle_eq(f, after), after, "{kind}: After shows the edit");
     s.set_view(host, View::Split).unwrap();
-    assert_eq!(fx.sink.settle(f), after, "{kind}: Split keeps the edit in the frame");
+    assert_eq!(fx.sink.settle_eq(f, after), after, "{kind}: Split keeps the edit in the frame");
     s.clear(host).unwrap();
     fx.sink.settle(f);
 
@@ -396,7 +417,7 @@ fn edit_scenario(fx: &Fixture, f: FrameId, kind: &str) {
     fx.sink.settle(f);
     s.undo(host).unwrap();
     assert_eq!(style("document.body.children.length"), n, "{kind}: undo removes the node");
-    assert_eq!(fx.sink.settle(f), start, "{kind}: and its pixels");
+    assert_eq!(fx.sink.settle_eq(f, start), start, "{kind}: and its pixels");
 }
 
 #[test]

@@ -1631,4 +1631,149 @@ srv.serve_forever()
         let _ = stranger.wait();
         d.shutdown();
     }
+
+    // ───────────── instances: the base branch and variants, each a worktree with its own dev server ─────────────
+
+    const TITLE_PY: &str = r#"
+import http.server
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        b = ("<!doctype html><h1>" + open("title.txt").read().strip() + "</h1>").encode()
+        self.send_response(200); self.send_header("Content-Type", "text/html"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def log_message(self, *a): pass
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+print("  Local:   http://localhost:%d/" % srv.server_address[1], flush=True)
+srv.serve_forever()
+"#;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let o = Command::new("git").current_dir(dir).args(args).env("GIT_AUTHOR_NAME", "T").env("GIT_AUTHOR_EMAIL", "t@example.com").env("GIT_COMMITTER_NAME", "T").env("GIT_COMMITTER_EMAIL", "t@example.com").output().unwrap();
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
+    /// A repository: `main` says "Main title"; the checked-out branch `work` says "Work title".
+    fn repo() -> Fixture {
+        let f = fixture(r#"{"dev":"python3 serve.py"}"#, "");
+        std::fs::remove_dir_all(f.app.join("node_modules")).unwrap();
+        std::fs::write(f.app.join("serve.py"), TITLE_PY).unwrap();
+        std::fs::write(f.app.join("title.txt"), "Main title\n").unwrap();
+        std::fs::write(f.app.join(".gitignore"), "node_modules\n").unwrap();
+        git(&f.app, &["init", "-q", "-b", "main"]);
+        git(&f.app, &["config", "user.name", "Space Test"]);
+        git(&f.app, &["config", "user.email", "space@example.com"]);
+        git(&f.app, &["add", "."]);
+        git(&f.app, &["commit", "-qm", "main"]);
+        git(&f.app, &["checkout", "-qb", "work"]);
+        std::fs::write(f.app.join("title.txt"), "Work title\n").unwrap();
+        git(&f.app, &["commit", "-qam", "work"]);
+        f
+    }
+
+    fn instance_until(ws: &mut Ws, id: &str, status: &str) -> Value {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(40) {
+            let v = ws.wait_text("instanceChanged", Duration::from_secs(40));
+            if v["instance"]["id"] == id && v["instance"]["status"] == status {
+                return v["instance"].clone();
+            }
+            assert_ne!(v["instance"]["status"], "failed", "{v}");
+        }
+        panic!("no {id} {status}");
+    }
+
+    #[test]
+    fn compare_with_main_runs_the_base_branch_in_a_worktree_and_stops_it_when_idle() {
+        let f = repo();
+        let (d, data) = daemon(&f);
+        let mut a = connect(&d);
+        open(&mut a, &f.app);
+        a.send(json!({"type": "git.info"}));
+        let info = a.wait_text("gitInfo", Duration::from_secs(5))["git"].clone();
+        assert_eq!((info["repo"].as_bool(), info["branch"].as_str(), info["base"]["name"].as_str()), (Some(true), Some("work"), Some("main")));
+        a.send(json!({"type": "instance.start", "idleSeconds": 3}));
+        let started = a.wait_text("instance", Duration::from_secs(10))["instance"].clone();
+        let wt = PathBuf::from(started["worktree"].as_str().unwrap());
+        assert!(wt.starts_with(data.path.canonicalize().unwrap()), "the worktree is in the data dir, not the project: {wt:?}");
+        let ready = instance_until(&mut a, "base", "ready");
+        let url = ready["url"].as_str().unwrap().to_string();
+        assert!(get(&url).contains("Main title"), "the base instance serves main");
+        let pid = ready["pid"].as_u64().unwrap() as u32;
+        let pids = std::fs::read_to_string(data.path.join("dev-pids.json")).unwrap();
+        assert!(pids.contains(&pid.to_string()), "{pids}");
+        // A frame on it loads the instance's page; closing it lets the idle clock run.
+        a.send(json!({"type": "openFrame", "instance": "base", "url": "/", "width": 400, "height": 300}));
+        let frame = a.wait_text("opened", Duration::from_secs(10))["frame"].as_u64().unwrap();
+        let (h, _, _) = a.wait_pixels(Duration::from_secs(15));
+        assert_eq!(u64::from(h.frame), frame, "the instance frame streams pixels");
+        a.send(json!({"type": "closeFrame", "frame": frame}));
+        a.wait_text("closed", Duration::from_secs(5));
+        let gone_ev = a.wait_text("instanceChanged", Duration::from_secs(10));
+        assert_eq!(gone_ev["removed"], true, "{gone_ev}");
+        assert!(gone(pid), "the base dev server stopped after the idle period");
+        assert!(!wt.exists(), "the worktree is removed");
+        assert!(!git(&f.app, &["worktree", "list"]).contains(&wt.to_string_lossy().to_string()));
+        assert_eq!(git(&f.app, &["rev-parse", "--abbrev-ref", "HEAD"]), "work", "the user's branch did not change");
+        // Not a repository: no base.
+        let plain = fixture(r#"{"dev":"python3 server.py"}"#, "");
+        open(&mut a, &plain.app);
+        a.send(json!({"type": "git.info"}));
+        assert_eq!(a.wait_text("gitInfo", Duration::from_secs(5))["git"]["repo"], false);
+        a.send(json!({"type": "instance.start"}));
+        assert!(a.wait_text_or_error("instance").contains("not a git repository"));
+        drop(a);
+        d.shutdown();
+    }
+
+    #[test]
+    fn a_variant_is_a_branch_with_a_worktree_kept_parked_or_discarded() {
+        let f = repo();
+        let (d, data) = daemon(&f);
+        let mut a = connect(&d);
+        open(&mut a, &f.app);
+        a.send(json!({"type": "variant.create", "name": "Dense cards!"}));
+        let v = a.wait_text("variant", Duration::from_secs(10))["instance"].clone();
+        assert_eq!(v["branch"], "variant/dense-cards");
+        let ready = instance_until(&mut a, "variant/dense-cards", "ready");
+        assert!(get(ready["url"].as_str().unwrap()).contains("Work title"), "made from the user's HEAD");
+        let wt = PathBuf::from(ready["worktree"].as_str().unwrap());
+        assert!(wt.starts_with(data.path.canonicalize().unwrap()));
+        // A change saved on the variant (what Save does: written, then committed there).
+        std::fs::write(wt.join("title.txt"), "Variant title\n").unwrap();
+        git(&wt, &["commit", "-qam", "variant edit"]);
+        assert!(get(ready["url"].as_str().unwrap()).contains("Variant title"));
+        a.send(json!({"type": "git.info"}));
+        let vs = a.wait_text("gitInfo", Duration::from_secs(5))["git"]["variants"].clone();
+        assert_eq!((vs[0]["commits"].as_u64(), vs[0]["files"].as_u64(), vs[0]["name"].as_str()), (Some(1), Some(1), Some("Dense cards!")));
+        // Keep: the change is in the user's working tree, uncommitted, on their branch.
+        let head = git(&f.app, &["rev-parse", "HEAD"]);
+        let pid = ready["pid"].as_u64().unwrap() as u32;
+        a.send(json!({"type": "variant.keep", "branch": "variant/dense-cards"}));
+        let kept = a.wait_text("variantKept", Duration::from_secs(15));
+        assert_eq!(kept["files"], json!(["title.txt"]));
+        assert_eq!(std::fs::read_to_string(f.app.join("title.txt")).unwrap(), "Variant title\n");
+        assert_eq!(git(&f.app, &["rev-parse", "HEAD"]), head, "no commit on the user's branch");
+        assert_eq!(git(&f.app, &["rev-parse", "--abbrev-ref", "HEAD"]), "work");
+        assert_eq!(git(&f.app, &["diff", "--cached", "--name-only"]), "", "nothing staged");
+        assert!(gone(pid) && !wt.exists(), "kept variants are parked");
+        // Parked: listed, re-openable; Discard deletes the branch.
+        a.send(json!({"type": "git.info"}));
+        let vs = a.wait_text("gitInfo", Duration::from_secs(5))["git"]["variants"].clone();
+        assert_eq!((vs[0]["status"].as_str(), vs[0]["parked"].as_bool()), (Some("parked"), Some(true)));
+        a.send(json!({"type": "variant.open", "branch": "variant/dense-cards"}));
+        a.wait_text("variant", Duration::from_secs(10));
+        let again = instance_until(&mut a, "variant/dense-cards", "ready");
+        assert!(get(again["url"].as_str().unwrap()).contains("Variant title"));
+        let pid2 = again["pid"].as_u64().unwrap() as u32;
+        a.send(json!({"type": "variant.park", "branch": "variant/dense-cards"}));
+        a.wait_text("variantParked", Duration::from_secs(15));
+        assert!(gone(pid2) && !wt.exists());
+        assert!(git(&f.app, &["branch", "--list", "variant/*"]).contains("variant/dense-cards"));
+        a.send(json!({"type": "variant.discard", "branch": "variant/dense-cards"}));
+        a.wait_text("variantDiscarded", Duration::from_secs(15));
+        assert_eq!(git(&f.app, &["branch", "--list", "variant/*"]), "");
+        assert_eq!(git(&f.app, &["worktree", "list"]).lines().count(), 1);
+        drop(a);
+        d.shutdown();
+    }
 }

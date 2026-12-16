@@ -267,6 +267,36 @@ Events, pushed to every authenticated connection:
 `tag`: the `id` of an `edit`, `undo` or `redo` is echoed in the header of the first pixel message each frame gets from it; a client measures
 edit -> presented with it.
 
+## Instances: the base branch and variants
+
+An *instance* is another copy of the open project's app: a git worktree of the project at a ref, with its own dev server
+(same plan as the project's: override, `t3.json`, `package.json`; its own process group and port, recorded in
+`dev-pids.json`; reaped with the others). Worktrees live in `<data-dir>/worktrees/<project hash>/<id>`, never in the
+user's tree; they are made with `git worktree add` (objects shared) and removed with `git worktree remove --force` +
+`git worktree prune`. A worktree gets the project's `node_modules` cloned copy-on-write (`cp -cR`; an install runs
+where that fails). Dev tools whose port flag is known (`vite`, `astro`, `next`) get a free port of their own on the
+command line (`npm run dev -- --port N --strictPort`): otherwise a second Vite binds `::1:5173` beside the first one's
+`127.0.0.1:5173` and `localhost` reaches either. Nothing here commits, checks out or changes branches in the user's
+working tree, and nothing is pushed.
+
+| Client sends | Reply |
+|---|---|
+| `git.info` (alias `instances.list`) | `gitInfo {git: {repo, branch, base: {name, ref} \| null, variants: [instance]}}`: `base` is `origin/HEAD`'s target, else `main`, else `master`; `null` (or `repo: false`) when there is none. `variants` lists every `variant/*` branch: open ones as their instance, parked ones with `status: "parked", parked: true` |
+| `instance.start {idleSeconds?}` | `instance {instance}`: starts (or returns) the base branch's instance, id `base`, checked out detached. It stops by itself once it has had no frames for `idleSeconds` (default 300). Not a repository, or no base branch: error "This project is not a git repository with a main or master branch…" |
+| `instance.get {instance}` / `instance.stop {instance}` | `instance {instance \| null}` / `instanceStopped {instance, was}`: stop closes its frames, stops its server, removes its worktree (a variant's branch stays) |
+| `openFrame {instance, url, width, height, dpr?, mobile?}` | `opened {frame, instance, ...}`: a frame on the instance; `url` is a path (or a URL whose path is used) on its dev server. Opened while it still starts, the frame waits on `about:blank` and loads the page when the server is up. Instance frames are not in `frameInfos`/`live`; they have their own edit session |
+| `edit`, `undo`, `redo`, `edits.view` with `instance` | as without, on the instance's frames and edit session; the reply carries `instance`, and `instanceChanged` (with `pending`) goes to everyone instead of `editApplied` |
+| `commitEdits {instance, timeoutMs?}` | `committed {instance, written, refusals, commit, error, summary, canUndo, canRedo, pending}`: a variant's edits are written into its worktree and the written files committed on the variant branch (`git commit` in the worktree, so with the user's own git identity). The base instance is read-only |
+| `variant.create {name}` | `variant {instance, moved}`: makes branch `variant/<slug of name>` (`-2`, `-3`… when taken) from HEAD in a worktree and starts it. The user's unsaved edits **move** to the variant: they are cleared from the user's frames (`editApplied {kind: "moved"}`) and applied to the variant's frames once they have loaded. Where it started from and its name are kept in the repository's config (`branch.<b>.spaceFrom`, `.spaceName`) |
+| `variant.open {branch}` | `variant {instance}`: a parked variant comes back (a worktree on its branch and a server) |
+| `variant.keep {branch}` | `variantKept {branch, files}`: the variant's saved changes (`spaceFrom..branch`) are applied to the user's working tree with `git apply --3way`, then unstaged: no commit, no branch change. Unsaved edits in the variant are refused ("Save the variant's edits first"). The variant is then parked |
+| `variant.park {branch}` / `variant.discard {branch}` | `variantParked` / `variantDiscarded`: park stops it and removes its worktree, keeping the branch; discard also deletes the branch (`git branch -D`) and its config |
+
+Events: `instanceChanged {instance, removed?}` on every change of an instance (`status`: `starting`, `ready`, `failed` with
+`message` and `output`, `stopped`), `variantsChanged {git}` after a variant action. An instance is
+`{id, kind: base|variant, branch, ref, name, worktree, status, url, message, pid, output, frames, pending, commits, files, changes, parked}`;
+`changes` is unsaved edits plus commits on the variant branch.
+
 ## States messages
 
 A project's States (named situations of the app: mocked API answers, storage, sign-in, form values ...) are files in

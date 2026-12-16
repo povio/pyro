@@ -71,6 +71,8 @@ pub(super) struct Inner {
     pub(super) project: Mutex<Option<Project>>,
     /// The open project's dev server: found or started by the service.
     pub(super) dev: super::dev::Dev,
+    /// Other copies of the app: the base branch (Compare with main) and variants, each a worktree with its own dev server.
+    pub(super) instances: super::instances::Instances,
     /// The open project's States, made with the first `states.*` message.
     pub(super) states: Mutex<Option<Arc<StatesCore>>>,
     /// Frame ids of State frames: a range of their own, so they never meet the engine's.
@@ -187,6 +189,7 @@ impl Daemon {
             infos: Mutex::new(HashMap::new()),
             project: Mutex::new(cfg.project.as_ref().and_then(|(p, u)| p.canonicalize().ok().map(|root| Project { root, dev_url: u.clone() }))),
             dev: super::dev::Dev::new(),
+            instances: super::instances::Instances::new(),
             states: Mutex::new(None),
             next_state_frame: AtomicU32::new(super::states::STATE_FRAME_BASE),
             visited: Mutex::new(Vec::new()),
@@ -203,6 +206,7 @@ impl Daemon {
         write_daemon_json(&cfg.data_dir, port, &token)?;
         super::dev::reap_orphans(&cfg.data_dir);
         super::dev::Dev::attach(&inner);
+        super::instances::Instances::attach(&inner);
         {
             let p = inner.project.lock().unwrap_or_else(|e| e.into_inner()).clone();
             match p {
@@ -251,6 +255,7 @@ impl Daemon {
             let _ = a.join();
         }
         super::states::shutdown(&self.inner);
+        super::instances::stop_all(&self.inner);
         self.inner.dev.shutdown(&self.inner.cfg.data_dir);
         let threads: Vec<_> = std::mem::take(&mut *self.inner.threads.lock().unwrap_or_else(|e| e.into_inner()));
         for t in threads {
@@ -685,6 +690,20 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
             let (w, h) = (v["width"].as_u64().unwrap_or(1280) as u32, v["height"].as_u64().unwrap_or(900) as u32);
             let dpr = v["dpr"].as_f64().unwrap_or(1.0);
             let Some(url) = v["url"].as_str() else { return fail(conn, v, "url required") };
+            if let Some(id) = v["instance"].as_str() {
+                // A frame on another copy of the app: `url` is a path (or a URL whose path is used) on that copy's dev server.
+                let Some(inst) = inner.instances.get(id) else { return fail(conn, v, &format!("There is no instance {id}.")) };
+                let mobile = v["mobile"].as_bool().unwrap_or(false);
+                return match super::instances::open_frame(inner, &inst, url, FrameSpec { url: String::new(), width: w, height: h, scale: dpr, mobile }) {
+                    Ok((id, at)) => {
+                        inner.hub.dprs.lock().unwrap_or_else(|e| e.into_inner()).insert(id, dpr);
+                        inner.infos.lock().unwrap_or_else(|e| e.into_inner()).insert(id, FrameInfo { url: at, width: w, height: h, dpr, mobile, keep: true, state: None });
+                        reply(conn, v, json!({"type": "opened", "frame": id, "instance": inst.id, "width": (f64::from(w) * dpr).round() as u32, "height": (f64::from(h) * dpr).round() as u32, "cssWidth": w, "cssHeight": h, "dpr": dpr}));
+                        inner.hub.subscribe(conn, id);
+                    }
+                    Err(e) => fail(conn, v, &e),
+                };
+            }
             match inner.host.engine.open(FrameSpec { url: url.to_string(), width: w, height: h, scale: dpr, mobile: v["mobile"].as_bool().unwrap_or(false) }) {
                 Ok(id) => {
                     let keep = v["keep"].as_bool().unwrap_or(false);
@@ -707,7 +726,9 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
         "closeFrame" => {
             if let Some(f) = frame_of(v) {
                 mine.retain(|x| *x != f);
-                close_one(inner, f);
+                if !super::instances::close_instance_frame(inner, f) {
+                    close_one(inner, f);
+                }
                 reply(conn, v, json!({"type": "closed", "frame": f}));
             }
         }
@@ -843,7 +864,7 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
         }
         "subscribe" => {
             let Some(f) = frame_of(v) else { return };
-            if inner.live.lock().unwrap_or_else(|e| e.into_inner()).contains(&f) {
+            if inner.live.lock().unwrap_or_else(|e| e.into_inner()).contains(&f) || inner.instances.of_frame(f).is_some() {
                 inner.hub.subscribe(conn, f);
                 reply(conn, v, json!({"type": "subscribed", "frame": f}));
             } else {
@@ -906,11 +927,15 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
         }
         "undo" | "redo" => {
             let tag = v["id"].as_u64().unwrap_or(0) as u32;
-            let frames = inner.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let inst = match instance_of(inner, v) {
+                Ok(i) => i,
+                Err(e) => return fail(conn, v, &e),
+            };
+            let frames = frames_of(inner, inst.as_deref());
             mark_next(conn, &frames, tag);
             *inner.last_edit.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             let r = {
-                let mut s = inner.session.lock().unwrap_or_else(|e| e.into_inner());
+                let mut s = session_of(inner, inst.as_deref()).lock().unwrap_or_else(|e| e.into_inner());
                 if kind == "undo" { s.undo(&inner.host) } else { s.redo(&inner.host) }
             };
             match r {
@@ -918,11 +943,16 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
                     let (can_undo, can_redo, pending) = session_state(inner);
                     let done = json!({"type": if kind == "undo" { "undone" } else { "redone" }, "id": tag, "frames": rep.frames.iter().map(|(f, ok, miss)| json!([f, ok, miss])).collect::<Vec<_>>()});
                     reply(conn, v, done);
+                    if let Some(i) = &inst {
+                        super::instances::announce(inner, i);
+                        return;
+                    }
                     inner.hub.broadcast(&json!({"type": "editApplied", "kind": kind, "by": conn_id, "id": tag, "canUndo": can_undo, "canRedo": can_redo, "pending": pending, "selection": selection_json(inner)}).to_string());
                 }
                 Err(e) => fail(conn, v, &e),
             }
         }
+        "commitEdits" if v["instance"].is_string() => commit_instance(inner, conn, v),
         "commitEdits" => {
             let Some(root) = inner.project.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.root.clone()) else {
                 return reply(conn, v, json!({"type": "committed", "written": [], "refusals": [], "error": "Open a project first, so Space knows where its source files are."}));
@@ -983,12 +1013,16 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
                     }
                 }
             }
-            let frames = inner.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let inst = match instance_of(inner, v) {
+                Ok(i) => i,
+                Err(e) => return fail(conn, v, &e),
+            };
+            let frames = frames_of(inner, inst.as_deref());
             mark_next(conn, &frames, tag);
             let t = Instant::now();
             *inner.last_edit.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             let r = {
-                let mut s = inner.session.lock().unwrap_or_else(|e| e.into_inner());
+                let mut s = session_of(inner, inst.as_deref()).lock().unwrap_or_else(|e| e.into_inner());
                 // An edit made while Before shows lands on the overrides: they come back on first.
                 if s.view() == crate::edit::View::Before {
                     let _ = s.set_view(&inner.host, crate::edit::View::After);
@@ -999,6 +1033,14 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
             let ms = t.elapsed().as_secs_f64() * 1000.0;
             match r {
                 Ok(rep) => {
+                    if let Some(i) = &inst {
+                        let s = i.session.lock().unwrap_or_else(|e| e.into_inner());
+                        let (can_undo, can_redo, pending) = (s.can_undo(), s.can_redo(), s.pending().len());
+                        drop(s);
+                        reply(conn, v, json!({"type": "editDone", "id": tag, "ms": ms, "instance": i.id, "canUndo": can_undo, "canRedo": can_redo, "pending": pending, "frames": rep.frames.iter().map(|(f, ok, miss)| json!([f, ok, miss])).collect::<Vec<_>>(), "skipped": rep.skipped.iter().map(|(f, e)| json!([f, e])).collect::<Vec<_>>()}));
+                        super::instances::announce(inner, i);
+                        return;
+                    }
                     let (can_undo, can_redo, pending) = session_state(inner);
                     reply(conn, v, json!({"type": "editDone", "id": tag, "ms": ms, "canUndo": can_undo, "canRedo": can_redo, "pending": pending, "frames": rep.frames.iter().map(|(f, ok, miss)| json!([f, ok, miss])).collect::<Vec<_>>(), "skipped": rep.skipped.iter().map(|(f, e)| json!([f, e])).collect::<Vec<_>>()}));
                     // Everyone else's panels follow; the sender has its own reply.
@@ -1017,9 +1059,13 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
                 _ => return fail(conn, v, "view: before, after or split"),
             };
             let tag = v["id"].as_u64().unwrap_or(0) as u32;
-            let frames = inner.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let inst = match instance_of(inner, v) {
+                Ok(i) => i,
+                Err(e) => return fail(conn, v, &e),
+            };
+            let frames = frames_of(inner, inst.as_deref());
             mark_next(conn, &frames, tag);
-            let r = inner.session.lock().unwrap_or_else(|e| e.into_inner()).set_view(&inner.host, view);
+            let r = session_of(inner, inst.as_deref()).lock().unwrap_or_else(|e| e.into_inner()).set_view(&inner.host, view);
             match r {
                 Ok(rep) => {
                     let name = v["view"].as_str().unwrap_or("after");
@@ -1054,6 +1100,55 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
                 Err(e) => fail(conn, v, &e),
             }
         }
+        "git.info" | "instances.list" => reply(conn, v, json!({"type": "gitInfo", "git": super::instances::git_info(inner)})),
+        "instance.start" => {
+            // Only the base branch for now; a variant starts with variant.create / variant.open.
+            let idle = v["idleSeconds"].as_u64().map(Duration::from_secs);
+            match super::instances::start_base(inner, idle) {
+                Ok(i) => reply(conn, v, json!({"type": "instance", "instance": i.json()})),
+                Err(e) => fail(conn, v, &e),
+            }
+        }
+        "instance.get" => match v["instance"].as_str().and_then(|id| inner.instances.get(id)) {
+            Some(i) => reply(conn, v, json!({"type": "instance", "instance": i.json()})),
+            None => reply(conn, v, json!({"type": "instance", "instance": null})),
+        },
+        "instance.stop" => {
+            let Some(id) = v["instance"].as_str() else { return fail(conn, v, "instance required") };
+            let (inner2, conn2, v2, id) = (inner.clone(), conn.clone(), v.clone(), id.to_string());
+            std::thread::spawn(move || {
+                let was = super::instances::stop(&inner2, &id).is_some();
+                reply(&conn2, &v2, json!({"type": "instanceStopped", "instance": id, "was": was}));
+            });
+        }
+        "variant.create" | "variant.open" | "variant.keep" | "variant.park" | "variant.discard" => {
+            let (inner2, conn2, v2, kind) = (inner.clone(), conn.clone(), v.clone(), kind.to_string());
+            let had = session_state(inner).2;
+            std::thread::spawn(move || {
+                let i = &inner2;
+                let r: Result<Value, String> = match kind.as_str() {
+                    "variant.create" => super::instances::create_variant(i, v2["name"].as_str().unwrap_or("Variant")).map(|x| json!({"type": "variant", "instance": x.json(), "moved": had})),
+                    "variant.open" => super::instances::open_variant(i, v2["branch"].as_str().unwrap_or("")).map(|x| json!({"type": "variant", "instance": x.json()})),
+                    "variant.keep" => super::instances::keep(i, v2["branch"].as_str().unwrap_or("")).map(|files| json!({"type": "variantKept", "branch": v2["branch"], "files": files})),
+                    "variant.park" => {
+                        super::instances::park(i, v2["branch"].as_str().unwrap_or(""));
+                        Ok(json!({"type": "variantParked", "branch": v2["branch"]}))
+                    }
+                    _ => super::instances::discard(i, v2["branch"].as_str().unwrap_or("")).map(|()| json!({"type": "variantDiscarded", "branch": v2["branch"]})),
+                };
+                match r {
+                    Ok(body) => {
+                        if kind == "variant.create" && had > 0 {
+                            let (can_undo, can_redo, pending) = session_state(i);
+                            i.hub.broadcast(&json!({"type": "editApplied", "kind": "moved", "by": conn_id, "canUndo": can_undo, "canRedo": can_redo, "pending": pending, "selection": selection_json(i)}).to_string());
+                        }
+                        reply(&conn2, &v2, body);
+                        i.hub.broadcast(&json!({"type": "variantsChanged", "git": super::instances::git_info(i)}).to_string());
+                    }
+                    Err(e) => fail(&conn2, &v2, &e),
+                }
+            });
+        }
         "ack" => {
             if let (Some(f), Some(seq)) = (frame_of(v), v["seq"].as_u64()) {
                 conn.ack(f, seq as u32);
@@ -1070,6 +1165,70 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
         k if k.starts_with("states.") => super::states::handle(inner, conn, v),
         other => fail(conn, v, &format!("unknown message type {other:?}")),
     }
+}
+
+/// The instance a message names with `instance` (`None`: the user's own app).
+fn instance_of(inner: &Inner, v: &Value) -> Result<Option<Arc<super::instances::Instance>>, String> {
+    match v["instance"].as_str() {
+        None => Ok(None),
+        Some(id) => inner.instances.get(id).map(Some).ok_or_else(|| format!("There is no instance {id}.")),
+    }
+}
+
+fn frames_of(inner: &Inner, inst: Option<&super::instances::Instance>) -> Vec<FrameId> {
+    match inst {
+        Some(i) => i.frames.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        None => inner.live.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+    }
+}
+
+fn session_of<'a>(inner: &'a Inner, inst: Option<&'a super::instances::Instance>) -> &'a Mutex<EditSession> {
+    match inst {
+        Some(i) => &i.session,
+        None => &inner.session,
+    }
+}
+
+/// Save in a variant's frames: write into its worktree, then commit what was written on the variant branch.
+fn commit_instance(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value) {
+    let inst = match instance_of(inner, v) {
+        Ok(Some(i)) => i,
+        Ok(None) | Err(_) => return fail(conn, v, "There is no such instance."),
+    };
+    if inst.kind != "variant" {
+        return fail(conn, v, "Only a variant's edits can be saved; the base branch is read-only.");
+    }
+    if inst.committing.swap(true, Ordering::SeqCst) {
+        return fail(conn, v, "A save is already running.");
+    }
+    let (inner2, conn2, v2) = (inner.clone(), conn.clone(), v.clone());
+    let timeout = Duration::from_millis(v["timeoutMs"].as_u64().unwrap_or(8000));
+    let _ = std::thread::Builder::new().name("space-daemon-commit-variant".into()).spawn(move || {
+        let out = crate::writeback::roundtrip::apply(&inst.session, &inner2.host, &inst.dir, &crate::writeback::Options::default(), timeout);
+        inst.committing.store(false, Ordering::SeqCst);
+        let rel = |p: &std::path::Path| p.strip_prefix(&inst.dir).unwrap_or(p).to_string_lossy().into_owned();
+        let written: Vec<String> = out.written.iter().map(|p| rel(p)).collect();
+        let refusals: Vec<Value> = out.plan.refusals.iter().map(|r| json!({"change": r.change, "kind": r.kind, "reason": r.reason, "at": r.at})).collect();
+        let mut summary = if let Some(e) = &out.error {
+            format!("Nothing was saved: {e}")
+        } else if written.is_empty() {
+            out.plan.refusals.first().map(|r| format!("Nothing was saved. {}", r.reason)).unwrap_or_else(|| "There is nothing to save.".into())
+        } else {
+            format!("Saved to {} on {}.", written.join(", "), inst.branch)
+        };
+        let commit = match super::instances::commit_saved(&inst, &out.written, &format!("Edit {}", written.join(", "))) {
+            Ok(c) => c,
+            Err(e) => {
+                summary = format!("{summary} The commit on {} failed: {e}", inst.branch);
+                None
+            }
+        };
+        let s = inst.session.lock().unwrap_or_else(|e| e.into_inner());
+        let (can_undo, can_redo, pending) = (s.can_undo(), s.can_redo(), s.pending().len());
+        drop(s);
+        reply(&conn2, &v2, json!({"type": "committed", "instance": inst.id, "written": written, "refusals": refusals, "commit": commit, "error": out.error, "summary": summary, "canUndo": can_undo, "canRedo": can_redo, "pending": pending}));
+        super::instances::announce(&inner2, &inst);
+    });
 }
 
 fn node_of(v: &Value) -> Vec<u32> {
@@ -1132,6 +1291,9 @@ fn open_project(inner: &Arc<Inner>, root: PathBuf, given: Option<String>, conn_i
             inner.dev.state.lock().unwrap_or_else(|e| e.into_inner()).clone_from(&super::dev::DevState { status: "ready", url: dev_url, how: Some("manual"), ..Default::default() });
         }
         return Opened { changed: false, discarded: 0 };
+    }
+    if current.as_ref().is_some_and(|c| c.root != root) {
+        super::instances::stop_all(inner);
     }
     *inner.project.lock().unwrap_or_else(|e| e.into_inner()) = Some(Project { root: root.clone(), dev_url: dev_url.clone() });
     super::states::project_changed(inner);
