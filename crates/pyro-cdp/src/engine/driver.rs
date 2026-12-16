@@ -1343,8 +1343,9 @@ enum Input {
     Drag { kind: input::DragKind, x: f64, y: f64 },
 }
 
-/// A `drag`'s geometry and, once a move started a native drag, its data.
+/// A `drag`'s target, geometry and, once a move started a native drag, its data.
 struct DragSeq {
+    to: NodeId,
     x0: f64,
     y0: f64,
     x1: f64,
@@ -1608,7 +1609,36 @@ impl Sequence {
                         .into_iter()
                         .collect();
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        if kind == MouseKind::Pressed {
+                            if let Some(drag) = &mut self.drag {
+                                drag.x0 = self.m.x;
+                                drag.y0 = self.m.y;
+                                super::dom::reveal(&page, drag.to);
+                                if let Some(target) = visible_box(&page, drag.to) {
+                                    let shown = clipped_box(&page, drag.to, target).unwrap_or(target);
+                                    drag.x1 = shown.x + shown.width / 2.0;
+                                    drag.y1 = shown.y + shown.height / 2.0;
+                                }
+                                let (x0, y0, x1, y1) = (drag.x0, drag.y0, drag.x1, drag.y1);
+                                let mouse = |kind, button, buttons, count, x, y| Input::Mouse {
+                                    kind,
+                                    button,
+                                    buttons,
+                                    count,
+                                    at: At::Point(x, y),
+                                };
+                                // A first small move past the drag threshold, then the target. A move
+                                // that starts a native drag replaces the rest (`Sequence::advance`).
+                                self.events.extend([
+                                    mouse(MouseKind::Moved, MouseButton::None, 1, 0, x0 + 12.0, y0 + 12.0),
+                                    mouse(MouseKind::Moved, MouseButton::None, 1, 0, (x0 + x1) / 2.0, (y0 + y1) / 2.0),
+                                    mouse(MouseKind::Moved, MouseButton::None, 1, 0, x1, y1),
+                                    mouse(MouseKind::Released, MouseButton::Left, 0, 1, x1, y1),
+                                ]);
+                            }
+                        }
+                    }
                     // The release that ends a native drag is best effort.
                     Err(_) if kind == MouseKind::Released && self.native_drag() => {}
                     Err(e) => return Err(e),
@@ -6790,6 +6820,40 @@ fn pointer_events(what: Pointer, button: MouseButton) -> Vec<(MouseKind, MouseBu
     events
 }
 
+fn pointer_stability(
+    page: &Rc<PageDom>,
+    id: NodeId,
+    opts: PointerOpts,
+    page_quiet: bool,
+    quiet_handles: &Option<(Weak<PageDom>, u32)>,
+) -> PointerStability {
+    let provably_stationary = if opts.force {
+        false
+    } else if page_quiet
+        && page.moving_animation_frame_interval().is_none()
+        && !pyro_webapi::smooth_scroll::running(page)
+        && !page.owed_resize_observer_work()
+    {
+        match window_handles_issued(page) {
+            // Initial handle counters (next_handle=1, next_frame_handle=1):
+            // script has never scheduled a timer or requestAnimationFrame.
+            Some(2) => true,
+            Some(h) => quiet_handles
+                .as_ref()
+                .is_some_and(|(w, qh)| *qh == h && w.upgrade().is_some_and(|p| Rc::ptr_eq(&p, page))),
+            None => false,
+        }
+    } else {
+        false
+    };
+    if provably_stationary {
+        if let Some(rect) = visible_box(page, id) {
+            return PointerStability::already_stable(rect);
+        }
+    }
+    PointerStability::before_move()
+}
+
 fn pointer(
     page: &Rc<PageDom>,
     id: NodeId,
@@ -6826,43 +6890,9 @@ fn pointer(
     let mut sequence = Sequence::new(page, id, opts, m, events);
     sequence.cached_target = CachedTarget::capture(page, (x, y));
     if matches!(what, Pointer::Click | Pointer::DblClick | Pointer::Hover) {
-        let provably_stationary = if opts.force {
-            false
-        } else if page_quiet
-            && page.moving_animation_frame_interval().is_none()
-            && !pyro_webapi::smooth_scroll::running(page)
-            && !page.owed_resize_observer_work()
-        {
-            match window_handles_issued(page) {
-                // Initial handle counters (next_handle=1, next_frame_handle=1):
-                // script has never scheduled a timer or requestAnimationFrame.
-                Some(2) => true,
-                Some(h) => quiet_handles
-                    .as_ref()
-                    .is_some_and(|(w, qh)| *qh == h && w.upgrade().is_some_and(|p| Rc::ptr_eq(&p, page))),
-                None => false,
-            }
-        } else {
-            false
-        };
-        if provably_stationary {
-            if let Some(rect) = visible_box(page, id) {
-                sequence.stability = Some(PointerStability::already_stable(rect));
-            } else {
-                sequence.stability = Some(PointerStability::before_move());
-            }
-        } else {
-            sequence.stability = Some(PointerStability::before_move());
-        }
+        sequence.stability = Some(pointer_stability(page, id, opts, page_quiet, quiet_handles));
     }
     start_with(sequence, page_quiet, quiet_handles)
-}
-
-/// Dispatches a sequence's first event now; the rest follow one per
-/// event-loop turn.
-fn start(seq: Sequence) -> Attempt {
-    let mut ignored = None;
-    start_with(seq, false, &mut ignored)
 }
 
 fn start_with(mut seq: Sequence, page_quiet: bool, quiet_handles: &mut Option<(Weak<PageDom>, u32)>) -> Attempt {
@@ -6997,29 +7027,31 @@ fn drop_files(page: &Rc<PageDom>, id: NodeId, files: &[UploadFile]) -> Attempt {
 /// gets HTML drag and drop: dragstart on the move, then dragenter/dragover
 /// and drop on the target. Anything else gets pointer events with the
 /// button held, as pointer-based drag libraries expect.
-fn drag(page: &Rc<PageDom>, from: NodeId, to: NodeId) -> Attempt {
+fn drag(
+    page: &Rc<PageDom>,
+    from: NodeId,
+    to: NodeId,
+    page_quiet: bool,
+    quiet_handles: &mut Option<(Weak<PageDom>, u32)>,
+) -> Attempt {
     let (x0, y0) = match pointer_target(page, from, PointerOpts::default()) {
         Ok(p) => p,
         Err(retry) => return retry,
     };
-    super::dom::reveal(page, to);
     let Some(target) = visible_box(page, to) else { return Attempt::Retry("drop target is not visible".into()) };
     let (x1, y1) = (target.x + target.width / 2.0, target.y + target.height / 2.0);
     let m = MouseInput { x: x0, y: y0, ..MouseInput::default() };
-    let mouse = |kind, button, buttons, count, x, y| Input::Mouse { kind, button, buttons, count, at: At::Point(x, y) };
-    // A first small move past the drag threshold, then the target. A move
-    // that starts a native drag replaces the rest (`Sequence::advance`).
+    // Resolve `Moved` and `Pressed` against `from` after stability checks, then
+    // reveal `to` once `Pressed` has landed (`Sequence::advance`).
     let events = [
-        mouse(MouseKind::Moved, MouseButton::None, 0, 0, x0, y0),
-        mouse(MouseKind::Pressed, MouseButton::Left, 1, 1, x0, y0),
-        mouse(MouseKind::Moved, MouseButton::None, 1, 0, x0 + 12.0, y0 + 12.0),
-        mouse(MouseKind::Moved, MouseButton::None, 1, 0, (x0 + x1) / 2.0, (y0 + y1) / 2.0),
-        mouse(MouseKind::Moved, MouseButton::None, 1, 0, x1, y1),
-        mouse(MouseKind::Released, MouseButton::Left, 0, 1, x1, y1),
+        Input::Mouse { kind: MouseKind::Moved, button: MouseButton::None, buttons: 0, count: 0, at: At::Element },
+        Input::Mouse { kind: MouseKind::Pressed, button: MouseButton::Left, buttons: 1, count: 1, at: At::Element },
     ];
     let mut seq = Sequence::new(page, from, PointerOpts::default(), m, events);
-    seq.drag = Some(DragSeq { x0, y0, x1, y1, native: None });
-    start(seq)
+    seq.cached_target = CachedTarget::capture(page, (x0, y0));
+    seq.stability = Some(pointer_stability(page, from, PointerOpts::default(), page_quiet, quiet_handles));
+    seq.drag = Some(DragSeq { to, x0, y0, x1, y1, native: None });
+    start_with(seq, page_quiet, quiet_handles)
 }
 
 fn expect(
@@ -8396,16 +8428,6 @@ impl EngineHost {
                 let result = match action {
                     Action::Upload => upload(page, el, files),
                     Action::DropFiles => drop_files(page, el, files),
-                    Action::Drag => {
-                        let to = to.as_ref().ok_or_else(|| CdpError::invalid_params("drag needs `to`"))?;
-                        let Some(target) = to.resolve_single(page, &self.waiters.selectors)? else {
-                            return Ok(Attempt::Retry(format!("{} matched no drop target", to.describe())));
-                        };
-                        if visible_box(page, el).is_none() {
-                            return Ok(Attempt::Retry("element is not visible".into()));
-                        }
-                        drag(page, el, target)
-                    }
                     _ => {
                         let page_quiet = self.thread.browser.page_work(pid).is_none_or(|w| {
                             w.tasks == 0
@@ -8414,7 +8436,18 @@ impl EngineHost {
                                 && w.scrolls == 0
                                 && w.navigations == 0
                         }) && self.thread.browser.page_timeouts_due(pid, TURN) == 0;
-                        act(page, el, *action, value, *pointer, page_quiet, &mut self.waiters.quiet_handles)
+                        if *action == Action::Drag {
+                            let to = to.as_ref().ok_or_else(|| CdpError::invalid_params("drag needs `to`"))?;
+                            let Some(target) = to.resolve_single(page, &self.waiters.selectors)? else {
+                                return Ok(Attempt::Retry(format!("{} matched no drop target", to.describe())));
+                            };
+                            if visible_box(page, el).is_none() {
+                                return Ok(Attempt::Retry("element is not visible".into()));
+                            }
+                            drag(page, el, target, page_quiet, &mut self.waiters.quiet_handles)
+                        } else {
+                            act(page, el, *action, value, *pointer, page_quiet, &mut self.waiters.quiet_handles)
+                        }
                     }
                 };
                 if matches!(result, Attempt::Done(_) | Attempt::Continue(_)) {
