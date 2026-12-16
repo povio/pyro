@@ -345,6 +345,7 @@ export class Pyro {
     } else if (
       env.PYRO_BYTECODE_CACHE === undefined &&
       process.platform !== 'win32' &&
+      !(process.platform === 'darwin' && process.arch === 'x64') &&
       !opts.args?.some((a) => a === '--bytecode-cache' || a.startsWith('--bytecode-cache='))
     ) {
       const cacheDir = defaultBytecodeCacheDir();
