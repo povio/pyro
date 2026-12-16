@@ -19,6 +19,7 @@ typedef struct PyroVpxEncoder {
     int rc_mode; /* 0 = VBR, 1 = CBR, 2 = Q */
     unsigned int temporal_layers;
     uint64_t frame_index;
+    int last_quantizer;
     uint8_t *out_buf;
     size_t out_cap;
 } PyroVpxEncoder;
@@ -52,6 +53,7 @@ PyroVpxEncoder *pyro_vpx_enc_open(
     enc->chroma_444 = chroma_444;
     enc->rc_mode = (int)rc_mode;
     enc->temporal_layers = temporal_layers;
+    enc->last_quantizer = -1;
 
     if (bitrate_kbps < 1) bitrate_kbps = 1;
     if (bitrate_kbps > 1000000) bitrate_kbps = 1000000;
@@ -140,8 +142,8 @@ PyroVpxEncoder *pyro_vpx_enc_open(
         return NULL;
     }
 
-    /* Fast real-time encoding speed; VP9 uses 4 for clean 4:2:0 quality in WPT dot checks. */
-    vpx_codec_control(&enc->ctx, VP8E_SET_CPUUSED, is_vp9 ? 4 : 6);
+    /* Fast real-time encoding speed; VP9 uses 8 (non-RD pick mode + fast diamond MV + partition reuse), VP8 uses 6. */
+    vpx_codec_control(&enc->ctx, VP8E_SET_CPUUSED, is_vp9 ? 8 : 6);
     if (is_vp9) {
         vpx_codec_control(&enc->ctx, VP9E_SET_COLOR_SPACE, VPX_CS_BT_709);
         vpx_codec_control(&enc->ctx, VP9E_SET_COLOR_RANGE, VPX_CR_STUDIO_RANGE);
@@ -204,10 +206,13 @@ int pyro_vpx_enc_encode(
     if (enc->rc_mode == 2 && quantizer >= 0) {
         unsigned int q = (unsigned int)((quantizer * 63 + 127) / 255);
         if (q > 63) q = 63;
-        enc->cfg.rc_min_quantizer = q;
-        enc->cfg.rc_max_quantizer = q;
-        vpx_codec_enc_config_set(&enc->ctx, &enc->cfg);
-        vpx_codec_control(&enc->ctx, VP8E_SET_CQ_LEVEL, q);
+        if ((int)q != enc->last_quantizer) {
+            enc->cfg.rc_min_quantizer = q;
+            enc->cfg.rc_max_quantizer = q;
+            vpx_codec_enc_config_set(&enc->ctx, &enc->cfg);
+            vpx_codec_control(&enc->ctx, VP8E_SET_CQ_LEVEL, q);
+            enc->last_quantizer = (int)q;
+        }
     }
 
     vpx_enc_frame_flags_t flags = 0;
@@ -263,13 +268,20 @@ int pyro_vpx_enc_encode(
         return -2;
     }
 
+    const uint8_t *first_buf = NULL;
     size_t total = 0;
+    int multi_pkt = 0;
     int is_key = 0;
     vpx_codec_iter_t iter = NULL;
     const vpx_codec_cx_pkt_t *pkt;
     while ((pkt = vpx_codec_get_cx_data(&enc->ctx, &iter)) != NULL) {
         if (pkt->kind != VPX_CODEC_CX_FRAME_PKT) continue;
         if (pkt->data.frame.flags & VPX_FRAME_IS_KEY) is_key = 1;
+        if (!multi_pkt && total == 0) {
+            first_buf = (const uint8_t *)pkt->data.frame.buf;
+            total = pkt->data.frame.sz;
+            continue;
+        }
         size_t need = total + pkt->data.frame.sz;
         if (need > enc->out_cap) {
             size_t cap = enc->out_cap ? enc->out_cap * 2 : 4096;
@@ -279,13 +291,17 @@ int pyro_vpx_enc_encode(
             enc->out_buf = next;
             enc->out_cap = cap;
         }
+        if (!multi_pkt) {
+            memcpy(enc->out_buf, first_buf, total);
+            multi_pkt = 1;
+        }
         memcpy(enc->out_buf + total, pkt->data.frame.buf, pkt->data.frame.sz);
         total += pkt->data.frame.sz;
     }
     if (total == 0) return -4;
 
     enc->frame_index++;
-    *out_data = enc->out_buf;
+    *out_data = multi_pkt ? enc->out_buf : first_buf;
     *out_len = total;
     *out_is_key = is_key;
     *out_temporal_layer = (uint8_t)tl;
