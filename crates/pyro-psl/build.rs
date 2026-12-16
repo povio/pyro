@@ -17,45 +17,44 @@ const TABLE_MASK: usize = TABLE_SIZE - 1;
 const ROOT_PARENT: u16 = u16::MAX - 1;
 
 #[inline]
-fn hash_edge_64(parent: u16, b: &[u8]) -> u64 {
+fn hash_inline_64(parent: u16, len: usize, inline: u64) -> u64 {
+    let mut h = (parent as u64).wrapping_mul(0x517c_c1b7_2722_0a95) ^ (len as u64);
+    h = (h.rotate_left(5) ^ inline).wrapping_mul(0x517c_c1b7_2722_0a95);
+    h = (h ^ (h >> 32)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^ (h >> 31)
+}
+
+#[inline]
+fn hash_long_64(parent: u16, b: &[u8]) -> u64 {
     let len = b.len();
     let mut h = (parent as u64).wrapping_mul(0x517c_c1b7_2722_0a95) ^ (len as u64);
-    if len >= 8 {
-        let mut i = 0;
-        while i + 8 <= len {
-            let w = u64::from_le_bytes([
-                b[i],
-                b[i + 1],
-                b[i + 2],
-                b[i + 3],
-                b[i + 4],
-                b[i + 5],
-                b[i + 6],
-                b[i + 7],
-            ]);
-            h = (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
-            i += 8;
-        }
-        if i < len {
-            let tail = u64::from_le_bytes([
-                b[len - 8],
-                b[len - 7],
-                b[len - 6],
-                b[len - 5],
-                b[len - 4],
-                b[len - 3],
-                b[len - 2],
-                b[len - 1],
-            ]);
-            h = (h.rotate_left(5) ^ tail).wrapping_mul(0x517c_c1b7_2722_0a95);
-        }
-    } else if len >= 4 {
-        let lo = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64;
-        let hi = u32::from_le_bytes([b[len - 4], b[len - 3], b[len - 2], b[len - 1]]) as u64;
-        h = (h ^ lo ^ (hi << 32)).wrapping_mul(0x517c_c1b7_2722_0a95);
-    } else if len > 0 {
-        let w = (b[0] as u64) | ((b[len >> 1] as u64) << 8) | ((b[len - 1] as u64) << 16);
-        h = (h ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+    let mut i = 0;
+    while i + 8 <= len {
+        let w = u64::from_le_bytes([
+            b[i],
+            b[i + 1],
+            b[i + 2],
+            b[i + 3],
+            b[i + 4],
+            b[i + 5],
+            b[i + 6],
+            b[i + 7],
+        ]);
+        h = (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+        i += 8;
+    }
+    if i < len {
+        let tail = u64::from_le_bytes([
+            b[len - 8],
+            b[len - 7],
+            b[len - 6],
+            b[len - 5],
+            b[len - 4],
+            b[len - 3],
+            b[len - 2],
+            b[len - 1],
+        ]);
+        h = (h.rotate_left(5) ^ tail).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
     h = (h ^ (h >> 32)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     h ^ (h >> 31)
@@ -154,8 +153,9 @@ fn main() {
                 | ((has_children as u32) << 3);
             let label_and_flags = label_off | ((label_len as u32) << 20) | (flags << 26);
 
+            let inline = pack_inline_label(label);
             let entry = Entry {
-                inline_label: pack_inline_label(label),
+                inline_label: inline,
                 label_and_flags,
                 parent: parent_id,
                 id,
@@ -169,7 +169,11 @@ fn main() {
                 }
             }
 
-            let h = hash_edge_64(parent_id, label);
+            let h = if label.len() <= 8 {
+                hash_inline_64(parent_id, label.len(), inline)
+            } else {
+                hash_long_64(parent_id, label)
+            };
             let s1 = (h as usize) & TABLE_MASK;
             let s2 = ((h >> 16) as usize) & TABLE_MASK;
 
