@@ -1132,7 +1132,7 @@ impl Sheet {
     /// Marks the rules not used yet that match an element of `document` now.
     fn sample(&mut self, dom: &pyro_dom::Dom, document: pyro_dom::NodeId, media: impl Fn(&str) -> bool) {
         let mut media_cache: HashMap<&str, bool> = HashMap::new();
-        for (rule, used) in self.rules.iter().zip(self.used.iter_mut()) {
+        for (rule, used) in self.rules.iter_mut().zip(self.used.iter_mut()) {
             if *used {
                 continue;
             }
@@ -1140,24 +1140,25 @@ impl Sheet {
             if !applies {
                 continue;
             }
-            *used = rule.selectors.iter().any(|selector| {
-                pyro_dom::select::parse_query(selector)
-                    .ok()
-                    .and_then(|q| dom.query_first(document, &q).ok().flatten())
-                    .is_some()
+            let queries = rule.queries.get_or_insert_with(|| {
+                rule.selectors
+                    .iter()
+                    .filter_map(|selector| pyro_dom::select::parse_query(selector).ok())
+                    .collect()
             });
+            *used = queries.iter().any(|q| dom.query_first(document, q).ok().flatten().is_some());
         }
     }
 }
 
 /// A style rule: its byte range in the sheet (selector to closing brace),
-/// its selectors made matchable (pseudo-elements dropped) and the `@media`
-/// queries around it.
-#[derive(Debug, Clone, PartialEq)]
+/// its selectors made matchable (pseudo-elements dropped), lazily-parsed
+/// queries for repeated sampling, and the `@media` queries around it.
 struct Rule {
     start: usize,
     end: usize,
     selectors: Vec<String>,
+    queries: Option<Vec<pyro_dom::select::Query>>,
     media: Vec<String>,
 }
 
@@ -1215,6 +1216,7 @@ fn parse_block(b: &[u8], mut i: usize, end: usize, media: &mut Vec<String>, rule
                 start,
                 end: (close + 1).min(end),
                 selectors: split_selectors(prelude).into_iter().map(matchable).collect(),
+                queries: None,
                 media: media.clone(),
             });
         }
