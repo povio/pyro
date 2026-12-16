@@ -83,6 +83,8 @@ pub(super) struct Inner {
     /// where the element is written (the component, the loop body) instead of refusing a shared element.
     pub(super) all_scope: Mutex<std::collections::HashSet<String>>,
     selection: Mutex<Option<Vec<u32>>>,
+    /// The frame the selection was made in: its group (the live frames, or one instance's frames) gets the rects.
+    selection_frame: Mutex<Option<FrameId>>,
     pairing: Mutex<Pairing>,
     /// When the last edit, undo or redo ran: a change of a page's generation soon after is ours.
     last_edit: Mutex<Instant>,
@@ -195,6 +197,7 @@ impl Daemon {
             visited: Mutex::new(Vec::new()),
             all_scope: Mutex::new(std::collections::HashSet::new()),
             selection: Mutex::new(None),
+            selection_frame: Mutex::new(None),
             pairing: Mutex::new(Pairing { code: random_code(), fails: 0, locked_until: None, gate: PromptGate::default(), tokens: HashMap::new() }),
             last_edit: Mutex::new(Instant::now() - Duration::from_secs(60)),
             committing: AtomicBool::new(false),
@@ -831,6 +834,7 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
                 Some(node_of(v))
             };
             *inner.selection.lock().unwrap_or_else(|e| e.into_inner()) = path.clone();
+            *inner.selection_frame.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
             let body = selection_json(inner);
             let mut ev = json!({"type": "selectionChanged", "by": conn_id, "frame": f});
             if let (Some(o), Some(sel)) = (ev.as_object_mut(), body.as_object()) {
@@ -940,8 +944,13 @@ fn handle(inner: &Arc<Inner>, conn: &Arc<Conn>, v: &Value, mine: &mut Vec<FrameI
             };
             match r {
                 Ok(rep) => {
-                    let (can_undo, can_redo, pending) = session_state(inner);
-                    let done = json!({"type": if kind == "undo" { "undone" } else { "redone" }, "id": tag, "frames": rep.frames.iter().map(|(f, ok, miss)| json!([f, ok, miss])).collect::<Vec<_>>()});
+                    // The state of the session it ran on (an instance's own, or the user's), in the reply too.
+                    let (can_undo, can_redo, pending) = {
+                        let s = session_of(inner, inst.as_deref()).lock().unwrap_or_else(|e| e.into_inner());
+                        (s.can_undo(), s.can_redo(), s.pending().len())
+                    };
+                    let done = json!({"type": if kind == "undo" { "undone" } else { "redone" }, "id": tag, "frames": rep.frames.iter().map(|(f, ok, miss)| json!([f, ok, miss])).collect::<Vec<_>>(),
+                        "canUndo": can_undo, "canRedo": can_redo, "pending": pending, "instance": inst.as_ref().map(|i| i.id.clone())});
                     reply(conn, v, done);
                     if let Some(i) = &inst {
                         super::instances::announce(inner, i);
@@ -1408,7 +1417,16 @@ pub(super) fn frame_infos(inner: &Inner) -> Vec<Value> {
 /// every frame (CSS px `[x, y, w, h]` of that frame's viewport), and what the inspector says of it.
 pub(super) fn selection_json(inner: &Inner) -> Value {
     let Some(path) = inner.selection.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return json!({"path": null}) };
-    let frames = inner.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    // A selection made in an instance's frame (a variant) is that instance's: its rects are in its frames.
+    let at = *inner.selection_frame.lock().unwrap_or_else(|e| e.into_inner());
+    let inst = at.and_then(|f| inner.instances.of_frame(f));
+    let mut frames = frames_of(inner, inst.as_deref());
+    if let (Some(f), Some(_)) = (at, inst.as_ref()) {
+        // The frame it was made in first, so the target is read where the user clicked.
+        frames.retain(|x| *x != f);
+        frames.insert(0, f);
+    }
+    let instance = inst.as_ref().map(|i| i.id.clone());
     let mut rects = serde_json::Map::new();
     for f in &frames {
         if let Some(r) = inner.host.rect(*f, path.clone()) {
@@ -1422,7 +1440,7 @@ pub(super) fn selection_json(inner: &Inner) -> Value {
     if target.is_none() {
         return json!({"path": null});
     }
-    json!({"path": path, "target": target, "rects": rects})
+    json!({"path": path, "target": target, "rects": rects, "instance": instance})
 }
 
 /// The page in `frame` changed: when it is on another address now (a link, the app's router), the

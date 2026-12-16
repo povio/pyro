@@ -255,7 +255,7 @@ Frames opened with `"keep": true` outlive their connection (the Design page reat
 
 Events, pushed to every authenticated connection:
 
-* `selectionChanged {by, frame, path, target, rects:{<frame>:[x,y,w,h]}}`: `path: null` = cleared. `rects` is the element's box in each frame (CSS px).
+* `selectionChanged {by, frame, path, target, rects:{<frame>:[x,y,w,h]}, instance}`: `path: null` = cleared. `rects` is the element's box in each frame (CSS px) of the group the selection was made in: the live frames, or, when it was made in an instance's frame (a variant), that instance's frames, with `instance` its id (`null` for the live frames). The target is read in the frame it was made in.
   Also sent with `refreshed: true` after the page changed under the selection.
 * `editApplied {kind: edit|undo|redo|commit, by, id, canUndo, canRedo, pending, selection}`: someone's edit; refetch the inspector.
 * `layersChanged {frame}`, `hmrReloaded {frames, source: commit|page, hmr?}`: the page changed without an edit of ours (dev-server HMR or a reload,
