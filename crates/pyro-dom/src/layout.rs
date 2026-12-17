@@ -3026,12 +3026,6 @@ impl Layout {
         let mut escape = self.clip_escape(dom, node);
         let mut cur = dom.parent_element(node).ok().flatten();
         while let Some(a) = cur {
-            if matches!(escape, ClipEscape::None) {
-                if let Some(cached) = result.hit.borrow().clips.get(&a) {
-                    clips.extend(cached.iter().copied());
-                    break;
-                }
-            }
             if self.is_root_container(dom, a) {
                 break;
             }
@@ -3049,6 +3043,10 @@ impl Layout {
                 let axis_clips = ScrollAxes { x: c.overflow_x_clips, y: c.overflow_y_clips };
                 if axis_clips.x || axis_clips.y {
                     clips.push((a, axis_clips));
+                }
+                if let Some(cached) = result.hit.borrow().clips.get(&a) {
+                    clips.extend(cached.iter().copied());
+                    break;
                 }
                 escape = self.clip_escape(dom, a);
             }
@@ -4607,7 +4605,7 @@ impl Layout {
             if g != 0 { g } else { self.syncs.get() }
         };
         let sync_gen = hit_gen(synced);
-        if cacheable {
+        if cacheable && self.hit_index.borrow().index.is_some() {
             if let Some((sg, scg, lx, ly, cached)) = self.last_hit.get() {
                 if sg == sync_gen && scg == self.scroll_generation && lx == x.to_bits() && ly == y.to_bits() {
                     return cached;

@@ -491,7 +491,11 @@ impl Pool {
         // are of no use and go back.
         let reuse = self.slots.iter().position(|s| !s.in_use && !s.ptr.is_null() && s.size >= min && s.size / 4 <= min);
         let index = match reuse {
-            Some(index) => index,
+            Some(index) => {
+                // SAFETY: the slot holds `size >= min` bytes.
+                unsafe { ptr::write_bytes(self.slots[index].ptr, 0, min) };
+                index
+            }
             None => {
                 for index in 0..self.slots.len() {
                     if !self.slots[index].in_use {
