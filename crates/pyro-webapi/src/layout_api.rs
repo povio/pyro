@@ -1951,6 +1951,8 @@ pub struct ComputedData {
     /// Cached `(observation_stamp, can_compute)` for same-document element queries
     /// when `animation_events` is already idle at that stamp.
     resolved_cache: std::cell::Cell<Option<((u64, u64, u32, u32), bool)>>,
+    /// Small per-stamp cache of resolved property values `(stamp, [(prop, value)])`.
+    prop_cache: std::cell::RefCell<Option<((u64, u64, u32, u32), Vec<(String, std::borrow::Cow<'static, str>)>)>>,
 }
 
 impl ComputedData {
@@ -1969,26 +1971,55 @@ impl ComputedData {
         if !home.is_nested_frame() {
             if matches!(self.pseudo, PseudoArg::Element) {
                 let dom = home.dom.borrow();
-                let layout = home.layout();
+                let fast_layout = !dom.has_pending_style_checks()
+                    && home.dirty_style_sheets.borrow().is_empty()
+                    && home.dirty_constructed_sheets.borrow().is_empty();
+                let layout = if fast_layout { home.layout.borrow() } else { home.layout() };
                 let stamp = layout.style().observation_stamp(&dom);
                 if home.animation_events.is_idle_at(&dom, stamp) {
                     if let Some((cached_stamp, can_compute)) = self.resolved_cache.get() {
                         if cached_stamp == stamp {
-                            return if can_compute {
-                                layout.computed_style_value_resolved_cow(&dom, self.el.id, name)
-                            } else {
-                                Cow::Borrowed("")
-                            };
+                            if !can_compute {
+                                return Cow::Borrowed("");
+                            }
+                            {
+                                let pc = self.prop_cache.borrow();
+                                if let Some((pstamp, entries)) = pc.as_ref() {
+                                    if *pstamp == stamp {
+                                        if let Some((_, v)) = entries.iter().find(|(k, _)| k == name) {
+                                            return v.clone();
+                                        }
+                                    }
+                                }
+                            }
+                            let val = layout.computed_style_value_resolved_cow(&dom, self.el.id, name);
+                            let mut pc = self.prop_cache.borrow_mut();
+                            match pc.as_mut() {
+                                Some((pstamp, entries)) if *pstamp == stamp => {
+                                    if entries.len() < 32 {
+                                        entries.push((name.to_owned(), val.clone()));
+                                    }
+                                }
+                                _ => {
+                                    let mut entries = Vec::with_capacity(8);
+                                    entries.push((name.to_owned(), val.clone()));
+                                    *pc = Some((stamp, entries));
+                                }
+                            }
+                            return val;
                         }
                     }
                     if dom.owner_document(self.el.id).ok().flatten() == Some(home.document()) {
                         let can_compute = layout.can_compute_style(&dom, self.el.id);
                         self.resolved_cache.set(Some((stamp, can_compute)));
-                        return if can_compute {
-                            layout.computed_style_value_resolved_cow(&dom, self.el.id, name)
-                        } else {
-                            Cow::Borrowed("")
-                        };
+                        if !can_compute {
+                            return Cow::Borrowed("");
+                        }
+                        let val = layout.computed_style_value_resolved_cow(&dom, self.el.id, name);
+                        let mut entries = Vec::with_capacity(8);
+                        entries.push((name.to_owned(), val.clone()));
+                        *self.prop_cache.borrow_mut() = Some((stamp, entries));
+                        return val;
                     }
                 }
             }
@@ -2289,6 +2320,34 @@ fn computed_custom_names_cached(c: &ComputedData) -> Rc<Vec<String>> {
 }
 
 pub(crate) fn computed_item<'s>(scope: &Scope<'s>, computed: &ComputedData, index: usize) -> Option<Value<'s>> {
+    if computed.pseudo == pyro_dom::stylo::PseudoArg::Invalid {
+        return None;
+    }
+    let home = &computed.el.page;
+    if !home.is_nested_frame() {
+        let dom = home.dom.borrow();
+        if !dom.has_pending_style_checks()
+            && home.dirty_style_sheets.borrow().is_empty()
+            && home.dirty_constructed_sheets.borrow().is_empty()
+        {
+            let layout = home.layout.borrow();
+            let stamp = layout.style().observation_stamp(&dom);
+            if let Some((cached_stamp, has_display, ref custom)) = *computed.list_cache.borrow() {
+                if cached_stamp == stamp {
+                    if !has_display {
+                        return None;
+                    }
+                    let names = listed_longhands();
+                    if let Some(&name) = names.get(index) {
+                        return Some(scope.interned_string((index as u64, 5), name, false));
+                    }
+                    if let Some(custom) = custom {
+                        return custom.get(index - names.len()).map(|name| scope.string(name));
+                    }
+                }
+            }
+        }
+    }
     let names = computed_names(computed);
     if let Some(&name) = names.get(index) {
         return Some(scope.interned_string((index as u64, 5), name, false));
@@ -2352,6 +2411,7 @@ pub fn get_computed_style<'s>(
             pseudo,
             list_cache: std::cell::RefCell::new(None),
             resolved_cache: std::cell::Cell::new(None),
+            prop_cache: std::cell::RefCell::new(None),
         }),
         None,
     )?;
