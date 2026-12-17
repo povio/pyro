@@ -3,7 +3,7 @@
 
 use pyro_browser::{FrameId, FrameInfo, HistoryHandling, InitScript, NavigateOpts, NavigationReason, PageEvent};
 use pyro_js::RealmId;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::runtime::{context_description, context_id};
@@ -67,41 +67,172 @@ fn secure_context_type(url: &str) -> &'static str {
     }
 }
 
-/// `Page.Frame`. `unreachable`: the frame shows the error document of a
-/// navigation to that URL (Chrome's `unreachableUrl`).
-fn frame_description(
-    id: &str,
-    parent: Option<&FrameId>,
-    loader: &str,
-    url: &str,
-    name: &str,
-    origin: &str,
-    unreachable: Option<&str>,
-) -> serde_json::Value {
-    let mut value = json!({
-        "id": id, "loaderId": loader, "url": url, "name": name,
-        "domainAndRegistry": "", "securityOrigin": if origin == "null" { "://" } else { origin },
-        "mimeType": "text/html", "secureContextType": secure_context_type(url),
-        "crossOriginIsolatedContextType": "NotIsolated", "gatedAPIFeatures": [],
-    });
-    if let Some(parent) = parent {
-        value["parentId"] = json!(parent.0);
-    }
-    if let Some(unreachable) = unreachable {
-        value["unreachableUrl"] = json!(unreachable);
-    }
-    value
+/// Typed `Page.Frame` payload (serialized directly without intermediate `serde_json::Value`).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FrameDescription<'a> {
+    id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_id: Option<&'a str>,
+    loader_id: &'a str,
+    url: &'a str,
+    name: &'a str,
+    domain_and_registry: &'static str,
+    security_origin: &'a str,
+    mime_type: &'static str,
+    secure_context_type: &'static str,
+    cross_origin_isolated_context_type: &'static str,
+    gated_api_features: &'static [&'static str],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unreachable_url: Option<&'a str>,
 }
 
-fn frame_tree(frame: &FrameInfo, frames: &[FrameInfo]) -> serde_json::Value {
-    let mut value = json!({"frame": frame_description(&frame.id.0, frame.parent.as_ref(), &frame.loader_id.0,
-        &frame.url, &frame.name, &frame.origin, frame.unreachable_url.as_deref())});
-    let children: Vec<_> =
-        frames.iter().filter(|f| f.parent.as_ref() == Some(&frame.id)).map(|f| frame_tree(f, frames)).collect();
-    if !children.is_empty() {
-        value["childFrames"] = json!(children);
+fn frame_description<'a>(
+    id: &'a str,
+    parent: Option<&'a FrameId>,
+    loader: &'a str,
+    url: &'a str,
+    name: &'a str,
+    origin: &'a str,
+    unreachable: Option<&'a str>,
+) -> FrameDescription<'a> {
+    FrameDescription {
+        id,
+        parent_id: parent.map(|p| p.0.as_str()),
+        loader_id: loader,
+        url,
+        name,
+        domain_and_registry: "",
+        security_origin: if origin == "null" { "://" } else { origin },
+        mime_type: "text/html",
+        secure_context_type: secure_context_type(url),
+        cross_origin_isolated_context_type: "NotIsolated",
+        gated_api_features: &[],
+        unreachable_url: unreachable,
     }
-    value
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FrameTreeNode<'a> {
+    frame: FrameDescription<'a>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    child_frames: Vec<FrameTreeNode<'a>>,
+}
+
+fn frame_tree<'a>(frame: &'a FrameInfo, frames: &'a [FrameInfo]) -> FrameTreeNode<'a> {
+    let desc = frame_description(
+        &frame.id.0,
+        frame.parent.as_ref(),
+        &frame.loader_id.0,
+        &frame.url,
+        &frame.name,
+        &frame.origin,
+        frame.unreachable_url.as_deref(),
+    );
+    let child_frames =
+        frames.iter().filter(|f| f.parent.as_ref() == Some(&frame.id)).map(|f| frame_tree(f, frames)).collect();
+    FrameTreeNode { frame: desc, child_frames }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LifecycleEventParams<'a> {
+    frame_id: &'a str,
+    loader_id: &'a str,
+    name: &'a str,
+    timestamp: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FrameIdParams<'a> {
+    frame_id: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TimestampParams {
+    timestamp: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FrameStartedNavigatingParams<'a> {
+    frame_id: &'a str,
+    url: &'a str,
+    loader_id: &'a str,
+    navigation_type: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FrameScheduledNavParams<'a> {
+    frame_id: &'a str,
+    delay: u32,
+    reason: &'static str,
+    url: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FrameRequestedNavParams<'a> {
+    frame_id: &'a str,
+    reason: &'static str,
+    url: &'a str,
+    disposition: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FrameNavigatedParams<'a> {
+    frame: FrameDescription<'a>,
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NavigatedWithinDocParams<'a> {
+    frame_id: &'a str,
+    url: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FrameAttachedParams<'a> {
+    frame_id: &'a str,
+    parent_frame_id: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FrameDetachedParams<'a> {
+    frame_id: &'a str,
+    reason: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ContextCreatedParams<'a> {
+    context: &'a super::runtime::ContextDescription<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ContextDestroyedParams<'a> {
+    execution_context_id: crate::runtime_protocol::ExecutionContextId,
+    execution_context_unique_id: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NavigateReply<'a> {
+    frame_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    loader_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_text: Option<&'a str>,
 }
 
 impl EngineHost {
@@ -129,9 +260,15 @@ impl EngineHost {
                 let mut tree = frame_tree(root, &frames);
                 if page.initial_popup {
                     // Chrome's uncommitted initial popup document (see Host::set_initial_popup).
-                    tree["frame"]["url"] = json!(":");
+                    tree.frame.url = ":";
                 }
-                Ok(Some(json!({"frameTree": tree})))
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Reply<'a> {
+                    frame_tree: FrameTreeNode<'a>,
+                }
+                self.reply(cmd, &Reply { frame_tree: tree });
+                Ok(None)
             }
             "setLifecycleEventsEnabled" => {
                 #[derive(Deserialize)]
@@ -549,21 +686,36 @@ impl EngineHost {
     fn lifecycle(&self, session_id: &str, name: &str, frame_id: &str, loader_id: &str, timestamp: f64) {
         self.event(
             "Page.lifecycleEvent",
-            &json!({ "frameId": frame_id, "loaderId": loader_id, "name": name, "timestamp": timestamp }),
+            &LifecycleEventParams { frame_id, loader_id, name, timestamp },
             session_id,
         );
     }
 
+    fn lifecycle_to<S: AsRef<str>>(
+        &self,
+        sessions: &[S],
+        name: &str,
+        frame_id: &str,
+        loader_id: &str,
+        timestamp: f64,
+    ) {
+        self.event_to(
+            "Page.lifecycleEvent",
+            &LifecycleEventParams { frame_id, loader_id, name, timestamp },
+            sessions,
+        );
+    }
+
     /// Sends a `Page.navigate`/`Page.reload` response on the session that issued it.
-    fn navigate_response(&mut self, page: PageKey, frame: &FrameId, request_id: u64, result: serde_json::Value) {
+    fn navigate_response<T: Serialize>(&mut self, page: PageKey, frame: &FrameId, request_id: u64, result: &T) {
         let Some(state) = self.pages.get_mut(&page) else { return };
         let Some(pos) = state.pending_navigations.iter().position(|p| p.request == request_id && p.frame == *frame)
         else {
             return;
         };
         let session = state.pending_navigations.swap_remove(pos).session;
-        if self.sessions.contains_key(&session) {
-            self.out.push(msg::result_frame(request_id, &result, Some(&session)));
+        if self.sessions.contains_key(session.as_str()) {
+            self.out.push(msg::result_frame(request_id, result, Some(&session)));
         }
     }
 
@@ -591,7 +743,11 @@ impl EngineHost {
                         if pending.frame == frame_id && Some(pending.request) != cdp_request_id {
                             self.out.push(msg::result_frame(
                                 pending.request,
-                                &json!({"frameId":frame_id.0,"errorText":"Navigation superseded"}),
+                                &NavigateReply {
+                                    frame_id: &frame_id.0,
+                                    loader_id: None,
+                                    error_text: Some("Navigation superseded"),
+                                },
                                 Some(&pending.session),
                             ));
                         } else {
@@ -600,27 +756,37 @@ impl EngineHost {
                     }
                     state.pending_navigations = retained;
                 }
-                for s in &all {
+                if !all.is_empty() {
                     if let Some(reason) = reason_name(reason) {
                         if reason != "initialFrameNavigation" {
-                            self.event(
+                            self.event_to(
                                 "Page.frameScheduledNavigation",
-                                &json!({ "frameId": frame_id.0, "delay": 0, "reason": reason, "url": url }),
-                                s,
+                                &FrameScheduledNavParams { frame_id: &frame_id.0, delay: 0, reason, url: &url },
+                                &all,
                             );
                         }
-                        self.event(
+                        self.event_to(
                             "Page.frameRequestedNavigation",
-                            &json!({ "frameId": frame_id.0, "reason": reason, "url": url, "disposition": "currentTab" }),
-                            s,
+                            &FrameRequestedNavParams {
+                                frame_id: &frame_id.0,
+                                reason,
+                                url: &url,
+                                disposition: "currentTab",
+                            },
+                            &all,
                         );
                     }
-                    self.event(
+                    self.event_to(
                         "Page.frameStartedNavigating",
-                        &json!({ "frameId": frame_id.0, "url": url, "loaderId": loader_id.0, "navigationType": "differentDocument" }),
-                        s,
+                        &FrameStartedNavigatingParams {
+                            frame_id: &frame_id.0,
+                            url: &url,
+                            loader_id: &loader_id.0,
+                            navigation_type: "differentDocument",
+                        },
+                        &all,
                     );
-                    self.event("Page.frameStartedLoading", &json!({ "frameId": frame_id.0 }), s);
+                    self.event_to("Page.frameStartedLoading", &FrameIdParams { frame_id: &frame_id.0 }, &all);
                 }
             }
             PageEvent::RealmDestroyed { frame_id, realm } => {
@@ -634,14 +800,16 @@ impl EngineHost {
                 }
                 let navigating =
                     self.pages.get(&page).and_then(|p| p.frames.get(&frame_id)).is_some_and(|f| f.navigating);
-                if !navigating || root.as_ref() != Some(&frame_id) {
-                    for s in &runtime {
-                        self.event(
-                            "Runtime.executionContextDestroyed",
-                            &json!({ "executionContextId": context_id(realm), "executionContextUniqueId": realm.0.to_string() }),
-                            s,
-                        );
-                    }
+                if (!navigating || root.as_ref() != Some(&frame_id)) && !runtime.is_empty() {
+                    let unique = realm.0.to_string();
+                    self.event_to(
+                        "Runtime.executionContextDestroyed",
+                        &ContextDestroyedParams {
+                            execution_context_id: context_id(realm),
+                            execution_context_unique_id: &unique,
+                        },
+                        &runtime,
+                    );
                 }
             }
             PageEvent::RealmCreated { frame_id, realm, world, origin } => {
@@ -651,9 +819,9 @@ impl EngineHost {
                     if let Some(state) = self.pages.get_mut(&page) {
                         state.frames.entry(frame_id.clone()).or_default().pending_realms.push((realm, world, origin));
                     }
-                } else {
+                } else if !runtime.is_empty() {
                     let context = context_description(realm, world.as_deref(), &origin, &frame_id.0);
-                    self.event_to("Runtime.executionContextCreated", &json!({ "context": context }), &runtime);
+                    self.event_to("Runtime.executionContextCreated", &ContextCreatedParams { context: &context }, &runtime);
                 }
             }
             PageEvent::FrameNavigated {
@@ -671,30 +839,26 @@ impl EngineHost {
                         state.popup_referrer = None;
                     }
                     self.popup_url_committed(page, &url);
-                    for session in self.sessions_of(page, |s| s.dom_enabled) {
-                        self.event("DOM.documentUpdated", &json!({}), &session);
-                    }
+                    self.event_to_page(page, |s| s.dom_enabled, "DOM.documentUpdated", &crate::msg::Empty {});
                 }
                 if let Some(id) = cdp_request_id {
                     self.navigate_response(
                         page,
                         &frame_id,
                         id,
-                        json!({ "frameId": frame_id.0, "loaderId": loader_id.0 }),
+                        &NavigateReply {
+                            frame_id: &frame_id.0,
+                            loader_id: Some(&loader_id.0),
+                            error_text: None,
+                        },
                     );
                 }
-                for s in &lifecycle {
-                    self.lifecycle(s, "init", &frame_id.0, &loader_id.0, timestamp);
-                }
+                self.lifecycle_to(&lifecycle, "init", &frame_id.0, &loader_id.0, timestamp);
                 if reason_name(reason).is_some() {
-                    for s in &all {
-                        self.event("Page.frameClearedScheduledNavigation", &json!({ "frameId": frame_id.0 }), s);
-                    }
+                    self.event_to("Page.frameClearedScheduledNavigation", &FrameIdParams { frame_id: &frame_id.0 }, &all);
                 }
                 if root.as_ref() == Some(&frame_id) {
-                    for s in &runtime {
-                        self.event("Runtime.executionContextsCleared", &json!({}), s);
-                    }
+                    self.event_to("Runtime.executionContextsCleared", &crate::msg::Empty {}, &runtime);
                 }
                 let (parent, pending) = match self.pages.get_mut(&page) {
                     Some(state) => {
@@ -704,29 +868,41 @@ impl EngineHost {
                     }
                     None => (None, Vec::new()),
                 };
-                let info = self.pages.get(&page).and_then(|p| {
-                    self.thread.browser.with_frame(p.id, &frame_id, |f| (f.origin.clone(), f.name.clone()))
-                });
-                let origin = pending
-                    .iter()
-                    .find(|(_, world, _)| world.is_none())
-                    .map(|(_, _, origin)| origin.as_str())
-                    .or_else(|| info.as_ref().map(|(origin, _)| origin.as_str()))
-                    .unwrap_or("null");
-                let name = info.as_ref().map_or("", |(_, name)| name.as_str());
-                let frame = frame_description(
-                    &frame_id.0,
-                    parent.as_ref(),
-                    &loader_id.0,
-                    &url,
-                    name,
-                    origin,
-                    unreachable_url.as_deref(),
-                );
-                self.event_to("Page.frameNavigated", &json!({"frame":frame,"type":"Navigation"}), &all);
-                for (realm, world, origin) in pending {
-                    let context = context_description(realm, world.as_deref(), &origin, &frame_id.0);
-                    self.event_to("Runtime.executionContextCreated", &json!({ "context": context }), &runtime);
+                if !all.is_empty() {
+                    let info = self.pages.get(&page).and_then(|p| {
+                        self.thread.browser.with_frame(p.id, &frame_id, |f| (f.origin.clone(), f.name.clone()))
+                    });
+                    let origin = pending
+                        .iter()
+                        .find(|(_, world, _)| world.is_none())
+                        .map(|(_, _, origin)| origin.as_str())
+                        .or_else(|| info.as_ref().map(|(origin, _)| origin.as_str()))
+                        .unwrap_or("null");
+                    let name = info.as_ref().map_or("", |(_, name)| name.as_str());
+                    let frame = frame_description(
+                        &frame_id.0,
+                        parent.as_ref(),
+                        &loader_id.0,
+                        &url,
+                        name,
+                        origin,
+                        unreachable_url.as_deref(),
+                    );
+                    self.event_to(
+                        "Page.frameNavigated",
+                        &FrameNavigatedParams { frame, kind: "Navigation" },
+                        &all,
+                    );
+                }
+                if !runtime.is_empty() {
+                    for (realm, world, origin) in pending {
+                        let context = context_description(realm, world.as_deref(), &origin, &frame_id.0);
+                        self.event_to(
+                            "Runtime.executionContextCreated",
+                            &ContextCreatedParams { context: &context },
+                            &runtime,
+                        );
+                    }
                 }
             }
             PageEvent::FrameNavigateFailed { frame_id, loader_id, error, cdp_request_id, error_page, .. } => {
@@ -735,7 +911,11 @@ impl EngineHost {
                         page,
                         &frame_id,
                         id,
-                        json!({ "frameId": frame_id.0, "loaderId": loader_id.0, "errorText": error }),
+                        &NavigateReply {
+                            frame_id: &frame_id.0,
+                            loader_id: Some(&loader_id.0),
+                            error_text: Some(&error),
+                        },
                     );
                 }
                 // Chrome answers Page.navigate with the error, then commits
@@ -751,57 +931,48 @@ impl EngineHost {
                     requested = std::mem::take(&mut frame.requested);
                     frame.pending_realms.clear();
                 }
-                for s in &all {
-                    // Chrome clears a requested (anchor/script) navigation it
-                    // aborted, e.g. when the response became a download.
+                if !all.is_empty() {
+                    let p = FrameIdParams { frame_id: &frame_id.0 };
                     if requested {
-                        self.event("Page.frameClearedScheduledNavigation", &json!({ "frameId": frame_id.0 }), s);
+                        self.event_to("Page.frameClearedScheduledNavigation", &p, &all);
                     }
-                    self.event("Page.frameStoppedLoading", &json!({ "frameId": frame_id.0 }), s);
+                    self.event_to("Page.frameStoppedLoading", &p, &all);
                 }
             }
             PageEvent::FrameDomContentLoaded { frame_id, loader_id, timestamp } => {
                 if root.as_ref() == Some(&frame_id) {
-                    for s in &all {
-                        self.event("Page.domContentEventFired", &json!({ "timestamp": timestamp }), s);
-                    }
+                    self.event_to("Page.domContentEventFired", &TimestampParams { timestamp }, &all);
                 }
-                for s in &lifecycle {
-                    self.lifecycle(s, "DOMContentLoaded", &frame_id.0, &loader_id.0, timestamp);
-                }
+                self.lifecycle_to(&lifecycle, "DOMContentLoaded", &frame_id.0, &loader_id.0, timestamp);
             }
             PageEvent::FrameLoaded { frame_id, loader_id, timestamp } => {
                 if root.as_ref() == Some(&frame_id) {
-                    for s in &all {
-                        self.event("Page.loadEventFired", &json!({ "timestamp": timestamp }), s);
-                    }
+                    self.event_to("Page.loadEventFired", &TimestampParams { timestamp }, &all);
                 }
-                for s in &lifecycle {
-                    self.lifecycle(s, "load", &frame_id.0, &loader_id.0, timestamp);
-                }
-                for s in &all {
-                    self.event("Page.frameStoppedLoading", &json!({ "frameId": frame_id.0 }), s);
-                }
+                self.lifecycle_to(&lifecycle, "load", &frame_id.0, &loader_id.0, timestamp);
+                self.event_to("Page.frameStoppedLoading", &FrameIdParams { frame_id: &frame_id.0 }, &all);
             }
             PageEvent::FrameNetworkAlmostIdle { frame_id, loader_id } => {
-                let now = self.thread.browser.timestamp();
-                for s in &lifecycle {
-                    self.lifecycle(s, "networkAlmostIdle", &frame_id.0, &loader_id.0, now);
+                if !lifecycle.is_empty() {
+                    let now = self.thread.browser.timestamp();
+                    self.lifecycle_to(&lifecycle, "networkAlmostIdle", &frame_id.0, &loader_id.0, now);
                 }
             }
             PageEvent::FrameNetworkIdle { frame_id, loader_id } => {
-                let now = self.thread.browser.timestamp();
-                for s in &lifecycle {
-                    self.lifecycle(s, "networkIdle", &frame_id.0, &loader_id.0, now);
+                if !lifecycle.is_empty() {
+                    let now = self.thread.browser.timestamp();
+                    self.lifecycle_to(&lifecycle, "networkIdle", &frame_id.0, &loader_id.0, now);
                 }
             }
             PageEvent::FrameNavigatedWithinDocument { frame_id, url, .. } => {
                 if root.as_ref() == Some(&frame_id) {
                     self.popup_url_committed(page, &url);
                 }
-                for s in &all {
-                    self.event("Page.navigatedWithinDocument", &json!({ "frameId": frame_id.0, "url": url }), s);
-                }
+                self.event_to(
+                    "Page.navigatedWithinDocument",
+                    &NavigatedWithinDocParams { frame_id: &frame_id.0, url: &url },
+                    &all,
+                );
             }
             PageEvent::FrameChildFrameCreated { parent, frame_id } => {
                 if let Some(state) = self.pages.get_mut(&page) {
@@ -815,9 +986,11 @@ impl EngineHost {
                         },
                     );
                 }
-                for s in &all {
-                    self.event("Page.frameAttached", &json!({ "frameId": frame_id.0, "parentFrameId": parent.0 }), s);
-                }
+                self.event_to(
+                    "Page.frameAttached",
+                    &FrameAttachedParams { frame_id: &frame_id.0, parent_frame_id: &parent.0 },
+                    &all,
+                );
             }
             PageEvent::FrameChildFrameDetached { frame_id, .. } => {
                 if let Some(state) = self.pages.get_mut(&page) {
@@ -829,15 +1002,21 @@ impl EngineHost {
                         }
                         self.out.push(msg::result_frame(
                             p.request,
-                            &json!({"frameId":frame_id.0,"errorText":"Frame detached"}),
+                            &NavigateReply {
+                                frame_id: &frame_id.0,
+                                loader_id: None,
+                                error_text: Some("Frame detached"),
+                            },
                             Some(&p.session),
                         ));
                         false
                     });
                 }
-                for s in &all {
-                    self.event("Page.frameDetached", &json!({ "frameId": frame_id.0, "reason": "remove" }), s);
-                }
+                self.event_to(
+                    "Page.frameDetached",
+                    &FrameDetachedParams { frame_id: &frame_id.0, reason: "remove" },
+                    &all,
+                );
             }
             PageEvent::PopupRequested { url, opener, ticket, window_features, window_name, user_gesture, referrer, referrer_policy, initiator_origin, initiator_document, sandbox_bits, .. } => {
                 let params = json!({

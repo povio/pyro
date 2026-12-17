@@ -255,6 +255,104 @@ impl Serialize for AriaNode {
     }
 }
 
+#[derive(Serialize)]
+struct IframeRef<'a> {
+    #[serde(rename = "ref")]
+    ref_id: &'a str,
+    #[serde(rename = "frameId")]
+    frame_id: &'a str,
+}
+
+/// Serializes an `AriaNode` with an `"iframes"` field directly to JSON without
+/// building an intermediate `serde_json::Value` tree.
+struct AriaNodeWithIframes<'a> {
+    node: &'a AriaNode,
+    iframes: &'a [(String, String)],
+}
+
+impl Serialize for AriaNodeWithIframes<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("role", self.node.role)?;
+        map.serialize_entry("name", &self.node.name)?;
+        if self.node.active {
+            map.serialize_entry("active", &true)?;
+        }
+        if let Some(r) = &self.node.aria_ref {
+            map.serialize_entry("ref", r)?;
+            if self.node.pointer {
+                map.serialize_entry("cursor", "pointer")?;
+            }
+        }
+        if let Some(v) = self.node.checked {
+            map.serialize_entry("checked", &v)?;
+        }
+        if let Some(v) = self.node.disabled {
+            map.serialize_entry("disabled", &v)?;
+        }
+        if let Some(v) = self.node.expanded {
+            map.serialize_entry("expanded", &v)?;
+        }
+        if let Some(v) = self.node.level {
+            map.serialize_entry("level", &v)?;
+        }
+        if let Some(v) = self.node.pressed {
+            map.serialize_entry("pressed", &v)?;
+        }
+        if let Some(v) = self.node.selected {
+            map.serialize_entry("selected", &v)?;
+        }
+        map.serialize_entry(
+            "props",
+            &PropsSer { url: self.node.url.as_deref(), placeholder: self.node.placeholder.as_deref() },
+        )?;
+        map.serialize_entry("children", &ChildrenSer(&self.node.children))?;
+        struct IframesSer<'a>(&'a [(String, String)]);
+        impl Serialize for IframesSer<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+                for (r, fid) in self.0 {
+                    seq.serialize_element(&IframeRef { ref_id: r, frame_id: fid })?;
+                }
+                seq.end()
+            }
+        }
+        map.serialize_entry("iframes", &IframesSer(self.iframes))?;
+        map.end()
+    }
+}
+
+type SnapshotStamp = (u64, (u64, u64, u32, u32), u64);
+
+#[inline]
+fn snapshot_stamp(page: &PageDom, dom: &Dom, layout: &Layout) -> SnapshotStamp {
+    let (obs, scroll) = layout.observation_stamp(dom);
+    (page.id(), obs, scroll)
+}
+
+#[derive(Default)]
+struct DefaultAriaCache {
+    stamp: SnapshotStamp,
+    root: Option<NodeId>,
+    raw: Option<String>,
+}
+
+struct AiAriaCache {
+    stamp: SnapshotStamp,
+    root: NodeId,
+    prefix: String,
+    raw: String,
+    iframes: Vec<(String, NodeId)>,
+}
+
+struct AgentAriaCache {
+    stamp: SnapshotStamp,
+    root: NodeId,
+    prefix: String,
+    opts: AgentSnapshotOptions,
+    raw: String,
+}
+
 /// A document's refs: Playwright keeps one on each element (`_ariaRef`,
 /// kept while its role and name stay the same) and the last AI snapshot's
 /// ref → element map, which the `aria-ref` selector engine reads.
@@ -267,12 +365,18 @@ struct DocRefs {
 
 thread_local! {
     static REFS: RefCell<Vec<DocRefs>> = const { RefCell::new(Vec::new()) };
+    static DEFAULT_CACHE: RefCell<DefaultAriaCache> = RefCell::new(DefaultAriaCache::default());
+    static AI_CACHE: RefCell<Option<AiAriaCache>> = const { RefCell::new(None) };
+    static AGENT_CACHE: RefCell<Option<AgentAriaCache>> = const { RefCell::new(None) };
 }
 
-/// Forgets every snapshot's refs: the thread's pages are gone (a browser
-/// thread between two clients).
+/// Forgets every snapshot's refs and caches: the thread's pages are gone (a
+/// browser thread between two clients).
 pub(crate) fn forget_refs() {
     REFS.with(|refs| refs.borrow_mut().clear());
+    DEFAULT_CACHE.with(|c| *c.borrow_mut() = DefaultAriaCache::default());
+    AI_CACHE.with(|c| *c.borrow_mut() = None);
+    AGENT_CACHE.with(|c| *c.borrow_mut() = None);
 }
 
 fn is_page(w: &Weak<PageDom>, page: &PageDom) -> bool {
@@ -378,13 +482,39 @@ pub(super) fn aria_node(dom: &Dom, layout: &Layout, doc: NodeId, root: NodeId) -
     w.finish_node(top)
 }
 
+/// The tree under `root`, serialized directly to a `RawValue` and cached per
+/// `(page, dom/style/scroll stamp, root)`.
+pub(super) fn aria_tree_raw(page: &PageDom, root: NodeId) -> Result<Box<serde_json::value::RawValue>, String> {
+    let dom = page.dom.borrow();
+    let layout = page.layout();
+    let stamp = snapshot_stamp(page, &dom, &layout);
+    if let Some(hit) = DEFAULT_CACHE.with(|c| {
+        let c = c.borrow();
+        (c.stamp == stamp && c.root == Some(root)).then(|| c.raw.clone()).flatten()
+    }) {
+        if let Ok(raw) = serde_json::value::RawValue::from_string(hit) {
+            return Ok(raw);
+        }
+    }
+    let node = aria_node(&dom, &layout, page.document(), root)?;
+    let json = serde_json::to_string(&node).unwrap_or_else(|_| "null".to_owned());
+    let post_stamp = snapshot_stamp(page, &dom, &layout);
+    DEFAULT_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        c.stamp = post_stamp;
+        c.root = Some(root);
+        c.raw = Some(json.clone());
+    });
+    Ok(serde_json::value::RawValue::from_string(json).expect("valid serialized json"))
+}
+
 /// The tree under `root`, or an error past the node budget.
 pub(super) fn aria_tree(dom: &Dom, layout: &Layout, doc: NodeId, root: NodeId) -> Result<Value, String> {
     aria_node(dom, layout, doc, root).map(|n| serde_json::to_value(&n).unwrap_or(Value::Null))
 }
 
 /// Options for `mode: "agent"` direct `agent-browser` snapshot formatting.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct AgentSnapshotOptions {
     #[serde(default)]
@@ -464,27 +594,80 @@ fn walk_ai_with<R>(
 }
 
 /// The AI-mode tree under `root` (`ariaSnapshot({ mode: "ai" })`), new refs
-/// named `{prefix}e{n}`, and the `<iframe>`s it gave a ref. It becomes the
-/// document's last snapshot for `ref_node`.
-pub(super) fn aria_tree_ai(
+/// named `{prefix}e{n}`, serialized directly to a `RawValue` (with `"iframes"`
+/// populated via `resolve_frame`) and cached per `(page, stamp, root, prefix)`.
+pub(super) fn aria_tree_ai_raw(
     page: &Rc<PageDom>,
     root: NodeId,
     prefix: &str,
-) -> Result<(Value, Vec<(String, NodeId)>), String> {
-    walk_ai_with(page, root, prefix, |node, _dom, _layout, ai| {
-        let tree = serde_json::to_value(node).unwrap_or(Value::Null);
-        (tree, ai.iframes.clone())
+    mut resolve_frame: impl FnMut(NodeId) -> Option<String>,
+) -> Result<Box<serde_json::value::RawValue>, String> {
+    let pre_stamp = {
+        let dom = page.dom.borrow();
+        let layout = page.layout();
+        snapshot_stamp(page, &dom, &layout)
+    };
+    if let Some(hit) = AI_CACHE.with(|c| {
+        let c = c.borrow();
+        let entry = c.as_ref()?;
+        if entry.stamp == pre_stamp && entry.root == root && entry.prefix == prefix && entry.iframes.is_empty() {
+            Some(entry.raw.clone())
+        } else {
+            None
+        }
+    }) {
+        if let Ok(raw) = serde_json::value::RawValue::from_string(hit) {
+            return Ok(raw);
+        }
+    }
+    walk_ai_with(page, root, prefix, |node, dom, layout, ai| {
+        let frames: Vec<(String, String)> = ai
+            .iframes
+            .iter()
+            .filter_map(|(r, owner)| resolve_frame(*owner).map(|fid| (r.clone(), fid)))
+            .collect();
+        let wrapped = AriaNodeWithIframes { node, iframes: &frames };
+        let json = serde_json::to_string(&wrapped).unwrap_or_else(|_| "null".to_owned());
+        let post_stamp = snapshot_stamp(page, dom, layout);
+        AI_CACHE.with(|c| {
+            *c.borrow_mut() = Some(AiAriaCache {
+                stamp: post_stamp,
+                root,
+                prefix: prefix.to_owned(),
+                raw: json.clone(),
+                iframes: ai.iframes.clone(),
+            });
+        });
+        serde_json::value::RawValue::from_string(json).expect("valid serialized json")
     })
 }
 
 /// Direct `agent-browser` snapshot rendering without building an intermediate
-/// `serde_json::Value` tree.
-pub(super) fn aria_tree_agent(
+/// `serde_json::Value` tree, cached per `(page, stamp, root, prefix, opts)`.
+pub(super) fn aria_tree_agent_raw(
     page: &Rc<PageDom>,
     root: NodeId,
     prefix: &str,
     opts: &AgentSnapshotOptions,
-) -> Result<AgentSnapshotOutput, String> {
+) -> Result<Box<serde_json::value::RawValue>, String> {
+    let pre_stamp = {
+        let dom = page.dom.borrow();
+        let layout = page.layout();
+        snapshot_stamp(page, &dom, &layout)
+    };
+    if let Some(hit) = AGENT_CACHE.with(|c| {
+        let c = c.borrow();
+        let entry = c.as_ref()?;
+        if entry.stamp == pre_stamp && entry.root == root && entry.prefix == prefix && entry.opts == *opts {
+            Some(entry.raw.clone())
+        } else {
+            None
+        }
+    }) {
+        if let Ok(raw) = serde_json::value::RawValue::from_string(hit) {
+            return Ok(raw);
+        }
+    }
     walk_ai_with(page, root, prefix, |node, dom, layout, ai| {
         let mut out = render_agent_snapshot(node, opts);
         if opts.include_boxes && !out.refs.is_empty() {
@@ -511,7 +694,18 @@ pub(super) fn aria_tree_agent(
             }
             out.boxes = boxes;
         }
-        out
+        let json = serde_json::to_string(&out).unwrap_or_else(|_| "null".to_owned());
+        let post_stamp = snapshot_stamp(page, dom, layout);
+        AGENT_CACHE.with(|c| {
+            *c.borrow_mut() = Some(AgentAriaCache {
+                stamp: post_stamp,
+                root,
+                prefix: prefix.to_owned(),
+                opts: opts.clone(),
+                raw: json.clone(),
+            });
+        });
+        serde_json::value::RawValue::from_string(json).expect("valid serialized json")
     })
 }
 

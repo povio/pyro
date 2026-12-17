@@ -287,13 +287,24 @@ impl EngineHost {
             }
             "stopRuleUsageTracking" | "takeCoverageDelta" => {
                 self.poll_sheets(cmd.page, true);
-                let usage = self.rule_usage(cmd.page);
+                let usage = self.rule_usage_raw(cmd.page);
                 if action == "stopRuleUsageTracking" {
                     self.stop_rule_usage_tracking(cmd.page, cmd.session_id);
-                    Ok(Some(json!({ "ruleUsage": usage })))
+                    #[derive(serde::Serialize)]
+                    #[serde(rename_all = "camelCase")]
+                    struct StopReply<'a> {
+                        rule_usage: &'a serde_json::value::RawValue,
+                    }
+                    self.reply(cmd, &StopReply { rule_usage: &usage });
                 } else {
-                    Ok(Some(json!({ "coverage": usage, "timestamp": timestamp() })))
+                    #[derive(serde::Serialize)]
+                    struct DeltaReply<'a> {
+                        coverage: &'a serde_json::value::RawValue,
+                        timestamp: f64,
+                    }
+                    self.reply(cmd, &DeltaReply { coverage: &usage, timestamp: timestamp() });
                 }
+                Ok(None)
             }
             _ => Err(CdpError::unsupported(&cmd.command.method)),
         }
@@ -629,22 +640,34 @@ impl EngineHost {
         }
     }
 
-    /// `CSS.stopRuleUsageTracking`'s `ruleUsage`: every rule of every sheet.
-    fn rule_usage(&self, page: PageKey) -> Vec<Value> {
-        let Some(state) = self.coverage.pages.get(&page) else { return Vec::new() };
+    /// `CSS.stopRuleUsageTracking`'s `ruleUsage`: every rule of every sheet,
+    /// serialized directly without intermediate `serde_json::Value` nodes.
+    fn rule_usage_raw(&self, page: PageKey) -> Box<serde_json::value::RawValue> {
+        let Some(state) = self.coverage.pages.get(&page) else {
+            return serde_json::value::RawValue::from_string("[]".to_owned()).expect("valid json");
+        };
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RuleUsageEntry<'a> {
+            style_sheet_id: &'a str,
+            start_offset: usize,
+            end_offset: usize,
+            used: bool,
+        }
+        let sheets_ref = state.sheets.borrow();
         let mut usage = Vec::new();
-        for sheet in &state.sheets.borrow().list {
+        for sheet in &sheets_ref.list {
             let units = Utf16Offsets::new(&sheet.text);
-            for (rule, used) in sheet.rules.iter().zip(&sheet.used) {
-                usage.push(json!({
-                    "styleSheetId": sheet.id,
-                    "startOffset": units.at(rule.start),
-                    "endOffset": units.at(rule.end),
-                    "used": used,
-                }));
+            for (rule, &used) in sheet.rules.iter().zip(&sheet.used) {
+                usage.push(RuleUsageEntry {
+                    style_sheet_id: &sheet.id,
+                    start_offset: units.at(rule.start),
+                    end_offset: units.at(rule.end),
+                    used,
+                });
             }
         }
-        usage
+        serde_json::value::to_raw_value(&usage).expect("rule usage serialize")
     }
 
     /// `Debugger.scriptParsed` for `script` of `page`.

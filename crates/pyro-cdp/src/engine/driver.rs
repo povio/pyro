@@ -2635,6 +2635,7 @@ impl RegexPrefilter {
 
 #[derive(Debug)]
 struct CompiledRegex {
+    flags: String,
     regex: regress::Regex,
     prefilter: Option<RegexPrefilter>,
 }
@@ -2662,7 +2663,7 @@ fn compile_regex_cached(pattern: &str, flags: &str) -> Result<std::sync::Arc<Com
         let re = regress::Regex::with_flags(pattern, flags)
             .map_err(|e| format!("invalid regex {pattern:?}: {e}"))?;
         let prefilter = extract_regex_literals(pattern, flags);
-        let compiled = std::sync::Arc::new(CompiledRegex { regex: re, prefilter });
+        let compiled = std::sync::Arc::new(CompiledRegex { flags: flags.to_owned(), regex: re, prefilter });
         if c.len() >= MAX_CACHED_REGEX {
             c.remove(0);
         }
@@ -2679,6 +2680,32 @@ pub(super) struct Pattern {
     /// ECMAScript semantics (look-around, backreferences), like a JS `RegExp`,
     /// paired with extracted required ASCII literals for O(N) pre-filtering.
     compiled: Option<std::sync::Arc<CompiledRegex>>,
+}
+
+impl PartialEq for Pattern {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+            && match (&self.compiled, &other.compiled) {
+                (None, None) => true,
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b) || a.flags == b.flags,
+                _ => false,
+            }
+    }
+}
+
+impl Eq for Pattern {}
+
+impl std::hash::Hash for Pattern {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.text.hash(state);
+        match &self.compiled {
+            None => 0u8.hash(state),
+            Some(c) => {
+                1u8.hash(state);
+                c.flags.hash(state);
+            }
+        }
+    }
 }
 
 /// Extracts guaranteed-present ASCII literal substrings of length >= 2 from an
@@ -3772,7 +3799,7 @@ impl NameOpts {
 
 /// Fast non-cryptographic hasher for NodeId sets during locator queries.
 #[derive(Default)]
-pub(super) struct FxHasher(u64);
+pub(crate) struct FxHasher(u64);
 
 impl std::hash::Hasher for FxHasher {
     #[inline]
@@ -4536,7 +4563,64 @@ struct ElementText {
     immediate: Vec<String>,
 }
 
-pub(super) type FxHashMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
+pub(crate) type FxHashMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
+
+const LOCATOR_CACHE_CAP: usize = 32;
+
+type LocatorStamp = (u64, (u64, u64, u32, u32), u64);
+
+struct LocatorCacheEntry {
+    hash: u64,
+    base: NodeId,
+    limit: Option<usize>,
+    locator: Locator,
+    result: Vec<NodeId>,
+}
+
+#[derive(Default)]
+struct LocatorResultCache {
+    stamp: LocatorStamp,
+    entries: Vec<LocatorCacheEntry>,
+}
+
+thread_local! {
+    static LOCATOR_RESULT_CACHE: RefCell<LocatorResultCache> = RefCell::new(LocatorResultCache::default());
+}
+
+pub(crate) fn forget_locator_cache() {
+    LOCATOR_RESULT_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        cache.stamp = (0, (0, 0, 0, 0), 0);
+        cache.entries.clear();
+    });
+}
+
+#[inline]
+fn locator_cache_stamp(page: &PageDom) -> LocatorStamp {
+    let dom = page.dom.borrow();
+    let (obs, scroll) = page.layout().observation_stamp(&dom);
+    (page.id(), obs, scroll)
+}
+
+fn hash_opt_value<H: std::hash::Hasher>(val: &Option<Value>, state: &mut H) {
+    use std::hash::Hash;
+    match val {
+        None => 0u8.hash(state),
+        Some(Value::Null) => 1u8.hash(state),
+        Some(Value::Bool(b)) => {
+            2u8.hash(state);
+            b.hash(state);
+        }
+        Some(Value::String(s)) => {
+            3u8.hash(state);
+            s.hash(state);
+        }
+        Some(other) => {
+            4u8.hash(state);
+            other.to_string().hash(state);
+        }
+    }
+}
 
 #[derive(Default)]
 struct TextCache {
@@ -5569,19 +5653,210 @@ impl Locator {
     }
 
     fn resolve(&self, page: &PageDom, selectors: &RefCell<SelectorCache>) -> CdpResult<Vec<NodeId>> {
-        self.resolve_at_limited(page, selectors, page.document(), None)
+        self.resolve_cached(page, selectors, page.document(), None)
     }
 
     /// Strict-mode resolution with `limit = Some(2)` pushdown: short-circuits
     /// once 2 matches are seen, and only re-resolves without limit on the rare
     /// strict-mode violation error path to preserve exact match counts.
     fn resolve_single(&self, page: &PageDom, selectors: &RefCell<SelectorCache>) -> CdpResult<Option<NodeId>> {
-        let found = self.resolve_at_limited(page, selectors, page.document(), Some(2))?;
+        let found = self.resolve_cached(page, selectors, page.document(), Some(2))?;
         if found.len() <= 1 {
             return Ok(found.into_iter().next());
         }
-        let all = self.resolve_at_limited(page, selectors, page.document(), None)?;
+        let all = self.resolve_cached(page, selectors, page.document(), None)?;
         single(&all, &page.dom.borrow(), self)
+    }
+
+    fn is_cacheable(&self) -> bool {
+        if self.aria_ref.is_some()
+            || self.object_id.is_some()
+            || self.backend_node_id.is_some()
+            || self.resolved_node.is_some()
+        {
+            return false;
+        }
+        if let Some(of) = &self.of {
+            if !of.is_cacheable() {
+                return false;
+            }
+        }
+        if let Some(w) = &self.within {
+            if !w.is_cacheable() {
+                return false;
+            }
+        }
+        if let Some(f) = &self.filter {
+            if f.has.as_deref().is_some_and(|h| !h.is_cacheable())
+                || f.has_not.as_deref().is_some_and(|h| !h.is_cacheable())
+            {
+                return false;
+            }
+        }
+        self.or.iter().all(Locator::is_cacheable) && self.and.iter().all(Locator::is_cacheable)
+    }
+
+    fn hash_key<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash;
+        self.css.hash(state);
+        self.xpath.hash(state);
+        self.of.as_deref().is_some().hash(state);
+        if let Some(of) = &self.of {
+            of.hash_key(state);
+        }
+        self.test_id.hash(state);
+        self.test_id_attribute.hash(state);
+        self.text.hash(state);
+        self.role.hash(state);
+        self.name.hash(state);
+        hash_opt_value(&self.checked, state);
+        hash_opt_value(&self.pressed, state);
+        self.disabled.hash(state);
+        self.expanded.hash(state);
+        self.selected.hash(state);
+        self.level.hash(state);
+        self.include_hidden.hash(state);
+        self.label.hash(state);
+        self.placeholder.hash(state);
+        self.exact.hash(state);
+        self.legacy_text.hash(state);
+        self.within.as_deref().is_some().hash(state);
+        if let Some(w) = &self.within {
+            w.hash_key(state);
+        }
+        self.filter.is_some().hash(state);
+        if let Some(f) = &self.filter {
+            f.visible.hash(state);
+            f.has_text.hash(state);
+            f.has_not_text.hash(state);
+            f.has.as_deref().is_some().hash(state);
+            if let Some(h) = &f.has {
+                h.hash_key(state);
+            }
+            f.has_not.as_deref().is_some().hash(state);
+            if let Some(h) = &f.has_not {
+                h.hash_key(state);
+            }
+        }
+        self.nth.hash(state);
+        self.or.len().hash(state);
+        for o in &self.or {
+            o.hash_key(state);
+        }
+        self.and.len().hash(state);
+        for a in &self.and {
+            a.hash_key(state);
+        }
+    }
+
+    fn eq_key(&self, other: &Self) -> bool {
+        self.css == other.css
+            && self.xpath == other.xpath
+            && self.test_id == other.test_id
+            && self.test_id_attribute == other.test_id_attribute
+            && self.text == other.text
+            && self.role == other.role
+            && self.name == other.name
+            && self.checked == other.checked
+            && self.pressed == other.pressed
+            && self.disabled == other.disabled
+            && self.expanded == other.expanded
+            && self.selected == other.selected
+            && self.level == other.level
+            && self.include_hidden == other.include_hidden
+            && self.label == other.label
+            && self.placeholder == other.placeholder
+            && self.exact == other.exact
+            && self.legacy_text == other.legacy_text
+            && self.nth == other.nth
+            && match (&self.of, &other.of) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.eq_key(b),
+                _ => false,
+            }
+            && match (&self.within, &other.within) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.eq_key(b),
+                _ => false,
+            }
+            && match (&self.filter, &other.filter) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    a.visible == b.visible
+                        && a.has_text == b.has_text
+                        && a.has_not_text == b.has_not_text
+                        && match (&a.has, &b.has) {
+                            (None, None) => true,
+                            (Some(x), Some(y)) => x.eq_key(y),
+                            _ => false,
+                        }
+                        && match (&a.has_not, &b.has_not) {
+                            (None, None) => true,
+                            (Some(x), Some(y)) => x.eq_key(y),
+                            _ => false,
+                        }
+                }
+                _ => false,
+            }
+            && self.or.len() == other.or.len()
+            && self.or.iter().zip(&other.or).all(|(a, b)| a.eq_key(b))
+            && self.and.len() == other.and.len()
+            && self.and.iter().zip(&other.and).all(|(a, b)| a.eq_key(b))
+    }
+
+    fn resolve_cached(
+        &self,
+        page: &PageDom,
+        selectors: &RefCell<SelectorCache>,
+        base: NodeId,
+        limit: Option<usize>,
+    ) -> CdpResult<Vec<NodeId>> {
+        if !self.is_cacheable() {
+            return self.resolve_at_limited(page, selectors, base, limit);
+        }
+        let stamp = locator_cache_stamp(page);
+        let key_hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = FxHasher::default();
+            base.hash(&mut h);
+            limit.hash(&mut h);
+            self.hash_key(&mut h);
+            h.finish()
+        };
+        if let Some(hit) = LOCATOR_RESULT_CACHE.with(|c| {
+            let cache = c.borrow();
+            if cache.stamp != stamp {
+                return None;
+            }
+            cache
+                .entries
+                .iter()
+                .find(|e| e.hash == key_hash && e.base == base && e.limit == limit && e.locator.eq_key(self))
+                .map(|e| e.result.clone())
+        }) {
+            return Ok(hit);
+        }
+        let result = self.resolve_at_limited(page, selectors, base, limit)?;
+        // Re-check stamp after resolution in case layout/style flushed and bumped generation.
+        let post_stamp = locator_cache_stamp(page);
+        LOCATOR_RESULT_CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            if cache.stamp != post_stamp {
+                cache.stamp = post_stamp;
+                cache.entries.clear();
+            }
+            if cache.entries.len() >= LOCATOR_CACHE_CAP {
+                cache.entries.remove(0);
+            }
+            cache.entries.push(LocatorCacheEntry {
+                hash: key_hash,
+                base,
+                limit,
+                locator: self.clone(),
+                result: result.clone(),
+            });
+        });
+        Ok(result)
     }
 
     /// Matches inside `base` (the document, or the element a `has` filter tests),
@@ -8271,25 +8546,23 @@ impl EngineHost {
         let Some(el) = locator.resolve_single(page, &self.waiters.selectors)? else {
             return Ok(Attempt::Retry(format!("{} matched no element", locator.describe())));
         };
-        let docs = self.page_documents(pid);
-        let seq = docs.iter().find(|(_, d)| Rc::ptr_eq(d, page)).and_then(|(id, _)| seqs.get(id)).copied();
-        let prefix = match seq {
-            Some(n) if n > 0 => format!("f{n}"),
-            _ => String::new(),
+        let prefix = if seqs.is_empty() {
+            String::new()
+        } else {
+            let docs = self.page_documents(pid);
+            let seq = docs.iter().find(|(_, d)| Rc::ptr_eq(d, page)).and_then(|(id, _)| seqs.get(id)).copied();
+            match seq {
+                Some(n) if n > 0 => format!("f{n}"),
+                _ => String::new(),
+            }
         };
-        let (mut tree, iframes) = match super::aria_snapshot::aria_tree_ai(page, el, &prefix) {
-            Ok(t) => t,
-            Err(e) => return Ok(Attempt::Done(json!({ "error": e }))),
-        };
-        let frames: Vec<Value> = iframes
-            .into_iter()
-            .filter_map(|(r, owner)| {
-                let id = self.thread.browser.frame_of_owner(pid, owner)?;
-                Some(json!({ "ref": r, "frameId": id.0 }))
-            })
-            .collect();
-        tree["iframes"] = Value::Array(frames);
-        Ok(Attempt::Done(tree))
+        let browser = &self.thread.browser;
+        match super::aria_snapshot::aria_tree_ai_raw(page, el, &prefix, |owner| {
+            browser.frame_of_owner(pid, owner).map(|id| id.0)
+        }) {
+            Ok(raw) => Ok(Attempt::DoneRaw(raw)),
+            Err(e) => Ok(Attempt::Done(json!({ "error": e }))),
+        }
     }
 
     fn read_aria_agent(
@@ -8301,13 +8574,9 @@ impl EngineHost {
         let Some(el) = locator.resolve_single(page, &self.waiters.selectors)? else {
             return Ok(Attempt::Retry(format!("{} matched no element", locator.describe())));
         };
-        let out = match super::aria_snapshot::aria_tree_agent(page, el, "", opts) {
-            Ok(o) => o,
-            Err(e) => return Ok(Attempt::Done(json!({ "error": e }))),
-        };
-        match serde_json::value::to_raw_value(&out) {
+        match super::aria_snapshot::aria_tree_agent_raw(page, el, "", opts) {
             Ok(raw) => Ok(Attempt::DoneRaw(raw)),
-            Err(_) => Ok(Attempt::Done(serde_json::to_value(&out).unwrap_or(Value::Null))),
+            Err(e) => Ok(Attempt::Done(json!({ "error": e }))),
         }
     }
 
@@ -9724,6 +9993,14 @@ impl EngineHost {
             Some("ai") if read == Read::Aria => {
                 let pid = self.pages.get(&cmd.page).ok_or_else(|| CdpError::server("page is gone"))?.id;
                 return match self.read_aria_ai(pid, &page, &p.locator, &p.frame_seqs.unwrap_or_default())? {
+                    Attempt::DoneRaw(raw) => {
+                        self.collector.push(Queued::Frame(msg::result_frame(
+                            cmd.command.id,
+                            &QueryValue { value: &*raw },
+                            Some(cmd.session_id),
+                        )));
+                        Ok(None)
+                    }
                     Attempt::Done(v) => {
                         self.collector.push(Queued::Frame(msg::result_frame(
                             cmd.command.id,
@@ -9786,8 +10063,8 @@ impl EngineHost {
         let prop = p.property.as_deref();
         let frame = match read {
             Read::Count => msg::result_frame(cmd.command.id, &QueryValue { value: Value::Null }, Some(cmd.session_id)),
-            Read::Aria => match super::aria_snapshot::aria_node(&page.dom.borrow(), &page.layout(), page.document(), el) {
-                Ok(node) => msg::result_frame(cmd.command.id, &QueryValue { value: node }, Some(cmd.session_id)),
+            Read::Aria => match super::aria_snapshot::aria_tree_raw(&page, el) {
+                Ok(raw) => msg::result_frame(cmd.command.id, &QueryValue { value: &*raw }, Some(cmd.session_id)),
                 Err(e) => {
                     msg::result_frame(cmd.command.id, &QueryValue { value: ErrorObj { error: &e } }, Some(cmd.session_id))
                 }
@@ -9910,7 +10187,7 @@ impl EngineHost {
             if answered {
                 running.forget_answered(&w.job.session, w.job.id);
             }
-            sessions.contains_key(&w.job.session) && !answered
+            sessions.contains_key(w.job.session.as_str()) && !answered
         });
         let browser = &self.thread.browser;
         let log_changed = std::mem::take(&mut self.waiters.log_changed);
@@ -9926,7 +10203,7 @@ impl EngineHost {
             let (id, session) = (w.job.id, w.job.session.clone());
             let session_rc = self
                 .sessions
-                .get(&session)
+                .get(session.as_str())
                 .map(|s| s.id.clone())
                 .unwrap_or_else(|| Rc::from(session.as_str()));
             let _running = self.running.enter(session_rc, id);
@@ -9997,7 +10274,7 @@ impl EngineHost {
                 };
                 let session = self
                     .sessions
-                    .get(&w.job.session)
+                    .get(w.job.session.as_str())
                     .map(|s| s.id.clone())
                     .unwrap_or_else(|| Rc::from(w.job.session.as_str()));
                 Some(PublishedDeadline {
