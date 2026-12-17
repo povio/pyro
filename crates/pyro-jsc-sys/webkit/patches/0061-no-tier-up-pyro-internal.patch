@@ -1,0 +1,18 @@
+Pyro patch 0061: include pyro://internal/ in bootstrap never-optimize check.
+
+Extends patch 0008 so internal realm-setup scripts using the pyro://internal/ scheme
+also skip DFG/FTL tier-up.
+
+diff --git a/Source/JavaScriptCore/runtime/ScriptExecutable.cpp b/Source/JavaScriptCore/runtime/ScriptExecutable.cpp
+--- a/Source/JavaScriptCore/runtime/ScriptExecutable.cpp
++++ b/Source/JavaScriptCore/runtime/ScriptExecutable.cpp
+@@ -253,7 +253,8 @@
+ {
+     // Pyro's bootstrap JS runs at realm setup, in every realm: tiering it up costs more
+     // than it can earn before the realm goes away. Baseline JIT and LLInt still run it.
+-    if (source().provider() && source().provider()->sourceURL().startsWith("lightpanda://internal/"_s))
++    if (source().provider() && (source().provider()->sourceURL().startsWith("lightpanda://internal/"_s)
++        || source().provider()->sourceURL().startsWith("pyro://internal/"_s)))
+         setNeverOptimize(true);
+     VM& vm = scope->vm();
+     auto throwScope = DECLARE_THROW_SCOPE(vm);
