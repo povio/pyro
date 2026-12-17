@@ -75,7 +75,9 @@
   const wrappedFnToString = {
     toString() {
       const mapped = apply(wmGet, nativeInterfaceStrings, [this]);
-      if (mapped !== undefined) return mapped;
+      if (mapped !== undefined) {
+        return typeof mapped === 'number' ? `function ${interfaceNames[mapped]}() { [native code] }` : mapped;
+      }
       return apply(fnToString, this, []);
     },
   }.toString;
@@ -122,10 +124,26 @@
   // Interfaces are populated when a page first uses them, after its scripts
   // may have put `get`, `set` or `value` on Object.prototype: the member
   // installation's descriptors have no prototype.
+  const accNameDesc = { __proto__: null, value: '' };
+  const accDesc = { __proto__: null, get: undefined, set: undefined, enumerable: true, configurable: true };
   function defineAccessor(proto, name, get, set, enumerable, configurable) {
-    try { defineProperty(get, 'name', { __proto__: null, value: 'get ' + name }); } catch (_) {}
-    if (set) { try { defineProperty(set, 'name', { __proto__: null, value: 'set ' + name }); } catch (_) {} }
-    defineProperty(proto, name, { __proto__: null, get, set, enumerable: enumerable !== false, configurable: configurable !== false });
+    accNameDesc.value = 'get ' + name;
+    try { defineProperty(get, 'name', accNameDesc); } catch (_) {}
+    if (set) {
+      accNameDesc.value = 'set ' + name;
+      try { defineProperty(set, 'name', accNameDesc); } catch (_) {}
+    }
+    accNameDesc.value = '';
+    accDesc.get = get;
+    accDesc.set = set;
+    accDesc.enumerable = enumerable !== false;
+    accDesc.configurable = configurable !== false;
+    try {
+      defineProperty(proto, name, accDesc);
+    } finally {
+      accDesc.get = undefined;
+      accDesc.set = undefined;
+    }
   }
 
   // DOMException (https://webidl.spec.whatwg.org/#idl-DOMException): a
@@ -168,10 +186,13 @@
   defineAccessor(DOMExceptionProto, 'message', function message() { return exceptionSlot(this, 'message')[0]; });
   defineAccessor(DOMExceptionProto, 'code', function code() { return DOM_EXCEPTION_CODES[exceptionSlot(this, 'code')[1]] || 0; });
   defineProperty(DOMExceptionProto, toStringTag, { value: 'DOMException', configurable: true });
-  DOM_EXCEPTION_CONSTANTS.forEach((n, i) => {
-    defineProperty(DOMException, n, { value: i + 1, enumerable: true });
-    defineProperty(DOMExceptionProto, n, { value: i + 1, enumerable: true });
-  });
+  const domConstDesc = { value: 0, enumerable: true };
+  for (let i = 0; i < DOM_EXCEPTION_CONSTANTS.length; i++) {
+    const n = DOM_EXCEPTION_CONSTANTS[i];
+    domConstDesc.value = i + 1;
+    defineProperty(DOMException, n, domConstDesc);
+    defineProperty(DOMExceptionProto, n, domConstDesc);
+  }
   defineProperty(globalThis, 'DOMException', { value: DOMException, writable: true, configurable: true });
 
   // QuotaExceededError: the DOMException subclass WebIDL makes of the former
@@ -242,15 +263,30 @@
     return fn;
   };
 
-  // A constructor shim over `native(newTarget, args)` (class.rs ctor_invoke),
+  // A constructor shim over `native(newTarget, ...args)` (class.rs ctor_invoke),
   // named `name`; its own keys come in the order length, name, prototype.
+  // Passes 0..3 args directly without allocating a rest-parameter JS Array;
+  // >=4 args use a null-prototype array-like with Reflect.apply (immune to
+  // Array.prototype / Object.prototype monkey-patching).
   // `derivedConstructor` extends `null` so JSC skips OrdinaryCreateFromConstructor
   // before entering native code (reading `newTarget.prototype` only if and when
   // native construction validates `newTarget`).
+  function callNativeCtor(native, newTarget, args) {
+    const n = args.length;
+    const list = { __proto__: null, length: n + 1 };
+    list[0] = newTarget;
+    for (let i = 0; i < n; i++) list[i + 1] = args[i];
+    return apply(native, undefined, list);
+  }
   function derivedConstructor(name, native, length) {
     const C = named(class extends null {
-      constructor(...args) {
-        return native(new.target, args);
+      constructor() {
+        const n = arguments.length;
+        if (n === 0) return native(new.target);
+        if (n === 1) return native(new.target, arguments[0]);
+        if (n === 2) return native(new.target, arguments[0], arguments[1]);
+        if (n === 3) return native(new.target, arguments[0], arguments[1], arguments[2]);
+        return callNativeCtor(native, new.target, arguments);
       }
     }, name);
     if (length !== 0) defineProperty(C, 'length', { value: length });
@@ -258,11 +294,16 @@
   }
 
   function nativeConstructor(name, native, length) {
-    const C = named(function (...args) {
+    const C = named(function () {
       if (new.target === undefined) {
         throw new TypeError(`Failed to construct '${name}': Please use the 'new' operator, this DOM object constructor cannot be called as a function.`);
       }
-      return native(new.target, args);
+      const n = arguments.length;
+      if (n === 0) return native(new.target);
+      if (n === 1) return native(new.target, arguments[0]);
+      if (n === 2) return native(new.target, arguments[0], arguments[1]);
+      if (n === 3) return native(new.target, arguments[0], arguments[1], arguments[2]);
+      return callNativeCtor(native, new.target, arguments);
     }, name);
     if (length !== 0) defineProperty(C, 'length', { value: length });
     return C;
@@ -390,8 +431,7 @@
         if (parent >= 0) setPrototypeOf(C, ctors[parent]);
         classTargets[i] = C;
         const P = eager ? C : lazyProxy(C, i);
-        const nativeSrc = `function ${name}() { [native code] }`;
-        apply(wmSet, nativeInterfaceStrings, [P, nativeSrc]);
+        apply(wmSet, nativeInterfaceStrings, [P, i]);
         if (exposed) {
           exposedValue.value = P;
           defineProperty(global, name, exposedValue);
@@ -479,8 +519,10 @@
     },
     accessor: defineAccessor,
     // `accessor` for lists: one call defines every pair (a window's ~100 `on*` handlers at realm creation).
-    accessors(proto, names, gets, sets, configs) {
-      for (let i = 0; i < names.length; i++) defineAccessor(proto, names[i], gets[i], sets[i], true, configs ? configs[i] : true);
+    accessors(proto, names, gets, sets, configs, enums) {
+      for (let i = 0; i < names.length; i++) {
+        defineAccessor(proto, names[i], gets[i], sets[i], enums ? enums[i] : true, configs ? configs[i] : true);
+      }
     },
     // The global class's members, on the global since its creation, onto
     // its interface prototype object when a script first reaches it: the
@@ -675,20 +717,28 @@
     stack() {
       return new ErrorCtor().stack;
     },
-    _coldIntrinsics: {
-      defineProperty, getPrototypeOf, objectCreate,
-      getOwnPropertyNames, getOwnPropertySymbols, getOwnPropertyDescriptor,
-      apply, reflectGet, reflectSet, reflectHas, reflectOwnKeys, reflectGOPD,
-      reflectDefine, reflectDelete, reflectGetPrototypeOf, reflectSetPrototypeOf,
-      reflectIsExtensible, reflectPreventExtensions, ProxyC,
-      P, promiseThen, wmGet, wmSet, wmHas, setAdd, setHas,
-      stringSlice, stringToLowerCase, arrayPush, arrayConcat, isArray,
-      toStringTag, symbolHasInstance, symbolIsConcatSpreadable,
-      objToString, fnToString, ErrorCtor, RegExpC, DateC, MapC, SetC,
-      WeakMapC, WeakSetC, ArrayBufferC, DataViewC, isView, jsonStringify,
-      objectIs, symbolToString, mapEntries, setValues, mapGet, mapSet,
-      mapSize, setSize, mapIterNext, setIterNext, PRIMITIVE_VALUE_OF, StringC,
-      DOMException, exceptionSlots,
+    // Sets console's WebIDL namespace prototype and @@toStringTag in one call.
+    initConsole(consoleObj) {
+      const proto = objectCreate(objectProto);
+      setPrototypeOf(consoleObj, proto);
+      defineProperty(consoleObj, toStringTag, { value: 'console', configurable: true });
+    },
+    _coldIntrinsics() {
+      return {
+        defineProperty, getPrototypeOf, objectCreate,
+        getOwnPropertyNames, getOwnPropertySymbols, getOwnPropertyDescriptor,
+        apply, reflectGet, reflectSet, reflectHas, reflectOwnKeys, reflectGOPD,
+        reflectDefine, reflectDelete, reflectGetPrototypeOf, reflectSetPrototypeOf,
+        reflectIsExtensible, reflectPreventExtensions, ProxyC,
+        P, promiseThen, wmGet, wmSet, wmHas, setAdd, setHas,
+        stringSlice, stringToLowerCase, arrayPush, arrayConcat, isArray,
+        toStringTag, symbolHasInstance, symbolIsConcatSpreadable,
+        objToString, fnToString, ErrorCtor, RegExpC, DateC, MapC, SetC,
+        WeakMapC, WeakSetC, ArrayBufferC, DataViewC, isView, jsonStringify,
+        objectIs, symbolToString, mapEntries, setValues, mapGet, mapSet,
+        mapSize, setSize, mapIterNext, setIterNext, PRIMITIVE_VALUE_OF, StringC,
+        DOMException, exceptionSlots,
+      };
     },
   };
 
@@ -746,6 +796,17 @@
     });
     setPrototypeOf(interfaceProto, wp);
   }
+
+  H._intrinsics = [
+    DOMException,
+    Function.prototype,
+    objectProto,
+    TypeError,
+    RangeError,
+    SyntaxError,
+    ReferenceError,
+    H.then,
+  ];
 
   return H;
 })()

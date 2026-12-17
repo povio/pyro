@@ -86,10 +86,19 @@ mod bench_tests {
         type Data = u32;
         type Parent = NoParent;
         fn define(def: &mut ClassDef<Self>) {
+            def.constructor(2, |s, nt, a| {
+                let x = a.get(0).to_number()? as u32 + a.get(1).to_number()? as u32;
+                s.wrap_new::<Self>(x, nt, None)
+            });
             def.method("add", 1, |s, d, a| {
                 let n = a.get(0).to_number()?;
                 Ok(s.number(f64::from(*d) + n))
             });
+            def.lenient_accessor(
+                "onclick",
+                |s, d| Ok(s.number(f64::from(*d))),
+                |_s, _d, _v| Ok(()),
+            );
             def.named(false, |s, d, name| {
                 if name == "tag" {
                     Ok(Some(s.number(f64::from(*d))))
@@ -106,6 +115,150 @@ mod bench_tests {
         type Data = u32;
         type Parent = NoParent;
         fn define(_def: &mut ClassDef<Self>) {}
+    }
+
+    #[test]
+    fn round2_fast_paths_preserve_js_semantics() {
+        struct VarArgCtor;
+        impl JsClass for VarArgCtor {
+            const NAME: &'static str = "VarArgCtor";
+            type Data = Vec<i32>;
+            type Parent = NoParent;
+            fn define(def: &mut ClassDef<Self>) {
+                def.constructor(2, |s, nt, a| {
+                    let mut vals = Vec::with_capacity(a.len());
+                    for i in 0..a.len() {
+                        vals.push(a.get(i).to_number()? as i32);
+                    }
+                    s.wrap_new::<Self>(vals, nt, None)
+                });
+                def.getter("sum", |s, d| Ok(s.number(f64::from(d.iter().sum::<i32>()))));
+                def.getter("count", |s, d| Ok(s.number(d.len() as f64)));
+            }
+        }
+        struct SubNode;
+        impl JsClass for SubNode {
+            const NAME: &'static str = "SubNode";
+            type Data = u32;
+            type Parent = BenchNode;
+            fn define(def: &mut ClassDef<Self>) {
+                def.getter("subVal", |s, d| Ok(s.number(f64::from(*d) * 2.0)));
+            }
+        }
+
+        let engine = Engine::new().expect("engine");
+        engine.register::<BenchNode>();
+        engine.register::<SubNode>();
+        engine.register::<VarArgCtor>();
+        let realm = engine.create_realm(Default::default()).unwrap();
+        let s = realm.scope().unwrap();
+
+        // Constructor 0..5 args, subclassing, Function.prototype.toString, and Array.prototype pollution.
+        let r = s
+            .eval(
+                r#"
+                Object.defineProperty(Array.prototype, '0', {
+                    set() { throw new Error('polluted Array.prototype'); },
+                    configurable: true,
+                });
+                const a0 = new VarArgCtor();
+                const a1 = new VarArgCtor(10);
+                const a2 = new VarArgCtor(10, 20);
+                const a3 = new VarArgCtor(10, 20, 30);
+                const a4 = new VarArgCtor(10, 20, 30, 40);
+                const a5 = new VarArgCtor(1, 2, 3, 4, 5);
+                class MySub extends VarArgCtor {}
+                const sub = new MySub(7, 8, 9, 10);
+                const ok =
+                    a0.count === 0 && a0.sum === 0 &&
+                    a1.count === 1 && a1.sum === 10 &&
+                    a2.count === 2 && a2.sum === 30 &&
+                    a3.count === 3 && a3.sum === 60 &&
+                    a4.count === 4 && a4.sum === 100 &&
+                    a5.count === 5 && a5.sum === 15 &&
+                    (a2 instanceof VarArgCtor) &&
+                    (sub instanceof MySub) && (sub instanceof VarArgCtor) && sub.sum === 34 &&
+                    VarArgCtor.length === 2 &&
+                    VarArgCtor.toString() === 'function VarArgCtor() { [native code] }' &&
+                    typeof console[Symbol.toStringTag] === 'string' &&
+                    console[Symbol.toStringTag] === 'console';
+                delete Array.prototype['0'];
+                ok;
+                "#,
+                None,
+                1,
+            )
+            .unwrap();
+        assert!(r.to_bool());
+
+        // Scope::function name, prototype, and call.
+        let f = s.function("myFunc", |s, _this, a| Ok(s.number(a.get(0).to_number()? + 5.0))).unwrap();
+        assert_eq!(f.get_atom("name").unwrap().to_string().unwrap(), "myFunc");
+        s.global().set_atom("myFunc", f.value()).unwrap();
+        assert_eq!(s.eval("myFunc instanceof Function && myFunc(7) === 12", None, 1).unwrap().to_bool(), true);
+
+        // Inherited + exact brand checks (`data_of_header`).
+        let sn = s.wrap::<SubNode>(21, None).unwrap();
+        s.global().set_atom("sn", sn.value()).unwrap();
+        assert_eq!(s.eval("sn.subVal === 42 && sn.add(9) === 30", None, 1).unwrap().to_bool(), true);
+
+        // Empty string fast paths.
+        assert_eq!(s.string("").to_string().unwrap(), "");
+        assert_eq!(s.string_utf16(&[]).to_string().unwrap(), "");
+        assert_eq!(s.text_string("").to_string().unwrap(), "");
+        assert!(s.string("").strict_equals(s.eval("''", None, 1).unwrap()));
+
+        // Persistent & HeldValue for immediates (clone, get, drop).
+        for v in [s.undefined(), s.null(), s.boolean(true), s.number(42.0), s.number(3.5)] {
+            let p = Persistent::new(&s, v);
+            let p2 = p.clone();
+            assert!(p.get(&s).strict_equals(v));
+            assert!(p2.get(&s).strict_equals(v));
+            let h = HeldValue::new(&s, v);
+            assert!(h.get(&s).strict_equals(v));
+        }
+
+        // Round 3: Scope::then (microtask & rejected promise), is_plain_object (including reparented),
+        // and intrinsic JsError::to_value even if globalThis.TypeError is overwritten.
+        let ran = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let ran_ok = ran.clone();
+        let ran_err = ran.clone();
+        s.then(s.undefined(), move |_, _| ran_ok.set(ran_ok.get() + 1), move |_, _| ran_err.set(ran_err.get() + 100)).unwrap();
+        let rej = s.eval("Promise.reject('boom')", None, 1).unwrap();
+        let rej_seen = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let rej_seen2 = rej_seen.clone();
+        s.then(rej, |_, _| {}, move |_, v| *rej_seen2.borrow_mut() = v.to_string().unwrap()).unwrap();
+        // Trigger microtask checkpoint via eval.
+        s.eval("0", None, 1).unwrap();
+        assert_eq!(ran.get(), 1);
+        assert_eq!(*rej_seen.borrow(), "boom");
+
+        assert!(s.is_plain_object(s.eval("({ a: 1 })", None, 1).unwrap()));
+        assert!(!s.is_plain_object(s.eval("[1, 2]", None, 1).unwrap()));
+        assert!(!s.is_plain_object(s.eval("() => {}", None, 1).unwrap()));
+        assert!(!s.is_plain_object(s.eval("new Date()", None, 1).unwrap()));
+        assert!(!s.is_plain_object(s.eval("Object.setPrototypeOf([], Object.prototype)", None, 1).unwrap()));
+        assert!(!s.is_plain_object(s.eval("Object.setPrototypeOf(function(){}, Object.prototype)", None, 1).unwrap()));
+        assert!(!s.is_plain_object(s.eval("Object.setPrototypeOf(new Date(), Object.prototype)", None, 1).unwrap()));
+        assert!(!s.is_plain_object(sn.value()));
+        assert!(!s.is_plain_object(s.number(1.0)));
+
+        // Overwriting globalThis.TypeError does not break native TypeError throws.
+        let err_ok = s
+            .eval(
+                r#"
+                const OrigTypeError = TypeError;
+                globalThis.TypeError = function Fake() {};
+                let caught;
+                try { BenchNode.prototype.add.call({}, 1); } catch (e) { caught = e; }
+                globalThis.TypeError = OrigTypeError;
+                caught instanceof OrigTypeError && caught.message === 'Illegal invocation';
+                "#,
+                None,
+                1,
+            )
+            .unwrap();
+        assert!(err_ok.to_bool());
     }
 
     #[test]
@@ -171,9 +324,86 @@ mod bench_tests {
         }
         let call_rooted_ms = t5.elapsed().as_secs_f64() * 1000.0;
 
+        let t6 = Instant::now();
+        s.eval("let s = 0; for (let i = 0; i < 50000; i++) { s += node.onclick; node.onclick = i; } s;", None, 1)
+            .unwrap();
+        let lenient_ms = t6.elapsed().as_secs_f64() * 1000.0;
+
+        let t7 = Instant::now();
+        let mut acc = 0.0f64;
+        for i in 0..200000u32 {
+            let v = s.number(f64::from(i) + 0.5);
+            if v.is_number() {
+                acc += v.to_number().unwrap();
+            }
+        }
+        std::hint::black_box(acc);
+        let float_num_ms = t7.elapsed().as_secs_f64() * 1000.0;
+
+        let t8 = Instant::now();
+        for i in 0..50000u32 {
+            let _ = s.wrap::<BenchNode>(i, None).unwrap();
+            let _ = s.wrap::<OtherNode>(i, None).unwrap();
+        }
+        let alt_wrap_ms = t8.elapsed().as_secs_f64() * 1000.0;
+
+        let t9 = Instant::now();
+        s.eval("{ let last; for (let i = 0; i < 20000; i++) last = new BenchNode(i, 1); last; }", None, 1).unwrap();
+        let ctor_ms = t9.elapsed().as_secs_f64() * 1000.0;
+
+        let t10 = Instant::now();
+        for _ in 0..10000u32 {
+            let f = s.function("cb", |_s, _this, a| Ok(a.get(0))).unwrap();
+            std::hint::black_box(f.as_raw());
+        }
+        let fn_create_ms = t10.elapsed().as_secs_f64() * 1000.0;
+
+        let cb = s.function("cb", |s, _this, a| Ok(s.number(a.get(0).to_number()? + 1.0))).unwrap();
+        s.global().set_atom("cb", cb.value()).unwrap();
+        let t11 = Instant::now();
+        s.eval("{ let csum = 0; for (let i = 0; i < 50000; i++) csum += cb(i); csum; }", None, 1).unwrap();
+        let closure_call_ms = t11.elapsed().as_secs_f64() * 1000.0;
+
+        let t12 = Instant::now();
+        for _ in 0..200000u32 {
+            std::hint::black_box(s.string("").as_raw());
+        }
+        let empty_str_ms = t12.elapsed().as_secs_f64() * 1000.0;
+
+        let t13 = Instant::now();
+        for i in 0..100000u32 {
+            let p = Persistent::new(&s, s.number(f64::from(i)));
+            std::hint::black_box(p.as_raw());
+        }
+        let prim_persist_ms = t13.elapsed().as_secs_f64() * 1000.0;
+
+        let t14 = Instant::now();
+        for _ in 0..10000u32 {
+            s.then(s.undefined(), |_, _| {}, |_, _| {}).unwrap();
+        }
+        let then_micro_ms = t14.elapsed().as_secs_f64() * 1000.0;
+
+        let arr = s.array(&[]).unwrap();
+        let vals = [obj.value(), node.value(), arr.value(), cb.value(), s.number(1.0)];
+        let t15 = Instant::now();
+        let mut plain_hits = 0u32;
+        for _ in 0..20000u32 {
+            for &v in &vals {
+                if s.is_plain_object(v) {
+                    plain_hits += 1;
+                }
+            }
+        }
+        std::hint::black_box(plain_hits);
+        let plain_obj_ms = t15.elapsed().as_secs_f64() * 1000.0;
+
         println!(
             "BENCH realm_50={realm_ms:.2}ms method_100k={method_ms:.2}ms prop_get_set_100k={prop_ms:.2}ms \
-             brand_miss_10k={brand_miss_ms:.2}ms named_hook_50k={named_ms:.2}ms call_rooted_50k={call_rooted_ms:.2}ms"
+             brand_miss_10k={brand_miss_ms:.2}ms named_hook_50k={named_ms:.2}ms call_rooted_50k={call_rooted_ms:.2}ms \
+             lenient_50k={lenient_ms:.2}ms float_num_200k={float_num_ms:.2}ms alt_wrap_100k={alt_wrap_ms:.2}ms \
+             ctor_20k={ctor_ms:.2}ms fn_create_10k={fn_create_ms:.2}ms closure_call_50k={closure_call_ms:.2}ms \
+             empty_str_200k={empty_str_ms:.2}ms prim_persist_100k={prim_persist_ms:.2}ms \
+             then_micro_10k={then_micro_ms:.2}ms plain_obj_100k={plain_obj_ms:.2}ms"
         );
     }
 }

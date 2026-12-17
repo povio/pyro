@@ -32,10 +32,13 @@ impl JsString {
         let bytes = s.as_bytes();
         if !bytes.contains(&0) {
             if s.len() < STACK {
-                let mut buf = [0u8; STACK];
-                buf[..s.len()].copy_from_slice(bytes);
-                // SAFETY: buf is NUL-terminated (zeroed tail) and valid UTF-8.
-                return JsString(unsafe { sys::JSStringCreateWithUTF8CString(buf.as_ptr().cast()) });
+                let mut buf = [MaybeUninit::<u8>::uninit(); STACK];
+                // SAFETY: `s.len() < STACK`, writing bytes + NUL terminator.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr().cast::<u8>(), bytes.len());
+                    buf[bytes.len()].write(0);
+                    return JsString(sys::JSStringCreateWithUTF8CString(buf.as_ptr().cast()));
+                }
             }
             if bytes.is_ascii() {
                 let mut buf = Vec::with_capacity(s.len() + 1);
@@ -289,7 +292,7 @@ const BLOCK: usize = 32;
 ///
 /// # Safety
 /// `s` must be live for the returned lifetime.
-unsafe fn stored_units<'a>(s: sys::JSStringRef) -> Option<crate::StringUnits<'a>> {
+pub(crate) unsafe fn stored_units<'a>(s: sys::JSStringRef) -> Option<crate::StringUnits<'a>> {
     let d = sys::spi::direct_strings()?;
     let (mut len, mut is_8bit) = (0usize, false);
     // SAFETY: a live string; the characters are its own, valid while it is.
@@ -367,8 +370,56 @@ pub(crate) unsafe fn to_rust_string(s: sys::JSStringRef) -> String {
     // (most JSON and names) into a second copy the string keeps.
     match unsafe { stored_units(s) } {
         Some(units) => units.to_string_lossy(),
-        None => String::from_utf16_lossy(unsafe { utf16_of(s) }),
+        None => utf16_to_string(unsafe { utf16_of(s) }),
     }
+}
+
+/// Calls `f` with a `&str` decoded from `units` without heap allocation for
+/// short ASCII strings (<= 128 code units).
+#[inline]
+pub(crate) fn with_utf16_str<R>(units: &[u16], f: impl FnOnce(&str) -> R) -> R {
+    const STACK: usize = 128;
+    if units.len() <= STACK {
+        let mut buf = [MaybeUninit::<u8>::uninit(); STACK];
+        let mut all_ascii = true;
+        for (i, &u) in units.iter().enumerate() {
+            if u >= 0x80 {
+                all_ascii = false;
+                break;
+            }
+            buf[i].write(u as u8);
+        }
+        if all_ascii {
+            // SAFETY: `buf[..units.len()]` was initialized with ASCII bytes (< 0x80).
+            let s = unsafe {
+                std::str::from_utf8_unchecked(std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), units.len()))
+            };
+            return f(s);
+        }
+    }
+    let owned = utf16_to_string(units);
+    f(&owned)
+}
+
+/// Calls `f` with a `&str` decoded from a borrowed `JSStringRef` without heap
+/// allocation for ASCII strings (zero-copy for 8-bit strings on patched JSC,
+/// 128-byte stack buffer for short ASCII on system JSC).
+///
+/// # Safety
+/// `s` must be live for the duration of this call.
+#[inline]
+pub(crate) unsafe fn with_js_string_str<R>(s: sys::JSStringRef, f: impl FnOnce(&str) -> R) -> R {
+    if let Some(units) = unsafe { stored_units(s) } {
+        return match units {
+            crate::StringUnits::Latin1(b) if b.is_ascii() => {
+                // SAFETY: `b` is live while `s` is live, and ASCII is UTF-8.
+                f(unsafe { std::str::from_utf8_unchecked(b) })
+            }
+            crate::StringUnits::Latin1(b) => f(&latin1_to_string(b)),
+            crate::StringUnits::Utf16(u) => with_utf16_str(u, f),
+        };
+    }
+    with_utf16_str(unsafe { utf16_of(s) }, f)
 }
 
 pub(crate) fn eq_latin1_str(a: &[u8], b: &str) -> bool {
@@ -406,8 +457,32 @@ thread_local! {
 /// while they use it.
 #[inline]
 pub(crate) fn atom_raw(name: &'static str) -> sys::JSStringRef {
-    let key = (name.as_ptr() as usize, name.len());
-    ATOMS.with(|a| {
+    atom_raw_with(crate::engine::callback_tls(), name)
+}
+
+/// [`atom_raw`] with the thread's `CallbackTls` already looked up: checks the
+/// const-TLS 64-entry direct-mapped cache in ~3 instructions before falling
+/// back to the full `ATOMS` table.
+#[inline]
+pub(crate) fn atom_raw_with(tls: &crate::engine::CallbackTls, name: &'static str) -> sys::JSStringRef {
+    let ptr = name.as_ptr() as usize;
+    let len = name.len();
+    let idx = ((ptr >> 2).wrapping_mul(0x9e37_79b9_7f4a_7c15usize) ^ len) & (crate::engine::ATOM_CACHE_SIZE - 1);
+    // SAFETY: `!Send`, single-threaded TLS; no reference into `atom_cache` escapes.
+    let entry = unsafe { (*tls.atom_cache.get())[idx] };
+    if entry.ptr == ptr && entry.len == len && !entry.raw.is_null() {
+        return entry.raw;
+    }
+    atom_raw_slow(tls, idx, name)
+}
+
+#[cold]
+#[inline(never)]
+fn atom_raw_slow(tls: &crate::engine::CallbackTls, idx: usize, name: &'static str) -> sys::JSStringRef {
+    let ptr = name.as_ptr() as usize;
+    let len = name.len();
+    let key = (ptr, len);
+    let raw = ATOMS.with(|a| {
         if let Some(s) = a.borrow().get(&key) {
             return s.as_raw();
         }
@@ -415,7 +490,12 @@ pub(crate) fn atom_raw(name: &'static str) -> sys::JSStringRef {
         let raw = s.as_raw();
         a.borrow_mut().insert(key, s);
         raw
-    })
+    });
+    // SAFETY: `ATOMS` keeps `raw` alive for this thread's lifetime.
+    unsafe {
+        (*tls.atom_cache.get())[idx] = crate::engine::AtomCacheEntry { ptr, len, raw };
+    }
+    raw
 }
 
 /// Returns a cached JSC string for a static name (property names, event types).

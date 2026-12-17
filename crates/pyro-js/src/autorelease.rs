@@ -10,7 +10,10 @@ use std::os::raw::c_void;
 /// order, including on Rust unwinding. Never store it in a realm or engine:
 /// their lifetimes can overlap without being nested.
 #[cfg(target_os = "macos")]
-pub(crate) struct Pool(*mut c_void);
+pub(crate) struct Pool {
+    pool: *mut c_void,
+    tls: *const crate::engine::CallbackTls,
+}
 
 /// No Objective-C runtime elsewhere: nothing autoreleases.
 #[cfg(not(target_os = "macos"))]
@@ -21,6 +24,9 @@ impl Pool {
     pub(crate) fn new() -> Self {
         Self(std::marker::PhantomData)
     }
+    pub(crate) fn new_with(_tls: &'static crate::engine::CallbackTls) -> Self {
+        Self(std::marker::PhantomData)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -28,10 +34,19 @@ impl Pool {
     #[inline]
     pub(crate) fn new() -> Self {
         if pyro_jsc_sys::SOURCE_BUILD {
-            return Self(std::ptr::null_mut());
+            return Self { pool: std::ptr::null_mut(), tls: std::ptr::null() };
         }
+        Self::new_with(crate::engine::callback_tls())
+    }
+
+    #[inline]
+    pub(crate) fn new_with(tls: &'static crate::engine::CallbackTls) -> Self {
+        if pyro_jsc_sys::SOURCE_BUILD || tls.pool_active.get() {
+            return Self { pool: std::ptr::null_mut(), tls: std::ptr::null() };
+        }
+        tls.pool_active.set(true);
         // SAFETY: paired with Drop on this thread; the raw pointer is !Send.
-        Self(unsafe { pyro_jsc_sys::autorelease::objc_autoreleasePoolPush() })
+        Self { pool: unsafe { pyro_jsc_sys::autorelease::objc_autoreleasePoolPush() }, tls }
     }
 }
 
@@ -39,10 +54,13 @@ impl Pool {
 impl Drop for Pool {
     #[inline]
     fn drop(&mut self) {
-        if pyro_jsc_sys::SOURCE_BUILD {
+        if self.tls.is_null() {
             return;
         }
-        // SAFETY: the private guard stays in the synchronous frame that pushed it.
-        unsafe { pyro_jsc_sys::autorelease::objc_autoreleasePoolPop(self.0) };
+        // SAFETY: `tls` is `&'static CallbackTls` on this thread; `pool` was pushed above.
+        unsafe {
+            pyro_jsc_sys::autorelease::objc_autoreleasePoolPop(self.pool);
+            (*self.tls).pool_active.set(false);
+        }
     }
 }

@@ -61,11 +61,12 @@ impl JsClass for NoParent {
 
 /// Raw `JSObjectCallAsFunctionCallback`.
 type IndexedFn = unsafe fn(&Scope<'_>, *mut Header, u32) -> JsResult<Option<sys::JSValueRef>>;
-/// Named hooks get the property name as JavaScript has it (UTF-16, lone
-/// surrogates intact); the `&str` registration variants convert lossily.
-type NamedFn = unsafe fn(&Scope<'_>, *mut Header, &[u16]) -> JsResult<Option<sys::JSValueRef>>;
-type NamedSetFn = unsafe fn(&Scope<'_>, *mut Header, &[u16], sys::JSValueRef) -> JsResult<bool>;
-type NamedDeleteFn = unsafe fn(&Scope<'_>, *mut Header, &[u16]) -> JsResult<bool>;
+/// Named hooks get the property name as JavaScript has it (`JSStringRef`):
+/// `&str` hooks borrow Latin-1 directly (patched JSC) or decode short ASCII on
+/// the stack without widening or heap-allocating; UTF-16 hooks read `utf16_of`.
+type NamedFn = unsafe fn(&Scope<'_>, *mut Header, sys::JSStringRef) -> JsResult<Option<sys::JSValueRef>>;
+type NamedSetFn = unsafe fn(&Scope<'_>, *mut Header, sys::JSStringRef, sys::JSValueRef) -> JsResult<bool>;
+type NamedDeleteFn = unsafe fn(&Scope<'_>, *mut Header, sys::JSStringRef) -> JsResult<bool>;
 type NamesFn = unsafe fn(&Scope<'_>, *mut Header) -> JsResult<Vec<JsString>>;
 
 pub(crate) struct MethodSpec {
@@ -166,6 +167,10 @@ pub type SetterFn<C> = for<'s> fn(&Scope<'s>, &<C as JsClass>::Data, Value<'s>) 
 pub type StaticFn = for<'s> fn(&Scope<'s>, Args<'s>) -> JsResult<Value<'s>>;
 pub type CtorFn = for<'s> fn(&Scope<'s>, Object<'s>, Args<'s>) -> JsResult<Object<'s>>;
 pub(crate) type CallObjectFn = unsafe fn(&Scope<'_>, *mut Header, Args<'_>, *const ()) -> JsResult<sys::JSValueRef>;
+/// Monomorphized entry point for an inline `Kind::Closure` payload (`Boxed<F>`),
+/// stored in `Header::info` (unused for closures).
+pub(crate) type ClosureCallFn =
+    unsafe fn(&Scope<'_>, *mut Header, Value<'_>, Args<'_>) -> JsResult<sys::JSValueRef>;
 
 #[derive(Default, Clone, Copy)]
 pub(crate) struct PropertyHooks {
@@ -512,8 +517,8 @@ impl<C: JsClass> ClassDef<C> {
     pub fn global_lenient_accessor(&mut self, name: &'static str, getter: GetterFn<C>, setter: SetterFn<C>) -> &mut Self {
         self.global_accessors.push(GlobalAccessorSpec {
             name,
-            get: MemberCall { invoke: lenient_getter_invoke::<C>, invoke_h: None, f: getter as *const () },
-            set: Some(MemberCall { invoke: lenient_setter_invoke::<C>, invoke_h: None, f: setter as *const () }),
+            get: MemberCall::with_h(lenient_getter_invoke::<C>, getter_invoke_args_h::<C>, getter as *const ()),
+            set: Some(MemberCall::with_h(lenient_setter_invoke::<C>, setter_invoke_args_h::<C>, setter as *const ())),
             slot: None,
             configurable: true,
         });
@@ -680,8 +685,8 @@ impl<C: JsClass> ClassDef<C> {
     /// Adds a `[LegacyLenientThis]` read-write attribute: an incompatible `this` returns
     /// `undefined` on get and is ignored on set instead of throwing `TypeError`.
     pub fn lenient_accessor(&mut self, name: &'static str, g: GetterFn<C>, s: SetterFn<C>) -> &mut Self {
-        let get = MemberCall { invoke: lenient_getter_invoke::<C>, invoke_h: None, f: g as *const () };
-        let set = MemberCall { invoke: lenient_setter_invoke::<C>, invoke_h: None, f: s as *const () };
+        let get = MemberCall::with_h(lenient_getter_invoke::<C>, getter_invoke_args_h::<C>, g as *const ());
+        let set = MemberCall::with_h(lenient_setter_invoke::<C>, setter_invoke_args_h::<C>, s as *const ());
         self.accessors.push(AccessorSpec {
             name,
             get,
@@ -691,7 +696,7 @@ impl<C: JsClass> ClassDef<C> {
             result: GetterResult::Any,
             get_h: None,
             fast: None,
-            set_h: None,
+            set_h: Some(setter_invoke_h::<C>),
             enumerable: true,
             configurable: true,
             value: false,
@@ -1132,25 +1137,29 @@ impl<C: JsClass> ClassDef<C> {
     }
 }
 
+/// Inline brand display capacity in `ClassInfo` (covers all WebIDL hierarchies
+/// without a second heap pointer chase).
+pub(crate) const INLINE_BRANDS: usize = 8;
+
 pub(crate) struct ClassInfo {
+    /// The `JsClass` type: the brand a member checks its receiver against.
+    pub class_type: TypeId,
+    /// Number of valid entries in `display_inline` (<= `INLINE_BRANDS`).
+    pub display_len: u8,
+    /// Inline brand display for depths `< INLINE_BRANDS`.
+    pub display_inline: [Brand; INLINE_BRANDS],
+    /// Overflow brand display for depths `>= INLINE_BRANDS` (empty for normal classes).
+    pub display_overflow: Box<[Brand]>,
     pub upcast: Option<UpcastFn>,
     pub global_receiver: Option<GlobalReceiverFn>,
     pub name: &'static str,
     pub data_type: TypeId,
-    /// The `JsClass` type: the brand a member checks its receiver against.
-    pub class_type: TypeId,
     pub parent: Option<ClassId>,
     /// The parent's entry (null at the root). Entries are boxed, so the
     /// pointer stays valid while the registry lives: payload headers keep
     /// one, and a member finds its receiver's data by walking these without
     /// touching the registry.
     pub parent_info: *const ClassInfo,
-    /// The brand display: entry `d` is this class's ancestor at depth `d`
-    /// (`JsClass::DEPTH`), the last one the class itself. "Is a `C`" is one
-    /// compare at a constant index, whatever the depth (a range over
-    /// registration-order ids cannot express it: classes register in use
-    /// order, per engine, and a member knows its class only as a type).
-    pub display: Box<[Brand]>,
     pub instance_class: sys::JSClassRef,
     pub def: &'static ClassDefErased,
     /// The engine's [`HookState`] (it outlives the registry's entries): an
@@ -1159,7 +1168,7 @@ pub(crate) struct ClassInfo {
     pub hook_state: *const HookState,
 }
 
-/// An entry of [`ClassInfo::display`].
+/// An entry of [`ClassInfo`]'s brand display.
 #[derive(Clone, Copy)]
 pub(crate) struct Brand {
     /// The ancestor's `JsClass` type.
@@ -1167,6 +1176,10 @@ pub(crate) struct Brand {
     /// No `upcast` between the class and this ancestor: the ancestor's data
     /// is the payload's own data, at the payload's fixed data offset.
     pub direct: bool,
+}
+
+impl Brand {
+    const EMPTY: Brand = Brand { class_type: TypeId::of::<()>(), direct: false };
 }
 
 /// `ClassDef` without the marker type parameter.
@@ -1257,6 +1270,13 @@ fn root_classes() -> &'static RootClasses {
     })
 }
 
+/// Process-global immortal `JSClassRef` for Rust closure objects (avoids
+/// borrowing `EngineInner::classes` on every `Scope::function` / `internal_callback`).
+#[inline]
+pub(crate) fn closure_class() -> sys::JSClassRef {
+    root_classes().closure
+}
+
 pub(crate) struct ClassRegistry {
     pub classes: Vec<Box<ClassInfo>>,
     by_type: rustc_hash::FxHashMap<TypeId, ClassId>,
@@ -1266,8 +1286,6 @@ pub(crate) struct ClassRegistry {
     /// Parent JSClass of every wrapper class: carries the finalizer and marks
     /// objects whose private pointer is a `Header`.
     pub base: sys::JSClassRef,
-    /// Callable objects backed by Rust closures.
-    pub closure: sys::JSClassRef,
     /// Interface member functions (methods, accessors, statics, constructors):
     /// callable objects whose private data is a `MemberCall`. Not a `base`
     /// subclass: their private pointer is not a `Header`.
@@ -1284,6 +1302,8 @@ pub(crate) struct ClassRegistry {
     /// parsed by every realm (6% of its creation).
     spec_names: String,
     spec_data: Vec<i32>,
+    /// Class ids marked `SPEC_EAGER` (populated eagerly on realm creation).
+    pub eager_ids: Vec<ClassId>,
 }
 
 /// `installInterfaces` flags of a class: an exposed one (a property of the
@@ -1308,17 +1328,17 @@ pub(crate) fn is_eager_dom_interface(name: &str) -> bool {
 
 impl ClassRegistry {
     pub fn new() -> ClassRegistry {
-        let &RootClasses { base, closure, member, immutable_proto } = root_classes();
+        let &RootClasses { base, member, immutable_proto, .. } = root_classes();
         ClassRegistry {
             classes: Vec::new(),
             by_type: rustc_hash::FxHashMap::default(),
             placeholders: Vec::new(),
             base,
-            closure,
             member,
             immutable_proto,
             spec_names: String::new(),
             spec_data: Vec::new(),
+            eager_ids: Vec::new(),
         }
     }
 
@@ -1329,13 +1349,18 @@ impl ClassRegistry {
 
     fn push_spec(&mut self, name: &str, parent: Option<ClassId>, ctor_length: u32, exposed: bool, callback: bool) {
         debug_assert!(!name.contains('\n'), "class name {name:?} contains the spec separator");
+        let id = self.classes.len() as ClassId;
         if !self.classes.is_empty() {
             self.spec_names.push('\n');
         }
         self.spec_names.push_str(name);
+        let eager = is_eager_dom_interface(name);
+        if eager {
+            self.eager_ids.push(id);
+        }
         let flags = if exposed { SPEC_EXPOSED } else { 0 }
             | if callback { SPEC_CALLBACK } else { 0 }
-            | if is_eager_dom_interface(name) { SPEC_EAGER } else { 0 };
+            | if eager { SPEC_EAGER } else { 0 };
         self.spec_data.extend([parent.map_or(-1, |p| p as i32), ctor_length as i32, flags]);
         debug_assert_eq!(self.spec_data.len(), (self.classes.len() + 1) * SPEC_STRIDE);
     }
@@ -1357,6 +1382,7 @@ impl ClassRegistry {
         self.classes.clear();
         self.spec_names.clear();
         self.spec_data.clear();
+        self.eager_ids.clear();
         // The VM is gone, and the placeholder properties with it (the
         // engine resets its `HookState::placeholders`).
         self.placeholders.clear();
@@ -1386,25 +1412,38 @@ pub(crate) fn register<C: JsClass>(engine: &EngineInner) -> ClassId {
     };
     let own_upcast = shared.upcast.is_some();
     let mut display: Vec<Brand> = match parent {
-        Some(p) => reg.classes[p as usize]
-            .display
-            .iter()
-            .map(|b| Brand { class_type: b.class_type, direct: b.direct && !own_upcast })
-            .collect(),
+        Some(p) => {
+            let pinfo = &reg.classes[p as usize];
+            pinfo.display_inline[..pinfo.display_len as usize]
+                .iter()
+                .chain(pinfo.display_overflow.iter())
+                .map(|b| Brand { class_type: b.class_type, direct: b.direct && !own_upcast })
+                .collect()
+        }
         None => Vec::new(),
     };
     display.push(Brand { class_type: TypeId::of::<C>(), direct: true });
     debug_assert_eq!(display.len() - 1, C::DEPTH as usize, "{}: depth from the registry", C::NAME);
+    let mut display_inline = [Brand::EMPTY; INLINE_BRANDS];
+    let display_len = display.len().min(INLINE_BRANDS);
+    display_inline[..display_len].copy_from_slice(&display[..display_len]);
+    let display_overflow = if display.len() > INLINE_BRANDS {
+        display[INLINE_BRANDS..].to_vec().into_boxed_slice()
+    } else {
+        Box::new([])
+    };
     reg.push_spec(C::NAME, parent, shared.def.ctor_length, shared.def.exposed, shared.callback_interface);
     reg.classes.push(Box::new(ClassInfo {
+        class_type: TypeId::of::<C>(),
+        display_len: display_len as u8,
+        display_inline,
+        display_overflow,
         upcast: shared.upcast,
         global_receiver: shared.global_receiver,
         name: C::NAME,
         data_type: TypeId::of::<C::Data>(),
-        class_type: TypeId::of::<C>(),
         parent,
         parent_info,
-        display: display.into_boxed_slice(),
         instance_class: shared.instance_class,
         hook_state: &engine.hook_state,
         def: &shared.def,
@@ -1594,6 +1633,14 @@ pub(crate) struct MemberPayload {
 pub(crate) struct Header {
     pub tag: PayloadTag,
     pub class: ClassId,
+    pub kind: Kind,
+    /// An owned wrapper (`IdentityKey::OWNED`), which JavaScriptCore tracks
+    /// by these two bytes (`JSObjectMakeTrackedWrapper`). `[KEEP]` is ours:
+    /// nonzero while the owner wants the object kept; the collector reads it
+    /// while marking, possibly from another thread. `[DEAD]` is the
+    /// collector's: nonzero once the object is dead, after which the payload
+    /// comes back from `JSContextGroupTakeDeadTrackedWrappers`.
+    pub flags: [std::sync::atomic::AtomicU8; 2],
     /// The class's registry entry (null for closures); see `ClassInfo::parent_info`.
     pub info: *const ClassInfo,
     /// The realm the object was made in: the lean member dispatch gets its
@@ -1604,17 +1651,9 @@ pub(crate) struct Header {
     /// The same realm for the lean member dispatch: its context and the
     /// realm itself in two loads, with no reference count touched.
     pub core: Rc<crate::realm::RealmCore>,
-    /// An owned wrapper (`IdentityKey::OWNED`), which JavaScriptCore tracks
-    /// by these two bytes (`JSObjectMakeTrackedWrapper`). `[KEEP]` is ours:
-    /// nonzero while the owner wants the object kept; the collector reads it
-    /// while marking, possibly from another thread. `[DEAD]` is the
-    /// collector's: nonzero once the object is dead, after which the payload
-    /// comes back from `JSContextGroupTakeDeadTrackedWrappers`.
-    pub flags: [std::sync::atomic::AtomicU8; 2],
     /// An owned wrapper's object (null otherwise): not a reference the
     /// collector knows of, valid while `flags[DEAD]` is zero.
     pub object: std::cell::Cell<sys::JSObjectRef>,
-    pub kind: Kind,
     pub key: Option<IdentityKey>,
     pub data_type: TypeId,
     pub drop_fn: unsafe fn(*mut Header),
@@ -1702,12 +1741,12 @@ pub(crate) fn new_payload_with_info<T: 'static>(
         header: Header {
             tag: PayloadTag::Wrapper,
             class,
+            kind,
+            flags: [std::sync::atomic::AtomicU8::new(0), std::sync::atomic::AtomicU8::new(0)],
             info,
             realm_ref,
             core: realm.core.clone(),
-            flags: [std::sync::atomic::AtomicU8::new(0), std::sync::atomic::AtomicU8::new(0)],
             object: std::cell::Cell::new(ptr::null_mut()),
-            kind,
             key,
             data_type: TypeId::of::<T>(),
             drop_fn: drop_boxed::<T>,
@@ -1719,6 +1758,44 @@ pub(crate) fn new_payload_with_info<T: 'static>(
     Box::into_raw(b) as *mut Header
 }
 
+unsafe fn call_closure_boxed<F>(
+    scope: &Scope<'_>,
+    h: *mut Header,
+    this: Value<'_>,
+    args: Args<'_>,
+) -> JsResult<sys::JSValueRef>
+where
+    F: for<'a> Fn(&Scope<'a>, Value<'a>, Args<'a>) -> JsResult<Value<'a>> + 'static,
+{
+    // SAFETY: `h` was created by `new_closure_payload::<F>` as `Box<Boxed<F>>`.
+    let f = unsafe { &(*(h as *mut Boxed<F>)).data };
+    f(scope, this, args).map(|v| v.raw)
+}
+
+/// Allocates a single `Box<Boxed<F>>` payload for a Rust closure (no inner
+/// `Box<dyn Fn>` allocation), storing its monomorphized `ClosureCallFn` in
+/// `Header::info` (unused for `Kind::Closure`).
+#[inline]
+pub(crate) fn new_closure_payload<F>(
+    engine: &EngineInner,
+    realm: &Rc<crate::realm::RealmInner>,
+    f: F,
+) -> *mut Header
+where
+    F: for<'a> Fn(&Scope<'a>, Value<'a>, Args<'a>) -> JsResult<Value<'a>> + 'static,
+{
+    let call_fn: ClosureCallFn = call_closure_boxed::<F>;
+    new_payload_with_info(
+        engine,
+        u32::MAX,
+        call_fn as *const () as *const ClassInfo,
+        Kind::Closure,
+        realm,
+        None,
+        f,
+    )
+}
+
 unsafe fn upcast_erased<C, F>(p: *const u8) -> *const u8
 where
     C: JsClass,
@@ -1727,17 +1804,6 @@ where
     let f = unsafe { conjure::<F>() };
     // SAFETY: p points to a live C::Data (see data_of_header).
     f(unsafe { &*(p as *const C::Data) }) as *const _ as *const u8
-}
-
-/// # Safety
-/// `h` must be a live payload header.
-pub(crate) unsafe fn payload_data<'a, T: 'static>(h: *mut Header) -> Option<&'a T> {
-    unsafe {
-        if (*h).data_type != TypeId::of::<T>() {
-            return None;
-        }
-        Some(&(*(h as *mut Boxed<T>)).data)
-    }
 }
 
 unsafe extern "C" fn finalize_wrapper(object: sys::JSObjectRef) {
@@ -1867,8 +1933,9 @@ pub(crate) trait CallbackResult {
 impl CallbackResult for bool {}
 impl CallbackResult for () {}
 impl CallbackResult for sys::JSValueRef {
+    #[inline]
     fn root(&self, scope: &Scope<'_>) -> Option<crate::Persistent> {
-        if self.is_null() {
+        if self.is_null() || crate::value::is_non_cell(*self) {
             None
         } else {
             // SAFETY: this is the value just returned by the native callback.
@@ -1914,51 +1981,25 @@ pub(crate) unsafe fn guard_in<R: CallbackResult>(
 
 /// [`guard_in`] with the candidate already upgraded and checked by
 /// [`crate::realm::realm_if_ctx`] (`None`: look the realm up by `ctx`).
+///
+/// Directly generic over `F` (only ~12 entry-point trampolines call this, since
+/// `MemberCall` type-erases all WebIDL methods) so `catch_unwind` calls `body`
+/// directly with no `&mut dyn FnMut` vtable indirection.
 #[inline]
-pub(crate) unsafe fn guard_resolved<R: CallbackResult>(
-    ctx: sys::JSContextRef,
-    realm: Option<Rc<crate::realm::RealmInner>>,
-    exc: *mut sys::JSValueRef,
-    fallback: R,
-    body: impl FnOnce(&Scope<'_>) -> JsResult<R>,
-) -> R {
-    let mut body = Some(body);
-    let mut out = None;
-    let mut step = |scope: &Scope<'_>, step: Step| match step {
-        Step::Run => {
-            out = Some(body.take().expect("callback body runs once")(scope)?);
-            Ok(None)
-        }
-        Step::Root => Ok(out.as_ref().and_then(|v| v.root(scope))),
-    };
-    match unsafe { guard_erased(ctx, realm, exc, &mut step) } {
-        true => out.expect("successful callback result"),
-        false => fallback,
-    }
-}
-
-/// What [`guard_erased`] asks of the typed callback.
-enum Step {
-    /// Run the body, keeping its result.
-    Run,
-    /// Root the kept result (see [`CallbackResult::root`]).
-    Root,
-}
-
-/// The body of [`guard`]; returns whether the callback's result stands.
-/// Dev builds keep one copy. Release builds inline it so the `dyn` call
-/// disappears from the JS-to-native hot path.
-#[cfg_attr(not(debug_assertions), inline(always))]
-unsafe fn guard_erased(
+pub(crate) unsafe fn guard_resolved<R: CallbackResult, F>(
     ctx: sys::JSContextRef,
     candidate: Option<Rc<crate::realm::RealmInner>>,
     exc: *mut sys::JSValueRef,
-    step: &mut dyn FnMut(&Scope<'_>, Step) -> JsResult<Option<crate::Persistent>>,
-) -> bool {
+    fallback: R,
+    body: F,
+) -> R
+where
+    F: FnOnce(&Scope<'_>) -> JsResult<R>,
+{
     // The realm handle is released inside the unwind boundary (its drop may
     // dispose the realm and call hooks).
     let mut candidate = candidate;
-    let outcome = catch_unwind(AssertUnwindSafe(|| {
+    let outcome = catch_unwind(AssertUnwindSafe(move || {
         let tls = crate::engine::callback_tls();
         let terminating = &tls.terminating;
         let _depth = DepthGuard::enter_with(&tls.depth);
@@ -1972,57 +2013,86 @@ unsafe fn guard_erased(
         );
         let Some(realm) = realm else {
             unsafe { throw_message(ctx, "Execution context was destroyed.", exc) };
-            return false;
+            return None;
         };
         let scope = Scope::new(ctx, &realm);
-        let result = step(&scope, Step::Run);
+        let result = body(&scope);
         let hook = if matches!(result, Err(JsError::Terminated)) || terminating.get() {
             None
         } else {
             realm.native_callback_hook()
         };
-        // Error::Thrown already owns a Persistent. Other errors materialize only
-        // after the hook. Keep successful JS results protected until returning.
-        let _return_root = match (&hook, &result) {
-            (Some(_), Ok(_)) => step(&scope, Step::Root).ok().flatten(),
-            _ => None,
-        };
         if let Some(hook) = hook {
-            realm.run_native_callback_hook(&scope, hook);
+            guard_run_hook(&scope, &realm, hook, &result);
         }
         // Native code that ignored an inner termination must not let the
         // calling JS continue: treat the callback as terminated as well.
-        let result = match result {
-            Ok(_) if terminating.get() => Err(JsError::Terminated),
-            r => r,
-        };
         match result {
-            Ok(_) => true,
-            Err(JsError::Terminated) => {
-                // Keep terminating: page code may catch the rethrown value.
-                crate::engine::rearm_termination(ctx);
-                unsafe { throw_message_value(ctx, "JavaScript execution terminated.", exc) };
-                false
+            Ok(v) if !terminating.get() => Some(v),
+            Ok(_) => {
+                unsafe { guard_throw_error(&scope, ctx, JsError::Terminated, exc) };
+                None
             }
             Err(e) => {
-                unsafe { throw_into(&scope, &e, exc) };
-                false
+                unsafe { guard_throw_error(&scope, ctx, e, exc) };
+                None
             }
         }
     }));
     match outcome {
-        Ok(stands) => stands,
+        Ok(Some(v)) => v,
+        Ok(None) => fallback,
         Err(panic) => {
-            let msg = panic
-                .downcast_ref::<&str>()
-                .map(|s| s.to_string())
-                .or_else(|| panic.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "panic".into());
-            // Creating the error cannot unwind (no Rust callbacks involved).
-            unsafe { throw_message(ctx, &format!("Internal error: {msg}"), exc) };
-            false
+            unsafe { guard_throw_panic(ctx, panic, exc) };
+            fallback
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+fn guard_run_hook<R: CallbackResult>(
+    scope: &Scope<'_>,
+    realm: &crate::realm::RealmInner,
+    hook: crate::realm::NativeCallbackHook,
+    result: &JsResult<R>,
+) {
+    // Error::Thrown already owns a Persistent. Other errors materialize only
+    // after the hook. Keep successful JS results protected until returning.
+    let _return_root = match result {
+        Ok(v) => v.root(scope),
+        Err(_) => None,
+    };
+    realm.run_native_callback_hook(scope, hook);
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn guard_throw_error(scope: &Scope<'_>, ctx: sys::JSContextRef, err: JsError, exc: *mut sys::JSValueRef) {
+    match err {
+        JsError::Terminated => {
+            // Keep terminating: page code may catch the rethrown value.
+            crate::engine::rearm_termination(ctx);
+            unsafe { throw_message_value(ctx, "JavaScript execution terminated.", exc) };
+        }
+        e => unsafe { throw_into(scope, &e, exc) },
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn guard_throw_panic(
+    ctx: sys::JSContextRef,
+    panic: Box<dyn std::any::Any + Send>,
+    exc: *mut sys::JSValueRef,
+) {
+    let msg = panic
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "panic".into());
+    // Creating the error cannot unwind (no Rust callbacks involved).
+    unsafe { throw_message(ctx, &format!("Internal error: {msg}"), exc) };
 }
 
 /// Debug check of the invariant the lean dispatch rests on: a lean callback
@@ -2181,7 +2251,7 @@ unsafe fn this_data<'a, C: JsClass>(
         // A wrapper instance of another class (not this realm's global) is
         // neither a WindowProxy nor a foreign global, so fail immediately.
         if !this.is_null() && h != scope.global_payload() && unsafe { (*h).kind == Kind::Instance } {
-            return Err(JsError::Type("Illegal invocation".into()));
+            return Err(JsError::illegal_invocation());
         }
     }
     // A WindowProxy of an accessible (same-origin) popup stands for its Window: the Window's
@@ -2214,7 +2284,7 @@ unsafe fn this_data<'a, C: JsClass>(
 #[cold]
 #[inline(never)]
 unsafe fn popup_proxy_header(scope: &Scope<'_>, this: sys::JSObjectRef) -> Option<*mut Header> {
-    if this.is_null() {
+    if this.is_null() || !scope.engine_inner().has_popup_proxies() {
         return None;
     }
     // SAFETY: `this` is the receiver of the running callback.
@@ -2264,7 +2334,7 @@ fn this_data_global(scope: &Scope<'_>, this: sys::JSObjectRef, class: TypeId) ->
             }
         }
     }
-    Err(JsError::Type("Illegal invocation".into()))
+    Err(JsError::illegal_invocation())
 }
 
 unsafe fn global_receiver_erased<C, F>(scope: &Scope<'_>) -> Option<*const u8>
@@ -2288,24 +2358,25 @@ pub(crate) unsafe extern "C" fn member_call(
 ) -> sys::JSValueRef {
     unsafe {
         let payload = sys::JSObjectGetPrivate(function) as *const MemberPayload;
-        if let Some(invoke_h) = payload.as_ref().and_then(|p| p.pure) {
-            if let Some(v) = pure_member_call(&*payload, invoke_h, ctx, this, argc, argv, exc) {
-                return v;
-            }
-        }
-        // Read `this`'s header once for both the candidate realm and same-realm
-        // fast invoke, avoiding a second `JSObjectGetPrivate(this)` inside
-        // `method_invoke` / `setter_invoke` / `getter_invoke`.
+        // Read `this`'s header once for pure dispatch, candidate realm, and same-realm
+        // fast invoke, avoiding duplicate `JSObjectGetPrivate(this)` calls.
         let this_h = if !this.is_null() {
             let h = sys::JSObjectGetPrivate(this) as *mut Header;
             if !h.is_null() && (*h).tag == PayloadTag::Wrapper { h } else { ptr::null_mut() }
         } else {
             ptr::null_mut()
         };
+        if !this_h.is_null() {
+            if let Some(invoke_h) = payload.as_ref().and_then(|p| p.pure) {
+                if let Some(v) = pure_member_call(&*payload, invoke_h, this_h, ctx, this, argc, argv, exc) {
+                    return v;
+                }
+            }
+        }
         let candidate = (!this_h.is_null()).then(|| &(*this_h).realm_ref);
         guard_in(ctx, candidate, exc, ptr::null(), |scope| {
             if payload.is_null() {
-                return Err(JsError::Type("Illegal invocation".into()));
+                return Err(JsError::illegal_invocation());
             }
             let call = (*payload).call;
             if !this_h.is_null() && crate::realm::is_scope_realm(&(*this_h).realm_ref, scope) {
@@ -2342,6 +2413,9 @@ unsafe fn check_cross_realm_proxy(
     realm: &Option<&std::rc::Weak<crate::realm::RealmInner>>,
 ) -> JsResult<()> {
     if let Some(inner) = realm.and_then(|w| w.upgrade()) {
+        if !scope.engine_inner().has_cross_origin_delegate_installed() {
+            return Ok(());
+        }
         let realm = crate::Realm { inner };
         let obj = unsafe { Object::from_raw(scope.ctx, this) };
         if scope.engine_inner().has_cross_origin_delegate(scope, obj, &realm) {
@@ -2455,9 +2529,24 @@ pub(crate) unsafe fn data_of_header<'a, C: JsClass>(h: *mut Header) -> Option<&'
         if (*h).kind != Kind::Instance || (*h).info.is_null() {
             return None;
         }
-        // The brand: one compare at `C`'s depth in the receiver's display.
         let info: &ClassInfo = &*(*h).info;
-        let brand = info.display.get(C::DEPTH as usize)?;
+        // Exact-class fast path: zero display lookup, always direct.
+        if info.class_type == TypeId::of::<C>() {
+            let p = (h as *const u8).add(std::mem::offset_of!(Boxed<C::Data>, data));
+            debug_assert_eq!(p, ((*h).data_ptr)(h));
+            debug_assert_eq!((*h).data_type, TypeId::of::<C::Data>(), "an exact class payload holds `C::Data`");
+            return Some(&*(p as *const C::Data));
+        }
+        // The brand: one compare at `C`'s compile-time depth in the inline display.
+        let depth = C::DEPTH as usize;
+        let brand = if depth < INLINE_BRANDS {
+            if depth >= info.display_len as usize {
+                return None;
+            }
+            &info.display_inline[depth]
+        } else {
+            info.display_overflow.get(depth - INLINE_BRANDS)?
+        };
         if brand.class_type != TypeId::of::<C>() {
             return None;
         }
@@ -2493,7 +2582,7 @@ unsafe fn getter_invoke_h<C: JsClass>(
     _this: sys::JSObjectRef,
     f: *const (),
 ) -> JsResult<sys::JSValueRef> {
-    let data = unsafe { data_of_header::<C>(h) }.ok_or_else(|| JsError::Type("Illegal invocation".into()))?;
+    let data = unsafe { data_of_header::<C>(h) }.ok_or_else(JsError::illegal_invocation)?;
     // SAFETY: stored by `ClassDef::pure_getter_typed` from this fn-pointer type.
     let f: GetterFn<C> = unsafe { std::mem::transmute(f) };
     f(scope, data).map(|v| v.raw)
@@ -2522,7 +2611,7 @@ unsafe fn setter_invoke_args_h<C: JsClass>(
     let data = unsafe { data_of_header::<C>(h) }?;
     // SAFETY: stored by `ClassDef::accessor` / `pure_accessor_typed` from this fn-pointer type.
     let f: SetterFn<C> = unsafe { std::mem::transmute(f) };
-    Some(f(scope, data, args.get(0)).map(|()| unsafe { sys::JSValueMakeUndefined(scope.ctx) }))
+    Some(f(scope, data, args.get(0)).map(|()| unsafe { crate::value::undefined_raw(scope.ctx) }))
 }
 
 /// The object a receiver-aware member gets: the receiver itself, or the
@@ -2682,14 +2771,21 @@ unsafe fn setter_invoke<C: JsClass>(
         let value = args.get(0).raw;
         return member_in_receiver_realm(scope, realm, |s| {
             f(s, data, unsafe { Value::from_raw(s.ctx, value) })?;
-            Ok(unsafe { sys::JSValueMakeUndefined(s.ctx) })
+            Ok(unsafe { crate::value::undefined_raw(s.ctx) })
         });
     }
     f(scope, data, args.get(0))?;
-    Ok(unsafe { sys::JSValueMakeUndefined(scope.ctx) })
+    Ok(unsafe { crate::value::undefined_raw(scope.ctx) })
 }
 
 pub(crate) unsafe fn is_cross_origin_window_proxy(scope: &Scope<'_>, this: sys::JSObjectRef) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let engine = scope.engine_inner();
+    if !engine.has_cross_origin_window_proxies() {
+        return false;
+    }
     let obj = unsafe { Object::from_raw(scope.ctx, this) };
     let Some(realm) = scope.object_realm(obj) else { return false };
     if realm.id() == scope.realm_id() {
@@ -2699,25 +2795,30 @@ pub(crate) unsafe fn is_cross_origin_window_proxy(scope: &Scope<'_>, this: sys::
     let Ok(target) = realm.scope() else { return true };
     target.is_cross_origin_window(obj)
         || (target.is_popup_window_proxy(obj) && target.accessible_popup_window(obj).ok().flatten().is_none())
-        || scope.engine_inner().has_cross_origin_delegate(scope, obj, &realm)
+        || engine.has_cross_origin_delegate(scope, obj, &realm)
 }
 
 unsafe fn lenient_getter_invoke<C: JsClass>(
     scope: &Scope<'_>,
     this: sys::JSObjectRef,
-    args: Args<'_>,
+    _args: Args<'_>,
     f: *const (),
 ) -> JsResult<sys::JSValueRef> {
-    if unsafe { is_cross_origin_window_proxy(scope, this) } {
-        return Err(JsError::dom("SecurityError", "Blocked a frame from accessing a cross-origin frame."));
-    }
-    match unsafe { getter_invoke::<C>(scope, this, args, f) } {
-        Ok(v) => Ok(v),
-        Err(JsError::Type(_)) if unsafe { this_data::<C>(scope, this) }.is_err() => {
-            Ok(unsafe { sys::JSValueMakeUndefined(scope.ctx) })
+    let (data, realm) = match unsafe { this_data::<C>(scope, this) } {
+        Ok(pair) => pair,
+        Err(JsError::Type(_)) => {
+            unsafe { reject_if_cross_origin_window_proxy(scope, this) }?;
+            return Ok(unsafe { crate::value::undefined_raw(scope.ctx) });
         }
-        Err(e) => Err(e),
+        Err(e) => return Err(e),
+    };
+    unsafe { check_cross_realm_proxy(scope, this, &realm) }?;
+    // SAFETY: stored by `ClassDef::lenient_accessor` / `global_lenient_accessor` from this fn-pointer type.
+    let f: GetterFn<C> = unsafe { std::mem::transmute(f) };
+    if let Some(realm) = realm {
+        return member_in_receiver_realm(scope, realm, |s| f(s, data).map(|v| v.raw));
     }
+    f(scope, data).map(|v| v.raw)
 }
 
 unsafe fn lenient_setter_invoke<C: JsClass>(
@@ -2726,13 +2827,26 @@ unsafe fn lenient_setter_invoke<C: JsClass>(
     args: Args<'_>,
     f: *const (),
 ) -> JsResult<sys::JSValueRef> {
-    if unsafe { is_cross_origin_window_proxy(scope, this) } {
-        return Err(JsError::dom("SecurityError", "Blocked a frame from accessing a cross-origin frame."));
+    let (data, realm) = match unsafe { this_data::<C>(scope, this) } {
+        Ok(pair) => pair,
+        Err(JsError::Type(_)) => {
+            unsafe { reject_if_cross_origin_window_proxy(scope, this) }?;
+            return Ok(unsafe { crate::value::undefined_raw(scope.ctx) });
+        }
+        Err(e) => return Err(e),
+    };
+    unsafe { check_cross_realm_proxy(scope, this, &realm) }?;
+    // SAFETY: stored by `ClassDef::lenient_accessor` / `global_lenient_accessor` from this fn-pointer type.
+    let f: SetterFn<C> = unsafe { std::mem::transmute(f) };
+    if let Some(realm) = realm {
+        let value = args.get(0).raw;
+        return member_in_receiver_realm(scope, realm, |s| {
+            f(s, data, unsafe { Value::from_raw(s.ctx, value) })?;
+            Ok(unsafe { crate::value::undefined_raw(s.ctx) })
+        });
     }
-    if unsafe { this_data::<C>(scope, this) }.is_err() {
-        return Ok(unsafe { sys::JSValueMakeUndefined(scope.ctx) });
-    }
-    unsafe { setter_invoke::<C>(scope, this, args, f) }
+    f(scope, data, args.get(0))?;
+    Ok(unsafe { crate::value::undefined_raw(scope.ctx) })
 }
 
 /// Setter of a `[PutForwards]` attribute (see [`ClassDef::put_forwards`]).
@@ -2774,7 +2888,7 @@ unsafe fn static_invoke(
     f(scope, args).map(|v| v.raw)
 }
 
-/// Called by the realm's JS constructor shim as `native(newTarget, argsArray)`.
+/// Called by the realm's JS constructor shim as `native(newTarget, ...args)`.
 unsafe fn ctor_invoke(
     scope: &Scope<'_>,
     _this: sys::JSObjectRef,
@@ -2783,24 +2897,9 @@ unsafe fn ctor_invoke(
 ) -> JsResult<sys::JSValueRef> {
     // SAFETY: stored by `ClassDef::constructor` from this fn-pointer type.
     let f: CtorFn = unsafe { std::mem::transmute(f) };
-    let ctx = scope.ctx;
     let new_target = a.get(0).as_object().ok_or_else(|| JsError::Type("Illegal constructor".into()))?;
-    let list = a.get(1).as_object().ok_or_else(|| JsError::Type("Illegal constructor".into()))?;
-    let len = list.get_atom("length")?.to_number()? as usize;
-    // Arguments stay reachable through `list` (a live argument array).
-    if len <= 8 {
-        let mut inline = [ptr::null(); 8];
-        for (i, slot) in inline[..len].iter_mut().enumerate() {
-            *slot = list.get_index(i as u32)?.raw;
-        }
-        let args = Args { ctx, raw: &inline[..len] };
-        return f(scope, new_target, args).map(|o| o.raw as sys::JSValueRef);
-    }
-    let mut raw = Vec::with_capacity(len);
-    for i in 0..len {
-        raw.push(list.get_index(i as u32)?.raw);
-    }
-    let args = Args { ctx, raw: &raw };
+    let raw = if a.raw.len() > 1 { &a.raw[1..] } else { &[][..] };
+    let args = Args { ctx: scope.ctx, raw };
     f(scope, new_target, args).map(|o| o.raw as sys::JSValueRef)
 }
 
@@ -2814,59 +2913,54 @@ where
     Ok(f(scope, data, index)?.map(|v| v.raw))
 }
 
-unsafe fn named_erased<C, F>(scope: &Scope<'_>, h: *mut Header, name: &[u16]) -> JsResult<Option<sys::JSValueRef>>
+unsafe fn named_erased<C, F>(
+    scope: &Scope<'_>,
+    h: *mut Header,
+    name: sys::JSStringRef,
+) -> JsResult<Option<sys::JSValueRef>>
 where
     C: JsClass,
     F: for<'s> Fn(&Scope<'s>, &C::Data, &str) -> JsResult<Option<Value<'s>>> + Copy + 'static,
 {
     let data = unsafe { hook_data::<C>(scope, h) }?;
     let f = unsafe { conjure::<F>() };
-    const STACK: usize = 128;
-    if name.len() <= STACK {
-        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); STACK];
-        let mut all_ascii = true;
-        for (i, &u) in name.iter().enumerate() {
-            if u >= 0x80 {
-                all_ascii = false;
-                break;
-            }
-            buf[i].write(u as u8);
-        }
-        if all_ascii {
-            // SAFETY: `buf[..name.len()]` was initialized with ASCII bytes (< 0x80).
-            let s = unsafe {
-                std::str::from_utf8_unchecked(std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), name.len()))
-            };
-            return Ok(f(scope, data, s)?.map(|v| v.raw));
-        }
-    }
-    let owned = crate::string::utf16_to_string(name);
-    Ok(f(scope, data, &owned)?.map(|v| v.raw))
+    unsafe { crate::string::with_js_string_str(name, |s| Ok(f(scope, data, s)?.map(|v| v.raw))) }
 }
 
-unsafe fn named_utf16_erased<C, F>(scope: &Scope<'_>, h: *mut Header, name: &[u16]) -> JsResult<Option<sys::JSValueRef>>
+unsafe fn named_utf16_erased<C, F>(
+    scope: &Scope<'_>,
+    h: *mut Header,
+    name: sys::JSStringRef,
+) -> JsResult<Option<sys::JSValueRef>>
 where
     C: JsClass,
     F: for<'s> Fn(&Scope<'s>, &C::Data, &[u16]) -> JsResult<Option<Value<'s>>> + Copy + 'static,
 {
     let data = unsafe { hook_data::<C>(scope, h) }?;
     let f = unsafe { conjure::<F>() };
-    Ok(f(scope, data, name)?.map(|v| v.raw))
+    Ok(f(scope, data, unsafe { utf16_of(name) })?.map(|v| v.raw))
 }
 
-unsafe fn named_set_erased<C, F>(scope: &Scope<'_>, h: *mut Header, name: &[u16], v: sys::JSValueRef) -> JsResult<bool>
+unsafe fn named_set_erased<C, F>(
+    scope: &Scope<'_>,
+    h: *mut Header,
+    name: sys::JSStringRef,
+    v: sys::JSValueRef,
+) -> JsResult<bool>
 where
     C: JsClass,
     F: for<'s> Fn(&Scope<'s>, &C::Data, &str, Value<'s>) -> JsResult<bool> + Copy + 'static,
 {
     let data = unsafe { hook_data::<C>(scope, h) }?;
-    unsafe { conjure::<F>()(scope, data, &String::from_utf16_lossy(name), Value::from_raw(scope.ctx, v)) }
+    let f = unsafe { conjure::<F>() };
+    let val = unsafe { Value::from_raw(scope.ctx, v) };
+    unsafe { crate::string::with_js_string_str(name, |s| f(scope, data, s, val)) }
 }
 
 unsafe fn named_set_utf16_erased<C, F>(
     scope: &Scope<'_>,
     h: *mut Header,
-    name: &[u16],
+    name: sys::JSStringRef,
     v: sys::JSValueRef,
 ) -> JsResult<bool>
 where
@@ -2874,27 +2968,35 @@ where
     F: for<'s> Fn(&Scope<'s>, &C::Data, &[u16], Value<'s>) -> JsResult<bool> + Copy + 'static,
 {
     let data = unsafe { hook_data::<C>(scope, h) }?;
-    unsafe { conjure::<F>()(scope, data, name, Value::from_raw(scope.ctx, v)) }
+    unsafe { conjure::<F>()(scope, data, utf16_of(name), Value::from_raw(scope.ctx, v)) }
 }
 
-unsafe fn named_delete_erased<C, F>(scope: &Scope<'_>, h: *mut Header, name: &[u16]) -> JsResult<bool>
+unsafe fn named_delete_erased<C, F>(
+    scope: &Scope<'_>,
+    h: *mut Header,
+    name: sys::JSStringRef,
+) -> JsResult<bool>
 where
     C: JsClass,
     F: for<'s> Fn(&Scope<'s>, &C::Data, &str) -> JsResult<bool> + Copy + 'static,
 {
     let data = unsafe { hook_data::<C>(scope, h) }?;
     let f = unsafe { conjure::<F>() };
-    f(scope, data, &String::from_utf16_lossy(name))
+    unsafe { crate::string::with_js_string_str(name, |s| f(scope, data, s)) }
 }
 
-unsafe fn named_delete_utf16_erased<C, F>(scope: &Scope<'_>, h: *mut Header, name: &[u16]) -> JsResult<bool>
+unsafe fn named_delete_utf16_erased<C, F>(
+    scope: &Scope<'_>,
+    h: *mut Header,
+    name: sys::JSStringRef,
+) -> JsResult<bool>
 where
     C: JsClass,
     F: for<'s> Fn(&Scope<'s>, &C::Data, &[u16]) -> JsResult<bool> + Copy + 'static,
 {
     let data = unsafe { hook_data::<C>(scope, h) }?;
     let f = unsafe { conjure::<F>() };
-    f(scope, data, name)
+    f(scope, data, unsafe { utf16_of(name) })
 }
 
 unsafe fn names_erased<C, F>(scope: &Scope<'_>, h: *mut Header) -> JsResult<Vec<JsString>>
@@ -2923,6 +3025,32 @@ unsafe fn hook_data<'a, C: JsClass>(_scope: &Scope<'_>, h: *mut Header) -> JsRes
     // SAFETY: h is a live payload header (the hook's object); `info` entries
     // live as long as the registry.
     unsafe { data_of_header::<C>(h) }.ok_or_else(|| JsError::Type("Illegal invocation".into()))
+}
+
+/// Parses a canonical array index from Latin-1 bytes ("0", "17"; not "01", "-1", "4294967295").
+#[inline]
+fn array_index_bytes(name: &[u8]) -> Option<u32> {
+    if name.is_empty() || name.len() > 10 || (name.len() > 1 && name[0] == b'0') {
+        return None;
+    }
+    let mut n: u64 = 0;
+    for &c in name {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        n = n * 10 + u64::from(c - b'0');
+    }
+    (n < u32::MAX as u64).then_some(n as u32)
+}
+
+/// Parses a canonical array index from a `JSStringRef` without widening 8-bit strings.
+#[inline]
+unsafe fn array_index_js(name: sys::JSStringRef) -> Option<u32> {
+    match unsafe { crate::string::stored_units(name) } {
+        Some(crate::StringUnits::Latin1(b)) => array_index_bytes(b),
+        Some(crate::StringUnits::Utf16(u)) => array_index(u),
+        None => array_index(unsafe { utf16_of(name) }),
+    }
 }
 
 /// Parses a canonical array index ("0", "17"; not "01", "-1", "4294967295").
@@ -2985,8 +3113,7 @@ pub(crate) unsafe fn wrapper_realm<'a>(
     }
 }
 
-unsafe fn hook_ctx(scope: &Scope<'_>, object: sys::JSObjectRef) -> Option<HookCtx> {
-    let h = unsafe { sys::JSObjectGetPrivate(object) } as *mut Header;
+unsafe fn hook_ctx_from_header(scope: &Scope<'_>, h: *mut Header) -> Option<HookCtx> {
     if h.is_null() {
         return None;
     }
@@ -3021,6 +3148,26 @@ unsafe fn hook_ctx(scope: &Scope<'_>, object: sys::JSObjectRef) -> Option<HookCt
     })
 }
 
+/// Reads `object`'s wrapper payload header once for property hooks: checks
+/// `ordinary_only` and returns `None` when hooks are disabled or `object` has
+/// no wrapper header.
+#[inline]
+unsafe fn hook_wrapper_header(object: sys::JSObjectRef) -> Option<*mut Header> {
+    if object.is_null() {
+        return None;
+    }
+    unsafe {
+        let h = sys::JSObjectGetPrivate(object) as *mut Header;
+        if h.is_null() || (*h).tag != PayloadTag::Wrapper || (*h).kind != Kind::Instance || (*h).info.is_null() {
+            return None;
+        }
+        if (*(*(*h).info).hook_state).ordinary_only.get() {
+            return None;
+        }
+        Some(h)
+    }
+}
+
 /// The property hooks' switches, one per engine (`EngineInner::hook_state`).
 /// Every object whose hooks read them is a wrapper of that engine, whose
 /// payload leads here through its class entry (`ClassInfo::hook_state`):
@@ -3044,18 +3191,11 @@ pub(crate) struct HookState {
 #[inline]
 unsafe fn hook_state_of<'a>(h: *mut Header) -> Option<&'a HookState> {
     unsafe {
-        if h.is_null() || (*h).tag != PayloadTag::Wrapper || (*h).info.is_null() {
+        if h.is_null() || (*h).tag != PayloadTag::Wrapper || (*h).kind != Kind::Instance || (*h).info.is_null() {
             return None;
         }
         Some(&*(*(*h).info).hook_state)
     }
-}
-
-/// Whether the property hooks of `object` are switched off (see
-/// [`HookState::ordinary_only`]).
-#[inline]
-unsafe fn ordinary_only_on(object: sys::JSObjectRef) -> bool {
-    unsafe { hook_state_of(sys::JSObjectGetPrivate(object) as *mut Header) }.is_some_and(|s| s.ordinary_only.get())
 }
 
 /// Runs `f` with the property hooks switched off (see
@@ -3163,10 +3303,16 @@ unsafe extern "C" fn call_object_hook(
     exc: *mut sys::JSValueRef,
 ) -> sys::JSValueRef {
     unsafe {
-        guard_in(ctx, wrapper_realm(function), exc, ptr::null(), |scope| {
+        let h = if !function.is_null() {
             let h = sys::JSObjectGetPrivate(function) as *mut Header;
-            if h.is_null() || (*h).tag != PayloadTag::Wrapper || (*h).info.is_null() {
-                return Err(JsError::Type("Illegal invocation".into()));
+            if !h.is_null() && (*h).tag == PayloadTag::Wrapper { h } else { ptr::null_mut() }
+        } else {
+            ptr::null_mut()
+        };
+        let candidate = (!h.is_null()).then(|| &(*h).realm_ref);
+        guard_in(ctx, candidate, exc, ptr::null(), |scope| {
+            if h.is_null() || (*h).info.is_null() {
+                return Err(JsError::illegal_invocation());
             }
             let Some((invoke, f)) = (*(*h).info).def.call else {
                 return Err(JsError::Type("Object is not callable".into()));
@@ -3188,16 +3334,15 @@ unsafe extern "C" fn get_property_hook(
     name: sys::JSStringRef,
     exc: *mut sys::JSValueRef,
 ) -> sys::JSValueRef {
-    if unsafe { ordinary_only_on(object) } {
+    let Some(h) = (unsafe { hook_wrapper_header(object) }) else {
         return ptr::null();
-    }
+    };
     unsafe {
-        guard_in(ctx, wrapper_realm(object), exc, ptr::null(), |scope| {
-            let Some(hc) = hook_ctx(scope, object) else { return Ok(ptr::null()) };
-            let units = utf16_of(name);
+        guard_in(ctx, Some(&(*h).realm_ref), exc, ptr::null(), |scope| {
+            let Some(hc) = hook_ctx_from_header(scope, h) else { return Ok(ptr::null()) };
             let get = |scope: &Scope<'_>| -> JsResult<sys::JSValueRef> {
-                if let Some(idx) = array_index(units) {
-                    if let Some(f) = hc.indexed {
+                if let Some(f) = hc.indexed {
+                    if let Some(idx) = array_index_js(name) {
                         return Ok(f(scope, hc.header, idx)?.unwrap_or(ptr::null()));
                     }
                 }
@@ -3205,7 +3350,7 @@ unsafe extern "C" fn get_property_hook(
                     if !hc.override_builtins && on_prototype_chain(scope.ctx, object, name) {
                         return Ok(ptr::null());
                     }
-                    return Ok(match f(scope, hc.header, units)? {
+                    return Ok(match f(scope, hc.header, name)? {
                         // An own property shadows the named property.
                         Some(_) if hc.legacy && has_ordinary_property(scope, object, name) => ptr::null(),
                         Some(value) => value,
@@ -3235,22 +3380,15 @@ unsafe extern "C" fn own_value_hook(
     name: sys::JSStringRef,
     exc: *mut sys::JSValueRef,
 ) -> sys::JSValueRef {
-    if unsafe { ordinary_only_on(object) } {
+    let Some(h) = (unsafe { hook_wrapper_header(object) }) else {
         return ptr::null();
-    }
+    };
     unsafe {
-        let realm = wrapper_realm(object);
-        guard_in(ctx, realm, exc, ptr::null(), |scope| {
-            let Some(realm) = realm else { return Ok(ptr::null()) };
-            let h = sys::JSObjectGetPrivate(object) as *mut Header;
-            // SAFETY: a wrapper's payload; `info` lives as long as the registry.
+        let realm = &(*h).realm_ref;
+        guard_in(ctx, Some(realm), exc, ptr::null(), |scope| {
             let info = (*h).info;
-            if info.is_null() {
-                return Ok(ptr::null());
-            }
             let Some(f) = (*info).def.own_value else { return Ok(ptr::null()) };
-            let units = utf16_of(name);
-            let get = |scope: &Scope<'_>| -> JsResult<sys::JSValueRef> { Ok(f(scope, h, units)?.unwrap_or(ptr::null())) };
+            let get = |scope: &Scope<'_>| -> JsResult<sys::JSValueRef> { Ok(f(scope, h, name)?.unwrap_or(ptr::null())) };
             if !crate::realm::is_scope_realm(realm, scope) {
                 return match in_receiver_realm(realm, get) {
                     // A closed realm: the [[Get]] decides.
@@ -3278,7 +3416,8 @@ unsafe extern "C" fn get_by_index_hook(
     // The switches come from the receiver's payload, which the lean read
     // needs anyway.
     let h = unsafe { sys::JSObjectGetPrivate(object) } as *mut Header;
-    if let Some(state) = unsafe { hook_state_of(h) } {
+    let state = unsafe { hook_state_of(h) };
+    if let Some(state) = state {
         if state.ordinary_only.get() {
             return ptr::null();
         }
@@ -3288,9 +3427,14 @@ unsafe extern "C" fn get_by_index_hook(
             }
         }
     }
+    let valid_h = state.is_some();
     unsafe {
-        guard_in(ctx, wrapper_realm(object), exc, ptr::null(), |scope| {
-            let Some(hc) = hook_ctx(scope, object) else { return Ok(ptr::null()) };
+        let candidate = valid_h.then(|| &(*h).realm_ref);
+        guard_in(ctx, candidate, exc, ptr::null(), |scope| {
+            if !valid_h {
+                return Ok(ptr::null());
+            }
+            let Some(hc) = hook_ctx_from_header(scope, h) else { return Ok(ptr::null()) };
             let Some(f) = hc.indexed else { return Ok(ptr::null()) };
             let get = |scope: &Scope<'_>| -> JsResult<sys::JSValueRef> {
                 Ok(f(scope, hc.header, index)?.unwrap_or(ptr::null()))
@@ -3330,12 +3474,12 @@ unsafe extern "C" fn set_by_index_hook(
     value: sys::JSValueRef,
     exc: *mut sys::JSValueRef,
 ) -> bool {
-    if unsafe { ordinary_only_on(object) } {
+    let Some(h) = (unsafe { hook_wrapper_header(object) }) else {
         return false;
-    }
+    };
     unsafe {
-        guard_in(ctx, wrapper_realm(object), exc, false, |scope| {
-            let Some(hc) = hook_ctx(scope, object) else { return Ok(false) };
+        guard_in(ctx, Some(&(*h).realm_ref), exc, false, |scope| {
+            let Some(hc) = hook_ctx_from_header(scope, h) else { return Ok(false) };
             let mut buf = [0u16; 10];
             let mut n = index;
             let mut pos = buf.len();
@@ -3348,20 +3492,18 @@ unsafe extern "C" fn set_by_index_hook(
                 }
             }
             let name = &buf[pos..];
+            let js_name = JsString::from_utf16(name);
             let Some(f) = hc.named_set else {
                 // A legacy platform object refuses the write the way a
                 // read-only property does (see `set_property_hook`): the
                 // ordinary put that follows stops at the placeholder.
-                if hc.legacy && hc.indexed.is_some() {
-                    let js_name = JsString::from_utf16(name);
-                    if !has_ordinary_property(scope, object, js_name.as_raw()) {
-                        leave_placeholder(scope, object, js_name.as_raw());
-                        return Ok(false);
-                    }
+                if hc.legacy && hc.indexed.is_some() && !has_ordinary_property(scope, object, js_name.as_raw()) {
+                    leave_placeholder(scope, object, js_name.as_raw());
+                    return Ok(false);
                 }
                 return Ok(true);
             };
-            let set = |scope: &Scope<'_>| f(scope, hc.header, name, value);
+            let set = |scope: &Scope<'_>| f(scope, hc.header, js_name.as_raw(), value);
             if let Some(realm) = hc.foreign_realm(scope) {
                 return in_receiver_realm(realm, set);
             }
@@ -3383,19 +3525,20 @@ pub(crate) unsafe extern "C" fn member_call_data(
 ) -> sys::JSValueRef {
     unsafe {
         let payload = data as *const MemberPayload;
-        if let Some(invoke_h) = payload.as_ref().and_then(|p| p.pure) {
-            if let Some(v) = pure_member_call(&*payload, invoke_h, ctx, this, argc, argv, exc) {
-                return v;
-            }
-        }
-        // Read `this`'s header once for same-realm fast invoke, avoiding a second
-        // `JSObjectGetPrivate(this)` inside `method_invoke` / `setter_invoke` / `getter_invoke`.
+        // Read `this`'s header once for pure dispatch and same-realm fast invoke.
         let this_h = if !this.is_null() {
             let h = sys::JSObjectGetPrivate(this) as *mut Header;
             if !h.is_null() && (*h).tag == PayloadTag::Wrapper { h } else { ptr::null_mut() }
         } else {
             ptr::null_mut()
         };
+        if !this_h.is_null() {
+            if let Some(invoke_h) = payload.as_ref().and_then(|p| p.pure) {
+                if let Some(v) = pure_member_call(&*payload, invoke_h, this_h, ctx, this, argc, argv, exc) {
+                    return v;
+                }
+            }
+        }
         // The function's own realm is the one JSC calls it in. Upgraded here,
         // with no reference into the cell kept: the call may dispose the realm,
         // which clears it.
@@ -3406,7 +3549,7 @@ pub(crate) unsafe extern "C" fn member_call_data(
         };
         guard_resolved(ctx, realm, exc, ptr::null(), |scope| {
             if payload.is_null() {
-                return Err(JsError::Type("Illegal invocation".into()));
+                return Err(JsError::illegal_invocation());
             }
             let call = (*payload).call;
             if !this_h.is_null() && crate::realm::is_scope_realm(&(*this_h).realm_ref, scope) {
@@ -3429,6 +3572,7 @@ pub(crate) unsafe extern "C" fn member_call_data(
 unsafe fn pure_member_call(
     payload: &MemberPayload,
     invoke_h: MethodHFn,
+    h: *mut Header,
     caller_ctx: sys::JSContextRef,
     this: sys::JSObjectRef,
     argc: usize,
@@ -3436,13 +3580,6 @@ unsafe fn pure_member_call(
     exc: *mut sys::JSValueRef,
 ) -> Option<sys::JSValueRef> {
     unsafe {
-        if this.is_null() {
-            return None;
-        }
-        let h = sys::JSObjectGetPrivate(this) as *mut Header;
-        if h.is_null() || (*h).tag != PayloadTag::Wrapper {
-            return None;
-        }
         // `live` lends the realm without a count: sound only because nothing
         // below runs page script (see `LeanCall`).
         let (ctx, realm) = (*h).core.live()?;
@@ -3517,7 +3654,7 @@ pub(crate) unsafe extern "C" fn named_properties_get(
             if on_prototype_chain(ctx, object, name) {
                 return Ok(ptr::null());
             }
-            let value = named.resolve(scope, &String::from_utf16_lossy(utf16_of(name)))?;
+            let value = crate::string::with_js_string_str(name, |s| named.resolve(scope, s))?;
             Ok(value.map_or(ptr::null(), |v| v.raw))
         })
     }
@@ -3532,14 +3669,13 @@ unsafe extern "C" fn define_own_property_hook(
     result: *mut bool,
     exc: *mut sys::JSValueRef,
 ) -> bool {
-    if unsafe { ordinary_only_on(object) } {
+    let Some(h) = (unsafe { hook_wrapper_header(object) }) else {
         return false;
-    }
+    };
     unsafe {
-        guard_in(ctx, wrapper_realm(object), exc, false, |scope| {
-            let Some(hc) = hook_ctx(scope, object) else { return Ok(false) };
-            let units = utf16_of(name);
-            if hc.indexed.is_some() && array_index(units).is_some() {
+        guard_in(ctx, Some(&(*h).realm_ref), exc, false, |scope| {
+            let Some(hc) = hook_ctx_from_header(scope, h) else { return Ok(false) };
+            if hc.indexed.is_some() && array_index_js(name).is_some() {
                 if hc.named_set.is_none() || is_accessor {
                     // WebIDL LegacyPlatformObject [[DefineOwnProperty]]: an array index without an
                     // indexed setter cannot be defined, and with a setter an accessor descriptor
@@ -3551,7 +3687,7 @@ unsafe extern "C" fn define_own_property_hook(
             if let Some(f) = hc.named {
                 let visible = |scope: &Scope<'_>| -> JsResult<bool> {
                     Ok((hc.override_builtins || !on_prototype_chain(scope.ctx, object, name))
-                        && f(scope, hc.header, units)?.is_some())
+                        && f(scope, hc.header, name)?.is_some())
                 };
                 let visible = if let Some(realm) = hc.foreign_realm(scope) {
                     in_receiver_realm(realm, visible)?
@@ -3583,14 +3719,13 @@ unsafe extern "C" fn set_property_hook(
     value: sys::JSValueRef,
     exc: *mut sys::JSValueRef,
 ) -> bool {
-    if unsafe { ordinary_only_on(object) } {
+    let Some(h) = (unsafe { hook_wrapper_header(object) }) else {
         return false;
-    }
+    };
     unsafe {
-        guard_in(ctx, wrapper_realm(object), exc, false, |scope| {
-            let Some(hc) = hook_ctx(scope, object) else { return Ok(false) };
-            let units = utf16_of(name);
-            if hc.indexed.is_some() && array_index(units).is_some() && hc.named_set.is_none() {
+        guard_in(ctx, Some(&(*h).realm_ref), exc, false, |scope| {
+            let Some(hc) = hook_ctx_from_header(scope, h) else { return Ok(false) };
+            if hc.indexed.is_some() && hc.named_set.is_none() && array_index_js(name).is_some() {
                 // Indexed properties without a setter are read-only, and no
                 // index past the end can be defined either.
                 if hc.legacy && !has_ordinary_property(scope, object, name) {
@@ -3607,7 +3742,7 @@ unsafe extern "C" fn set_property_hook(
                     // visible named property fails.
                     let visible = |scope: &Scope<'_>| -> JsResult<bool> {
                         Ok((hc.override_builtins || !on_prototype_chain(scope.ctx, object, name))
-                            && f(scope, hc.header, units)?.is_some())
+                            && f(scope, hc.header, name)?.is_some())
                     };
                     let visible = if let Some(realm) = hc.foreign_realm(scope) {
                         in_receiver_realm(realm, visible)?
@@ -3629,7 +3764,7 @@ unsafe extern "C" fn set_property_hook(
                     if !hc.override_builtins && !hc.set_all_names && on_prototype_chain(scope.ctx, object, name) {
                         return Ok(false);
                     }
-                    return f(scope, hc.header, units, value);
+                    return f(scope, hc.header, name, value);
                 }
                 Ok(false)
             };
@@ -3650,18 +3785,18 @@ unsafe fn refused_delete(
     hc: &HookCtx,
     object: sys::JSObjectRef,
     name: sys::JSStringRef,
-    units: &[u16],
+    is_index: Option<u32>,
 ) -> JsResult<bool> {
     unsafe {
         let supported = |scope: &Scope<'_>| -> JsResult<bool> {
-            if let (Some(idx), Some(f)) = (array_index(units), hc.indexed) {
+            if let (Some(idx), Some(f)) = (is_index, hc.indexed) {
                 return Ok(f(scope, hc.header, idx)?.is_some());
             }
             let Some(f) = hc.named else { return Ok(false) };
             if hc.named_delete.is_some() || (!hc.override_builtins && on_prototype_chain(scope.ctx, object, name)) {
                 return Ok(false);
             }
-            Ok(f(scope, hc.header, units)?.is_some())
+            Ok(f(scope, hc.header, name)?.is_some())
         };
         let supported = match hc.foreign_realm(scope) {
             Some(realm) => match in_receiver_realm(realm, supported) {
@@ -3674,7 +3809,7 @@ unsafe fn refused_delete(
         };
         // An own property (an expando set before the name became supported)
         // shadows a named property: the ordinary [[Delete]] decides.
-        let index = array_index(units).is_some() && hc.indexed.is_some();
+        let index = is_index.is_some() && hc.indexed.is_some();
         Ok(supported && (index || !has_ordinary_property(scope, object, name)))
     }
 }
@@ -3685,13 +3820,12 @@ unsafe extern "C" fn delete_property_hook(
     name: sys::JSStringRef,
     exc: *mut sys::JSValueRef,
 ) -> bool {
-    if unsafe { ordinary_only_on(object) } {
+    let Some(h) = (unsafe { hook_wrapper_header(object) }) else {
         return false;
-    }
+    };
     unsafe {
-        guard_in(ctx, wrapper_realm(object), exc, false, |scope| {
-            let Some(hc) = hook_ctx(scope, object) else { return Ok(false) };
-            let units = utf16_of(name);
+        guard_in(ctx, Some(&(*h).realm_ref), exc, false, |scope| {
+            let Some(hc) = hook_ctx_from_header(scope, h) else { return Ok(false) };
 
             // WebIDL [[Delete]] of a legacy platform object: false for a
             // supported index, and for a visible named property when there is
@@ -3700,11 +3834,12 @@ unsafe extern "C" fn delete_property_hook(
             // ordinary [[Delete]] runs and succeeds.
             if hc.legacy {
                 if let Some(refuse) = sys::spi::get().refuse_delete_property {
-                    if refused_delete(scope, &hc, object, name, units)? {
+                    let idx = if hc.indexed.is_some() { array_index_js(name) } else { None };
+                    if refused_delete(scope, &hc, object, name, idx)? {
                         refuse(ctx);
                         return Ok(false);
                     }
-                    if hc.indexed.is_some() && array_index(units).is_some() {
+                    if idx.is_some() {
                         return Ok(false);
                     }
                 }
@@ -3717,9 +3852,9 @@ unsafe extern "C" fn delete_property_hook(
                 return Ok(false);
             }
             if let Some(realm) = hc.foreign_realm(scope) {
-                return in_receiver_realm(realm, |s| f(s, hc.header, units));
+                return in_receiver_realm(realm, |s| f(s, hc.header, name));
             }
-            f(scope, hc.header, units)
+            f(scope, hc.header, name)
         })
     }
 }
@@ -3729,11 +3864,20 @@ unsafe extern "C" fn property_names_hook(
     object: sys::JSObjectRef,
     acc: sys::JSPropertyNameAccumulatorRef,
 ) {
+    let h = if object.is_null() {
+        ptr::null_mut()
+    } else {
+        let h = unsafe { sys::JSObjectGetPrivate(object) } as *mut Header;
+        if !h.is_null() && unsafe { (*h).tag == PayloadTag::Wrapper } { h } else { ptr::null_mut() }
+    };
+    if h.is_null() {
+        return;
+    }
     unsafe {
-        guard_in(ctx, wrapper_realm(object), ptr::null_mut(), (), |scope| {
-            let Some(hc) = hook_ctx(scope, object) else { return Ok(()) };
+        guard_in(ctx, Some(&(*h).realm_ref), ptr::null_mut(), (), |scope| {
+            let Some(hc) = hook_ctx_from_header(scope, h) else { return Ok(()) };
             if hc.indexed.is_some() {
-                let len = Object::from_raw(ctx, object).get("length")?;
+                let len = Object::from_raw(ctx, object).get_atom("length")?;
                 if len.is_number() {
                     for i in 0..len.to_number()? as u32 {
                         sys::JSPropertyNameAccumulatorAddName(acc, JsString::new(&i.to_string()).as_raw());
@@ -3768,7 +3912,7 @@ unsafe extern "C" fn property_names_hook(
                         f(scope, hc.header)?
                     };
                     for n in &names {
-                        let visible = !(hc.indexed.is_some() && array_index(n.utf16()).is_some())
+                        let visible = !(hc.indexed.is_some() && array_index_js(n.as_raw()).is_some())
                             && (hc.override_builtins || !on_prototype_chain(scope.ctx, object, n.as_raw()))
                             && !has_ordinary_property(scope, object, n.as_raw());
                         if visible {
@@ -3787,12 +3931,12 @@ unsafe extern "C" fn non_enumerable_property_names_hook(
     object: sys::JSObjectRef,
     acc: sys::JSPropertyNameAccumulatorRef,
 ) {
-    if unsafe { ordinary_only_on(object) } {
+    let Some(h) = (unsafe { hook_wrapper_header(object) }) else {
         return;
-    }
+    };
     unsafe {
-        guard_in(ctx, wrapper_realm(object), ptr::null_mut(), (), |scope| {
-            let Some(hc) = hook_ctx(scope, object) else { return Ok(()) };
+        guard_in(ctx, Some(&(*h).realm_ref), ptr::null_mut(), (), |scope| {
+            let Some(hc) = hook_ctx_from_header(scope, h) else { return Ok(()) };
             let Some(f) = hc.unenumerable_names else { return Ok(()) };
             let names = if let Some(realm) = hc.foreign_realm(scope) {
                 let mut names = Vec::new();
@@ -3805,7 +3949,7 @@ unsafe extern "C" fn non_enumerable_property_names_hook(
                 f(scope, hc.header)?
             };
             for n in &names {
-                let visible = !(hc.indexed.is_some() && array_index(n.utf16()).is_some())
+                let visible = !(hc.indexed.is_some() && array_index_js(n.as_raw()).is_some())
                     && (hc.override_builtins || !on_prototype_chain(scope.ctx, object, n.as_raw()))
                     && !has_ordinary_property(scope, object, n.as_raw());
                 if visible {
