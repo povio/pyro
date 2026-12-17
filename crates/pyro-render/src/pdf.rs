@@ -344,18 +344,60 @@ fn prepare_image(image: &peniko::ImageData, target: Option<(u32, u32)>) -> Optio
     Some(out)
 }
 
-fn to_straight_rgba(slice: &[u8], format: ImageFormat, alpha_type: ImageAlphaType) -> Vec<u8> {
-    let mut rgba = slice.to_vec();
-    for px in rgba.chunks_exact_mut(4) {
-        if format == ImageFormat::Bgra8 {
-            px.swap(0, 2);
-        }
-        if alpha_type == ImageAlphaType::AlphaPremultiplied && px[3] != 0 && px[3] != 255 {
-            let a = px[3] as u32;
-            for c in &mut px[..3] {
-                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+pub(crate) fn to_straight_rgba(slice: &[u8], format: ImageFormat, alpha_type: ImageAlphaType) -> Vec<u8> {
+    let premul = alpha_type == ImageAlphaType::AlphaPremultiplied;
+    if format != ImageFormat::Bgra8 && !premul {
+        return slice.to_vec();
+    }
+    let mut rgba = if format == ImageFormat::Bgra8 {
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::{uint8x16x4_t, vld4q_u8, vst4q_u8};
+            let len = slice.len();
+            let mut out = Vec::with_capacity(len);
+            let blocks = len / 64;
+            // SAFETY: `blocks * 64 <= len == slice.len()`, `out` has capacity `len`, and every
+            // byte in `0..len` is initialized before `out.set_len(len)`.
+            unsafe {
+                let mut src = slice.as_ptr();
+                let mut dst = out.as_mut_ptr();
+                for _ in 0..blocks {
+                    let bgra = vld4q_u8(src);
+                    vst4q_u8(dst, uint8x16x4_t(bgra.2, bgra.1, bgra.0, bgra.3));
+                    src = src.add(64);
+                    dst = dst.add(64);
+                }
+                let done = blocks * 64;
+                let mut i = done;
+                while i + 4 <= len {
+                    *dst = *src.add(2);
+                    *dst.add(1) = *src.add(1);
+                    *dst.add(2) = *src;
+                    *dst.add(3) = *src.add(3);
+                    src = src.add(4);
+                    dst = dst.add(4);
+                    i += 4;
+                }
+                if i < len {
+                    std::ptr::copy_nonoverlapping(src, dst, len - i);
+                }
+                out.set_len(len);
             }
+            out
         }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mut out = slice.to_vec();
+            for px in out.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            out
+        }
+    } else {
+        slice.to_vec()
+    };
+    if premul {
+        crate::unpremultiply(&mut rgba);
     }
     rgba
 }
@@ -1277,7 +1319,8 @@ fn bucket_commands(
                 }
             }
             RenderCommand::Fill(c) => {
-                let bounds = c.transform.transform_rect_bbox(c.shape.bounding_box());
+                let bbox = fast_rect(&c.shape).unwrap_or_else(|| c.shape.bounding_box());
+                let bounds = c.transform.transform_rect_bbox(bbox);
                 emit_for_bounds(bounds, &mut buckets, &mut layers);
             }
             RenderCommand::Stroke(c) => {
@@ -1388,8 +1431,15 @@ impl Replay<'_, '_> {
                 }
                 RenderCommand::Fill(c) => {
                     // `bucket_commands` already intersected this command's bounds with `self.page`.
-                    if c.shape.area().abs() < 1e-3 || matches!(&c.brush, Paint::Solid(col) if col.components[3] == 0.0)
-                    {
+                    if matches!(&c.brush, Paint::Solid(col) if col.components[3] == 0.0) {
+                        self.stats.degenerate_skipped += 1;
+                        continue;
+                    }
+                    let area = match fast_rect(&c.shape) {
+                        Some(r) => r.width() * r.height(),
+                        None => c.shape.area().abs(),
+                    };
+                    if area < 1e-3 {
                         self.stats.degenerate_skipped += 1;
                         continue;
                     }
@@ -1532,13 +1582,16 @@ impl Replay<'_, '_> {
                     }
                 }
                 RenderCommand::Fill(c) => {
-                    if !self.visible(c.transform.transform_rect_bbox(c.shape.bounding_box())) {
+                    let rect = fast_rect(&c.shape);
+                    let bbox = rect.unwrap_or_else(|| c.shape.bounding_box());
+                    if !self.visible(c.transform.transform_rect_bbox(bbox)) {
                         continue;
                     }
                     // Zero-area shapes (the ring of a zero-width border) and
                     // invisible colors: a PDF rasterizer paints every pixel a
                     // fill touches, so these would show as hairlines.
-                    if c.shape.area().abs() < 1e-3 || matches!(&c.brush, Paint::Solid(col) if col.components[3] == 0.0)
+                    if matches!(&c.brush, Paint::Solid(col) if col.components[3] == 0.0)
+                        || rect.map_or_else(|| c.shape.area().abs(), |r| r.width() * r.height()) < 1e-3
                     {
                         self.stats.degenerate_skipped += 1;
                         continue;
@@ -2212,9 +2265,43 @@ fn rect_path(r: Rect) -> Option<Path> {
     b.finish()
 }
 
+/// Fast-path detector for a 4-corner axis-aligned rectangle `BezPath`
+/// (`[MoveTo, LineTo, LineTo, LineTo, ClosePath]`), avoiding general segment
+/// integration / `bounding_box` / `PathEl` dispatch on ~90% of CSS fills.
+#[inline]
+fn fast_rect(p: &BezPath) -> Option<Rect> {
+    let els = p.elements();
+    if els.len() != 5 {
+        return None;
+    }
+    if let (
+        PathEl::MoveTo(a),
+        PathEl::LineTo(b),
+        PathEl::LineTo(c),
+        PathEl::LineTo(d),
+        PathEl::ClosePath,
+    ) = (els[0], els[1], els[2], els[3], els[4])
+    {
+        if (a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x)
+            || (a.x == b.x && b.y == c.y && c.x == d.x && d.y == a.y)
+        {
+            return Some(Rect::new(a.x.min(c.x), a.y.min(c.y), a.x.max(c.x), a.y.max(c.y)));
+        }
+    }
+    None
+}
+
 fn to_path(p: &BezPath, t: Affine) -> Option<Path> {
     let mut b = PathBuilder::new();
     let id = t == Affine::IDENTITY;
+    if id {
+        if let Some(r) = fast_rect(p) {
+            if let Some(kr) = krilla::geom::Rect::from_ltrb(r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32) {
+                b.push_rect(kr);
+                return b.finish();
+            }
+        }
+    }
     let pt = |p: kurbo::Point| {
         let p = if id { p } else { t * p };
         (p.x as f32, p.y as f32)

@@ -1051,12 +1051,14 @@ const PAD_Y: u8 = 126;
 /// is converted in bands on up to [`BANDS`] threads: 3840x2160 took 6 ms on
 /// one thread, 2 on four (M1 Max).
 pub fn encode_yuv420p(img: &RgbaImage, width: u32, height: u32) -> Vec<u8> {
+    use std::mem::MaybeUninit;
     let (w, h) = (width as usize, height as usize);
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-    let mut out = vec![0u8; w * h + 2 * cw * ch];
-    if out.is_empty() {
-        return out;
+    let total = w * h + 2 * cw * ch;
+    if total == 0 {
+        return Vec::new();
     }
+    let mut out: Vec<u8> = Vec::with_capacity(total);
     let bands = if w * h >= BAND_PIXELS {
         std::thread::available_parallelism().map_or(1, |n| n.get()).min(BANDS).min(ch)
     } else {
@@ -1064,7 +1066,8 @@ pub fn encode_yuv420p(img: &RgbaImage, width: u32, height: u32) -> Vec<u8> {
     };
     // Chroma rows per band; each covers two luma rows.
     let rows = ch.div_ceil(bands);
-    let (ys, uv) = out.split_at_mut(w * h);
+    let spare: &mut [MaybeUninit<u8>] = &mut out.spare_capacity_mut()[..total];
+    let (ys, uv) = spare.split_at_mut(w * h);
     let (us, vs) = uv.split_at_mut(cw * ch);
     let parts = ys.chunks_mut(2 * rows * w).zip(us.chunks_mut(rows * cw)).zip(vs.chunks_mut(rows * cw));
     if bands > 1 {
@@ -1072,18 +1075,31 @@ pub fn encode_yuv420p(img: &RgbaImage, width: u32, height: u32) -> Vec<u8> {
             .enumerate()
             .map(|(k, ((y, u), v))| move || yuv420p_band(img, w, h, k * rows, y, u, v))
             .collect();
-        run_parallel(tasks);
+        assert!(run_parallel(tasks), "yuv420p worker panicked");
     } else {
         for (k, ((y, u), v)) in parts.enumerate() {
             yuv420p_band(img, w, h, k * rows, y, u, v);
         }
+    }
+    // SAFETY: `yuv420p_band` initializes every byte of `ys`, `us`, and `vs` across all bands.
+    unsafe {
+        out.set_len(total);
     }
     out
 }
 
 /// The rows of an [`encode_yuv420p`] frame from chroma row `cy0` on: `ys`
 /// holds its luma rows (from `2 * cy0`), `us` and `vs` its chroma rows.
-fn yuv420p_band(img: &RgbaImage, w: usize, h: usize, cy0: usize, ys: &mut [u8], us: &mut [u8], vs: &mut [u8]) {
+fn yuv420p_band(
+    img: &RgbaImage,
+    w: usize,
+    h: usize,
+    cy0: usize,
+    ys: &mut [std::mem::MaybeUninit<u8>],
+    us: &mut [std::mem::MaybeUninit<u8>],
+    vs: &mut [std::mem::MaybeUninit<u8>],
+) {
+    use std::mem::MaybeUninit;
     let cw = w.div_ceil(2);
     let (iw, ih) = ((img.width as usize).min(w), (img.height as usize).min(h));
     let stride = img.width as usize * 4;
@@ -1130,10 +1146,10 @@ fn yuv420p_band(img: &RgbaImage, w: usize, h: usize, cy0: usize, ys: &mut [u8], 
                             yuv420p_pair_neon(
                                 r0.as_ptr(),
                                 r1.as_ptr(),
-                                yrow0.as_mut_ptr(),
-                                yrow1.as_mut_ptr(),
-                                urow.as_mut_ptr(),
-                                vrow.as_mut_ptr(),
+                                yrow0.as_mut_ptr().cast::<u8>(),
+                                yrow1.as_mut_ptr().cast::<u8>(),
+                                urow.as_mut_ptr().cast::<u8>(),
+                                vrow.as_mut_ptr().cast::<u8>(),
                                 vec_blocks,
                             );
                         }
@@ -1150,11 +1166,13 @@ fn yuv420p_band(img: &RgbaImage, w: usize, h: usize, cy0: usize, ys: &mut [u8], 
                     let (r01, g01, b01): (i32, i32, i32) = (a[4].into(), a[5].into(), a[6].into());
                     let (r10, g10, b10): (i32, i32, i32) = (b[0].into(), b[1].into(), b[2].into());
                     let (r11, g11, b11): (i32, i32, i32) = (b[4].into(), b[5].into(), b[6].into());
-                    yrow0[x] = luma(r00, g00, b00);
-                    yrow0[x + 1] = luma(r01, g01, b01);
-                    yrow1[x] = luma(r10, g10, b10);
-                    yrow1[x + 1] = luma(r11, g11, b11);
-                    (urow[cx], vrow[cx]) = chroma(r00 + r01 + r10 + r11, g00 + g01 + g10 + g11, b00 + b01 + b10 + b11);
+                    yrow0[x].write(luma(r00, g00, b00));
+                    yrow0[x + 1].write(luma(r01, g01, b01));
+                    yrow1[x].write(luma(r10, g10, b10));
+                    yrow1[x + 1].write(luma(r11, g11, b11));
+                    let (cu, cv) = chroma(r00 + r01 + r10 + r11, g00 + g01 + g10 + g11, b00 + b01 + b10 + b11);
+                    urow[cx].write(cu);
+                    vrow[cx].write(cv);
                     cx += 1;
                 }
                 // Trailing odd pixel column inside `iw`.
@@ -1162,16 +1180,18 @@ fn yuv420p_band(img: &RgbaImage, w: usize, h: usize, cy0: usize, ys: &mut [u8], 
                     let x = inner * 2;
                     let a = &r0[x * 4..x * 4 + 4];
                     let b = &r1[x * 4..x * 4 + 4];
-                    yrow0[x] = luma(a[0].into(), a[1].into(), a[2].into());
-                    yrow1[x] = luma(b[0].into(), b[1].into(), b[2].into());
+                    yrow0[x].write(luma(a[0].into(), a[1].into(), a[2].into()));
+                    yrow1[x].write(luma(b[0].into(), b[1].into(), b[2].into()));
                 }
-                yrow0[iw..].fill(PAD_Y);
-                yrow1[iw..].fill(PAD_Y);
+                yrow0[iw..].fill(MaybeUninit::new(PAD_Y));
+                yrow1[iw..].fill(MaybeUninit::new(PAD_Y));
                 for cxi in inner..cw {
                     let (x0, x1) = (2 * cxi, 2 * cxi + 1);
                     let [a, b, c, d] = [px(x0, y0), px(x1, y0), px(x0, y1), px(x1, y1)];
                     let sum = |k: usize| a[k] + b[k] + c[k] + d[k];
-                    (urow[cxi], vrow[cxi]) = chroma(sum(0), sum(1), sum(2));
+                    let (cu, cv) = chroma(sum(0), sum(1), sum(2));
+                    urow[cxi].write(cu);
+                    vrow[cxi].write(cv);
                 }
                 continue;
             }
@@ -1180,11 +1200,11 @@ fn yuv420p_band(img: &RgbaImage, w: usize, h: usize, cy0: usize, ys: &mut [u8], 
                 if y < ih {
                     let src = &img.data[y * stride..y * stride + iw * 4];
                     for (p, out) in src.chunks_exact(4).zip(&mut yrow[..iw]) {
-                        *out = luma(p[0].into(), p[1].into(), p[2].into());
+                        out.write(luma(p[0].into(), p[1].into(), p[2].into()));
                     }
-                    yrow[iw..].fill(PAD_Y);
+                    yrow[iw..].fill(MaybeUninit::new(PAD_Y));
                 } else {
-                    yrow.fill(PAD_Y);
+                    yrow.fill(MaybeUninit::new(PAD_Y));
                 }
             }
         } else {
@@ -1192,18 +1212,20 @@ fn yuv420p_band(img: &RgbaImage, w: usize, h: usize, cy0: usize, ys: &mut [u8], 
             if y0 < ih {
                 let src = &img.data[y0 * stride..y0 * stride + iw * 4];
                 for (p, out) in src.chunks_exact(4).zip(&mut yrow0[..iw]) {
-                    *out = luma(p[0].into(), p[1].into(), p[2].into());
+                    out.write(luma(p[0].into(), p[1].into(), p[2].into()));
                 }
-                yrow0[iw..].fill(PAD_Y);
+                yrow0[iw..].fill(MaybeUninit::new(PAD_Y));
             } else {
-                yrow0.fill(PAD_Y);
+                yrow0.fill(MaybeUninit::new(PAD_Y));
             }
         }
         for cx in 0..cw {
             let (x0, x1) = (2 * cx, 2 * cx + 1);
             let [a, b, c, d] = [px(x0, y0), px(x1, y0), px(x0, y1), px(x1, y1)];
             let sum = |k: usize| a[k] + b[k] + c[k] + d[k];
-            (urow[cx], vrow[cx]) = chroma(sum(0), sum(1), sum(2));
+            let (cu, cv) = chroma(sum(0), sum(1), sum(2));
+            urow[cx].write(cu);
+            vrow[cx].write(cv);
         }
     }
 }
@@ -1373,6 +1395,53 @@ pub fn compare(a: &RgbaImage, b: &RgbaImage, tolerance: u8, stop_after: Option<u
             }
         }
     } else {
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::*;
+            let len = a.data.len().min(b.data.len());
+            let chunks = len / 64;
+            let vtol = unsafe { vdupq_n_u8(tolerance) };
+            let mut offset = 0usize;
+            for _ in 0..chunks {
+                // SAFETY: `offset + 64 <= len <= a.data.len(), b.data.len()`.
+                let any_diff = unsafe {
+                    let pa = a.data.as_ptr().add(offset);
+                    let pb = b.data.as_ptr().add(offset);
+                    let m0 = vcgtq_u8(vabdq_u8(vld1q_u8(pa), vld1q_u8(pb)), vtol);
+                    let m1 = vcgtq_u8(vabdq_u8(vld1q_u8(pa.add(16)), vld1q_u8(pb.add(16))), vtol);
+                    let m2 = vcgtq_u8(vabdq_u8(vld1q_u8(pa.add(32)), vld1q_u8(pb.add(32))), vtol);
+                    let m3 = vcgtq_u8(vabdq_u8(vld1q_u8(pa.add(48)), vld1q_u8(pb.add(48))), vtol);
+                    let any = vorrq_u8(vorrq_u8(m0, m1), vorrq_u8(m2, m3));
+                    if vmaxvq_u32(vreinterpretq_u32_u8(any)) == 0 {
+                        0u64
+                    } else {
+                        let c0 = vshrq_n_u32(vmvnq_u32(vceqzq_u32(vreinterpretq_u32_u8(m0))), 31);
+                        let c1 = vshrq_n_u32(vmvnq_u32(vceqzq_u32(vreinterpretq_u32_u8(m1))), 31);
+                        let c2 = vshrq_n_u32(vmvnq_u32(vceqzq_u32(vreinterpretq_u32_u8(m2))), 31);
+                        let c3 = vshrq_n_u32(vmvnq_u32(vceqzq_u32(vreinterpretq_u32_u8(m3))), 31);
+                        vaddvq_u32(vaddq_u32(vaddq_u32(c0, c1), vaddq_u32(c2, c3))) as u64
+                    }
+                };
+                if any_diff > 0 {
+                    if let Some(limit) = stop_after {
+                        if diff + any_diff > limit {
+                            return CompareResult { equal: false, diff_pixels: limit + 1 };
+                        }
+                    }
+                    diff += any_diff;
+                }
+                offset += 64;
+            }
+            for (pa, pb) in a.data[offset..len].chunks_exact(4).zip(b.data[offset..len].chunks_exact(4)) {
+                if channel_diff(pa, pb) > tolerance {
+                    diff += 1;
+                    if stop_after.is_some_and(|n| diff > n) {
+                        return CompareResult { equal: false, diff_pixels: diff };
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         for (ca, cb) in a.data.chunks(256).zip(b.data.chunks(256)) {
             if ca == cb {
                 continue;
@@ -1406,25 +1475,87 @@ fn fade_gray(p: &[u8]) -> [u8; 4] {
 /// differing.
 pub fn diff_image(actual: &RgbaImage, expected: &RgbaImage, tolerance: u8) -> RgbaImage {
     let (w, h) = (actual.width.max(expected.width), actual.height.max(expected.height));
-    let mut data = vec![0u8; w as usize * h as usize * 4];
+    let byte_len = w as usize * h as usize * 4;
     if actual.width == expected.width && actual.height == expected.height {
-        for ((ca, cb), out) in actual.data.chunks(64).zip(expected.data.chunks(64)).zip(data.chunks_mut(64)) {
-            if ca == cb {
-                for (p, dst) in ca.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
-                    dst.copy_from_slice(&fade_gray(p));
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::*;
+            let mut data: Vec<u8> = Vec::with_capacity(byte_len);
+            let pixels = byte_len / 4;
+            let blocks = pixels / 16;
+            // SAFETY: `actual.data` and `expected.data` have `byte_len` bytes, and `data` has
+            // capacity `byte_len`. Every byte in `0..byte_len` is initialized before `set_len`.
+            unsafe {
+                let mut pa = actual.data.as_ptr();
+                let mut pb = expected.data.as_ptr();
+                let mut dst = data.as_mut_ptr();
+                let vtol = vdupq_n_u8(tolerance);
+                let c2731 = vdupq_n_s16(2731);
+                let c192 = vdupq_n_u8(192);
+                let c255 = vdupq_n_u8(255);
+                for _ in 0..blocks {
+                    let a4 = vld4q_u8(pa);
+                    let b4 = vld4q_u8(pb);
+                    let dr = vabdq_u8(a4.0, b4.0);
+                    let dg = vabdq_u8(a4.1, b4.1);
+                    let db = vabdq_u8(a4.2, b4.2);
+                    let da = vabdq_u8(a4.3, b4.3);
+                    let maxd = vmaxq_u8(vmaxq_u8(dr, dg), vmaxq_u8(db, da));
+                    let is_diff = vcgtq_u8(maxd, vtol);
+
+                    // Exact `(r + g + b) / 12` for sums in `0..=765` via `sqdmulh(s, 2731) == (s * 2731) >> 15`.
+                    let s_lo = vreinterpretq_s16_u16(vaddw_u8(
+                        vaddl_u8(vget_low_u8(a4.0), vget_low_u8(a4.1)),
+                        vget_low_u8(a4.2),
+                    ));
+                    let s_hi = vreinterpretq_s16_u16(vaddw_u8(
+                        vaddl_u8(vget_high_u8(a4.0), vget_high_u8(a4.1)),
+                        vget_high_u8(a4.2),
+                    ));
+                    let q_lo = vreinterpretq_u16_s16(vqdmulhq_s16(s_lo, c2731));
+                    let q_hi = vreinterpretq_u16_s16(vqdmulhq_s16(s_hi, c2731));
+                    let f = vaddq_u8(vcombine_u8(vmovn_u16(q_lo), vmovn_u16(q_hi)), c192);
+
+                    let out_r = vorrq_u8(f, is_diff);
+                    let out_g = vbicq_u8(f, is_diff);
+                    vst4q_u8(dst, uint8x16x4_t(out_r, out_g, out_g, c255));
+                    pa = pa.add(64);
+                    pb = pb.add(64);
+                    dst = dst.add(64);
                 }
-                continue;
-            }
-            for ((pa, pb), dst) in ca.chunks_exact(4).zip(cb.chunks_exact(4)).zip(out.chunks_exact_mut(4)) {
-                if channel_diff(pa, pb) <= tolerance {
-                    dst.copy_from_slice(&fade_gray(pa));
-                } else {
-                    dst.copy_from_slice(&[255, 0, 0, 255]);
+                let done = blocks * 64;
+                for i in (done..byte_len).step_by(4) {
+                    let sa = &actual.data[i..i + 4];
+                    let sb = &expected.data[i..i + 4];
+                    let px = if channel_diff(sa, sb) <= tolerance { fade_gray(sa) } else { [255, 0, 0, 255] };
+                    std::ptr::copy_nonoverlapping(px.as_ptr(), data.as_mut_ptr().add(i), 4);
                 }
+                data.set_len(byte_len);
             }
+            return RgbaImage { width: w, height: h, data };
         }
-        return RgbaImage { width: w, height: h, data };
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mut data = vec![0u8; byte_len];
+            for ((ca, cb), out) in actual.data.chunks(64).zip(expected.data.chunks(64)).zip(data.chunks_mut(64)) {
+                if ca == cb {
+                    for (p, dst) in ca.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+                        dst.copy_from_slice(&fade_gray(p));
+                    }
+                    continue;
+                }
+                for ((pa, pb), dst) in ca.chunks_exact(4).zip(cb.chunks_exact(4)).zip(out.chunks_exact_mut(4)) {
+                    if channel_diff(pa, pb) <= tolerance {
+                        dst.copy_from_slice(&fade_gray(pa));
+                    } else {
+                        dst.copy_from_slice(&[255, 0, 0, 255]);
+                    }
+                }
+            }
+            return RgbaImage { width: w, height: h, data };
+        }
     }
+    let mut data = vec![0u8; byte_len];
     let min_w = actual.width.min(expected.width) as usize;
     let min_h = actual.height.min(expected.height) as usize;
     let a_stride = actual.width as usize * 4;
@@ -1542,10 +1673,15 @@ mod tests {
         let (w, h): (usize, usize) = (2602, 1601);
         let banded = encode_yuv420p(&img, w as u32, h as u32);
         let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-        let mut one = vec![0u8; w * h + 2 * cw * ch];
-        let (ys, uv) = one.split_at_mut(w * h);
-        let (us, vs) = uv.split_at_mut(cw * ch);
-        yuv420p_band(&img, w, h, 0, ys, us, vs);
+        let total = w * h + 2 * cw * ch;
+        let mut one: Vec<u8> = Vec::with_capacity(total);
+        {
+            let spare = &mut one.spare_capacity_mut()[..total];
+            let (ys, uv) = spare.split_at_mut(w * h);
+            let (us, vs) = uv.split_at_mut(cw * ch);
+            yuv420p_band(&img, w, h, 0, ys, us, vs);
+        }
+        unsafe { one.set_len(total); }
         assert!(banded == one, "bands differ from one conversion");
     }
 
@@ -1644,5 +1780,59 @@ mod tests {
                 .to_rgba8();
             assert_eq!(via_image.as_raw(), &img.data, "image crate small {w}x{h}");
         }
+    }
+
+    #[test]
+    fn diff_image_and_compare_tol_match_scalar_bit_exact() {
+        let scalar_diff = |actual: &RgbaImage, expected: &RgbaImage, tol: u8| -> Vec<u8> {
+            let mut out = Vec::with_capacity(actual.data.len());
+            for (pa, pb) in actual.data.chunks_exact(4).zip(expected.data.chunks_exact(4)) {
+                if channel_diff(pa, pb) <= tol {
+                    out.extend_from_slice(&fade_gray(pa));
+                } else {
+                    out.extend_from_slice(&[255, 0, 0, 255]);
+                }
+            }
+            out
+        };
+        for &(w, h) in &[(1, 1), (17, 5), (64, 19)] {
+            let a = busy(w, h);
+            let mut b = a.clone();
+            for (i, px) in b.data.chunks_exact_mut(4).enumerate() {
+                if i % 5 == 0 {
+                    px[i % 4] = px[i % 4].wrapping_add(3);
+                } else if i % 7 == 0 {
+                    px[(i + 1) % 4] = px[(i + 1) % 4].wrapping_add(12);
+                }
+            }
+            for tol in [0u8, 3, 4, 12] {
+                let got = diff_image(&a, &b, tol);
+                assert_eq!(got.data, scalar_diff(&a, &b, tol), "diff_image {w}x{h} tol={tol}");
+                let expected_diffs = a
+                    .data
+                    .chunks_exact(4)
+                    .zip(b.data.chunks_exact(4))
+                    .filter(|(pa, pb)| channel_diff(pa, pb) > tol)
+                    .count() as u64;
+                let res = compare(&a, &b, tol, None);
+                assert_eq!(res.diff_pixels, expected_diffs, "compare {w}x{h} tol={tol}");
+                assert_eq!(res.equal, expected_diffs == 0);
+                if expected_diffs > 3 {
+                    let stopped = compare(&a, &b, tol, Some(3));
+                    assert!(!stopped.equal);
+                    assert_eq!(stopped.diff_pixels, 4);
+                }
+            }
+        }
+        // Exhaustive check of `(r + g + b) / 12` across all 0..=765 sums.
+        let mut ext = Vec::new();
+        for s in 0u32..=765 {
+            let r = s.min(255) as u8;
+            let g = (s.saturating_sub(255)).min(255) as u8;
+            let b = (s.saturating_sub(510)).min(255) as u8;
+            ext.extend_from_slice(&[r, g, b, 255]);
+        }
+        let img = RgbaImage { width: 766, height: 1, data: ext };
+        assert_eq!(diff_image(&img, &img, 0).data, scalar_diff(&img, &img, 0));
     }
 }

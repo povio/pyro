@@ -656,7 +656,7 @@ impl Geometry {
     }
 
     /// Cached version of [`hidden_by_clamp`] using prefix-memoized `layout_parent` chain.
-    fn hidden_by_clamp_cached(&self, doc: &BaseDocument, id: NodeId) -> bool {
+    pub(crate) fn hidden_by_clamp_cached(&self, doc: &BaseDocument, id: NodeId) -> bool {
         const KNOWN: u8 = 1 << 2;
         const VALUE: u8 = 1 << 3;
         const MASK: u8 = KNOWN | VALUE;
@@ -728,7 +728,7 @@ impl Geometry {
     /// the box). Cached per `(geometry_generation, scale)` so repeated queries on the same layout
     /// resolve in O(1) instead of walking the containing-block chain.
     #[inline]
-    fn transform_and_planes(&self, doc: &BaseDocument, id: NodeId) -> Option<(Affine, bool, bool)> {
+    pub(crate) fn transform_and_planes(&self, doc: &BaseDocument, id: NodeId) -> Option<(Affine, bool, bool)> {
         self.transform_and_planes_full(doc, id).map(|(t, fixed, proj, _)| (t, fixed, proj))
     }
 

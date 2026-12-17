@@ -61,7 +61,6 @@ pub struct MirrorStats {
 #[derive(Default)]
 struct DiffScratch {
     index: FxHashMap<u64, usize>,
-    kids: FxHashMap<u64, Vec<u64>>,
     removed: FxHashSet<u64>,
     replace: FxHashSet<u64>,
     created: FxHashSet<u64>,
@@ -414,20 +413,24 @@ fn is_reserved_attr(nonce: &str, name: &QualName) -> bool {
     }
 }
 
-/// Keys of the children of each node, and of the top level, reusing `kids`.
-fn children_of_into(tree: &Tree, kids: &mut FxHashMap<u64, Vec<u64>>) -> Vec<u64> {
-    for v in kids.values_mut() {
-        v.clear();
-    }
-    let mut top = Vec::new();
-    for n in &tree.nodes {
-        if n.parent == TOP {
-            top.push(n.key);
-        } else {
-            kids.entry(tree.nodes[n.parent as usize].key).or_default().push(n.key);
+fn children_match_tree_linked(
+    doc: &BaseDocument,
+    keys: &[(NodeId, u64)],
+    id: NodeId,
+    first_child: u32,
+    next_sibling: &[u32],
+    nodes: &[TreeNode],
+) -> bool {
+    let Some(node) = doc.get_node(id) else { return false };
+    let mut c = first_child;
+    for &cid in &node.children {
+        let Some(k) = key_of_in(keys, cid) else { continue };
+        if c == NO_CHILD || nodes[c as usize].key != k {
+            return false;
         }
+        c = next_sibling[c as usize];
     }
-    top
+    c == NO_CHILD
 }
 
 #[inline]
@@ -1160,10 +1163,30 @@ impl Mirror {
 
         scratch.index.clear();
         scratch.index.reserve(new.len().saturating_sub(scratch.index.capacity()));
+        scratch.visit_first_child.clear();
+        scratch.visit_first_child.resize(new.len(), NO_CHILD);
+        scratch.visit_last_child.clear();
+        scratch.visit_last_child.resize(new.len(), NO_CHILD);
+        scratch.visit_next_sibling.clear();
+        scratch.visit_next_sibling.resize(new.len(), NO_CHILD);
+        let mut top = Vec::new();
         let mut has_textarea = false;
         for (i, n) in new.iter().enumerate() {
             if scratch.index.insert(n.key, i).is_some() {
                 return Err(Rebuild::Malformed);
+            }
+            if n.parent == TOP {
+                top.push(n.key);
+            } else {
+                let p = n.parent as usize;
+                let idx_u = i as u32;
+                let prev = scratch.visit_last_child[p];
+                if prev == NO_CHILD {
+                    scratch.visit_first_child[p] = idx_u;
+                } else {
+                    scratch.visit_next_sibling[prev as usize] = idx_u;
+                }
+                scratch.visit_last_child[p] = idx_u;
             }
             if !has_textarea {
                 if let TreeKind::Element { name, .. } = &n.kind {
@@ -1173,7 +1196,6 @@ impl Mirror {
                 }
             }
         }
-        let top = children_of_into(tree, &mut scratch.kids);
 
         // Gone, or now a node of another kind under the same key.
         let mut old_len = 0usize;
@@ -1195,7 +1217,6 @@ impl Mirror {
         // replaced when they change: a `<textarea>` (its editor takes the
         // text) and an `<input>` whose type changed. Their children are kept
         // and moved into the new element.
-        let empty = Vec::new();
         scratch.replace.clear();
         scratch.content_dirty.clear();
         scratch.content_dirty.resize(new.len(), false);
@@ -1205,7 +1226,19 @@ impl Mirror {
                 Some(id) => {
                     let cd = differs(doc, id, &n.kind);
                     scratch.content_dirty[i] = cd;
-                    (cd, !children_match(doc, keys, id, scratch.kids.get(&n.key).unwrap_or(&empty)))
+                    let ch = if has_textarea && !cd {
+                        !children_match_tree_linked(
+                            doc,
+                            keys,
+                            id,
+                            scratch.visit_first_child[i],
+                            &scratch.visit_next_sibling,
+                            new,
+                        )
+                    } else {
+                        false
+                    };
+                    (cd, ch)
                 }
             };
             if !(content_dirty || children_dirty) {
@@ -1335,16 +1368,40 @@ impl Mirror {
         // top-down, as a parser would).
         let root = m.doc.root_node().id;
         // A replaced node keeps its key: its parent's key list looks the same.
-        let renewed = |want: &[u64]| want.iter().any(|k| scratch.created.contains(k));
-        if *old_top != top || renewed(&top) {
+        let has_created = !scratch.created.is_empty();
+        if *old_top != top || (has_created && top.iter().any(|k| scratch.created.contains(k))) {
             mutations += reorder(&mut m, root, &top, keys, dom_slots, extra_nodes);
-            *old_top = top.clone();
+            *old_top = top;
         }
-        for n in new {
-            let want = scratch.kids.get(&n.key).unwrap_or(&empty);
+        for (i, n) in new.iter().enumerate() {
             let id = lookup_node(dom_slots, extra_nodes, n.key).expect("entry");
-            if !children_match(m.doc, keys, id, want) || renewed(want) {
-                mutations += reorder(&mut m, id, want, keys, dom_slots, extra_nodes);
+            let first = scratch.visit_first_child[i];
+            let mut need_reorder = !children_match_tree_linked(
+                m.doc,
+                keys,
+                id,
+                first,
+                &scratch.visit_next_sibling,
+                new,
+            );
+            if !need_reorder && has_created {
+                let mut c = first;
+                while c != NO_CHILD {
+                    if scratch.created.contains(&new[c as usize].key) {
+                        need_reorder = true;
+                        break;
+                    }
+                    c = scratch.visit_next_sibling[c as usize];
+                }
+            }
+            if need_reorder {
+                scratch.visit_kids_buf.clear();
+                let mut c = first;
+                while c != NO_CHILD {
+                    scratch.visit_kids_buf.push(new[c as usize].key);
+                    c = scratch.visit_next_sibling[c as usize];
+                }
+                mutations += reorder(&mut m, id, &scratch.visit_kids_buf, keys, dom_slots, extra_nodes);
             }
         }
 
