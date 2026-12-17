@@ -174,6 +174,12 @@ pub fn install_with(fetchers: FetcherFactory) {
             last_image_owners_stamp: Default::default(),
             last_interaction: Default::default(),
             uses_scroll_markers: Default::default(),
+            last_doc_adopted: Default::default(),
+            last_style_only: Default::default(),
+            had_incremental_sync: Default::default(),
+            last_track_style_changes: Default::default(),
+            last_popover_anchors: Default::default(),
+            mirror_dirty: Default::default(),
         }) as Rc<dyn GeometrySource>
     })));
 }
@@ -317,6 +323,20 @@ pub struct BlitzGeometry {
     last_image_owners_stamp: std::cell::Cell<Option<(u64, u64)>>,
     last_interaction: RefCell<Option<InteractionState>>,
     uses_scroll_markers: std::cell::Cell<bool>,
+    /// Deduplicated non-empty document `adoptedStyleSheets` texts as last synced
+    /// (only `Some` when the document had no shadow roots, so adopted keys are `1..=len`).
+    last_doc_adopted: RefCell<Option<Vec<Rc<str>>>>,
+    /// Whether the last sync was `style_only`.
+    last_style_only: std::cell::Cell<bool>,
+    /// Whether any incremental update mutated the current Mirror after its fresh build.
+    had_incremental_sync: std::cell::Cell<bool>,
+    /// Last `track_style_changes` value applied to the current Mirror.
+    last_track_style_changes: std::cell::Cell<Option<bool>>,
+    /// Last `popover_anchor_keys` sent to the current Mirror.
+    last_popover_anchors: RefCell<Vec<(u64, u64)>>,
+    /// Set when a direct Mirror mutator (e.g. `force_content_visibility`, `set_transition_*`,
+    /// `set_canvases`) modified Mirror state since the last sync.
+    mirror_dirty: std::cell::Cell<bool>,
 }
 
 impl Drop for BlitzGeometry {
@@ -495,6 +515,29 @@ impl BlitzGeometry {
         }
     }
 
+    /// Compares the current document base URL and location against `snapshot_base`
+    /// without cloning `BaseUrl` (`String` + `url::Url`).
+    fn same_snapshot_base(&self, dom: &Dom, doc: NodeId, location: &str) -> bool {
+        let prev = self.snapshot_base.borrow();
+        if prev.1 != location {
+            return false;
+        }
+        match (dom.document_base_url(doc), dom.document_fallback_base_url(doc)) {
+            (Ok(base), Ok(fallback)) if base != fallback => prev.0 == base,
+            _ => prev.0 == self.base_url.borrow().text,
+        }
+    }
+
+    /// Resets per-Mirror cached tracking state after `forget_document`.
+    fn reset_mirror_tracking(&self) {
+        self.synced.set(None);
+        self.had_incremental_sync.set(false);
+        self.last_track_style_changes.set(None);
+        self.last_doc_adopted.borrow_mut().take();
+        self.last_popover_anchors.borrow_mut().clear();
+        self.last_interaction.borrow_mut().take();
+    }
+
     /// pyro: the document the geometry renderer's responses are kept for (its loader's
     /// timeline document, else the page's).
     fn resource_document(&self) -> String {
@@ -656,14 +699,20 @@ impl BlitzGeometry {
             selection,
             style_only,
         });
+        let track = style.track_style_changes();
         RENDERER.with(|r| {
             if let Ok(mut r) = r.try_borrow_mut() {
                 if let Some(r) = r.as_mut() {
+                    if self.last_track_style_changes.get() != Some(track) {
+                        r.set_track_style_changes(self.page, track);
+                        self.last_track_style_changes.set(Some(track));
+                    }
                     r.set_focused_scroll_group(self.page, marker_group);
                     // (A selection change is journaled for the engine only while an element follows it.)
                     dom.set_selection_tracked(r.has_content_visibility_auto(self.page));
                     r.set_content_visibility_selection(self.page, selection);
                     r.set_interaction_states(self.page, hovered, focused, active, focus_visible, vertical_scroll_disabled, navigation_urls, style_only);
+                    self.had_incremental_sync.set(true);
                     let uses_markers = r.uses_scroll_markers(self.page);
                     self.uses_scroll_markers.set(uses_markers);
                     if uses_markers {
@@ -692,11 +741,19 @@ impl BlitzGeometry {
         if !bodies.has_images() && self.referenced_images.borrow().is_empty() {
             return;
         }
-        let stamp = RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.image_owners_stamp(self.page));
-        if stamp.is_some() && self.last_image_owners_stamp.get() == stamp {
+        let last_stamp = self.last_image_owners_stamp.get();
+        let Some((stamp, images)) = RENDERER.with(|r| {
+            let r = r.try_borrow().ok()?;
+            let r = r.as_ref()?;
+            let stamp = r.image_owners_stamp(self.page);
+            if stamp.is_some() && last_stamp == stamp {
+                return None;
+            }
+            let images = r.referenced_images(self.page)?;
+            Some((stamp, images))
+        }) else {
             return;
-        }
-        let Some(images) = RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.referenced_images(self.page)) else { return };
+        };
         let document = loader.document();
         let mut current = rustc_hash::FxHashSet::default();
         current.reserve(images.len().saturating_mul(2));
@@ -706,15 +763,18 @@ impl BlitzGeometry {
             current.insert(key);
         }
         let previous = std::mem::replace(&mut *self.referenced_images.borrow_mut(), current);
-        let current = self.referenced_images.borrow();
-        let released: rustc_hash::FxHashSet<_> = previous.difference(&current).collect();
-        if !released.is_empty() && bodies.has_images() {
-            bodies.retain_images(&document, |key| !released.contains(key));
+        if !previous.is_empty() && bodies.has_images() {
+            let current = self.referenced_images.borrow();
+            if previous.iter().any(|key| !current.contains(key)) {
+                bodies.retain_images(&document, |key| current.contains(key) || !previous.contains(key));
+            }
         }
         self.last_image_owners_stamp.set(stamp);
     }
 
-    fn sync_document(&self, dom: &Dom, style: &StyleEngine, style_only: bool) {
+    /// Syncs `dom`/`style` into the Mirror. Returns `true` when interaction state was already
+    /// applied and resolved by a full sync so `sync_interaction` can be skipped.
+    fn sync_document(&self, dom: &Dom, style: &StyleEngine, style_only: bool, force_resolve: bool) -> bool {
         let v = style.viewport();
         let viewport = (
             v.width,
@@ -735,10 +795,9 @@ impl BlitzGeometry {
         );
         let now = (dom.version(), style.observation_stamp(dom).1, viewport, style.invalidations());
         let last = self.synced.replace(Some(now));
-        if !self.undisplayed.borrow().is_empty() {
-            self.undisplayed.borrow_mut().clear();
-        }
+        let prev_style_only = self.last_style_only.replace(style_only);
         if self.undisplayed_populated.replace(false) {
+            self.undisplayed.borrow_mut().clear();
             RENDERER.with(|r| {
                 if let Ok(r) = r.try_borrow() {
                     if let Some(r) = r.as_ref() {
@@ -747,141 +806,273 @@ impl BlitzGeometry {
                 }
             });
         }
+        let track = style.track_style_changes();
+        let mut sheets_synced = false;
         // The changes since the last sync, when the journal covers them and
         // neither sheets nor base/media changed: no whole-tree snapshot or diff.
         if let Some((version, generation, vp, invalidations)) = last {
+            let doc = style.document();
+            let d_gen = now.1.wrapping_sub(generation);
+            let d_inv = now.3.wrapping_sub(invalidations);
+            let now_adopted = style.adopted_version();
+            let prev_adopted = self.snapshot_adopted_version.get();
+            let d_adopted = now_adopted.wrapping_sub(prev_adopted);
+            let vp_changed = vp != viewport;
+            let same_media = vp.5 == viewport.5 && vp.6 == viewport.6 && vp.7 == viewport.7;
+            let only_known_inv = d_inv == d_adopted.wrapping_add(u64::from(vp_changed));
             // Sheets changed: when only `<style>` texts did (a script
             // appending rules), their texts go with the delta.
-            let restyled = if generation == now.1 {
+            let restyled = if !only_known_inv || !same_media {
+                None
+            } else if d_gen == d_inv {
                 Some(Vec::new())
-            } else if invalidations == now.3 {
-                self.changed_style_sheets(dom, style)
+            } else {
+                let r = self.changed_style_sheets(dom, style);
+                if r.is_some() {
+                    sheets_synced = true;
+                }
+                r
+            };
+            let location = dom.document_url_parsed(doc).ok().flatten().map_or("", url::Url::as_str);
+            let same_base = self.same_snapshot_base(dom, doc, location)
+                && self.snapshot_quirks.get() == (dom.is_quirks_mode(doc), dom.is_limited_quirks_mode(doc));
+            let adopted_update: Option<Option<Vec<Rc<str>>>> = if restyled.is_some() && same_base {
+                if d_adopted == 0 {
+                    Some(None)
+                } else if dom.shadow_root_count() == 0 {
+                    let prev_len = self.last_doc_adopted.borrow().as_ref().map(Vec::len);
+                    prev_len.and_then(|plen| {
+                        let next = doc_adopted_sheets(style);
+                        (next.len() == plen).then_some(Some(next))
+                    })
+                } else {
+                    None
+                }
             } else {
                 None
             };
-            let base = self.document_base(dom, style.document());
-            let location = dom.document_url_parsed(style.document()).ok().flatten().map_or("", url::Url::as_str);
-            let same_base = { let previous = self.snapshot_base.borrow(); previous.0 == base.text && previous.1 == location }
-                && self.snapshot_quirks.get()
-                    == (dom.is_quirks_mode(style.document()), dom.is_limited_quirks_mode(style.document()));
-            let same_media = vp.5 == viewport.5 && vp.6 == viewport.6 && vp.7 == viewport.7;
-            let same_adopted = self.snapshot_adopted_version.get() == style.adopted_version();
-            if let (Some(restyled), true) = (restyled, same_media && same_base && same_adopted) {
+            if let (Some(restyled), Some(adopted_update)) = (restyled, adopted_update) {
                 let profiling = pyro_render::profiling::on();
-                let no_dom_changes = version == now.0 && restyled.is_empty();
-                // Zero-copy fast path for in-place text edits and plain-element attribute
-                // mutations: reads `&str` / `&[Attr]` straight from `Dom` without building
-                // `RenderDelta` / `DeltaOp` or cloning strings.
-                if !no_dom_changes && restyled.is_empty() {
-                    let t = profiling.then(Instant::now);
-                    let fast = dom.fast_dom_changes(style.document(), version);
-                    if let Some(t) = t {
-                        SNAPSHOT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    }
-                    if let Some(changes) = fast {
-                        let dpr = v.device_scale_factor;
-                        let timings = RENDERER.with(|r| {
-                            let mut r = r.try_borrow_mut().ok()?;
-                            let r = r.as_mut()?;
-                            guarded(r, self.page, |r| {
-                                self.sync_canvas_placeholders(r, dom);
-                                r.sync_dom_fast(
-                                    self.page,
-                                    &changes,
-                                    (viewport.0, viewport.1, dpr, viewport.3, viewport.4),
-                                    style_only,
-                                    &dom.popover_anchor_keys(),
-                                )
-                                .ok()
-                            })
-                        });
-                        if let Some(t) = timings {
-                            self.retain_referenced_images();
-                            CALLS.fetch_add(1, Ordering::Relaxed);
-                            TOTAL_CALLS.fetch_add(1, Ordering::Relaxed);
-                            DELTAS.fetch_add(1, Ordering::Relaxed);
-                            if profiling {
-                                LAYOUT_NS.fetch_add((t.fetch + t.layout).as_nanos() as u64, Ordering::Relaxed);
-                            }
-                            return;
-                        }
-                    }
-                }
-                let ops = if no_dom_changes {
+                let no_dom_version_change = version == now.0;
+                // Zero-copy fast path for in-place text edits, plain-element attribute
+                // mutations, `<style>` CSSOM text edits, in-place document `adoptedStyleSheets`
+                // updates, viewport changes, and interaction-only syncs.
+                let fast = if no_dom_version_change {
                     Some(Vec::new())
                 } else {
                     let t = profiling.then(Instant::now);
-                    let delta = {
-                        let (style_text, stylesheet_href) = Self::render_opts(dom, style, base.parsed.as_ref(), None);
-                        let adopted = |scope: NodeId| style.adopted_sheets(scope);
-                        let opts = RenderHtml {
-                            style_text: &style_text,
-                            stylesheet_href: &stylesheet_href,
-                            mark: None,
-                            adopted: style.has_adopted().then_some(&adopted as _),
-                        };
-                        dom.render_delta_light(style.document(), version, &opts).map(|mut delta| {
-                            delta.ops.extend(restyled.iter().filter_map(|&owner| dom.render_style_text(owner, &opts)));
-                            delta
-                        })
-                    };
+                    let f = dom.fast_dom_changes(doc, version);
                     if let Some(t) = t {
                         SNAPSHOT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     }
-                    delta.map(|d| d.ops)
+                    f
                 };
-                if let Some(ops) = ops {
-                    let frames = if no_dom_changes {
-                        None
-                    } else {
-                        let dom_frames = dom.frame_table(style.document());
-                        if dom_frames.entries.is_empty() && !self.had_frames.get() {
-                            None
-                        } else {
-                            self.had_frames.set(!dom_frames.entries.is_empty());
-                            Some(frame_table(dom_frames))
+                if let Some(mut changes) = fast {
+                    let style_texts: Vec<(u64, std::borrow::Cow<'_, str>)> = restyled
+                        .iter()
+                        .map(|&owner| {
+                            let key = pyro_dom::snapshot::render_key(owner) | pyro_dom::snapshot::SYNTHETIC_TEXT;
+                            let text = match style.sheet_text(dom, owner) {
+                                Some(t) => std::borrow::Cow::Borrowed(t),
+                                None => dom.child_text_content(owner),
+                            };
+                            (key, text)
+                        })
+                        .collect();
+                    for (key, text) in &style_texts {
+                        changes.push(pyro_dom::snapshot::FastDomChange::Text { key: *key, text: text.as_ref() });
+                    }
+                    if let Some(ref next_adopted) = adopted_update {
+                        if let Some(prev_adopted_list) = self.last_doc_adopted.borrow().as_ref() {
+                            for (i, (prev_text, next_text)) in prev_adopted_list.iter().zip(next_adopted.iter()).enumerate() {
+                                if prev_text != next_text {
+                                    changes.push(pyro_dom::snapshot::FastDomChange::Text {
+                                        key: adopted_synthetic_text_key(i + 1),
+                                        text: next_text.as_ref(),
+                                    });
+                                }
+                            }
                         }
+                    }
+                    let anchors = dom.popover_anchor_keys();
+                    let anchors_changed = {
+                        let last_a = self.last_popover_anchors.borrow();
+                        !(anchors.is_empty() && last_a.is_empty()) && *last_a != anchors
                     };
+                    let canvas_changed = {
+                        let sizes = dom.canvas_placeholder_sizes();
+                        let last_c = self.last_canvas_placeholders.borrow();
+                        !(sizes.is_empty() && last_c.is_empty()) && *last_c != sizes
+                    };
+                    if changes.is_empty()
+                        && !vp_changed
+                        && !force_resolve
+                        && (!prev_style_only || style_only)
+                        && !anchors_changed
+                        && !canvas_changed
+                    {
+                        if let Some(next_adopted) = adopted_update {
+                            self.snapshot_adopted_version.set(now_adopted);
+                            *self.last_doc_adopted.borrow_mut() = Some(next_adopted);
+                        }
+                        CALLS.fetch_add(1, Ordering::Relaxed);
+                        TOTAL_CALLS.fetch_add(1, Ordering::Relaxed);
+                        DELTAS.fetch_add(1, Ordering::Relaxed);
+                        return false;
+                    }
                     let dpr = v.device_scale_factor;
+                    let has_mutations = !changes.is_empty() || vp_changed;
                     let timings = RENDERER.with(|r| {
                         let mut r = r.try_borrow_mut().ok()?;
                         let r = r.as_mut()?;
                         guarded(r, self.page, |r| {
-                            // pyro: the frame elements of the delta name entries of this table.
-                            if let Some(frames) = frames.as_ref() {
-                                r.set_frame_table(self.page, frames.clone());
+                            if self.last_track_style_changes.get() != Some(track) {
+                                r.set_track_style_changes(self.page, track);
+                                self.last_track_style_changes.set(Some(track));
                             }
                             self.sync_canvas_placeholders(r, dom);
-                            r.sync_delta_with_anchors(
+                            r.sync_dom_fast(
                                 self.page,
-                                &ops,
+                                &changes,
                                 (viewport.0, viewport.1, dpr, viewport.3, viewport.4),
                                 style_only,
-                                &dom.popover_anchor_keys(),
+                                &anchors,
                             )
                             .ok()
                         })
                     });
                     if let Some(t) = timings {
-                        self.retain_referenced_images();
+                        if has_mutations {
+                            self.had_incremental_sync.set(true);
+                        }
+                        if anchors_changed {
+                            *self.last_popover_anchors.borrow_mut() = anchors;
+                        }
+                        if let Some(next_adopted) = adopted_update {
+                            self.snapshot_adopted_version.set(now_adopted);
+                            *self.last_doc_adopted.borrow_mut() = Some(next_adopted);
+                        }
                         CALLS.fetch_add(1, Ordering::Relaxed);
                         TOTAL_CALLS.fetch_add(1, Ordering::Relaxed);
                         DELTAS.fetch_add(1, Ordering::Relaxed);
                         if profiling {
                             LAYOUT_NS.fetch_add((t.fetch + t.layout).as_nanos() as u64, Ordering::Relaxed);
                         }
-                        return;
+                        return false;
+                    }
+                }
+                if d_adopted == 0 {
+                    let no_dom_changes = no_dom_version_change && restyled.is_empty();
+                    let ops = if no_dom_changes {
+                        Some(Vec::new())
+                    } else {
+                        let t = profiling.then(Instant::now);
+                        let base = self.document_base(dom, doc);
+                        let delta = {
+                            let (style_text, stylesheet_href) = Self::render_opts(dom, style, base.parsed.as_ref(), None);
+                            let adopted = |scope: NodeId| style.adopted_sheets(scope);
+                            let opts = RenderHtml {
+                                style_text: &style_text,
+                                stylesheet_href: &stylesheet_href,
+                                mark: None,
+                                adopted: style.has_adopted().then_some(&adopted as _),
+                            };
+                            dom.render_delta_light(doc, version, &opts).map(|mut delta| {
+                                delta.ops.extend(restyled.iter().filter_map(|&owner| dom.render_style_text(owner, &opts)));
+                                delta
+                            })
+                        };
+                        if let Some(t) = t {
+                            SNAPSHOT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
+                        delta.map(|d| d.ops)
+                    };
+                    if let Some(ops) = ops {
+                        let frames = if no_dom_changes || !ops_touches_frame(&ops) {
+                            None
+                        } else {
+                            let dom_frames = dom.frame_table(doc);
+                            if dom_frames.entries.is_empty() && !self.had_frames.get() {
+                                None
+                            } else {
+                                self.had_frames.set(!dom_frames.entries.is_empty());
+                                Some(frame_table(dom_frames))
+                            }
+                        };
+                        let anchors = dom.popover_anchor_keys();
+                        let anchors_changed = {
+                            let last_a = self.last_popover_anchors.borrow();
+                            !(anchors.is_empty() && last_a.is_empty()) && *last_a != anchors
+                        };
+                        let dpr = v.device_scale_factor;
+                        let has_mutations = !ops.is_empty() || vp_changed;
+                        let timings = RENDERER.with(|r| {
+                            let mut r = r.try_borrow_mut().ok()?;
+                            let r = r.as_mut()?;
+                            guarded(r, self.page, |r| {
+                                if self.last_track_style_changes.get() != Some(track) {
+                                    r.set_track_style_changes(self.page, track);
+                                    self.last_track_style_changes.set(Some(track));
+                                }
+                                // pyro: the frame elements of the delta name entries of this table.
+                                if let Some(frames) = frames.as_ref() {
+                                    r.set_frame_table(self.page, frames.clone());
+                                }
+                                self.sync_canvas_placeholders(r, dom);
+                                r.sync_delta_with_anchors(
+                                    self.page,
+                                    &ops,
+                                    (viewport.0, viewport.1, dpr, viewport.3, viewport.4),
+                                    style_only,
+                                    &anchors,
+                                )
+                                .ok()
+                            })
+                        });
+                        if let Some(t) = timings {
+                            if has_mutations {
+                                self.had_incremental_sync.set(true);
+                            }
+                            if anchors_changed {
+                                *self.last_popover_anchors.borrow_mut() = anchors;
+                            }
+                            CALLS.fetch_add(1, Ordering::Relaxed);
+                            TOTAL_CALLS.fetch_add(1, Ordering::Relaxed);
+                            DELTAS.fetch_add(1, Ordering::Relaxed);
+                            if profiling {
+                                LAYOUT_NS.fetch_add((t.fetch + t.layout).as_nanos() as u64, Ordering::Relaxed);
+                            }
+                            return false;
+                        }
                     }
                 }
             }
         }
-        *self.sheets.borrow_mut() = Self::sheet_hashes(dom, style);
-        self.last_interaction.borrow_mut().take();
+        let need_sheets = match last {
+            None => true,
+            Some((_, generation, _, invalidations)) => {
+                !sheets_synced && now.1.wrapping_sub(generation) != now.3.wrapping_sub(invalidations)
+            }
+        };
+        if need_sheets {
+            *self.sheets.borrow_mut() = Self::sheet_hashes(dom, style);
+        }
+        let prev_had_marker_or_sel = self
+            .last_interaction
+            .borrow_mut()
+            .take()
+            .is_some_and(|p| p.marker_group.is_some() || p.selection.is_some());
+        *self.last_doc_adopted.borrow_mut() = (dom.shadow_root_count() == 0).then(|| doc_adopted_sheets(style));
         let fetcher = self.fetcher.borrow().clone();
-        let Some((snap, base)) = self.snapshot_header(dom, style) else { return };
-        let timings = RENDERER.with(|r| {
+        let Some((snap, base)) = self.snapshot_header(dom, style) else { return false };
+        let result = RENDERER.with(|r| {
             let mut r = r.try_borrow_mut().ok()?;
-            guarded(r.get_or_insert_with(new_layout_renderer), self.page, |r| {
+            let r = r.get_or_insert_with(new_layout_renderer);
+            let had_mirror_before = r.has_mirror(self.page);
+            if had_mirror_before && self.last_track_style_changes.get() != Some(track) {
+                r.set_track_style_changes(self.page, track);
+            }
+            let t = guarded(r, self.page, |r| {
                 r.set_page_classic_scrollbars(self.page, v.classic_scrollbars);
                 self.sync_canvas_placeholders(r, dom);
                 let mut visit_fn = |cb: &mut dyn FnMut(pyro_dom::snapshot::VisitNode<'_>)| {
@@ -908,18 +1099,87 @@ impl BlitzGeometry {
                 } else {
                     r.sync_layout_direct(&snap, &fetcher, &mut visit_fn).ok()
                 }
-            })
+            })?;
+            r.set_track_style_changes(self.page, track);
+            self.last_track_style_changes.set(Some(track));
+            self.had_incremental_sync.set(had_mirror_before);
+            let has_cv_auto = r.has_content_visibility_auto(self.page);
+            let uses_markers = r.uses_scroll_markers(self.page);
+            Some((t, has_cv_auto, uses_markers))
         });
-        if let Some(t) = timings {
+        if let Some((t, has_cv_auto, uses_markers)) = result {
             self.last_image_owners_stamp.set(None);
-            self.retain_referenced_images();
+            *self.last_popover_anchors.borrow_mut() = snap.popover_anchors;
+            dom.set_selection_tracked(has_cv_auto);
+            self.uses_scroll_markers.set(uses_markers);
+            let doc = style.document();
+            let marker_group = dom.marker_focus(doc).map(|(owner, ring)| (pyro_dom::snapshot::render_key(owner), ring));
+            let selection = dom
+                .selection_nodes()
+                .map(|(first, last)| (pyro_dom::snapshot::render_key(first), pyro_dom::snapshot::render_key(last)));
+            let interaction_synced =
+                !uses_markers && !prev_had_marker_or_sel && marker_group.is_none() && selection.is_none();
+            if interaction_synced {
+                let (hovered, focused) = snap.live.as_ref().and_then(|l| l.interaction).unwrap_or((None, None));
+                *self.last_interaction.borrow_mut() = Some(InteractionState {
+                    hovered,
+                    focused,
+                    active: snap.active,
+                    focus_visible: snap.focus_visible,
+                    vertical_scroll_disabled: snap.vertical_scroll_disabled,
+                    navigation_urls: snap.navigation_urls,
+                    marker_group: None,
+                    selection: None,
+                    style_only,
+                });
+            }
             CALLS.fetch_add(1, Ordering::Relaxed);
             TOTAL_CALLS.fetch_add(1, Ordering::Relaxed);
             if pyro_render::profiling::on() {
                 LAYOUT_NS.fetch_add((t.fetch + t.layout).as_nanos() as u64, Ordering::Relaxed);
             }
+            return interaction_synced;
+        }
+        self.reset_mirror_tracking();
+        false
+    }
+}
+
+/// Deduplicated non-empty `adoptedStyleSheets` texts for `style.document()`, matching
+/// `Dom::push_adopted` emission order.
+fn doc_adopted_sheets(style: &StyleEngine) -> Vec<Rc<str>> {
+    if !style.has_adopted() {
+        return Vec::new();
+    }
+    let list = style.adopted_sheets(style.document());
+    let mut out = Vec::with_capacity(list.len());
+    for (i, (id, text)) in list.iter().enumerate() {
+        if !text.is_empty() && !list[i + 1..].iter().any(|(later, _)| later == id) {
+            out.push(text.clone());
         }
     }
+    out
+}
+
+/// Render key of the synthetic `<style>` text child of the `n`-th (1-indexed) emitted adopted sheet.
+#[inline]
+fn adopted_synthetic_text_key(n: usize) -> u64 {
+    ((1u64 << 62) | n as u64) | pyro_dom::snapshot::SYNTHETIC_TEXT
+}
+
+/// Whether `ops` touches any frame element (`<iframe>`, `<frame>`, `<object>`, `<embed>`) whose
+/// `FrameTable` entry may need refreshing.
+fn ops_touches_frame(ops: &[pyro_dom::snapshot::DeltaOp]) -> bool {
+    let is_frame_kind = |kind: &pyro_dom::snapshot::RenderNodeKind| match kind {
+        pyro_dom::snapshot::RenderNodeKind::Element { name, .. } => {
+            matches!(&*name.local, "iframe" | "frame" | "object" | "embed")
+        }
+        pyro_dom::snapshot::RenderNodeKind::Text(_) => false,
+    };
+    ops.iter().any(|op| match op {
+        pyro_dom::snapshot::DeltaOp::Node { kind, .. } => is_frame_kind(kind),
+        pyro_dom::snapshot::DeltaOp::Children { nodes, .. } => nodes.iter().any(|n| is_frame_kind(&n.kind)),
+    })
 }
 
 fn new_layout_renderer() -> Renderer {
@@ -1005,6 +1265,7 @@ impl BlitzGeometry {
 
     fn sync_inner(&self, dom: &Dom, style: &StyleEngine, style_only: bool) {
         let told_scroll = self.scroll_stale.replace(false);
+        let was_scroll_layout_stale = self.scroll_layout_stale.get();
         if style_only {
             if told_scroll {
                 self.scroll_layout_stale.set(true);
@@ -1012,9 +1273,11 @@ impl BlitzGeometry {
         } else {
             self.scroll_layout_stale.set(false);
         }
+        let was_mirror_dirty = self.mirror_dirty.replace(false);
         let resources = self.arrivals();
         let prev_resources = self.resources.replace(resources);
         let mut rebuild = false;
+        let mut resources_handled = false;
         if prev_resources != resources {
             if style_only {
                 self.scroll_layout_stale.set(true);
@@ -1035,7 +1298,8 @@ impl BlitzGeometry {
                 false
             };
             if handled {
-                self.undisplayed.borrow_mut().clear();
+                resources_handled = true;
+                self.had_incremental_sync.set(true);
             } else {
                 rebuild = true;
                 RENDERER.with(|r| {
@@ -1046,20 +1310,13 @@ impl BlitzGeometry {
                         }
                     }
                 });
-                self.synced.set(None);
-                self.undisplayed.borrow_mut().clear();
+                self.reset_mirror_tracking();
             }
         }
-        // Told before every sync, so the first restyle after the engine
-        // learns to track (and the first sync, which creates the document)
-        // records what it replaces.
-        RENDERER.with(|r| {
-            if let Some(r) = r.try_borrow_mut().ok().as_deref_mut().and_then(Option::as_mut) {
-                r.set_track_style_changes(self.page, style.track_style_changes());
-            }
-        });
         // The page's animated values now, sampled at this sync.
+        let mut anim_sent = false;
         if let Some(frame) = style.take_animation_frame() {
+            anim_sent = true;
             let frame = Arc::new(animation_frame(&frame));
             // The document's first sync makes the renderer (`sync_document`).
             RENDERER.with(|r| {
@@ -1067,14 +1324,20 @@ impl BlitzGeometry {
                     r.get_or_insert_with(new_layout_renderer).set_animations(self.page, frame);
                 }
             });
+            self.had_incremental_sync.set(true);
         }
         pyro_render::set_custom_layout_bridge(pyro_dom::custom_layout::has_custom_layout_host());
+        let force_resolve =
+            told_scroll || (!style_only && was_scroll_layout_stale) || resources_handled || anim_sent || was_mirror_dirty;
         let t = (rebuild && profile::on()).then(Instant::now);
-        self.sync_document(dom, style, style_only);
+        let interaction_synced = self.sync_document(dom, style, style_only, force_resolve);
         if let Some(t) = t {
             profile::add(1, t.elapsed());
         }
-        self.sync_interaction(dom, style, style_only);
+        if !interaction_synced {
+            self.sync_interaction(dom, style, style_only);
+        }
+        self.retain_referenced_images();
     }
 
     fn element_box_inner(&self, key: u64) -> Option<ExternalBox> {
@@ -1200,20 +1463,38 @@ impl GeometrySource for BlitzGeometry {
         let loader = self.loader.borrow();
         let Some(loader) = loader.as_ref() else { return false };
         let Some(asked) = loader.asked_images() else { return false };
+        let bodies = loader.bodies();
         // pyro: only image requests the document still references (as laid out last), by request
         // (URL and options), not URL: one whose only rule or element went away is not waited for,
         // though another variant of its URL remains.
         // pyro: not an `<img>`'s own request: the document's image loader tracks those (an eager
         // image delays `load` there, a lazy one never does, whatever the renderer's request).
-        let referenced = RENDERER.with(|r| {
-            r.try_borrow().ok().and_then(|r| r.as_ref().and_then(|r| r.referenced_non_element_images(self.page)))
-        });
-        let requested = |key: &pyro_dom::layout::LayoutBodyKey| {
-            referenced.as_ref().is_none_or(|images| {
-                images.iter().any(|(url, options)| url == key.url() && loader.bodies().effective_key(pyro_dom::layout::LayoutBodyKey::new(key.document(), url, &request_options(options), pyro_dom::layout::SubresourceKind::Image)) == *key)
-            })
-        };
-        asked.iter().any(|key| loader.bodies().pending(key) && requested(key))
+        let mut referenced: Option<Option<Vec<(String, pyro_render::FetchOptions)>>> = None;
+        for key in &asked {
+            if !bodies.pending(key) {
+                continue;
+            }
+            let images = referenced.get_or_insert_with(|| {
+                RENDERER.with(|r| {
+                    r.try_borrow().ok().and_then(|r| r.as_ref().and_then(|r| r.referenced_non_element_images(self.page)))
+                })
+            });
+            let is_referenced = images.as_ref().is_none_or(|images| {
+                images.iter().any(|(url, options)| {
+                    url == key.url()
+                        && bodies.effective_key(pyro_dom::layout::LayoutBodyKey::new(
+                            key.document(),
+                            url,
+                            &request_options(options),
+                            pyro_dom::layout::SubresourceKind::Image,
+                        )) == *key
+                })
+            });
+            if is_referenced {
+                return true;
+            }
+        }
+        false
     }
 
     /// pyro: by the request key of this document's font request (its URL, `cross-origin()` and
@@ -1407,21 +1688,33 @@ impl GeometrySource for BlitzGeometry {
     }
 
     fn force_content_visibility(&self, key: u64) -> bool {
-        RENDERER.with(|r| {
+        let forced = RENDERER.with(|r| {
             r.try_borrow_mut().ok().and_then(|mut r| Some(r.as_mut()?.force_content_visibility(self.page, key))).unwrap_or(false)
-        })
+        });
+        if forced {
+            self.mirror_dirty.set(true);
+        }
+        forced
     }
 
     fn force_hidden_contents(&self, key: u64) -> bool {
-        RENDERER.with(|r| {
+        let forced = RENDERER.with(|r| {
             r.try_borrow_mut().ok().and_then(|mut r| Some(r.as_mut()?.force_hidden_contents(self.page, key))).unwrap_or(false)
-        })
+        });
+        if forced {
+            self.mirror_dirty.set(true);
+        }
+        forced
     }
 
     fn force_own_hidden_contents(&self, key: u64) -> bool {
-        RENDERER.with(|r| {
+        let forced = RENDERER.with(|r| {
             r.try_borrow_mut().ok().and_then(|mut r| Some(r.as_mut()?.force_hidden_contents_at(self.page, key, true))).unwrap_or(false)
-        })
+        });
+        if forced {
+            self.mirror_dirty.set(true);
+        }
+        forced
     }
 
     fn element_box(&self, key: u64) -> Option<ExternalBox> {
@@ -1506,6 +1799,7 @@ impl GeometrySource for BlitzGeometry {
     }
 
     fn set_canvases(&self, canvases: &[(u64, u32, u32, std::sync::Arc<Vec<u8>>)]) {
+        self.mirror_dirty.set(true);
         let imgs: Vec<pyro_render::CanvasImage> = canvases
             .iter()
             .map(|(key, width, height, rgba)| pyro_render::CanvasImage {
@@ -1527,6 +1821,7 @@ impl GeometrySource for BlitzGeometry {
     }
 
     fn set_image_time_ms(&self, ms: f64) {
+        self.mirror_dirty.set(true);
         RENDERER.with(|r| {
             if let Ok(mut r) = r.try_borrow_mut() {
                 if let Some(r) = r.as_mut() {
@@ -1541,6 +1836,7 @@ impl GeometrySource for BlitzGeometry {
         selection: Option<((u64, u32), (u64, u32))>,
         highlights: &[(Option<String>, Vec<((u64, u32), (u64, u32))>)],
     ) {
+        self.mirror_dirty.set(true);
         RENDERER.with(|r| {
             if let Ok(mut r) = r.try_borrow_mut() {
                 if let Some(r) = r.as_mut() {
@@ -1701,8 +1997,10 @@ impl GeometrySource for BlitzGeometry {
     }
 
     fn element_style(&self, key: u64) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
-        if let Some(style) = self.undisplayed.borrow().get(&key) {
-            return Some(style.clone());
+        if self.undisplayed_populated.get() {
+            if let Some(style) = self.undisplayed.borrow().get(&key) {
+                return Some(style.clone());
+            }
         }
         let (style, resolved) = RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.element_style_resolved(self.page, key))?;
         if resolved {
@@ -1808,21 +2106,29 @@ impl GeometrySource for BlitzGeometry {
     fn set_transition_boxes(&self, root: u64, old: &[pyro_dom::geometry::TransitionBox], new: &[pyro_dom::geometry::TransitionBox]) -> bool {
         if old.len() > 256 || new.len() > 256 { return false; }
         let convert = |boxes: &[pyro_dom::geometry::TransitionBox]| boxes.iter().map(|item| pyro_render::TransitionBox { key: item.key, name: item.name.clone(), size: item.size, transform: item.transform, transform_3d: item.transform_3d, ink: item.ink, image: None, group_styles: item.group_styles.clone(), group_classes: item.group_classes.clone(), containing_group: item.containing_group.clone(), children_border: item.children_border.clone(), children_border_insets: item.children_border_insets }).collect::<Vec<_>>();
-        RENDERER.with(|renderer| renderer.try_borrow_mut().ok()?.as_mut()?.set_transition_boxes(self.page, root, &convert(old), &convert(new))).is_some()
+        let ok = RENDERER.with(|renderer| renderer.try_borrow_mut().ok()?.as_mut()?.set_transition_boxes(self.page, root, &convert(old), &convert(new))).is_some();
+        if ok { self.mirror_dirty.set(true); }
+        ok
     }
 
     fn update_transition_new_boxes(&self, root: u64, old: &[pyro_dom::geometry::TransitionBox], new: &[pyro_dom::geometry::TransitionBox]) -> bool {
         if old.len() > 256 || new.len() > 256 { return false; }
         let convert = |boxes: &[pyro_dom::geometry::TransitionBox]| boxes.iter().map(|item| pyro_render::TransitionBox { key: item.key, name: item.name.clone(), size: item.size, transform: item.transform, transform_3d: item.transform_3d, ink: item.ink, image: None, group_styles: item.group_styles.clone(), group_classes: item.group_classes.clone(), containing_group: item.containing_group.clone(), children_border: item.children_border.clone(), children_border_insets: item.children_border_insets }).collect::<Vec<_>>();
-        RENDERER.with(|renderer| renderer.try_borrow_mut().ok().and_then(|mut r| Some(r.as_mut()?.update_transition_new_boxes(self.page, root, &convert(old), &convert(new))))).unwrap_or(false)
+        let ok = RENDERER.with(|renderer| renderer.try_borrow_mut().ok().and_then(|mut r| Some(r.as_mut()?.update_transition_new_boxes(self.page, root, &convert(old), &convert(new))))).unwrap_or(false);
+        if ok { self.mirror_dirty.set(true); }
+        ok
     }
 
     fn set_transition_samples(&self, root:u64, values:&[(usize,usize,f64)]) -> bool {
-        RENDERER.with(|renderer| Some(renderer.try_borrow_mut().ok()?.as_mut()?.set_transition_samples(self.page,root,values))).unwrap_or(false)
+        let ok = RENDERER.with(|renderer| Some(renderer.try_borrow_mut().ok()?.as_mut()?.set_transition_samples(self.page,root,values))).unwrap_or(false);
+        if ok { self.mirror_dirty.set(true); }
+        ok
     }
 
     fn set_transition_scripted(&self, root: u64, values: &[(String, String)]) -> bool {
-        RENDERER.with(|renderer| Some(renderer.try_borrow_mut().ok()?.as_mut()?.set_transition_scripted(self.page, root, values))).unwrap_or(false)
+        let ok = RENDERER.with(|renderer| Some(renderer.try_borrow_mut().ok()?.as_mut()?.set_transition_scripted(self.page, root, values))).unwrap_or(false);
+        if ok { self.mirror_dirty.set(true); }
+        ok
     }
 
     fn transition_animation_styles(&self, root: u64) -> Option<Vec<(usize,String, style::servo_arc::Arc<style::properties::ComputedValues>)>> {
@@ -1830,6 +2136,7 @@ impl GeometrySource for BlitzGeometry {
     }
 
     fn clear_transition_boxes(&self, root: u64) {
+        self.mirror_dirty.set(true);
         RENDERER.with(|renderer| { if let Ok(mut renderer) = renderer.try_borrow_mut() { if let Some(renderer) = renderer.as_mut() { renderer.clear_transition_boxes(self.page, root); } } });
     }
 
@@ -2190,6 +2497,8 @@ pub fn paint_viewport_capture(
                                 Ok(paint) => {
                                     if prev_version != dom_version {
                                         blitz.synced.set(Some((dom_version, sheet_generation, viewport_key, invalidations)));
+                                        blitz.last_style_only.set(false);
+                                        blitz.had_incremental_sync.set(true);
                                         layout.mark_external_synced(dom);
                                     }
                                     Some(Ok(paint))
@@ -2203,18 +2512,20 @@ pub fn paint_viewport_capture(
         }
     }
 
-    // Full viewport paint: if Mirror already existed from earlier layout/rAF queries before any
-    // viewport capture ran, rebuild it once cleanly from the final DOM state so incremental-layout
-    // state from prior mutations cannot affect the first capture.
+    // Full viewport paint: if Mirror already had incremental mutations from earlier layout/rAF
+    // queries before any viewport capture ran, rebuild it once cleanly from the final DOM state
+    // so incremental-layout state from prior mutations cannot affect the first capture. A Mirror
+    // freshly built from the current DOM without intervening mutations is already clean.
     if let Some(source) = layout.geometry_source() {
         if let Some(blitz) = source.as_any().downcast_ref::<BlitzGeometry>() {
-            let needs_fresh_first_paint = RENDERER.with(|r| {
-                r.try_borrow().ok().is_some_and(|r| {
-                    r.as_ref().is_some_and(|r| {
-                        r.has_mirror(blitz.page) && r.live_fb_dom_version(blitz.page).is_none()
+            let needs_fresh_first_paint = blitz.had_incremental_sync.get()
+                && RENDERER.with(|r| {
+                    r.try_borrow().ok().is_some_and(|r| {
+                        r.as_ref().is_some_and(|r| {
+                            r.has_mirror(blitz.page) && r.live_fb_dom_version(blitz.page).is_none()
+                        })
                     })
-                })
-            });
+                });
             if needs_fresh_first_paint {
                 RENDERER.with(|r| {
                     if let Ok(mut r) = r.try_borrow_mut() {
@@ -2223,7 +2534,7 @@ pub fn paint_viewport_capture(
                         }
                     }
                 });
-                blitz.synced.set(None);
+                blitz.reset_mirror_tracking();
                 layout.invalidate_external_sync();
             }
         }
@@ -2421,6 +2732,12 @@ mod tests {
             last_image_owners_stamp: Default::default(),
             last_interaction: Default::default(),
             uses_scroll_markers: Default::default(),
+            last_doc_adopted: Default::default(),
+            last_style_only: Default::default(),
+            had_incremental_sync: Default::default(),
+            last_track_style_changes: Default::default(),
+            last_popover_anchors: Default::default(),
+            mirror_dirty: Default::default(),
         };
         assert_eq!(g.base_url.borrow().text, "about:blank");
         assert_eq!(g.base_url.borrow().parsed.as_ref().map(|u| u.as_str()), Some("about:blank"));
@@ -2872,6 +3189,228 @@ mod tests {
         eprintln!(
             "BENCH initial_sync_50={initial_ms:.2}ms fast_dom_500={fast_ms:.2}ms delta_200={delta_ms:.2}ms fallback_rebuild_100={rebuild_ms:.2}ms undisplayed_5000={undisplayed_ms:.2}ms"
         );
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
+    fn bench_round1_all_paths() {
+        use pyro_dom::layout::{LayoutBody, LayoutBodyKey, SubresourceBodies, SubresourceKind, SubresourceLoader, SubresourceOptions};
+        use std::sync::Arc;
+        use std::time::Instant;
+        super::install(Arc::new(NoFetch));
+
+        let mut body = String::from("<style id='s0'>div{margin:1px;padding:1px}.box{width:100px;height:20px}.box:hover{color:red}.box:focus{outline:1px solid blue}.hide{display:none}</style>");
+        for i in 0..300 {
+            body.push_str(&format!("<div id='d{i}' class='box'>item {i}</div>"));
+        }
+        let html = format!("<!doctype html><html><body>{body}</body></html>");
+
+        // 1a. Viewport resize (exact baseline methodology: default screen_width=None)
+        let (dom, _doc, mut layout) = page(&html);
+        assert!(layout.synced_geometry_source(&dom.borrow()).is_some());
+        let t = Instant::now();
+        for i in 0..100u32 {
+            let mut vp = layout.viewport().clone();
+            vp.width = 800 + (i % 2) * 10;
+            layout.set_viewport(vp);
+            assert!(layout.synced_geometry_source(&dom.borrow()).is_some());
+        }
+        let viewport_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+        // 1a-fixed. Viewport resize with fixed screen dimensions (100 syncs)
+        let (dom, _doc, mut layout) = page(&html);
+        let mut init_vp = layout.viewport().clone();
+        init_vp.screen_width = Some(1920);
+        init_vp.screen_height = Some(1080);
+        layout.set_viewport(init_vp);
+        assert!(layout.synced_geometry_source(&dom.borrow()).is_some());
+        let t = Instant::now();
+        for i in 0..100u32 {
+            let mut vp = layout.viewport().clone();
+            vp.width = 800 + (i % 2) * 10;
+            layout.set_viewport(vp);
+            assert!(layout.synced_geometry_source(&dom.borrow()).is_some());
+        }
+        let viewport_fixed_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+        // 1b. Adopted stylesheet in-place edits (100 syncs)
+        let (dom, doc, mut layout) = page(&html);
+        layout.style_mut().set_adopted(doc, vec![(1, Rc::from(".box { border-width: 1px; }"))]);
+        assert!(layout.synced_geometry_source(&dom.borrow()).is_some());
+        let t = Instant::now();
+        for i in 0..100u32 {
+            let css = format!(".box {{ border-width: {}px; }}", (i % 3) + 1);
+            layout.style_mut().set_adopted(doc, vec![(1, Rc::from(css.as_str()))]);
+            assert!(layout.synced_geometry_source(&dom.borrow()).is_some());
+        }
+        let adopted_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+        // 2. Interaction hover/focus/active syncs (200 syncs)
+        let (dom, doc, layout) = page(&html);
+        assert!(layout.synced_geometry_source(&dom.borrow()).is_some());
+        let d10 = find(&dom.borrow(), doc, "#d10");
+        let d11 = find(&dom.borrow(), doc, "#d11");
+        let t = Instant::now();
+        for i in 0..200u32 {
+            let target = if i % 2 == 0 { Some(d10) } else { Some(d11) };
+            dom.borrow_mut().set_hovered(doc, target).unwrap();
+            let _ = dom.borrow_mut().set_focused(doc, target);
+            assert!(layout.synced_geometry_source(&dom.borrow()).is_some());
+        }
+        let interaction_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+        // 3. First viewport capture after initial layout query (20 fresh pages)
+        let t = Instant::now();
+        for _ in 0..20 {
+            let (dom, _doc, layout) = page(&html);
+            assert!(layout.synced_geometry_source(&dom.borrow()).is_some());
+            let painted = super::paint_viewport_capture(&dom.borrow(), &layout, None, &[], 0.0);
+            assert!(painted.is_some_and(|r| r.is_ok()));
+        }
+        let first_capture_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+        // 4. Parent delta sync on page with 4 heavy iframes (100 syncs)
+        let mut iframe_body = String::from("<style>div{margin:1px}</style>");
+        for i in 0..4 {
+            iframe_body.push_str(&format!("<iframe id='f{i}'></iframe>"));
+        }
+        iframe_body.push_str("<div id='host'></div>");
+        let iframe_html = format!("<!doctype html><html><body>{iframe_body}</body></html>");
+        let (dom, doc, layout) = page(&iframe_html);
+        let child_html = format!("<!doctype html><html><body>{}</body></html>", "<p>frame content line</p>".repeat(400));
+        for i in 0..4 {
+            let f = find(&dom.borrow(), doc, &format!("#f{i}"));
+            dom.borrow_mut().set_frame_document(
+                f,
+                Some(pyro_dom::FrameDocument {
+                    document_url: None,
+                    html: child_html.clone(),
+                    url: format!("http://test/frame/{i}"),
+                    scroll: (0.0, 0.0),
+                    client: format!("F{i}"),
+                    frames: Default::default(),
+                    sheets: Default::default(),
+                    highlights: Vec::new(),
+                    vertical_scroll_disabled: false,
+                    xml_document: false,
+                }),
+            );
+        }
+        let host = find(&dom.borrow(), doc, "#host");
+        assert!(layout.synced_geometry_source(&dom.borrow()).is_some());
+        let t = Instant::now();
+        for i in 0..100u32 {
+            let span = dom.borrow_mut().create_element(doc, "span").unwrap();
+            dom.borrow_mut().append_child(host, span).unwrap();
+            assert!(layout.synced_geometry_source(&dom.borrow()).is_some());
+            if i % 2 == 0 {
+                dom.borrow_mut().remove_child(host, span).unwrap();
+                assert!(layout.synced_geometry_source(&dom.borrow()).is_some());
+            }
+        }
+        let delta_iframes_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+        // 5. <style> CSSOM text edit (200 syncs)
+        let (dom, doc, mut layout) = page(&html);
+        let s0 = find(&dom.borrow(), doc, "#s0");
+        assert!(layout.synced_geometry_source(&dom.borrow()).is_some());
+        let t = Instant::now();
+        for i in 0..200u32 {
+            let css = format!("div{{margin:1px;padding:1px}}.box{{width:100px;height:20px;border-width:{}px}}", (i % 3) + 1);
+            layout.style_mut().set_sheet_text(s0, &css);
+            assert!(layout.synced_geometry_source(&dom.borrow()).is_some());
+        }
+        let style_cssom_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+        // 6. images_pending with 20 loaded CSS background images (10000 checks)
+        struct ImgNet {
+            bodies: Arc<SubresourceBodies>,
+            asked: Vec<LayoutBodyKey>,
+        }
+        impl SubresourceLoader for ImgNet {
+            fn load(&self, _: &str, _: String, _: SubresourceKind, _: &SubresourceOptions, _: Box<dyn FnOnce(Result<LayoutBody, String>) + Send>) {}
+            fn bodies(&self) -> &Arc<SubresourceBodies> { &self.bodies }
+            fn document(&self) -> String { "doc".into() }
+            fn asked_images(&self) -> Option<Vec<LayoutBodyKey>> { Some(self.asked.clone()) }
+        }
+        let mut img_body = String::new();
+        let bodies = Arc::new(SubresourceBodies::default());
+        let mut asked = Vec::new();
+        for i in 0..20 {
+            let url = format!("http://test/bg/{i}.png");
+            img_body.push_str(&format!("<div style='width:10px;height:10px;background-image:url({url})'></div>"));
+            let key = LayoutBodyKey::new("doc", &url, &Default::default(), SubresourceKind::Image);
+            let _ = bodies.start(&key);
+            bodies.finish(key.clone(), LayoutBody::local(&url, vec![0; 64]));
+            asked.push(key);
+        }
+        let (dom, _doc, layout) = page(&format!("<!doctype html><html><body>{img_body}</body></html>"));
+        layout.set_subresource_loader(Arc::new(ImgNet { bodies, asked }));
+        assert!(layout.synced_geometry_source(&dom.borrow()).is_some());
+        let t = Instant::now();
+        let mut any_pending = false;
+        for _ in 0..10_000 {
+            any_pending |= layout.images_pending_as_laid_out();
+        }
+        assert!(!any_pending);
+        let images_pending_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "BENCH_R1 viewport_resize_100={viewport_ms:.2}ms viewport_fixed_100={viewport_fixed_ms:.2}ms adopted_edit_100={adopted_ms:.2}ms interaction_200={interaction_ms:.2}ms first_capture_20={first_capture_ms:.2}ms delta_iframes_100={delta_iframes_ms:.2}ms style_cssom_200={style_cssom_ms:.2}ms images_pending_10k={images_pending_ms:.2}ms"
+        );
+    }
+
+    #[test]
+    fn incremental_viewport_and_adopted_sheet_edits_match_styles_and_boxes() {
+        let (dom, doc, mut layout) = page(
+            r#"<!doctype html><html><head><style id="s0">
+              #box { width: 100px; height: 20px; color: rgb(1, 2, 3); }
+              @media (min-width: 900px) { #box { width: 250px; } }
+              @media (prefers-color-scheme: dark) { #box { color: rgb(200, 200, 200); } }
+              #box:hover { color: rgb(255, 0, 0); }
+              #box:focus { height: 40px; }
+            </style></head><body><div id="box">hi</div></body></html>"#,
+        );
+        let box_el = find(&dom.borrow(), doc, "#box");
+        let style_el = find(&dom.borrow(), doc, "#s0");
+        let mut vp = layout.viewport().clone();
+        vp.width = 800;
+        vp.screen_width = Some(1920);
+        vp.screen_height = Some(1080);
+        layout.set_viewport(vp.clone());
+        assert_eq!(layout.bounding_client_rect(&dom.borrow(), box_el).width, 100.0);
+
+        // Incremental viewport resize triggers @media (min-width: 900px)
+        vp.width = 960;
+        layout.set_viewport(vp.clone());
+        assert_eq!(layout.bounding_client_rect(&dom.borrow(), box_el).width, 250.0);
+
+        // Incremental color-scheme toggle triggers @media (prefers-color-scheme: dark)
+        vp.color_scheme = pyro_dom::media::ColorScheme::Dark;
+        layout.set_viewport(vp.clone());
+        assert_eq!(layout.computed_style_value(&dom.borrow(), box_el, "color"), "rgb(200, 200, 200)");
+
+        // Adopted stylesheet add (fallback) then in-place edit (fast path) then remove (fallback)
+        layout.style_mut().set_adopted(doc, vec![(1, Rc::from("#box { height: 55px; }"))]);
+        assert_eq!(layout.bounding_client_rect(&dom.borrow(), box_el).height, 55.0);
+        layout.style_mut().set_constructed_text(1, "#box { height: 77px; }");
+        assert_eq!(layout.bounding_client_rect(&dom.borrow(), box_el).height, 77.0);
+        layout.style_mut().set_adopted(doc, vec![]);
+        assert_eq!(layout.bounding_client_rect(&dom.borrow(), box_el).height, 20.0);
+
+        // <style> CSSOM edit via zero-copy sync_dom_fast
+        layout.style_mut().set_sheet_text(style_el, "#box { width: 123px; height: 33px; } #box:hover { color: rgb(255, 0, 0); } #box:focus { height: 40px; }");
+        assert_eq!(layout.bounding_client_rect(&dom.borrow(), box_el).width, 123.0);
+        assert_eq!(layout.bounding_client_rect(&dom.borrow(), box_el).height, 33.0);
+
+        // Interaction-only syncs (hover + focus) without redundant document resolve
+        dom.borrow_mut().set_hovered(doc, Some(box_el)).unwrap();
+        assert_eq!(layout.computed_style_value(&dom.borrow(), box_el, "color"), "rgb(255, 0, 0)");
+        let _ = dom.borrow_mut().set_focused(doc, Some(box_el));
+        assert_eq!(layout.bounding_client_rect(&dom.borrow(), box_el).height, 40.0);
+        dom.borrow_mut().set_hovered(doc, None).unwrap();
+        let _ = dom.borrow_mut().set_focused(doc, None);
+        assert_eq!(layout.bounding_client_rect(&dom.borrow(), box_el).height, 33.0);
     }
 }
 
