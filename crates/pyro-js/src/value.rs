@@ -280,6 +280,9 @@ impl<'s> Value<'s> {
     #[inline]
     pub fn with_str<R>(&self, f: impl FnOnce(&str) -> JsResult<R>) -> JsResult<R> {
         if !crate::engine::callback_tls().terminating.get() {
+            if let Some(imm) = immediate_text(self.raw) {
+                return imm.with_str(f);
+            }
             if let Some(units) = self.string_units() {
                 match units {
                     crate::StringUnits::Latin1(bytes) if bytes.is_ascii() => {
@@ -309,6 +312,9 @@ impl<'s> Value<'s> {
         // `JSStringRef` copy, no UTF-16 widening of an 8-bit string. While a
         // termination propagates, `check` below reports it, as every call does.
         if !crate::engine::callback_tls().terminating.get() {
+            if let Some(imm) = immediate_text(self.raw) {
+                return Ok(imm.with_str(str::to_owned));
+            }
             if let Some(units) = self.string_units_anywhere() {
                 return Ok(units.to_string_lossy());
             }
@@ -833,6 +839,54 @@ fn decode_immediate_bool(bits: usize) -> Option<bool> {
     }
 }
 
+enum ImmediateText {
+    Static(&'static str),
+    Int(i32),
+}
+
+impl ImmediateText {
+    #[inline]
+    fn with_str<R>(self, f: impl FnOnce(&str) -> R) -> R {
+        match self {
+            ImmediateText::Static(s) => f(s),
+            ImmediateText::Int(n) => {
+                let mut buf = [0u8; 16];
+                let mut pos = buf.len();
+                let mut v = n.unsigned_abs();
+                loop {
+                    pos -= 1;
+                    buf[pos] = b'0' + (v % 10) as u8;
+                    v /= 10;
+                    if v == 0 {
+                        break;
+                    }
+                }
+                if n < 0 {
+                    pos -= 1;
+                    buf[pos] = b'-';
+                }
+                // SAFETY: `buf[pos..]` contains only ASCII '-' and '0'..='9'.
+                f(unsafe { std::str::from_utf8_unchecked(&buf[pos..]) })
+            }
+        }
+    }
+}
+
+#[inline]
+fn immediate_text(raw: sys::JSValueRef) -> Option<ImmediateText> {
+    if !immediates_verified() {
+        return None;
+    }
+    match raw as usize {
+        IMM_UNDEFINED => Some(ImmediateText::Static("undefined")),
+        IMM_NULL => Some(ImmediateText::Static("null")),
+        IMM_TRUE => Some(ImmediateText::Static("true")),
+        IMM_FALSE => Some(ImmediateText::Static("false")),
+        bits if is_int32_bits(bits) => Some(ImmediateText::Int(bits as u32 as i32)),
+        _ => None,
+    }
+}
+
 /// 0: not checked; 1: the immediates match this JavaScriptCore; 2: they do not.
 static IMMEDIATES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
@@ -1194,5 +1248,28 @@ mod tests {
         assert!(s.undefined().strict_equals(s.undefined()));
         assert!(!s.undefined().strict_equals(s.null()));
         assert!(!s.boolean(true).strict_equals(s.number(1.0)));
+
+        let str_cases: &[(crate::Value<'_>, &str)] = &[
+            (s.undefined(), "undefined"),
+            (s.null(), "null"),
+            (s.boolean(true), "true"),
+            (s.boolean(false), "false"),
+            (s.number(0.0), "0"),
+            (s.number(-1.0), "-1"),
+            (s.number(42.0), "42"),
+            (s.number(f64::from(i32::MIN)), "-2147483648"),
+            (s.number(f64::from(i32::MAX)), "2147483647"),
+            (js_neg_zero, "0"),
+            (js_float, "123.75"),
+            (js_nan, "NaN"),
+        ];
+        for (val, expected) in str_cases {
+            assert_eq!(val.to_string().unwrap(), *expected);
+            val.with_str(|text| {
+                assert_eq!(text, *expected);
+                Ok(())
+            })
+            .unwrap();
+        }
     }
 }
