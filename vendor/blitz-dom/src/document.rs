@@ -539,6 +539,9 @@ pub struct BaseDocument {
     /// id: `@font-palette-values` rules name the fonts they apply to by family
     /// (`BaseDocument::font_face_families`).
     pub(crate) font_face_families: HashMap<u64, Vec<String>>,
+    /// pyro: `@font-face` fonts registered on this document so [`Self::replace_font_ctx`]
+    /// preserves them when upgrading a style-only `FontContext` to the full system `FontContext`.
+    pub(crate) registered_web_fonts: Vec<(parley::fontique::Blob<u8>, crate::net::FontFaceOverrides)>,
     /// pyro: ICC profile bytes fetched for `@color-profile` rules, keyed by resolved `src` URL.
     pub(crate) color_profile_bytes: HashMap<String, Arc<Vec<u8>>>,
     /// pyro: whether a font (its family list, size and weight) has every glyph one em wide, as this
@@ -1188,6 +1191,7 @@ impl BaseDocument {
             highlight_style_cache: RefCell::new(HashMap::new()),
             font_ctx,
             font_face_families: HashMap::new(),
+            registered_web_fonts: Vec::new(),
             color_profile_bytes: HashMap::new(),
             square_fonts: HashMap::new(),
             adopted_stylesheets: style::FxHashSet::default(),
@@ -2921,6 +2925,7 @@ impl BaseDocument {
         self.pending_fonts.retain(|face| face.node_id != Some(node_id));
         if let Some(old) = self.nodes_to_stylesheet.remove(&node_id) {
             self.font_ctx.lock().unwrap().collection.unregister_rule_fonts(node_id.as_u64());
+            self.registered_web_fonts.retain(|(_, ov)| ov.sheet_id != node_id.as_u64());
             self.stylist.remove_stylesheet(old, &self.guard.read());
             self.stylesheet_generation += 1;
         }
@@ -3207,15 +3212,21 @@ impl BaseDocument {
     }
 
     /// pyro: upgrade a style-only document's empty `FontContext` to the
-    /// renderer's full system `FontContext` before its first layout/paint.
+    /// renderer's full system `FontContext` before its first layout/paint,
+    /// re-registering any `@font-face` fonts already loaded during style-only syncs.
     pub fn replace_font_ctx(&mut self, mut font_ctx: FontContext) {
         font_ctx.source_cache.make_shared();
+        for (font, overrides) in &self.registered_web_fonts {
+            let scoped_family = Self::scoped_font_family(overrides);
+            let info_override = self.font_info_override(scoped_family.as_deref(), overrides);
+            font_ctx.collection.register_fonts(font.clone(), Some(info_override));
+        }
         if let Ok(mut guard) = self.font_ctx.lock() {
             *guard = font_ctx;
         }
         self.thread_font_contexts.clear();
         self.thread_layout_contexts.clear();
-        if self.nodes.geometry_generation() > 0 {
+        if self.nodes.geometry_generation() > 0 || !self.registered_web_fonts.is_empty() {
             self.mark_all_damaged();
         }
     }
@@ -3757,21 +3768,24 @@ impl BaseDocument {
 
     /// Register a resolved `@font-face` font blob in the document's font collection and
     /// invalidate cached text layouts / font-relative metrics.
-    fn register_font_blob(
-        &mut self,
-        font: parley::fontique::Blob<u8>,
-        overrides: crate::net::FontFaceOverrides,
-    ) {
-        let scoped_family = overrides.family_name.as_deref().map(|family| {
+    fn scoped_font_family(overrides: &crate::net::FontFaceOverrides) -> Option<String> {
+        overrides.family_name.as_deref().map(|family| {
             if overrides.shadow_scope != 0 {
                 crate::stylo_to_parley::scoped_family_name(overrides.shadow_scope, family)
             } else {
                 family.to_string()
             }
-        });
+        })
+    }
+
+    fn font_info_override<'a>(
+        &self,
+        scoped_family: Option<&'a str>,
+        overrides: &'a crate::net::FontFaceOverrides,
+    ) -> parley::fontique::FontInfoOverride<'a> {
         let weight_override = overrides.weight.map(parley::fontique::FontWeight::new);
-        let info_override = parley::fontique::FontInfoOverride {
-            family_name: scoped_family.as_deref(),
+        parley::fontique::FontInfoOverride {
+            family_name: scoped_family,
             weight: weight_override,
             width: overrides.width.map(parley::fontique::FontWidth::from_percentage),
             slant_range: overrides.slant_range,
@@ -3781,11 +3795,20 @@ impl BaseDocument {
             width_range: overrides.width_range,
             style: overrides.style,
             unicode_range: overrides.unicode_range.as_ref(),
-            precedence: Some(self.effective_font_precedence(&overrides)),
+            precedence: Some(self.effective_font_precedence(overrides)),
             sheet_id: (overrides.sheet_id != 0).then_some(overrides.sheet_id),
             rule_key: (overrides.rule_key != 0).then_some(overrides.rule_key),
             ..Default::default()
-        };
+        }
+    }
+
+    fn register_font_blob(
+        &mut self,
+        font: parley::fontique::Blob<u8>,
+        overrides: crate::net::FontFaceOverrides,
+    ) {
+        let scoped_family = Self::scoped_font_family(&overrides);
+        let info_override = self.font_info_override(scoped_family.as_deref(), &overrides);
 
         let mut global_font_ctx = self.font_ctx.lock().unwrap();
         global_font_ctx
@@ -3799,6 +3822,7 @@ impl BaseDocument {
         }
 
         drop(global_font_ctx);
+        self.registered_web_fonts.push((font, overrides));
         self.invalidate_after_font_change();
     }
 
@@ -7386,6 +7410,45 @@ mod font_face_override_tests {
             resolved_name, ALIAS,
             "registered family should report the CSS-declared name, \
              not the font file's internal `name` table entry",
+        );
+    }
+
+    #[test]
+    fn replace_font_ctx_preserves_registered_web_fonts() {
+        use parley::fontique::{Collection, CollectionOptions, SourceCache};
+
+        const ALIAS: &str = "PreservedWebFont";
+        let empty_ctx = || parley::FontContext {
+            source_cache: SourceCache::new_shared(),
+            collection: Collection::new(CollectionOptions { shared: false, system_fonts: false }),
+        };
+
+        let mut document = BaseDocument::new(DocumentConfig {
+            font_ctx: Some(empty_ctx()),
+            ..DocumentConfig::default()
+        });
+        document.load_resource(ResourceLoadResponse {
+            request_id: 0,
+            node_id: None,
+            resolved_url: Some(String::from("test://preserved-web-font")),
+            result: Ok(Resource::Font(
+                blitz_traits::net::Bytes::from_static(crate::BULLET_FONT),
+                FontFaceOverrides {
+                    family_name: Some(String::from(ALIAS)),
+                    weight: Some(700.0),
+                    ..Default::default()
+                },
+            )),
+        });
+
+        // Upgrading a style-only FontContext to the full system FontContext must
+        // keep all `@font-face` web fonts already registered on the document.
+        document.replace_font_ctx(empty_ctx());
+
+        let mut ctx = document.font_ctx.lock().unwrap();
+        assert!(
+            ctx.collection.family_id(ALIAS).is_some(),
+            "replace_font_ctx must preserve registered @font-face web fonts",
         );
     }
 

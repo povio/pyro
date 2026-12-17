@@ -2873,6 +2873,7 @@ impl<'doc> DocumentMutator<'doc> {
             return;
         }
         self.doc.font_ctx.lock().unwrap().collection.unregister_rule_fonts(node_id.as_u64());
+        self.doc.registered_web_fonts.retain(|(_, ov)| ov.sheet_id != node_id.as_u64());
         self.doc.adopted_stylesheets.remove(&node_id);
         let guard = self.doc.guard.read();
         self.doc.stylist.remove_stylesheet(stylesheet, &guard);
