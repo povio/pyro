@@ -62,19 +62,10 @@ impl<'s> Value<'s> {
         self.ctx
     }
 
+    #[inline]
     pub fn ty(&self) -> JsType {
-        if immediates_verified() {
-            let bits = self.raw as usize;
-            match bits {
-                IMM_UNDEFINED => return JsType::Undefined,
-                IMM_NULL => return JsType::Null,
-                IMM_TRUE | IMM_FALSE => return JsType::Boolean,
-                _ if (bits & IMM_INT32_TAG) == IMM_INT32_TAG => return JsType::Number,
-                _ => {}
-            }
-        }
         // SAFETY: live value/context per construction invariant.
-        match unsafe { sys::JSValueGetType(self.ctx, self.raw) } {
+        match unsafe { sys::value::get_type(self.ctx, self.raw) } {
             sys::kJSTypeUndefined => JsType::Undefined,
             sys::kJSTypeNull => JsType::Null,
             sys::kJSTypeBoolean => JsType::Boolean,
@@ -116,11 +107,13 @@ impl<'s> Value<'s> {
         }
         unsafe { sys::JSValueIsBoolean(self.ctx, self.raw) }
     }
+    #[inline]
     pub fn is_number(&self) -> bool {
-        unsafe { sys::JSValueIsNumber(self.ctx, self.raw) }
+        sys::value::is_number(self.ctx, self.raw)
     }
+    #[inline]
     pub fn is_string(&self) -> bool {
-        unsafe { sys::JSValueIsString(self.ctx, self.raw) }
+        unsafe { sys::value::is_string(self.ctx, self.raw) }
     }
 
     /// The characters of a string value, without a copy (patched JSC;
@@ -158,10 +151,7 @@ impl<'s> Value<'s> {
     }
     #[inline]
     pub fn is_object(&self) -> bool {
-        if is_non_cell(self.raw) {
-            return false;
-        }
-        unsafe { sys::JSValueIsObject(self.ctx, self.raw) }
+        unsafe { sys::value::is_object(self.ctx, self.raw) }
     }
     pub fn is_array(&self) -> bool {
         unsafe { sys::JSValueIsArray(self.ctx, self.raw) }
@@ -194,15 +184,21 @@ impl<'s> Value<'s> {
     }
 
     /// ToBoolean (never throws).
+    #[inline]
     pub fn to_bool(&self) -> bool {
-        unsafe { sys::JSValueToBoolean(self.ctx, self.raw) }
+        unsafe { sys::value::to_boolean(self.ctx, self.raw) }
     }
 
     /// ToNumber (may run user `valueOf` and throw).
+    #[inline]
     pub fn to_number(&self) -> JsResult<f64> {
+        // Fast path for non-cell immediates (cannot invoke user `valueOf` or throw).
+        if let Some(n) = sys::value::as_number_inline(self.raw) {
+            return Ok(n);
+        }
         let _pool = crate::autorelease::Pool::new();
         let mut exc = ptr::null();
-        let n = unsafe { sys::JSValueToNumber(self.ctx, self.raw, &mut exc) };
+        let n = unsafe { sys::value::to_number(self.ctx, self.raw, &mut exc) };
         check(self.ctx, exc).map(|_| n)
     }
 
@@ -309,8 +305,9 @@ impl<'s> Value<'s> {
         }
     }
 
+    #[inline]
     pub fn strict_equals(&self, other: Value<'_>) -> bool {
-        unsafe { sys::JSValueIsStrictEqual(self.ctx, self.raw, other.raw) }
+        unsafe { sys::value::is_strict_equal(self.ctx, self.raw, other.raw) }
     }
 
     pub fn instance_of(&self, constructor: Object<'_>) -> JsResult<bool> {

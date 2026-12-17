@@ -1396,6 +1396,7 @@ impl Engine {
             let group = sys::JSContextGroupCreate();
             let root = sys::JSGlobalContextCreateInGroup(group, std::ptr::null());
             crate::value::verify_immediates(root);
+            sys::value::init(root);
             (group, root)
         };
         let terminate = Arc::new(TerminateState { requested: AtomicBool::new(false), ever: AtomicBool::new(false) });

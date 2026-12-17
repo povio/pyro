@@ -485,11 +485,7 @@ impl Pool {
         // are of no use and go back.
         let reuse = self.slots.iter().position(|s| !s.in_use && !s.ptr.is_null() && s.size >= min && s.size / 4 <= min);
         let index = match reuse {
-            Some(index) => {
-                // SAFETY: the slot holds `size >= min` bytes.
-                unsafe { ptr::write_bytes(self.slots[index].ptr, 0, min) };
-                index
-            }
+            Some(index) => index,
             None => {
                 for index in 0..self.slots.len() {
                     if !self.slots[index].in_use {
@@ -682,7 +678,11 @@ impl Vpx {
             return None;
         }
         let mut ctx = Box::new(sys::vpx_codec_ctx_t::zeroed());
-        let config = sys::vpx_codec_dec_cfg_t { threads: 1, w: 0, h: 0 };
+        let config = sys::vpx_codec_dec_cfg_t {
+            threads: if vp9 { sys::recommended_decode_threads(1920, 1080, true).min(6) } else { 1 },
+            w: 0,
+            h: 0,
+        };
         // SAFETY: the interface functions return static tables; the context is zeroed and ours; libvpx copies the config.
         let result = unsafe {
             let iface = if vp9 { sys::vpx_codec_vp9_dx() } else { sys::vpx_codec_vp8_dx() };
@@ -690,6 +690,13 @@ impl Vpx {
         };
         if result != sys::VPX_CODEC_OK {
             return None;
+        }
+        if vp9 && config.threads > 1 {
+            // SAFETY: initialized VP9 decoder context.
+            unsafe {
+                let _ = sys::pyro_vpx_dec_set_row_mt(&mut *ctx, 1);
+                let _ = sys::pyro_vpx_dec_set_loop_filter_opt(&mut *ctx, 1);
+            }
         }
         // From here `Drop` destroys the context, whatever happens.
         let mut decoder = Vpx {

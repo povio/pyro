@@ -107,6 +107,18 @@ impl BlockCipher for Aes {
     fn decrypt_block(&self, block: &mut [u8; 16]) {
         self.0.decrypt_block(aes::Block::from_mut_slice(block));
     }
+    fn encrypt_blocks(&self, blocks: &mut [[u8; 16]]) {
+        const { assert!(std::mem::size_of::<aes::Block>() == 16 && std::mem::align_of::<aes::Block>() == 1) };
+        // SAFETY: `aes::Block` (`GenericArray<u8, U16>`) has identical size and alignment to `[u8; 16]`.
+        let slice = unsafe { std::slice::from_raw_parts_mut(blocks.as_mut_ptr().cast::<aes::Block>(), blocks.len()) };
+        self.0.encrypt_blocks(slice);
+    }
+    fn decrypt_blocks(&self, blocks: &mut [[u8; 16]]) {
+        const { assert!(std::mem::size_of::<aes::Block>() == 16 && std::mem::align_of::<aes::Block>() == 1) };
+        // SAFETY: `aes::Block` (`GenericArray<u8, U16>`) has identical size and alignment to `[u8; 16]`.
+        let slice = unsafe { std::slice::from_raw_parts_mut(blocks.as_mut_ptr().cast::<aes::Block>(), blocks.len()) };
+        self.0.decrypt_blocks(slice);
+    }
 }
 
 /// What Clear Key can play of `contentType`: bit 0 audio, bit 1 video, 0 when nothing. Beyond what

@@ -49,6 +49,7 @@ pub(super) struct Presentation {
     frame: Option<Frame>,
     audio: Option<(f64, pyro_media::audio::Decoded)>,
     decoder: Option<(usize, Arc<pyro_media::mse::Track>, pyro_media::audio::packet::PacketDecoder)>,
+    video_decoder: Option<(usize, Arc<pyro_media::mse::Track>, pyro_media::video::PacketDecoder)>,
     /// EME: the keys of the element's `MediaKeys`, which its Common Encryption samples decrypt with.
     keys: Option<crate::eme::SharedKeys>,
 }
@@ -69,23 +70,7 @@ fn lacks_key(sample: &pyro_media::mse::Sample, keys: Option<&crate::eme::SharedK
 }
 
 fn index_at(track: &TrackBuffer, t: f64) -> Option<usize> {
-    let samples = track.samples();
-    let spanning = samples
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| b.sample.pts <= t && t < b.sample.pts + b.sample.duration)
-        .max_by(|(_, a), (_, b)| a.sample.pts.total_cmp(&b.sample.pts))
-        .map(|(i, _)| i);
-    // No frame spans `t`: the first one starting within the track's fudge room after it stands in
-    // (Chrome's `SourceBufferRange::CanSeekTo`: a position a little before buffered data plays it).
-    spanning.or_else(|| {
-        samples
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| b.sample.pts > t && b.sample.pts - t <= track.fudge_room())
-            .min_by(|(_, a), (_, b)| a.sample.pts.total_cmp(&b.sample.pts))
-            .map(|(i, _)| i)
-    })
+    track.sample_at(t)
 }
 
 impl Presentation {
@@ -112,6 +97,7 @@ impl Presentation {
         self.frame = None;
         self.audio = None;
         self.decoder = None;
+        self.video_decoder = None;
     }
 
     /// The protected sample presented at `t`, in either track, has no key: playback cannot proceed.
@@ -172,19 +158,48 @@ impl Presentation {
                 }
                 let start =
                     (0..=i).rev().find(|&n| samples[n].sample.key && Arc::ptr_eq(&samples[n].config, &target.config))?;
-                let desc = (!target.config.description.is_empty()).then_some(&target.config.description[..]);
-                let mut decoder = PacketConfig::parse(&target.config.codec, desc)?.decoder()?;
+                let (decode_from, mut decoder) = match self.video_decoder.take() {
+                    Some((next, config, decoder))
+                        if next <= i && start < next && Arc::ptr_eq(&config, &target.config) =>
+                    {
+                        (next, decoder)
+                    }
+                    _ => {
+                        let desc = (!target.config.description.is_empty()).then_some(&target.config.description[..]);
+                        (start, PacketConfig::parse(&target.config.codec, desc)?.decoder()?)
+                    }
+                };
+                let target_tag = i as u64;
                 let mut decoded = None;
-                for (j, s) in
-                    samples.iter().enumerate().skip(start).take_while(|(_, s)| Arc::ptr_eq(&s.config, &target.config))
+                let mut fed_end = decode_from;
+                for (j, s) in samples
+                    .iter()
+                    .enumerate()
+                    .skip(decode_from)
+                    .take_while(|(_, s)| Arc::ptr_eq(&s.config, &target.config))
                 {
                     let data = clear_data(&s.sample, self.keys.as_ref())?;
-                    decoded = decoder.decode(&data, j as u64).ok()?.into_iter().find(|f| f.tag == i as u64);
+                    fed_end = j + 1;
+                    decoded = decoder
+                        .decode_matching(&data, j as u64, |tag| tag == target_tag)
+                        .ok()?
+                        .into_iter()
+                        .find(|f| f.tag == target_tag);
                     if decoded.is_some() {
                         break;
                     }
                 }
-                let f = decoded.or_else(|| decoder.flush().ok()?.into_iter().find(|f| f.tag == i as u64))?;
+                let f = match decoded {
+                    Some(f) => {
+                        self.video_decoder = Some((fed_end, target.config.clone(), decoder));
+                        f
+                    }
+                    None => decoder
+                        .flush_matching(|tag| tag == target_tag)
+                        .ok()?
+                        .into_iter()
+                        .find(|f| f.tag == target_tag)?,
+                };
                 let PacketPixels::Rgba(rgba) = f.pixels else {
                     return None;
                 };
