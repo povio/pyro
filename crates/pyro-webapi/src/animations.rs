@@ -124,6 +124,7 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
     let make = s.eval(include_str!("animations.js"), Some("pyro://internal/animations.js"), 1)?;
     let module = make.as_object().ok_or_else(unavailable)?.call(None, &[natives(s)?.value()])?;
     s.set_hidden(navigator, KEY, module)?;
+    page.has_animations_module.set(true);
     module.as_object().ok_or_else(unavailable)
 }
 
@@ -654,10 +655,19 @@ pub(crate) fn animate<'s>(s: &Scope<'s>, page: &Rc<PageDom>, el: Value<'s>, a: &
 /// controls changed, and its object takes the CSS properties script did not override.
 /// `create`: made when the realm has none (an animation with a trigger needs its object).
 pub(crate) fn push_css_runs(page: &Rc<PageDom>, create: bool) {
+    if !create && !page.has_animations_module.get() {
+        return;
+    }
     let weak = Rc::downgrade(page);
     page.post_task(Box::new(move || {
         let Some(page) = weak.upgrade().filter(|p| !p.is_disposed()) else { return };
+        if !create && !page.has_animations_module.get() {
+            return;
+        }
         let Some(realm) = page.main_world_realm() else { return };
+        if !create && realm.is_deferred() {
+            return;
+        }
         let Ok(s) = realm.scope() else { return };
         if create || matches!(existing(&s, &page), Ok(Some(_))) {
             if let Err(error) = with_css_runs(&s, &page) {
@@ -668,10 +678,13 @@ pub(crate) fn push_css_runs(page: &Rc<PageDom>, create: bool) {
 }
 
 pub(crate) fn sync_css_runs_now(page: &Rc<PageDom>) {
-    if page.is_disposed() || page.scripting_disabled() {
+    if page.is_disposed() || page.scripting_disabled() || !page.has_animations_module.get() {
         return;
     }
     let Some(realm) = page.main_world_realm() else { return };
+    if realm.is_deferred() {
+        return;
+    }
     let Ok(s) = realm.scope() else { return };
     if matches!(existing(&s, page), Ok(Some(_))) {
         if let Err(error) = with_css_runs(&s, page) {

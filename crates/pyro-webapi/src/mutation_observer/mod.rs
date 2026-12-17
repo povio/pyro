@@ -322,6 +322,7 @@ pub fn checkpoint(page: &Rc<PageDom>) {
     // Slot changes, selectedcontent updates (HTML queues the latter as
     // microtasks too) and focus resets ride the mutation observer microtask.
     let slots_signaled = page.dom.try_borrow().is_ok_and(|d| d.has_signaled_slots() || d.has_selectedcontent_updates() || d.has_focus_resets());
+    let has_named_obs = page.named_fallback.borrow().observer_id.is_some();
     // No observer, nothing pinned, nothing to drop: nothing to do (this runs
     // after every DOM call from script).
     if page.mutations.observers.borrow().is_empty()
@@ -329,6 +330,11 @@ pub fn checkpoint(page: &Rc<PageDom>) {
         && page.mutations.pending_drops.borrow().is_empty()
         && page.mutations.pending_roots.borrow().is_empty()
         && !slots_signaled
+        && (!has_named_obs
+            || !page
+                .dom
+                .try_borrow()
+                .is_ok_and(|d| d.has_pending_observers_from(page.mutations.rooted.get())))
     {
         return;
     }
@@ -346,8 +352,14 @@ pub fn checkpoint(page: &Rc<PageDom>) {
         page.mutations.rooted.set(page.mutations.rooted.get() + new_pending.len());
         page.mutations.touch();
     }
+    let named_obs_id = page.named_fallback.borrow().observer_id;
+    let mut named_pending = false;
     let mut scheduling_realm = None;
     for id in new_pending {
+        if Some(id) == named_obs_id {
+            named_pending = true;
+            continue;
+        }
         let observer = page.mutations.observers.borrow().get(&id).and_then(Weak::upgrade);
         let Some(observer) = observer else { continue };
         let Some(realm) = observer.realm.upgrade() else { continue };
@@ -357,7 +369,9 @@ pub fn checkpoint(page: &Rc<PageDom>) {
             scheduling_realm = Some(realm.clone());
         }
     }
-    if (!page.mutations.pending_roots.borrow().is_empty() || slots_signaled) && page.mutations.queued.get().is_none() {
+    if (!page.mutations.pending_roots.borrow().is_empty() || slots_signaled || named_pending)
+        && page.mutations.queued.get().is_none()
+    {
         let realm = scheduling_realm
             .or_else(|| {
                 page.mutations
@@ -461,6 +475,12 @@ fn notify(page: &Rc<PageDom>) {
     // The signal set holds its slots strongly across the callbacks.
     let slot_holds = if slots.is_empty() { None } else { crate::collections::NodeHolds::new(page, slots.clone()).ok() };
     let pending = page.dom.borrow_mut().take_pending_observers();
+    let named_obs_id = page.named_fallback.borrow().observer_id;
+    if let Some(named_obs_id) = named_obs_id {
+        if pending.contains(&named_obs_id) {
+            crate::window::process_named_fallback_records(page, named_obs_id);
+        }
+    }
     let roots = page.mutations.pending_roots.take();
     // Snapshot binding identities as well as native ids: a callback can dispose
     // another realm and create an observer that reuses its native slot.
@@ -550,6 +570,11 @@ pub(crate) fn adopt_realm(old: &PageDom, new: &PageDom, realm: RealmId) {
     let helper = old.mutations.helpers.borrow_mut().remove(&realm);
     if let Some(helper) = helper {
         new.mutations.helpers.borrow_mut().insert(realm, helper);
+    }
+    let nf_entry = old.named_fallback.borrow_mut().realms.remove(&realm);
+    if let Some(entry) = nf_entry {
+        new.named_fallback.borrow_mut().realms.insert(realm, entry);
+        crate::window::ensure_named_fallback_observer(new);
     }
 }
 
@@ -715,8 +740,15 @@ pub(crate) fn cancel_realm(page: &PageDom, realm: RealmId) {
     drop(counts);
     page.mutations.link_slots.borrow_mut().retain(|(r, _), _| *r != realm);
     page.mutations.helpers.borrow_mut().remove(&realm);
+    page.named_fallback.borrow_mut().realms.remove(&realm);
 }
 pub(crate) fn dispose(page: &PageDom) {
+    if let Some(obs_id) = page.named_fallback.borrow_mut().observer_id.take() {
+        if let Ok(mut dom) = page.dom.try_borrow_mut() {
+            dom.drop_observer(obs_id);
+        }
+    }
+    page.named_fallback.borrow_mut().realms.clear();
     let realms: Vec<_> = page.mutations.helpers.borrow().keys().copied().collect();
     for realm in realms {
         cancel_realm(page, realm)

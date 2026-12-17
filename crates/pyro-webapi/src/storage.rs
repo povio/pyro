@@ -50,6 +50,15 @@ fn dom_wtf16(v: Value<'_>) -> JsResult<Wtf16> {
     Ok(v.to_js_string()?.utf16().to_vec())
 }
 
+fn with_wtf16<R>(v: Value<'_>, f: impl FnOnce(&[u16]) -> R) -> JsResult<R> {
+    if let Some(units) = v.string_units() {
+        return Ok(f(&units.to_units()));
+    }
+    let js_str = v.to_js_string()?;
+    Ok(f(js_str.utf16()))
+}
+}
+
 fn js_wtf16<'s>(s: &Scope<'s>, units: &[u16]) -> Value<'s> {
     s.string_utf16(units)
 }
@@ -121,29 +130,31 @@ impl Area {
         self.entries.get(slot)?.as_ref().map(|(_, v)| v.as_slice())
     }
 
-    fn set(&mut self, key: Wtf16, value: Wtf16) -> JsResult<()> {
+    fn set_slices(&mut self, key: &[u16], value: &[u16]) -> JsResult<()> {
         if self.retired {
             return Err(JsError::dom(
                 "InvalidStateError",
                 "This storage area was discarded with its opaque-origin document.",
             ));
         }
-        let existing = self.index.get(&key).copied();
+        let existing = self.index.get(key).copied();
         let old_bytes = existing.and_then(|i| self.entries[i].as_ref()).map_or(0, |(k, v)| entry_bytes(k, v));
-        let bytes = self.bytes.saturating_sub(old_bytes).saturating_add(entry_bytes(&key, &value));
+        let bytes = self.bytes.saturating_sub(old_bytes).saturating_add(entry_bytes(key, value));
         if bytes > self.quota {
             return Err(JsError::dom("QuotaExceededError", "The storage quota has been exceeded."));
         }
         match existing {
             Some(i) => {
                 if let Some(entry) = self.entries[i].as_mut() {
-                    entry.1 = value;
+                    entry.1.clear();
+                    entry.1.extend_from_slice(value);
                 }
             }
             None => {
                 let slot = self.entries.len();
-                self.index.insert(key.clone(), slot);
-                self.entries.push(Some((key, value)));
+                let owned_key = key.to_vec();
+                self.index.insert(owned_key.clone(), slot);
+                self.entries.push(Some((owned_key, value.to_vec())));
                 self.count += 1;
             }
         }
@@ -616,9 +627,7 @@ impl JsClass for Storage {
         def.method("setItem", 2, |s, data, args| {
             args.require(2, "Storage.setItem")?;
             // Coerce before borrowing; user toString may access the same storage.
-            let key = dom_wtf16(args.get(0))?;
-            let value = dom_wtf16(args.get(1))?;
-            set_item(data, key, value)?;
+            with_wtf16(args.get(0), |key| with_wtf16(args.get(1), |value| set_item_slices(data, key, value)))???;
             Ok(s.undefined())
         });
         def.method("removeItem", 1, |s, data, args| {
@@ -680,9 +689,7 @@ fn ensure_storage_proxy<'s>(s: &Scope<'s>) -> JsResult<Option<pyro_js::Object<'s
             let Some(data) = s.unwrap::<Storage>(a.get(0)) else {
                 return Err(JsError::Type("Illegal invocation".into()));
             };
-            let key = dom_wtf16(a.get(1))?;
-            let value = dom_wtf16(a.get(2))?;
-            set_item(&data, key, value)?;
+            with_wtf16(a.get(1), |key| with_wtf16(a.get(2), |value| set_item_slices(&data, key, value)))???;
             Ok(s.undefined())
         })?
         .value(),
@@ -736,21 +743,25 @@ pub(crate) fn is_storage<'s>(s: &Scope<'s>, value: Value<'s>) -> bool {
 }
 
 /// `setItem`: no event when the value is unchanged.
-fn set_item(data: &StorageData, key: Wtf16, value: Wtf16) -> JsResult<()> {
+fn set_item_slices(data: &StorageData, key: &[u16], value: &[u16]) -> JsResult<()> {
     let area_rc = data.area();
     if !data.has_other_pages() {
         let mut area = area_rc.borrow_mut();
-        if area.get(&key) == Some(value.as_slice()) {
+        if area.get(key) == Some(value) {
             return Ok(());
         }
-        return area.set(key, value);
+        return area.set_slices(key, value);
     }
-    let old = area_rc.borrow().get(&key).map(<[u16]>::to_vec);
-    if old.as_deref() == Some(value.as_slice()) {
-        return Ok(());
-    }
-    area_rc.borrow_mut().set(key.clone(), value.clone())?;
-    data.changed(Some(&key), old.as_deref(), Some(&value));
+    let old = {
+        let area = area_rc.borrow();
+        let cur = area.get(key);
+        if cur == Some(value) {
+            return Ok(());
+        }
+        cur.map(<[u16]>::to_vec)
+    };
+    area_rc.borrow_mut().set_slices(key, value)?;
+    data.changed(Some(key), old.as_deref(), Some(value));
     Ok(())
 }
 
