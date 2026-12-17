@@ -653,16 +653,14 @@ pub fn sync_wasm_gate(s: &Scope<'_>, page: &PageDom) {
     if page.dom.borrow().csp_policies(page.document()).is_empty() {
         return;
     }
-    let Ok(holder) = crate::target::page_of(s).and_then(|page| crate::worker_scope::module_holder(s, &page)) else {
+    let Some(arm) = s.kept_value(WASM_GATE).and_then(|v| v.as_object()) else {
         return;
     };
-    let Ok(Some(arm)) = s.get_hidden(holder, WASM_GATE) else { return };
-    let Some(arm) = arm.as_object() else { return };
     let checked = policy_list(page).is_some_and(|list| !list.wasm_eval_check().violations.is_empty());
     if !checked {
         return;
     }
-    let _ = s.set_hidden(holder, WASM_GATE, s.undefined());
+    s.keep_value(WASM_GATE, s.undefined());
     if let Err(e) = arm.call(None, &[]) {
         s.report_exception(&e);
     }

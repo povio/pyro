@@ -707,6 +707,11 @@ pub struct ContextData {
     will_read_frequently: bool,
     /// `Dom::version()` at the last `sync_size` check (skipping attribute reads when unchanged).
     synced_dom_version: Cell<u64>,
+    /// Reusable scratch path for `fillRect` / `strokeRect` / `clearRect` to avoid per-call Vec allocs.
+    scratch_path: RefCell<Path>,
+    /// Cached `(path2d_id, ops_len, transform, device_bez, closed_device_bez)` so repeated
+    /// `fill(path2d)` / `stroke(path2d)` calls skip JS op-array replay and `closed()` cloning.
+    path2d_cache: RefCell<Option<(u64, u32, Affine, BezPath, Option<BezPath>)>>,
 }
 
 /// pyro: an open layer (HTML canvas layers): what `beginLayer` saved of the state, like a
@@ -1515,6 +1520,8 @@ fn new_context<'s>(
         desynchronized: settings.desynchronized,
         will_read_frequently: settings.will_read_frequently,
         synced_dom_version: Cell::new(u64::MAX),
+        scratch_path: RefCell::new(Path::default()),
+        path2d_cache: RefCell::new(None),
     };
     match target {
         Target::Element(canvas) => {
@@ -1569,6 +1576,8 @@ pub(crate) fn new_paint_context<'s>(
         desynchronized: false,
         will_read_frequently: false,
         synced_dom_version: Cell::new(u64::MAX),
+        scratch_path: RefCell::new(Path::default()),
+        path2d_cache: RefCell::new(None),
     };
     let obj = s.wrap::<PaintRenderingContext2D>(data, None)?;
     Ok((obj, surface_rc))
@@ -3825,9 +3834,12 @@ fn get_image_data<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResult<V
         }
     }
     let mut pixels = c.surface.borrow_mut().get_image_data(x, y, w as u32, h as u32);
-    pyro_dom::canvas_color::convert_pixels(&mut pixels, c.pixel_space(space), space);
+    let src_space = c.pixel_space(space);
+    if src_space != space {
+        pyro_dom::canvas_color::convert_pixels(&mut pixels, src_space, space);
+    }
     let data = clamped_array(s, &pixels)?;
-    module_helper(s, c, "imageDataOf", &[data, s.number(w as f64), s.number(h as f64), s.string(space.name()), format])
+    module_helper(s, c, "imageDataOf", &[data, s.number(w as f64), s.number(h as f64), s.text_string(space.name()), format])
 }
 
 /// `putImageData(imagedata, dx, dy, dirtyX, dirtyY, dirtyWidth, dirtyHeight)`.
@@ -3868,15 +3880,41 @@ fn put_image_data<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResult<V
     if bw <= 0 || bh <= 0 {
         return Ok(s.undefined());
     }
-    // Float data is put as its 8-bit copy.
-    let pixels = module_helper(s, c, "unorm8Of", &[info.get_index(2)?])?;
-    let mut data = typed_bytes(s, pixels)?;
-    // The ImageData's values are converted to the canvas's color space.
+    let raw_data = info.get_index(2)?;
     let from = info.get_index(3)?;
     let from = if from.is_string() { Space::parse(&from.to_string()?) } else { None };
     let from = from.unwrap_or_default();
-    pyro_dom::canvas_color::convert_pixels(&mut data, from, c.pixel_space(from));
+    let dst_space = c.pixel_space(from);
+    // Zero-copy fast path: Uint8ClampedArray in matching color space (no unorm8Of JS round-trip, no Vec<u8> copy).
+    let is_clamped = raw_data.as_object().is_some_and(|o| {
+        let mut exc = std::ptr::null();
+        let ty = unsafe { sys::JSValueGetTypedArrayType(s.ctx(), o.as_raw() as sys::JSValueRef, &mut exc) };
+        exc.is_null() && ty == sys::kJSTypedArrayTypeUint8ClampedArray
+    });
     c.sync_size();
+    if is_clamped && from == dst_space {
+        let handled = crate::encoding::with_buffer_source_bytes(s, raw_data, |bytes| {
+            c.surface.borrow_mut().put_image_data(
+                bytes,
+                iw as u32,
+                ih as u32,
+                dx,
+                dy,
+                (bx as u32, by as u32, bw as u32, bh as u32),
+            );
+        })?;
+        if handled.is_some() {
+            c.notify_drawn();
+            return Ok(s.undefined());
+        }
+    }
+    // Float data is put as its 8-bit copy.
+    let pixels = if is_clamped { raw_data } else { module_helper(s, c, "unorm8Of", &[raw_data])? };
+    let mut data = typed_bytes(s, pixels)?;
+    // The ImageData's values are converted to the canvas's color space.
+    if from != dst_space {
+        pyro_dom::canvas_color::convert_pixels(&mut data, from, dst_space);
+    }
     c.surface.borrow_mut().put_image_data(
         &data,
         iw as u32,
@@ -3928,8 +3966,8 @@ fn long(v: Value<'_>) -> JsResult<i64> {
     Ok(t as i64)
 }
 
-fn module_helper<'s>(s: &Scope<'s>, c: &ContextData, name: &str, args: &[Value<'s>]) -> JsResult<Value<'s>> {
-    MODULE.helper(s, &c.page, name, args)
+fn module_helper<'s>(s: &Scope<'s>, c: &ContextData, name: &'static str, args: &[Value<'s>]) -> JsResult<Value<'s>> {
+    MODULE.helper_atom(s, &c.page, name, args)
 }
 
 fn style_value<'s>(s: &Scope<'s>, style: &Style) -> Value<'s> {
@@ -4613,7 +4651,7 @@ impl ContextData {
 
         // The current path. Non-finite arguments add nothing.
         def.method("beginPath", 0, |s, c, _a| {
-            *c.path.borrow_mut() = Path::default();
+            c.path.borrow_mut().clear();
             Ok(s.undefined())
         });
         def.method("closePath", 0, |s, c, _a| {
@@ -4694,16 +4732,68 @@ impl ContextData {
 
         // Drawing.
         def.method("fill", 0, |s, c, a| {
-            let (path, next) = path_arg(s, c, &a, "CanvasRenderingContext2D.fill")?;
-            let evenodd = fill_rule(&a, next, "CanvasRenderingContext2D.fill")?;
-            let path = closed(&path);
+            if a.get(0).is_object() {
+                let Some(ops) = path2d_arg(s, c, &a)? else {
+                    return Err(JsError::Type(
+                        "Failed to execute 'CanvasRenderingContext2D.fill': parameter 1 is not of type 'Path2D'.".into(),
+                    ));
+                };
+                let evenodd = fill_rule(&a, 1, "CanvasRenderingContext2D.fill")?;
+                let id = ops.get_atom("_id")?.to_number()? as u64;
+                let len = ops.get_atom("length")?.to_number()? as u32;
+                let transform = c.state.borrow().transform;
+                {
+                    let mut cache = c.path2d_cache.borrow_mut();
+                    let hit = cache.as_ref().is_some_and(|(cid, clen, ct, _, _)| *cid == id && *clen == len && *ct == transform);
+                    if !hit {
+                        let mut path = Path::default();
+                        replay(ops, &mut path, transform)?;
+                        let cl = closed(&path.bez);
+                        *cache = Some((id, len, transform, path.bez, Some(cl)));
+                    } else if cache.as_ref().unwrap().4.is_none() {
+                        let cl = closed(&cache.as_ref().unwrap().3);
+                        cache.as_mut().unwrap().4 = Some(cl);
+                    }
+                }
+                let cache = c.path2d_cache.borrow();
+                let closed_path = cache.as_ref().unwrap().4.as_ref().unwrap();
+                with_paint(s, c, true, |surface, paint, state| surface.fill(closed_path, evenodd, paint, &state.draw_state()))?;
+                return Ok(s.undefined());
+            }
+            let evenodd = fill_rule(&a, 0, "CanvasRenderingContext2D.fill")?;
+            let path = closed(&c.path.borrow().bez);
             with_paint(s, c, true, |surface, paint, state| surface.fill(&path, evenodd, paint, &state.draw_state()))?;
             Ok(s.undefined())
         });
         def.method("stroke", 0, |s, c, a| {
-            let (path, _) = path_arg(s, c, &a, "CanvasRenderingContext2D.stroke")?;
+            if a.get(0).is_object() {
+                let Some(ops) = path2d_arg(s, c, &a)? else {
+                    return Err(JsError::Type(
+                        "Failed to execute 'CanvasRenderingContext2D.stroke': parameter 1 is not of type 'Path2D'.".into(),
+                    ));
+                };
+                let id = ops.get_atom("_id")?.to_number()? as u64;
+                let len = ops.get_atom("length")?.to_number()? as u32;
+                let transform = c.state.borrow().transform;
+                {
+                    let mut cache = c.path2d_cache.borrow_mut();
+                    let hit = cache.as_ref().is_some_and(|(cid, clen, ct, _, _)| *cid == id && *clen == len && *ct == transform);
+                    if !hit {
+                        let mut path = Path::default();
+                        replay(ops, &mut path, transform)?;
+                        *cache = Some((id, len, transform, path.bez, None));
+                    }
+                }
+                let cache = c.path2d_cache.borrow();
+                let bez = &cache.as_ref().unwrap().3;
+                with_paint(s, c, false, |surface, paint, state| {
+                    surface.stroke(bez, &state.stroke(), paint, &state.draw_state())
+                })?;
+                return Ok(s.undefined());
+            }
+            let path = c.path.borrow();
             with_paint(s, c, false, |surface, paint, state| {
-                surface.stroke(&path, &state.stroke(), paint, &state.draw_state())
+                surface.stroke(&path.bez, &state.stroke(), paint, &state.draw_state())
             })?;
             Ok(s.undefined())
         });
@@ -4721,8 +4811,12 @@ impl ContextData {
                 return Ok(s.undefined());
             }
             let t = c.state.borrow().transform;
-            let mut path = Path::default();
-            Builder { path: &mut path, t }.rect(v[0], v[1], v[2], v[3]);
+            {
+                let mut path = c.scratch_path.borrow_mut();
+                path.clear();
+                Builder { path: &mut path, t }.rect(v[0], v[1], v[2], v[3]);
+            }
+            let path = c.scratch_path.borrow();
             with_paint(s, c, true, |surface, paint, state| surface.fill(&path.bez, false, paint, &state.draw_state()))?;
             if c.float16 {
                 let state = c.state.borrow();

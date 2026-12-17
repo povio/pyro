@@ -52,7 +52,6 @@ use crate::identity::UserAgentOverride;
 use crate::page::{NavigationRequest, PageDom, PageHooks, RemotePoster};
 use crate::structured_clone::{encode_message, WireMessage};
 use crate::target::{fire, EventTarget, EventTargetData};
-use crate::util::arg_string;
 use crate::worker::{deliver_up, fire_message, message_taken, Early, InspectTask, Shared, Up, MAX_QUEUED_BYTES};
 
 /// Largest script `new Worker` or `importScripts` loads.
@@ -2477,11 +2476,13 @@ impl JsClass for WorkerGlobalScope {
             )?;
             Ok(s.undefined())
         });
-        def.method("atob", 1, |s, _g, a| {
-            crate::util::with_arg_str(&a, 0, "WorkerGlobalScope.atob", |input| Ok(s.string(&crate::encoding::atob(input)?)))
+        def.pure_method("atob", 1, |s, _g, a| {
+            a.require(1, "WorkerGlobalScope.atob")?;
+            crate::encoding::atob_js(s, a.get(0))
         });
-        def.method("btoa", 1, |s, _g, a| {
-            crate::util::with_arg_str(&a, 0, "WorkerGlobalScope.btoa", |input| Ok(s.string(&crate::encoding::btoa(input)?)))
+        def.pure_method("btoa", 1, |s, _g, a| {
+            a.require(1, "WorkerGlobalScope.btoa")?;
+            crate::encoding::btoa_js(s, a.get(0))
         });
         // HTML: fetched in order first, then run in order, synchronously. The
         // thread blocks; the owner page keeps running.

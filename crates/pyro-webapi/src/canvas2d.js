@@ -575,9 +575,11 @@
     o[o.length] = op;
     append(o, args);
   }
+  let nextPathId = 1;
   class Path2D {
     constructor(path = undefined) {
       const o = [];
+      o._id = nextPathId++;
       paths.set(this, o);
       if (path === undefined) return;
       if (paths.has(path)) append(o, paths.get(path));
