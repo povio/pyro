@@ -156,8 +156,9 @@ impl Staged {
     // buffer errors. An earlier owner notification task may already have
     // published part/all of it; matching only remaining events is idempotent.
     fn publish_through(&mut self, id: RequestId, loader: &str, response: bool, bytes: u64, terminal: bool) {
-        let mut pending = VecDeque::new();
-        while let Some(item) = self.pending.pop_front() {
+        let count = self.pending.len();
+        for _ in 0..count {
+            let Some(item) = self.pending.pop_front() else { break };
             let matches = request_id(&item.observed.event) == id
                 && item.identity.as_ref().is_some_and(|i| i.loader.as_deref() == Some(loader));
             let eligible = matches
@@ -170,10 +171,9 @@ impl Staged {
             if eligible {
                 self.ready.push_back(item.observed);
             } else {
-                pending.push_back(item);
+                self.pending.push_back(item);
             }
         }
-        self.pending = pending;
     }
 
     fn fail(&mut self) {
@@ -187,6 +187,7 @@ impl Staged {
 pub(crate) struct Inbox {
     subscription: NetSubscription,
     staged: Mutex<Staged>,
+    maybe_nonempty: Arc<AtomicBool>,
     budget: Arc<Budget>,
     out: Outbox,
     notify: NetWake,
@@ -200,10 +201,13 @@ impl Inbox {
         budget: Arc<Budget>,
         out: Outbox,
     ) -> Arc<Self> {
+        let maybe_nonempty = Arc::new(AtomicBool::new(true));
         let inbox = Arc::new_cyclic(|weak: &std::sync::Weak<Self>| {
             let weak = weak.clone();
             let posted = Arc::new(AtomicBool::new(false));
+            let notify_flag = maybe_nonempty.clone();
             let notify: NetWake = Arc::new(move || {
+                notify_flag.store(true, Ordering::SeqCst);
                 if !posted.swap(true, Ordering::AcqRel) {
                     let weak = weak.clone();
                     let posted = posted.clone();
@@ -222,6 +226,7 @@ impl Inbox {
             Self {
                 subscription: net.subscribe_with(OBSERVATION_LIMITS, Some(notify.clone())),
                 staged: Mutex::new(Staged::default()),
+                maybe_nonempty: maybe_nonempty.clone(),
                 budget,
                 out,
                 notify,
@@ -265,20 +270,40 @@ impl Inbox {
         let mut staged = self.staged.lock().unwrap();
         staged.publish_all();
         self.ingest(&mut staged, true, false);
+        if !staged.ready.is_empty() {
+            self.maybe_nonempty.store(true, Ordering::Release);
+        }
     }
 
     pub(super) fn publish_through(&self, id: RequestId, loader: &str, response: bool, bytes: u64, terminal: bool) {
         let mut staged = self.staged.lock().unwrap();
         self.ingest(&mut staged, false, false);
         staged.publish_through(id, loader, response, bytes, terminal);
+        if !staged.ready.is_empty() {
+            self.maybe_nonempty.store(true, Ordering::Release);
+        }
     }
 
     pub(super) fn pop(&self) -> Option<Observed> {
+        if !self.maybe_nonempty.load(Ordering::Acquire) {
+            return None;
+        }
         let mut staged = self.staged.lock().unwrap();
         // The caller consumes one observation at a time. Do not fill staging
         // with another burst while an eligible observation can be delivered.
         self.ingest(&mut staged, false, true);
-        staged.ready.pop_front()
+        if let Some(item) = staged.ready.pop_front() {
+            return Some(item);
+        }
+        // Subscription drained to Empty and nothing is ready. Clear the flag
+        // and re-check once to avoid racing with a concurrent `notify`.
+        self.maybe_nonempty.store(false, Ordering::SeqCst);
+        self.ingest(&mut staged, false, true);
+        let item = staged.ready.pop_front();
+        if item.is_some() || !staged.ready.is_empty() {
+            self.maybe_nonempty.store(true, Ordering::Release);
+        }
+        item
     }
 }
 
@@ -445,6 +470,7 @@ mod tests {
         let inbox = Inbox {
             subscription,
             staged: Mutex::new(staged),
+            maybe_nonempty: Arc::new(AtomicBool::new(true)),
             budget: budget.clone(),
             out: out.clone(),
             notify: Arc::new(|| {}),
@@ -486,6 +512,7 @@ mod tests {
         let inbox = Inbox {
             subscription: net.subscribe(),
             staged: Mutex::new(staged),
+            maybe_nonempty: Arc::new(AtomicBool::new(true)),
             budget: budget.clone(),
             out: out.clone(),
             notify: Arc::new(|| {}),
@@ -515,6 +542,7 @@ mod tests {
         let inbox = Inbox {
             subscription,
             staged: Mutex::new(staged),
+            maybe_nonempty: Arc::new(AtomicBool::new(true)),
             budget: budget.clone(),
             out: out.clone(),
             notify: Arc::new(|| {}),
@@ -560,6 +588,7 @@ mod tests {
         let inbox = Inbox {
             subscription,
             staged: Mutex::default(),
+            maybe_nonempty: Arc::new(AtomicBool::new(true)),
             budget: budget.clone(),
             out: out.clone(),
             notify: Arc::new(|| {}),
