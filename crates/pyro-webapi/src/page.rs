@@ -872,7 +872,7 @@ pub struct PageDom {
     /// pyro: when the load gate laid the document out (`css_images_delay_load`), once per load.
     load_layout_since: Cell<Option<std::time::Instant>>,
     /// pyro: the DOM version and style generation the load gate last laid the document out at.
-    load_layout_version: Cell<Option<(u64, u64)>>,
+    load_layout_version: Cell<(u64, u64)>,
     pub(crate) has_animations_module: Cell<bool>,
     pub(crate) has_view_transition_module: Cell<bool>,
     pub(crate) named_fallback: RefCell<crate::window::NamedFallbackState>,
@@ -2135,7 +2135,7 @@ impl PageDom {
             rejection_batch: RefCell::new(None),
             font_loads: Cell::new(0),
             load_layout_since: Cell::new(None),
-            load_layout_version: Cell::new(None),
+            load_layout_version: Cell::new((0, 0)),
             has_animations_module: Cell::new(false),
             has_view_transition_module: Cell::new(false),
             named_fallback: RefCell::new(crate::window::NamedFallbackState::default()),
@@ -3968,17 +3968,21 @@ impl PageDom {
     /// CSS transitions/animations that require an eager pre-load layout pass.
     /// When `false`, skipping `synced_geometry_source` avoids instantiating
     /// Blitz/Stylo/Parley on pages that never query layout or take screenshots.
+    /// Whether the document may reference CSS images, `@font-face` fonts, or
+    /// CSS transitions/animations that require an eager pre-load layout pass.
+    /// When `false`, skipping `synced_geometry_source` avoids instantiating
+    /// Blitz/Stylo/Parley on pages that never query layout or take screenshots.
     fn may_have_layout_resources(&self, dom: &Dom, layout: &pyro_dom::layout::Layout) -> bool {
         if self.font_loads.get() > 0
             || dom.inline_url_seen()
             || dom.inline_transitions_seen()
             || layout.images_pending_as_laid_out()
-            || self.has_layout_dependent_images(dom)
+            || !self.images.borrow().is_empty()
         {
             return true;
         }
         let style = layout.style();
-        if style.track_style_changes() {
+        if style.engine_current(dom) || style.track_style_changes() {
             return true;
         }
         if !self.css_font_faces().is_empty() {
@@ -4020,21 +4024,19 @@ impl PageDom {
     pub fn sync_frame_resources(&self) {
         self.sync_responsive_frames();
         if self.try_layout().is_none() {
-            let needs = self
-                .dom
-                .try_borrow()
-                .is_ok_and(|dom| dom.inline_url_seen() || self.has_layout_dependent_images(&dom));
+            let needs = self.dom.try_borrow().is_ok_and(|dom| dom.inline_url_seen())
+                || !self.images.borrow().is_empty();
             if needs {
                 drop(self.layout());
             }
         }
         if let (Ok(dom), Some(layout)) = (self.dom.try_borrow(), self.try_layout()) {
             let stamp = { let s = layout.style().observation_stamp(&dom); (s.0, s.1) };
-            if Some(stamp) != self.load_layout_version.get() {
-                if !layout.style().engine_current(&dom) && self.may_have_layout_resources(&dom, &layout) {
+            if stamp != self.load_layout_version.get() || self.load_layout_version.get() == (0, 0) {
+                if self.may_have_layout_resources(&dom, &layout) {
                     layout.synced_geometry_source(&dom);
                 }
-                self.load_layout_version.set(Some(stamp));
+                self.load_layout_version.set(stamp);
             }
         }
     }
@@ -4049,23 +4051,22 @@ impl PageDom {
         };
         let needs_frame = if let (Ok(dom), Some(layout)) = (self.dom.try_borrow(), self.try_layout()) {
             let stamp = { let s = layout.style().observation_stamp(&dom); (s.0, s.1) };
-            if Some(stamp) == self.load_layout_version.get() {
+            if stamp == self.load_layout_version.get() && self.load_layout_version.get() != (0, 0) {
                 false
             } else if layout.style().engine_current(&dom) {
                 // Layout is already synced with the current DOM/styles (e.g. script read
                 // geometry or computed style during the task); no frame needed.
-                self.load_layout_version.set(Some(stamp));
+                self.load_layout_version.set(stamp);
                 false
             } else if self.may_have_layout_resources(&dom, &layout) {
                 true
             } else {
-                self.load_layout_version.set(Some(stamp));
+                self.load_layout_version.set(stamp);
                 false
             }
         } else {
-            self.dom
-                .try_borrow()
-                .is_ok_and(|dom| dom.inline_url_seen() || self.has_layout_dependent_images(&dom))
+            self.dom.try_borrow().is_ok_and(|dom| dom.inline_url_seen())
+                || !self.images.borrow().is_empty()
         };
         if needs_frame {
             hooks.request_animation_frame();
