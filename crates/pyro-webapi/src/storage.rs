@@ -647,7 +647,20 @@ pub(crate) fn install<'s>(s: &Scope<'s>, hooks: Value<'s>) -> JsResult<()> {
     let hooks = hooks.as_object().ok_or_else(|| JsError::Type("missing storage hooks".into()))?;
     let pop = hooks.get_index(0)?.as_object().ok_or_else(|| JsError::Type("missing storage populate hook".into()))?;
     s.after_populate::<Storage>(pop)?;
-    let factory = hooks.get_index(1)?.as_object().ok_or_else(|| JsError::Type("missing storage factory hook".into()))?;
+    // Defer creating the 4 native proxy closures until a realm actually accesses
+    // `localStorage` or `sessionStorage`.
+    s.keep_value("storage factory", hooks.get_index(1)?);
+    s.keep_value("storage unwrap", hooks.get_index(2)?);
+    Ok(())
+}
+
+fn ensure_storage_proxy<'s>(s: &Scope<'s>) -> JsResult<Option<pyro_js::Object<'s>>> {
+    if let Some(wrap) = s.kept_value("storage proxy").and_then(|v| v.as_object()) {
+        return Ok(Some(wrap));
+    }
+    let Some(factory) = s.kept_value("storage factory").and_then(|v| v.as_object()) else {
+        return Ok(None);
+    };
     let native = s.object();
     native.set_atom(
         "get",
@@ -701,12 +714,11 @@ pub(crate) fn install<'s>(s: &Scope<'s>, hooks: Value<'s>) -> JsResult<()> {
     )?;
     let wrap = factory.call(None, &[native.value()])?;
     s.keep_value("storage proxy", wrap);
-    s.keep_value("storage unwrap", hooks.get_index(2)?);
-    Ok(())
+    Ok(wrap.as_object())
 }
 
 fn wrap_proxy<'s>(s: &Scope<'s>, raw: pyro_js::Object<'s>) -> JsResult<Value<'s>> {
-    let Some(wrap) = s.kept_value("storage proxy").and_then(|v| v.as_object()) else {
+    let Some(wrap) = ensure_storage_proxy(s)? else {
         return Ok(raw.value());
     };
     wrap.call(None, &[raw.value()])

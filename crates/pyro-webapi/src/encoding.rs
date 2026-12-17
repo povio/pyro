@@ -207,10 +207,51 @@ pub fn uint8_array<'s>(s: &Scope<'s>, bytes: &[u8]) -> JsResult<Value<'s>> {
     uint8_array_boxed(s, bytes.into())
 }
 
+/// New `Uint8Array` taking ownership of `bytes` without copying when `len == capacity`.
+pub(crate) fn uint8_array_owned<'s>(s: &Scope<'s>, bytes: Vec<u8>) -> JsResult<Value<'s>> {
+    uint8_array_boxed(s, bytes.into_boxed_slice())
+}
+
+/// New `ArrayBuffer` taking ownership of a `Box<[u8]>` directly via
+/// `JSObjectMakeArrayBufferWithBytesNoCopy` (no throwaway `Uint8Array` or `.buffer` lookup).
+fn array_buffer_boxed<'s>(s: &Scope<'s>, owned: Box<[u8]>) -> JsResult<Value<'s>> {
+    let len = owned.len();
+    if len == 0 {
+        let arr = uint8_array_boxed(s, Box::new([]))?;
+        return arr.as_object().expect("typed array").get_atom("buffer");
+    }
+    let ctx = s.ctx();
+    let mut exc = std::ptr::null();
+    // SAFETY: `owned` stays alive until JSC runs `free_boxed_slice` on buffer finalization.
+    unsafe {
+        let data = Box::into_raw(owned) as *mut u8;
+        let obj = sys::JSObjectMakeArrayBufferWithBytesNoCopy(
+            ctx,
+            data as *mut std::ffi::c_void,
+            len,
+            Some(free_boxed_slice),
+            len as *mut std::ffi::c_void,
+            &mut exc,
+        );
+        if obj.is_null() || !exc.is_null() {
+            check_exc(s, exc)?;
+            return Err(JsError::Type("Failed to allocate an ArrayBuffer".into()));
+        }
+        Ok(Value::from_raw(ctx, obj as sys::JSValueRef))
+    }
+}
+
 /// New `ArrayBuffer` holding a copy of `bytes`.
 pub fn array_buffer<'s>(s: &Scope<'s>, bytes: &[u8]) -> JsResult<Value<'s>> {
-    let arr = uint8_array(s, bytes)?;
-    arr.as_object().expect("typed array").get_atom("buffer")
+    if bytes.is_empty() {
+        return array_buffer_boxed(s, Box::new([]));
+    }
+    array_buffer_boxed(s, bytes.into())
+}
+
+/// New `ArrayBuffer` taking ownership of `bytes` without copying when `len == capacity`.
+pub(crate) fn array_buffer_owned<'s>(s: &Scope<'s>, bytes: Vec<u8>) -> JsResult<Value<'s>> {
+    array_buffer_boxed(s, bytes.into_boxed_slice())
 }
 
 pub struct TextEncoder;

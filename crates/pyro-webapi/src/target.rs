@@ -490,15 +490,32 @@ fn listener_holder<'s>(s: &Scope<'s>, t: &EventTargetData, this: Object<'s>) -> 
 fn add_listener<'s>(s: &Scope<'s>, t: &EventTargetData, obj: Object<'s>, a: Args<'s>) -> JsResult<()> {
     a.require(2, "EventTarget.addEventListener")?;
     crate::handlers::drain_inline(&t.page);
-    let ty = a.get(0);
-    let ty = str_of(&ty)?;
-    let cb = a.get(1);
+    let ty_val = a.get(0);
+    let opts_val = a.get(2);
+    if !opts_val.is_object() {
+        let capture = opts_val.to_bool();
+        let opts = AddOptions { capture, once: false, passive: None };
+        return with_str(ty_val, |ty| add_listener_inner(s, t, obj, ty, a.get(1), opts, None));
+    }
+    let ty = str_of(&ty_val)?;
     // The options are converted before a null callback returns: their getters
     // run (feature detection) and a bad `signal` throws either way.
-    let (mut opts, signal) = parse_options(s, a.get(2))?;
+    let (opts, signal) = parse_options(s, opts_val)?;
+    add_listener_inner(s, t, obj, &ty, a.get(1), opts, signal)
+}
+
+fn add_listener_inner<'s>(
+    s: &Scope<'s>,
+    t: &EventTargetData,
+    obj: Object<'s>,
+    ty: &str,
+    cb: Value<'s>,
+    mut opts: AddOptions,
+    signal: Option<Object<'s>>,
+) -> JsResult<()> {
     let Some(cb_obj) = cb.as_object() else { return Ok(()) };
     if opts.passive.is_none() {
-        opts.passive = Some(default_passive(&t.page, t.key, &ty));
+        opts.passive = Some(default_passive(&t.page, t.key, ty));
     }
     if let Some(sig) = signal {
         if let Some(sd) = s.unwrap::<crate::abort::AbortSignal>(sig.value()) {
@@ -555,7 +572,7 @@ fn add_listener<'s>(s: &Scope<'s>, t: &EventTargetData, obj: Object<'s>, a: Args
     let realm = s.realm();
     let handle = handle_for(realm.id(), slot);
     t.page.register_realm(&realm);
-    let added = t.page.dom.borrow_mut().add_listener(t.key, &ty, handle, opts);
+    let added = t.page.dom.borrow_mut().add_listener(t.key, ty, handle, opts);
     if added {
         if let Some(inc) = pyro_js::entry_realm().filter(|r| r.id() != realm.id() && !r.is_disposed()) {
             t.page.listener_incumbents.borrow_mut().insert((t.key, handle.0), inc.downgrade());
@@ -563,14 +580,14 @@ fn add_listener<'s>(s: &Scope<'s>, t: &EventTargetData, obj: Object<'s>, a: Args
         if let Some(loc) = crate::perf::script::capture_callback_location(&t.page, s) {
             t.page.listener_locations.borrow_mut().insert((t.key, handle.0), loc);
         }
-        crate::smil::listener_added(&t.page, &ty);
-        crate::sensors::listener_added(s, &t.page, t.key, &ty);
+        crate::smil::listener_added(&t.page, ty);
+        crate::sensors::listener_added(s, &t.page, t.key, ty);
         maybe_pin(s, &t.page, t.key, obj);
-        if &*ty == "prioritychange" { crate::task_signal::sync_listener(s, obj)?; }
-        if &*ty == "change" { crate::layout_api::sync_media_listener(s, obj); }
+        if ty == "prioritychange" { crate::task_signal::sync_listener(s, obj)?; }
+        if ty == "change" { crate::layout_api::sync_media_listener(s, obj); }
         if let Some(sig) = signal {
             if let Some(sd) = s.unwrap::<crate::abort::AbortSignal>(sig.value()) {
-                let registration = t.page.dom.borrow().listener_registration(t.key, &ty, handle, opts.capture);
+                let registration = t.page.dom.borrow().listener_registration(t.key, ty, handle, opts.capture);
                 if let Some(registration) = registration {
                     sd.on_abort_remove(t.key, registration);
                 }
@@ -582,10 +599,25 @@ fn add_listener<'s>(s: &Scope<'s>, t: &EventTargetData, obj: Object<'s>, a: Args
 
 fn remove_listener<'s>(s: &Scope<'s>, t: &EventTargetData, obj: Object<'s>, a: Args<'s>) -> JsResult<()> {
     a.require(2, "EventTarget.removeEventListener")?;
-    let ty = a.get(0);
-    let ty = str_of(&ty)?;
-    let cb = a.get(1);
-    let capture = parse_capture(a.get(2))?;
+    let ty_val = a.get(0);
+    let opts_val = a.get(2);
+    if !opts_val.is_object() {
+        let capture = opts_val.to_bool();
+        return with_str(ty_val, |ty| remove_listener_inner(s, t, obj, ty, a.get(1), capture));
+    }
+    let ty = str_of(&ty_val)?;
+    let capture = parse_capture(opts_val)?;
+    remove_listener_inner(s, t, obj, &ty, a.get(1), capture)
+}
+
+fn remove_listener_inner<'s>(
+    s: &Scope<'s>,
+    t: &EventTargetData,
+    obj: Object<'s>,
+    ty: &str,
+    cb: Value<'s>,
+    capture: bool,
+) -> JsResult<()> {
     let Some(cb_obj) = cb.as_object() else { return Ok(()) };
     let Some(obj) = listener_holder(s, t, obj)? else { return Ok(()) };
     let Some(arr) = listener_array(s, obj, false)? else { return Ok(()) };
@@ -619,7 +651,7 @@ fn remove_listener<'s>(s: &Scope<'s>, t: &EventTargetData, obj: Object<'s>, a: A
     if let Some(i) = found_slot {
         let handle = handle_for(s.realm_id(), i);
         let mut dom = t.page.dom.borrow_mut();
-        if dom.remove_listener(t.key, &ty, handle, capture).is_some() && !dom.handle_in_use(t.key, handle) {
+        if dom.remove_listener(t.key, ty, handle, capture).is_some() && !dom.handle_in_use(t.key, handle) {
             drop(dom);
             t.page.listener_locations.borrow_mut().remove(&(t.key, handle.0));
             set_listener_slot(s, obj, arr, i, s.undefined())?;
