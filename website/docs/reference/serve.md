@@ -10,43 +10,46 @@ Options require space-separated values (`--port 9333`, not `--port=9333`); inval
 
 ## Summary {#summary}
 
-| Option | Value | Default | Env |
-| --- | --- | --- | --- |
-| [`--host`](#host) | IP or `localhost` | `127.0.0.1` | — |
-| [`--port`](#port) | integer (`0` = free port) | `9222` | — |
-| [`--advertise-host`](#advertise-host) | host | bound address | — |
-| [`--cdp-max-connections`](#cdp-max-connections) | integer (min `1`) | `16` | — |
-| [`--cdp-max-message-size`](#cdp-max-message-size) | bytes | `67108864` (64 MiB) | — |
-| [`--cdp-max-http-message-size`](#cdp-max-http-message-size) | bytes (capped at 16 KiB) | `1048576` | — |
-| [`--log-level`](#log-level) | `debug` \| `info` \| `warn` \| `error` \| `fatal` | `info` | — |
-| [`--experimental-features`](#compatibility) | `cors` (repeatable) | — | — |
-| [`--load-resources`](#compatibility) | `stylesheet` \| `iframe` (repeatable) | — | — |
-| [`--local-storage`](#local-storage) | JSON file | — | `PYRO_LOCAL_STORAGE` |
-| [`--static`](#static) | `ORIGIN=DIR` (repeatable) | — | `PYRO_STATIC` (`;`-sep) |
-| [`--static-fallback`](#static-fallback) | `spa` \| `network` | `spa` | — |
-| [`--proxy`](#proxy) | HTTP URL or `direct://` | — | — |
-| [`--proxy-bypass`](#proxy-bypass) | bypass list | — | — |
-| [`--prepare`](#prepare) | absolute URL (repeatable) | — | `PYRO_PREPARE` (`;`-sep) |
-| [`--prepare-refill`](#prepare-refill) | `quiet` \| `after-close` | `quiet` | `PYRO_PREPARE_REFILL` |
-| [`--bytecode-cache`](#bytecode-cache) | directory (>0.0.33) | off | `PYRO_BYTECODE_CACHE` |
-| [`--fork`](#fork) | flag | off | `PYRO_FORK=1` |
-| [`--spare-engine`](#spare-engine) | `on` \| `off` | `on` w/ `--prepare`, else `off` | `PYRO_SPARE_ENGINE` |
-| [`--engine-reuse`](#engine-reuse) | `on` \| `off` \| `thread` \| `always` (>0.0.33) | `always` | `PYRO_ENGINE_REUSE` |
-| [`--render-prewarm`](#render-prewarm) | `on` \| `off` | `on` w/ `--prepare`, else `off` | `PYRO_RENDER_PREWARM` |
-| [`--hyphen-digit-breaks`](#hyphen-digit-breaks) | `on` \| `off` | `off` | `PYRO_HYPHEN_DIGIT_BREAKS` |
-| [`--parent-pid`](#parent-pid) | positive integer PID | — | `PYRO_PARENT_PID` |
+```sh
+pyro serve [options]
+  --host <HOST>                     bind IP or localhost (default 127.0.0.1)
+  --port <INT>                      listening port; 0 = ephemeral (default 9222)
+  --advertise-host <HOST>           host in /json/version webSocketDebuggerUrl
+  --cdp-max-connections <INT>       max concurrent connections, >= 1 (default 16)
+  --cdp-max-message-size <INT>      max incoming WS frame bytes (default 64 MiB)
+  --cdp-max-http-message-size <INT> HTTP head limit bytes, cap 16 KiB (default 1 MiB)
+  --log-level <LEVEL>               debug | info (default) | warn | error | fatal
+  --experimental-features cors      accepted no-op (repeatable)
+  --load-resources <TYPE>           stylesheet | iframe no-op (repeatable)
+  --local-storage <FILE>            seed localStorage JSON (PYRO_LOCAL_STORAGE)
+  --static <ORIGIN=DIR>             serve static dir (repeatable; PYRO_STATIC)
+  --static-fallback <MODE>          spa (default) | network
+  --proxy <URL>                     HTTP proxy URL or direct://
+  --proxy-bypass <LIST>             Chrome proxy bypass list
+  --prepare <URL>                   pre-boot URL per connection (repeatable; PYRO_PREPARE)
+  --prepare-refill <MODE>           quiet (default) | after-close (PYRO_PREPARE_REFILL)
+  --bytecode-cache <DIR>            cache compiled bytecode (>0.0.33; PYRO_BYTECODE_CACHE)
+  --fork                            copy-on-write fork mode (PYRO_FORK=1)
+  --spare-engine <on|off>           pre-create idle JSC engine (PYRO_SPARE_ENGINE)
+  --engine-reuse <MODE>             always | on | thread | off (>0.0.33; PYRO_ENGINE_REUSE)
+  --render-prewarm <on|off>         pre-scan fonts & warm renderer (PYRO_RENDER_PREWARM)
+  --hyphen-digit-breaks <on|off>    break lines after hyphens before digits (default off)
+  --parent-pid <PID>                exit when PID dies (PYRO_PARENT_PID)
+```
 
 ## Network, limits, and logging {#network}
 
-| Option | Behavior |
-| --- | --- |
-| <span id="host"></span>`--host <HOST>` | IPv4, IPv6, or `localhost` (`127.0.0.1`). Other hostnames fail. Use `0.0.0.0` with `--advertise-host` in containers. HTTP/WS requests require an IP or `localhost` `Host` header ([details](/reference/cdp#connecting)). |
-| <span id="port"></span>`--port <INT>` | Listening TCP port. `0` binds an ephemeral port and logs it on stderr. |
-| <span id="advertise-host"></span>`--advertise-host <HOST>` | Host written to `webSocketDebuggerUrl` in `GET /json/version` (keeps the bound port). |
-| <span id="cdp-max-connections"></span>`--cdp-max-connections <INT>` | Max concurrent HTTP + WebSocket connections; excess wait in kernel backlog (`pyro e2e` sets `max(64, 4 × concurrency + 8)`). |
-| <span id="cdp-max-message-size"></span>`--cdp-max-message-size <INT>` | Max incoming WS frame size (includes inline base64 baselines/uploads in `Pyro.run`). |
-| <span id="cdp-max-http-message-size"></span>`--cdp-max-http-message-size <INT>` | HTTP request head limit, internally capped at 16 KiB (`413 request head too large`). |
-| <span id="log-level"></span>`--log-level <LEVEL>` | `warn`+ suppresses startup lines (`listening`, `--local-storage`, `--static`, `--prepare`). Fatal errors always log to stderr. |
+| Flag | Default | Description |
+| --- | --- | --- |
+| <span id="host"></span>`--host <HOST>` | `127.0.0.1` | IPv4, IPv6, or `localhost` (`0.0.0.0` + `--advertise-host` in containers). |
+| <span id="port"></span>`--port <INT>` | `9222` | Listening TCP port (`0` picks ephemeral port and logs to stderr). |
+| <span id="advertise-host"></span>`--advertise-host <HOST>` | bound addr | Host written to `webSocketDebuggerUrl` in `GET /json/version`. |
+| <span id="cdp-max-connections"></span>`--cdp-max-connections <INT>` | `16` | Max concurrent HTTP + WS connections (min `1`; excess queues in backlog). |
+| <span id="cdp-max-message-size"></span>`--cdp-max-message-size <INT>` | `67108864` | Max incoming WS frame size in bytes (64 MiB; covers inline `Pyro.run` data). |
+| <span id="cdp-max-http-message-size"></span>`--cdp-max-http-message-size <INT>` | `1048576` | HTTP request head limit in bytes (capped at 16 KiB; else `413`). |
+| <span id="log-level"></span>`--log-level <LEVEL>` | `info` | `debug` \| `info` \| `warn` \| `error` \| `fatal` (`warn`+ hides startup lines). |
+
+HTTP and WebSocket requests require an IP or `localhost` `Host` header ([details](/reference/cdp#connecting)). `pyro e2e` sets `--cdp-max-connections max(64, 4 * concurrency + 8)`.
 
 ### Compatibility flags {#compatibility}
 
@@ -80,10 +83,13 @@ pyro serve --static http://app.test=./dist --static-fallback spa
 
 ## Proxy {#proxy-section}
 
-| Option | Behavior |
-| --- | --- |
-| <span id="proxy"></span>`--proxy <URL>` | Forward HTTP proxy (`[http://][user:pass@]host[:port]` or `direct://`). Uses `CONNECT` for HTTPS and Basic `Proxy-Authorization`. SOCKS, `https://`, per-scheme lists, paths, and queries exit `2`. Overridden by per-context proxies. |
-| <span id="proxy-bypass"></span>`--proxy-bypass <LIST>` | Requires `--proxy`. Chrome `--proxy-bypass-list` syntax (`,` or `;`, `*`, `<local>`). Loopback always bypasses unless `<-loopback>` is present. |
+| Flag | Default | Description |
+| --- | --- | --- |
+| <span id="proxy"></span>`--proxy <URL>` | — | Forward HTTP proxy (`[http://][user:pass@]host[:port]` or `direct://`). |
+| <span id="proxy-bypass"></span>`--proxy-bypass <LIST>` | — | Requires `--proxy`; Chrome `--proxy-bypass-list` syntax (`,`/`;`, `*`, `<local>`). |
+
+- `--proxy` uses `CONNECT` for HTTPS and Basic `Proxy-Authorization` (SOCKS, `https://`, per-scheme lists, paths, and queries exit `2`; overridden by per-context proxies).
+- Loopback always bypasses unless `<-loopback>` is present in `--proxy-bypass`.
 
 ## Prepared pages and fork mode {#prepared-pages}
 
@@ -112,17 +118,21 @@ Caches compiled script/module bytecode ≥ 4096 bytes in `<DIR>` (`PYRO_BYTECODE
 
 ### Engine and render warm-up {#engine-warmup}
 
-| Option | Behavior |
-| --- | --- |
-| <span id="spare-engine"></span>`--spare-engine <on\|off>` | Pre-creates 1 idle thread + JSC engine (~8 ms faster first command, ~5 MB RAM). Ignored in `--fork`. |
-| <span id="engine-reuse"></span>`--engine-reuse <mode>` | (>0.0.33) Idle pool for 1 thread up to 10 s on disconnect (ignored in `--fork`; `PYRO_ENGINE_REUSE_LOG=1` logs): `always` (default: reuse thread + engine + code cache after proven clean pages), `on` (reuse only if no page opened), `thread` (keep thread, recreate engine), `off` (drop both). |
-| <span id="render-prewarm"></span>`--render-prewarm <on\|off>` | Pre-scans system fonts and warms renderer at startup (~3 MB RAM). Ignored in `--fork`. |
+| Flag | Default | Description |
+| --- | --- | --- |
+| <span id="spare-engine"></span>`--spare-engine <on\|off>` | `on` w/ `--prepare`, else `off` | Pre-create 1 idle thread + JSC engine (~8 ms faster, ~5 MB RAM). |
+| <span id="engine-reuse"></span>`--engine-reuse <mode>` | `always` | (>0.0.33) Idle pool 1 thread up to 10 s: `always`, `on`, `thread`, or `off`. |
+| <span id="render-prewarm"></span>`--render-prewarm <on\|off>` | `on` w/ `--prepare`, else `off` | Pre-scan system fonts and warm renderer at startup (~3 MB RAM). |
+
+- **`--engine-reuse` modes** (ignored in `--fork`; `PYRO_ENGINE_REUSE_LOG=1` logs): `always` reuses thread, engine, and code cache after proven clean pages; `on` reuses only if no page opened; `thread` keeps thread and recreates engine; `off` drops both. All three warm-up flags are ignored in `--fork`.
 
 ### Rendering and process lifetime {#rendering}
 
-| Option | Behavior |
-| --- | --- |
-| <span id="hyphen-digit-breaks"></span>`--hyphen-digit-breaks <on\|off>` | Default `off`. When `on`, breaks lines after hyphens before digits (`4b87-\|916e`, `10-\|20`) like Chrome (keeps `-120`, `A -5`); affects layout, screenshots, and PDFs. |
-| <span id="parent-pid"></span>`--parent-pid <PID>` | Exits when `PID` dies (even `SIGKILL`) and cleans fork sockets (`Pyro.launch()` sets this). |
-| <span id="signals"></span>Signals | Stop via `SIGTERM`/`SIGINT`; cleans fork sockets. `Pyro.launch()` uses a process group. |
-| <span id="internal"></span>`--template <socket>` | Internal flag used by `--fork` templates; do not pass directly. |
+| Flag | Default | Description |
+| --- | --- | --- |
+| <span id="hyphen-digit-breaks"></span>`--hyphen-digit-breaks <on\|off>` | `off` | Allow line breaks after hyphens before digits (`4b87-\|916e`, `10-\|20`). |
+| <span id="parent-pid"></span>`--parent-pid <PID>` | — | Exit when `PID` dies (even `SIGKILL`) and clean fork sockets. |
+| <span id="signals"></span>`SIGTERM` / `SIGINT` | — | Stop server cleanly and clean fork sockets. |
+| <span id="internal"></span>`--template <socket>` | — | Internal flag used by `--fork` templates; do not pass directly. |
+
+- `--hyphen-digit-breaks on` keeps `-120` and `A -5` unbroken; affects layout, screenshots, and PDFs. `Pyro.launch()` sets `--parent-pid` and runs in a process group.

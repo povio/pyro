@@ -70,14 +70,12 @@ process.exitCode = failed.length ? 1 : 0;
 
 ## Key details and tuning
 
-| Aspect | Behavior |
-| --- | --- |
-| Paper size & margins | `Page.printToPDF` uses **inches** (`8.27 × 11.69` for A4). In `@povio/pyro/wright`, `page.pdf()` passes options directly to CDP, so Playwright's `format: 'A4'` and `margin` are ignored; pass `paperWidth`/`paperHeight`/`marginTop` etc. ([Parameters](/scraping/pdf#parameters)). |
-| Print media | Defaults to `screen`; call `Emulation.setEmulatedMedia { media: 'print' }` so `@media print` rules apply. |
-| Fonts | Waits up to 10 s for `@font-face` fonts and embeds subsets (verify with `pdffonts`). On Linux, install `fonts-dejavu-core` / `fonts-liberation` for fallback system fonts. |
-| Dynamic content & errors | `goto` resolves at `load`; wait on a target selector (`css('h1').read(...)`) before printing and check `nav.requests` for HTTP `200`. |
-| Verification | `pdftotext -layout` preserves column/hyphen layout better than plain `pdftotext`. Keep checks async—synchronous `execFileSync` blocks the event loop. |
-| Local HTML | Skip the server with `page.setContent(html)` + `page.pdf(...)` using absolute or `data:` URLs ([PDFs from your own HTML](/scraping/pdf#pdfs-from-your-own-html)). |
+- **Paper size & margins:** `Page.printToPDF` uses **inches** (`8.27 × 11.69` for A4). In `@povio/pyro/wright`, `page.pdf()` passes options directly to CDP, so Playwright's `format: 'A4'` and `margin` are ignored; pass `paperWidth`, `paperHeight`, and `marginTop` etc. ([Parameters](/scraping/pdf#parameters)).
+- **Print media:** Defaults to `screen`; call `Emulation.setEmulatedMedia { media: 'print' }` so `@media print` rules apply.
+- **Fonts:** Waits up to 10 s for `@font-face` fonts and embeds subsets (verify with `pdffonts`). On Linux, install `fonts-dejavu-core` or `fonts-liberation` for fallback system fonts.
+- **Dynamic content & errors:** `goto` resolves at `load`; wait on a target selector (`css('h1').read(...)`) before printing and check `nav.requests` for HTTP `200`.
+- **Verification:** `pdftotext -layout` preserves column/hyphen layout better than plain `pdftotext`. Keep checks async—synchronous `execFileSync` blocks the event loop.
+- **Local HTML:** Skip the server with `page.setContent(html)` + `page.pdf(...)` using absolute or `data:` URLs ([PDFs from your own HTML](/scraping/pdf#pdfs-from-your-own-html)).
 
 Benchmark for 40 test PDFs on Apple M1 Max (10 cores): `CONCURRENCY=1` → `1213 ms`, `4` → `400 ms`, `8` → `288 ms`. Scaling `connections` past CPU core count yields no further gain.
 

@@ -41,9 +41,11 @@ test('projects error banner', async () => {
 
 | Command | Effect |
 | --- | --- |
-| `bun run e2e:visual` | Compares against baselines; writes missing baseline on first fail, or `.actual.png` and `.diff.png` on mismatch. |
-| `bun run e2e:visual -u` | Writes all reached baselines (`.png` + `.json` metadata) and removes `.actual.png` / `.diff.png` on pass. |
-| `bun run e2e:visual -u -t 'projects list'` | Re-records baselines only for matching test names. Use `bun run`, not `bunx`, when `-t` has spaces (Bun 1.4.3 `bunx` splits quoted args). |
+| `bun run e2e:visual` | Compares baselines; writes missing ones or `.actual.png` / `.diff.png`. |
+| `bun run e2e:visual -u` | Updates reached `.png` + `.json` baselines and cleans diff files on pass. |
+| `bun run e2e:visual -u -t 'projects list'` | Re-records baselines only for tests matching `-t`. |
+
+Use `bun run`, not `bunx`, when `-t` has spaces (Bun 1.4.3 `bunx` splits quoted args).
 
 ## GitHub Actions: compare and record Linux baselines
 

@@ -40,12 +40,12 @@ test('adds a todo', async ({ todoPage, greeting }, testInfo) => {
 | `page` | test | New page in `context`. |
 | `context` | test | New `BrowserContext` with test's `use` options; closed after test. |
 | `browser` | worker | Worker's `Browser` (one per distinct `pyro` option); kept for worker lifetime. |
-| `request` | test | `APIRequestContext` with `baseURL`, `extraHTTPHeaders`, `httpCredentials`, `ignoreHTTPSErrors`, `userAgent`, `storageState`; disposed after test. |
+| `request` | test | `APIRequestContext` with `baseURL`, headers, auth, `storageState`; auto-disposed. |
 | `playwright` | worker | `{ chromium, request, devices, errors, selectors }`. |
 | `browserName` | worker option | `'chromium'` unless `use` sets it. |
-| `use` options | test / worker option | `baseURL`, `viewport`, `isMobile`, `locale`, `storageState`, `testIdAttribute`, `actionTimeout`, `screenshot`, `video`, `pyro`, etc. Defaults match Playwright (`isMobile`/`hasTouch`/`offline`/`bypassCSP`/`ignoreHTTPSErrors` = `false`, `javaScriptEnabled`/`acceptDownloads` = `true`, `locale` = `'en-US'`, `colorScheme` = `'light'`). |
+| `use` options | test / worker option | Runner and context options (`baseURL`, `viewport`, `locale`, `video`, `pyro`, etc.). |
 
-`browser.newContext()` inside a test inherits the test's `use` options.
+`request` inherits `baseURL`, `extraHTTPHeaders`, `httpCredentials`, `ignoreHTTPSErrors`, `userAgent`, and `storageState`. `use` defaults match Playwright (`isMobile`/`hasTouch`/`offline`/`bypassCSP`/`ignoreHTTPSErrors` = `false`, `javaScriptEnabled`/`acceptDownloads` = `true`, `locale` = `'en-US'`, `colorScheme` = `'light'`), and `browser.newContext()` inside a test inherits the test's `use` options.
 
 ## `test.extend`
 
@@ -114,7 +114,7 @@ test.describe.configure({ mode: 'serial', retries: 1, timeout: 60_000 });
 
 | Timeout | Default | Set via |
 | --- | --- | --- |
-| Test | 30,000 ms | config/project `timeout`, `--timeout`, `test.setTimeout()`, `describe.configure({ timeout })`, `testInfo.setTimeout()` |
+| Test | 30,000 ms | `timeout`, `--timeout`, `test.setTimeout()`, `describe.configure()`, `testInfo.setTimeout()` |
 | `expect` | 5,000 ms | `expect.timeout`, `expect.configure({ timeout })`, per matcher `{ timeout }` |
 | Action / navigation | 30,000 ms cap | `actionTimeout`, `navigationTimeout`, `page.setDefaultTimeout()`, per call `{ timeout }` |
 

@@ -17,20 +17,23 @@ await using page = await pyro.page({ as: 'employee', route: `/positions/${id}` }
 
 Registers the profile and starts booting its pages (redeclaring the same name replaces it). Resolves immediately on registration, or after `setup` finishes in fork mode (throwing `ProfileSetupError` on failure; see [Setup steps](/e2e/fork#setup-steps)).
 
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `url` | `string` | required | Initial URL where pages boot and wait |
-| `localStorage` | `Record<string, string>` | — | Entries written before page scripts run (including reloads); serialize objects to strings yourself |
-| `initScripts` | `string[]` | — | Scripts injected in every document after `localStorage` writes |
-| `viewport` | `{ width, height }` | `1920×1080` | Viewport in CSS px (DSF 1) |
-| `pool` | `number` (`1`–`8`) | `2` | Pre-booted pages kept per connection (ignored in fork mode) |
-| `prepare` | `boolean` | `true` | `false` disables pre-booting; each `pyro.page({ as })` boots fresh |
-| `setup` | `StepLike[]` | — | Steps run once on the template page before tests receive forks (`--fork` only) |
-| `base` | `string` | — | Fork from another profile's snapshot (`--fork` only; inherits `userAgent`, proxy, `locale`, `timezoneId`) |
-| `userAgent` | `string` | Pyro's own | Request `User-Agent` and `navigator.userAgent` (newer than 0.0.33) |
-| `proxyServer` / `proxyBypassList` | `string` | `--proxy` | Per-profile HTTP proxy (`http://[user:pass@]host:port` or `direct://`) and bypass list (newer than 0.0.33) |
-| `locale` | `string` | system | Sets `navigator.language(s)`, `Accept-Language`, and `Intl` default (newer than 0.0.39) |
-| `timezoneId` | `string` | system | VM timezone (must match across all profiles on the server in fork mode, or per connection otherwise; newer than 0.0.39) |
+| Option | Default | Description |
+| --- | --- | --- |
+| `url` | required | Initial URL (`string`) where pages boot and wait |
+| `localStorage` | — | `Record<string, string>` written before scripts run (reloads included) |
+| `initScripts` | — | `string[]` injected in every document after `localStorage` |
+| `viewport` | `1920×1080` | `{ width, height }` in CSS px (DSF 1) |
+| `pool` | `2` | Pre-booted pages per connection (`1`–`8`; ignored in fork mode) |
+| `prepare` | `true` | `false` disables pre-booting; each `pyro.page()` boots fresh |
+| `setup` | — | `StepLike[]` run once on template before forks (`--fork` only) |
+| `base` | — | Base profile name to fork from (`--fork` only) |
+| `userAgent` | Pyro's own | `User-Agent` header and `navigator.userAgent` (newer than 0.0.33) |
+| `proxyServer` | `--proxy` | Per-profile HTTP proxy URL (newer than 0.0.33) |
+| `proxyBypassList` | `--proxy` | Per-profile proxy bypass list (newer than 0.0.33) |
+| `locale` | system | `navigator.language(s)`, `Accept-Language`, `Intl` (newer than 0.0.39) |
+| `timezoneId` | system | VM timezone across profiles (newer than 0.0.39) |
+
+Serialize `localStorage` objects to strings yourself. `base` inherits `userAgent`, proxy, `locale`, and `timezoneId`. `proxyServer` accepts `http://[user:pass@]host:port` or `direct://`. `timezoneId` must match across all profiles on the server in fork mode (or per connection otherwise).
 
 Validation errors: `setup`/`base` without `--fork` → `Pyro.registerPreparedPage: setup and base need serve --fork`; invalid `pool` → `pool must be between 1 and 8`; `proxyBypassList` without `proxyServer` → `proxyBypassList needs proxyServer`; mismatched `timezoneId` → `timezoneId X: another profile of this server has Y`. For cookie auth, use fork-mode `setup` or server-wide [`--local-storage`](/e2e/static#request-resolution-options).
 
@@ -39,8 +42,8 @@ Validation errors: `setup`/`base` without `--fork` → `Pyro.registerPreparedPag
 | Option | Description |
 | --- | --- |
 | `as` | Profile name (omitting returns a blank `about:blank` page in a new context) |
-| `route` | Same-document `pushState` + `popstate` run as step 0 of the first `page.run()` (no reboot; use when routes fetch on mount) |
-| `url` | Full `goto` navigation run as step 0 of the first `page.run()` (use when data loads only at boot) |
+| `route` | Same-document `pushState` + `popstate` at step 0 (no reboot; use for mount fetches) |
+| `url` | Full `goto` navigation at step 0 (use when data loads only at boot) |
 | `initScripts` | Per-page scripts; forces a fresh boot instead of taking a pooled page |
 
 A failure in `route`/`url` is reported as `opening the page (...)`. Taking a still-booting pooled page prepends `loaded()` automatically. `pyro.stats` tracks `{ prepared, preparedBooting, fresh }`.

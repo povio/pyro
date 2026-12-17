@@ -23,7 +23,7 @@ Bun loads TS sources directly via the `bun` export condition; Node 22+ loads `di
 
 | Import | Exports | Reference |
 | --- | --- | --- |
-| `@povio/pyro` | `Pyro`, `Page`, `RunError`, `ProfileSetupError`, `ScreenshotMismatchError`, `FrameFifo`, `Cdp`, `CdpError`, screenshot helpers, step/locator builders | This page, [steps](/reference/steps) |
+| `@povio/pyro` | `Pyro`, `Page`, `Cdp`, error classes, `FrameFifo`, screenshot & step builders | This page, [steps](/reference/steps) |
 | `@povio/pyro/e2e` | Spec-file API (`test`, `describe`, `browser`, `defer`, `Setup`, …) | [below](#e2e) |
 | `@povio/pyro/wright` | Playwright-compatible API (`chromium`, `Browser`, `Page`, `Locator`, `expect`, `test`, …) | [Playwright overview](/playwright/overview) |
 | `@povio/pyro/test` | `@playwright/test` replacement (`test`, `expect`, config helpers) | [Config & runner](/playwright/runner) |
@@ -64,19 +64,19 @@ pyro.releaseProfile(name: string): Promise<void>
 pyro.warm(name: string, timeoutMs = 5000): Promise<void>
 ```
 
-| `Profile` field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `url` | `string` | required | Boot URL for pages of this profile. |
-| `localStorage` | `Record<string, string>` | — | Written via first init script (applies to every origin visited). |
-| `initScripts` | `string[]` | — | Scripts run before document scripts in every frame/document. |
-| `viewport` | `{ width, height }` | `1920×1080` | Viewport size in CSS px. |
-| `pool` | `number` | `2` | Pre-booted pages per connection (1–8; ignored with `--fork`). |
-| `prepare` | `boolean` | `true` | `false` disables pre-booting (fresh page on each `page({ as })`). |
-| `setup` | [`StepLike[]`](/reference/steps) | — | `--fork` only: steps run once in template; pages fork from resulting state. |
-| `base` | `string` | — | `--fork` only: fork from another profile's snapshot before running `setup`; inherits `userAgent`/proxy. |
-| `userAgent` | `string` | Pyro's UA | (>0.0.33) Context `User-Agent` header + `navigator.userAgent` (including `setup` and layout fetches). |
-| `proxyServer` | `string` | server `--proxy` | (>0.0.33) HTTP proxy `http://[user:pass@]host:port` or `direct://`. |
-| `proxyBypassList` | `string` | — | (>0.0.33) Chrome `--proxy-bypass-list` syntax (requires `proxyServer`). |
+| `Profile` field | Default | Description |
+| --- | --- | --- |
+| `url` | required | `string` boot URL for pages of this profile. |
+| `localStorage` | — | `Record<string, string>` seeded via first init script for all origins. |
+| `initScripts` | — | `string[]` run before document scripts in every frame/document. |
+| `viewport` | `1920×1080` | `{ width, height }` viewport size in CSS px. |
+| `pool` | `2` | Pre-booted pages per connection (`1`–`8`; ignored with `--fork`). |
+| `prepare` | `true` | `false` disables pre-booting (fresh page on each `page({ as })`). |
+| `setup` | — | `--fork` only: [`StepLike[]`](/reference/steps) run once in template before forking. |
+| `base` | — | `--fork` only: base profile name to fork from (inherits UA/proxy). |
+| `userAgent` | Pyro's UA | `(>0.0.33)` `string` Context `User-Agent` header + `navigator.userAgent`. |
+| `proxyServer` | server `--proxy` | `(>0.0.33)` `string` HTTP proxy `http://[user:pass@]host:port` or `direct://`. |
+| `proxyBypassList` | — | `(>0.0.33)` `string` Chrome `--proxy-bypass-list` (needs `proxyServer`). |
 
 - **Queueing & sharing:** `profile`, `adopt`, and `releaseProfile` serialize in call order (waiting for `--fork` `setup` runs outside the queue). Under `--fork`, names are server-wide: matching definitions adopt without rebooting; mismatched definitions (including `userAgent`/proxy) fail while held; `profile()` awaits `setup` and throws `ProfileSetupError` on failure (≤ 0.0.33 did not wait).
 - **`adopt(name)`:** Holds another client's `--fork` profile without re-declaring (`page()`/`profile()` auto-adopt). Throws `no profile <name>: adopting a profile needs pyro serve --fork`, `no profile <name> on this server: ...`, or `ProfileSetupError`.
@@ -98,7 +98,7 @@ pyro.close(): void
 
 | `page()` option | Description |
 | --- | --- |
-| `as` | Profile name (takes pooled page, or boots fresh if none ready; throws if unknown or failed `ProfileSetupError`). Without `as`, opens blank page in new context. |
+| `as` | Profile name (takes pooled page or boots fresh; blank page if omitted). |
 | `route` | Client-side [`route`](/reference/steps#route) step prepended to first `run()`. |
 | `url` | Full [`goto`](/reference/steps#goto) step prepended to first `run()` (replaces fresh page's profile URL nav). |
 | `initScripts` | Page-only init scripts (forces fresh boot instead of pooled page). |
@@ -113,7 +113,7 @@ Still-booting pool pages get [`loaded()`](/reference/steps#loaded) prepended. Un
 | --- | --- | --- |
 | `sessionId`, `targetId`, `browserContextId` | `string` | CDP session, target/main-frame ID, and context ID. |
 | `prefix` | `StepLike[]` | Pending opening steps (`route`/`url`/`loaded()`); cleared on first `run()`. |
-| `run(steps, opts?)` | `(StepLike[], { timeout?: number }) => Promise<RunResult>` | Executes [`Pyro.run`](/reference/pyro-run) in one round trip (default step timeout `5000` ms, max `600000`). Throws [`RunError`](#run-error) or [`ScreenshotMismatchError`](#screenshot-mismatch-error). |
+| `run(steps, opts?)` | `(StepLike[], { timeout?: number }) => Promise<RunResult>` | Executes [`Pyro.run`](/reference/pyro-run) in one round trip (default `5000` ms, max `600000`). |
 | `matchScreenshot(name, opts?)` | `(string, ScreenshotOptions?) => Promise<ScreenshotResult>` | Runs a single [`matchScreenshot`](/reference/steps#matchscreenshot) step. |
 | `captureFrame(opts?)` | `({ format?, path?, clip? }) => Promise<Frame>` | (>0.0.33) Captures raw viewport/`clip` pixels ([Raw frames](/scraping/pdf#raw-frames)). |
 | `addInitScript(source)` | `(string) => Promise<void>` | Runs `source` before scripts on future navigations (`Page.addScriptToEvaluateOnNewDocument`). |
@@ -190,12 +190,12 @@ Spec-file API for [`pyro e2e`](/reference/cli#e2e) sharing one concurrency queue
 
 | Export | Behavior |
 | --- | --- |
-| `test(name, fn, timeout?)`, `it` | Register concurrent test (`number` or `{ timeout }`; no `fn` = todo; supports `done` callback). Variants: `.serial`, `.concurrent`, `.skip`, `.todo`, `.only`, `.if(cond)`, `.skipIf(cond)`. |
-| `describe(name, fn)` | Synchronous group. Variants: `.serial` (sequential tests), `.skip`, `.todo`, `.only`, `.if(cond)`, `.skipIf(cond)`. |
-| `beforeAll`, `afterAll`, `beforeEach`, `afterEach` | `(fn, timeout?)`. Outer `beforeEach` first, inner `afterEach` first. Top-level hooks in `--preload` apply to all specs. |
+| `test(name, fn, timeout?)`, `it` | Register concurrent test (`.serial`, `.concurrent`, `.skip`, `.todo`, `.only`, `.if`, `.skipIf`). |
+| `describe(name, fn)` | Synchronous group (`.serial`, `.skip`, `.todo`, `.only`, `.if`, `.skipIf`). |
+| `beforeAll`, `afterAll`, `beforeEach`, `afterEach` | Lifecycle hooks `(fn, timeout?)`; top-level `--preload` hooks apply to all specs. |
 | `setDefaultTimeout(ms)` | Default test/hook timeout (default `30000` or `--timeout`). |
-| `defer(fn)` | LIFO cleanup after current test (from test/each hooks) or describe (from `All` hooks / describe body). |
-| `browser()` | `Promise<Pyro>`: lazily launches shared `pyro serve --fork`; auto-closes pages opened per test (even on `TimeoutError`). |
+| `defer(fn)` | LIFO cleanup after current test or `describe` block. |
+| `browser()` | `Promise<Pyro>` launching shared `pyro serve --fork`; auto-closes test pages. |
 | `setupResult<T>()` | Returns `--setup` module's `setup()` result (throws without `--setup`). |
 | `testInfo()` | Returns `{ file, name, titlePath } \| undefined` for running test. |
 | `expect` | Re-export of `bun:test`'s `expect`. |

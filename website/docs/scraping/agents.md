@@ -6,11 +6,11 @@ Drive Pyro from an LLM via `@eN` accessibility refs using the stateful agent CLI
 pyro open https://example.com && pyro snapshot -i && pyro click @e1 && pyro get text
 ```
 
-| Interface | Transport & footprint | Best for | Docs |
-| --- | --- | --- | --- |
-| `pyro` / `pyro-agent-browser` | Rust CLI + per-session daemon (zero MCP schema tax, `agent-browser` compatible) | Shell/coding agents | `node_modules/@povio/pyro/SKILL.md` |
-| `pyro mcp` | MCP server (`stdio` or Streamable HTTP), 24 tools, auto-fenced | Claude Code, Cursor, Codex, VS Code | `node_modules/@povio/pyro/AGENTS.md` |
-| `@povio/pyro/agent` | TypeScript tool-calling SDK | Custom LLM loops | [Tool calling](#tool-calling-from-your-own-loop) |
+| Interface | Transport & use | Docs |
+| --- | --- | --- |
+| `pyro` / `pyro-agent-browser` | Rust CLI + session daemon; zero MCP tax (shell/coding agents) | `node_modules/@povio/pyro/SKILL.md` |
+| `pyro mcp` | MCP server (`stdio`/HTTP), 24 tools (Claude Code, Cursor, Codex, VS Code) | `node_modules/@povio/pyro/AGENTS.md` |
+| `@povio/pyro/agent` | TypeScript tool-calling SDK (custom LLM loops) | [Tool calling](#tool-calling-from-your-own-loop) |
 
 Switch existing `agent-browser` workflows via `npx @povio/pyro-agent-browser` or `alias agent-browser=pyro`. For agents writing tests, see [Writing tests with AI agents](/e2e/ai-agents).
 
@@ -18,21 +18,30 @@ Switch existing `agent-browser` workflows via `npx @povio/pyro-agent-browser` or
 
 Commands share an auto-started per-session daemon (`-s/--session <name>` or `$PYRO_SESSION`) with native quiet/idle settling:
 
-| Command | Action |
-| --- | --- |
-| `open, goto <url>` / `back` | Navigate in current tab or go back |
-| `snapshot [-i\|-c\|-d\|-s]` / `diff snapshot` | Accessibility tree with `@eN` refs (`-i` interactive only) or diff |
-| `click` / `dblclick` / `hover` / `drag` | Pointer actions by `@eN` or `eN` (`--double`, `--button`) |
-| `fill, type <ref> <text>` / `press <key>` / `select` | Input (`--submit`, `--slowly`), key chords, dropdowns |
-| `find <locator>` / `frame <sel\|main>` | Semantic locators (`role\|text\|label\|placeholder\|testid\|first\|last\|nth`) & iframes |
-| `batch` | Execute piped JSON/line commands in one round trip |
-| `wait <ms> \| --text \| --text-gone` | Wait for time or text |
-| `get text [ref] \| url \| title \| box <ref...>` | Read text, URL, title, or CSS+device bounding boxes |
-| `screenshot [path]` / `pdf [path]` | Capture (`--full`, `--clip`, `--element`, `--scale`, `--device-scale-factor`, `--annotate`, `--jpeg`) or PDF |
-| `tab` / `dialog` / `upload` / `resize` | Manage tabs, JS dialogs (`accept\|dismiss`), file uploads, viewport (`--dpr`) |
-| `console [--errors]` / `network` / `cookies` / `storage` / `js` | Inspect logs, requests/routes, state, or evaluate JS (`--ref`) |
-| `state save\|load` / `profile list\|load\|save\|delete` | Save/load `storageState` or `~/.pyro/profiles` |
-| `sessions` / `close [--all]` | List or stop session daemons |
+```sh
+pyro [global-options] <command>
+  open, goto <url>              navigate in current tab (back to go back)
+  snapshot [-i|-c|-d|-s]        accessibility tree with @eN refs (-i interactive)
+  diff snapshot                 diff current tree against previous snapshot
+  click / dblclick / hover      pointer actions on @eN (--double, --button)
+  drag <src> <dst>              drag from source ref or selector to target
+  fill, type <ref> <text>       input text (--submit, --slowly)
+  press <key> / select          key chords and dropdown selection
+  find <locator>                role|text|label|placeholder|testid|first|last|nth
+  frame <sel|main>              switch into iframe or back to main frame
+  batch                         run piped JSON or line commands in one round trip
+  wait <ms|--text|--text-gone>  wait for duration or text condition
+  get text|url|title|box        read text, URL, title, or CSS+device bounding boxes
+  screenshot [path]             capture PNG/JPEG (--full, --clip, --element, --scale, --device-scale-factor, --annotate, --jpeg)
+  pdf [path]                    render page to PDF
+  tab / dialog / upload         manage tabs, JS dialogs (accept|dismiss), uploads
+  resize <w> <h> [--dpr N]      set viewport size and device pixel ratio
+  console [--errors] / network  inspect console logs or network requests/routes
+  cookies / storage / js        inspect state or evaluate JS (--ref)
+  state save|load               export or restore storageState JSON
+  profile list|load|save|delete manage ~/.pyro/profiles
+  sessions / close [--all]      list or stop session daemons
+```
 
 Global flags (`--json`, `--snapshot`, `--no-snapshot`, `--profile`, `--fork`, `--ws`, `--viewport`, `--allowed-origins`, `--blocked-origins`, `--output-dir`, `--file-roots`, `--caps`, `--isolated`, `--fence`, `--idle-timeout`) lock immutably at daemon start. Run `pyro open --help` for details.
 
@@ -44,17 +53,29 @@ claude mcp add pyro -- npx -y @povio/pyro mcp
 
 Generic JSON (`{ "mcpServers": { "pyro": { "command": "npx", "args": ["-y", "@povio/pyro", "mcp"] } } }`) works in Claude Desktop/Cursor/Windsurf; VS Code uses `"servers"` with `"type": "stdio"`; Codex uses `[mcp_servers.pyro]` in `~/.codex/config.toml`. Runs on Node 22+ or Bun (`bunx @povio/pyro mcp`).
 
-| Flag | Description |
-| --- | --- |
-| `--ws <url>` / `--fork` | Connect to `pyro serve` (`$PYRO_WS`) or launch with `--fork` |
-| `--viewport <w>x<h>` / `--device-scale-factor <n>` | New-tab CSS viewport (default `1280x720`) and DPR (`0.5–8`, default `1`) |
-| `--user-agent <str>` / `--proxy <url>` | Default UA and HTTP proxy (`http://[user:pass@]host:port`) |
-| `--timeout-action` / `--timeout-navigation` | Action (`5000` ms) and navigation (`60000` ms) timeouts |
-| `--profile-dir` / `--profile` / `--isolated` | Profile directory (`~/.pyro/profiles`), initial identity, or read-only mode |
-| `--allowed-origins` / `--blocked-origins` | Comma-separated origin allow/block lists (wildcards supported) |
-| `--output-dir` / `--file-roots` | Output write dir (`<tmp>/pyro-mcp-output-<uid>`) and allowed upload/`file:` dirs |
-| `--caps <list>` / `--no-snapshot-after-action` | Filter tool groups (`core`, `tabs`, `evaluate`, `files`, `profiles`) or skip post-action snapshots |
-| `--port` / `--host` / `--allowed-http-origins` | Enable Streamable HTTP (`http://<host>:<port>/mcp`, `Mcp-Session-Id`) instead of stdio |
+```sh
+pyro mcp [options]
+  --ws <url>                    connect to running pyro serve ($PYRO_WS)
+  --fork                        launch pyro serve with --fork
+  --viewport <w>x<h>            new-tab CSS viewport (default 1280x720)
+  --device-scale-factor <n>     device pixel ratio 0.5–8 (default 1)
+  --user-agent <str>            default User-Agent for new contexts
+  --proxy <url>                 HTTP proxy (http://[user:pass@]host:port)
+  --timeout-action <ms>         action timeout (default 5000)
+  --timeout-navigation <ms>     navigation timeout (default 60000)
+  --profile-dir <dir>           profile directory (default ~/.pyro/profiles)
+  --profile <name>              start with a stored identity
+  --isolated                    read-only mode (no profile writes)
+  --allowed-origins <list>      comma-separated allowed origins (wildcards ok)
+  --blocked-origins <list>      comma-separated blocked origins
+  --output-dir <dir>            output write dir (<tmp>/pyro-mcp-output-<uid>)
+  --file-roots <list>           allowed directories for uploads and file: reads
+  --caps <list>                 tool groups: core, tabs, evaluate, files, profiles
+  --no-snapshot-after-action    skip automatic post-action snapshots
+  --port <n>                    serve Streamable HTTP on /mcp (Mcp-Session-Id)
+  --host <addr>                 HTTP bind host (default 127.0.0.1)
+  --allowed-http-origins <list> allowed Origin headers for HTTP transport
+```
 
 **Tools**: Playwright-compatible (`browser_navigate`, `browser_navigate_back`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_fill_form`, `browser_select_option`, `browser_hover`, `browser_drag`, `browser_press_key`, `browser_wait_for`, `browser_handle_dialog`, `browser_file_upload`, `browser_tabs`, `browser_evaluate`, `browser_take_screenshot`, `browser_pdf_save`, `browser_console_messages`, `browser_network_requests`, `browser_resize`, `browser_close`) plus `browser_get_text`, `browser_get_bounding_box`, and `browser_profiles`.
 

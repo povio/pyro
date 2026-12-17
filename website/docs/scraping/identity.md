@@ -13,21 +13,21 @@ const context = await browser.newContext({
 
 ## Quick reference
 
-| Setting | Playwright `newContext` | Limits | Raw CDP |
-| --- | --- | --- | --- |
-| User agent | `userAgent` | — | `Emulation.setUserAgentOverride` |
-| Headers | `extraHTTPHeaders` | Sent to all origins | `Network.setExtraHTTPHeaders` |
-| Viewport / DPR | `viewport`, `deviceScaleFactor` | — | `Emulation.setDeviceMetricsOverride` |
-| Media | `colorScheme`, `reducedMotion` | — | `Emulation.setEmulatedMedia` |
-| Proxy | `proxy` | HTTP forward proxies only | `Target.createBrowserContext { proxyServer }` / `serve --proxy` |
-| Locale | `locale` | `Intl` in workers keeps host locale | `Emulation.setLocaleOverride` (`navigator` + `Accept-Language` only) |
-| Time zone | `timezoneId` | Errors on Intel macOS | `Emulation.setTimezoneOverride` (per connection) |
-| Geolocation | `geolocation`, `permissions` | — | `Emulation.setGeolocationOverride` + `Browser.grantPermissions` |
-| HTTP Basic auth | `httpCredentials` | Basic auth only | `Fetch` auth or `authorization` header |
-| Mobile / touch | `isMobile`, `hasTouch` | No pinch zoom or touch input | `Emulation.setDeviceMetricsOverride { mobile: true }`, `Emulation.setTouchEmulationEnabled` |
-| Offline | `offline` | — | `Network.emulateNetworkConditions` |
-| TLS ignore | `ignoreHTTPSErrors` | — | `Security.setIgnoreCertificateErrors` |
-| Disable JS | `javaScriptEnabled: false` | — | `Emulation.setScriptExecutionDisabled` |
+| Setting | Playwright `newContext` | Raw CDP |
+| --- | --- | --- |
+| User agent | `userAgent` | `Emulation.setUserAgentOverride` |
+| Headers | `extraHTTPHeaders` (sent to all origins) | `Network.setExtraHTTPHeaders` |
+| Viewport / DPR | `viewport`, `deviceScaleFactor` | `Emulation.setDeviceMetricsOverride` |
+| Media | `colorScheme`, `reducedMotion` | `Emulation.setEmulatedMedia` |
+| Proxy | `proxy` (`http://` forward proxies only) | `Target.createBrowserContext` (`proxyServer`) |
+| Locale | `locale` (host `Intl` in workers) | `Emulation.setLocaleOverride` |
+| Time zone | `timezoneId` (errors on Intel macOS) | `Emulation.setTimezoneOverride` |
+| Geolocation | `geolocation`, `permissions` | `Emulation.setGeolocationOverride` + `Browser.grantPermissions` |
+| HTTP Basic auth | `httpCredentials` (Basic auth only) | `Fetch` auth or `Authorization` header |
+| Mobile / touch | `isMobile`, `hasTouch` (no pinch zoom) | `Emulation.setDeviceMetricsOverride` / `setTouchEmulationEnabled` |
+| Offline | `offline` | `Network.emulateNetworkConditions` |
+| TLS ignore | `ignoreHTTPSErrors` | `Security.setIgnoreCertificateErrors` |
+| Disable JS | `javaScriptEnabled: false` | `Emulation.setScriptExecutionDisabled` |
 
 Send CDP commands directly via `context.newCDPSession(page)` (Playwright), `page.send()` / `pyro.cdp.send()` (native SDK), or `page.createCDPSession()` (Puppeteer).
 
@@ -77,7 +77,7 @@ Keep one sticky proxy per identity and rotate jobs across identities, not proxie
 
 | API | Per-identity proxy setup |
 | --- | --- |
-| Playwright | `browser.newContext({ proxy })` per identity, or one `pyro serve --proxy` per distinct proxy ([Identity pool](/recipes/scraping-identity-pool)) |
+| Playwright | `newContext({ proxy })` or one `pyro serve --proxy` per proxy ([Identity pool](/recipes/scraping-identity-pool)) |
 | Native SDK / Fork | `pyro.profile(name, { proxyServer, userAgent })` per identity |
 | Raw CDP / Puppeteer | `Target.createBrowserContext` / `createBrowserContext` with `proxyServer` per identity |
 

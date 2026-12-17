@@ -29,13 +29,11 @@ Every path supports per-identity user agents and proxies ([Mapping identities to
 
 Most sites work identically; key differences stem from running JavaScriptCore and Blitz/Stylo instead of Chromium/Blink/V8:
 
-| Area | Supported | Differences & limits |
-| --- | --- | --- |
-| Web platform | DOM, ES modules, `fetch`/XHR, WebSockets, cookies, `localStorage`/`sessionStorage`, in-memory IndexedDB, Web Crypto, Canvas 2D, dedicated/partial service workers | Some web APIs are partial ([Web platform support](/reference/web-platform)); default UA contains `pyro` and engine is JSC (no stealth mode or captcha solving) |
-| Storage | In-memory per browser context | No `--user-data-dir` or `launchPersistentContext`; use `storageState` ([Stored profiles](/scraping/profiles)) |
-| Networking | HTTP/1.1, HTTP/2, redirects, gzip/deflate/brotli, CORS, `http://` forward proxies (Basic auth), request interception | No SOCKS or `https://` proxies ([Proxies, user agents, headers](/scraping/identity)) |
-| Emulation | `proxy`, `locale`, `timezoneId`, `geolocation`, `permissions`, `httpCredentials`, `deviceScaleFactor`, `isMobile`, `hasTouch`, `offline`, `javaScriptEnabled` | `timezoneId` errors on Intel macOS; `locale` skips `Intl` in workers; mobile has no touch input or pinch zoom |
-| Output | CPU-rendered PNG/JPEG/raw frames and PDFs, accessibility tree (`getByRole`, `ariaSnapshot()`), `recordVideo` (needs `ffmpeg`), `Page.startScreencast` | Layout/pixels differ slightly from Chrome; no Playwright tracing or trace viewer |
+- **Web platform:** Supports DOM, ES modules, `fetch`/XHR, WebSockets, `cookies`, `localStorage`/`sessionStorage`, in-memory IndexedDB, Web Crypto, Canvas 2D, and partial workers. Some web APIs are partial ([Web platform support](/reference/web-platform)); default UA includes `pyro` with no stealth mode or CAPTCHA solving.
+- **Storage:** In-memory per browser context only (no `--user-data-dir` or `launchPersistentContext`). Persist sessions with `storageState` ([Stored profiles](/scraping/profiles)).
+- **Networking:** HTTP/1.1, HTTP/2, redirects, gzip/deflate/brotli, CORS, request interception, and `http://` forward proxies with Basic auth. SOCKS and `https://` proxies are unsupported ([Proxies, user agents, headers](/scraping/identity)).
+- **Emulation:** Supports `proxy`, `locale`, `timezoneId`, `geolocation`, `permissions`, `httpCredentials`, `deviceScaleFactor`, `isMobile`, `hasTouch`, `offline`, and `javaScriptEnabled`. Note: `timezoneId` errors on Intel macOS, `locale` skips `Intl` in workers, and mobile has no touch input or pinch zoom.
+- **Output:** CPU-rendered PNG/JPEG/raw frames, PDFs, accessibility tree (`getByRole`, `ariaSnapshot()`), `recordVideo` (`ffmpeg`), and `Page.startScreencast`. Layout differs slightly from Chrome; Playwright tracing is unsupported.
 
 If a site works in Chrome but fails in Pyro, see [Troubleshooting](/guide/troubleshooting).
 

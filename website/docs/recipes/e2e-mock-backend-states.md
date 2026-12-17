@@ -6,14 +6,14 @@ Builds on `e2e/setup.ts` and `e2e/profiles.ts` from [Project layout](/recipes/e2
 
 ## State matrix
 
-| UI state | Mock configuration |
-| --- | --- |
-| Error banner + Retry recovery | `{ method: 'GET', status: 500, json: { error: 'down' }, times: 1 }` |
-| Empty list | `{ method: 'GET', json: [] }` |
-| Loading spinner (`GET`) | `{ method: 'GET', hold: 'list', json: [...] }` + `route('/projects', { settle: false })` + `release('list')` |
-| Slow API without `sleep` | `{ method: 'GET', delay: 400, json: [...] }` |
-| Disabled button while saving | `{ method: 'POST', hold: 'save', status: 201, json: {...} }` + `click({ settle: false })` + `release('save')` |
-| Save error preserving input | `{ method: 'POST', status: 500, json: { error: 'database is down' } }` |
+| UI state | Mock options | Flow |
+| --- | --- | --- |
+| Error banner + Retry | `{ method: 'GET', status: 500, json: { error: 'down' }, times: 1 }` | `route('/projects')` → `button('Retry').click()` |
+| Empty list | `{ method: 'GET', json: [] }` | `route('/projects')` |
+| Loading spinner (`GET`) | `{ method: 'GET', hold: 'list', json: [...] }` | `route('/projects', { settle: false })` → `release('list')` |
+| Slow API without `sleep` | `{ method: 'GET', delay: 400, json: [...] }` | `route('/projects')` (`settle` waits) |
+| Disabled button while saving | `{ method: 'POST', hold: 'save', status: 201, json: {...} }` | `click({ settle: false })` → `release('save')` |
+| Save error preserving input | `{ method: 'POST', status: 500, json: { error: 'database is down' } }` | `button('Create').click()` |
 
 ## Mock before `route`
 
@@ -103,11 +103,11 @@ describe('create form', () => {
 
 | Rule | Behavior |
 | --- | --- |
-| Order matters | Register `mock` before `route('/projects')`. `pageAs('member', '/projects')` fires the fetch before `mock` runs. |
-| `times: 1` | Expires after one match; without `times`, the rule stays for the life of the page. |
-| `method` scoping | Set `method: 'GET'` so a list mock does not intercept `POST /api/projects`. |
-| `hold` + `{ settle: false }` | Pass `{ settle: false }` on the triggering step, or it waits up to 1 s before continuing with `settled: false`. |
-| `delay` vs `hold` | Use `hold` + `release` to assert intermediate UI; use `delay` for slow-backend timing (`settle` waits automatically). |
+| Order matters | Register `mock` before `route('/projects')`; `pageAs('member', '/projects')` fetches first. |
+| `times: 1` | Expires after one match; otherwise persists for the page lifetime. |
+| `method` scoping | Set `method: 'GET'` so a list mock won't intercept `POST /api/projects`. |
+| `hold` + `{ settle: false }` | Pass `{ settle: false }` on the trigger step to avoid a 1 s settle wait. |
+| `delay` vs `hold` | Use `hold` + `release` for intermediate UI; `delay` for slow-backend timing. |
 | Isolation | Mocks live on each `pyro.page()` context and never leak across tests. |
 
 Next: [Requests and mocks](/e2e/network) · [Visual regression in CI](/recipes/e2e-visual-regression-ci)

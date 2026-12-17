@@ -10,21 +10,21 @@ There are three ways an agent can drive Pyro:
 
 ## Parity: Pyro CLI vs. Pyro MCP vs. `agent-browser`
 
-| Capability | Pyro CLI (`pyro` / `pyro-agent-browser`) | Pyro MCP (`pyro mcp` / `@povio/pyro/agent`) | `agent-browser` |
-| --- | --- | --- | --- |
-| **Interface & transport** | Native Rust CLI + per-session Unix-socket daemon (zero MCP schema tax) | MCP server (`stdio` / Streamable HTTP) + JS/TS tool-calling SDK | Native Rust CLI + per-session daemon + MCP |
-| **Browser engine** | **Built-in Pyro** (Rust + JavaScriptCore + Blitz/Vello) — single binary | **Built-in Pyro** (same binary, launched or `--ws`) | Launches external **Chromium / Chrome** over CDP |
-| **Install footprint** | One self-contained binary (no browser download, no V8) | Same `@povio/pyro` package (Node 22+ or Bun) | CLI binary + Chromium download (~150–300 MB+) |
-| **Snapshots & refs** | `snapshot -i/-c/-d/-s`, `@eN` refs, **`diff snapshot`** | `browser_snapshot`, `[ref=eN]` refs (returned after actions by default) | `snapshot -i/-c/-d/-s`, `@eN` refs, `diff snapshot` |
-| **Action output** | Concise by default (`--snapshot` opt-in, `--json` everywhere) | Full snapshot + state after every action (`--no-snapshot-after-action` opt-out) | Concise by default (`--json` everywhere) |
-| **Action settling** | **Native quiet/idle settle** on the browser thread | **Native quiet/idle settle** on the browser thread | Explicit `wait` commands / CDP round-trips |
-| **Multi-step / batch** | `batch` (pipe JSON or line commands in one round-trip) | `browser_fill_form` (multi-field fill in one tool call) | `batch` |
-| **Semantic locators & frames** | `find role\|text\|label\|placeholder\|testid\|first\|last\|nth`, `frame <sel\|main>` | Refs from `browser_snapshot` (includes nested iframes `f1eN`) | `find ...`, `frame` |
-| **Network & state** | `network requests`, `network route`/`unroute`, `cookies`, `storage`, `state save/load` | `browser_network_requests`, `browser_console_messages`, `browser_profiles` | `network`, `cookies`, `storage`, `state save/load` |
-| **Screenshots & PDFs** | `--full`, `--clip`, `--element`, `--scale css\|device`, `--device-scale-factor`, **`--annotate`**, `get box` (CSS + device px), `pdf` | `browser_take_screenshot` (lossless device px + vision preview), `browser_get_bounding_box`, `browser_pdf_save` | Standard Chrome screenshots + `--annotate`, `pdf` |
-| **Security boundaries** | **Immutable daemon-start lock** on `--allowed-origins`, `--blocked-origins`, `--output-dir`, `--file-roots`, `--caps`, `--isolated`; opt-in `--fence` | Same flags locked at MCP server start; **always-on** untrusted-content fencing | Session isolation |
-| **Stored identities** | Shared `~/.pyro/profiles` (`--profile`, `profile list/load/save/delete`) + `state save/load` | Shared `~/.pyro/profiles` (`--profile`, `browser_profiles`, `pyro profile login`) | `state save/load` & Chrome profiles |
-| **Headed mode** | Headless only | Headless only | `--headed` (opens Chrome window) |
+| Capability | Pyro (`pyro` CLI & `pyro mcp`) | `agent-browser` |
+| --- | --- | --- |
+| **Interface & transport** | CLI: Rust socket daemon; MCP: `stdio`/HTTP + TS SDK | Rust CLI + daemon + MCP |
+| **Browser engine** | Built-in Pyro (Rust + JavaScriptCore + Blitz/Vello) | External Chromium / Chrome over CDP |
+| **Install footprint** | Single binary (Node 22+ or Bun for MCP) | CLI binary + Chromium (~150–300 MB+) |
+| **Snapshots & refs** | `snapshot` / `browser_snapshot` (`@eN`, `diff`) | `snapshot`, `@eN` refs, `diff snapshot` |
+| **Action output** | CLI concise (`--snapshot`); MCP auto-snapshot | Concise by default (`--json` supported) |
+| **Action settling** | Native quiet/idle settle on browser thread | Explicit `wait` commands / CDP round-trips |
+| **Multi-step / batch** | CLI `batch`; MCP `browser_fill_form` | `batch` |
+| **Locators & frames** | CLI `find` / `frame`; MCP iframe refs (`f1eN`) | `find ...`, `frame` |
+| **Network & state** | `network`, `cookies`, `storage`, `state`, `profiles` | `network`, `cookies`, `storage`, `state save/load` |
+| **Screenshots & PDFs** | Lossless PNG (`--annotate`, `get box`) + PDF | Chrome screenshots + `--annotate`, `pdf` |
+| **Security boundaries** | Immutable origin/path/caps lock + content fencing | Session isolation |
+| **Stored identities** | `~/.pyro/profiles` + `state save/load` | `state save/load` & Chrome profiles |
+| **Headed mode** | Headless only | `--headed` (opens Chrome window) |
 
 ## Drop-in `agent-browser` compatibility
 

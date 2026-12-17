@@ -26,19 +26,19 @@ Send these without a `sessionId` (or on `Target.attachToBrowserTarget`). Errors 
 
 ## The profile object {#the-profile-object}
 
-| Field | Type | Default | Description / validation |
-| --- | --- | --- | --- |
-| `url` | `string` | required | Absolute URL (`-32602 url is not an absolute URL`). |
-| `initScripts` | `string[]` | `[]` | Scripts run before document scripts in all pages/popups of the context. |
-| `viewport` | `{ width, height }` | `1920×1080` | Set before navigation. |
-| `pool` | `1..8` | `1` (SDK sends `2`) | Pre-booted pages per connection (`-32602 pool must be between 1 and 8`; ignored in `--fork`). |
-| `refillAfterClose` | `boolean` | `false` | Refill only after acquired context closes (per-profile `--prepare-refill after-close`; ignored in `--fork`). |
-| `setup` | `object[]` | `[]` | `--fork` only: [`Pyro.run` steps](/reference/pyro-run) run once in template (60 s limit; ≤0.0.33 ignored failure). |
-| `base` | `integer` | — | `--fork` only: fork from another `profileId`'s snapshot (inherits its `userAgent`/proxy). |
-| `name` | `string` | — | `--fork` only: shared name (`-32602 name must not be empty`). |
-| `userAgent` | `string` | Pyro's UA | (>0.0.33) Context `User-Agent` header and `navigator.userAgent` (must be non-empty header value). |
-| `proxyServer` | `string` | server `--proxy` | (>0.0.33) `http://[user:pass@]host:port` or `direct://`. |
-| `proxyBypassList` | `string` | — | (>0.0.33) Chrome `--proxy-bypass-list` syntax (requires `proxyServer`). |
+| Field | Default | Description / validation |
+| --- | --- | --- |
+| `url` | required | `string` absolute URL (`-32602 url is not an absolute URL`). |
+| `initScripts` | `[]` | `string[]` run before document scripts in all context pages/popups. |
+| `viewport` | `1920×1080` | `{ width, height }` set before navigation. |
+| `pool` | `1` (SDK: `2`) | `1..8` pre-booted pages per connection (ignored in `--fork`). |
+| `refillAfterClose` | `false` | `boolean` refill only after context closes (ignored in `--fork`). |
+| `setup` | `[]` | `--fork` only: [`Pyro.run` steps](/reference/pyro-run) run once in template (60 s cap). |
+| `base` | — | `--fork` only: `profileId` snapshot to fork from (inherits UA/proxy). |
+| `name` | — | `--fork` only: shared `string` name (`-32602 name must not be empty`). |
+| `userAgent` | Pyro's UA | `(>0.0.33)` `string` Context `User-Agent` header and `navigator.userAgent`. |
+| `proxyServer` | server `--proxy` | `(>0.0.33)` `string` `http://[user:pass@]host:port` or `direct://`. |
+| `proxyBypassList` | — | `(>0.0.33)` `string` Chrome `--proxy-bypass-list` (needs `proxyServer`). |
 
 Without `--fork`, `setup`/`base` return `-32602 setup and base need serve --fork` and `name` returns `-32602 profile names need serve --fork`.
 

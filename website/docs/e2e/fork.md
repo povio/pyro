@@ -48,9 +48,11 @@ Fork mode isolates browser state (DOM, `localStorage`, cookies, mocks, timers), 
 | Phase | Cost / Notes |
 | --- | --- |
 | Boot & `setup` | Paid once per profile in the template |
-| Fork & open | Template keeps `PYRO_FORK_SPARES` forks ready (default `2`); ~3.4 ms `fork()`, ~20 ms `pyro.page()` to ready (uses 32 MB template JIT pool on macOS) |
-| Execution & close | Runs without DFG/FTL JIT (`JSC_useDFGJIT=true` overrides); process exits directly on close |
-| Limits | CPU-bound (size `-j` to cores); capped by `--cdp-max-connections` (default `16`, `pyro e2e` sets ≥64). Templates keep running app timers/polling while alive |
+| Spare pool | `PYRO_FORK_SPARES` forks ready (default `2`); 32 MB template JIT pool on macOS |
+| Fork & open | ~3.4 ms `fork()`, ~20 ms `pyro.page()` to ready |
+| Execution & close | No DFG/FTL JIT (`JSC_useDFGJIT=true` overrides); exits directly on close |
+| Limits | CPU-bound (size `-j` to cores); `--cdp-max-connections` (`16` default, ≥64 in `pyro e2e`) |
+| Template timers | Templates keep running app timers and polling while alive |
 
 ## Vite dev server caveats
 

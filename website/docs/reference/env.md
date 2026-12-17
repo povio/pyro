@@ -8,19 +8,19 @@ PYRO_BIN=$HOME/src/pyro/target/release/pyro bun test
 
 ## SDK, CLI, and runners {#sdk}
 
-| Variable | Read by | Default | Effect |
-| --- | --- | --- | --- |
-| <span id="pyro-bin"></span>`PYRO_BIN` | CLI, SDK, runners | bundled binary | Override native `pyro` binary path (`bin` option wins in `Pyro.launch()`). |
-| <span id="pyro-ws"></span>`PYRO_WS` | Playwright drop-in, `pyro run` | launch per worker | WebSocket endpoint of a running `pyro serve` (unless `pyro.wsEndpoint` is set). |
-| <span id="pyro-config"></span>`PYRO_CONFIG` | Playwright drop-in, `pyro run` | `PLAYWRIGHT_CONFIG`, else `pyro.config.*` / `playwright.config.*` | Config file path (set by `pyro run -c`). |
-| <span id="pyro-project"></span>`PYRO_PROJECT` | Playwright drop-in | first / matching project | Config project name (unknown throws). |
-| <span id="pyro-retries"></span>`PYRO_RETRIES` | Playwright drop-in | config | Override test retry count (`pyro run --retries`). |
-| <span id="pyro-timeout"></span>`PYRO_TIMEOUT` | Playwright drop-in | config | Override test timeout in ms (`pyro run --timeout`). |
-| <span id="pyro-update-snapshots"></span>`PYRO_UPDATE_SNAPSHOTS` | SDK, Wright, `pyro e2e` | unset | Write baselines instead of comparing. SDK `updateMode()`: `1`, `true`, `all`, `changed` (or `-u`/`--update-snapshots`); Wright: `all`, `changed`, `missing`, `none`; `pyro e2e -u` sets `1`. |
-| <span id="no-color"></span>`NO_COLOR` | `pyro run`, `pyro e2e` | unset | Any value disables ANSI colors in console output. |
-| <span id="node-env"></span>`NODE_ENV` | `pyro e2e` | `test` | Set to `test` by `pyro e2e` if unset. |
-| <span id="pyro-concurrent"></span>`PYRO_CONCURRENT` | Playwright drop-in | unset | *Experimental.* `1` runs `mode: 'parallel'` describe tests concurrently in one worker. |
-| <span id="pyro-ffmpeg"></span>`PYRO_FFMPEG` | Playwright drop-in | `ffmpeg` on `PATH` / Playwright's | Path to `ffmpeg` for `recordVideo` ([video](/playwright/runner#video)). |
+| Variable | Default | Effect |
+| --- | --- | --- |
+| <span id="pyro-bin"></span>`PYRO_BIN` | bundled binary | (CLI, SDK, runners) Override `pyro` binary (`bin` wins in `Pyro.launch()`). |
+| <span id="pyro-ws"></span>`PYRO_WS` | launch per worker | (Wright, `pyro run`) WS endpoint of running `pyro serve`. |
+| <span id="pyro-config"></span>`PYRO_CONFIG` | `PLAYWRIGHT_CONFIG` / `pyro.config.*` | (Wright, `pyro run`) Config file path (set by `pyro run -c`). |
+| <span id="pyro-project"></span>`PYRO_PROJECT` | first / matching | (Wright) Config project name (unknown throws). |
+| <span id="pyro-retries"></span>`PYRO_RETRIES` | config | (Wright) Override test retry count (`pyro run --retries`). |
+| <span id="pyro-timeout"></span>`PYRO_TIMEOUT` | config | (Wright) Override test timeout in ms (`pyro run --timeout`). |
+| <span id="pyro-update-snapshots"></span>`PYRO_UPDATE_SNAPSHOTS` | unset | (SDK, Wright, `e2e`) Write baselines (`1`/`true`/`all`/`changed`/`missing`/`none`). |
+| <span id="no-color"></span>`NO_COLOR` | unset | (`pyro run`, `pyro e2e`) Any value disables ANSI colors in console output. |
+| <span id="node-env"></span>`NODE_ENV` | `test` | (`pyro e2e`) Set to `test` by `pyro e2e` if unset. |
+| <span id="pyro-concurrent"></span>`PYRO_CONCURRENT` | unset | (Wright, experimental) `1` runs `parallel` describe tests concurrently in 1 worker. |
+| <span id="pyro-ffmpeg"></span>`PYRO_FFMPEG` | `ffmpeg` on `PATH` | (Wright) Path to `ffmpeg` for `recordVideo` ([video](/playwright/runner#video)). |
 
 <span id="runner-internal"></span>**Internal runner variables** (set by `pyro run` for `bun test` workers, not inherited by nested runs; do not set): `PYRO_WORKER`, `PYRO_PLAN`, `PYRO_WORKER_INDEX`, `PYRO_WORKER_ID`, `PYRO_RESULTS`, `PYRO_RUN_WORKERS`, `PYRO_SHARD`, `PYRO_GREP`, `PYRO_GREP_INVERT`, `PYRO_LIST`.
 
@@ -37,7 +37,7 @@ Flags always override these defaults (`--static` and `--prepare` append to them)
 | <span id="pyro-bytecode-cache"></span>`PYRO_BYTECODE_CACHE` | off | Directory for `--bytecode-cache` in `serve` and `fetch` (>0.0.33). |
 | <span id="pyro-fork"></span>`PYRO_FORK` | off | `1` enables `--fork`. |
 | <span id="pyro-fork-spares"></span>`PYRO_FORK_SPARES` | `2` | Pre-forked child processes kept waiting per template (`serve --fork`). |
-| <span id="pyro-fork-precompile"></span>`PYRO_FORK_PRECOMPILE` | `modules` | *Tuning.* Root template precompilation of `--static` ES modules: `modules` (top-level), `functions` (all functions; more memory/faults), `off`/`0`. |
+| <span id="pyro-fork-precompile"></span>`PYRO_FORK_PRECOMPILE` | `modules` | Tuning: `--static` ES module precompile (`modules`, `functions`, or `off`/`0`). |
 | <span id="pyro-spare-engine"></span>`PYRO_SPARE_ENGINE` | `on` w/ `--prepare` | `on`/`off` for `--spare-engine`. |
 | <span id="pyro-engine-reuse"></span>`PYRO_ENGINE_REUSE` | `always` | `on` \| `off` \| `thread` \| `always` for `--engine-reuse` (>0.0.33). |
 | <span id="pyro-render-prewarm"></span>`PYRO_RENDER_PREWARM` | `on` w/ `--prepare` | `on`/`off` for `--render-prewarm`. |
@@ -50,9 +50,9 @@ Read by the browser binary in all modes (`serve`, `fetch`, `run-js`).
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| <span id="pyro-virtual-time"></span>`PYRO_VIRTUAL_TIME` | off | `1` jumps the thread clock to the next timer during `Pyro.run` waits when only timers remain (intended for `--fork`). |
+| <span id="pyro-virtual-time"></span>`PYRO_VIRTUAL_TIME` | off | `1` jumps thread clock to next timer during `Pyro.run` waits (for `--fork`). |
 | <span id="pyro-file-urls"></span>`PYRO_FILE_URLS` | on | `0` disables `file:` URLs (`net::ERR_UNKNOWN_URL_SCHEME`). |
-| <span id="pyro-shared-asset-cache-mb"></span>`PYRO_SHARED_ASSET_CACHE_MB` | off | Positive integer MiB enables process-wide cache of public static assets across contexts (max 16 MiB/entry; read once). |
+| <span id="pyro-shared-asset-cache-mb"></span>`PYRO_SHARED_ASSET_CACHE_MB` | off | MiB cap for process-wide public static asset cache (max 16 MiB/entry). |
 | <span id="pyro-pdf-shadows"></span>`PYRO_PDF_SHADOWS` | on | `0` skips blurred outset `box-shadow`s in PDF output. |
 
 ## Memory and tuning {#tuning}

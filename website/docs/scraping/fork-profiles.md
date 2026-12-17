@@ -50,11 +50,14 @@ try {
 | `url` | Required absolute URL where the template boots. |
 | `setup` | Steps run once in the template (`--fork` required). End with a `check()`/`read()` confirming sign-in. |
 | `base` | Fork from another profile's snapshot before running this profile's `setup` (`--fork` required). |
-| `localStorage` / `initScripts` | `localStorage` entries or scripts injected before document scripts run. |
+| `localStorage` | Entries seeded into the template before navigation. |
+| `initScripts` | Scripts injected before any document script runs. |
 | `viewport` | `{ width, height }` of the template page. |
-| `pool` / `prepare` | Pre-booted pool size (`1–8`, default `2`) and `prepare: false` (non-fork mode only). |
-| `userAgent` | `User-Agent` header and `navigator.userAgent` for `setup` and all forks (default `Mozilla/5.0 (compatible; pyro/<version>)`). |
-| `proxyServer` / `proxyBypassList` | Per-profile HTTP proxy (`http://[user:pass@]host:port` or `direct://`) overriding `--proxy`, and bypass list (`proxyBypassList` requires `proxyServer`; loopback bypassed unless `<-loopback>`). |
+| `pool` | Pre-booted pool size (`1–8`, default `2`, non-fork mode). |
+| `prepare` | Set `false` to disable pre-booting (non-fork mode). |
+| `userAgent` | `User-Agent` header and `navigator.userAgent` for `setup` and forks. |
+| `proxyServer` | Per-profile HTTP proxy (`http://[user:pass@]host:port` or `direct://`). |
+| `proxyBypassList` | Bypass rules (requires `proxyServer`; loopback bypassed unless `<-loopback>`). |
 
 ::: warning Shared session across forks
 Every fork of a profile sends the same session cookies. Register one profile per account to avoid concurrent-session limits or rotating-token conflicts.

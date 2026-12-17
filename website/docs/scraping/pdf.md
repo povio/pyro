@@ -23,9 +23,9 @@ Layout and pixels follow Pyro's own engine and may differ slightly from Chromium
 | `marginTop`, `marginBottom`, `marginLeft`, `marginRight` | `0.4` | Margins in inches. |
 | `landscape` / `scale` | `false` / `1` | Swap width/height; scale `0.1–2`. |
 | `printBackground` | `false` | Include CSS backgrounds and images. |
-| `pageRanges` | all | e.g. `"1-3, 5, 7-"` (throws `Page range syntax error` or `Page range exceeds page count`). |
+| `pageRanges` | all | e.g. `"1-3, 5, 7-"` (throws on invalid or out-of-range page numbers). |
 | `generateTaggedPDF` | `true` | Emit accessible PDF structure tree. |
-| `preferCSSPageSize` | `false` | Use `.pz-page` box dimensions (Paprize paged-media convention) instead of `paperWidth`/`paperHeight`. |
+| `preferCSSPageSize` | `false` | Use `.pz-page` box dimensions instead of `paperWidth`/`paperHeight`. |
 | `transferMode` | `ReturnAsBase64` | `ReturnAsStream` returns an `IO` stream handle for `IO.read`. |
 | `displayHeaderFooter`, `headerTemplate`, `footerTemplate`, `generateDocumentOutline` | — | Accepted and ignored (no headers, footers, or outline emitted). |
 

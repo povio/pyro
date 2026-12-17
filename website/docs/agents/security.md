@@ -21,9 +21,9 @@ pyro --session work \
 | --- | --- | --- |
 | **Origin allowlist** | `--allowed-origins` / `PYRO_ALLOWED_ORIGINS` | Aborts all navigations and subresource requests outside the listed origins. |
 | **Origin blocklist** | `--blocked-origins` / `PYRO_BLOCKED_ORIGINS` | Blocks matching origins (takes precedence over allowlist). |
-| **Output confinement** | `--output-dir` / `PYRO_OUTPUT_DIR` | Confines `screenshot`, `pdf`, and `state save` writes; rejects `..`, absolute paths, and escaping symlinks. |
+| **Output confinement** | `--output-dir` / `PYRO_OUTPUT_DIR` | Confines capture/state writes; rejects `..`, absolute paths, and escaping symlinks. |
 | **Upload confinement** | `--file-roots` / `PYRO_FILE_ROOTS` | Restricts which directories `upload` / `browser_file_upload` may read from. |
-| **Capability groups** | `--caps` / `PYRO_CAPS` | Enable/disable groups (`core`, `tabs`, `evaluate`, `files`, `profiles`, `network`, e.g. `-evaluate,-files`). |
+| **Capability groups** | `--caps` / `PYRO_CAPS` | Toggle groups (`core`, `tabs`, `evaluate`, `files`, `profiles`, `network`). |
 | **Isolated mode** | `--isolated` / `PYRO_ISOLATED=1` | Prevents writing to `~/.pyro/profiles` while still allowing read-only `--profile` loading. |
 | **Untrusted content fencing** | `--fence` / `PYRO_FENCE=1` | Wraps page-derived text in a random-nonce fence the page cannot close (always on in `pyro mcp`). |
 

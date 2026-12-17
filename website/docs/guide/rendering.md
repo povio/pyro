@@ -10,14 +10,14 @@ const { data } = await page.send('Page.printToPDF', { paperWidth: 8.27, paperHei
 
 | API | Purpose |
 | --- | --- |
-| `matchScreenshot('name')` / `page.matchScreenshot()` | In-browser visual diff against `__screenshots__/<name>.png` (`ScreenshotMismatchError` writes `.actual.png` / `.diff.png`; matching scene hashes skip rasterizing) |
+| `matchScreenshot('name')` / `page.matchScreenshot()` | In-browser diff vs `__screenshots__/<name>.png` (writes `.actual.png` / `.diff.png` on mismatch) |
 | `expect(page).toHaveScreenshot()` / `page.screenshot()` | Playwright-module visual testing (`<name>-<platform>.png`) |
 | `Page.captureScreenshot` | CDP (`png` / `jpeg`, `quality`, `clip`, `captureBeyondViewport`) |
 | `page.captureFrame()` / `screenshot({ raw })` (`> 0.0.33`) | Unencoded `rgba` / `rgb24` / `yuv420p` frames ([Raw frames](/scraping/pdf#raw-frames)) |
 
 Video (`recordVideo`, `Page.startScreencast`, `> 0.0.33`) uses the same pipeline ([Video](/playwright/runner#video)).
 
-- **Pipeline:** Snapshots live DOM + form state + CSSOM + scroll (flattening shadow trees, dropping scripts) → render thread resolves fonts/images through the page's network stack (cookies/mocks apply) → hashes display list → CPU-rasters (multi-threaded above 4M device pixels via `PYRO_RASTER_THREADS`; incremental updates restyle only changes).
+- **Pipeline:** Snapshots live DOM + form state + CSSOM + scroll (flattening shadow trees, dropping scripts) → render thread resolves fonts/images through the page's network stack (cookies/mocks apply) → hashes display list (matching scene hashes skip rasterizing) → CPU-rasters (multi-threaded above 4M device pixels via `PYRO_RASTER_THREADS`; incremental updates restyle only changes). On mismatch, `matchScreenshot` throws `ScreenshotMismatchError`.
 - **Not captured / Blitz gaps:** Video & WebGL pixels (2D Canvas works), iframe contents, `:active` / caret / text selection (`:hover` & `:focus` work), running animations (snapshot at current value), synthetic bold/italic quirks, inline `padding`/`border-radius`, table column width differences, no text hinting. (`> 0.0.33` adds input `placeholder`, `text-overflow: ellipsis`, viewBox-less inline `<svg>`, DPR line-height rounding, and macOS font tracking.)
 - **Determinism & Chrome:** CPU pixels are bit-exact per OS/font set, but differ 8–44% from Chromium. Generate baselines with Pyro on your CI OS/font set.
 

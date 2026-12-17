@@ -62,32 +62,41 @@ The runner passes `--fork` (if `pyro version` reports `fork: true`) and `--cdp-m
 
 `pyro e2e [options] [path | dir | glob | filter ...]` discovers `*.{test,spec}.*` / `*_{test,spec}.*` (`js/ts/jsx/tsx/mjs/cjs/mts/cts`) in directories (or cwd if omitted), runs explicit files, expands globs (`*`, `?`, `[`, `{`), or filters paths by substring. Unknown options exit `2`; no files or any test/hook/load failure exits `1`.
 
-| Option | Default | Description |
-| --- | --- | --- |
-| `-j`, `--concurrency <n>` | CPU count | Max concurrent tests across all files |
-| `--max-concurrency <n>` | unlimited | Max concurrent tests per file |
-| `--timeout <ms>` | `30000` | Default timeout for tests, hooks, and `defer` cleanups |
-| `-t`, `--test-name-pattern <re>` / `--only` | — | Filter by full test name regex, or run `.only` items |
-| `--shard <i>/<n>` | — | Run shard `i` of `n` (balanced by `--timings`) |
-| `--timings <file>` / `--update-timings` | — | Read/write `{"version":1,"files":{"<path>":ms}}` durations (skips write if filtered/interrupted) |
-| `--setup <module>` / `--preload <module>` | — | Run setup module / preload hooks before specs (repeatable) |
-| `--browser-arg <arg>` | — | Extra `pyro serve` flag (repeatable, after `setup.browser().args`) |
-| `--reporter junit` / `--reporter-outfile <f>` / `--junit <f>` | console | Write JUnit XML (`testsuite` per file; includes hook/load/teardown failures) |
-| `-u`, `--update-snapshots` | — | Update `matchScreenshot` baselines (same as `PYRO_UPDATE_SNAPSHOTS=1`) |
-| `--bail [n]` | — | Stop starting tests after `n` failures (default `1`; runs active cleanups) |
-| `--retries <n>` | `0` | Retry failed tests (`{ retries }` per test overrides; marks flaky in console/JUnit; newer than 0.0.39) |
-| `--screenshot <mode>` / `--output <dir>` | `only-on-failure` / `test-results` | Save PNGs of open pages on test failure (`only-on-failure` \| `off`; newer than 0.0.39) |
+```sh
+pyro e2e [options] [path | dir | glob | filter ...]
+  -j, --concurrency <n>           max concurrent tests across all files (default: CPU count)
+  --max-concurrency <n>           max concurrent tests per file (default: unlimited)
+  --timeout <ms>                  timeout for tests, hooks, and defer cleanups (default: 30000)
+  -t, --test-name-pattern <re>    filter tests by full-name regex
+  --only                          run only .only groups/tests
+  --shard <i>/<n>                 run shard i of n (balanced by --timings)
+  --timings <file>                read/write {"version":1,"files":{"<path>":ms}} durations
+  --update-timings                update timings file (skips if filtered or interrupted)
+  --setup <module>                setup module before specs (repeatable)
+  --preload <module>              preload module before specs (repeatable)
+  --browser-arg <arg>             extra pyro serve flag after setup.browser().args (repeatable)
+  --reporter junit                enable JUnit XML reporter (default: console)
+  --reporter-outfile <file>       write reporter output to file
+  --junit <file>                  write JUnit XML (shorthand for --reporter junit --reporter-outfile)
+  -u, --update-snapshots          update matchScreenshot baselines (or PYRO_UPDATE_SNAPSHOTS=1)
+  --bail [n]                      stop starting tests after n failures (default: 1; runs cleanups)
+  --retries <n>                   retry failed tests (default: 0; { retries } overrides; >0.0.39)
+  --screenshot <mode>             failure screenshots: only-on-failure (default) | off (>0.0.39)
+  --output <dir>                  directory for failure screenshots (default: test-results; >0.0.39)
+```
 
 ## Spec API (`@povio/pyro/e2e`)
 
 | Export | Description |
 | --- | --- |
-| `describe`, `.serial`, `.skip`, `.todo`, `.only`, `.if(c)`, `.skipIf(c)` | Synchronous test grouping |
-| `test`, `it`, `.serial`, `.concurrent`, `.skip`, `.todo`, `.only`, `.if(c)`, `.skipIf(c)` | Tests are concurrent by default; `test(name, fn, ms \| { timeout, retries })`. Inside a test/`beforeEach`, `test.skip(cond?, reason?)` skips dynamically (newer than 0.0.39) |
+| `describe` | Synchronous test grouping (`.serial`, `.skip`, `.todo`, `.only`, `.if(c)`, `.skipIf(c)`) |
+| `test`, `it` | Concurrent by default; `test(name, fn, ms \| { timeout, retries })` |
+| `test` / `it` modifiers | `.serial`, `.concurrent`, `.skip`, `.todo`, `.only`, `.if(c)`, `.skipIf(c)` |
+| `test.skip(cond?, reason?)` | Skips dynamically inside a test or `beforeEach` (newer than 0.0.39) |
 | `beforeAll`, `afterAll`, `beforeEach`, `afterEach` | Lifecycle hooks (`beforeEach` outer-first, `afterEach` inner-first) |
 | `setDefaultTimeout(ms)` | Overrides default test/hook timeout |
 | `browser()`, `setupResult<T>()` | Shared `Pyro` instance / `setup()` return value |
-| `defer(fn)` | LIFO cleanup after current test (if inside test/`beforeEach`/`afterEach`) or after `describe`'s `afterAll` |
+| `defer(fn)` | LIFO cleanup after current test/hook or `describe`'s `afterAll` |
 | `testInfo()`, `currentFile()`, `expect` | `{ file, name, titlePath }`, relative spec path, and Bun `expect` |
 
 ### Serial tests

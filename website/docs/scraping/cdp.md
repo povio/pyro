@@ -42,8 +42,8 @@ Tested with `puppeteer-core`: navigation (`goto`, `waitForNavigation`), queries 
 | Chrome Puppeteer habit | In Pyro |
 | --- | --- |
 | `puppeteer.launch()` | Start `pyro serve` and call `puppeteer.connect()`. |
-| `launch({ userDataDir })` | Save `context.cookies()` + `localStorage` to disk and restore via `context.setCookie()` + `evaluateOnNewDocument()`, or use `@povio/pyro/wright` `storageState` ([Stored profiles](/scraping/profiles)). |
-| `--proxy-server` per browser | Use `browser.createBrowserContext({ proxyServer })` + `page.authenticate()` ([Mapping identities to proxies](/scraping/identity#mapping-identities-to-proxies)). |
+| `launch({ userDataDir })` | Restore `cookies` + `localStorage`, or use `wright` `storageState` ([Stored profiles](/scraping/profiles)). |
+| `--proxy-server` per browser | `createBrowserContext({ proxyServer })` + `page.authenticate()` ([Identity proxies](/scraping/identity#mapping-identities-to-proxies)). |
 | `page.pdf({ format: 'A4' })` | Call `await page.emulateMediaType('print')` first; Puppeteer converts formats to inches. |
 
 ## Raw CDP over a WebSocket
@@ -92,10 +92,11 @@ Use `flatten: true` sessions; `Runtime.evaluate` supports `returnByValue` and `a
 | Browser-session command | Purpose |
 | --- | --- |
 | `Pyro.capabilities` | Returns `{ fork, sharedProfiles }`. |
-| `Pyro.registerPreparedPage` | Register a pre-booted or `--fork` profile (`url`, `initScripts`, `viewport`, `pool`, `refillAfterClose`, `setup`, `base`, `name`). |
+| `Pyro.registerPreparedPage` | Register a pre-booted or `--fork` profile (`url`, `setup`, `base`, `pool`, etc.). |
 | `Pyro.acquirePreparedPage` | Acquire a booted page (`profileId` or `url`, optional `attach: true`). |
 | `Pyro.preparedPages` | List pooled pages and `ready` state. |
 | `Pyro.unregisterPreparedPage` | Remove a `profileId` or release hold on a named profile. |
-| `Pyro.adoptPreparedPage` / `Pyro.preparedProfiles` | Adopt a shared `--fork` profile or list active named profiles and holders. |
+| `Pyro.adoptPreparedPage` | Adopt a shared `--fork` profile. |
+| `Pyro.preparedProfiles` | List active named profiles and holder counts. |
 
 In fork mode, connect to `ws://host:port/?profile=<profileId>` to fork from that profile's snapshot ([Pyro CDP domain](/reference/cdp-domain)).

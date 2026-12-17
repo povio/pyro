@@ -21,15 +21,17 @@ Every locator action enforces [strict mode](/e2e/locators#strict-mode), waits fo
 
 | Step | Behavior | Result |
 | --- | --- | --- |
-| `loc.click(opts?)`, `loc.dblclick(opts?)`, `loc.hover(opts?)` | Pointer move + click/dblclick/hover (`opts`: `button`: `'left'\|'right'\|'middle'`, `position`: `{x,y}`, `force`: `boolean`) | `{ settleMs }` |
-| `loc.fill(value, opts?)` | Selects all and replaces text in input, textarea, or contenteditable (`''` clears; rejects malformed `<input type=time>`) | `{ settleMs }` |
+| `loc.click(opts?)`, `loc.dblclick(opts?)`, `loc.hover(opts?)` | Moves pointer and clicks, double-clicks, or hovers | `{ settleMs }` |
+| `loc.fill(value, opts?)` | Replaces text in input/textarea/contenteditable (`''` clears; validates `type=time`) | `{ settleMs }` |
 | `loc.type(text, opts?)` | Focuses and sends individual key presses | `{ settleMs }` |
 | `loc.press(key, opts?)` | Focuses and sends key or chord | `{ settleMs }` |
-| `loc.check(opts?)`, `loc.uncheck(opts?)` | Toggles checkbox/radio to target state (clicks visible `<label>` if native input is visually hidden) | `{ settleMs }` |
+| `loc.check(opts?)`, `loc.uncheck(opts?)` | Toggles checkbox/radio (clicks `<label>` if input is hidden) | `{ settleMs }` |
 | `loc.focus()`, `loc.blur()` | Moves focus without settling | `{}` |
 | `loc.upload(files, opts?)`, `loc.dropFiles(files, opts?)` | Sets `<input type=file>` or dispatches drag/drop (`File` data) | `{ files, settleMs }` |
 | `loc.drag(target, opts?)` | Native drag-and-drop if drag source, else pointer drag | `{ native, settleMs }` |
 | `loc.wheel(deltaX, deltaY, opts?)` | Hovers and dispatches `wheel` / scrolls container | `{ settleMs }` |
+
+Pointer actions accept `{ button?: 'left' | 'right' | 'middle', position?: { x, y }, force?: boolean }` (`force` skips cover and enabled checks).
 
 ### Files & keys
 
@@ -66,16 +68,22 @@ Every locator action enforces [strict mode](/e2e/locators#strict-mode), waits fo
 | `idle(opts?)` | Waits until page quiet + no requests in flight; never fails | `{ timeout? }` / `{ settleMs, settled?, pending? }` |
 | `evaluate(expr, as?, opts?)` | Evaluates JS string in page, awaits promises, stores JSON in `values[as]` | `{ timeout? }` / value |
 | `viewport(w, h)` | Resizes viewport mid-run and settles | `{ width, height, settleMs }` |
-| `media({ colorScheme, reducedMotion?, media? })` | Emulates media (`light`\|`dark`\|`no-preference`, `reduce`\|`no-preference`, `screen`\|`print`); omitted fields reset | `{ settleMs }` |
+| `media({ colorScheme, reducedMotion?, media? })` | Emulates color, motion, and media type; omitted fields reset | `{ settleMs }` |
+
+`media` values: `colorScheme` (`'light' | 'dark' | 'no-preference'`), `reducedMotion` (`'reduce' | 'no-preference'`), `media` (`'screen' | 'print'`).
 
 ## Popups, downloads & raw mouse
 
 | Step | Behavior |
 | --- | --- |
-| `popup(as?, opts?)` / `switchTo(target)` | Waits for `window.open`/`_blank` (`values[as]` = `{ targetId, url }`); switches subsequent steps (`check.request`, `download`, etc.) to `as`, target ID, or `'main'` (`r.requests` stays on `'main'`) |
-| `download({ as?, saveTo?, timeout? })` | Waits for download; `values[as]` = `{ url, filename, size, text?, path? }` (`text` for UTF-8 ≤64 KiB; `saveTo` dir writes file) |
+| `popup(as?, opts?)` | Waits for `window.open` / `_blank`; saves `{ targetId, url }` in `values[as]` |
+| `switchTo(target)` | Targets steps at `as`, target ID, or `'main'` (`r.requests` stays `'main'`) |
+| `download(opts?)` | Waits for download; saves `{ url, filename, size, text?, path? }` in `values[as]` |
 | `downloadCount(as)` | Stores cumulative download count for this page in `values[as]` |
-| `mouse(action, opts?)` | Viewport coordinates without actionability checks: `'click'`, `'dblclick'`, `'move'` (`steps`: 1–1000), `'down'`, `'up'`, `'wheel'` with `{ x?, y?, button?, deltaX?, deltaY?, steps?, settle?, timeout? }` |
+| `mouse(action, opts?)` | Raw viewport pointer input (`click`, `dblclick`, `move`, `down`, `up`, `wheel`) |
+
+- **`download` options:** `{ as?, saveTo?, timeout? }`; `text` is included for UTF-8 files ≤64 KiB, and `saveTo` writes the file into that directory.
+- **`mouse` options:** `{ x?, y?, button?, deltaX?, deltaY?, steps?, settle?, timeout? }` (`steps`: 1–1000 for `'move'`; skips actionability checks).
 
 ## Wire-only steps
 
@@ -83,7 +91,7 @@ Any `{ toStep: () => step }` object passes straight to `Pyro.run` (untyped in SD
 
 | Wire step / field | Behavior |
 | --- | --- |
-| `{ advanceTime: { ms } }` | Jumps `Date` forward and fires timers due within `ms` (max 1 day; real network `delay` mocks unaffected) |
+| `{ advanceTime: { ms } }` | Jumps `Date` forward and fires timers within `ms` (max 1 day; mocks unaffected) |
 | `act.modifiers: ['Shift', ...]` | Modifiers held during pointer actions |
 | `check` with `assert: 'description'` | Checks accessible description (`aria-describedby`, `aria-description`, `title`) |
 | `eval` with `call`, `locator`, `all`, `arg` | Invokes function expression with matched element(s) and JSON arg |

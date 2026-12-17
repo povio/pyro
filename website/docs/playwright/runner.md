@@ -10,23 +10,28 @@ pyro run [options] [test-filter...]
 
 ## Flags
 
-| Flag | Description |
-| --- | --- |
-| `-c, --config <file>` | Config path (default: `pyro.config.*`, else `playwright.config.*`). |
-| `--project <name>` | Run matching project(s) and their dependencies (repeatable, case-insensitive, supports `*`). |
-| `--no-deps` | Skip dependencies of selected `--project`s. |
-| `-j, --workers <n\|n%>` | Worker count or CPU percentage (default: config `workers`, else 50% of CPUs). |
-| `-g, --grep <regex>`, `--grep-invert <regex>` | Include or skip tests whose title path (file, describes, title, tags) matches. |
-| `--retries <n>`, `--timeout <ms>` | Override retries or test timeout across config and projects. |
-| `-u, --update-snapshots [mode]` | Snapshot mode: `changed` (default with `-u`), `all`, `missing`, or `none` ([Snapshots](/playwright/snapshots#update-modes)). |
-| `--fully-parallel` | Run every file's tests in parallel (`fullyParallel: true`). |
-| `--shard <i/n>` | Run shard `i` of `n` ([Sharding](#sharding)). |
-| `-x`, `--max-failures <n>` | Stop after 1 (`-x`) or `n` failures. |
-| `--reporter <name>` | `list` (default), `line`, or `dot`. |
-| `--list`, `-q, --quiet`, `-h, --help` | List tests without running, suppress test `console.log`, or print help. |
-| `--headed`, `--debug`, `--ui` | Warn and have no effect (Pyro is headless). |
+```sh
+pyro run [options] [test-filter...]
+  -c, --config <file>             config path (default: pyro.config.*, else playwright.config.*)
+  --project <name>                run matching project(s) and dependencies (repeatable, *, case-insensitive)
+  --no-deps                       skip dependencies of selected --project(s)
+  -j, --workers <n|n%>            worker count or CPU percentage (default: config workers, else 50% CPUs)
+  -g, --grep <regex>              include tests whose title path (file, describes, title, tags) matches
+  --grep-invert <regex>           skip tests whose title path matches
+  --retries <n>                   override retry count across config and projects
+  --timeout <ms>                  override test timeout across config and projects
+  -u, --update-snapshots [mode]   snapshot mode: changed (default with -u) | all | missing | none
+  --fully-parallel                run every file's tests in parallel (fullyParallel: true)
+  --shard <i/n>                   run shard i of n
+  -x, --max-failures <n>          stop after 1 (-x) or n failures
+  --reporter <name>               list (default) | line | dot
+  --list                          list tests without running
+  -q, --quiet                     suppress test console.log
+  -h, --help                      print help
+  --headed, --debug, --ui         warn and have no effect (Pyro is headless)
+```
 
-Unknown flags (`--trace`, `--repeat-each`, `--last-failed`, `--forbid-only`, `--output`, ...) print `pyro run: unknown option <flag>` and exit `2`.
+See [Snapshots](/playwright/snapshots#update-modes) for `-u` modes and [Sharding](#sharding) for `--shard`. Unknown flags (`--trace`, `--repeat-each`, `--last-failed`, `--forbid-only`, `--output`, ...) print `pyro run: unknown option <flag>` and exit `2`.
 
 ## Config fields
 
@@ -35,15 +40,19 @@ Unknown flags (`--trace`, `--repeat-each`, `--last-failed`, `--forbid-only`, `--
 | Field | Scope | Notes |
 | --- | --- | --- |
 | `use` | config, project | Project `use` merges over config `use` ([`use` options](#use-options)). |
-| `projects` | config | Supports `name`, `use`, `testDir`, `testMatch`, `testIgnore`, `dependencies`, `teardown`, `fullyParallel`, `grep`, `grepInvert`, `outputDir`, `timeout`, `retries`, `snapshotDir`, `snapshotPathTemplate`, `expect`, `metadata`. |
-| `testDir`, `testMatch`, `testIgnore` | config, project | Defaults: config dir and `**/*.@(spec\|test).?(c\|m)[jt]s?(x)`. Globs without `/` match basename; RegExps match absolute path. |
+| `projects` | config | Per-project overrides, dependencies, and teardowns (fields below). |
+| `testDir`, `testMatch`, `testIgnore` | config, project | Defaults: config dir and `**/*.@(spec\|test).?(c\|m)[jt]s?(x)`. |
 | `timeout`, `retries` | config, project | Defaults: `30000` ms and `0`. |
 | `expect.timeout` | config | Default `5000` ms for web-first assertions and `expect.poll`. |
-| `expect.toHaveScreenshot`, `toMatchSnapshot`, `toMatchAriaSnapshot` | config, project | Snapshot defaults (`threshold`, `maxDiffPixels`, `maxDiffPixelRatio`, `pathTemplate`, `children`). |
+| `expect.toHaveScreenshot`, `toMatchSnapshot`, `toMatchAriaSnapshot` | config, project | Snapshot defaults (`threshold`, `maxDiff*`, `pathTemplate`, `children`). |
 | `outputDir` | config, project | Default `test-results` (per-test subdir by title path). |
-| `snapshotDir`, `snapshotPathTemplate`, `updateSnapshots` | config, project | Snapshot location and default update mode (`missing` when `-u` omitted). |
-| `webServer`, `globalSetup`, `globalTeardown` | config | Single entry or array ([Workers, web servers, and global hooks](#workers-web-servers-and-global-hooks)). |
-| `workers`, `fullyParallel`, `shard`, `metadata` | config, project | `shard: { current, total }` (overridden by `--shard`); `metadata` feeds `testInfo.project.metadata`. |
+| `snapshotDir`, `snapshotPathTemplate`, `updateSnapshots` | config, project | Snapshot location and update mode (`missing` when `-u` omitted). |
+| `webServer`, `globalSetup`, `globalTeardown` | config | Single entry or array ([Workers, web servers, and hooks](#workers-web-servers-and-global-hooks)). |
+| `workers`, `fullyParallel`, `shard`, `metadata` | config, project | `shard: { current, total }`; `metadata` feeds `testInfo.project.metadata`. |
+
+- **Globs & RegExps**: Globs without `/` match the basename; RegExps match the absolute file path.
+- **Project fields**: `name`, `use`, `testDir`, `testMatch`, `testIgnore`, `dependencies`, `teardown`, `fullyParallel`, `grep`, `grepInvert`, `outputDir`, `timeout`, `retries`, `snapshotDir`, `snapshotPathTemplate`, `expect`, `metadata`.
+- **Snapshot defaults**: `toHaveScreenshot` / `toMatchSnapshot` / `toMatchAriaSnapshot` accept `threshold`, `maxDiffPixels`, `maxDiffPixelRatio`, `pathTemplate`, and `children`. (`--shard` overrides config `shard`.)
 
 **Accepted and ignored**: `reporter`, `globalTimeout`, `maxFailures` (use `--max-failures`), `forbidOnly`, `reportSlowTests`, `quiet`, `preserveOutput`, `captureGitInfo`, `tsconfig`, `repeatEach`, and `webServer.{gracefulShutdown,name,ignoreHTTPSErrors}`.
 
@@ -81,21 +90,29 @@ All options are accepted on `use` and `browser.newContext()` (applied from first
 | Option | Effect |
 | --- | --- |
 | `baseURL` | Base URL for `goto`, `waitForURL`, `toHaveURL`, routes, and `request`. |
-| `viewport`, `screen` | Default viewport `{ width: 1280, height: 720 }`; `null` uses browser size. |
+| `viewport`, `screen` | Default `{ width: 1280, height: 720 }`; `null` uses browser size. |
 | `deviceScaleFactor` | `devicePixelRatio` (screenshots render in device pixels). |
-| `isMobile`, `hasTouch` | `<meta name="viewport">` mobile layout, `maxTouchPoints`, coarse pointer media queries ([Mobile emulation](#mobile-emulation)). |
-| `storageState`, `extraHTTPHeaders`, `userAgent` | Cookies/`localStorage` ([Network](/playwright/network#storagestate-and-cookies)), request headers, and UA override. |
+| `isMobile` | `<meta name="viewport">` mobile layout ([Mobile emulation](#mobile-emulation)). |
+| `hasTouch` | Sets `maxTouchPoints` and coarse pointer media queries. |
+| `storageState` | Preloads cookies and `localStorage` ([Network](/playwright/network#storagestate-and-cookies)). |
+| `extraHTTPHeaders`, `userAgent` | Extra request headers and `User-Agent` override. |
 | `colorScheme`, `reducedMotion` | Media emulation (`@media`, `matchMedia`). |
-| `locale`, `timezoneId` | Document `navigator.language`/`Intl`/`Accept-Language` (not workers) and `Date`/`Intl`/`Temporal` (error on Intel macOS). |
-| `geolocation`, `permissions` | Geolocation mock & Permissions API (`geolocation` permission required). |
-| `proxy`, `httpCredentials` | HTTP proxy (`server`, `bypass`, `username`, `password`; no SOCKS/HTTPS; `request` bypasses it) and Basic auth (`origin`, `send: 'always'`). |
-| `offline`, `javaScriptEnabled`, `ignoreHTTPSErrors` | Network offline mode, script disabling (`evaluate` still runs), TLS bypass. |
-| `bypassCSP`, `serviceWorkers`, `acceptDownloads` | Lifts CSP `nonce` hiding, `'block'` blocks SW registration, `false` skips saving downloads. |
-| `recordHar`, `recordVideo`, `screenshot`, `video` | HAR/WebM recording and runner failure captures. |
+| `locale` | Document `navigator.language`, `Intl`, and `Accept-Language` (not workers). |
+| `timezoneId` | Overrides `Date`, `Intl`, and `Temporal` (errors on Intel macOS). |
+| `geolocation`, `permissions` | Geolocation mock and Permissions API (`geolocation` permission required). |
+| `proxy` | HTTP proxy (`server`, `bypass`, `username`, `password`; no SOCKS/HTTPS). |
+| `httpCredentials` | Basic auth (`origin`, `send: 'always'`). |
+| `offline`, `ignoreHTTPSErrors` | Network offline mode and TLS certificate bypass. |
+| `javaScriptEnabled` | Disables page scripts (`evaluate` still runs). |
+| `bypassCSP`, `serviceWorkers` | Lifts CSP `nonce` hiding; `'block'` blocks SW registration. |
+| `acceptDownloads` | `false` skips saving downloads. |
+| `recordHar`, `recordVideo` | HAR and WebM recording. |
+| `screenshot`, `video` | Runner failure screenshot and video capture. |
 | `actionTimeout`, `navigationTimeout` | Default timeouts (unbounded defaults cap at 30 s in Pyro). |
-| `testIdAttribute`, `contextOptions`, `pyro` | `getByTestId` attr (default `data-testid`), base context options, and [browser connection](#use-pyro). |
+| `testIdAttribute`, `contextOptions` | `getByTestId` attr (default `data-testid`) and base context options. |
+| `pyro` | Browser connection, binary, args, and boot pools ([`use.pyro`](#use-pyro)). |
 
-Accepted no-ops: `forcedColors`, `strictSelectors`, `channel`, `headless`, `launchOptions`, `connectOptions`, `trace`. `browserName` only sets the `browserName` fixture.
+`request` bypasses context `proxy`. Accepted no-ops: `forcedColors`, `strictSelectors`, `channel`, `headless`, `launchOptions`, `connectOptions`, `trace`. `browserName` only sets the `browserName` fixture.
 
 ### Mobile emulation
 
@@ -133,9 +150,11 @@ use: { video: 'retain-on-failure' }
 | `PYRO_CONFIG` | Config path (`PLAYWRIGHT_CONFIG` fallback). |
 | `PYRO_PROJECT` | Project name for plain `bun test`. |
 | `PYRO_UPDATE_SNAPSHOTS` | Snapshot mode (`all`, `changed`, `missing`, `none`; `1`/`true` = `changed`). |
-| `PYRO_RETRIES`, `PYRO_TIMEOUT` | Override retries / test timeout. |
+| `PYRO_RETRIES`, `PYRO_TIMEOUT` | Override retries or test timeout. |
 | `PYRO_CONCURRENT` | `1` runs `mode: 'parallel'` tests concurrently inside a worker. |
-| `PYRO_WS`, `PYRO_BIN`, `PYRO_FFMPEG` | Shared `pyro serve` URL, browser binary path, and `ffmpeg` executable path. |
+| `PYRO_WS` | Shared `pyro serve` WebSocket URL. |
+| `PYRO_BIN` | Pyro browser binary path. |
+| `PYRO_FFMPEG` | `ffmpeg` executable path for video recording. |
 
 See [Environment variables](/reference/env) for browser-level variables.
 

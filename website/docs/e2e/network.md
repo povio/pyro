@@ -24,12 +24,14 @@ await page.run([
 | `.count(n)` | Requires exactly `n` matching finished requests (result becomes `{ count: n }`) |
 | `.body(str \| re)` | Raw request body contains `str` (case-sensitive) or matches `re` |
 | `.bodyKeys(keys)` | Request body is a JSON object with these exact top-level keys (skipped if >1 MiB) |
-| `.headers(map)` | Request headers match string substring (case-sensitive) or `RegExp` (header names case-insensitive) |
-| `.state('started' \| 'finished')` | `'started'` counts in-flight requests too; default `'finished'` waits for response/error |
-| `.scope('batch' \| 'context')` | `'context'` includes prior runs on this page; default `'batch'` is current run only |
+| `.headers(map)` | Matches header value by string or `RegExp` (header names case-insensitive) |
+| `.state('started' \| 'finished')` | `'started'` includes in-flight requests; `'finished'` (default) waits |
+| `.scope('batch' \| 'context')` | `'context'` includes prior runs; `'batch'` (default) is current run only |
 | `.timeout(ms)` | Step timeout override |
-| `.responseBody(as?)` | Stores response body in step result and `values[as]` (text for text/JSON/JS/XML, else base64 + `responseBodyBase64: true`; max 4 MiB kept per body, 32 MiB per page; enabled from the first run using `.responseBody()`). Newer than 0.0.39 |
-| `.as(name)` | Stores matched request object in `values[name]`. Newer than 0.0.39 |
+| `.responseBody(as?)` | Saves response body in step result and `values[as]` (newer than 0.0.39) |
+| `.as(name)` | Stores matched request object in `values[name]` (newer than 0.0.39) |
+
+`.responseBody(as?)` decodes text/JSON/JS/XML as text (otherwise base64 with `responseBodyBase64: true`), caps storage at 4 MiB per body and 32 MiB per page, and takes effect from the first run that uses it.
 
 Common failure reasons: `no matching request yet`, `the matching request is still in flight`, `last match was {...}`, `N matching requests (M finished), want n`, `N matching requests started, want n`, `matching request status differs: {...}`, `context request history was truncated; an exact assertion is unavailable`, `the matching response's body was not kept`.
 
@@ -45,16 +47,16 @@ Common failure reasons: `no matching request yet`, `the matching request is stil
 | --- | --- | --- |
 | `method` | any | Restricts to HTTP method (case-insensitive) |
 | `status` | `200` | Response status |
-| `json` / `body` | — | JSON body (`application/json`) or text body (`text/plain; charset=utf-8`); mutually exclusive |
+| `json` / `body` | — | JSON (`application/json`) or text (`text/plain; charset=utf-8`); exclusive |
 | `contentType` / `headers` | — | Override `Content-Type` or add string response headers |
 | `delay` | `0` | Delay in ms before responding (or auto-releasing a `hold`) |
 | `abort` | — | Fail with CDP `Network.ErrorReason` (e.g. `'Failed'`, `'ConnectionRefused'`) |
 | `times` | unlimited | Auto-remove rule after `n` matches (must be ≥1) |
 | `passthrough` | `false` | Let matching requests reach network unchanged (exception to broader mock) |
-| `patch` | — | Send to real backend and rewrite response: `{ status?, headers?, json?, body? }` (`patch.json` applies RFC 7396 merge patch to JSON objects) |
+| `patch` | — | Forward to backend and rewrite `{ status?, headers?, json?, body? }` |
 | `hold` | — | Park matching requests/responses under `name` until `release(name)` |
 
-Contradictory options (`body` + `json`, `abort` with response fields, `times: 0`, `patch` with `passthrough: false`, `passthrough`/`patch` with response fields, `hold: ''`) fail immediately at run start.
+`patch.json` applies an RFC 7396 merge patch to JSON response objects. Contradictory options (`body` + `json`, `abort` with response fields, `times: 0`, `patch` with `passthrough: false`, `passthrough`/`patch` with response fields, `hold: ''`) fail immediately at run start.
 
 ### Holding a request
 

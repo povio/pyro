@@ -6,11 +6,11 @@ For agents driving a browser via MCP/tool calls (`pyro mcp`, `@povio/pyro/agent`
 
 ## Pointing your agent at `LLM.md`
 
-| Tool | Setup |
-| --- | --- |
-| **Claude Code** | In `e2e/CLAUDE.md`: `Read and follow @../node_modules/@povio/pyro/LLM.md before writing or changing a test.` |
-| **Cursor** | In `.cursor/rules/pyro.mdc` (`globs: e2e/**/*.test.ts`): `Before writing or changing a test, read node_modules/@povio/pyro/LLM.md and follow it.` |
-| **Codex / others** | Add the same instruction to `AGENTS.md` (or paste `LLM.md` directly if the agent lacks file access) |
+| Tool | File | Instruction |
+| --- | --- | --- |
+| **Claude Code** | `e2e/CLAUDE.md` | `Read and follow @../node_modules/@povio/pyro/LLM.md before writing or changing a test.` |
+| **Cursor** | `.cursor/rules/pyro.mdc` (`globs: e2e/**/*.test.ts`) | `Before writing or changing a test, read node_modules/@povio/pyro/LLM.md and follow it.` |
+| **Codex / others** | `AGENTS.md` | Same instruction (or paste `LLM.md` if the agent lacks file access) |
 
 ## Short rules snippet
 

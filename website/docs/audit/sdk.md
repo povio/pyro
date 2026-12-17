@@ -66,16 +66,17 @@ const explored = await probeInteractives(page, '/', 'http://127.0.0.1:3000', {
 
 | Export | Purpose |
 | --- | --- |
-| `runAudit(opts)` | Full-app crawler + all checks + report artifact generation (`report.html`, `report.md`, `report.json`, PNG contact sheets). |
-| `AUDIT_INIT_SCRIPT` | Init script installed via `Profile.initScripts` or `page.addInitScript()` for runtime errors, listener tracking, layout, and diagnostics. |
-| `auditLayout(page, route, opts)` | Multi-viewport table/text/dialog/overflow check + optional screenshots. |
+| `runAudit(opts)` | Full-app crawl, all checks, and report artifacts (HTML, MD, JSON, PNGs). |
+| `AUDIT_INIT_SCRIPT` | Init script (`initScripts` / `addInitScript`) for runtime errors and layout diagnostics. |
+| `auditLayout(page, route, opts)` | Multi-viewport table/text/dialog/overflow check and optional screenshots. |
 | `captureContactSheet(sheetPage, shots, height)` | Stitches base64 PNG viewport shots side-by-side into one PNG `Buffer`. |
-| `auditA11y(page, route, opts)` | Combined AX-tree structural checks, reading-order transcript, `axe-core`, and keyboard tab-walk. |
+| `auditA11y(page, route, opts)` | Combined AX-tree checks, reading-order transcript, `axe-core`, and keyboard tab-walk. |
 | `auditAxTree` / `auditAxe` / `auditKeyboard` | Individual accessibility audit passes. |
 | `formatScreenReaderTranscript(axNodes)` | Renders `Accessibility.getFullAXTree` nodes into a reading-order transcript. |
 | `auditLighthouseLite(page, route, requests, opts)` | SEO, Best Practices, image, DOM/request budgets, and coverage diagnostics. |
-| `startCoverage(page)` / `collectCoverage(page, active)` | Native JSC precise JS coverage + CSS rule usage tracking helpers. |
-| `probeInteractives(page, route, baseOrigin, opts)` | Discovers and clicks ARIA & non-ARIA clickables safely, cross-checks affordances, and audits revealed overlays. |
+| `startCoverage` / `collectCoverage` | Native JSC precise JS coverage and CSS rule usage tracking helpers. |
+| `probeInteractives(page, route, baseOrigin, opts)` | Probes clickables safely, cross-checks affordances, and audits revealed overlays. |
 | `discoverTanStackRoutes(routeTreePath)` | Parses TanStack Router `routeTree.gen.ts` `FileRoutesByTo` routes. |
 | `normalizeRoutePattern(routeOrPath)` | Collapses numeric IDs, UUIDs, and hashes to `:id` while preserving query keys. |
-| `deduplicateFindings` / `formatHtmlReport` / `formatMarkdownReport` / `formatTerminalReport` / `writeAuditArtifacts` | Report deduplication, formatting, and artifact writing helpers. |
+| `deduplicateFindings` / `writeAuditArtifacts` | Deduplicate findings and write HTML/MD/JSON/PNG artifacts. |
+| `formatHtmlReport` / `formatMarkdownReport` / `formatTerminalReport` | Render an `AuditReport` as HTML, Markdown, or terminal text. |

@@ -36,13 +36,16 @@ test.concurrent('adds a todo', async () => {
 
 | Playwright | Native (`@povio/pyro`) |
 | --- | --- |
-| `getByRole(role, { name, exact, ...states })` | `role(role, name, opts)` or `button`, `link`, `heading`, `dialog`, `textbox`, `checkbox`, `combobox`, `option`, `row`, `cell`, `tab`, `menuitem` |
+| `getByRole(role, { name, exact, ...states })` | `role(role, name, opts)` or `button`, `link`, `heading`, `dialog`, `textbox`, `tab` |
+| `getByRole('checkbox' \| 'combobox' \| ...)` | `checkbox`, `combobox`, `option`, `row`, `cell`, `menuitem` |
 | `getByLabel` / `getByPlaceholder` / `getByText` / `getByTestId` / `locator` | `label` / `placeholder` / `text` / `testId` / `css` |
 | `loc.getByRole(...)` / `loc.filter({ hasText, hasNotText, has, hasNot, visible })` | `loc.role(...)` / `.hasText`, `.hasNotText`, `.has`, `.hasNot`, `.visible()` |
 | `.first()`, `.last()`, `.nth(i)`, `.and()`, `.or()` | Same (filters after pick apply to the picked element) |
 | `frameLocator('#ed').getByRole(...)` | `css('#ed').frame().role(...)` |
 | XPath | `new Locator({ xpath })` ([Locators](/e2e/locators#raw-locator-specs-priority)) |
-| `click`, `dblclick`, `hover`, `fill`, `pressSequentially`, `press`, `check`, `uncheck`, `focus`, `blur`, `setInputFiles`, `dragTo` | `.click`, `.dblclick`, `.hover`, `.fill`, `.type`, `.press`, `.check`, `.uncheck`, `.focus`, `.blur`, `.upload`, `.drag` |
+| `click`, `dblclick`, `hover`, `focus`, `blur` | `.click`, `.dblclick`, `.hover`, `.focus`, `.blur` |
+| `fill`, `pressSequentially`, `press`, `check`, `uncheck` | `.fill`, `.type`, `.press`, `.check`, `.uncheck` |
+| `setInputFiles`, `dragTo` | `.upload`, `.drag` |
 | `page.keyboard.press` / `type`, `page.mouse.*` | `keyboard.press` / `type`, `mouse(action, opts)` / `loc.wheel(dx, dy)` |
 
 ### Assertions
@@ -51,7 +54,8 @@ test.concurrent('adds a todo', async () => {
 | --- | --- |
 | `toBeVisible()` / `toBeHidden()` / `toHaveCount(n)` | `check(loc).visible()` / `.hidden()` / `.count(n)` |
 | `toHaveText(t)` / `toContainText(t)` / `toHaveValue(v)` / `toHaveAttribute(k, v?)` | `.text(t)` / `.containsText(t)` / `.value(v)` / `.attribute(k, v?)` |
-| `toBeChecked()` / `toHaveCSS(p, v)` / `toBeFocused()` / `toHaveAccessibleName(n)` / `toBeEnabled()` / `toBeDisabled()` | `.checked()` / `.css(p, v)` / `.focused()` / `.name(n)` / `.enabled()` / `.disabled()` |
+| `toBeChecked()` / `toHaveCSS(p, v)` / `toBeFocused()` | `.checked()` / `.css(p, v)` / `.focused()` |
+| `toHaveAccessibleName(n)` / `toBeEnabled()` / `toBeDisabled()` | `.name(n)` / `.enabled()` / `.disabled()` |
 | `.not.<matcher>` / `expect.poll(() => loc.count()).toBe(1)` | `check(loc).not.<check>` / `check(loc).count(1)` |
 | `expect(page).toHaveURL(u)` / `toHaveScreenshot(n)` | `waitForUrl(u)` / `matchScreenshot(n)` |
 
@@ -64,7 +68,8 @@ test.concurrent('adds a todo', async () => {
 | `waitForResponse` + `click` | `loc.click()`, then `check.request(method, path).status(200)` |
 | `page.route` (`fulfill`, `abort`, `continue`, `fetch`+`fulfill`), `unroute` | `mock(url, { json \| abort \| passthrough \| patch })`, `unmock(url)` |
 | `evaluate(fn)` / `addInitScript` | `evaluate('expr', 'as')` (string) / profile or `page({ initScripts })` |
-| `setViewportSize` / `emulateMedia` / `waitForEvent('popup' \| 'download')` | `viewport(w, h)` / `media(...)` / `popup('name')` + `switchTo('name')` / `download({ as, saveTo })` |
+| `setViewportSize` / `emulateMedia` | `viewport(w, h)` / `media(...)` |
+| `waitForEvent('popup' \| 'download')` | `popup('name')` + `switchTo('name')` / `download({ as, saveTo })` |
 | `page.clock.runFor(ms)` | Wire step `{ advanceTime: { ms } }` ([Steps](/e2e/steps#wire-only-steps)) |
 | `textContent()`, `inputValue()`, `count()`, `isVisible()`, `boundingBox()` | `loc.read(as, 'text' \| 'value' \| 'count' \| 'visible' \| 'box')` |
 

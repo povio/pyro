@@ -33,13 +33,13 @@ Review `git diff` and search the whole repo (`grep -rn "@playwright/test\|from '
 
 | Item | Behaviour in Pyro |
 | --- | --- |
-| Browser projects | All projects run on Pyro. Remove `firefox`/`webkit` projects or filter with `--project` to avoid duplicate runs. |
-| `devices` | Playwright 1.59.1 descriptors work (`viewport`, `userAgent`, `deviceScaleFactor`, `isMobile`, `hasTouch`); setting `userAgent` disables [booted pages](/playwright/boot-pools). |
+| Browser projects | All projects run on Pyro; drop `firefox`/`webkit` or pass `--project`. |
+| `devices` | Playwright 1.59.1 descriptors work; `userAgent` disables [booted pages](/playwright/boot-pools). |
 | `dependencies` / `teardown` / `globalSetup` | Supported; `globalSetup` receives resolved `FullConfig`. |
-| `reporter` / `use.trace` | `reporter` is ignored (use `--reporter list\|line\|dot`); `use.trace` is a no-op. |
+| `reporter` / `use.trace` | `reporter` is ignored (`--reporter list\|line\|dot`); `use.trace` is a no-op. |
 | `use.screenshot` / `use.video` | Supported; video requires `ffmpeg` ([Video](/playwright/runner#video)). |
 
-See [Config and the test runner](/playwright/runner) for all honoured fields.
+`devices` applies `viewport`, `userAgent`, `deviceScaleFactor`, `isMobile`, and `hasTouch`. See [Config and the test runner](/playwright/runner) for all honoured fields.
 
 ## 4. Run, scripts, and cleanup
 
@@ -104,7 +104,7 @@ See [Run the same suite on Chromium and Pyro](/recipes/playwright-side-by-side) 
 | --- | --- | --- |
 | `page.click is not a function` (`fill`, `textContent`, `isVisible`, ...) | Selector-first page methods are not implemented. | Use locators: `page.locator(selector).click()`. |
 | Every `toHaveScreenshot` fails | Baselines came from Chromium. | Re-baseline with `bunx pyro run -u all`. |
-| `unknown field 'animations'` (`mask`, `caret`, `scale`) | Unsupported `toHaveScreenshot` options. | Remove them; only `threshold`, `maxDiffPixels`, `maxDiffPixelRatio`, `clip`, `fullPage`, `omitBackground`, `timeout` are accepted. |
+| `unknown field 'animations'` (`mask`, `caret`, `scale`) | Unsupported `toHaveScreenshot` options. | Keep only `threshold`, `maxDiff*`, `clip`, `fullPage`, `omitBackground`, `timeout`. |
 | Spinner / `"Saving..."` assertion times out | Actions settle before returning; transient state already passed. | Assert the final state or `waitForResponse` ([Settling](/playwright/differences#actions-settle-before-they-return)). |
 | `confirm()` acts as Cancel | Unlistened dialogs are auto-dismissed. | Register `page.on('dialog', ...)` before the action. |
 | `toHaveRole('button')` fails on `<button>` | `toHaveRole` checks explicit `role` attribute only. | Use `getByRole('button')` or drop the assertion. |

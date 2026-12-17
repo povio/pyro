@@ -20,21 +20,60 @@ pyro close
 
 ## Commands
 
-| Group | Commands |
-| --- | --- |
-| **Navigation** | `open <url>` (alias `goto`), `back`, `forward`, `reload`, `close [--all]`, `sessions` |
-| **Observation** | `snapshot [-i] [-c] [-d N] [-s CSS] [--max-chars N]`, `diff snapshot [-i] [-c]` |
-| **Interaction** | `click`, `dblclick`, `fill`, `type`, `press`, `hover`, `select`, `check`, `uncheck`, `focus`, `blur`, `drag <src> <dst>`, `scroll <dir> [px]`, `scrollintoview <target>`, `upload <target> <files...>`, `dialog <accept\|dismiss> [text]` |
-| **Semantic find** | `find role\|text\|label\|placeholder\|testid\|first\|last\|nth <query> [action] [val]` (`--name`, `--exact`) |
-| **Getters & checks** | `get text\|html\|value\|attr\|title\|url\|count\|box <target>`, `is visible\|enabled\|checked <target>` |
-| **Waiting** | `wait <@ref\|css\|ms>` (`--text`, `--url`, `--load`, `--fn`, `--timeout`) |
-| **Capture** | `screenshot [path] [--full] [--clip x,y,w,h] [--element T] [--scale css\|device] [--annotate]`, `pdf [path]` |
-| **Evaluation** | `eval <js>` (runs in the active session; standalone one-shot JS is `pyro run-js`) |
-| **Tabs & frames** | `tab [list\|new [url]\|close [n]\|<n>]`, `frame <css\|main>` |
-| **Viewport & emulation** | `resize <w> <h> [--dpr N]`, `set viewport\|media\|ua\|headers\|offline ...` |
-| **Debugging & mocks** | `console [--clear]`, `errors [--clear]`, `network [requests \| route <url> --abort\|--status\|--body\|--json \| unroute]` |
-| **State & profiles** | `cookies [get\|set\|clear]`, `storage <local\|session> [get\|set\|clear]`, `state save\|load <file>`, `profile list\|load\|save\|delete [name]` |
-| **Batch** | `batch [--no-bail]` (pipe newline commands or JSON array on stdin in one round-trip) |
+```sh
+pyro [global-options] <command>
+
+# Navigation
+  open <url>                    navigate to URL (alias: goto)
+  back / forward / reload       history navigation and reload
+  close [--all] / sessions      stop current or all daemons; list active sessions
+
+# Observation
+  snapshot [flags]              AX tree with @eN refs (-i, -c, -d N, -s CSS, --max-chars N)
+  diff snapshot [-i] [-c]       diff current tree against previous snapshot
+
+# Interaction
+  click / dblclick <target>     click or double-click @ref or CSS selector
+  fill / type <target> <text>   set input value or type keystrokes
+  press <key> / hover <target>  press key chord or hover element
+  select <target> <value>       select dropdown option
+  check / uncheck <target>      toggle checkbox or radio input
+  focus / blur <target>         focus or blur element
+  drag <src> <dst>              drag source to destination
+  scroll <dir> [px]             scroll direction by optional pixels
+  scrollintoview <target>       scroll element into view
+  upload <target> <files...>    attach files to file input
+  dialog <accept|dismiss> [txt] respond to JS alert/confirm/prompt
+
+# Semantic find & getters
+  find <kind> <query> [act]     kind: role|text|label|placeholder|testid|first|last|nth (--name, --exact)
+  get <prop> <target>           prop: text|html|value|attr|title|url|count|box
+  is <state> <target>           state: visible|enabled|checked
+
+# Waiting & evaluation
+  wait <@ref|css|ms>            wait for element, time, or --text/--url/--load/--fn/--timeout
+  eval <js>                     evaluate JS in active session (one-shot: pyro run-js)
+
+# Capture
+  screenshot [path] [flags]     PNG capture (--full, --clip x,y,w,h, --element T, --scale css|device, --annotate)
+  pdf [path]                    render current page to PDF
+
+# Tabs, frames & emulation
+  tab [list|new|close|<n>]      manage tabs (new accepts optional URL)
+  frame <css|main>              switch to iframe or main frame
+  resize <w> <h> [--dpr N]      set CSS viewport and device pixel ratio
+  set <setting> ...             configure viewport|media|ua|headers|offline
+
+# Debugging, mocks, state & batch
+  console / errors [--clear]    print or clear console messages and page errors
+  network requests              list captured network requests
+  network route <url> [opts]    mock/abort requests (--abort, --status, --body, --json; unroute to clear)
+  cookies [get|set|clear]       inspect or modify cookies
+  storage <local|session>       get, set, or clear Web Storage
+  state save|load <file>        save or restore storageState JSON
+  profile list|load|save|delete manage ~/.pyro/profiles
+  batch [--no-bail]             pipe newline commands or JSON array on stdin
+```
 
 ## Batching multiple steps in one shell call
 

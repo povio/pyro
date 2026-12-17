@@ -10,9 +10,11 @@ bunx pyro version && bunx pyro serve --port 9222   # verify binary, fork support
 
 | Error | Cause | Fix |
 | --- | --- | --- |
-| `Pyro has no bundled browser for <platform>-<arch>` | Unsupported OS/arch for local binary | Run `pyro serve` on a supported host and connect via `Pyro.connect(ws)` / `PYRO_WS`, or set `PYRO_BIN` ([Platforms](/guide/platforms)). |
+| `Pyro has no bundled browser for <platform>-<arch>` | Unsupported OS/arch for local binary | Connect via `Pyro.connect(ws)` / `PYRO_WS` to a supported host, or set `PYRO_BIN` ([Platforms](/guide/platforms)). |
 | `Missing bundled browser: …/native/<platform>-<arch>/pyro` | `node_modules` pruned or `native/` missing | Reinstall `@povio/pyro` or set `PYRO_BIN`. |
-| `pyro serve did not start: …` / `GLIBC_2.39 not found` / `libfontconfig.so.1` | Binary failed to launch or old Linux libs | Run `bunx pyro version`. On Linux use glibc 2.39+ (`ubuntu:24.04`, `debian:trixie`); install `libfontconfig1` if `<= 0.0.50-rc.17`. |
+| `pyro serve did not start: …` | Binary failed to launch | Run `bunx pyro version` and inspect stderr output. |
+| `GLIBC_2.39 not found` | Linux glibc older than 2.39 | Run on `ubuntu:24.04` or `debian:trixie` (glibc 2.39+). |
+| `libfontconfig.so.1` not found | Missing fontconfig (`<= 0.0.50-rc.17`) | Install `libfontconfig1` or upgrade `@povio/pyro`. |
 | `pyro run: needs Bun` / `pyro e2e: needs Bun` | Bun missing from `PATH` | Install Bun (CI: `oven-sh/setup-bun`). SDK itself works on Node 22+. |
 | `Address already in use (os error 48)` (`98` Linux) | Port `9222` occupied (often by Chrome) | Pass `--port <other>` (`Pyro.launch()` picks a free port automatically). |
 
@@ -20,11 +22,13 @@ bunx pyro version && bunx pyro serve --port 9222   # verify binary, fork support
 
 | Symptom / Error | Cause | Fix |
 | --- | --- | --- |
-| `pyro serve: --fork needs the patched JavaScriptCore` | Binary lacks fork patch (e.g., Intel Mac) | Check `bunx pyro version` (`fork: true`). Drop `--fork` and use [profiles](/guide/profiles) + multiple `connections` (`pyro e2e` falls back automatically). |
+| `pyro serve: --fork needs the patched JavaScriptCore` | Binary lacks fork patch (e.g., Intel Mac) | Drop `--fork`; use [profiles](/guide/profiles) + `connections` (`pyro e2e` falls back automatically). |
 | `no profile <name>: adopting a profile needs pyro serve --fork` | `adopt` / unknown `as` used on thread-mode server | Declare the profile on each client with `pyro.profile()`, or run `serve --fork`. |
 | Profile definition refused | Conflicting definition for a shared profile name | Give per-worker profiles unique names (e.g., `feature-${process.pid}`). |
-| Slow JS on macOS | Binary stripped/re-signed, lost JIT entitlement | Check `codesign -d --entitlements - node_modules/@povio/pyro/native/darwin-arm64/pyro` (or `darwin-x64`) for `com.apple.security.cs.allow-jit` ([restore steps](/guide/platforms#the-jit-entitlement-on-macos)). |
-| Slow tests overall | Fresh boots, 1 s settle timeouts, or dev server | Check `pyro.stats.fresh` (raise `pool`/`connections`), inspect `idle({ timeout: 2000 })` `pending` & use `{ settle: false }` ([Settling](/guide/settling)), or serve a build with `--static` ([Serving a build](/e2e/static)). |
+| Slow JS on macOS | Stripped/re-signed binary lost JIT | Check `com.apple.security.cs.allow-jit` on `native/darwin-*/pyro` ([restore steps](/guide/platforms#the-jit-entitlement-on-macos)). |
+| Slow tests (fresh boots) | Pool or connections exhausted | Check `pyro.stats.fresh`; raise `pool` or `connections`. |
+| Slow tests (1 s settle waits) | Polling timers or active streams | Inspect `idle({ timeout: 2000 })` `pending`; use `{ settle: false }` ([Settling](/guide/settling)). |
+| Slow tests (dev server) | Unbundled dev rebuilds | Serve a production build with `--static` ([Serving a build](/e2e/static)). |
 
 ## `RunError`: a step failed
 
@@ -48,8 +52,9 @@ step 0 (Click {"name":"Save","role":"button"}): timed out after 5000 ms: Click {
 
 | Issue | Fix |
 | --- | --- |
-| `ReferenceError: X is not defined` / `… is not supported by pyro` | Missing Web API (no WebGL/WebGPU/WebRTC/`SharedWorker`, [Web platform support](/reference/web-platform)) or unimplemented CDP ([CDP coverage](/reference/cdp)). Feature-detect, stub via `initScripts`/`addInitScript`, or file an issue. |
-| Screenshots fail vs Chromium / CI | Regenerate Pyro baselines (`PYRO_UPDATE_SNAPSHOTS=1`, `bun test -u`, `pyro run -u`, [Rendering](/guide/rendering)). Match CI OS/fonts or load web fonts. |
+| `ReferenceError: X is not defined` | Missing Web API ([Web platform support](/reference/web-platform)); feature-detect or stub via `initScripts`/`addInitScript`. |
+| `… is not supported by pyro` | Unimplemented CDP method ([CDP coverage](/reference/cdp)); adjust call or file an issue. |
+| Screenshots fail vs Chromium / CI | Update baselines (`-u` or `PYRO_UPDATE_SNAPSHOTS=1`) and match CI OS/fonts ([Rendering](/guide/rendering)). |
 | `pyro was built without the render feature` | Source build lacks `render` feature; use the bundled binary or rebuild with `render`. |
 | Missing text in Linux renders | Install a font package (e.g., `fonts-dejavu-core`) in `/usr/share/fonts` or fontconfig paths. |
 | PDF ignores `@media print` | Emulate `print` media before printing ([Rendering: PDF](/guide/rendering#pdf)). |

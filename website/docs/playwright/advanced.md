@@ -68,13 +68,11 @@ await cdp.detach();
 
 ## Downloads, popups, dialogs, file choosers, and workers
 
-| Feature | API & Behaviour |
-| --- | --- |
-| **Downloads** | `page.waitForEvent('download')` → `page`, `url`, `suggestedFilename`, `path`, `saveAs` (creates dirs), `failure`, `createReadStream`, `delete` (`cancel()` is a no-op). Temp dir cleaned on browser close. `acceptDownloads: false` still fires the event but fails file access. |
-| **Popups** | `page.waitForEvent('popup')` / `context.on('page')` fire on document commit with inherited context options, routes, init scripts, and exposed functions. `page.opener()` always returns `null`. Attachment responses become opener downloads; failed navs show `chrome-error://chromewebdata/`. |
-| **Dialogs** | `page.on('dialog', d => d.accept(text?))` (`type`, `message`, `defaultValue`, `page`, `dismiss`). Unlistened dialogs are auto-dismissed (`confirm()` → `false`, `prompt()` → `null`; [differences](/playwright/differences#dialogs)). |
-| **File choosers** | `page.waitForEvent('filechooser')` → `page`, `element`, `isMultiple`, `setFiles` (or use `locator.setInputFiles()`). |
-| **Workers** | `page.on('worker')`, `page.workers()` → `url`, `evaluate`, `evaluateHandle`, `isClosed`, `close`, `waitForEvent` (dedicated workers only). |
+- **Downloads:** `page.waitForEvent('download')` exposes `page`, `url`, `suggestedFilename`, `path`, `saveAs` (creates dirs), `failure`, `createReadStream`, and `delete` (`cancel()` is a no-op). The temp dir is cleaned on browser close; `acceptDownloads: false` still fires the event but fails file access.
+- **Popups:** `page.waitForEvent('popup')` and `context.on('page')` fire on document commit with inherited context options, routes, init scripts, and exposed functions. `page.opener()` always returns `null`; attachment responses become opener downloads, and failed navs show `chrome-error://chromewebdata/`.
+- **Dialogs:** `page.on('dialog', d => d.accept(text?))` provides `type`, `message`, `defaultValue`, `page`, and `dismiss`. Unlistened dialogs auto-dismiss (`confirm()` → `false`, `prompt()` → `null`; [differences](/playwright/differences#dialogs)).
+- **File choosers:** `page.waitForEvent('filechooser')` provides `page`, `element`, `isMultiple`, and `setFiles` (or use `locator.setInputFiles()`).
+- **Workers:** `page.on('worker')` and `page.workers()` expose `url`, `evaluate`, `evaluateHandle`, `isClosed`, `close`, and `waitForEvent` (dedicated workers only).
 
 ## Element/JS handles and input devices
 
