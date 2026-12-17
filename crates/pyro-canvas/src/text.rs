@@ -8,6 +8,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use kurbo::Rect;
 use parley::fontique::{FontStyle, FontWeight};
@@ -136,16 +137,120 @@ thread_local! {
     static GLYPH_INK_CACHE: RefCell<HashMap<(u64, u32, u32), Option<Rect>>> = RefCell::new(HashMap::new());
     /// Cached unscaled `BASE` table baselines: `(blob_id, index) -> Option<(u16, Option<i16>, Option<i16>)>`.
     static BASE_CACHE: RefCell<HashMap<(u64, u32), Option<(u16, Option<i16>, Option<i16>)>>> = RefCell::new(HashMap::new());
-    /// Thread-local cache of recent shaped `TextLayout`s to avoid re-running Parley on repeated
-    /// `measureText`/`fillText` pairs and steady-state text draws.
-    static LAYOUT_CACHE: RefCell<Vec<LayoutCacheEntry>> = const { RefCell::new(Vec::new()) };
+    /// Thread-local hash-indexed LRU cache of recent shaped `Arc<TextLayout>`s to avoid
+    /// re-running Parley on repeated `measureText`/`fillText` pairs and steady-state text draws.
+    static LAYOUT_CACHE: RefCell<LayoutCache> = RefCell::new(LayoutCache::new());
+    /// Thread-local cache of verified ASCII glyph/advance/ink tables per font style,
+    /// bypassing Parley + BiDi + HarfBuzz for simple ASCII / numeric strings.
+    static ASCII_FONT_CACHE: RefCell<Vec<AsciiFontEntry>> = const { RefCell::new(Vec::new()) };
 }
 
-const LAYOUT_CACHE_CAP: usize = 64;
+const LAYOUT_CACHE_CAP: usize = 512;
 const LAYOUT_CACHE_MAX_BYTES: usize = 512;
+const ASCII_FONT_CACHE_CAP: usize = 16;
+
+#[derive(Clone, Copy)]
+struct AsciiGlyphInfo {
+    id: u32,
+    advance_per_em: f32,
+    ink_per_em: Option<Rect>,
+}
+
+struct AsciiFontEntry {
+    face_key: u64,
+    family: String,
+    lang: Option<String>,
+    weight_bits: u32,
+    stretch_bits: u32,
+    italic: bool,
+    kerning: bool,
+    font: FontData,
+    skew: Option<f32>,
+    ascent_per_em: f64,
+    descent_per_em: f64,
+    hanging_per_em: Option<f64>,
+    ideographic_per_em: Option<f64>,
+    digits_fast: bool,
+    letters_fast: bool,
+    glyphs: [Option<AsciiGlyphInfo>; 95],
+}
+
+impl AsciiFontEntry {
+    fn matches(&self, style: &TextStyle<'_>, face_key: u64) -> bool {
+        self.face_key == face_key
+            && self.italic == style.italic
+            && self.kerning == style.kerning
+            && self.weight_bits == style.weight.to_bits()
+            && self.stretch_bits == style.stretch.to_bits()
+            && self.family == style.family
+            && self.lang.as_deref() == style.lang
+    }
+}
+
+fn is_fast_digit_byte(b: u8) -> bool {
+    matches!(b, b'0'..=b'9' | b'.' | b',' | b'-' | b'+' | b'%' | b':' | b'/' | b' ')
+}
+
+struct LayoutCache {
+    entries: Vec<LayoutCacheEntry>,
+    by_hash: HashMap<u64, usize>,
+    clock: u64,
+}
+
+impl LayoutCache {
+    fn new() -> Self {
+        Self { entries: Vec::new(), by_hash: HashMap::new(), clock: 0 }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.by_hash.clear();
+        self.clock = 0;
+    }
+
+    fn get(&mut self, hash: u64, text: &str, style: &TextStyle<'_>, face_key: u64, clusters: bool) -> Option<Arc<TextLayout>> {
+        let &idx = self.by_hash.get(&hash)?;
+        let entry = &mut self.entries[idx];
+        if entry.hash == hash && entry.matches(text, style, face_key, clusters) {
+            self.clock += 1;
+            entry.last_used = self.clock;
+            return Some(entry.layout.clone());
+        }
+        None
+    }
+
+    fn insert(&mut self, mut entry: LayoutCacheEntry) {
+        self.clock += 1;
+        entry.last_used = self.clock;
+        if let Some(&idx) = self.by_hash.get(&entry.hash) {
+            self.entries[idx] = entry;
+            return;
+        }
+        if self.entries.len() < LAYOUT_CACHE_CAP {
+            let idx = self.entries.len();
+            self.by_hash.insert(entry.hash, idx);
+            self.entries.push(entry);
+        } else {
+            // Evict least-recently-used slot.
+            let mut victim = 0usize;
+            let mut min_used = u64::MAX;
+            for (i, e) in self.entries.iter().enumerate() {
+                if e.last_used < min_used {
+                    min_used = e.last_used;
+                    victim = i;
+                }
+            }
+            let old_hash = self.entries[victim].hash;
+            self.by_hash.remove(&old_hash);
+            self.by_hash.insert(entry.hash, victim);
+            self.entries[victim] = entry;
+        }
+    }
+}
 
 struct LayoutCacheEntry {
     hash: u64,
+    last_used: u64,
     text: String,
     family: String,
     lang: Option<String>,
@@ -160,7 +265,7 @@ struct LayoutCacheEntry {
     rtl: Option<bool>,
     face_key: u64,
     clusters: bool,
-    layout: TextLayout,
+    layout: Arc<TextLayout>,
 }
 
 impl LayoutCacheEntry {
@@ -274,6 +379,12 @@ pub fn release_thread() {
             c.clear();
         }
     });
+    ASCII_FONT_CACHE.with(|cell| {
+        if let Ok(mut c) = cell.try_borrow_mut() {
+            c.clear();
+        }
+    });
+    crate::image_decoder::release_thread();
 }
 
 /// HTML "text preparation": ASCII whitespace becomes spaces (one line). U+0000 is dropped: it
@@ -310,37 +421,264 @@ fn prepare(text: &str) -> Cow<'_, str> {
 
 /// Shapes `text` as one line in `style`.
 pub fn layout(text: &str, style: &TextStyle<'_>) -> TextLayout {
-    layout_in(text, style, 0, &[], false)
+    (*layout_in_arc(text, style, 0, &[], false)).clone()
+}
+
+/// Shapes `text` as one line in `style`, returning a shared `Arc<TextLayout>` to avoid
+/// deep-cloning glyph runs on cache hits.
+pub fn layout_arc(text: &str, style: &TextStyle<'_>) -> Arc<TextLayout> {
+    layout_in_arc(text, style, 0, &[], false)
 }
 
 /// pyro: [`layout`] with a page's web faces besides the process's fonts. `key` names the face set
 /// (the caller changes it whenever `faces` change); the thread keeps the font collections of the
 /// last few sets. Without faces, exactly [`layout`].
 pub fn layout_with_faces(text: &str, style: &TextStyle<'_>, key: u64, faces: &[WebFace]) -> TextLayout {
-    layout_in(text, style, key, faces, false)
+    (*layout_in_arc(text, style, key, faces, false)).clone()
+}
+
+/// [`layout_with_faces`] returning a shared `Arc<TextLayout>`.
+pub fn layout_with_faces_arc(text: &str, style: &TextStyle<'_>, key: u64, faces: &[WebFace]) -> Arc<TextLayout> {
+    layout_in_arc(text, style, key, faces, false)
 }
 
 /// pyro: [`layout_with_faces`] that also gives the grapheme clusters of the line
 /// ([`TextLayout::clusters`]), for the text clusters, hit testing and selection rectangles of
 /// canvas `TextMetrics`. Only this function pays for them.
 pub fn layout_with_clusters(text: &str, style: &TextStyle<'_>, key: u64, faces: &[WebFace]) -> TextLayout {
-    layout_in(text, style, key, faces, true)
+    (*layout_in_arc(text, style, key, faces, true)).clone()
 }
 
-fn layout_in(original: &str, style: &TextStyle<'_>, key: u64, faces: &[WebFace], clusters: bool) -> TextLayout {
+fn build_ascii_font_entry(style: &TextStyle<'_>, face_key: u64, faces: &[WebFace]) -> Option<AsciiFontEntry> {
+    const PROBE_SIZE: f32 = 100.0;
+    const DIGIT_PROBE: &str = "0123456789.,-+%:/ ";
+    const LETTER_PROBE: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let probe_style = TextStyle {
+        size: PROBE_SIZE,
+        letter_spacing: 0.0,
+        word_spacing: 0.0,
+        variant_caps: "normal",
+        rtl: None,
+        ..*style
+    };
+    let shape_probe = |text: &str| -> TextLayout {
+        if faces.is_empty() {
+            CONTEXT.with(|cell| {
+                let mut cell = cell.borrow_mut();
+                let cx = cell
+                    .get_or_insert_with(|| Context { fonts: crate::fonts::font_context(), layout: LayoutContext::new() });
+                line(cx, text, &probe_style, false)
+            })
+        } else {
+            FACED.with(|cell| {
+                let mut cell = cell.borrow_mut();
+                let at = match cell.iter().position(|(k, _)| *k == face_key) {
+                    Some(at) => at,
+                    None => {
+                        if cell.len() >= FACED_CONTEXTS {
+                            cell.remove(0);
+                        }
+                        let mut fonts = crate::fonts::font_context();
+                        for face in faces {
+                            let info_override = parley::fontique::FontInfoOverride {
+                                family_name: Some(face.family.as_str()),
+                                width: face.width.map(parley::fontique::FontWidth::from_ratio),
+                                ..Default::default()
+                            };
+                            fonts.collection.register_fonts(face.data.clone(), Some(info_override));
+                        }
+                        cell.push((face_key, Context { fonts, layout: LayoutContext::new() }));
+                        cell.len() - 1
+                    }
+                };
+                line(&mut cell[at].1, text, &probe_style, false)
+            })
+        }
+    };
+
+    let digit_layout = shape_probe(DIGIT_PROBE);
+    if digit_layout.runs.len() != 1 {
+        return None;
+    }
+    let run = &digit_layout.runs[0];
+    if !run.coords.is_empty() || run.glyphs.len() != DIGIT_PROBE.len() {
+        return None;
+    }
+    let font = run.font.clone();
+    let font_ref = skrifa::FontRef::from_index(font.data.as_ref(), font.index).ok()?;
+    let upem = f64::from(font_ref.head().ok()?.units_per_em());
+    if upem <= 0.0 {
+        return None;
+    }
+    let inv_upem = 1.0 / upem;
+    let charmap = font_ref.charmap();
+    let metrics = font_ref.glyph_metrics(Size::unscaled(), LocationRef::default());
+    let outlines = font_ref.outline_glyphs();
+
+    let mut glyphs = [None; 95];
+    for b in 0x20u8..=0x7eu8 {
+        if let Some(gid) = charmap.map(b as char) {
+            let adv = metrics.advance_width(gid)? as f64 * inv_upem;
+            let ink = outlines.get(gid).and_then(|outline| {
+                let mut pen = BoundsPen::default();
+                outline.draw(DrawSettings::unhinted(Size::unscaled(), LocationRef::default()), &mut pen).ok()?;
+                pen.rect().map(|r| Rect::new(r.x0 * inv_upem, r.y0 * inv_upem, r.x1 * inv_upem, r.y1 * inv_upem))
+            });
+            glyphs[(b - 0x20) as usize] = Some(AsciiGlyphInfo {
+                id: gid.to_u32(),
+                advance_per_em: adv as f32,
+                ink_per_em: ink,
+            });
+        }
+    }
+
+    let verify_probe = |probe: &str, layout: &TextLayout| -> bool {
+        if layout.runs.len() != 1 || layout.runs[0].font.data.id() != font.data.id()
+            || layout.runs[0].font.index != font.index
+            || !layout.runs[0].coords.is_empty()
+            || layout.runs[0].glyphs.len() != probe.len()
+        {
+            return false;
+        }
+        let mut x = 0.0f32;
+        for (b, g) in probe.bytes().zip(&layout.runs[0].glyphs) {
+            let Some(info) = glyphs[(b - 0x20) as usize] else { return false };
+            if g.id != info.id || (g.x - x).abs() > 1e-2 || g.y.abs() > 1e-2 {
+                return false;
+            }
+            x += info.advance_per_em * PROBE_SIZE;
+        }
+        (f64::from(x) - layout.width).abs() < 5e-2
+    };
+
+    let digits_fast = verify_probe(DIGIT_PROBE, &digit_layout);
+    let letters_fast = if digits_fast {
+        let letter_layout = shape_probe(LETTER_PROBE);
+        verify_probe(LETTER_PROBE, &letter_layout)
+    } else {
+        false
+    };
+    if !digits_fast && !letters_fast {
+        return None;
+    }
+
+    Some(AsciiFontEntry {
+        face_key,
+        family: style.family.to_owned(),
+        lang: style.lang.map(str::to_owned),
+        weight_bits: style.weight.to_bits(),
+        stretch_bits: style.stretch.to_bits(),
+        italic: style.italic,
+        kerning: style.kerning,
+        font,
+        skew: run.skew,
+        ascent_per_em: digit_layout.ascent / f64::from(PROBE_SIZE),
+        descent_per_em: digit_layout.descent / f64::from(PROBE_SIZE),
+        hanging_per_em: digit_layout.baselines.hanging.map(|v| v / f64::from(PROBE_SIZE)),
+        ideographic_per_em: digit_layout.baselines.ideographic.map(|v| v / f64::from(PROBE_SIZE)),
+        digits_fast,
+        letters_fast,
+        glyphs,
+    })
+}
+
+fn try_layout_ascii_fast(text: &str, style: &TextStyle<'_>, face_key: u64, faces: &[WebFace]) -> Option<TextLayout> {
+    if text.is_empty()
+        || style.variant_caps != "normal"
+        || style.rtl == Some(true)
+        || (style.letter_spacing.is_finite() && style.letter_spacing != 0.0)
+        || (style.word_spacing.is_finite() && style.word_spacing != 0.0)
+    {
+        return None;
+    }
+    let mut all_printable = true;
+    let mut all_digits = true;
+    for &b in text.as_bytes() {
+        if !(0x20..=0x7e).contains(&b) {
+            all_printable = false;
+            break;
+        }
+        if !is_fast_digit_byte(b) {
+            all_digits = false;
+        }
+    }
+    if !all_printable {
+        return None;
+    }
+
+    let size = if style.size.is_finite() && style.size > 0.0 { style.size.min(10_000.0) } else { 10.0 };
+    let size_f64 = f64::from(size);
+
+    let shape_with_entry = |entry: &AsciiFontEntry| -> Option<TextLayout> {
+        if all_digits {
+            if !entry.digits_fast {
+                return None;
+            }
+        } else if !entry.letters_fast {
+            return None;
+        }
+        let mut glyphs = Vec::with_capacity(text.len());
+        let mut x = 0.0f32;
+        let mut ink: Option<Rect> = None;
+        for &b in text.as_bytes() {
+            let info = entry.glyphs[(b - 0x20) as usize]?;
+            glyphs.push(vello_cpu::Glyph { id: info.id, x, y: 0.0 });
+            if let Some(unit_r) = info.ink_per_em {
+                let r = Rect::new(
+                    f64::from(x) + unit_r.x0 * size_f64,
+                    -unit_r.y1 * size_f64,
+                    f64::from(x) + unit_r.x1 * size_f64,
+                    -unit_r.y0 * size_f64,
+                );
+                ink = Some(ink.map_or(r, |acc| acc.union(r)));
+            }
+            x += info.advance_per_em * size;
+        }
+        Some(TextLayout {
+            runs: vec![TextRun {
+                font: entry.font.clone(),
+                size,
+                coords: Vec::new(),
+                glyphs,
+                skew: entry.skew,
+            }],
+            width: f64::from(x),
+            ascent: entry.ascent_per_em * size_f64,
+            descent: entry.descent_per_em * size_f64,
+            ink,
+            baselines: Baselines {
+                hanging: entry.hanging_per_em.map(|v| v * size_f64),
+                ideographic: entry.ideographic_per_em.map(|v| v * size_f64),
+            },
+            clusters: Vec::new(),
+        })
+    };
+
+    let found = ASCII_FONT_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        cache.iter().find(|e| e.matches(style, face_key)).map(shape_with_entry)
+    });
+    if let Some(res) = found {
+        return res;
+    }
+    let entry = build_ascii_font_entry(style, face_key, faces)?;
+    let res = shape_with_entry(&entry);
+    ASCII_FONT_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.len() >= ASCII_FONT_CACHE_CAP {
+            cache.remove(0);
+        }
+        cache.push(entry);
+    });
+    res
+}
+
+fn layout_in_arc(original: &str, style: &TextStyle<'_>, key: u64, faces: &[WebFace], clusters: bool) -> Arc<TextLayout> {
     let face_key = if faces.is_empty() { 0 } else { key };
     let cacheable = original.len() <= LAYOUT_CACHE_MAX_BYTES;
     let hash = if cacheable {
         let h = layout_cache_hash(original, style, face_key, clusters);
-        let hit = LAYOUT_CACHE.with(|cell| {
-            let mut cache = cell.borrow_mut();
-            let pos = cache.iter().rposition(|e| e.hash == h && e.matches(original, style, face_key, clusters))?;
-            let last = cache.len() - 1;
-            if pos != last {
-                cache.swap(pos, last);
-            }
-            Some(cache[last].layout.clone())
-        });
+        let hit = LAYOUT_CACHE.with(|cell| cell.borrow_mut().get(h, original, style, face_key, clusters));
         if let Some(layout) = hit {
             return layout;
         }
@@ -348,6 +686,35 @@ fn layout_in(original: &str, style: &TextStyle<'_>, key: u64, faces: &[WebFace],
     } else {
         0
     };
+    if !clusters {
+        if let Some(fast) = try_layout_ascii_fast(original, style, face_key, faces) {
+            let arc = Arc::new(fast);
+            if cacheable {
+                LAYOUT_CACHE.with(|cell| {
+                    cell.borrow_mut().insert(LayoutCacheEntry {
+                        hash,
+                        last_used: 0,
+                        text: original.to_owned(),
+                        family: style.family.to_owned(),
+                        lang: style.lang.map(str::to_owned),
+                        variant_caps: style.variant_caps.to_owned(),
+                        size_bits: style.size.to_bits(),
+                        weight_bits: style.weight.to_bits(),
+                        stretch_bits: style.stretch.to_bits(),
+                        letter_spacing_bits: style.letter_spacing.to_bits(),
+                        word_spacing_bits: style.word_spacing.to_bits(),
+                        italic: style.italic,
+                        kerning: style.kerning,
+                        rtl: style.rtl,
+                        face_key,
+                        clusters,
+                        layout: arc.clone(),
+                    });
+                });
+            }
+            return arc;
+        }
+    }
     let text = prepare(original);
     let mut out = if faces.is_empty() {
         CONTEXT.with(|cell| {
@@ -399,14 +766,12 @@ fn layout_in(original: &str, style: &TextStyle<'_>, key: u64, faces: &[WebFace],
             c.end = map[c.end.min(last)];
         }
     }
+    let arc = Arc::new(out);
     if cacheable {
         LAYOUT_CACHE.with(|cell| {
-            let mut cache = cell.borrow_mut();
-            if cache.len() >= LAYOUT_CACHE_CAP {
-                cache.remove(0);
-            }
-            cache.push(LayoutCacheEntry {
+            cell.borrow_mut().insert(LayoutCacheEntry {
                 hash,
+                last_used: 0,
                 text: original.to_owned(),
                 family: style.family.to_owned(),
                 lang: style.lang.map(str::to_owned),
@@ -421,11 +786,11 @@ fn layout_in(original: &str, style: &TextStyle<'_>, key: u64, faces: &[WebFace],
                 rtl: style.rtl,
                 face_key,
                 clusters,
-                layout: out.clone(),
+                layout: arc.clone(),
             });
         });
     }
-    out
+    arc
 }
 
 /// One prepared line in `cx`.
