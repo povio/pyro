@@ -4588,15 +4588,17 @@ impl Io {
                             self.preflight.borrow_mut().clear(&req, origin);
                         }
                         // Network Error Logging: a failure to get a response (a report upload has no policy).
-                        if let (Some((phase, kind)), true) = (nel_failure(&e), req.destination != Destination::Report) {
-                            self.shared.nel.record(
-                                &url,
-                                &method,
-                                || referrer.referrer.clone(),
-                                &HeaderMap::new(),
-                                request_start,
-                                crate::nel::Outcome::Failure { phase, kind },
-                            );
+                        if self.shared.nel.is_active() && req.destination != Destination::Report {
+                            if let Some((phase, kind)) = nel_failure(&e) {
+                                self.shared.nel.record(
+                                    &url,
+                                    &method,
+                                    || referrer.referrer.clone(),
+                                    &HeaderMap::new(),
+                                    request_start,
+                                    crate::nel::Outcome::Failure { phase, kind },
+                                );
+                            }
                         }
                         return Err(e.into());
                     }
@@ -4729,7 +4731,7 @@ impl Io {
             // Network Error Logging: this exchange (each redirect hop and each revalidation is one) is reported
             // when a policy of the origin asks for it; its `Report-To` and `NEL` headers count first. A response
             // the HTTP cache serves never gets here.
-            if req.destination != Destination::Report {
+            if self.shared.nel.is_active() && req.destination != Destination::Report {
                 self.shared.nel.record(
                     &url,
                     &method,
@@ -5201,7 +5203,11 @@ impl Io {
                         }
                     }
                 }
-                let nel_ref = referrer.header(&url).and_then(|s| Url::parse(&s).ok());
+                let nel_ref = if self.shared.nel.is_active() {
+                    referrer.header(&url).and_then(|s| Url::parse(&s).ok())
+                } else {
+                    None
+                };
                 let sxg_res = self
                     .process_sxg(&url, &headers, &resp_headers, &outer_body, partition.as_deref())
                     .await;

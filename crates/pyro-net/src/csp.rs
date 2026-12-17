@@ -1965,6 +1965,9 @@ pub const BLOCKED_BY_CSP: &str = "net::ERR_BLOCKED_BY_CSP";
 /// nothing after it does. The client puts every guarded request's sink behind one; a path
 /// that answers without the client (a service worker's `fetch` event) does too.
 pub fn guard_sink(guard: Arc<RequestCsp>, mut sink: crate::client::ResponseSink) -> crate::client::ResponseSink {
+    if guard.list.policies.is_empty() {
+        return sink;
+    }
     let mut blocked = false;
     Box::new(move |event| {
         if blocked {
@@ -2335,5 +2338,22 @@ mod tests {
         assert_eq!(outcome.violations.len(), 1);
         assert_eq!(outcome.violations[0].disposition, Disposition::Report);
         assert_eq!(outcome.violations[0].effective_directive, "img-src");
+    }
+
+    #[test]
+    fn guard_sink_skips_boxing_when_empty_and_forwards_events() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let guard = RequestCsp::new(
+            Arc::new(PolicyList::default()),
+            CspRequest::new(Url::parse("https://a.test/").unwrap(), RequestDest::Empty),
+        );
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = hits.clone();
+        let raw_sink: crate::client::ResponseSink = Box::new(move |_| {
+            hits_c.fetch_add(1, Ordering::Relaxed);
+        });
+        let mut sink = guard_sink(guard, raw_sink);
+        sink(crate::request::ResponseEvent::Finished { encoded_len: 0, decoded_len: 0 });
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
     }
 }

@@ -458,15 +458,31 @@ fn iterator<'s>(s: &Scope<'s>, data: &HeadersData, kind: IterKind) -> JsResult<V
     .value())
 }
 
+fn ensure_installed<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
+    if let Some(parts) = s.kept_value("headers_parts").and_then(|v| v.as_object()) {
+        return Ok(parts);
+    }
+    let factory = s
+        .kept_value("headers_factory")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| JsError::Type("Headers bindings are not installed".into()))?;
+    let convert = s.function("byteString", |s, _this, args| Ok(s.string(&byte_string(args.get(0))?)))?;
+    let parts_val = factory.call(None, &[convert.value()])?;
+    let parts = parts_val.as_object().expect("headers helpers");
+    let helpers = parts.get_index(0)?;
+    page_of(s)?.header_helpers.borrow_mut().insert(s.realm_id(), Persistent::new(s, helpers));
+    s.keep_value("headers_parts", parts_val);
+    Ok(parts)
+}
+
 fn helper<'s>(s: &Scope<'s>, name: &str) -> JsResult<Value<'s>> {
     let page = page_of(s)?;
-    let helpers = page
-        .header_helpers
-        .borrow()
-        .get(&s.realm_id())
-        .cloned()
-        .ok_or_else(|| JsError::Type("Headers bindings are not installed".into()))?;
-    helpers.get(s).as_object().unwrap().get(name)
+    let cached = page.header_helpers.borrow().get(&s.realm_id()).cloned();
+    if let Some(helpers) = cached {
+        return helpers.get(s).as_object().unwrap().get(name);
+    }
+    let parts = ensure_installed(s)?;
+    parts.get_index(0)?.as_object().unwrap().get(name)
 }
 
 /// The wire value of a request header from its bytes. Fetch's "header value" allows every byte but 0x00, CR and LF
@@ -494,14 +510,17 @@ pub(crate) fn no_cors_safelisted(name: &str, value: &str) -> bool {
 }
 
 /// `factory` is install.js `headers`: given the native ByteString conversion,
-/// [helpers, Headers.prototype hook, HeadersIterator.prototype hook].
+/// [helpers, Headers.prototype hook, HeadersIterator.prototype hook], deferred until first use.
 pub(crate) fn install(s: &Scope<'_>, factory: pyro_js::Value<'_>) -> JsResult<()> {
-    let convert = s.function("byteString", |s, _this, args| Ok(s.string(&byte_string(args.get(0))?)))?;
-    let convert = Persistent::new(s, convert.value());
-    let parts = factory.as_object().expect("headers factory").call(None, &[convert.get(s)])?;
-    let parts = parts.as_object().expect("headers helpers");
-    let helpers = parts.get_index(0)?;
-    page_of(s)?.header_helpers.borrow_mut().insert(s.realm_id(), Persistent::new(s, helpers));
-    s.after_populate::<Headers>(parts.get_index(1)?.as_object().expect("headers hook"))?;
-    s.after_populate::<HeadersIterator>(parts.get_index(2)?.as_object().expect("headers iterator hook"))
+    s.keep_value("headers_factory", factory);
+    s.after_populate::<Headers>(s.function("headersPop", |s, _, a| {
+        let parts = ensure_installed(s)?;
+        parts.get_index(1)?.as_object().expect("headers hook").call(None, &[a.get(0)])?;
+        Ok(s.undefined())
+    })?)?;
+    s.after_populate::<HeadersIterator>(s.function("headersIterPop", |s, _, a| {
+        let parts = ensure_installed(s)?;
+        parts.get_index(2)?.as_object().expect("headers iterator hook").call(None, &[a.get(0)])?;
+        Ok(s.undefined())
+    })?)
 }
