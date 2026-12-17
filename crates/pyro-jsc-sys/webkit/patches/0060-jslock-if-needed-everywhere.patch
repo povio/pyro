@@ -1,0 +1,888 @@
+Pyro patch 0060: extend JSLockIfNeeded across JSValueRef, JSObjectRef, JSFork, and JSBase.
+
+Extends patch 0025 so hot C-API entry points skip JSLockHolder refcount + tryLock
+overhead when the calling thread already holds the VM API lock (inside callbacks
+or inside a JSLockSession).
+
+diff --git a/Source/JavaScriptCore/API/JSValueRef.cpp b/Source/JavaScriptCore/API/JSValueRef.cpp
+--- a/Source/JavaScriptCore/API/JSValueRef.cpp
++++ b/Source/JavaScriptCore/API/JSValueRef.cpp
+@@ -27,6 +27,7 @@
+ #include "JSValueRef.h"
+ 
+ #include "APICast.h"
++#include "JSLockIfNeeded.h"
+ #include "APIUtils.h"
+ #include "DateInstance.h"
+ #include "JSAPIWrapperObject.h"
+@@ -57,7 +58,7 @@
+     }
+ #if !CPU(ADDRESS64)
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+     JSValue jsValue = toJS(globalObject, value);
+ #else
+     JSValue jsValue = toJS(value);
+@@ -89,7 +90,7 @@
+     }
+ #if !CPU(ADDRESS64)
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+     return toJS(globalObject, value).isUndefined();
+ #else
+     return toJS(value).isUndefined();
+@@ -105,7 +106,7 @@
+ 
+ #if !CPU(ADDRESS64)
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+     return toJS(globalObject, value).isNull();
+ #else
+     return !value || toJS(value).isNull();
+@@ -120,7 +121,7 @@
+     }
+ #if !CPU(ADDRESS64)
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+     return toJS(globalObject, value).isBoolean();
+ #else
+     return toJS(value).isBoolean();
+@@ -135,7 +136,7 @@
+     }
+ #if !CPU(ADDRESS64)
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+     return toJS(globalObject, value).isNumber();
+ #else
+     return toJS(value).isNumber();
+@@ -150,7 +151,7 @@
+     }
+ #if !CPU(ADDRESS64)
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+     return toJS(globalObject, value).isString();
+ #else
+     return value && toJS(value).isString();
+@@ -165,7 +166,7 @@
+     }
+ #if !CPU(ADDRESS64)
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+     return toJS(globalObject, value).isObject();
+ #else
+     return value && toJS(value).isObject();
+@@ -180,7 +181,7 @@
+     }
+ #if !CPU(ADDRESS64)
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+     return toJS(globalObject, value).isSymbol();
+ #else
+     return value && toJS(value).isSymbol();
+@@ -195,7 +196,7 @@
+     }
+ #if !CPU(ADDRESS64)
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+     return toJS(globalObject, value).isBigInt();
+ #else
+     return value && toJS(value).isBigInt();
+@@ -209,7 +210,7 @@
+         return false;
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+ 
+     return toJS(globalObject, value).inherits<JSArray>();
+ }
+@@ -221,7 +222,7 @@
+         return false;
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+ 
+     return toJS(globalObject, value).inherits<DateInstance>();
+ }
+@@ -233,7 +234,7 @@
+         return false;
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+ 
+     JSValue jsValue = toJS(globalObject, value);
+     
+@@ -261,7 +262,7 @@
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+ 
+     JSValue jsA = toJS(globalObject, a);
+@@ -281,7 +282,7 @@
+         return false;
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+ 
+     JSValue jsA = toJS(globalObject, a);
+     JSValue jsB = toJS(globalObject, b);
+@@ -297,7 +298,7 @@
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+ 
+     JSValue jsValue = toJS(globalObject, value);
+@@ -319,7 +320,7 @@
+     }
+ #if !CPU(ADDRESS64)
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+     return toRef(globalObject, jsUndefined());
+ #else
+     return toRefWithoutGlobalObject(jsUndefined());
+@@ -334,7 +335,7 @@
+     }
+ #if !CPU(ADDRESS64)
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+     return toRef(globalObject, jsNull());
+ #else
+     return toRefWithoutGlobalObject(jsNull());
+@@ -349,7 +350,7 @@
+     }
+ #if !CPU(ADDRESS64)
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+     return toRef(globalObject, jsBoolean(value));
+ #else
+     return toRefWithoutGlobalObject(jsBoolean(value));
+@@ -364,7 +365,7 @@
+     }
+ #if !CPU(ADDRESS64)
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+     return toRef(globalObject, jsNumber(purifyNaN(value)));
+ #else
+     return toRefWithoutGlobalObject(jsNumber(purifyNaN(value)));
+@@ -379,7 +380,7 @@
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+ 
+     if (!description)
+         return toRef(globalObject, Symbol::create(vm));
+@@ -395,7 +396,7 @@
+ 
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+ 
+     if (!isInteger(value)) {
+@@ -419,7 +420,7 @@
+ 
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+ 
+     JSValue result = JSBigInt::createFrom(globalObject, integer);
+@@ -438,7 +439,7 @@
+ 
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+ 
+     JSValue result = JSBigInt::createFrom(globalObject, integer);
+@@ -457,7 +458,7 @@
+ 
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+ 
+     JSValue result = JSBigInt::parseInt(globalObject, string->string(), JSBigInt::ErrorParseMode::ThrowExceptions);
+@@ -475,7 +476,7 @@
+     }
+ 
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
+     JSValue numeric = toJS(globalObject, value).toNumeric(globalObject);
+     if (handleExceptionIfNeeded(scope, ctx, exception) == ExceptionStatus::DidThrow)
+@@ -496,7 +497,7 @@
+     }
+ 
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
+     JSValue numeric = toJS(globalObject, value).toNumeric(globalObject);
+     if (handleExceptionIfNeeded(scope, ctx, exception) == ExceptionStatus::DidThrow)
+@@ -517,7 +518,7 @@
+     }
+ 
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
+     JSValue numeric = toJS(globalObject, value).toNumeric(globalObject);
+     if (handleExceptionIfNeeded(scope, ctx, exception) == ExceptionStatus::DidThrow)
+@@ -538,7 +539,7 @@
+     }
+ 
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
+     JSValue numeric = toJS(globalObject, value).toNumeric(globalObject);
+     if (handleExceptionIfNeeded(scope, ctx, exception) == ExceptionStatus::DidThrow)
+@@ -577,7 +578,7 @@
+     }
+ 
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
+     JSValue leftNumeric = toJS(globalObject, left).toNumeric(globalObject);
+     if (handleExceptionIfNeeded(scope, ctx, exception) == ExceptionStatus::DidThrow)
+@@ -597,7 +598,7 @@
+     }
+ 
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
+     JSValue leftNumeric = toJS(globalObject, left).toNumeric(globalObject);
+     if (handleExceptionIfNeeded(scope, ctx, exception) == ExceptionStatus::DidThrow)
+@@ -617,7 +618,7 @@
+     }
+ 
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
+     JSValue leftNumeric = toJS(globalObject, left).toNumeric(globalObject);
+     if (handleExceptionIfNeeded(scope, ctx, exception) == ExceptionStatus::DidThrow)
+@@ -645,7 +646,7 @@
+     }
+ 
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
+     JSValue leftValue = toJS(globalObject, left);
+     JSValue rightValue = toJS(globalObject, right);
+@@ -683,7 +684,7 @@
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+ 
+     return toRef(globalObject, jsString(vm, string ? string->string() : String()));
+ }
+@@ -695,7 +696,7 @@
+         return nullptr;
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+     String str = string->string();
+     if (str.is8Bit()) {
+         LiteralParser<Latin1Character, JSONReviverMode::Disabled> parser(globalObject, str.span8(), StrictJSON);
+@@ -713,7 +714,7 @@
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+ 
+     JSValue value = toJS(globalObject, apiValue);
+@@ -732,7 +733,7 @@
+         return false;
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+ 
+     JSValue jsValue = toJS(globalObject, value);
+     return jsValue.toBoolean(globalObject);
+@@ -746,7 +747,7 @@
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+     JSValue numeric = toJS(globalObject, value).toNumeric(globalObject);
+     if (handleExceptionIfNeeded(scope, ctx, exception) == ExceptionStatus::DidThrow)
+@@ -767,7 +768,7 @@
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+ 
+     JSValue jsValue = toJS(globalObject, value);
+@@ -786,7 +787,7 @@
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+ 
+     JSValue jsValue = toJS(globalObject, value);
+@@ -804,7 +805,7 @@
+         return;
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+ 
+     JSValue jsValue = toJSForGC(globalObject, value);
+     gcProtect(jsValue);
+@@ -813,7 +814,7 @@
+ void JSValueUnprotect(JSContextRef ctx, JSValueRef value)
+ {
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+ 
+     JSValue jsValue = toJSForGC(globalObject, value);
+     gcUnprotect(jsValue);
+diff --git a/Source/JavaScriptCore/API/JSObjectRef.cpp b/Source/JavaScriptCore/API/JSObjectRef.cpp
+--- a/Source/JavaScriptCore/API/JSObjectRef.cpp
++++ b/Source/JavaScriptCore/API/JSObjectRef.cpp
+@@ -87,7 +87,7 @@
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+ 
+     if (!jsClass)
+         return toRef(constructEmptyObject(globalObject));
+@@ -131,7 +131,7 @@
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     return toRef(JSCallbackFunction::create(vm, globalObject, callAsFunction, name ? name->string() : "anonymous"_s));
+ }
+ 
+@@ -143,7 +143,7 @@
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+ 
+     JSValue jsPrototype = jsClass ? jsClass->prototype(globalObject) : nullptr;
+     if (!jsPrototype)
+@@ -162,7 +162,7 @@
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+ 
+     startingLineNumber = std::max(1, startingLineNumber);
+@@ -195,7 +195,7 @@
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+ 
+     JSObject* result;
+@@ -229,7 +229,7 @@
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+ 
+     MarkedArgumentBuffer argList;
+@@ -258,7 +258,7 @@
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+ 
+     JSValue message = argumentCount ? toJS(globalObject, arguments[0]) : jsUndefined();
+@@ -280,7 +280,7 @@
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+ 
+     MarkedArgumentBuffer argList;
+@@ -310,7 +310,7 @@
+ 
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+ 
+     JSPromise::DeferredData data = JSPromise::createDeferredData(globalObject, globalObject->promiseConstructor());
+@@ -331,7 +331,7 @@
+         return nullptr;
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+ 
+     JSObject* jsObject = toJS(object); 
+     return toRef(globalObject, jsObject->getPrototypeDirect());
+@@ -345,7 +345,7 @@
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+ 
+     JSObject* jsObject = toJS(object);
+@@ -371,7 +371,7 @@
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+ 
+     JSObject* jsObject = toJS(object);
+     
+@@ -433,7 +433,7 @@
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+ 
+     JSObject* jsObject = toJS(object);
+@@ -455,7 +455,7 @@
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+ 
+     JSObject* jsObject = toJS(object);
+@@ -477,7 +477,7 @@
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+ 
+     JSObject* jsObject = toJS(object);
+@@ -508,7 +508,7 @@
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+ 
+     JSObject* jsObject = toJS(object);
+@@ -530,7 +530,7 @@
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+ 
+     JSObject* jsObject = toJS(object);
+@@ -550,7 +550,7 @@
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+ 
+     JSObject* jsObject = toJS(object);
+@@ -568,7 +568,7 @@
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+ 
+     JSObject* jsObject = toJS(object);
+@@ -714,7 +714,7 @@
+ {
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     JSObject* jsObject = toJS(object);
+     Identifier name(propertyName->identifier(&vm));
+ 
+@@ -745,7 +745,7 @@
+         return false;
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     JSCell* cell = toJS(object);
+     return cell->isCallable();
+ }
+@@ -754,7 +754,7 @@
+ {
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+ 
+     if (!object)
+@@ -791,7 +791,7 @@
+ {
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     if (!object)
+         return false;
+     return toJS(object)->isConstructor();
+@@ -801,7 +801,7 @@
+ {
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+ 
+     if (!object)
+@@ -852,7 +852,7 @@
+         return nullptr;
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject);
++    JSLockIfNeeded locker(globalObject->vm());
+ 
+     VM& vm = globalObject->vm();
+ 
+@@ -877,7 +877,7 @@
+ void JSPropertyNameArrayRelease(JSPropertyNameArrayRef array)
+ {
+     if (--array->refCount == 0) {
+-        JSLockHolder locker(array->vm);
++        JSLockIfNeeded locker(*array->vm);
+         delete array;
+     }
+ }
+@@ -896,7 +896,7 @@
+ {
+     PropertyNameArrayBuilder* propertyNames = toJS(array);
+     VM& vm = propertyNames->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     propertyNames->add(propertyName->identifier(&vm));
+ }
+ 
+@@ -906,7 +906,7 @@
+     if (!object)
+         return nullptr;
+     VM& vm = object->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     JSObject* result = nullptr;
+     if (JSGlobalProxy* proxy = dynamicDowncast<JSGlobalProxy>(object))
+         result = proxy->target();
+diff --git a/Source/JavaScriptCore/API/JSFork.cpp b/Source/JavaScriptCore/API/JSFork.cpp
+--- a/Source/JavaScriptCore/API/JSFork.cpp
++++ b/Source/JavaScriptCore/API/JSFork.cpp
+@@ -111,7 +111,7 @@
+ void JSGlobalContextReseedRandom(JSGlobalContextRef ctx)
+ {
+     JSGlobalObject* globalObject = toJS(ctx);
+-    JSLockHolder locker(globalObject->vm());
++    JSLockIfNeeded locker(globalObject->vm());
+     globalObject->weakRandom().setSeed(cryptographicallyRandomNumber<uint32_t>());
+ }
+ 
+@@ -119,7 +119,7 @@
+ {
+ #if ENABLE(JIT)
+     VM& vm = *toJS(group);
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto* worklist = JITWorklist::existingGlobalWorklistOrNull();
+     if (!worklist || !vm.numberOfActiveJITPlans())
+         return;
+@@ -136,7 +136,7 @@
+ void JSContextGroupSetDeferredWorkCallback(JSContextGroupRef group, JSDeferredWorkCallback callback, void* info)
+ {
+     VM& vm = *toJS(group);
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     // One notification per VM, so that a later call replaces it.
+     static Lock lock;
+     static NeverDestroyed<HashMap<VM*, JSRunLoopTimer::TimerNotificationCallback>> notifications;
+@@ -155,7 +155,7 @@
+ bool JSContextGroupRunDeferredWork(JSContextGroupRef group)
+ {
+     VM& vm = *toJS(group);
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     vm.deferredWorkTimer->doWork(vm);
+     return vm.deferredWorkTimer->hasAnyPendingWork();
+ }
+@@ -164,7 +164,7 @@
+ {
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     Identifier name = propertyName->identifier(&vm);
+     vm.addImpureProperty(name.impl());
+ }
+@@ -180,7 +180,7 @@
+         return;
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     JSObject* jsObject = toJS(object);
+     if (jsObject && jsObject->inherits<ProxyObject>())
+         static_cast<ProxyObject*>(jsObject)->setRefusesPrivateElements();
+@@ -210,7 +210,7 @@
+         return nullptr;
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto* jsBuffer = dynamicDowncast<JSArrayBuffer>(toJS(object));
+     if (!jsBuffer || !jsBuffer->isShared())
+         return nullptr;
+@@ -233,7 +233,7 @@
+         return nullptr;
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+     ArrayBufferContents copy;
+     static_cast<const ArrayBufferContents*>(handle)->shareWith(copy);
+@@ -253,7 +253,7 @@
+     if (!group)
+         return;
+     VM& vm = *toJS(group);
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     vm.setCrossOriginGlobalProxyDelegateCallback(reinterpret_cast<VM::CrossOriginGlobalProxyDelegateCallback>(callback), info);
+ }
+ 
+@@ -263,7 +263,7 @@
+         return;
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     globalObject->setMayBeCrossOrigin(mayBeCrossOrigin);
+ }
+ 
+@@ -273,7 +273,7 @@
+         return false;
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     JSObject* jsObject = toJS(object);
+     Identifier name = propertyName->identifier(&vm);
+     if (parseIndex(name))
+@@ -321,7 +321,7 @@
+         return false;
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     JSObject* jsObject = toJS(object);
+     Identifier name = propertyName->identifier(&vm);
+     if (parseIndex(name))
+@@ -449,7 +449,7 @@
+ {
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+     JSObject* jsObject = toJS(object);
+     if (jsObject->type() == GlobalProxyType)
+@@ -511,7 +511,7 @@
+     if (!ctx || !object)
+         return;
+     VM& vm = toJS(ctx)->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     JSObject* jsObject = toJS(object);
+     if (jsObject->type() == GlobalProxyType)
+         jsObject = uncheckedDowncast<JSGlobalProxy>(jsObject)->target();
+@@ -642,7 +642,7 @@
+         return false;
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     JSObject* jsObject = toJS(object);
+     Identifier name = propertyName->identifier(&vm);
+     if (parseIndex(name))
+@@ -712,7 +712,7 @@
+         return nullptr;
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     return toRef(JSCallbackFunction::createWithData(vm, globalObject, callback, data, name ? name->string() : "anonymous"_s, length));
+ }
+ 
+@@ -824,7 +824,7 @@
+     VM& vm = globalObject->vm();
+     if (vm.currentThreadIsHoldingAPILock()) [[likely]]
+         return toRef(globalObject, jsString(vm, StringView { characters }));
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     return toRef(globalObject, jsString(vm, StringView { characters }));
+ }
+ 
+@@ -860,14 +860,14 @@
+     if (!group)
+         return;
+     VM& vm = *toJS(group);
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     vm.deleteAllCode(PreventCollectionAndDeleteAllCode);
+ }
+ 
+ bool JSContextGroupSetTimeZone(JSContextGroupRef group, const char* timeZoneID)
+ {
+     VM& vm = *toJS(group);
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     if (!timeZoneID || !*timeZoneID) {
+         vm.dateCache.setTimeZoneOverride(std::nullopt);
+         return true;
+@@ -1024,7 +1024,7 @@
+ {
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     auto* proxy = proxyRef ? dynamicDowncast<JSGlobalProxy>(toJS(proxyRef)) : nullptr;
+     if (!proxy || !proxy->target() || &proxy->target()->vm() != &vm)
+         return false;
+@@ -1045,7 +1045,7 @@
+ {
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     JSNamedPropertiesObject::s_filter = filter;
+     JSNamedPropertiesObject::s_getter = getter;
+     globalObject->resetPrototype(vm, JSNamedPropertiesObject::create(vm, globalObject));
+@@ -1055,7 +1055,7 @@
+ {
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     JSObject* prototype = globalObject->getPrototypeDirect().getObject();
+     auto* named = prototype ? dynamicDowncast<JSNamedPropertiesObject>(prototype) : nullptr;
+     JSObject* interfaceObject = interfacePrototype ? toJS(interfacePrototype) : nullptr;
+@@ -1078,7 +1078,7 @@
+ {
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+     if (auto* proxy = dynamicDowncast<JSGlobalProxy>(globalObject->globalThis()))
+         proxy->setRefusesPreventExtensions();
+ }
+diff --git a/Source/JavaScriptCore/API/JSBase.cpp b/Source/JavaScriptCore/API/JSBase.cpp
+--- a/Source/JavaScriptCore/API/JSBase.cpp
++++ b/Source/JavaScriptCore/API/JSBase.cpp
+@@ -33,6 +33,7 @@
+ #include "GCActivityCallback.h"
+ #include "JSCInlines.h"
+ #include "JSLock.h"
++#include "JSLockIfNeeded.h"
+ #include "ObjectConstructor.h"
+ #include "OpaqueJSString.h"
+ #include "SourceCode.h"
+@@ -99,7 +100,7 @@
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+ 
+     startingLineNumber = std::max(1, startingLineNumber);
+ 
+@@ -147,7 +148,7 @@
+     }
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+ 
+     vm.heap.deprecatedReportExtraMemory(size);
+ }
+@@ -202,7 +203,7 @@
+ 
+     JSGlobalObject* globalObject = toJS(ctx);
+     VM& vm = globalObject->vm();
+-    JSLockHolder locker(vm);
++    JSLockIfNeeded locker(vm);
+ 
+     auto typeCounts = vm.heap.objectTypeCounts();
+     JSObject* objectTypeCounts = constructEmptyObject(globalObject);
