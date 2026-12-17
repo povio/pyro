@@ -17,6 +17,7 @@
 typedef struct PyroVpxEncoder {
     vpx_codec_ctx_t ctx;
     vpx_codec_enc_cfg_t cfg;
+    vpx_image_t img;
     int is_vp9;
     unsigned int width;
     unsigned int height;
@@ -41,16 +42,17 @@ static unsigned int online_cpus(void) {
 #endif
 }
 
-/* Encoder threads for a frame `width` wide (one below 640), never more than the machine has.
+/* Encoder threads for a frame of `width` x `height` (one below 640 wide), never more than the machine has.
    VP9 splits the work by superblock rows (`VP9E_SET_ROW_MT`), and its real-time row-MT output is bit-exact whatever the
-   thread count (`row_mt_bit_exact`), so it gets more: measured on an M5 Max (crates/pyro-vpx-sys/examples/vpx_bench.rs),
-   1080p went 63 -> 190 / 255 / 294 fps at 4 / 6 / 8 threads, 720p 126 -> 365 / 492 fps at 4 / 6.
+   thread count (`row_mt_bit_exact`), so it scales up to 4 / 6 / 8 / 12 threads from 640 / 1280 / 1920 / 4K.
    VP8 splits by macroblock rows and its mode decisions drift with the thread count (luma PSNR on noisy 1080p: -0.3 dB at
    2 threads, -0.7 dB at 4, -1 dB at 6 or more), so it keeps the browsers' real-time choice: 2 from 640, 4 from 1280. */
-static unsigned int encoder_threads(int is_vp9, unsigned int width) {
+static unsigned int encoder_threads(int is_vp9, unsigned int width, unsigned int height) {
     unsigned int want = 1;
     if (is_vp9) {
-        if (width >= 1920) want = 8;
+        uint64_t pixels = (uint64_t)width * (uint64_t)height;
+        if (pixels >= 3840ull * 2160ull) want = 12;
+        else if (width >= 1920) want = 8;
         else if (width >= 1280) want = 6;
         else if (width >= 640) want = 4;
     } else {
@@ -59,6 +61,13 @@ static unsigned int encoder_threads(int is_vp9, unsigned int width) {
     }
     unsigned int cpus = online_cpus();
     return want < cpus ? want : cpus;
+}
+
+static int pyro_vp9_tile_columns(unsigned int width) {
+    if (width >= 2560u) return 3; /* 8 tile columns */
+    if (width >= 1024u) return 2; /* 4 tile columns */
+    if (width >= 512u) return 1;  /* 2 tile columns */
+    return 0;
 }
 
 PyroVpxEncoder *pyro_vpx_enc_open(
@@ -99,7 +108,7 @@ PyroVpxEncoder *pyro_vpx_enc_open(
     enc->cfg.g_h = height;
     enc->cfg.g_timebase.num = 1;
     enc->cfg.g_timebase.den = 1000000;
-    enc->cfg.g_threads = encoder_threads(is_vp9, width);
+    enc->cfg.g_threads = encoder_threads(is_vp9, width, height);
     enc->cfg.g_lag_in_frames = 0;
     enc->cfg.g_pass = VPX_RC_ONE_PASS;
     enc->cfg.rc_dropframe_thresh = 0;
@@ -179,20 +188,61 @@ PyroVpxEncoder *pyro_vpx_enc_open(
         return NULL;
     }
 
-    /* Fast real-time encoding speed; VP9 uses 8 (non-RD pick mode + fast diamond MV + partition reuse), VP8 uses 6. */
-    vpx_codec_control(&enc->ctx, VP8E_SET_CPUUSED, is_vp9 ? 8 : 6);
+    /* Pre-populate invariant vpx_image_t fields once instead of memset+init every frame. */
+    if (bit_depth > 8) {
+        enc->img.fmt = chroma_444 ? VPX_IMG_FMT_I44416 : VPX_IMG_FMT_I42016;
+        enc->img.bps = chroma_444 ? 48 : 24;
+    } else {
+        enc->img.fmt = chroma_444 ? VPX_IMG_FMT_I444 : VPX_IMG_FMT_I420;
+        enc->img.bps = chroma_444 ? 24 : 12;
+    }
+    enc->img.cs = VPX_CS_BT_709;
+    enc->img.range = VPX_CR_STUDIO_RANGE;
+    enc->img.w = width;
+    enc->img.h = height;
+    enc->img.d_w = width;
+    enc->img.d_h = height;
+    enc->img.r_w = width;
+    enc->img.r_h = height;
+    enc->img.bit_depth = bit_depth;
+    enc->img.x_chroma_shift = chroma_444 ? 0 : 1;
+    enc->img.y_chroma_shift = chroma_444 ? 0 : 1;
+
+    /* Fast real-time encoding: VP9 speed 9 + row-MT + tiles; VP8 speed 10 + token partitions. */
+    vpx_codec_control(&enc->ctx, VP8E_SET_CPUUSED, is_vp9 ? 9 : 10);
+    vpx_codec_control(&enc->ctx, VP8E_SET_ENABLEAUTOALTREF, 0u);
+    vpx_codec_control(&enc->ctx, VP8E_SET_STATIC_THRESHOLD, 100u);
+
     if (is_vp9) {
         vpx_codec_control(&enc->ctx, VP9E_SET_COLOR_SPACE, VPX_CS_BT_709);
         vpx_codec_control(&enc->ctx, VP9E_SET_COLOR_RANGE, VPX_CR_STUDIO_RANGE);
+        vpx_codec_control(&enc->ctx, VP9E_SET_TILE_COLUMNS, pyro_vp9_tile_columns(width));
+        vpx_codec_control(&enc->ctx, VP9E_SET_FRAME_PARALLEL_DECODING, 1u);
         if (enc->cfg.g_threads > 1) {
-            vpx_codec_control(&enc->ctx, VP9E_SET_ROW_MT, 1);
+            vpx_codec_control(&enc->ctx, VP9E_SET_ROW_MT, 1u);
+        }
+        if (bit_depth > 8) {
+            vpx_codec_control(&enc->ctx, VP9E_SET_VALIDATE_HBD_INPUT, 0u);
         }
         if (temporal_layers > 1) {
             vpx_codec_control(&enc->ctx, VP9E_SET_SVC, 1);
         }
         if (rc_mode == 2) {
             vpx_codec_control(&enc->ctx, VP8E_SET_CQ_LEVEL, 32u);
+        } else {
+            /* Cyclic refresh AQ (3): standard WebRTC realtime setting. */
+            vpx_codec_control(&enc->ctx, VP9E_SET_AQ_MODE, 3u);
         }
+    } else {
+        vp8e_token_partitions parts = VP8_ONE_TOKENPARTITION;
+        if (enc->cfg.g_threads >= 8u) {
+            parts = VP8_EIGHT_TOKENPARTITION;
+        } else if (enc->cfg.g_threads >= 4u) {
+            parts = VP8_FOUR_TOKENPARTITION;
+        } else if (enc->cfg.g_threads >= 2u) {
+            parts = VP8_TWO_TOKENPARTITION;
+        }
+        vpx_codec_control(&enc->ctx, VP8E_SET_TOKEN_PARTITIONS, parts);
     }
 
     return enc;
@@ -216,41 +266,26 @@ int pyro_vpx_enc_encode(
 ) {
     if (!enc || !y_plane || !u_plane || !v_plane) return -1;
 
-    vpx_image_t img;
-    memset(&img, 0, sizeof(img));
-    if (enc->bit_depth > 8) {
-        img.fmt = enc->chroma_444 ? VPX_IMG_FMT_I44416 : VPX_IMG_FMT_I42016;
-        img.bps = enc->chroma_444 ? 48 : 24;
-    } else {
-        img.fmt = enc->chroma_444 ? VPX_IMG_FMT_I444 : VPX_IMG_FMT_I420;
-        img.bps = enc->chroma_444 ? 24 : 12;
-    }
-    img.cs = VPX_CS_BT_709;
-    img.range = VPX_CR_STUDIO_RANGE;
-    img.w = enc->width;
-    img.h = enc->height;
-    img.d_w = enc->width;
-    img.d_h = enc->height;
-    img.r_w = enc->width;
-    img.r_h = enc->height;
-    img.bit_depth = enc->bit_depth;
-    img.x_chroma_shift = enc->chroma_444 ? 0 : 1;
-    img.y_chroma_shift = enc->chroma_444 ? 0 : 1;
-    img.planes[0] = (unsigned char *)y_plane;
-    img.planes[1] = (unsigned char *)u_plane;
-    img.planes[2] = (unsigned char *)v_plane;
-    img.stride[0] = y_stride;
-    img.stride[1] = uv_stride;
-    img.stride[2] = uv_stride;
+    enc->img.planes[0] = (unsigned char *)y_plane;
+    enc->img.planes[1] = (unsigned char *)u_plane;
+    enc->img.planes[2] = (unsigned char *)v_plane;
+    enc->img.stride[0] = y_stride;
+    enc->img.stride[1] = uv_stride;
+    enc->img.stride[2] = uv_stride;
 
     if (enc->rc_mode == 2 && quantizer >= 0) {
         unsigned int q = (unsigned int)((quantizer * 63 + 127) / 255);
         if (q > 63) q = 63;
         if ((int)q != enc->last_quantizer) {
-            enc->cfg.rc_min_quantizer = q;
-            enc->cfg.rc_max_quantizer = q;
-            vpx_codec_enc_config_set(&enc->ctx, &enc->cfg);
-            vpx_codec_control(&enc->ctx, VP8E_SET_CQ_LEVEL, q);
+            if (enc->is_vp9) {
+                /* VP9 VPX_Q mode uses cq_level directly (min=0, max=63); avoid calling
+                   vpx_codec_enc_config_set + VP8E_SET_CQ_LEVEL which runs vp9_change_config twice. */
+                vpx_codec_control(&enc->ctx, VP8E_SET_CQ_LEVEL, q);
+            } else {
+                enc->cfg.rc_min_quantizer = q;
+                enc->cfg.rc_max_quantizer = q;
+                vpx_codec_enc_config_set(&enc->ctx, &enc->cfg);
+            }
             enc->last_quantizer = (int)q;
         }
     }
@@ -304,7 +339,7 @@ int pyro_vpx_enc_encode(
     }
 
     if (duration == 0) duration = 1;
-    if (vpx_codec_encode(&enc->ctx, &img, pts, duration, flags, VPX_DL_REALTIME) != VPX_CODEC_OK) {
+    if (vpx_codec_encode(&enc->ctx, &enc->img, pts, duration, flags, VPX_DL_REALTIME) != VPX_CODEC_OK) {
         return -2;
     }
 
