@@ -118,6 +118,11 @@ pub(crate) struct Nel {
 }
 
 impl Nel {
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        self.has_sink.load(Ordering::Acquire)
+    }
+
     pub(crate) fn set_sink(&self, sink: Option<Arc<dyn ReportingSink>>) {
         self.has_sink.store(sink.is_some(), Ordering::Release);
         *self.sink.lock().unwrap_or_else(|e| e.into_inner()) = sink;
@@ -654,5 +659,15 @@ mod tests {
         assert!(parse_object("{").is_none());
         assert!(parse_object("[]").is_none());
         assert!(parse_object(r#"{"a":1} x"#).is_none());
+    }
+
+    #[test]
+    fn is_active_tracks_sink_presence() {
+        let nel = Nel::default();
+        assert!(!nel.is_active());
+        nel.set_sink(Some(Arc::new(Collect::default())));
+        assert!(nel.is_active());
+        nel.set_sink(None);
+        assert!(!nel.is_active());
     }
 }

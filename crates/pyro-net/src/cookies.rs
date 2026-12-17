@@ -200,8 +200,14 @@ fn host_str(url: &Url) -> Option<Cow<'_, str>> {
                 Cow::Borrowed(d)
             }
         }
-        Host::Ipv4(ip) => Cow::Owned(ip.to_string()),
-        Host::Ipv6(ip) => Cow::Owned(format!("[{ip}]")),
+        Host::Ipv4(ip) => match url.host_str() {
+            Some(s) => Cow::Borrowed(s),
+            None => Cow::Owned(ip.to_string()),
+        },
+        Host::Ipv6(ip) => match url.host_str() {
+            Some(s) => Cow::Borrowed(s),
+            None => Cow::Owned(format!("[{ip}]")),
+        },
     })
 }
 
