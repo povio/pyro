@@ -8,6 +8,35 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517cc1b727220a95);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
+    }
+}
+
+type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
 use kurbo::Rect;
 use parley::fontique::{FontStyle, FontWeight};
@@ -125,6 +154,71 @@ pub struct Baselines {
 struct Context {
     fonts: FontContext,
     layout: LayoutContext<()>,
+    reusable_layout: Layout<()>,
+}
+
+const LAYOUT_CACHE_SETS: usize = 128;
+const LAYOUT_CACHE_WAYS: usize = 4;
+const LAYOUT_CACHE_MAX_BYTES: usize = 512;
+
+#[derive(Default)]
+struct LayoutCache {
+    sets: Vec<[Option<LayoutCacheEntry>; LAYOUT_CACHE_WAYS]>,
+    tick: u64,
+}
+
+impl LayoutCache {
+    #[inline]
+    fn set_index(hash: u64) -> usize {
+        ((hash ^ (hash >> 32)) as usize) & (LAYOUT_CACHE_SETS - 1)
+    }
+
+    fn get(&mut self, hash: u64, text: &str, style: &TextStyle<'_>, face_key: u64, clusters: bool) -> Option<TextLayout> {
+        if self.sets.is_empty() {
+            return None;
+        }
+        let set = &mut self.sets[Self::set_index(hash)];
+        for slot in set.iter_mut() {
+            if let Some(entry) = slot {
+                if entry.hash == hash && entry.matches(text, style, face_key, clusters) {
+                    self.tick = self.tick.wrapping_add(1);
+                    entry.tick = self.tick;
+                    return Some(entry.layout.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, mut entry: LayoutCacheEntry) {
+        if self.sets.is_empty() {
+            self.sets = (0..LAYOUT_CACHE_SETS).map(|_| [None, None, None, None]).collect();
+        }
+        self.tick = self.tick.wrapping_add(1);
+        entry.tick = self.tick;
+        let set = &mut self.sets[Self::set_index(entry.hash)];
+        let mut victim = 0usize;
+        let mut oldest = u64::MAX;
+        for (i, slot) in set.iter().enumerate() {
+            match slot {
+                None => {
+                    victim = i;
+                    break;
+                }
+                Some(e) if e.tick < oldest => {
+                    oldest = e.tick;
+                    victim = i;
+                }
+                _ => {}
+            }
+        }
+        set[victim] = Some(entry);
+    }
+
+    fn clear(&mut self) {
+        self.sets.clear();
+        self.tick = 0;
+    }
 }
 
 thread_local! {
@@ -133,19 +227,19 @@ thread_local! {
     /// face set, least recently made first; at most [`FACED_CONTEXTS`].
     static FACED: RefCell<Vec<(u64, Context)>> = const { RefCell::new(Vec::new()) };
     /// Cached unscaled glyph ink bounds (in font units) for non-variable fonts: `(blob_id, index, glyph_id) -> Option<Rect>`.
-    static GLYPH_INK_CACHE: RefCell<HashMap<(u64, u32, u32), Option<Rect>>> = RefCell::new(HashMap::new());
+    static GLYPH_INK_CACHE: RefCell<FastHashMap<(u64, u32, u32), Option<Rect>>> = RefCell::new(FastHashMap::default());
+    /// Cached unscaled glyph ink bounds for variable fonts: `(blob_id, index, glyph_id, coords_hash) -> (coords, Option<Rect>)`.
+    static VAR_GLYPH_INK_CACHE: RefCell<FastHashMap<(u64, u32, u32, u64), (Vec<i16>, Option<Rect>)>> = RefCell::new(FastHashMap::default());
     /// Cached unscaled `BASE` table baselines: `(blob_id, index) -> Option<(u16, Option<i16>, Option<i16>)>`.
-    static BASE_CACHE: RefCell<HashMap<(u64, u32), Option<(u16, Option<i16>, Option<i16>)>>> = RefCell::new(HashMap::new());
-    /// Thread-local cache of recent shaped `TextLayout`s to avoid re-running Parley on repeated
-    /// `measureText`/`fillText` pairs and steady-state text draws.
-    static LAYOUT_CACHE: RefCell<Vec<LayoutCacheEntry>> = const { RefCell::new(Vec::new()) };
+    static BASE_CACHE: RefCell<FastHashMap<(u64, u32), Option<(u16, Option<i16>, Option<i16>)>>> = RefCell::new(FastHashMap::default());
+    /// Thread-local 512-entry 4-way set-associative LRU cache of shaped `TextLayout`s to avoid
+    /// re-running Parley on repeated `measureText`/`fillText` pairs and steady-state text draws.
+    static LAYOUT_CACHE: RefCell<LayoutCache> = const { RefCell::new(LayoutCache { sets: Vec::new(), tick: 0 }) };
 }
-
-const LAYOUT_CACHE_CAP: usize = 64;
-const LAYOUT_CACHE_MAX_BYTES: usize = 512;
 
 struct LayoutCacheEntry {
     hash: u64,
+    tick: u64,
     text: String,
     family: String,
     lang: Option<String>,
@@ -264,6 +358,11 @@ pub fn release_thread() {
             c.clear();
         }
     });
+    VAR_GLYPH_INK_CACHE.with(|cell| {
+        if let Ok(mut c) = cell.try_borrow_mut() {
+            c.clear();
+        }
+    });
     BASE_CACHE.with(|cell| {
         if let Ok(mut c) = cell.try_borrow_mut() {
             c.clear();
@@ -332,15 +431,7 @@ fn layout_in(original: &str, style: &TextStyle<'_>, key: u64, faces: &[WebFace],
     let cacheable = original.len() <= LAYOUT_CACHE_MAX_BYTES;
     let hash = if cacheable {
         let h = layout_cache_hash(original, style, face_key, clusters);
-        let hit = LAYOUT_CACHE.with(|cell| {
-            let mut cache = cell.borrow_mut();
-            let pos = cache.iter().rposition(|e| e.hash == h && e.matches(original, style, face_key, clusters))?;
-            let last = cache.len() - 1;
-            if pos != last {
-                cache.swap(pos, last);
-            }
-            Some(cache[last].layout.clone())
-        });
+        let hit = LAYOUT_CACHE.with(|cell| cell.borrow_mut().get(h, original, style, face_key, clusters));
         if let Some(layout) = hit {
             return layout;
         }
@@ -352,8 +443,11 @@ fn layout_in(original: &str, style: &TextStyle<'_>, key: u64, faces: &[WebFace],
     let mut out = if faces.is_empty() {
         CONTEXT.with(|cell| {
             let mut cell = cell.borrow_mut();
-            let cx = cell
-                .get_or_insert_with(|| Context { fonts: crate::fonts::font_context(), layout: LayoutContext::new() });
+            let cx = cell.get_or_insert_with(|| Context {
+                fonts: crate::fonts::font_context(),
+                layout: LayoutContext::new(),
+                reusable_layout: Layout::new(),
+            });
             line(cx, &text, style, clusters)
         })
     } else {
@@ -375,7 +469,10 @@ fn layout_in(original: &str, style: &TextStyle<'_>, key: u64, faces: &[WebFace],
                         };
                         fonts.collection.register_fonts(face.data.clone(), Some(info_override));
                     }
-                    cell.push((key, Context { fonts, layout: LayoutContext::new() }));
+                    cell.push((
+                        key,
+                        Context { fonts, layout: LayoutContext::new(), reusable_layout: Layout::new() },
+                    ));
                     cell.len() - 1
                 }
             };
@@ -401,12 +498,9 @@ fn layout_in(original: &str, style: &TextStyle<'_>, key: u64, faces: &[WebFace],
     }
     if cacheable {
         LAYOUT_CACHE.with(|cell| {
-            let mut cache = cell.borrow_mut();
-            if cache.len() >= LAYOUT_CACHE_CAP {
-                cache.remove(0);
-            }
-            cache.push(LayoutCacheEntry {
+            cell.borrow_mut().insert(LayoutCacheEntry {
                 hash,
+                tick: 0,
                 text: original.to_owned(),
                 family: style.family.to_owned(),
                 lang: style.lang.map(str::to_owned),
@@ -515,7 +609,8 @@ fn shape(cx: &mut Context, text: &str, style: &TextStyle<'_>, want_clusters: boo
     for range in caps.iter().flat_map(|(_, ranges)| ranges) {
         builder.push(StyleProperty::FontSize(size * SMALL_CAPS_SCALE), range.clone());
     }
-    let mut layout: Layout<()> = builder.build(text);
+    builder.build_into(&mut cx.reusable_layout, text);
+    let layout = &mut cx.reusable_layout;
     layout.break_all_lines(None);
     let mut out = TextLayout { width: f64::from(layout.full_width()), ..TextLayout::default() };
     // HTML Canvas 2D: fontBoundingBoxAscent/Descent and getSelectionRects() come from the
@@ -673,18 +768,18 @@ fn ink_bounds(font: &FontData, size: f32, coords: &[i16], glyphs: &[vello_cpu::G
     if glyphs.is_empty() {
         return None;
     }
+    let blob_id = font.data.id();
+    let font_idx = font.index;
+    let scale = f64::from(size);
     if coords.is_empty() {
-        let blob_id = font.data.id();
-        let font_idx = font.index;
-        // Check cache first; lazily parse FontRef only on cache miss.
+        // Check cache first; lazily parse FontRef starting from the first miss.
         let mut bounds: Option<Rect> = None;
-        let mut misses = false;
+        let mut first_miss = glyphs.len();
         GLYPH_INK_CACHE.with(|cell| {
             let cache = cell.borrow();
-            for g in glyphs {
+            for (idx, g) in glyphs.iter().enumerate() {
                 match cache.get(&(blob_id, font_idx, g.id)) {
                     Some(Some(unit_r)) => {
-                        let scale = f64::from(size);
                         let r = Rect::new(
                             f64::from(g.x) + unit_r.x0 * scale,
                             f64::from(g.y) - unit_r.y1 * scale,
@@ -695,12 +790,13 @@ fn ink_bounds(font: &FontData, size: f32, coords: &[i16], glyphs: &[vello_cpu::G
                     }
                     Some(None) => {}
                     None => {
-                        misses = true;
+                        first_miss = idx;
+                        break;
                     }
                 }
             }
         });
-        if !misses {
+        if first_miss == glyphs.len() {
             return bounds;
         }
         let font_ref = skrifa::FontRef::from_index(font.data.as_ref(), font.index).ok()?;
@@ -710,14 +806,12 @@ fn ink_bounds(font: &FontData, size: f32, coords: &[i16], glyphs: &[vello_cpu::G
         }
         let inv_upem = 1.0 / upem;
         let outlines = font_ref.outline_glyphs();
-        let mut bounds: Option<Rect> = None;
-        let scale = f64::from(size);
         GLYPH_INK_CACHE.with(|cell| {
             let mut cache = cell.borrow_mut();
             if cache.len() >= 8192 {
                 cache.clear();
             }
-            for g in glyphs {
+            for g in &glyphs[first_miss..] {
                 let key = (blob_id, font_idx, g.id);
                 let unit_r = if let Some(&cached) = cache.get(&key) {
                     cached
@@ -743,22 +837,77 @@ fn ink_bounds(font: &FontData, size: f32, coords: &[i16], glyphs: &[vello_cpu::G
         });
         return bounds;
     }
-    let font_ref = skrifa::FontRef::from_index(font.data.as_ref(), font.index).ok()?;
-    let outlines = font_ref.outline_glyphs();
-    let coords: &[skrifa::instance::NormalizedCoord] = bytemuck::cast_slice(coords);
-    let location = LocationRef::new(coords);
-    let mut bounds: Option<Rect> = None;
-    for g in glyphs {
-        let Some(outline) = outlines.get(skrifa::GlyphId::new(g.id)) else { continue };
-        let mut pen = BoundsPen::default();
-        if outline.draw(DrawSettings::unhinted(Size::new(size), location), &mut pen).is_err() {
-            continue;
-        }
-        let Some(r) = pen.rect() else { continue };
-        // Font units are y up.
-        let r = Rect::new(f64::from(g.x) + r.x0, f64::from(g.y) - r.y1, f64::from(g.x) + r.x1, f64::from(g.y) - r.y0);
-        bounds = Some(bounds.map_or(r, |b| b.union(r)));
+    // Variable font: cache unscaled unit-em bounds keyed by `(blob_id, index, glyph_id, coords_hash)`.
+    let mut coords_hash = 0xcbf29ce484222325u64;
+    for &c in coords {
+        coords_hash = (coords_hash.rotate_left(5) ^ u64::from(c as u16)).wrapping_mul(0x517cc1b727220a95);
     }
+    let mut bounds: Option<Rect> = None;
+    let mut first_miss = glyphs.len();
+    VAR_GLYPH_INK_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        for (idx, g) in glyphs.iter().enumerate() {
+            match cache.get(&(blob_id, font_idx, g.id, coords_hash)) {
+                Some((cached_coords, unit_r)) if cached_coords.as_slice() == coords => {
+                    if let Some(unit_r) = unit_r {
+                        let r = Rect::new(
+                            f64::from(g.x) + unit_r.x0 * scale,
+                            f64::from(g.y) - unit_r.y1 * scale,
+                            f64::from(g.x) + unit_r.x1 * scale,
+                            f64::from(g.y) - unit_r.y0 * scale,
+                        );
+                        bounds = Some(bounds.map_or(r, |b| b.union(r)));
+                    }
+                }
+                _ => {
+                    first_miss = idx;
+                    break;
+                }
+            }
+        }
+    });
+    if first_miss == glyphs.len() {
+        return bounds;
+    }
+    let font_ref = skrifa::FontRef::from_index(font.data.as_ref(), font.index).ok()?;
+    let upem = f64::from(font_ref.head().ok()?.units_per_em());
+    if upem <= 0.0 {
+        return None;
+    }
+    let inv_upem = 1.0 / upem;
+    let outlines = font_ref.outline_glyphs();
+    let norm_coords: &[skrifa::instance::NormalizedCoord] = bytemuck::cast_slice(coords);
+    let location = LocationRef::new(norm_coords);
+    VAR_GLYPH_INK_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.len() >= 4096 {
+            cache.clear();
+        }
+        for g in &glyphs[first_miss..] {
+            let key = (blob_id, font_idx, g.id, coords_hash);
+            let unit_r = match cache.get(&key) {
+                Some((cached_coords, r)) if cached_coords.as_slice() == coords => *r,
+                _ => {
+                    let computed = outlines.get(skrifa::GlyphId::new(g.id)).and_then(|outline| {
+                        let mut pen = BoundsPen::default();
+                        outline.draw(DrawSettings::unhinted(Size::unscaled(), location), &mut pen).ok()?;
+                        pen.rect().map(|r| Rect::new(r.x0 * inv_upem, r.y0 * inv_upem, r.x1 * inv_upem, r.y1 * inv_upem))
+                    });
+                    cache.insert(key, (coords.to_vec(), computed));
+                    computed
+                }
+            };
+            if let Some(unit_r) = unit_r {
+                let r = Rect::new(
+                    f64::from(g.x) + unit_r.x0 * scale,
+                    f64::from(g.y) - unit_r.y1 * scale,
+                    f64::from(g.x) + unit_r.x1 * scale,
+                    f64::from(g.y) - unit_r.y0 * scale,
+                );
+                bounds = Some(bounds.map_or(r, |b| b.union(r)));
+            }
+        }
+    });
     bounds
 }
 
