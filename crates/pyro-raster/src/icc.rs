@@ -2,18 +2,84 @@
 //! images"): a raster image's embedded ICC profile converts its pixels to sRGB when it is
 //! decoded, as Chromium does for an sRGB display. An untagged image is sRGB already.
 
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, RwLock};
 
-use moxcms::{ColorProfile, DataColorSpace, Layout, RenderingIntent, TransformExecutor, TransformOptions};
+use moxcms::{
+    ColorProfile, DataColorSpace, InPlaceTransformExecutor, Layout, RenderingIntent, TransformExecutor,
+    TransformOptions,
+};
 use rustc_hash::FxHashMap;
 
+pub(crate) type InPlaceTransform = Arc<dyn InPlaceTransformExecutor<u8> + Send + Sync>;
 pub(crate) type Transform = Arc<dyn TransformExecutor<u8> + Send + Sync>;
+pub(crate) type TransformF32 = Arc<dyn TransformExecutor<f32> + Send + Sync>;
+
+/// Built-in PNG `cICP` wide-gamut colour spaces we convert directly via cached static transforms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CicpSpace {
+    DisplayP3,
+    Bt2020,
+}
+
+static CICP_P3_TO_SRGB: LazyLock<Option<InPlaceTransform>> = LazyLock::new(|| {
+    let p3 = ColorProfile::new_display_p3();
+    let srgb = ColorProfile::new_srgb();
+    p3.create_in_place_transform_8bit(Layout::Rgba, &srgb, TransformOptions::default()).ok()
+});
+
+static CICP_BT2020_TO_SRGB: LazyLock<Option<InPlaceTransform>> = LazyLock::new(|| {
+    let bt2020 = ColorProfile::new_bt2020();
+    let srgb = ColorProfile::new_srgb();
+    bt2020.create_in_place_transform_8bit(Layout::Rgba, &srgb, TransformOptions::default()).ok()
+});
+
+static CICP_P3_TO_SRGB_16: LazyLock<Option<Transform16>> = LazyLock::new(|| {
+    let p3 = ColorProfile::new_display_p3();
+    let srgb = ColorProfile::new_srgb();
+    p3.create_transform_16bit(Layout::Rgba, &srgb, Layout::Rgba, TransformOptions::default()).ok()
+});
+
+static CICP_BT2020_TO_SRGB_16: LazyLock<Option<Transform16>> = LazyLock::new(|| {
+    let bt2020 = ColorProfile::new_bt2020();
+    let srgb = ColorProfile::new_srgb();
+    bt2020.create_transform_16bit(Layout::Rgba, &srgb, Layout::Rgba, TransformOptions::default()).ok()
+});
+
+#[inline]
+pub(crate) fn cicp_transform_to_srgb(space: CicpSpace) -> Option<InPlaceTransform> {
+    match space {
+        CicpSpace::DisplayP3 => CICP_P3_TO_SRGB.clone(),
+        CicpSpace::Bt2020 => CICP_BT2020_TO_SRGB.clone(),
+    }
+}
+
+#[inline]
+pub(crate) fn cicp_to_srgb_16(space: CicpSpace, rgba16: &[u16]) -> Option<Vec<u8>> {
+    let transform = match space {
+        CicpSpace::DisplayP3 => CICP_P3_TO_SRGB_16.as_ref()?,
+        CicpSpace::Bt2020 => CICP_BT2020_TO_SRGB_16.as_ref()?,
+    };
+    apply_16bit_to_u8(transform.as_ref(), rgba16)
+}
+
+#[inline]
+pub(crate) fn parse_cicp_chunk(data: &[u8]) -> Option<CicpSpace> {
+    let &[primaries, transfer, matrix, range] = data else { return None };
+    if matrix != 0 || range != 1 {
+        return None;
+    }
+    match (primaries, transfer) {
+        (12, 13 | 1 | 6) => Some(CicpSpace::DisplayP3),
+        (9, 1 | 6 | 14 | 15) => Some(CicpSpace::Bt2020),
+        _ => None,
+    }
+}
 
 /// Compiled ICC-to-sRGB `f32` transform for CSS Color 5 `@color-profile` / `color(--name ...)`.
 #[derive(Clone)]
 pub struct SrgbProfileTransform {
     channels: usize,
-    transform: Arc<dyn TransformExecutor<f32> + Send + Sync>,
+    transform: TransformF32,
 }
 
 /// CSS Color 5 `@color-profile` `rendering-intent`.
@@ -61,13 +127,31 @@ impl SrgbProfileTransform {
     }
 }
 
+/// Exact division-free `((u32::from(v) * 255 + 32768) / 65535) as u8` for all `v: u16`.
+#[inline(always)]
+fn u16_to_u8_exact(v: u16) -> u8 {
+    let x = u32::from(v) * 255 + 32768;
+    ((x + 1 + (x >> 16)) >> 16) as u8
+}
+
+fn apply_16bit_to_u8(transform: &dyn TransformExecutor<u16>, rgba16: &[u16]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(rgba16.len());
+    let mut dst = [0u16; 4096];
+    for chunk in rgba16.chunks(dst.len()) {
+        let dst_slice = &mut dst[..chunk.len()];
+        transform.transform(chunk, dst_slice).ok()?;
+        out.extend(dst_slice.iter().map(|&v| u16_to_u8_exact(v)));
+    }
+    Some(out)
+}
+
 /// Converts `rgba16` (RGBA16, unpremultiplied) from the colour space of the ICC profile `icc`
 /// directly to RGBA8 sRGB, preserving 16-bit shadow precision (e.g. for linear-light 16-bit PNGs).
 /// Returns `None` when the profile is not a convertible RGB profile or is already sRGB.
 pub fn to_srgb_16(icc: &[u8], rgba16: &[u16]) -> Option<Vec<u8>> {
     let key = (xxhash_rust::xxh3::xxh3_64(icc), icc.len());
     let cached = {
-        let cache = ICC16_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = ICC16_CACHE.read().unwrap_or_else(|e| e.into_inner());
         cache.get(&key).filter(|entry| entry.icc.as_ref() == icc).map(|entry| entry.transform.clone())
     };
     let transform = match cached {
@@ -84,7 +168,7 @@ pub fn to_srgb_16(icc: &[u8], rgba16: &[u16]) -> Option<Vec<u8>> {
             } else {
                 None
             };
-            let mut cache = ICC16_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cache = ICC16_CACHE.write().unwrap_or_else(|e| e.into_inner());
             if cache.len() >= MAX_ICC_CACHE {
                 cache.clear();
             }
@@ -92,9 +176,7 @@ pub fn to_srgb_16(icc: &[u8], rgba16: &[u16]) -> Option<Vec<u8>> {
             built
         }
     }?;
-    let mut dst = vec![0u16; rgba16.len()];
-    transform.transform(rgba16, &mut dst).ok()?;
-    Some(dst.into_iter().map(|v| ((u32::from(v) * 255 + 32768) / 65535) as u8).collect())
+    apply_16bit_to_u8(transform.as_ref(), rgba16)
 }
 
 const PROBE_LEN: usize = 52 * 4 * 4;
@@ -116,14 +198,30 @@ static PROBE: [u8; PROBE_LEN] = {
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum TransformKind {
+enum InPlaceKind {
     RgbToSrgb,
     RgbToDisplayP3,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CmykKind {
     CmykToSrgb,
     CmykToDisplayP3,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum F32TransformKind {
+    GrayAlphaToRgbaPerceptual,
+    RgbaToRgbaPerceptual,
+    CmykToRgbPerceptual,
+}
+
 const MAX_ICC_CACHE: usize = 64;
+
+struct CachedInPlace {
+    icc: Box<[u8]>,
+    transform: Option<InPlaceTransform>,
+}
 
 struct CachedTransform {
     icc: Box<[u8]>,
@@ -137,20 +235,31 @@ struct CachedTransform16 {
     transform: Option<Transform16>,
 }
 
-static ICC_CACHE: LazyLock<Mutex<FxHashMap<(u64, usize, TransformKind), CachedTransform>>> =
-    LazyLock::new(|| Mutex::new(FxHashMap::default()));
+struct CachedTransformF32 {
+    icc: Box<[u8]>,
+    transform: Option<TransformF32>,
+}
 
-static ICC16_CACHE: LazyLock<Mutex<FxHashMap<(u64, usize), CachedTransform16>>> =
-    LazyLock::new(|| Mutex::new(FxHashMap::default()));
+static ICC_INPLACE_CACHE: LazyLock<RwLock<FxHashMap<(u64, usize, InPlaceKind), CachedInPlace>>> =
+    LazyLock::new(|| RwLock::new(FxHashMap::default()));
 
-fn cached_transform(
+static ICC_CMYK_CACHE: LazyLock<RwLock<FxHashMap<(u64, usize, CmykKind), CachedTransform>>> =
+    LazyLock::new(|| RwLock::new(FxHashMap::default()));
+
+static ICC16_CACHE: LazyLock<RwLock<FxHashMap<(u64, usize), CachedTransform16>>> =
+    LazyLock::new(|| RwLock::new(FxHashMap::default()));
+
+static ICC_F32_CACHE: LazyLock<RwLock<FxHashMap<(u64, usize, F32TransformKind), CachedTransformF32>>> =
+    LazyLock::new(|| RwLock::new(FxHashMap::default()));
+
+fn cached_in_place(
     icc: &[u8],
-    kind: TransformKind,
-    build: impl FnOnce(&[u8]) -> Option<Transform>,
-) -> Option<Transform> {
+    kind: InPlaceKind,
+    build: impl FnOnce(&[u8]) -> Option<InPlaceTransform>,
+) -> Option<InPlaceTransform> {
     let key = (xxhash_rust::xxh3::xxh3_64(icc), icc.len(), kind);
     {
-        let cache = ICC_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = ICC_INPLACE_CACHE.read().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = cache.get(&key) {
             if entry.icc.as_ref() == icc {
                 return entry.transform.clone();
@@ -158,7 +267,30 @@ fn cached_transform(
         }
     }
     let transform = build(icc);
-    let mut cache = ICC_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = ICC_INPLACE_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= MAX_ICC_CACHE {
+        cache.clear();
+    }
+    cache.insert(key, CachedInPlace { icc: icc.into(), transform: transform.clone() });
+    transform
+}
+
+fn cached_cmyk(
+    icc: &[u8],
+    kind: CmykKind,
+    build: impl FnOnce(&[u8]) -> Option<Transform>,
+) -> Option<Transform> {
+    let key = (xxhash_rust::xxh3::xxh3_64(icc), icc.len(), kind);
+    {
+        let cache = ICC_CMYK_CACHE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get(&key) {
+            if entry.icc.as_ref() == icc {
+                return entry.transform.clone();
+            }
+        }
+    }
+    let transform = build(icc);
+    let mut cache = ICC_CMYK_CACHE.write().unwrap_or_else(|e| e.into_inner());
     if cache.len() >= MAX_ICC_CACHE {
         cache.clear();
     }
@@ -166,13 +298,32 @@ fn cached_transform(
     transform
 }
 
-#[inline]
-pub(crate) fn apply_srgb_transform(transform: &dyn TransformExecutor<u8>, rgba: &mut [u8]) {
-    let mut source = [0u8; 4096];
-    for chunk in rgba.chunks_mut(source.len()) {
-        source[..chunk.len()].copy_from_slice(chunk);
-        let _ = transform.transform(&source[..chunk.len()], chunk);
+pub(crate) fn cached_f32_transform(
+    icc: &[u8],
+    kind: F32TransformKind,
+    build: impl FnOnce(&[u8]) -> Option<TransformF32>,
+) -> Option<TransformF32> {
+    let key = (xxhash_rust::xxh3::xxh3_64(icc), icc.len(), kind);
+    {
+        let cache = ICC_F32_CACHE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get(&key) {
+            if entry.icc.as_ref() == icc {
+                return entry.transform.clone();
+            }
+        }
     }
+    let transform = build(icc);
+    let mut cache = ICC_F32_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= MAX_ICC_CACHE {
+        cache.clear();
+    }
+    cache.insert(key, CachedTransformF32 { icc: icc.into(), transform: transform.clone() });
+    transform
+}
+
+#[inline]
+pub(crate) fn apply_srgb_transform(transform: &dyn InPlaceTransformExecutor<u8>, rgba: &mut [u8]) {
+    let _ = transform.transform(rgba);
 }
 
 /// Converts `rgba` (RGBA8, unpremultiplied) from the colour space of the ICC profile `icc` to sRGB.
@@ -185,20 +336,20 @@ pub fn to_srgb(icc: &[u8], rgba: &mut [u8]) -> bool {
     transform.is_some()
 }
 
-/// The transform from `icc`'s colour space to sRGB, `None` when there is nothing to convert:
-/// the profile is not an RGB one moxcms reads, or it maps every probe colour to itself within a
-/// level (an sRGB profile, which Skia also leaves alone), so that its images stay exact.
-pub(crate) fn transform_to_srgb(icc: &[u8]) -> Option<Transform> {
-    cached_transform(icc, TransformKind::RgbToSrgb, |icc| {
+/// The in-place transform from `icc`'s colour space to sRGB, `None` when there is nothing to
+/// convert: the profile is not an RGB one moxcms reads, or it maps every probe colour to itself
+/// within a level (an sRGB profile, which Skia also leaves alone), so that its images stay exact.
+pub(crate) fn transform_to_srgb(icc: &[u8]) -> Option<InPlaceTransform> {
+    cached_in_place(icc, InPlaceKind::RgbToSrgb, |icc| {
         let profile = ColorProfile::new_from_slice(icc).ok()?;
         if profile.color_space != DataColorSpace::Rgb {
             return None;
         }
         let srgb = ColorProfile::new_srgb();
         let transform =
-            profile.create_transform_8bit(Layout::Rgba, &srgb, Layout::Rgba, TransformOptions::default()).ok()?;
-        let mut mapped = [0u8; PROBE_LEN];
-        transform.transform(&PROBE, &mut mapped).ok()?;
+            profile.create_in_place_transform_8bit(Layout::Rgba, &srgb, TransformOptions::default()).ok()?;
+        let mut mapped = PROBE;
+        transform.transform(&mut mapped).ok()?;
         let identity = PROBE.iter().zip(&mapped).all(|(a, b)| a.abs_diff(*b) <= 1);
         (!identity).then_some(transform)
     })
@@ -215,8 +366,8 @@ pub fn is_cmyk(icc: &[u8]) -> bool {
         && ColorProfile::new_from_slice(icc).is_ok_and(|p| p.color_space == DataColorSpace::Cmyk)
 }
 
-fn cmyk_transform(icc: &[u8], kind: TransformKind, dst_profile: fn() -> ColorProfile, cmyk: &[u8]) -> Option<Vec<u8>> {
-    let transform = cached_transform(icc, kind, |icc| {
+fn cmyk_transform(icc: &[u8], kind: CmykKind, dst_profile: fn() -> ColorProfile, cmyk: &[u8]) -> Option<Vec<u8>> {
+    let transform = cached_cmyk(icc, kind, |icc| {
         let profile = ColorProfile::new_from_slice(icc).ok()?;
         if profile.color_space != DataColorSpace::Cmyk {
             return None;
@@ -242,12 +393,12 @@ fn cmyk_transform(icc: &[u8], kind: TransformKind, dst_profile: fn() -> ColorPro
 
 /// Converts Adobe-inverted 4-byte CMYK JPEG samples to RGBA8 sRGB using `icc`.
 pub fn cmyk_to_srgb(icc: &[u8], cmyk: &[u8]) -> Option<Vec<u8>> {
-    cmyk_transform(icc, TransformKind::CmykToSrgb, ColorProfile::new_srgb, cmyk)
+    cmyk_transform(icc, CmykKind::CmykToSrgb, ColorProfile::new_srgb, cmyk)
 }
 
 /// Converts Adobe-inverted 4-byte CMYK JPEG samples to RGBA8 Display P3 using `icc`.
 pub fn cmyk_to_display_p3(icc: &[u8], cmyk: &[u8]) -> Option<Vec<u8>> {
-    cmyk_transform(icc, TransformKind::CmykToDisplayP3, ColorProfile::new_display_p3, cmyk)
+    cmyk_transform(icc, CmykKind::CmykToDisplayP3, ColorProfile::new_display_p3, cmyk)
 }
 
 /// Converts `rgba` (RGBA8, unpremultiplied) from `icc`'s RGB colour space to Display P3.
@@ -255,13 +406,13 @@ pub fn cmyk_to_display_p3(icc: &[u8], cmyk: &[u8]) -> Option<Vec<u8>> {
 /// `icc` is already Display P3 (pixels left untouched), or `Some(true)` after converting.
 pub fn to_display_p3(icc: &[u8], rgba: &mut [u8]) -> Option<bool> {
     transform_to_srgb(icc)?;
-    let transform = cached_transform(icc, TransformKind::RgbToDisplayP3, |icc| {
+    let transform = cached_in_place(icc, InPlaceKind::RgbToDisplayP3, |icc| {
         let profile = ColorProfile::new_from_slice(icc).ok()?;
         let p3 = ColorProfile::new_display_p3();
         let transform =
-            profile.create_transform_8bit(Layout::Rgba, &p3, Layout::Rgba, TransformOptions::default()).ok()?;
-        let mut mapped = [0u8; PROBE_LEN];
-        transform.transform(&PROBE, &mut mapped).ok()?;
+            profile.create_in_place_transform_8bit(Layout::Rgba, &p3, TransformOptions::default()).ok()?;
+        let mut mapped = PROBE;
+        transform.transform(&mut mapped).ok()?;
         let identity = PROBE.iter().zip(&mapped).all(|(a, b)| a.abs_diff(*b) <= 1);
         (!identity).then_some(transform)
     });
@@ -272,13 +423,9 @@ pub fn to_display_p3(icc: &[u8], rgba: &mut [u8]) -> Option<bool> {
     Some(true)
 }
 
-/// The ICC profile standing for a PNG's `cICP` chunk (PNG 3rd ed. § 11.3.2.5), `None` when the file has none or
-/// its colour space is sRGB already or one this does not convert. cICP takes precedence over `iCCP`. Only the
-/// RGB, full-range forms are read (matrix coefficients 0, full range 1): Display P3 (primaries 12) and
-/// BT.2020 (primaries 9) with an sRGB / BT.709-family transfer.
-pub fn png_cicp_profile(png: &[u8]) -> Option<Vec<u8>> {
+/// Parses a PNG's `cICP` chunk before the first `IDAT` without allocating or encoding an ICC profile.
+pub(crate) fn png_cicp_space(png: &[u8]) -> Option<CicpSpace> {
     let mut rest = png.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
-    // The chunk must come before the first IDAT.
     while rest.len() >= 12 {
         let length = u32::from_be_bytes(rest[..4].try_into().ok()?) as usize;
         let kind = &rest[4..8];
@@ -287,25 +434,36 @@ pub fn png_cicp_profile(png: &[u8]) -> Option<Vec<u8>> {
         }
         let data = rest.get(8..8usize.checked_add(length)?)?;
         if kind == b"cICP" {
-            let &[primaries, transfer, matrix, range] = data else { return None };
-            if matrix != 0 || range != 1 {
-                return None;
-            }
-            let profile = match (primaries, transfer) {
-                (12, 13 | 1 | 6) => ColorProfile::new_display_p3(),
-                (9, 1 | 6 | 14 | 15) => ColorProfile::new_bt2020(),
-                _ => return None,
-            };
-            return profile.encode().ok();
+            return parse_cicp_chunk(data);
         }
         rest = rest.get(12usize.checked_add(length)?..)?;
     }
     None
 }
 
+/// The ICC profile standing for a PNG's `cICP` chunk (PNG 3rd ed. § 11.3.2.5), `None` when the file has none or
+/// its colour space is sRGB already or one this does not convert. cICP takes precedence over `iCCP`. Only the
+/// RGB, full-range forms are read (matrix coefficients 0, full range 1): Display P3 (primaries 12) and
+/// BT.2020 (primaries 9) with an sRGB / BT.709-family transfer.
+pub fn png_cicp_profile(png: &[u8]) -> Option<Vec<u8>> {
+    let profile = match png_cicp_space(png)? {
+        CicpSpace::DisplayP3 => ColorProfile::new_display_p3(),
+        CicpSpace::Bt2020 => ColorProfile::new_bt2020(),
+    };
+    profile.encode().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn u16_to_u8_exact_matches_division() {
+        for v in 0..=u16::MAX {
+            let expected = ((u32::from(v) * 255 + 32768) / 65535) as u8;
+            assert_eq!(u16_to_u8_exact(v), expected, "mismatch at {v}");
+        }
+    }
 
     /// An sRGB profile changes nothing; one with red and green swapped swaps them.
     #[test]

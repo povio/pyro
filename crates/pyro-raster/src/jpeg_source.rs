@@ -6,36 +6,70 @@
 //! Only a file a PDF reader shows as the decoder did is kept ([`embeddable`]); every other
 //! image prints its pixels, as before.
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, LazyLock, Mutex};
+
+use rustc_hash::FxHashMap;
 
 use crate::Reservation;
 
-type Sources = Mutex<Option<HashMap<u64, (Arc<Vec<u8>>, Reservation)>>>;
+const SHARDS: usize = 16;
+type Shard = Mutex<FxHashMap<u64, (Arc<Vec<u8>>, Reservation)>>;
 
 /// Sources by the id of the blob of pixels decoded from them, each held while its pixels are.
-static SOURCES: Sources = Mutex::new(None);
+/// Sharded to avoid cross-thread contention during parallel `Admitted::decode` and drops.
+static SOURCES: LazyLock<[Shard; SHARDS]> =
+    LazyLock::new(|| std::array::from_fn(|_| Mutex::new(FxHashMap::default())));
+
+#[inline(always)]
+fn shard(id: u64) -> &'static Shard {
+    &SOURCES[(id as usize) & (SHARDS - 1)]
+}
 
 /// The JPEG file the pixels in the blob `id` were decoded from, without its metadata, when a
 /// PDF reader shows that file as these pixels: see [`embeddable`].
 pub fn jpeg_source(id: u64) -> Option<Arc<Vec<u8>>> {
-    let sources = SOURCES.lock().unwrap_or_else(|err| err.into_inner());
-    Some(sources.as_ref()?.get(&id)?.0.clone())
+    let sources = shard(id).lock().unwrap_or_else(|err| err.into_inner());
+    Some(sources.get(&id)?.0.clone())
 }
 
 pub(crate) fn keep(id: u64, source: Vec<u8>, charge: Reservation) {
-    let mut sources = SOURCES.lock().unwrap_or_else(|err| err.into_inner());
-    sources.get_or_insert_with(HashMap::new).insert(id, (Arc::new(source), charge));
+    let mut sources = shard(id).lock().unwrap_or_else(|err| err.into_inner());
+    sources.insert(id, (Arc::new(source), charge));
 }
 
 pub(crate) fn forget(id: u64) {
     let removed = {
-        let mut sources = SOURCES.lock().unwrap_or_else(|err| err.into_inner());
-        sources.as_mut().and_then(|sources| sources.remove(&id))
+        let mut sources = shard(id).lock().unwrap_or_else(|err| err.into_inner());
+        sources.remove(&id)
     };
     drop(removed);
+}
+
+/// SWAR 8-byte-at-a-time finder for `0xFF` in JPEG entropy-coded scan data.
+#[inline]
+fn find_byte_ff(haystack: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    let len = haystack.len();
+    while i + 8 <= len {
+        let word = u64::from_ne_bytes(haystack[i..i + 8].try_into().unwrap());
+        let inv = !word;
+        let has_zero = inv.wrapping_sub(0x0101_0101_0101_0101) & !inv & 0x8080_8080_8080_8080;
+        if has_zero != 0 {
+            #[cfg(target_endian = "little")]
+            let offset = (has_zero.trailing_zeros() >> 3) as usize;
+            #[cfg(target_endian = "big")]
+            let offset = (has_zero.leading_zeros() >> 3) as usize;
+            return Some(i + offset);
+        }
+        i += 8;
+    }
+    while i < len {
+        if haystack[i] == 0xff {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// The file `bytes` as a PDF can embed it, `None` when a PDF reader would not show it as the
@@ -124,7 +158,7 @@ pub(crate) fn embeddable(bytes: &[u8], width: u32, height: u32) -> Option<Vec<u8
     let rest = &bytes[scan..];
     let mut i = 0;
     let end = loop {
-        let rel = rest[i..].iter().position(|&b| b == 0xff)?;
+        let rel = find_byte_ff(&rest[i..])?;
         let pos = i + rel;
         if rest.get(pos + 1) == Some(&0xd9) {
             break pos + 2;

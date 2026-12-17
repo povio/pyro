@@ -1,7 +1,8 @@
-//! Animated PNG (APNG, PNG Third Edition) frame decoding, compositing, and playback timing.
+//! Animated PNG (APNG, PNG Third Edition) frame decoding, compositing, lazy frame
+//! materialization, and playback timing.
 
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use image::{ImageError, ImageResult};
 use linebender_resource_handle::Blob;
@@ -22,6 +23,8 @@ pub struct AnimatedRaster {
     /// Number of times to loop the animation; `0` means infinite looping.
     pub num_plays: u32,
     pub total_duration_ms: u64,
+    /// Cumulative end timestamps (ms) for O(log F) `frame_at` lookup.
+    prefix_ends: Vec<u64>,
 }
 
 impl PartialEq for AnimatedRaster {
@@ -35,7 +38,113 @@ impl PartialEq for AnimatedRaster {
     }
 }
 
+/// Format-specific incremental/lazy frame decoder backing an [`AnimatedRaster`].
+pub(crate) trait LazyFrameSource: Send + 'static {
+    /// Materializes frames up through `target_index` (inclusive), populating `slots[i]`.
+    fn decode_up_to(&mut self, target_index: usize, slots: &[Arc<OnceLock<Arc<Pixels>>>]);
+}
+
+struct LazyDriver {
+    fallback: Arc<Pixels>,
+    slots: Arc<[Arc<OnceLock<Arc<Pixels>>>]>,
+    source: Mutex<Option<Box<dyn LazyFrameSource>>>,
+}
+
+impl LazyDriver {
+    fn materialize<'a>(&self, index: usize, slot: &'a OnceLock<Arc<Pixels>>) -> &'a Arc<Pixels> {
+        if let Some(px) = slot.get() {
+            return px;
+        }
+        let mut guard = self.source.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(px) = slot.get() {
+            return px;
+        }
+        if let Some(src) = guard.as_mut() {
+            src.decode_up_to(index, &self.slots);
+        }
+        if self.slots.iter().all(|s| s.get().is_some()) {
+            *guard = None;
+        }
+        drop(guard);
+        slot.get_or_init(|| self.fallback.clone())
+    }
+}
+
+struct LazyFrameBlob {
+    index: usize,
+    slot: Arc<OnceLock<Arc<Pixels>>>,
+    driver: Arc<LazyDriver>,
+}
+
+impl AsRef<[u8]> for LazyFrameBlob {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        if let Some(px) = self.slot.get() {
+            return px.as_ref().as_ref();
+        }
+        self.driver.materialize(self.index, &self.slot).as_ref().as_ref()
+    }
+}
+
 impl AnimatedRaster {
+    pub(crate) fn new(frames: Vec<AnimatedFrame>, num_plays: u32, total_duration_ms: u64) -> Self {
+        let mut prefix_ends = Vec::with_capacity(frames.len());
+        let mut acc = 0u64;
+        for f in &frames {
+            acc = acc.saturating_add(u64::from(f.delay_ms));
+            prefix_ends.push(acc);
+        }
+        Self { frames, num_plays, total_duration_ms, prefix_ends }
+    }
+
+    /// Builds an [`AnimatedRaster`] where frame 0 is already decoded (`frame0`) and frames
+    /// `1..delays_ms.len()` are decoded on demand by `source` the first time their `Blob::data()`
+    /// is read.
+    pub(crate) fn from_lazy(
+        frame0: Arc<Pixels>,
+        delays_ms: &[u32],
+        num_plays: u32,
+        source: impl LazyFrameSource,
+    ) -> (Blob<u8>, Self) {
+        debug_assert!(!delays_ms.is_empty());
+        let n = delays_ms.len();
+        let mut slots_vec: Vec<Arc<OnceLock<Arc<Pixels>>>> = Vec::with_capacity(n);
+        let slot0 = Arc::new(OnceLock::new());
+        let _ = slot0.set(frame0.clone());
+        slots_vec.push(slot0);
+        for _ in 1..n {
+            slots_vec.push(Arc::new(OnceLock::new()));
+        }
+        let slots: Arc<[Arc<OnceLock<Arc<Pixels>>>]> = slots_vec.into();
+        let driver = Arc::new(LazyDriver {
+            fallback: frame0.clone(),
+            slots: slots.clone(),
+            source: Mutex::new(Some(Box::new(source))),
+        });
+
+        let first_blob = Blob::new(frame0);
+        let mut frames = Vec::with_capacity(n);
+        let mut prefix_ends = Vec::with_capacity(n);
+        let mut total_duration_ms = 0u64;
+
+        for (i, &delay_ms) in delays_ms.iter().enumerate() {
+            total_duration_ms = total_duration_ms.saturating_add(u64::from(delay_ms));
+            prefix_ends.push(total_duration_ms);
+            let blob = if i == 0 {
+                first_blob.clone()
+            } else {
+                Blob::new(Arc::new(LazyFrameBlob {
+                    index: i,
+                    slot: slots[i].clone(),
+                    driver: driver.clone(),
+                }))
+            };
+            frames.push(AnimatedFrame { blob, delay_ms });
+        }
+
+        (first_blob, Self { frames, num_plays, total_duration_ms, prefix_ends })
+    }
+
     /// Returns the composited frame blob to display at `elapsed_ms` since animation start.
     pub fn frame_at(&self, elapsed_ms: f64) -> &Blob<u8> {
         debug_assert!(!self.frames.is_empty());
@@ -51,15 +160,13 @@ impl AnimatedRaster {
         if total <= 0.0 {
             return &self.frames.last().unwrap().blob;
         }
-        let mut pos = elapsed_ms % total;
-        for frame in &self.frames {
-            let delay = f64::from(frame.delay_ms);
-            if pos < delay {
-                return &frame.blob;
-            }
-            pos -= delay;
+        let pos = elapsed_ms % total;
+        let idx = self.prefix_ends.partition_point(|&end| (end as f64) <= pos);
+        if idx < self.frames.len() {
+            &self.frames[idx].blob
+        } else {
+            &self.frames.last().unwrap().blob
         }
-        &self.frames.last().unwrap().blob
     }
 }
 
@@ -90,6 +197,53 @@ pub(crate) fn is_apng(bytes: &[u8]) -> bool {
     false
 }
 
+/// Fast APNG chunk header scan: extracts `(num_frames, num_plays, delays_ms)` from `acTL` + `fcTL`
+/// chunks without decompressing any `IDAT`/`fdAT` payloads.
+fn scan_apng_metadata(bytes: &[u8]) -> Option<(u32, u32, Vec<u32>)> {
+    let mut rest = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
+    let mut num_frames = 0u32;
+    let mut num_plays = 0u32;
+    let mut delays = Vec::new();
+    while rest.len() >= 12 {
+        let length = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+        let kind = &rest[4..8];
+        let chunk_end = 12usize.checked_add(length)?;
+        if chunk_end > rest.len() {
+            break;
+        }
+        let data = &rest[8..8 + length];
+        if kind == b"acTL" && length == 8 {
+            num_frames = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+            num_plays = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+            if num_frames == 0 || num_frames > MAX_APNG_FRAMES {
+                return None;
+            }
+            delays.reserve(num_frames as usize);
+        } else if kind == b"fcTL" && length == 26 {
+            let delay_num = u16::from_be_bytes([data[20], data[21]]);
+            let delay_den = u16::from_be_bytes([data[22], data[23]]);
+            let den = if delay_den == 0 { 100u64 } else { u64::from(delay_den) };
+            let delay_ms = if delay_num == 0 {
+                0u32
+            } else {
+                ((u64::from(delay_num) * 1000 + den / 2) / den).min(u64::from(u32::MAX)) as u32
+            };
+            delays.push(delay_ms);
+            if delays.len() >= MAX_APNG_FRAMES as usize {
+                break;
+            }
+        } else if kind == b"IEND" {
+            break;
+        }
+        rest = &rest[chunk_end..];
+    }
+    if num_frames == 0 || delays.is_empty() {
+        return None;
+    }
+    delays.truncate(num_frames as usize);
+    Some((num_frames, num_plays, delays))
+}
+
 /// Maximum number of frames we pre-composite for a single APNG so hostile files cannot exhaust
 /// the page raster budget.
 const MAX_APNG_FRAMES: u32 = 256;
@@ -101,13 +255,132 @@ fn decode_error(msg: impl Into<String>) -> ImageError {
     ))
 }
 
-/// Decodes an APNG into a `Raster` whose `blob` is frame 0 and `animation` holds all composited
-/// frames. Returns `Ok(None)` if the PNG is not actually animated (e.g. missing `acTL`).
+struct ApngLazySource {
+    reader: png::Reader<Cursor<Arc<[u8]>>>,
+    canvas: Vec<u8>,
+    srgb_canvas: Option<Vec<u8>>,
+    srgb_xform: Option<icc::InPlaceTransform>,
+    raw_buf: Vec<u8>,
+    canvas_w: u32,
+    canvas_h: u32,
+    next_frame_idx: usize,
+    total_frames: usize,
+    page: PageRasters,
+}
+
+impl ApngLazySource {
+    fn decode_next_frame(&mut self) -> Option<Arc<Pixels>> {
+        if self.next_frame_idx >= self.total_frames {
+            return None;
+        }
+        let frame_idx = self.next_frame_idx;
+        if let Some(needed) = self.reader.output_buffer_size() {
+            if self.raw_buf.len() < needed {
+                self.raw_buf.resize(needed, 0);
+            }
+        }
+        let output_info = self.reader.next_frame(&mut self.raw_buf).ok()?;
+        let fc = *self.reader.info().frame_control()?;
+        let fw = output_info.width;
+        let fh = output_info.height;
+        let fx = fc.x_offset;
+        let fy = fc.y_offset;
+        if fx.saturating_add(fw) > self.canvas_w || fy.saturating_add(fh) > self.canvas_h {
+            return None;
+        }
+
+        let saved_prev = if fc.dispose_op == png::DisposeOp::Previous && frame_idx > 0 {
+            Some(extract_region(&self.canvas, self.canvas_w, fx, fy, fw, fh))
+        } else {
+            None
+        };
+        let saved_prev_srgb = if fc.dispose_op == png::DisposeOp::Previous && frame_idx > 0 {
+            self.srgb_canvas
+                .as_deref()
+                .map(|sc| extract_region(sc, self.canvas_w, fx, fy, fw, fh))
+        } else {
+            None
+        };
+
+        let src = &self.raw_buf[..output_info.buffer_size()];
+        blend_subframe(
+            &mut self.canvas,
+            self.canvas_w,
+            src,
+            output_info.color_type,
+            fx,
+            fy,
+            fw,
+            fh,
+            fc.blend_op,
+        )
+        .ok()?;
+
+        let frame_pixels = if let (Some(xform), Some(srgb_canvas)) =
+            (self.srgb_xform.as_deref(), self.srgb_canvas.as_mut())
+        {
+            // Only copy and ICC-convert the dirty subframe rectangle `(fx, fy, fw, fh)`!
+            update_srgb_dirty_rect(&self.canvas, srgb_canvas, self.canvas_w, fx, fy, fw, fh, xform);
+            srgb_canvas.clone()
+        } else {
+            self.canvas.clone()
+        };
+
+        // Apply disposal operation to the canvas(es) for the NEXT frame.
+        match fc.dispose_op {
+            png::DisposeOp::None => {}
+            png::DisposeOp::Background => {
+                clear_region(&mut self.canvas, self.canvas_w, fx, fy, fw, fh);
+                if let Some(srgb_canvas) = self.srgb_canvas.as_mut() {
+                    clear_region(srgb_canvas, self.canvas_w, fx, fy, fw, fh);
+                }
+            }
+            png::DisposeOp::Previous => {
+                if let Some(prev) = saved_prev {
+                    restore_region(&mut self.canvas, self.canvas_w, fx, fy, fw, fh, &prev);
+                } else {
+                    clear_region(&mut self.canvas, self.canvas_w, fx, fy, fw, fh);
+                }
+                if let Some(srgb_canvas) = self.srgb_canvas.as_mut() {
+                    if let Some(prev_srgb) = saved_prev_srgb {
+                        restore_region(srgb_canvas, self.canvas_w, fx, fy, fw, fh, &prev_srgb);
+                    } else {
+                        clear_region(srgb_canvas, self.canvas_w, fx, fy, fw, fh);
+                    }
+                }
+            }
+        }
+
+        self.next_frame_idx += 1;
+        let charge = self.page.reserve(frame_pixels.capacity()).ok()?;
+        Some(Arc::new(Pixels(frame_pixels, charge, Default::default())))
+    }
+}
+
+impl LazyFrameSource for ApngLazySource {
+    fn decode_up_to(&mut self, target_index: usize, slots: &[Arc<OnceLock<Arc<Pixels>>>]) {
+        while self.next_frame_idx <= target_index && self.next_frame_idx < slots.len() {
+            let idx = self.next_frame_idx;
+            match self.decode_next_frame() {
+                Some(px) => {
+                    let _ = slots[idx].set(px);
+                }
+                None => break,
+            }
+        }
+    }
+}
+
+/// Decodes an APNG into a `Raster` whose `blob` is frame 0 and `animation` lazily decodes
+/// frames `1..N` on demand with dirty-rect ICC conversion. Returns `Ok(None)` if the PNG is
+/// not actually animated (e.g. missing `acTL`).
 pub(crate) fn decode_apng(
     bytes: &[u8],
     first_charge: &mut Option<Reservation>,
 ) -> ImageResult<Option<Raster>> {
-    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    let owned: Arc<[u8]> = Arc::from(bytes);
+    let mut decoder = png::Decoder::new(Cursor::new(owned));
+    decoder.set_ignore_text_chunk(true);
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().map_err(|e| decode_error(e.to_string()))?;
 
@@ -135,11 +408,11 @@ pub(crate) fn decode_apng(
         return Err(limit());
     }
 
-    let profile = icc::png_cicp_profile(bytes).or(icc_profile);
-    let srgb_xform = profile.as_deref().and_then(icc::transform_to_srgb);
+    let srgb_xform = icc::png_cicp_space(bytes)
+        .and_then(icc::cicp_transform_to_srgb)
+        .or_else(|| icc_profile.as_deref().and_then(icc::transform_to_srgb));
     let page = PageRasters { used: charge_ref.0.clone(), ..Default::default() };
 
-    // Allocate decode buffer big enough for a full canvas frame.
     let buf_size = reader.output_buffer_size().ok_or_else(limit)?;
     let mut raw_buf = vec![0u8; buf_size];
 
@@ -149,114 +422,130 @@ pub(crate) fn decode_apng(
         reader.next_frame(&mut raw_buf).map_err(|e| decode_error(e.to_string()))?;
     }
 
+    // Decode frame 0 eagerly.
+    if let Some(needed) = reader.output_buffer_size() {
+        if raw_buf.len() < needed {
+            raw_buf.resize(needed, 0);
+        }
+    }
+    let output_info = reader.next_frame(&mut raw_buf).map_err(|e| decode_error(e.to_string()))?;
+    let fc0 = match reader.info().frame_control() {
+        Some(fc) => *fc,
+        None => return Err(decode_error("missing fcTL for APNG frame")),
+    };
+    let (fw, fh, fx, fy) = (output_info.width, output_info.height, fc0.x_offset, fc0.y_offset);
+    if fx.saturating_add(fw) > canvas_w || fy.saturating_add(fh) > canvas_h {
+        return Err(decode_error("APNG frame exceeds canvas bounds"));
+    }
+
     let mut canvas = vec![0u8; frame_bytes];
-    let mut frames: Vec<AnimatedFrame> = Vec::with_capacity(num_frames as usize);
-    let mut total_duration_ms: u64 = 0;
+    let src = &raw_buf[..output_info.buffer_size()];
+    blend_subframe(&mut canvas, canvas_w, src, output_info.color_type, fx, fy, fw, fh, fc0.blend_op)?;
 
-    for frame_idx in 0..num_frames {
-        // Ensure raw_buf is large enough for this frame (subframes are <= canvas size).
-        if let Some(needed) = reader.output_buffer_size() {
-            if raw_buf.len() < needed {
-                raw_buf.resize(needed, 0);
-            }
-        }
-        let output_info = match reader.next_frame(&mut raw_buf) {
-            Ok(info) => info,
-            Err(_) if !frames.is_empty() => break,
-            Err(e) => return Err(decode_error(e.to_string())),
-        };
-        let fc = match reader.info().frame_control() {
-            Some(fc) => *fc,
-            None => return Err(decode_error("missing fcTL for APNG frame")),
-        };
-
-        let fw = output_info.width;
-        let fh = output_info.height;
-        let fx = fc.x_offset;
-        let fy = fc.y_offset;
-        if fx.saturating_add(fw) > canvas_w || fy.saturating_add(fh) > canvas_h {
-            return Err(decode_error("APNG frame exceeds canvas bounds"));
-        }
-
-        // Save previous canvas region if dispose_op is Previous (and not frame 0, where
-        // Previous is equivalent to Background per APNG spec).
-        let saved_prev = if fc.dispose_op == png::DisposeOp::Previous && frame_idx > 0 {
-            Some(extract_region(&canvas, canvas_w, fx, fy, fw, fh))
-        } else {
-            None
-        };
-
-        // Decode subframe pixels to RGBA8 and blend onto canvas.
-        let src = &raw_buf[..output_info.buffer_size()];
-        blend_subframe(
-            &mut canvas,
-            canvas_w,
-            src,
-            output_info.color_type,
-            fx,
-            fy,
-            fw,
-            fh,
-            fc.blend_op,
-        )?;
-
-        // Snapshot composited canvas for this frame, applying cICP / ICC color conversion.
-        let mut frame_pixels = canvas.clone();
+    if num_frames == 1 {
         if let Some(xform) = &srgb_xform {
-            icc::apply_srgb_transform(xform.as_ref(), &mut frame_pixels);
+            icc::apply_srgb_transform(xform.as_ref(), &mut canvas);
         }
-
-        let charge = match first_charge.take() {
-            Some(c) => c,
-            None => page.reserve(frame_pixels.capacity())?,
-        };
-        let pixels = Arc::new(Pixels(frame_pixels, charge, Default::default()));
-        let blob = Blob::new(pixels);
-
-        let den = if fc.delay_den == 0 { 100u64 } else { u64::from(fc.delay_den) };
-        let delay_ms = if fc.delay_num == 0 {
-            0u32
-        } else {
-            ((u64::from(fc.delay_num) * 1000 + den / 2) / den).min(u64::from(u32::MAX)) as u32
-        };
-        total_duration_ms = total_duration_ms.saturating_add(u64::from(delay_ms));
-        frames.push(AnimatedFrame { blob, delay_ms });
-
-        // Apply disposal operation to the canvas for the NEXT frame.
-        match fc.dispose_op {
-            png::DisposeOp::None => {}
-            png::DisposeOp::Background => {
-                clear_region(&mut canvas, canvas_w, fx, fy, fw, fh);
-            }
-            png::DisposeOp::Previous => {
-                if let Some(prev) = saved_prev {
-                    restore_region(&mut canvas, canvas_w, fx, fy, fw, fh, &prev);
-                } else {
-                    clear_region(&mut canvas, canvas_w, fx, fy, fw, fh);
-                }
-            }
-        }
+        let charge0 = first_charge.take().ok_or_else(limit)?;
+        let frame0 = Arc::new(Pixels(canvas, charge0, Default::default()));
+        return Ok(Some(Raster {
+            width: canvas_w,
+            height: canvas_h,
+            blob: Blob::new(frame0),
+            orientation: 1,
+            animation: None,
+            density: (1.0, 1.0),
+        }));
     }
 
-    if frames.is_empty() {
-        return Ok(None);
-    }
-
-    let first_blob = frames[0].blob.clone();
-    let animation = if frames.len() > 1 {
-        Some(Arc::new(AnimatedRaster { frames, num_plays, total_duration_ms }))
+    let (frame0_pixels, mut srgb_canvas) = if let Some(xform) = &srgb_xform {
+        let mut sc = canvas.clone();
+        icc::apply_srgb_transform(xform.as_ref(), &mut sc);
+        let snap = sc.clone();
+        (snap, Some(sc))
     } else {
-        None
+        (canvas.clone(), None)
     };
 
+    let charge0 = first_charge.take().ok_or_else(limit)?;
+    let frame0 = Arc::new(Pixels(frame0_pixels, charge0, Default::default()));
+
+    // Apply frame 0 disposal to `canvas` (and `srgb_canvas`) before handing off to lazy decoder.
+    match fc0.dispose_op {
+        png::DisposeOp::None => {}
+        png::DisposeOp::Background | png::DisposeOp::Previous => {
+            clear_region(&mut canvas, canvas_w, fx, fy, fw, fh);
+            if let Some(sc) = srgb_canvas.as_mut() {
+                clear_region(sc, canvas_w, fx, fy, fw, fh);
+            }
+        }
+    }
+
+    let delays_ms = scan_apng_metadata(bytes)
+        .map(|(_, _, d)| d)
+        .filter(|d| d.len() >= 2)
+        .unwrap_or_else(|| {
+            let den = if fc0.delay_den == 0 { 100u64 } else { u64::from(fc0.delay_den) };
+            let d0 = if fc0.delay_num == 0 {
+                0u32
+            } else {
+                ((u64::from(fc0.delay_num) * 1000 + den / 2) / den).min(u64::from(u32::MAX)) as u32
+            };
+            vec![d0; num_frames as usize]
+        });
+
+    let total_frames = delays_ms.len();
+    let lazy_source = ApngLazySource {
+        reader,
+        canvas,
+        srgb_canvas,
+        srgb_xform,
+        raw_buf,
+        canvas_w,
+        canvas_h,
+        next_frame_idx: 1,
+        total_frames,
+        page,
+    };
+
+    let (first_blob, anim) = AnimatedRaster::from_lazy(frame0, &delays_ms, num_plays, lazy_source);
     Ok(Some(Raster {
         width: canvas_w,
         height: canvas_h,
         blob: first_blob,
         orientation: 1,
-        animation,
+        animation: Some(Arc::new(anim)),
         density: (1.0, 1.0),
     }))
+}
+
+fn update_srgb_dirty_rect(
+    src_canvas: &[u8],
+    srgb_canvas: &mut [u8],
+    canvas_w: u32,
+    fx: u32,
+    fy: u32,
+    fw: u32,
+    fh: u32,
+    xform: &dyn moxcms::InPlaceTransformExecutor<u8>,
+) {
+    let row_bytes = (fw as usize) * 4;
+    if row_bytes == 0 || fh == 0 {
+        return;
+    }
+    if fx == 0 && fw == canvas_w {
+        let start = (fy as usize) * (canvas_w as usize) * 4;
+        let len = (fh as usize) * row_bytes;
+        srgb_canvas[start..start + len].copy_from_slice(&src_canvas[start..start + len]);
+        icc::apply_srgb_transform(xform, &mut srgb_canvas[start..start + len]);
+        return;
+    }
+    for y in 0..fh {
+        let off = (((fy + y) as usize) * (canvas_w as usize) + (fx as usize)) * 4;
+        let dst_row = &mut srgb_canvas[off..off + row_bytes];
+        dst_row.copy_from_slice(&src_canvas[off..off + row_bytes]);
+        icc::apply_srgb_transform(xform, dst_row);
+    }
 }
 
 fn extract_region(canvas: &[u8], canvas_w: u32, fx: u32, fy: u32, fw: u32, fh: u32) -> Vec<u8> {
@@ -362,7 +651,6 @@ fn blend_subframe(
             }
         }
         (png::ColorType::Rgb, _) => {
-            // Rgb has alpha = 255 everywhere, so BlendOp::Over is identical to BlendOp::Source.
             for y in 0..fh_usize {
                 let s_off = y * src_row_bytes;
                 let d_off = ((fy as usize) + y) * canvas_stride + dst_x_off;
@@ -377,7 +665,6 @@ fn blend_subframe(
             }
         }
         (png::ColorType::Grayscale, _) => {
-            // Grayscale has alpha = 255 everywhere, so BlendOp::Over is identical to BlendOp::Source.
             for y in 0..fh_usize {
                 let s_off = y * src_row_bytes;
                 let d_off = ((fy as usize) + y) * canvas_stride + dst_x_off;

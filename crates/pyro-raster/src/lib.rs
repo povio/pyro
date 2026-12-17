@@ -441,20 +441,20 @@ fn find_jpeg_exif_tiff(bytes: &[u8]) -> Option<&[u8]> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-struct CacheKey {
+pub(crate) struct CacheKey {
     hash: u64,
     len: usize,
 }
 
 impl CacheKey {
     #[inline]
-    fn of(bytes: &[u8]) -> Self {
+    pub(crate) fn of(bytes: &[u8]) -> Self {
         Self { hash: xxhash_rust::xxh3::xxh3_64(bytes), len: bytes.len() }
     }
 }
 
 const LRU_NONE: usize = usize::MAX;
-const MAX_CACHE_ENTRIES: usize = 64;
+const MAX_CACHE_ENTRIES: usize = 4096;
 
 #[derive(Debug)]
 struct LruNode {
@@ -472,6 +472,7 @@ struct RasterCache {
     head: usize,
     /// Most recently used (back).
     tail: usize,
+    max_entries: usize,
 }
 
 impl Default for RasterCache {
@@ -482,6 +483,7 @@ impl Default for RasterCache {
             free: Vec::new(),
             head: LRU_NONE,
             tail: LRU_NONE,
+            max_entries: MAX_CACHE_ENTRIES,
         }
     }
 }
@@ -648,11 +650,16 @@ pub struct SourceLease {
     bytes: Arc<Vec<u8>>,
     registry: Weak<SourceRegistry>,
     reservation: Reservation,
+    digest: std::sync::OnceLock<CacheKey>,
 }
 
 impl SourceLease {
     pub fn belongs_to(&self, page: &PageRasters) -> bool { self.reservation.belongs_to(page) }
     pub fn bytes(&self) -> &Arc<Vec<u8>> { &self.bytes }
+    #[inline]
+    fn digest(&self) -> CacheKey {
+        *self.digest.get_or_init(|| CacheKey::of(&self.bytes))
+    }
 }
 
 impl PartialEq for SourceLease {
@@ -723,7 +730,12 @@ impl PageRasters {
         let key = Arc::as_ptr(&bytes) as usize;
         if let Some(lease) = registry.get(&key).and_then(Weak::upgrade) { return Ok(lease); }
         let reservation = self.reserve(bytes.capacity().checked_add(std::mem::size_of::<SourceLease>()).ok_or_else(limit)?)?;
-        let lease = Arc::new(SourceLease { bytes, reservation, registry: Arc::downgrade(&self.sources) });
+        let lease = Arc::new(SourceLease {
+            bytes,
+            reservation,
+            registry: Arc::downgrade(&self.sources),
+            digest: std::sync::OnceLock::new(),
+        });
         registry.insert(key, Arc::downgrade(&lease));
         Ok(lease)
     }
@@ -742,6 +754,23 @@ impl PageRasters {
 
     pub fn decode(&self, bytes: &[u8]) -> ImageResult<Raster> {
         self.decode_prepared(bytes, None)
+    }
+
+    /// Decodes a retained [`SourceLease`], reusing its cached `xxh3_64` digest to avoid
+    /// re-hashing the compressed file on every cache hit.
+    pub fn decode_lease(&self, lease: &SourceLease) -> ImageResult<Raster> {
+        let bytes = lease.bytes();
+        if !capture::charge(bytes.len().div_ceil(64).saturating_mul(64)) {
+            return Err(limit());
+        }
+        let digest = lease.digest();
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(result) = cache.get(&digest) {
+                return Ok(result);
+            }
+        }
+        self.decode_with_digest(bytes, digest, None)
     }
 
     /// Reserves what decoding `bytes` takes, for a decode ahead of the file's turn on another
@@ -780,7 +809,6 @@ impl PageRasters {
         // (A capture budget charges the decode it sees: one made ahead is made again.)
         let prepared = prepared.filter(|_| !capture::active());
         if !capture::charge(bytes.len().div_ceil(64).saturating_mul(64)) { return Err(limit()); }
-        let format = guess_raster_format(bytes)?;
         let digest = match &prepared {
             Some(prepared) => prepared.ahead.1,
             None => CacheKey::of(bytes),
@@ -791,11 +819,16 @@ impl PageRasters {
                 return Ok(result);
             }
         }
+        self.decode_with_digest(bytes, digest, prepared)
+    }
+
+    fn decode_with_digest(&self, bytes: &[u8], digest: CacheKey, prepared: Option<Prepared>) -> ImageResult<Raster> {
+        let format = guess_raster_format(bytes)?;
         if let Some(prepared) = prepared {
             let raster = prepared.result?;
             let mut cache = self.cache.lock().unwrap_or_else(|err| err.into_inner());
             if !cache.contains(&digest) {
-                while cache.len() >= MAX_CACHE_ENTRIES { cache.pop_front(); }
+                while cache.len() >= cache.max_entries { cache.pop_front(); }
                 if let Ok(key) = self.reserve(std::mem::size_of::<Entry>()) {
                     cache.insert(digest, key, raster.clone());
                 }
@@ -822,7 +855,7 @@ impl PageRasters {
         drop(scratch);
         let mut cache = self.cache.lock().unwrap_or_else(|err| err.into_inner());
         if !cache.contains(&digest) {
-            while cache.len() >= MAX_CACHE_ENTRIES { cache.pop_front(); }
+            while cache.len() >= cache.max_entries { cache.pop_front(); }
             if let Ok(key) = self.reserve(std::mem::size_of::<Entry>()) {
                 cache.insert(digest, key, raster.clone());
             }
@@ -945,6 +978,38 @@ fn decode_reserved(
             source = jpeg_source::embeddable(bytes, image.width(), image.height());
         }
         (image, None, orientation)
+    } else if format == RasterFormat::Image(image::ImageFormat::WebP) {
+        let available = charge_slot.as_ref().ok_or_else(limit)?.1;
+        if let Some((w, h, exif_o, rgba)) = jxl::decode_webp_imageio(bytes, available) {
+            #[cfg(any(test, feature = "test-budgets"))]
+            PIXEL_DECODES.update(|count| count + 1);
+            if rgba_bytes(w.into(), h.into())? != available {
+                return Err(limit());
+            }
+            let pixels = image::RgbaImage::from_raw(w, h, rgba).ok_or_else(limit)?;
+            let orientation = Orientation::from_exif(exif_o).unwrap_or(Orientation::NoTransforms);
+            (image::DynamicImage::ImageRgba8(pixels), None, orientation)
+        } else {
+            let mut reader = image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::WebP);
+            let mut limits = Limits::default();
+            limits.max_alloc = Some(scratch.1 as u64);
+            reader.limits(limits);
+            let mut decoder = reader.into_decoder()?;
+            let (width, height) = decoder.dimensions();
+            if decoder.total_bytes() > scratch.1 as u64 || rgba_bytes(width.into(), height.into())? != available {
+                return Err(limit());
+            }
+            Limits::default().reserve(decoder.total_bytes())?;
+            let profile = decoder.icc_profile().ok().flatten();
+            let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+            #[cfg(any(test, feature = "test-budgets"))]
+            PIXEL_DECODES.update(|count| count + 1);
+            let decoded = contained(image::ImageFormat::WebP, || image::DynamicImage::from_decoder(decoder))?;
+            (decoded, profile, orientation)
+        }
+    } else if format == RasterFormat::Image(image::ImageFormat::Png) {
+        let available = charge_slot.as_ref().ok_or_else(limit)?.1;
+        decode_png_direct(bytes, available, scratch.1)?
     } else {
         let available = charge_slot.as_ref().ok_or_else(limit)?.1;
         let img_format = match format {
@@ -962,33 +1027,10 @@ fn decode_reserved(
         }
         Limits::default().reserve(decoder.total_bytes())?;
         let profile = decoder.icc_profile().ok().flatten();
-        // A PNG's cICP chunk names its colour space directly and wins over an embedded profile.
-        let profile = icc::png_cicp_profile(bytes).or(profile);
         let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-        // CSS Images 3 §5.1 / PNG spec: late eXIf chunks after the first IDAT must be ignored.
-        // The `image` crate's PNG decoder reads metadata chunks after IDAT too, so for PNGs,
-        // drop any orientation if eXIf only appears after IDAT, and fall back to a pre-IDAT
-        // `zTXt` "Raw profile type exif" chunk if present.
-        let orientation = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            if orientation != Orientation::NoTransforms && png_has_late_exif(bytes) {
-                Orientation::NoTransforms
-            } else if orientation == Orientation::NoTransforms {
-                png_ztxt_exif_orientation(bytes).unwrap_or(orientation)
-            } else {
-                orientation
-            }
-        } else {
-            orientation
-        };
         #[cfg(any(test, feature = "test-budgets"))]
         PIXEL_DECODES.update(|count| count + 1);
-        let decoded = match contained(img_format, || image::DynamicImage::from_decoder(decoder)) {
-            Ok(img) => img,
-            Err(err) if img_format == image::ImageFormat::Png => {
-                decode_png_progressive(bytes, width, height, scratch.1).ok_or(err)?
-            }
-            Err(err) => return Err(err),
-        };
+        let decoded = contained(img_format, || image::DynamicImage::from_decoder(decoder))?;
         (decoded, profile, orientation)
     };
     let raw_dims = (image.width(), image.height());
@@ -998,8 +1040,8 @@ fn decode_reserved(
     } else {
         (1.0, 1.0)
     };
-    if !already_oriented {
-        image.apply_orientation(orientation);
+    if !already_oriented && orientation != Orientation::NoTransforms {
+        apply_orientation_fast(&mut image, orientation);
     }
     let (width, height) = (image.width(), image.height());
     let pixels = if let Some(profile) = profile.as_deref() {
@@ -1038,6 +1080,330 @@ fn decode_reserved(
         jpeg_source::keep(blob.id(), source, charge);
     }
     Ok(Raster { width, height, blob, orientation: orientation.to_exif(), animation: None, density })
+}
+
+/// Pre-IDAT metadata extracted in a single scan of a PNG file.
+struct PngPreIdat {
+    cicp: Option<icc::CicpSpace>,
+    orientation: Orientation,
+}
+
+fn scan_png_pre_idat(png: &[u8]) -> PngPreIdat {
+    let mut cicp = None;
+    let mut exif_orientation = None;
+    let mut ztxt_orientation = None;
+    let Some(mut rest) = png.strip_prefix(b"\x89PNG\r\n\x1a\n") else {
+        return PngPreIdat { cicp: None, orientation: Orientation::NoTransforms };
+    };
+    while rest.len() >= 12 {
+        let Ok(len_bytes) = rest[..4].try_into() else { break };
+        let length = u32::from_be_bytes(len_bytes) as usize;
+        let kind = &rest[4..8];
+        if kind == b"IDAT" {
+            break;
+        }
+        let Some(body_end) = 8usize.checked_add(length) else { break };
+        let Some(body) = rest.get(8..body_end) else { break };
+        match kind {
+            b"cICP" if cicp.is_none() => {
+                cicp = icc::parse_cicp_chunk(body);
+            }
+            b"eXIf" if exif_orientation.is_none() => {
+                exif_orientation = tiff_orientation(body).and_then(Orientation::from_exif);
+            }
+            b"zTXt" if exif_orientation.is_none() && ztxt_orientation.is_none() => {
+                ztxt_orientation = parse_ztxt_exif_body(body);
+            }
+            _ => {}
+        }
+        let Some(next) = 12usize.checked_add(length).and_then(|n| rest.get(n..)) else { break };
+        rest = next;
+    }
+    PngPreIdat {
+        cicp,
+        orientation: exif_orientation.or(ztxt_orientation).unwrap_or(Orientation::NoTransforms),
+    }
+}
+
+fn parse_ztxt_exif_body(body: &[u8]) -> Option<Orientation> {
+    let nul = body.iter().position(|&b| b == 0)?;
+    if &body[..nul] != b"Raw profile type exif" || body.get(nul + 1) != Some(&0) {
+        return None;
+    }
+    let compressed = &body[nul + 2..];
+    let decompressed = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(compressed, 256 * 1024).ok()?;
+    let text = std::str::from_utf8(&decompressed).ok()?;
+    let mut lines = text.trim_start().lines();
+    let _profile_name = lines.next()?;
+    let _byte_len = lines.next()?;
+    let mut raw = Vec::new();
+    for line in lines {
+        let line = line.trim();
+        for pair in line.as_bytes().chunks_exact(2) {
+            let hi = (pair[0] as char).to_digit(16)? as u8;
+            let lo = (pair[1] as char).to_digit(16)? as u8;
+            raw.push((hi << 4) | lo);
+        }
+    }
+    let tiff = raw.strip_prefix(b"Exif\0\0").unwrap_or(&raw);
+    tiff_orientation(tiff).and_then(Orientation::from_exif)
+}
+
+/// Direct zero-copy PNG decode via `png::Decoder` (bypassing `image::ImageReader`'s intermediate
+/// RGB8/L8 `DynamicImage` allocation and `into_rgba8()` copy, and using cached static `cICP`
+/// transforms without encoding a temporary ICC profile).
+fn decode_png_direct(
+    bytes: &[u8],
+    available: usize,
+    scratch_limit: usize,
+) -> ImageResult<(image::DynamicImage, Option<Vec<u8>>, Orientation)> {
+    let png_err = |e: png::DecodingError| {
+        ImageError::Decoding(image::error::DecodingError::new(image::ImageFormat::Png.into(), e))
+    };
+    let pre = scan_png_pre_idat(bytes);
+
+    let mut dec = png::Decoder::new_with_limits(Cursor::new(bytes), png::Limits { bytes: scratch_limit });
+    dec.set_ignore_text_chunk(true);
+    let header_info = dec.read_header_info().map_err(png_err)?;
+    let (width, height) = (header_info.width, header_info.height);
+    if rgba_bytes(width.into(), height.into())? != available {
+        return Err(limit());
+    }
+    let is_16bit_rgb = header_info.bit_depth == png::BitDepth::Sixteen
+        && matches!(header_info.color_type, png::ColorType::Rgb | png::ColorType::Rgba);
+
+    // Preserve 16-bit samples only when 16-bit RGB/RGBA has a wide-gamut cICP or non-sRGB ICC profile.
+    // Otherwise STRIP_16 + ALPHA decodes straight into RGBA8 in a single buffer!
+    if is_16bit_rgb {
+        dec.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+    } else {
+        dec.set_transformations(
+            png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA,
+        );
+    }
+
+    let mut reader = dec.read_info().map_err(png_err)?;
+    let (color_type, bit_depth) = reader.output_color_type();
+    let out_bytes = reader.output_buffer_size().ok_or_else(limit)?;
+    if out_bytes > scratch_limit {
+        return Err(limit());
+    }
+    Limits::default().reserve(out_bytes as u64)?;
+
+    let icc_profile = if pre.cicp.is_none() {
+        reader.info().icc_profile.as_deref().map(|b| b.to_vec())
+    } else {
+        None
+    };
+
+    #[cfg(any(test, feature = "test-budgets"))]
+    PIXEL_DECODES.update(|count| count + 1);
+
+    let decode_res = contained(image::ImageFormat::Png, || -> ImageResult<Vec<u8>> {
+        match (color_type, bit_depth) {
+            (png::ColorType::Rgba, png::BitDepth::Eight) => {
+                let mut buf = vec![0u8; available];
+                reader.next_frame(&mut buf).map_err(png_err)?;
+                if let Some(space) = pre.cicp {
+                    if let Some(xform) = icc::cicp_transform_to_srgb(space) {
+                        icc::apply_srgb_transform(xform.as_ref(), &mut buf);
+                    }
+                } else if let Some(icc) = icc_profile.as_deref() {
+                    icc::to_srgb(icc, &mut buf);
+                }
+                Ok(buf)
+            }
+            (png::ColorType::GrayscaleAlpha, png::BitDepth::Eight) => {
+                let mut buf = vec![0u8; available];
+                let ga_len = (width as usize) * (height as usize) * 2;
+                reader.next_frame(&mut buf[..ga_len]).map_err(png_err)?;
+                // Expand GrayAlpha8 -> RGBA8 in-place backwards (zero extra allocation).
+                let pixel_count = (width as usize) * (height as usize);
+                for i in (0..pixel_count).rev() {
+                    let g = buf[i * 2];
+                    let a = buf[i * 2 + 1];
+                    let dst = i * 4;
+                    buf[dst] = g;
+                    buf[dst + 1] = g;
+                    buf[dst + 2] = g;
+                    buf[dst + 3] = a;
+                }
+                if let Some(space) = pre.cicp {
+                    if let Some(xform) = icc::cicp_transform_to_srgb(space) {
+                        icc::apply_srgb_transform(xform.as_ref(), &mut buf);
+                    }
+                } else if let Some(icc) = icc_profile.as_deref() {
+                    icc::to_srgb(icc, &mut buf);
+                }
+                Ok(buf)
+            }
+            (png::ColorType::Rgba, png::BitDepth::Sixteen) => {
+                let mut raw16 = vec![0u8; out_bytes];
+                reader.next_frame(&mut raw16).map_err(png_err)?;
+                if let Some(space) = pre.cicp {
+                    let samples: Vec<u16> =
+                        raw16.chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect();
+                    if let Some(rgba) = icc::cicp_to_srgb_16(space, &samples) {
+                        return Ok(rgba);
+                    }
+                } else if let Some(icc) = icc_profile.as_deref() {
+                    if icc::is_non_srgb_rgb(icc) {
+                        let samples: Vec<u16> =
+                            raw16.chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect();
+                        if let Some(rgba) = icc::to_srgb_16(icc, &samples) {
+                            return Ok(rgba);
+                        }
+                    }
+                }
+                // No wide-gamut ICC/cICP: strip 16-bit BE directly to 8-bit RGBA (exact capacity).
+                let mut rgba = Vec::with_capacity(available);
+                rgba.extend(raw16.chunks_exact(2).map(|b| b[0]));
+                Ok(rgba)
+            }
+            _ => Err(ImageError::Unsupported(image::error::UnsupportedError::from_format_and_kind(
+                image::ImageFormat::Png.into(),
+                image::error::UnsupportedErrorKind::GenericFeature("PNG color type".into()),
+            ))),
+        }
+    });
+
+    match decode_res {
+        Ok(rgba) => {
+            let img = image::RgbaImage::from_raw(width, height, rgba).ok_or_else(limit)?;
+            Ok((image::DynamicImage::ImageRgba8(img), None, pre.orientation))
+        }
+        Err(err) => {
+            if let Some(prog) = decode_png_progressive(bytes, width, height, scratch_limit) {
+                let fallback_profile = pre
+                    .cicp
+                    .and_then(|s| match s {
+                        icc::CicpSpace::DisplayP3 => moxcms::ColorProfile::new_display_p3().encode().ok(),
+                        icc::CicpSpace::Bt2020 => moxcms::ColorProfile::new_bt2020().encode().ok(),
+                    })
+                    .or(icc_profile);
+                Ok((prog, fallback_profile, pre.orientation))
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Cache-tiled 32x32 RGBA8 orientation transform (avoids L1/L2 thrashing on 90°/270° rotated photos).
+fn apply_orientation_fast(image: &mut image::DynamicImage, orientation: Orientation) {
+    let image::DynamicImage::ImageRgba8(img) = image else {
+        image.apply_orientation(orientation);
+        return;
+    };
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if w == 0 || h == 0 {
+        return;
+    }
+    const TILE: usize = 32;
+    let src = img.as_raw();
+    let src_px: &[[u8; 4]] = bytemuck_cast_rgba(src);
+    match orientation {
+        Orientation::NoTransforms => {}
+        Orientation::Rotate90 => {
+            let mut dst = vec![0u8; src.len()];
+            let dst_px = bytemuck_cast_rgba_mut(&mut dst);
+            let dst_w = h;
+            for ty in (0..h).step_by(TILE) {
+                let y_end = (ty + TILE).min(h);
+                for tx in (0..w).step_by(TILE) {
+                    let x_end = (tx + TILE).min(w);
+                    for y in ty..y_end {
+                        let s_row = &src_px[y * w..y * w + w];
+                        let dx = h - 1 - y;
+                        for x in tx..x_end {
+                            dst_px[x * dst_w + dx] = s_row[x];
+                        }
+                    }
+                }
+            }
+            if let Some(rotated) = image::RgbaImage::from_raw(h as u32, w as u32, dst) {
+                *img = rotated;
+            }
+        }
+        Orientation::Rotate270 => {
+            let mut dst = vec![0u8; src.len()];
+            let dst_px = bytemuck_cast_rgba_mut(&mut dst);
+            let dst_w = h;
+            for ty in (0..h).step_by(TILE) {
+                let y_end = (ty + TILE).min(h);
+                for tx in (0..w).step_by(TILE) {
+                    let x_end = (tx + TILE).min(w);
+                    for y in ty..y_end {
+                        let s_row = &src_px[y * w..y * w + w];
+                        for x in tx..x_end {
+                            dst_px[(w - 1 - x) * dst_w + y] = s_row[x];
+                        }
+                    }
+                }
+            }
+            if let Some(rotated) = image::RgbaImage::from_raw(h as u32, w as u32, dst) {
+                *img = rotated;
+            }
+        }
+        Orientation::Rotate90FlipH => {
+            let mut dst = vec![0u8; src.len()];
+            let dst_px = bytemuck_cast_rgba_mut(&mut dst);
+            let dst_w = h;
+            for ty in (0..h).step_by(TILE) {
+                let y_end = (ty + TILE).min(h);
+                for tx in (0..w).step_by(TILE) {
+                    let x_end = (tx + TILE).min(w);
+                    for y in ty..y_end {
+                        let s_row = &src_px[y * w..y * w + w];
+                        for x in tx..x_end {
+                            dst_px[x * dst_w + y] = s_row[x];
+                        }
+                    }
+                }
+            }
+            if let Some(rotated) = image::RgbaImage::from_raw(h as u32, w as u32, dst) {
+                *img = rotated;
+            }
+        }
+        Orientation::Rotate270FlipH => {
+            let mut dst = vec![0u8; src.len()];
+            let dst_px = bytemuck_cast_rgba_mut(&mut dst);
+            let dst_w = h;
+            for ty in (0..h).step_by(TILE) {
+                let y_end = (ty + TILE).min(h);
+                for tx in (0..w).step_by(TILE) {
+                    let x_end = (tx + TILE).min(w);
+                    for y in ty..y_end {
+                        let s_row = &src_px[y * w..y * w + w];
+                        let dx = h - 1 - y;
+                        for x in tx..x_end {
+                            dst_px[(w - 1 - x) * dst_w + dx] = s_row[x];
+                        }
+                    }
+                }
+            }
+            if let Some(rotated) = image::RgbaImage::from_raw(h as u32, w as u32, dst) {
+                *img = rotated;
+            }
+        }
+        _ => {
+            image.apply_orientation(orientation);
+        }
+    }
+}
+
+#[inline(always)]
+fn bytemuck_cast_rgba(bytes: &[u8]) -> &[[u8; 4]] {
+    let len = bytes.len() / 4;
+    // SAFETY: `[u8; 4]` has alignment 1 and size 4, identical layout to 4 contiguous `u8`s.
+    unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast(), len) }
+}
+
+#[inline(always)]
+fn bytemuck_cast_rgba_mut(bytes: &mut [u8]) -> &mut [[u8; 4]] {
+    let len = bytes.len() / 4;
+    // SAFETY: `[u8; 4]` has alignment 1 and size 4, identical layout to 4 contiguous `u8`s.
+    unsafe { std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast(), len) }
 }
 
 /// Progressive fallback for truncated Adam7-interlaced PNGs (PNG 3rd ed. § 13 "Progressive
@@ -1114,70 +1480,6 @@ fn decode_png_progressive(
     }
 }
 
-/// Returns `true` if `png` has an `eXIf` chunk after its first `IDAT` (and none before).
-fn png_has_late_exif(png: &[u8]) -> bool {
-    let Some(mut rest) = png.strip_prefix(b"\x89PNG\r\n\x1a\n") else {
-        return false;
-    };
-    let mut seen_idat = false;
-    while rest.len() >= 12 {
-        let Ok(len_bytes) = rest[..4].try_into() else {
-            break;
-        };
-        let length = u32::from_be_bytes(len_bytes) as usize;
-        let kind = &rest[4..8];
-        if kind == b"IDAT" {
-            seen_idat = true;
-        } else if kind == b"eXIf" {
-            return seen_idat;
-        }
-        let Some(next) = 12usize.checked_add(length).and_then(|n| rest.get(n..)) else {
-            break;
-        };
-        rest = next;
-    }
-    false
-}
-
-/// Parses an ImageMagick `zTXt` `"Raw profile type exif"` chunk before the first `IDAT`.
-fn png_ztxt_exif_orientation(png: &[u8]) -> Option<Orientation> {
-    let mut rest = png.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
-    while rest.len() >= 12 {
-        let length = u32::from_be_bytes(rest[..4].try_into().ok()?) as usize;
-        let kind = &rest[4..8];
-        if kind == b"IDAT" {
-            return None;
-        }
-        let body = rest.get(8..8usize.checked_add(length)?)?;
-        if kind == b"zTXt" {
-            if let Some(nul) = body.iter().position(|&b| b == 0) {
-                if &body[..nul] == b"Raw profile type exif" && body.get(nul + 1) == Some(&0) {
-                    let compressed = &body[nul + 2..];
-                    let decompressed = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(compressed, 256 * 1024).ok()?;
-                    let text = std::str::from_utf8(&decompressed).ok()?;
-                    let mut lines = text.trim_start().lines();
-                    let _profile_name = lines.next()?;
-                    let _byte_len = lines.next()?;
-                    let mut raw = Vec::new();
-                    for line in lines {
-                        let line = line.trim();
-                        let iter = line.as_bytes().chunks_exact(2);
-                        for pair in iter {
-                            let hi = (pair[0] as char).to_digit(16)? as u8;
-                            let lo = (pair[1] as char).to_digit(16)? as u8;
-                            raw.push((hi << 4) | lo);
-                        }
-                    }
-                    let tiff = raw.strip_prefix(b"Exif\0\0").unwrap_or(&raw);
-                    return tiff_orientation(tiff).and_then(Orientation::from_exif);
-                }
-            }
-        }
-        rest = rest.get(12usize.checked_add(length)?..)?;
-    }
-    None
-}
-
 /// Reads the TIFF IFD0 Orientation tag (`0x0112`) from a TIFF header.
 fn tiff_orientation(tiff: &[u8]) -> Option<u8> {
     let little = match tiff.get(..4)? {
@@ -1208,16 +1510,51 @@ fn tiff_orientation(tiff: &[u8]) -> Option<u8> {
     None
 }
 
+/// SWAR 8-byte-at-a-time ASCII case-insensitive substring search (for ASCII letter first bytes).
 #[inline]
 fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    let first_lower = needle[0].to_ascii_lowercase();
-    let first_upper = needle[0].to_ascii_uppercase();
     let len = needle.len();
-    if haystack.len() < len {
+    if haystack.len() < len || len == 0 {
         return None;
     }
+    let first_lower = needle[0].to_ascii_lowercase();
+    let first_upper = needle[0].to_ascii_uppercase();
     let limit = haystack.len() - len + 1;
     let mut i = 0;
+
+    if first_lower != first_upper {
+        // ASCII letter: lowercasing any ASCII letter is `b | 0x20`.
+        let target = u64::from_ne_bytes([first_lower; 8]);
+        const LOW_BIT: u64 = 0x2020_2020_2020_2020;
+        const LO: u64 = 0x0101_0101_0101_0101;
+        const HI: u64 = 0x8080_8080_8080_8080;
+        while i + 8 <= limit {
+            let word = u64::from_ne_bytes(haystack[i..i + 8].try_into().unwrap());
+            let x = (word | LOW_BIT) ^ target;
+            let mut mask = x.wrapping_sub(LO) & !x & HI;
+            while mask != 0 {
+                #[cfg(target_endian = "little")]
+                let off = (mask.trailing_zeros() >> 3) as usize;
+                #[cfg(target_endian = "big")]
+                let off = (mask.leading_zeros() >> 3) as usize;
+                let pos = i + off;
+                let b = haystack[pos];
+                if (b == first_lower || b == first_upper) && haystack[pos..pos + len].eq_ignore_ascii_case(needle) {
+                    return Some(pos);
+                }
+                #[cfg(target_endian = "little")]
+                {
+                    mask &= mask - 1;
+                }
+                #[cfg(target_endian = "big")]
+                {
+                    mask &= !(0x80u64 << (56 - off * 8));
+                }
+            }
+            i += 8;
+        }
+    }
+
     while i < limit {
         let b = haystack[i];
         if (b == first_lower || b == first_upper) && haystack[i..i + len].eq_ignore_ascii_case(needle) {
@@ -1452,6 +1789,7 @@ mod tests {
     #[test]
     fn lru_cache_evicts_least_recently_used_and_handles_parallel_decodes() {
         let page = PageRasters::default();
+        page.cache.lock().unwrap().max_entries = 64;
         let files: Vec<Vec<u8>> = (0..66).map(photo).collect();
         // Decode 0..64, then touch 0 so 1 becomes the LRU entry.
         let r0 = page.decode(&files[0]).unwrap();
@@ -1461,7 +1799,7 @@ mod tests {
         assert_eq!(page.decode(&files[0]).unwrap().blob.id(), r0.blob.id());
         // Inserting #64 evicts #1 (not #0).
         page.decode(&files[64]).unwrap();
-        assert_eq!(page.cache.lock().unwrap().len(), MAX_CACHE_ENTRIES);
+        assert_eq!(page.cache.lock().unwrap().len(), 64);
         assert!(page.cache.lock().unwrap().contains(&CacheKey::of(&files[0])));
         assert!(!page.cache.lock().unwrap().contains(&CacheKey::of(&files[1])));
 
@@ -1479,5 +1817,45 @@ mod tests {
         });
         assert_eq!(results.len(), 8);
         assert_eq!(parallel_page.cache.lock().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn apply_orientation_fast_matches_image_crate_all_8() {
+        let base = image::RgbaImage::from_fn(73, 41, |x, y| {
+            image::Rgba([x as u8, y as u8, (x ^ y) as u8, ((x + y) | 1) as u8])
+        });
+        for exif in 1..=8u8 {
+            let orient = Orientation::from_exif(exif).unwrap();
+            let mut expected = image::DynamicImage::ImageRgba8(base.clone());
+            expected.apply_orientation(orient);
+            let mut actual = image::DynamicImage::ImageRgba8(base.clone());
+            apply_orientation_fast(&mut actual, orient);
+            assert_eq!(actual.width(), expected.width(), "exif {exif} width");
+            assert_eq!(actual.height(), expected.height(), "exif {exif} height");
+            assert_eq!(actual.into_rgba8().into_raw(), expected.into_rgba8().into_raw(), "exif {exif} pixels");
+        }
+    }
+
+    #[test]
+    fn decode_lease_reuses_cached_digest_and_matches_decode() {
+        let page = PageRasters::default();
+        let file = Arc::new(photo(7));
+        let lease = page.retain_source(file.clone()).unwrap();
+        let r1 = page.decode_lease(&lease).unwrap();
+        let r2 = page.decode_lease(&lease).unwrap();
+        let r3 = page.decode(&file).unwrap();
+        assert_eq!(r1.blob.id(), r2.blob.id());
+        assert_eq!(r1.blob.id(), r3.blob.id());
+    }
+
+    #[test]
+    fn find_ascii_ci_swar_handles_all_alignments_and_cases() {
+        for pad in 0..16 {
+            let mut s = vec![b'x'; pad];
+            s.extend_from_slice(b"DiSpLaY-P3");
+            s.extend_from_slice(b" trailing");
+            assert_eq!(find_ascii_ci(&s, b"display-p3"), Some(pad), "pad={pad}");
+        }
+        assert_eq!(find_ascii_ci(b"<svg><rect fill=\"#123456\"/></svg>", b"display-p3"), None);
     }
 }
