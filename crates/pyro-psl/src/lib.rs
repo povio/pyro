@@ -1,266 +1,404 @@
-//! Public suffix list lookups using a compact, build-time compiled hash-trie.
+//! Public suffix list lookups using a build-time 2-label direct hash table + depth-3+ hash-trie.
 
 include!(concat!(env!("OUT_DIR"), "/psl_table.rs"));
 
-const TABLE_MASK: usize = 32768 - 1;
-const ROOT_PARENT: u16 = u16::MAX - 1;
+const HASH_MULT: u64 = 0x517c_c1b7_2722_0a95;
+
+// D2Entry meta (u32):
+// bits 0..10:  child_id (1..=1023 if has_children; 0 = leaf)
+// bits 10..16: key_len (3..=63; 0 = empty slot)
+// bit  16:     is_suffix
+// bit  17:     has_wildcard
+// bit  18:     is_exception
+// bit  19:     has_evicted
+const D2_LEN_MASK: u32 = 0x3F << 10;
+const D2_FLAG_IS_SUFFIX: u32 = 1 << 16;
+const D2_FLAG_HAS_WILDCARD: u32 = 1 << 17;
+const D2_FLAG_IS_EXCEPTION: u32 = 1 << 18;
+const D2_FLAG_HAS_EVICTED: u32 = 1 << 19;
+// Any non-zero bit in this mask means the D2 entry has children or a wildcard.
+const D2_SPECIAL_MASK: u32 = 0x03FF | D2_FLAG_HAS_WILDCARD;
+
+// D3Entry meta (u32):
+// bits 0..10:  parent_id (1..=1023; 0 = empty slot)
+// bits 10..20: child_id (1..=1023 if has_children; 0 = leaf)
+// bits 20..26: label_len (1..=63)
+// bit  26:     is_suffix
+// bit  27:     has_wildcard
+// bit  28:     is_exception
+// bit  29:     has_evicted
+const D3_PARENT_AND_LEN_MASK: u32 = 0x03F0_03FF;
+const D3_FLAG_IS_SUFFIX: u32 = 1 << 26;
+const D3_FLAG_HAS_WILDCARD: u32 = 1 << 27;
+const D3_FLAG_IS_EXCEPTION: u32 = 1 << 28;
+const D3_FLAG_HAS_EVICTED: u32 = 1 << 29;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct Entry {
-    inline_label: u64,
-    // bits 0..20: label_off
-    // bits 20..26: label_len
-    // bit 26: is_suffix
-    // bit 27: has_wildcard
-    // bit 28: is_exception
-    // bit 29: has_children
-    label_and_flags: u32,
-    parent: u16,
-    id: u16,
+    w0: u64,
+    extra: u32,
+    meta: u32,
 }
 
-impl Entry {
-    #[inline(always)]
-    fn label_off(self) -> usize {
-        (self.label_and_flags & 0xFFFFF) as usize
-    }
-
-    #[inline(always)]
-    fn label_len(self) -> usize {
-        ((self.label_and_flags >> 20) & 0x3F) as usize
-    }
-
-    #[inline(always)]
-    fn label(self) -> &'static [u8] {
-        let off = self.label_off();
-        let len = self.label_len();
-        &LABELS[off..off + len]
-    }
-
-    #[inline(always)]
-    fn matches_inline(self, parent: u16, len: usize, inline: u64) -> bool {
-        self.parent == parent && self.label_len() == len && self.inline_label == inline
-    }
-
-    #[inline(always)]
-    fn matches_long(self, parent: u16, label: &[u8]) -> bool {
-        self.parent == parent && self.label_len() == label.len() && self.label() == label
-    }
-
-    #[inline(always)]
-    fn is_suffix(self) -> bool {
-        (self.label_and_flags & (1 << 26)) != 0
-    }
-
-    #[inline(always)]
-    fn has_wildcard(self) -> bool {
-        (self.label_and_flags & (1 << 27)) != 0
-    }
-
-    #[inline(always)]
-    fn is_exception(self) -> bool {
-        (self.label_and_flags & (1 << 28)) != 0
-    }
-
-    #[inline(always)]
-    fn has_children(self) -> bool {
-        (self.label_and_flags & (1 << 29)) != 0
-    }
-}
-
+/// Unaligned little-endian `u64` load at `ptr.add(off)`.
+///
+/// # Safety
+/// Caller must ensure `off + 8 <= slice.len()`.
 #[inline(always)]
-fn pack_inline_label(b: &[u8]) -> u64 {
+unsafe fn load_u64_le(ptr: *const u8, off: usize) -> u64 {
+    // SAFETY: caller guarantees 8 readable bytes at `ptr.add(off)`.
+    u64::from_le(unsafe { ptr.add(off).cast::<u64>().read_unaligned() })
+}
+
+/// Packs a slice of length `0..8` into a zero-padded little-endian `u64`.
+#[inline(always)]
+fn pack_lt8(b: &[u8]) -> u64 {
     let len = b.len();
-    if len == 8 {
-        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-    } else if len >= 4 {
-        let lo = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64;
-        let hi = u32::from_le_bytes([b[len - 4], b[len - 3], b[len - 2], b[len - 1]]) as u64;
-        lo | (hi << ((len - 4) * 8))
-    } else if len > 0 {
-        let mut v = b[0] as u64;
-        if len >= 2 {
-            v |= (b[1] as u64) << 8;
+    let ptr = b.as_ptr();
+    // SAFETY: all accesses are strictly within `0..len`.
+    unsafe {
+        if len >= 4 {
+            let lo = u32::from_le(ptr.cast::<u32>().read_unaligned()) as u64;
+            let hi = u32::from_le(ptr.add(len - 4).cast::<u32>().read_unaligned()) as u64;
+            lo | (hi << ((len - 4) * 8))
+        } else if len >= 2 {
+            let lo = u16::from_le(ptr.cast::<u16>().read_unaligned()) as u64;
+            let hi = (*ptr.add(len - 1) as u64) << ((len - 1) * 8);
+            lo | hi
+        } else if len == 1 {
+            *ptr as u64
+        } else {
+            0
         }
-        if len == 3 {
-            v |= (b[2] as u64) << 16;
-        }
-        v
-    } else {
-        0
     }
 }
 
+/// SWAR reverse scan for `b'.'` in `body[..end]`.
 #[inline(always)]
-fn hash_inline_64(parent: u16, len: usize, inline: u64) -> u64 {
-    let mut h = (parent as u64).wrapping_mul(0x517c_c1b7_2722_0a95) ^ (len as u64);
-    h = (h.rotate_left(5) ^ inline).wrapping_mul(0x517c_c1b7_2722_0a95);
-    h = (h ^ (h >> 32)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    h ^ (h >> 31)
-}
-
-#[inline(always)]
-fn hash_long_64(parent: u16, b: &[u8]) -> u64 {
-    let len = b.len();
-    let mut h = (parent as u64).wrapping_mul(0x517c_c1b7_2722_0a95) ^ (len as u64);
-    let mut i = 0;
-    while i + 8 <= len {
-        let w = u64::from_le_bytes([
-            b[i],
-            b[i + 1],
-            b[i + 2],
-            b[i + 3],
-            b[i + 4],
-            b[i + 5],
-            b[i + 6],
-            b[i + 7],
-        ]);
-        h = (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
-        i += 8;
+fn rfind_dot(body: &[u8], mut i: usize) -> Option<usize> {
+    let ptr = body.as_ptr();
+    while i >= 8 {
+        let base = i - 8;
+        // SAFETY: `base + 8 == i <= body.len()`.
+        let w = unsafe { load_u64_le(ptr, base) };
+        let x = w ^ 0x2e2e_2e2e_2e2e_2e2e;
+        let hz = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+        if hz != 0 {
+            let label_len = (hz.leading_zeros() >> 3) as usize;
+            return Some(i - 1 - label_len);
+        }
+        i = base;
     }
-    if i < len {
-        let tail = u64::from_le_bytes([
-            b[len - 8],
-            b[len - 7],
-            b[len - 6],
-            b[len - 5],
-            b[len - 4],
-            b[len - 3],
-            b[len - 2],
-            b[len - 1],
-        ]);
-        h = (h.rotate_left(5) ^ tail).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-    h = (h ^ (h >> 32)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    h ^ (h >> 31)
-}
-
-#[inline(always)]
-fn lookup_edge(parent: u16, label: &[u8]) -> Option<Entry> {
-    let len = label.len();
-    if len <= 8 {
-        let inline = pack_inline_label(label);
-        let h = hash_inline_64(parent, len, inline);
-        let s1 = (h as usize) & TABLE_MASK;
-        let e1 = TABLE[s1];
-        if e1.parent == u16::MAX {
-            return None;
-        }
-        if e1.matches_inline(parent, len, inline) {
-            return Some(e1);
-        }
-        let s2 = ((h >> 16) as usize) & TABLE_MASK;
-        let e2 = TABLE[s2];
-        if e2.matches_inline(parent, len, inline) {
-            return Some(e2);
-        }
-        None
-    } else {
-        let h = hash_long_64(parent, label);
-        let s1 = (h as usize) & TABLE_MASK;
-        let e1 = TABLE[s1];
-        if e1.parent == u16::MAX {
-            return None;
-        }
-        if e1.matches_long(parent, label) {
-            return Some(e1);
-        }
-        let s2 = ((h >> 16) as usize) & TABLE_MASK;
-        let e2 = TABLE[s2];
-        if e2.matches_long(parent, label) {
-            return Some(e2);
-        }
-        None
-    }
-}
-
-#[inline(always)]
-fn rfind_byte(haystack: &[u8], needle: u8) -> Option<usize> {
-    let mut i = haystack.len();
     while i > 0 {
         i -= 1;
-        if haystack[i] == needle {
+        // SAFETY: `i < body.len()`.
+        if unsafe { *ptr.add(i) } == b'.' {
             return Some(i);
         }
     }
     None
 }
 
-/// Returns `(suffix_len, domain_start_hint)` for `body` (with any trailing `.` stripped).
-/// `domain_start_hint` is `Some(idx)` when the registrable root label was already
-/// scanned during trie traversal, avoiding a redundant `rfind_byte` in `domain_str`.
 #[inline(always)]
-fn lookup_suffix_and_domain(body: &[u8]) -> (usize, Option<usize>) {
-    let (mut pos, tld) = match rfind_byte(body, b'.') {
-        Some(dot) => (dot, &body[dot + 1..]),
-        None => (0, body),
-    };
+fn matches_tail_13_16(extra: u32, w1: u64, len: usize) -> bool {
+    let shift = (16 - len) * 8;
+    let tail_from_w1 = w1 >> shift;
+    // SAFETY: `extra` is a valid offset into `TAILS` with 8 bytes trailing padding.
+    let stored_w = unsafe { load_u64_le(TAILS.as_ptr(), extra as usize) };
+    let stored_tail = (stored_w << shift) >> shift;
+    tail_from_w1 == stored_tail
+}
 
-    let mut node = if tld.len() == 2 {
-        let c0 = tld[0].wrapping_sub(b'a');
-        let c1 = tld[1].wrapping_sub(b'a');
-        if c0 < 26 && c1 < 26 {
-            let e = TLD2[(c0 as usize) * 26 + (c1 as usize)];
-            if e.parent == u16::MAX {
-                return (2, None);
-            }
-            e
+#[cold]
+#[inline(never)]
+fn match_tail_gt16(extra: u32, tail: &[u8]) -> bool {
+    let off = extra as usize;
+    &TAILS[off..off + tail.len()] == tail
+}
+
+/// Probes `D2_TABLE` for a key with `len <= 8` (`extra == 0`).
+#[inline(always)]
+fn probe_d2_le8(len: usize, w0: u64) -> u32 {
+    let x = w0 ^ ((len as u64) << 56);
+    let mut h = x.wrapping_mul(HASH_MULT);
+    h ^= h >> 29;
+    let expected_len = (len as u32) << 10;
+    let s1 = ((h >> (64 - D2_TABLE_BITS)) as usize) & D2_TABLE_MASK;
+    // SAFETY: `s1 <= D2_TABLE_MASK < D2_TABLE.len()`.
+    let e1 = unsafe { *D2_TABLE.get_unchecked(s1) };
+    if e1.w0 == w0 && (e1.meta & D2_LEN_MASK) == expected_len {
+        return e1.meta;
+    }
+    if (e1.meta & D2_FLAG_HAS_EVICTED) == 0 {
+        return 0;
+    }
+    let s2 = ((h >> (64 - 2 * D2_TABLE_BITS)) as usize) & D2_TABLE_MASK;
+    // SAFETY: `s2 <= D2_TABLE_MASK < D2_TABLE.len()`.
+    let e2 = unsafe { *D2_TABLE.get_unchecked(s2) };
+    if e2.w0 == w0 && (e2.meta & D2_LEN_MASK) == expected_len {
+        return e2.meta;
+    }
+    0
+}
+
+/// Probes `D2_TABLE` for a key with `8 <= len <= 12` given precomputed `(w0, extra)`.
+#[inline(always)]
+fn probe_d2_8_12(len: usize, w0: u64, extra: u32) -> u32 {
+    let x = w0 ^ (extra as u64).rotate_left(13) ^ ((len as u64) << 56);
+    let mut h = x.wrapping_mul(HASH_MULT);
+    h ^= h >> 29;
+    let expected_len = (len as u32) << 10;
+    let s1 = ((h >> (64 - D2_TABLE_BITS)) as usize) & D2_TABLE_MASK;
+    // SAFETY: `s1 <= D2_TABLE_MASK < D2_TABLE.len()`.
+    let e1 = unsafe { *D2_TABLE.get_unchecked(s1) };
+    if e1.w0 == w0 && e1.extra == extra && (e1.meta & D2_LEN_MASK) == expected_len {
+        return e1.meta;
+    }
+    if (e1.meta & D2_FLAG_HAS_EVICTED) == 0 {
+        return 0;
+    }
+    let s2 = ((h >> (64 - 2 * D2_TABLE_BITS)) as usize) & D2_TABLE_MASK;
+    // SAFETY: `s2 <= D2_TABLE_MASK < D2_TABLE.len()`.
+    let e2 = unsafe { *D2_TABLE.get_unchecked(s2) };
+    if e2.w0 == w0 && e2.extra == extra && (e2.meta & D2_LEN_MASK) == expected_len {
+        return e2.meta;
+    }
+    0
+}
+
+/// Probes `D2_TABLE` for a key with `13 <= len <= 16` given preloaded `w0` and `w1`.
+#[inline(always)]
+fn probe_d2_13_16(len: usize, w0: u64, w1: u64) -> u32 {
+    let x = w0 ^ w1.rotate_left(13) ^ ((len as u64) << 56);
+    let mut h = x.wrapping_mul(HASH_MULT);
+    h ^= h >> 29;
+    let expected_len = (len as u32) << 10;
+    let s1 = ((h >> (64 - D2_TABLE_BITS)) as usize) & D2_TABLE_MASK;
+    // SAFETY: `s1 <= D2_TABLE_MASK < D2_TABLE.len()`.
+    let e1 = unsafe { *D2_TABLE.get_unchecked(s1) };
+    if e1.w0 == w0
+        && (e1.meta & D2_LEN_MASK) == expected_len
+        && matches_tail_13_16(e1.extra, w1, len)
+    {
+        return e1.meta;
+    }
+    if (e1.meta & D2_FLAG_HAS_EVICTED) == 0 {
+        return 0;
+    }
+    let s2 = ((h >> (64 - 2 * D2_TABLE_BITS)) as usize) & D2_TABLE_MASK;
+    // SAFETY: `s2 <= D2_TABLE_MASK < D2_TABLE.len()`.
+    let e2 = unsafe { *D2_TABLE.get_unchecked(s2) };
+    if e2.w0 == w0
+        && (e2.meta & D2_LEN_MASK) == expected_len
+        && matches_tail_13_16(e2.extra, w1, len)
+    {
+        return e2.meta;
+    }
+    0
+}
+
+#[cold]
+#[inline(never)]
+fn lookup_d2_gt16(key: &[u8]) -> u32 {
+    let len = key.len();
+    if len >= 64 {
+        return 0;
+    }
+    let ptr = key.as_ptr();
+    // SAFETY: `len > 16`.
+    let w0 = unsafe { load_u64_le(ptr, 0) };
+    let w1 = unsafe { load_u64_le(ptr, len - 8) };
+    let w2 = unsafe { load_u64_le(ptr, 8) };
+    let x = w0 ^ w1.rotate_left(13) ^ w2.rotate_left(29) ^ ((len as u64) << 56);
+    let mut h = x.wrapping_mul(HASH_MULT);
+    h ^= h >> 29;
+    let expected_len = (len as u32) << 10;
+    let s1 = ((h >> (64 - D2_TABLE_BITS)) as usize) & D2_TABLE_MASK;
+    let e1 = D2_TABLE[s1];
+    if e1.w0 == w0 && (e1.meta & D2_LEN_MASK) == expected_len && match_tail_gt16(e1.extra, &key[8..])
+    {
+        return e1.meta;
+    }
+    if (e1.meta & D2_FLAG_HAS_EVICTED) == 0 {
+        return 0;
+    }
+    let s2 = ((h >> (64 - 2 * D2_TABLE_BITS)) as usize) & D2_TABLE_MASK;
+    let e2 = D2_TABLE[s2];
+    if e2.w0 == w0 && (e2.meta & D2_LEN_MASK) == expected_len && match_tail_gt16(e2.extra, &key[8..])
+    {
+        return e2.meta;
+    }
+    0
+}
+
+#[inline(always)]
+fn lookup_d3(parent: u16, label: &[u8]) -> u32 {
+    let len = label.len();
+    let ptr = label.as_ptr();
+    let expected = (parent as u32) | ((len as u32) << 20);
+    let p = parent as u64;
+
+    if len <= 12 {
+        let (w0, extra) = if len >= 8 {
+            // SAFETY: `8 <= len <= 12`.
+            let w0 = unsafe { load_u64_le(ptr, 0) };
+            let w1 = unsafe { load_u64_le(ptr, len - 8) };
+            let extra = ((w1 >> ((15 - len) * 8)) >> 8) as u32;
+            (w0, extra)
         } else {
-            let Some(e) = lookup_edge(ROOT_PARENT, tld) else {
-                return (tld.len(), None);
-            };
-            e
-        }
-    } else {
-        let Some(e) = lookup_edge(ROOT_PARENT, tld) else {
-            return (tld.len(), None);
+            (pack_lt8(label), 0u32)
         };
-        e
-    };
+        let x = w0 ^ (extra as u64).rotate_left(13) ^ (p << 17) ^ (p << 41) ^ ((len as u64) << 56);
+        let mut h = x.wrapping_mul(HASH_MULT);
+        h ^= h >> 29;
+        let s1 = ((h >> (64 - D3_TABLE_BITS)) as usize) & D3_TABLE_MASK;
+        // SAFETY: `s1 <= D3_TABLE_MASK < D3_TABLE.len()`.
+        let e1 = unsafe { *D3_TABLE.get_unchecked(s1) };
+        if e1.w0 == w0 && e1.extra == extra && (e1.meta & D3_PARENT_AND_LEN_MASK) == expected {
+            return e1.meta;
+        }
+        if (e1.meta & D3_FLAG_HAS_EVICTED) == 0 {
+            return 0;
+        }
+        let s2 = ((h >> (64 - 2 * D3_TABLE_BITS)) as usize) & D3_TABLE_MASK;
+        // SAFETY: `s2 <= D3_TABLE_MASK < D3_TABLE.len()`.
+        let e2 = unsafe { *D3_TABLE.get_unchecked(s2) };
+        if e2.w0 == w0 && e2.extra == extra && (e2.meta & D3_PARENT_AND_LEN_MASK) == expected {
+            return e2.meta;
+        }
+        0
+    } else if len <= 16 {
+        // SAFETY: `13 <= len <= 16`.
+        let w0 = unsafe { load_u64_le(ptr, 0) };
+        let w1 = unsafe { load_u64_le(ptr, len - 8) };
+        let x = w0 ^ w1.rotate_left(13) ^ (p << 17) ^ (p << 41) ^ ((len as u64) << 56);
+        let mut h = x.wrapping_mul(HASH_MULT);
+        h ^= h >> 29;
+        let s1 = ((h >> (64 - D3_TABLE_BITS)) as usize) & D3_TABLE_MASK;
+        // SAFETY: `s1 <= D3_TABLE_MASK < D3_TABLE.len()`.
+        let e1 = unsafe { *D3_TABLE.get_unchecked(s1) };
+        if e1.w0 == w0
+            && (e1.meta & D3_PARENT_AND_LEN_MASK) == expected
+            && matches_tail_13_16(e1.extra, w1, len)
+        {
+            return e1.meta;
+        }
+        if (e1.meta & D3_FLAG_HAS_EVICTED) == 0 {
+            return 0;
+        }
+        let s2 = ((h >> (64 - 2 * D3_TABLE_BITS)) as usize) & D3_TABLE_MASK;
+        // SAFETY: `s2 <= D3_TABLE_MASK < D3_TABLE.len()`.
+        let e2 = unsafe { *D3_TABLE.get_unchecked(s2) };
+        if e2.w0 == w0
+            && (e2.meta & D3_PARENT_AND_LEN_MASK) == expected
+            && matches_tail_13_16(e2.extra, w1, len)
+        {
+            return e2.meta;
+        }
+        0
+    } else {
+        lookup_d3_gt16(parent, label)
+    }
+}
 
-    let mut current_len = tld.len();
-    let mut best_len = if node.is_suffix() { current_len } else { 0 };
-    let mut domain_start_hint = None;
+#[cold]
+#[inline(never)]
+fn lookup_d3_gt16(parent: u16, label: &[u8]) -> u32 {
+    let len = label.len();
+    if len >= 64 {
+        return 0;
+    }
+    let ptr = label.as_ptr();
+    // SAFETY: `len > 16`.
+    let w0 = unsafe { load_u64_le(ptr, 0) };
+    let w1 = unsafe { load_u64_le(ptr, len - 8) };
+    let w2 = unsafe { load_u64_le(ptr, 8) };
+    let p = parent as u64;
+    let x = w0
+        ^ w1.rotate_left(13)
+        ^ w2.rotate_left(29)
+        ^ (p << 17)
+        ^ (p << 41)
+        ^ ((len as u64) << 56);
+    let mut h = x.wrapping_mul(HASH_MULT);
+    h ^= h >> 29;
+    let expected = (parent as u32) | ((len as u32) << 20);
+    let s1 = ((h >> (64 - D3_TABLE_BITS)) as usize) & D3_TABLE_MASK;
+    let e1 = D3_TABLE[s1];
+    if e1.w0 == w0
+        && (e1.meta & D3_PARENT_AND_LEN_MASK) == expected
+        && match_tail_gt16(e1.extra, &label[8..])
+    {
+        return e1.meta;
+    }
+    if (e1.meta & D3_FLAG_HAS_EVICTED) == 0 {
+        return 0;
+    }
+    let s2 = ((h >> (64 - 2 * D3_TABLE_BITS)) as usize) & D3_TABLE_MASK;
+    let e2 = D3_TABLE[s2];
+    if e2.w0 == w0
+        && (e2.meta & D3_PARENT_AND_LEN_MASK) == expected
+        && match_tail_gt16(e2.extra, &label[8..])
+    {
+        return e2.meta;
+    }
+    0
+}
+
+#[inline(always)]
+fn walk_d3(
+    body: &[u8],
+    mut pos: usize,
+    mut cur_id: u16,
+    mut cur_wildcard: bool,
+    mut current_len: usize,
+    mut best_len: usize,
+) -> (usize, usize) {
+    let mut domain_start_hint = usize::MAX;
 
     while pos > 0 {
-        if !node.has_children() {
-            if node.has_wildcard() {
-                let label_start = match rfind_byte(&body[..pos], b'.') {
+        if cur_id == 0 {
+            if cur_wildcard {
+                let label_start = match rfind_dot(body, pos) {
                     Some(dot) => dot + 1,
                     None => 0,
                 };
                 best_len = current_len + 1 + (pos - label_start);
-                domain_start_hint = None;
+                domain_start_hint = usize::MAX;
             }
             break;
         }
 
         let end = pos;
-        let (next_pos, label_start, label) = match rfind_byte(&body[..end], b'.') {
-            Some(dot) => (dot, dot + 1, &body[dot + 1..end]),
-            None => (0, 0, &body[..end]),
+        let (next_pos, label_start) = match rfind_dot(body, end) {
+            Some(dot) => (dot, dot + 1),
+            None => (0, 0),
         };
+        // SAFETY: `label_start <= end <= body.len()`.
+        let label = unsafe { body.get_unchecked(label_start..end) };
+        let child_meta = lookup_d3(cur_id, label);
 
-        if let Some(child) = lookup_edge(node.id, label) {
-            if child.is_exception() {
+        if child_meta != 0 {
+            if (child_meta & D3_FLAG_IS_EXCEPTION) != 0 {
                 best_len = current_len;
-                domain_start_hint = Some(label_start);
+                domain_start_hint = label_start;
                 break;
             }
             current_len += 1 + label.len();
-            if child.is_suffix() {
+            if (child_meta & D3_FLAG_IS_SUFFIX) != 0 {
                 best_len = current_len;
-                domain_start_hint = None;
+                domain_start_hint = usize::MAX;
             }
-            node = child;
+            cur_id = ((child_meta >> 10) & 0x03FF) as u16;
+            cur_wildcard = (child_meta & D3_FLAG_HAS_WILDCARD) != 0;
             pos = next_pos;
         } else {
-            if node.has_wildcard() {
+            if cur_wildcard {
                 best_len = current_len + 1 + label.len();
-                domain_start_hint = None;
+                domain_start_hint = usize::MAX;
             } else if best_len == current_len {
-                domain_start_hint = Some(label_start);
+                domain_start_hint = label_start;
             }
             break;
         }
@@ -269,13 +407,406 @@ fn lookup_suffix_and_domain(body: &[u8]) -> (usize, Option<usize>) {
     (best_len, domain_start_hint)
 }
 
+#[inline(always)]
+fn is_wildcard_tld2_u16(tld_u16: u16) -> bool {
+    // SAFETY: `(tld_u16 & 31) < 32 == WC_TLD2.len()`.
+    unsafe { *WC_TLD2.get_unchecked((tld_u16 & 31) as usize) == tld_u16 }
+}
+
+/// Tail-called continuation when a D2 entry has children, wildcard, or exception.
+#[inline(never)]
+fn finish_special_suffix(
+    name: &str,
+    body_len: usize,
+    pos_before_d2: usize,
+    d2_len: usize,
+    tld_len: usize,
+    d2_meta: u32,
+) -> Option<&str> {
+    let len = if (d2_meta & D2_FLAG_IS_EXCEPTION) != 0 {
+        tld_len
+    } else {
+        let best_len = if (d2_meta & D2_FLAG_IS_SUFFIX) != 0 {
+            d2_len
+        } else {
+            tld_len
+        };
+        let cur_id = (d2_meta & 0x03FF) as u16;
+        let cur_wildcard = (d2_meta & D2_FLAG_HAS_WILDCARD) != 0;
+        if pos_before_d2 == 0 || (cur_id == 0 && !cur_wildcard) {
+            best_len
+        } else {
+            let body = unsafe { name.as_bytes().get_unchecked(..body_len) };
+            walk_d3(body, pos_before_d2, cur_id, cur_wildcard, d2_len, best_len).0
+        }
+    };
+    Some(unsafe { name.get_unchecked(body_len - len..body_len) })
+}
+
+/// Tail-called continuation when a D2 entry has children, wildcard, or exception.
+#[inline(never)]
+fn finish_special_domain(
+    name: &str,
+    body_len: usize,
+    pos_before_d2: usize,
+    d2_start: usize,
+    d2_len: usize,
+    tld_len: usize,
+    d2_meta: u32,
+) -> Option<&str> {
+    let bytes = name.as_bytes();
+    let fqdn = body_len < bytes.len();
+    let (len, hint) = if (d2_meta & D2_FLAG_IS_EXCEPTION) != 0 {
+        (tld_len, d2_start)
+    } else {
+        let best_len = if (d2_meta & D2_FLAG_IS_SUFFIX) != 0 {
+            d2_len
+        } else {
+            tld_len
+        };
+        let cur_id = (d2_meta & 0x03FF) as u16;
+        let cur_wildcard = (d2_meta & D2_FLAG_HAS_WILDCARD) != 0;
+        if pos_before_d2 == 0 || (cur_id == 0 && !cur_wildcard) {
+            (best_len, usize::MAX)
+        } else {
+            let body = unsafe { bytes.get_unchecked(..body_len) };
+            walk_d3(body, pos_before_d2, cur_id, cur_wildcard, d2_len, best_len)
+        }
+    };
+    let suffix_len = if fqdn { len + 1 } else { len };
+    if suffix_len == 0 || bytes.len() < suffix_len + 2 {
+        return None;
+    }
+    let start = if hint != usize::MAX {
+        hint
+    } else {
+        match rfind_dot(bytes, bytes.len() - suffix_len - 1) {
+            Some(dot) => dot + 1,
+            None => 0,
+        }
+    };
+    Some(unsafe { name.get_unchecked(start..body_len) })
+}
+
+#[inline(never)]
+fn finish_special_is_ps(
+    body: &[u8],
+    pos_before_d2: usize,
+    d2_len: usize,
+    tld_len: usize,
+    d2_meta: u32,
+) -> bool {
+    if (d2_meta & D2_FLAG_IS_EXCEPTION) != 0 {
+        return false;
+    }
+    let best_len = if (d2_meta & D2_FLAG_IS_SUFFIX) != 0 {
+        d2_len
+    } else {
+        tld_len
+    };
+    let cur_id = (d2_meta & 0x03FF) as u16;
+    let cur_wildcard = (d2_meta & D2_FLAG_HAS_WILDCARD) != 0;
+    let len = if pos_before_d2 == 0 || (cur_id == 0 && !cur_wildcard) {
+        best_len
+    } else {
+        walk_d3(body, pos_before_d2, cur_id, cur_wildcard, d2_len, best_len).0
+    };
+    len == body.len()
+}
+
+/// Cold path for `body.len() >= 8` when no dot exists in last 8 bytes (e.g. `"localhost"` or >=8B TLD)
+/// or when `d2_len > 16`.
+#[cold]
+#[inline(never)]
+fn lookup_long_fallback(body: &[u8], w_hi: u64) -> (usize, usize) {
+    let body_len = body.len();
+    let ptr = body.as_ptr();
+    let Some(dot1) = rfind_dot(body, body_len) else {
+        return (body_len, usize::MAX);
+    };
+    let tld_len = body_len - 1 - dot1;
+    if dot1 == 0 {
+        return (tld_len, usize::MAX);
+    }
+    let (pos_before_d2, d2_start) = match rfind_dot(body, dot1) {
+        Some(d) => (d, d + 1),
+        None => (0, 0),
+    };
+    let d2_len = body_len - d2_start;
+    let d2_meta = if d2_len <= 12 {
+        let w0 = unsafe { load_u64_le(ptr, d2_start) };
+        let extra = ((w_hi >> ((15 - d2_len) * 8)) >> 8) as u32;
+        probe_d2_8_12(d2_len, w0, extra)
+    } else if d2_len <= 16 {
+        let w0 = unsafe { load_u64_le(ptr, d2_start) };
+        probe_d2_13_16(d2_len, w0, w_hi)
+    } else {
+        lookup_d2_gt16(unsafe { body.get_unchecked(d2_start..body_len) })
+    };
+    if d2_meta == 0 {
+        if tld_len == 2 && is_wildcard_tld2_u16((w_hi >> 48) as u16) {
+            return (d2_len, usize::MAX);
+        }
+        return (tld_len, d2_start);
+    }
+    if (d2_meta & D2_FLAG_IS_EXCEPTION) != 0 {
+        return (tld_len, d2_start);
+    }
+    let best_len = if (d2_meta & D2_FLAG_IS_SUFFIX) != 0 {
+        d2_len
+    } else {
+        tld_len
+    };
+    let cur_id = (d2_meta & 0x03FF) as u16;
+    let cur_wildcard = (d2_meta & D2_FLAG_HAS_WILDCARD) != 0;
+    if pos_before_d2 == 0 || (cur_id == 0 && !cur_wildcard) {
+        return (best_len, usize::MAX);
+    }
+    walk_d3(body, pos_before_d2, cur_id, cur_wildcard, d2_len, best_len)
+}
+
+#[cold]
+#[inline(never)]
+fn suffix_str_long_fallback(name: &str, body_len: usize, w_hi: u64) -> Option<&str> {
+    let body = unsafe { name.as_bytes().get_unchecked(..body_len) };
+    let (len, _) = lookup_long_fallback(body, w_hi);
+    Some(unsafe { name.get_unchecked(body_len - len..body_len) })
+}
+
+#[cold]
+#[inline(never)]
+fn domain_str_long_fallback(name: &str, body_len: usize, w_hi: u64) -> Option<&str> {
+    let bytes = name.as_bytes();
+    let fqdn = body_len < bytes.len();
+    let body = unsafe { bytes.get_unchecked(..body_len) };
+    let (len, hint) = lookup_long_fallback(body, w_hi);
+    let suffix_len = if fqdn { len + 1 } else { len };
+    if suffix_len == 0 || bytes.len() < suffix_len + 2 {
+        return None;
+    }
+    let start = if hint != usize::MAX {
+        hint
+    } else {
+        match rfind_dot(bytes, bytes.len() - suffix_len - 1) {
+            Some(dot) => dot + 1,
+            None => 0,
+        }
+    };
+    Some(unsafe { name.get_unchecked(start..body_len) })
+}
+
+#[cold]
+#[inline(never)]
+fn is_ps_long_fallback(body: &[u8], w_hi: u64) -> bool {
+    lookup_long_fallback(body, w_hi).0 == body.len()
+}
+
+/// Resolution result for the inline fast path (handles `body.len() < 8` AND `body.len() >= 8`
+/// without any non-tail function calls!).
+enum FastResult {
+    /// Final `(suffix_len, domain_start_hint)` where `usize::MAX` means no hint.
+    Done(usize, usize),
+    /// Depth-2 entry had children, wildcard, or exception; tail-call `finish_special_*`.
+    Special {
+        pos_before_d2: usize,
+        d2_start: usize,
+        d2_len: usize,
+        tld_len: usize,
+        d2_meta: u32,
+    },
+    /// Rare `body.len() >= 8` with no dot in last 8 bytes or `d2_len > 16`; tail-call `*_long_fallback`.
+    LongFallback(u64),
+}
+
+#[inline(always)]
+fn lookup_fast(body: &[u8]) -> FastResult {
+    let body_len = body.len();
+    let ptr = body.as_ptr();
+
+    if body_len >= 8 {
+        // SAFETY: `body_len >= 8`.
+        let w_hi = unsafe { load_u64_le(ptr, body_len - 8) };
+        let x = w_hi ^ 0x2e2e_2e2e_2e2e_2e2e;
+        let hz = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+
+        if hz == 0 {
+            // Fast path for single-label hostnames of length 8..=16 (e.g. "localhost"):
+            // scan the prefix before the last 8 bytes with a single overlapping load.
+            if body_len <= 16 {
+                let rem = body_len - 8;
+                if rem == 0 {
+                    return FastResult::Done(8, usize::MAX);
+                }
+                // SAFETY: `body_len >= 8`.
+                let w_lo = unsafe { load_u64_le(ptr, 0) };
+                let x0 = w_lo ^ 0x2e2e_2e2e_2e2e_2e2e;
+                let mut hz0 =
+                    x0.wrapping_sub(0x0101_0101_0101_0101) & !x0 & 0x8080_8080_8080_8080;
+                let shift = (8 - rem) * 8;
+                hz0 = (hz0 << shift) >> shift;
+                if hz0 == 0 {
+                    return FastResult::Done(body_len, usize::MAX);
+                }
+            }
+            return FastResult::LongFallback(w_hi);
+        }
+
+        let lz1 = hz.leading_zeros();
+        let tld_len = (lz1 >> 3) as usize;
+        let hz2 = hz ^ (1u64 << (63 - lz1));
+
+        let (pos_before_d2, d2_start, d2_len, d2_meta) = if hz2 != 0 {
+            let lz2 = hz2.leading_zeros();
+            let d2_len = (lz2 >> 3) as usize;
+            let dot2 = body_len - 1 - d2_len;
+            let w0 = (w_hi >> (56 - lz2)) >> 8;
+            (dot2, dot2 + 1, d2_len, probe_d2_le8(d2_len, w0))
+        } else {
+            let base = body_len.saturating_sub(16);
+            let rem = (body_len - 8) - base;
+            let (pos_before_d2, d2_start) = if rem > 0 {
+                // SAFETY: `base + 8 <= body_len`.
+                let w_lo = unsafe { load_u64_le(ptr, base) };
+                let x0 = w_lo ^ 0x2e2e_2e2e_2e2e_2e2e;
+                let mut hz0 =
+                    x0.wrapping_sub(0x0101_0101_0101_0101) & !x0 & 0x8080_8080_8080_8080;
+                let shift = (8 - rem) * 8;
+                hz0 = (hz0 << shift) >> shift;
+                if hz0 != 0 {
+                    let d = base + 7 - ((hz0.leading_zeros() >> 3) as usize);
+                    (d, d + 1)
+                } else if base == 0 {
+                    (0, 0)
+                } else {
+                    return FastResult::LongFallback(w_hi);
+                }
+            } else {
+                // `body_len == 8` with 1 dot: check leading dot (`tld_len == 7`).
+                if tld_len == 7 {
+                    return FastResult::Done(7, usize::MAX);
+                }
+                (0, 0)
+            };
+            let d2_len = body_len - d2_start;
+            let meta = if d2_len <= 12 {
+                // SAFETY: `d2_start + 8 <= body_len`.
+                let w0 = unsafe { load_u64_le(ptr, d2_start) };
+                let extra = ((w_hi >> ((15 - d2_len) * 8)) >> 8) as u32;
+                probe_d2_8_12(d2_len, w0, extra)
+            } else {
+                // SAFETY: `d2_start + 8 <= body_len`.
+                let w0 = unsafe { load_u64_le(ptr, d2_start) };
+                probe_d2_13_16(d2_len, w0, w_hi)
+            };
+            (pos_before_d2, d2_start, d2_len, meta)
+        };
+
+        if d2_meta == 0 {
+            if tld_len == 2 && is_wildcard_tld2_u16((w_hi >> 48) as u16) {
+                return FastResult::Done(d2_len, usize::MAX);
+            }
+            return FastResult::Done(tld_len, d2_start);
+        }
+
+        if (d2_meta & D2_FLAG_IS_EXCEPTION) != 0 {
+            return FastResult::Done(tld_len, d2_start);
+        }
+
+        if (d2_meta & D2_SPECIAL_MASK) == 0 {
+            return FastResult::Done(d2_len, usize::MAX);
+        }
+
+        return FastResult::Special {
+            pos_before_d2,
+            d2_start,
+            d2_len,
+            tld_len,
+            d2_meta,
+        };
+    }
+
+    // Short body (`body_len < 8`: e.g. `"com"`, `"co.uk"`, `"www.ck"`, `""`).
+    let mut i = body_len;
+    let mut dot1 = usize::MAX;
+    while i > 0 {
+        i -= 1;
+        // SAFETY: `i < body_len`.
+        if unsafe { *ptr.add(i) } == b'.' {
+            dot1 = i;
+            break;
+        }
+    }
+    if dot1 == usize::MAX {
+        return FastResult::Done(body_len, usize::MAX);
+    }
+    let tld_len = body_len - 1 - dot1;
+    if dot1 == 0 {
+        return FastResult::Done(tld_len, usize::MAX);
+    }
+    let mut j = dot1;
+    let mut pos_before_d2 = 0;
+    let mut d2_start = 0;
+    while j > 0 {
+        j -= 1;
+        // SAFETY: `j < dot1 < body_len`.
+        if unsafe { *ptr.add(j) } == b'.' {
+            pos_before_d2 = j;
+            d2_start = j + 1;
+            break;
+        }
+    }
+    let d2_len = body_len - d2_start;
+    // SAFETY: `d2_start <= body_len < 8`.
+    let d2_key = unsafe { body.get_unchecked(d2_start..body_len) };
+    let d2_meta = probe_d2_le8(d2_len, pack_lt8(d2_key));
+
+    if d2_meta == 0 {
+        if tld_len == 2 {
+            // SAFETY: `tld_len == 2` => `body_len >= 2`.
+            let tld_u16 =
+                u16::from_le(unsafe { ptr.add(body_len - 2).cast::<u16>().read_unaligned() });
+            if is_wildcard_tld2_u16(tld_u16) {
+                return FastResult::Done(d2_len, usize::MAX);
+            }
+        }
+        return FastResult::Done(tld_len, d2_start);
+    }
+
+    if (d2_meta & D2_FLAG_IS_EXCEPTION) != 0 {
+        return FastResult::Done(tld_len, d2_start);
+    }
+
+    if (d2_meta & D2_SPECIAL_MASK) == 0 {
+        return FastResult::Done(d2_len, usize::MAX);
+    }
+
+    FastResult::Special {
+        pos_before_d2,
+        d2_start,
+        d2_len,
+        tld_len,
+        d2_meta,
+    }
+}
+
 /// Returns `true` if `name` is itself a public suffix (e.g. `com`, `co.uk`, `github.io`).
 #[inline]
 pub fn is_public_suffix(name: &str) -> bool {
     let bytes = name.as_bytes();
-    !bytes.is_empty()
-        && bytes.last() != Some(&b'.')
-        && lookup_suffix_and_domain(bytes).0 == bytes.len()
+    if bytes.is_empty() || bytes[bytes.len() - 1] == b'.' {
+        return false;
+    }
+    match lookup_fast(bytes) {
+        FastResult::Done(len, _) => len == bytes.len(),
+        FastResult::Special {
+            pos_before_d2,
+            d2_len,
+            tld_len,
+            d2_meta,
+            ..
+        } => finish_special_is_ps(bytes, pos_before_d2, d2_len, tld_len, d2_meta),
+        FastResult::LongFallback(w_hi) => is_ps_long_fallback(bytes, w_hi),
+    }
 }
 
 /// The public suffix of `name`, e.g. `co.uk` for `www.example.co.uk`.
@@ -283,16 +814,30 @@ pub fn is_public_suffix(name: &str) -> bool {
 pub fn suffix_str(name: &str) -> Option<&str> {
     let bytes = name.as_bytes();
     let fqdn = bytes.last() == Some(&b'.');
-    let body = if fqdn {
-        &bytes[..bytes.len() - 1]
-    } else {
-        bytes
+    let body_len = if fqdn { bytes.len() - 1 } else { bytes.len() };
+    // SAFETY: `body_len <= bytes.len()`.
+    let body = unsafe { bytes.get_unchecked(..body_len) };
+    let len = match lookup_fast(body) {
+        FastResult::Done(len, _) => len,
+        FastResult::Special {
+            pos_before_d2,
+            d2_len,
+            tld_len,
+            d2_meta,
+            ..
+        } => {
+            return finish_special_suffix(name, body_len, pos_before_d2, d2_len, tld_len, d2_meta);
+        }
+        FastResult::LongFallback(w_hi) => {
+            return suffix_str_long_fallback(name, body_len, w_hi);
+        }
     };
-    let (len, _) = lookup_suffix_and_domain(body);
     if len == 0 && !fqdn {
         None
     } else {
-        Some(&name[body.len() - len..body.len()])
+        let start = body_len - len;
+        // SAFETY: `start` and `body_len` are valid UTF-8 boundaries within `name`.
+        Some(unsafe { name.get_unchecked(start..body_len) })
     }
 }
 
@@ -302,27 +847,46 @@ pub fn suffix_str(name: &str) -> Option<&str> {
 pub fn domain_str(name: &str) -> Option<&str> {
     let bytes = name.as_bytes();
     let fqdn = bytes.last() == Some(&b'.');
-    let body = if fqdn {
-        &bytes[..bytes.len() - 1]
-    } else {
-        bytes
+    let body_len = if fqdn { bytes.len() - 1 } else { bytes.len() };
+    // SAFETY: `body_len <= bytes.len()`.
+    let body = unsafe { bytes.get_unchecked(..body_len) };
+    let (len, hint) = match lookup_fast(body) {
+        FastResult::Done(len, hint) => (len, hint),
+        FastResult::Special {
+            pos_before_d2,
+            d2_start,
+            d2_len,
+            tld_len,
+            d2_meta,
+        } => {
+            return finish_special_domain(
+                name,
+                body_len,
+                pos_before_d2,
+                d2_start,
+                d2_len,
+                tld_len,
+                d2_meta,
+            );
+        }
+        FastResult::LongFallback(w_hi) => {
+            return domain_str_long_fallback(name, body_len, w_hi);
+        }
     };
-    let (len, domain_start_hint) = lookup_suffix_and_domain(body);
     let suffix_len = if fqdn { len + 1 } else { len };
     if suffix_len == 0 || bytes.len() < suffix_len + 2 {
         return None;
     }
-    let start = match domain_start_hint {
-        Some(start) => start,
-        None => {
-            let subdomain = &bytes[..bytes.len() - suffix_len - 1];
-            match rfind_byte(subdomain, b'.') {
-                Some(dot) => dot + 1,
-                None => 0,
-            }
+    let start = if hint != usize::MAX {
+        hint
+    } else {
+        match rfind_dot(bytes, bytes.len() - suffix_len - 1) {
+            Some(dot) => dot + 1,
+            None => 0,
         }
     };
-    Some(&name[start..body.len()])
+    // SAFETY: `start` and `body_len` are valid UTF-8 boundaries within `name`.
+    Some(unsafe { name.get_unchecked(start..body_len) })
 }
 
 #[cfg(test)]
@@ -367,5 +931,188 @@ mod tests {
         assert!(!is_public_suffix("example.com"));
         assert!(!is_public_suffix(""));
         assert!(!is_public_suffix("com."));
+    }
+
+    #[test]
+    fn exhaustive_matches_reference_trie() {
+        use std::collections::HashMap;
+
+        #[derive(Default)]
+        struct RefNode {
+            is_suffix: bool,
+            has_wildcard: bool,
+            is_exception: bool,
+            children: HashMap<String, RefNode>,
+        }
+
+        let rules_text = include_str!("../psl_rules.txt");
+        let mut root = RefNode::default();
+        let mut rules = Vec::new();
+        for line in rules_text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let (is_exc, is_wc, dom) = if let Some(r) = line.strip_prefix('!') {
+                (true, false, r)
+            } else if let Some(r) = line.strip_prefix("*.") {
+                (false, true, r)
+            } else {
+                (false, false, line)
+            };
+            rules.push((is_exc, is_wc, dom));
+            let mut cur = &mut root;
+            for label in dom.rsplit('.') {
+                cur = cur.children.entry(label.to_string()).or_default();
+            }
+            if is_exc {
+                cur.is_exception = true;
+            } else if is_wc {
+                cur.has_wildcard = true;
+            } else {
+                cur.is_suffix = true;
+            }
+        }
+
+        let ref_suffix_len = |body: &str| -> usize {
+            let (mut pos, tld) = match body.rfind('.') {
+                Some(dot) => (dot, &body[dot + 1..]),
+                None => (0, body),
+            };
+            let Some(mut node) = root.children.get(tld) else {
+                return tld.len();
+            };
+            let mut cur_len = tld.len();
+            let mut best = if node.is_suffix { cur_len } else { 0 };
+            while pos > 0 {
+                let end = pos;
+                let (next_pos, label) = match body[..end].rfind('.') {
+                    Some(dot) => (dot, &body[dot + 1..end]),
+                    None => (0, &body[..end]),
+                };
+                if let Some(ch) = node.children.get(label) {
+                    if ch.is_exception {
+                        best = cur_len;
+                        break;
+                    }
+                    cur_len += 1 + label.len();
+                    if ch.is_suffix {
+                        best = cur_len;
+                    }
+                    node = ch;
+                    pos = next_pos;
+                } else {
+                    if node.has_wildcard {
+                        best = cur_len + 1 + label.len();
+                    }
+                    break;
+                }
+            }
+            best
+        };
+
+        let check = |name: &str| {
+            let fqdn = name.ends_with('.');
+            let body = if fqdn { &name[..name.len() - 1] } else { name };
+            let len = ref_suffix_len(body);
+            let exp_suffix = if len == 0 && !fqdn {
+                None
+            } else {
+                Some(&name[body.len() - len..body.len()])
+            };
+            let suffix_len = if fqdn { len + 1 } else { len };
+            let exp_domain = if suffix_len == 0 || name.len() < suffix_len + 2 {
+                None
+            } else {
+                let sub = &name[..name.len() - suffix_len - 1];
+                let start = sub.rfind('.').map_or(0, |d| d + 1);
+                Some(&name[start..body.len()])
+            };
+            let exp_is_ps = !name.is_empty() && !fqdn && len == name.len();
+
+            assert_eq!(suffix_str(name), exp_suffix, "suffix_str({name:?})");
+            assert_eq!(domain_str(name), exp_domain, "domain_str({name:?})");
+            assert_eq!(
+                is_public_suffix(name),
+                exp_is_ps,
+                "is_public_suffix({name:?})"
+            );
+        };
+
+        // Test every single rule in psl_rules.txt with multiple prefixes & FQDN forms.
+        for &(is_exc, is_wc, dom) in &rules {
+            check(dom);
+            check(&format!("{dom}."));
+            check(&format!("sub.{dom}"));
+            check(&format!("a.b.{dom}"));
+            check(&format!("sub.{dom}."));
+            if is_wc {
+                check(&format!("wild.{dom}"));
+                check(&format!("a.wild.{dom}"));
+                check(&format!("verylongwildcardlabel12345.{dom}"));
+            }
+            if is_exc {
+                check(&format!("other.{}", dom.split_once('.').unwrap().1));
+            }
+        }
+
+        // Edge cases: empty, dots, short, exact 8B, 12B, 16B, >16B, >64B, NUL bytes, UTF-8.
+        for edge in [
+            "",
+            ".",
+            "..",
+            "...",
+            "a",
+            "a.",
+            ".a",
+            "ab",
+            "ab.",
+            ".ab",
+            ".com",
+            ".ck",
+            "a..com",
+            "a..ck",
+            "foo..",
+            "a.b",
+            "a.b.c",
+            "12345678",
+            ".1234567",
+            "1.234567",
+            "123456.7",
+            "a.123456",
+            "ab.co.uk",
+            "a.co.uk",
+            "co.uk.",
+            "www.ck.",
+            "foo.ck.",
+            "a.b.ck",
+            "com\0",
+            "co.uk\0",
+            "a.co.uk\0",
+            "www.example.technology",
+            "www.foo.xn--4dbrk0ce",
+            "sub.xn--j6w193g",
+            "www.andøy.no",
+            "sub.சிங்கப்பூர்",
+            "a.b.verylonglabel01234567890123456789.com",
+            "a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q.r.s.t.u.v.w.x.y.z.example.com",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com",
+            "www.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.co.uk",
+            "www.salesforce.com",
+            "a.b.salesforce.com",
+            "a.webaccel.jp",
+            "s3.amazonaws.com",
+            "a.s3.amazonaws.com",
+            "a.s3.us-east-1.amazonaws.com",
+            "city.kobe.jp",
+            "a.city.kobe.jp",
+            "kobe.jp",
+            "a.kobe.jp",
+            "b.a.kobe.jp",
+            "EXAMPLE.COM",
+            "WWW.CO.UK",
+        ] {
+            check(edge);
+        }
     }
 }
