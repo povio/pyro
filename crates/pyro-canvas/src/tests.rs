@@ -705,13 +705,18 @@ fn neon_separable_blend_modes_match_scalar() {
     let ops = [
         Composite::Multiply,
         Composite::Screen,
+        Composite::Overlay,
         Composite::Darken,
         Composite::Lighten,
+        Composite::HardLight,
         Composite::Difference,
         Composite::Exclusion,
     ];
-    let src: Vec<u8> = (0..4096).map(|i| ((i * 73 + 11) % 256) as u8).collect();
-    let dst_init: Vec<u8> = (0..4096).map(|i| ((i * 41 + 7) % 256) as u8).collect();
+    // Premultiplied pixels: channels <= alpha so integer u16 formulas are within valid range.
+    let mut src: Vec<u8> = (0..4096).map(|i| ((i * 73 + 11) % 256) as u8).collect();
+    premultiply(&mut src);
+    let mut dst_init: Vec<u8> = (0..4096).map(|i| ((i * 41 + 7) % 256) as u8).collect();
+    premultiply(&mut dst_init);
     for op in ops {
         for alpha in [1.0f32, 0.5] {
             let mut dst_simd = dst_init.clone();
@@ -728,4 +733,124 @@ fn neon_separable_blend_modes_match_scalar() {
             }
         }
     }
+}
+
+#[test]
+fn direct_solid_rect_and_1to1_draw_image_match_reference() {
+    let bg_paint = Paint::Color(Color::from_rgba8(60, 140, 210, 200));
+    let fg_paint = Paint::Color(Color::from_rgba8(220, 70, 40, 160));
+    let ops = [
+        Composite::SourceOver,
+        Composite::Copy,
+        Composite::Clear,
+        Composite::DestinationOut,
+        Composite::Xor,
+        Composite::Lighter,
+        Composite::Multiply,
+        Composite::Screen,
+        Composite::Overlay,
+        Composite::HardLight,
+        Composite::Darken,
+        Composite::Lighten,
+        Composite::Difference,
+        Composite::Exclusion,
+    ];
+    let full_clip = [ClipPath { path: rect(0.0, 0.0, 64.0, 64.0), evenodd: false }];
+    for op in ops {
+        for alpha in [1.0f32, 0.6] {
+            let mut fast = Surface::new(64, 64);
+            fast.fill(&rect(0.0, 0.0, 64.0, 64.0), false, &bg_paint, &state(&[]));
+            let mut st_fast = state(&[]);
+            st_fast.composite = op;
+            st_fast.alpha = alpha;
+            fast.fill(&rect(8.0, 12.0, 40.0, 32.0), false, &fg_paint, &st_fast);
+
+            let mut ref_s = Surface::new(64, 64);
+            ref_s.fill(&rect(0.0, 0.0, 64.0, 64.0), false, &bg_paint, &state(&full_clip));
+            let mut st_ref = state(&full_clip);
+            st_ref.composite = op;
+            st_ref.alpha = alpha;
+            ref_s.fill(&rect(8.0, 12.0, 40.0, 32.0), false, &fg_paint, &st_ref);
+
+            let got = fast.get_image_data(0, 0, 64, 64);
+            let want = ref_s.get_image_data(0, 0, 64, 64);
+            for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                assert!(
+                    a.abs_diff(*b) <= 2,
+                    "solid fill op={op:?} alpha={alpha} byte={i}: fast={a} ref={b}"
+                );
+            }
+        }
+    }
+
+    // Direct 1:1 drawImage (with src crop, negative dst offset, partial clipping at canvas border)
+    let mut sprite_px = Pixmap::new(32, 32);
+    for (i, p) in sprite_px.data_as_u8_slice_mut().chunks_exact_mut(4).enumerate() {
+        p[0] = ((i * 19) % 256) as u8;
+        p[1] = ((i * 37) % 256) as u8;
+        p[2] = ((i * 53) % 256) as u8;
+        p[3] = ((i * 29) % 256) as u8;
+    }
+    premultiply(sprite_px.data_as_u8_slice_mut());
+    let sprite = Bitmap::new(sprite_px).unwrap();
+    for op in [Composite::SourceOver, Composite::Copy, Composite::Multiply, Composite::Xor] {
+        let mut fast = Surface::new(64, 64);
+        let mut ref_s = Surface::new(64, 64);
+        fast.fill(&rect(0.0, 0.0, 64.0, 64.0), false, &bg_paint, &state(&[]));
+        ref_s.fill(&rect(0.0, 0.0, 64.0, 64.0), false, &bg_paint, &state(&full_clip));
+        let src_r = Rect::new(4.0, 6.0, 28.0, 30.0);
+        let dst_r = Rect::new(-4.0, 10.0, 20.0, 34.0);
+        let mut st_fast = state(&[]);
+        st_fast.composite = op;
+        st_fast.alpha = 0.75;
+        fast.draw_image(&sprite, src_r, dst_r, &st_fast);
+        let mut st_ref = state(&full_clip);
+        st_ref.composite = op;
+        st_ref.alpha = 0.75;
+        ref_s.draw_image(&sprite, src_r, dst_r, &st_ref);
+        let got = fast.get_image_data(0, 0, 64, 64);
+        let want = ref_s.get_image_data(0, 0, 64, 64);
+        for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+            assert!(a.abs_diff(*b) <= 2, "drawImage op={op:?} byte={i}: fast={a} ref={b}");
+        }
+    }
+}
+
+#[test]
+fn persistent_batch_clip_stack_handles_changes() {
+    let mut s = Surface::new(40, 40);
+    let c1 = [ClipPath { path: rect(0.0, 0.0, 20.0, 40.0), evenodd: false }];
+    let c2 = [
+        ClipPath { path: rect(0.0, 0.0, 20.0, 40.0), evenodd: false },
+        ClipPath { path: rect(0.0, 0.0, 40.0, 20.0), evenodd: false },
+    ];
+    s.fill(&rect(0.0, 0.0, 40.0, 40.0), false, &rgb(255, 0, 0), &state(&c1));
+    s.fill(&rect(0.0, 0.0, 40.0, 40.0), false, &rgb(0, 255, 0), &state(&c2));
+    s.fill(&rect(25.0, 25.0, 10.0, 10.0), false, &rgb(0, 0, 255), &state(&[]));
+    assert_eq!(px(&mut s, 10, 10), [0, 255, 0, 255]);
+    assert_eq!(px(&mut s, 10, 30), [255, 0, 0, 255]);
+    assert_eq!(px(&mut s, 30, 10), [0, 0, 0, 0]);
+    assert_eq!(px(&mut s, 30, 30), [0, 0, 255, 255]);
+}
+
+#[test]
+fn polyline_overreach_precheck_matches_exact() {
+    // Non-overreaching wide rectangle (sides 100, width 4 => radius 2 < 100).
+    let r = rect(0.0, 0.0, 100.0, 100.0);
+    assert!(!polyline_overreaches(&r, 2.0));
+    // Overreaching sharp turn: segments of length 10 with width 200 (radius 100 > 10).
+    let mut sharp = BezPath::new();
+    sharp.move_to((0.0, 0.0));
+    sharp.line_to((10.0, 0.0));
+    sharp.line_to((10.0, 10.0));
+    assert!(polyline_overreaches(&sharp, 100.0));
+    // Closed triangle with explicit duplicate end vertex.
+    let mut tri = BezPath::new();
+    tri.move_to((0.0, 0.0));
+    tri.line_to((10.0, 0.0));
+    tri.line_to((5.0, 2.0));
+    tri.line_to((0.0, 0.0));
+    tri.close_path();
+    assert!(polyline_overreaches(&tri, 50.0));
+    assert!(!polyline_overreaches(&tri, 0.1));
 }

@@ -255,10 +255,39 @@ pub enum Encoding {
     Webp,
 }
 
+/// Borrowed paint for internal emit paths (avoids heap-allocating `Arc<Pattern>` in `draw_image`).
+#[derive(Clone, Copy)]
+enum PaintRef<'a> {
+    Color(Color),
+    Gradient(&'a Gradient),
+    Pattern {
+        image: &'a Bitmap,
+        repeat_x: bool,
+        repeat_y: bool,
+        transform: Affine,
+    },
+}
+
+impl<'a> PaintRef<'a> {
+    fn from_paint(p: &'a Paint) -> Self {
+        match p {
+            Paint::Color(c) => PaintRef::Color(*c),
+            Paint::Gradient(g) => PaintRef::Gradient(g),
+            Paint::Pattern(pat) => PaintRef::Pattern {
+                image: &pat.image,
+                repeat_x: pat.repeat_x,
+                repeat_y: pat.repeat_y,
+                transform: pat.transform,
+            },
+        }
+    }
+}
+
 struct Batch {
     ctx: RenderContext,
     resources: Resources,
     ops: u32,
+    active_clips: Vec<ClipPath>,
 }
 
 #[derive(Clone)]
@@ -318,6 +347,7 @@ struct LayerFrame {
     pixmap: Option<Bitmap>,
     batch: Option<Box<Batch>>,
     ops: Option<Vec<LayerOp>>,
+    clean: bool,
 }
 
 /// One canvas's bitmap.
@@ -329,6 +359,12 @@ pub struct Surface {
     /// copied on the next write while one is alive.
     pixmap: Option<Bitmap>,
     batch: Option<Box<Batch>>,
+    /// True when the surface's pre-batch pixel contents are logically clean (transparent black,
+    /// or opaque black when `opaque && layers.is_empty()`). When `pixmap` is `Some` and `clean`
+    /// is true, `pixmap`'s buffer may still contain stale pixels from before a full-canvas clear
+    /// and is overwritten lazily by `TargetInit::Clear` on `flush()` or cleared on demand by
+    /// `materialize_clean()`.
+    clean: bool,
     /// Bumped by every change of the pixels.
     generation: u64,
     /// The straight-alpha RGBA of [`Surface::straight_rgba`], for the
@@ -453,6 +489,7 @@ impl Surface {
             height,
             pixmap: None,
             batch: None,
+            clean: true,
             generation: 0,
             straight: None,
             premul: None,
@@ -568,14 +605,17 @@ impl Surface {
     /// HTML `beginLayer()`: later draws go to a new transparent layer, which `end_layer`
     /// composites onto what is drawn now.
     pub fn begin_layer(&mut self) {
-        self.materialize_opaque();
         self.flush();
+        self.materialize_clean();
+        self.materialize_opaque();
         let parent = LayerFrame {
             pixmap: self.pixmap.take(),
             batch: self.batch.take(),
             ops: Some(Vec::new()),
+            clean: self.clean,
         };
         self.layers.push(parent);
+        self.clean = true;
         self.straight = None;
         self.premul = None;
         self.cached_clip = None;
@@ -588,8 +628,10 @@ impl Surface {
     pub fn end_layer(&mut self, state: &DrawState<'_>, layer_filter: Option<&CanvasFilter>) {
         let Some(frame) = self.layers.pop() else { return };
         self.flush();
+        self.materialize_clean();
         let mut layer = std::mem::replace(&mut self.pixmap, frame.pixmap);
         self.batch = frame.batch;
+        self.clean = frame.clean;
         self.changed();
         let Some((w, h)) = self.drawable() else { return };
         let [a, b, cc, d, _, _] = state.transform.as_coeffs();
@@ -718,6 +760,7 @@ impl Surface {
         let Some(frame) = self.layers.pop() else { return };
         self.pixmap = frame.pixmap;
         self.batch = frame.batch;
+        self.clean = frame.clean;
         self.straight = None;
         self.premul = None;
         self.cached_clip = None;
@@ -734,6 +777,7 @@ impl Surface {
         self.height = height;
         self.pixmap = None;
         self.batch = None;
+        self.clean = true;
         self.straight = None;
         self.premul = None;
         self.scratch_ctx = None;
@@ -752,20 +796,59 @@ impl Surface {
         valid_size(self.width, self.height).then_some((self.width as u16, self.height as u16))
     }
 
+    /// If `self.clean` is set and a backing `pixmap` buffer exists, materializes the clean
+    /// fill (transparent black, or opaque black for an opaque surface) into it now.
+    fn materialize_clean(&mut self) {
+        if !self.clean {
+            return;
+        }
+        self.clean = false;
+        let opaque = self.opaque && self.layers.is_empty();
+        if let Some(bmp) = self.pixmap.as_mut() {
+            if let Some(pixmap) = Arc::get_mut(&mut bmp.pixmap) {
+                if opaque {
+                    Self::opaque_black(pixmap);
+                } else {
+                    pixmap.data_as_u8_slice_mut().fill(0);
+                }
+            } else {
+                self.pixmap = None;
+            }
+        }
+    }
+
     /// [`Surface::drawable`], once the bitmap exists (allocated on the
     /// first draw, when the process's bitmap budget has room for it).
     fn reserve(&mut self) -> Option<(u16, u16)> {
         let size = self.drawable()?;
         if self.pixmap.is_none() {
-            self.pixmap_mut()?;
+            let (w, h) = size;
+            let mut pixmap = Pixmap::new(w, h);
+            if self.opaque && self.layers.is_empty() && !self.clean {
+                Self::opaque_black(&mut pixmap);
+            }
+            self.pixmap = Some(Bitmap::new(pixmap)?);
         }
         Some(size)
+    }
+
+    /// The bitmap, allocated, for a caller guaranteed to overwrite every pixel (e.g.
+    /// `TargetInit::Clear` flush or full-canvas opaque fill): skips clearing stale clean pixels.
+    fn pixmap_mut_for_overwrite(&mut self) -> Option<&mut Pixmap> {
+        let (w, h) = self.drawable()?;
+        self.clean = false;
+        let unique = self.pixmap.as_mut().is_some_and(|b| Arc::get_mut(&mut b.pixmap).is_some());
+        if !unique {
+            self.pixmap = Some(Bitmap::new(Pixmap::new(w, h))?);
+        }
+        Arc::get_mut(&mut self.pixmap.as_mut()?.pixmap)
     }
 
     /// The bitmap, allocated, for writing. One a snapshot still shares is
     /// copied first; the copy is counted, the snapshot keeps its own count.
     fn pixmap_mut(&mut self) -> Option<&mut Pixmap> {
         let (w, h) = self.drawable()?;
+        self.materialize_clean();
         let unique = self.pixmap.as_mut().is_some_and(|b| Arc::get_mut(&mut b.pixmap).is_some());
         if !unique {
             let pixmap = match &self.pixmap {
@@ -789,9 +872,21 @@ impl Surface {
     pub fn flush(&mut self) {
         let Some(mut batch) = self.batch.take() else { return };
         if batch.ops > 0 {
-            if let Some(pixmap) = self.pixmap_mut() {
+            for _ in 0..batch.active_clips.len() {
+                batch.ctx.pop_clip();
+            }
+            batch.active_clips.clear();
+            let was_clean = self.clean;
+            let opaque = self.opaque && self.layers.is_empty();
+            let pixmap_opt = if was_clean { self.pixmap_mut_for_overwrite() } else { self.pixmap_mut() };
+            if let Some(pixmap) = pixmap_opt {
                 batch.ctx.flush();
-                let settings = RasterizerSettings { target_init: TargetInit::SrcOver, ..RasterizerSettings::default() };
+                let target_init = if was_clean {
+                    TargetInit::Clear(if opaque { Color::BLACK } else { Color::TRANSPARENT })
+                } else {
+                    TargetInit::SrcOver
+                };
+                let settings = RasterizerSettings { target_init, ..RasterizerSettings::default() };
                 batch.ctx.render_with(pixmap, &mut batch.resources, settings);
             }
             batch.ctx.reset();
@@ -814,6 +909,7 @@ impl Surface {
     /// drawn (transparent black).
     pub fn snapshot(&mut self) -> Option<Bitmap> {
         self.flush();
+        self.materialize_clean();
         self.materialize_opaque();
         // pyro: with layers open the canvas shows what was drawn before the first one (a layer
         // is part of the drawing only once `endLayer` composites it).
@@ -827,12 +923,13 @@ impl Surface {
     /// was drawn. Made once per change of the pixels.
     pub fn straight_rgba(&mut self) -> Option<Arc<Vec<u8>>> {
         self.flush();
+        self.materialize_clean();
         self.materialize_opaque();
         if let Some(frame) = self.layers.first() {
             // Open layers: the base as snapshot() gives it, not cached (the pixels it counts do
             // not change until the layers close).
-            let mut data = frame.pixmap.as_ref()?.data_as_u8_slice().to_vec();
-            unpremultiply(&mut data);
+            let src = frame.pixmap.as_ref()?.data_as_u8_slice();
+            let data = unpremultiply_to_vec(src);
             return Some(Arc::new(data));
         }
         let pixmap = self.pixmap.as_ref()?;
@@ -841,8 +938,12 @@ impl Surface {
                 return Some(data.clone());
             }
         }
-        let mut data = pixmap.data_as_u8_slice().to_vec();
-        unpremultiply(&mut data);
+        let src = pixmap.data_as_u8_slice();
+        let data = if self.opaque && self.layers.is_empty() {
+            src.to_vec()
+        } else {
+            unpremultiply_to_vec(src)
+        };
         let data = Arc::new(data);
         self.straight = Some((self.generation, data.clone()));
         Some(data)
@@ -853,6 +954,7 @@ impl Surface {
     /// compositing an sRGB `<canvas>` onto the page.
     pub fn premultiplied_rgba(&mut self) -> Option<Arc<Vec<u8>>> {
         self.flush();
+        self.materialize_clean();
         self.materialize_opaque();
         if let Some(frame) = self.layers.first() {
             return Some(Arc::new(frame.pixmap.as_ref()?.data_as_u8_slice().to_vec()));
@@ -870,6 +972,97 @@ impl Surface {
 
     /// Fills `path` (device coordinates).
     pub fn fill(&mut self, path: &BezPath, evenodd: bool, paint: &Paint, state: &DrawState<'_>) {
+        if let Some(r) = axis_aligned_rect(path) {
+            if rect_within_guard(r, self.width, self.height) {
+                self.record_layer_op(|| LayerOp::Fill {
+                    path: path.clone(),
+                    evenodd,
+                    paint: paint.clone(),
+                    state: OwnedDrawState::from_ref(state),
+                });
+                let has_filter = state.filter.is_some() && FILTER_RENDERER.get().is_some();
+                if let Paint::Color(color) = *paint {
+                    if state.clip.is_empty()
+                        && state.visible_shadow().is_none()
+                        && !has_filter
+                        && state.alpha.is_finite()
+                    {
+                        if let Some((x0, y0, x1, y1)) = integer_rect_clamped(r, self.width, self.height) {
+                            if state.composite == Composite::SourceOver {
+                                if state.alpha <= 0.0 {
+                                    return;
+                                }
+                                if self.batch.as_ref().is_none_or(|b| b.ops == 0) {
+                                    let Some((w, h)) = self.drawable() else { return };
+                                    let (uw, uh) = (usize::from(w), usize::from(h));
+                                    let sp = color.multiply_alpha(state.alpha).premultiply().to_rgba8().to_u8_array();
+                                    let full_overwrite =
+                                        sp[3] == 255 && x0 == 0 && y0 == 0 && x1 == uw && y1 == uh;
+                                    let Some(pixmap) = (if full_overwrite {
+                                        self.pixmap_mut_for_overwrite()
+                                    } else {
+                                        self.pixmap_mut()
+                                    }) else {
+                                        return;
+                                    };
+                                    composite::fill_solid_rect_in(
+                                        pixmap.data_as_u8_slice_mut(),
+                                        uw,
+                                        uh,
+                                        (x0, y0, x1, y1),
+                                        sp,
+                                        1.0,
+                                        Composite::SourceOver,
+                                    );
+                                    self.changed();
+                                    return;
+                                }
+                            } else {
+                                self.flush();
+                                let Some((w, h)) = self.drawable() else { return };
+                                let (uw, uh) = (usize::from(w), usize::from(h));
+                                let op = state.composite;
+                                let full_overwrite =
+                                    op == Composite::Copy && x0 == 0 && y0 == 0 && x1 == uw && y1 == uh;
+                                let Some(pixmap) = (if full_overwrite {
+                                    self.pixmap_mut_for_overwrite()
+                                } else {
+                                    self.pixmap_mut()
+                                }) else {
+                                    return;
+                                };
+                                let sp = color.premultiply().to_rgba8().to_u8_array();
+                                composite::fill_solid_rect_in(
+                                    pixmap.data_as_u8_slice_mut(),
+                                    uw,
+                                    uh,
+                                    (x0, y0, x1, y1),
+                                    sp,
+                                    state.alpha.clamp(0.0, 1.0),
+                                    op,
+                                );
+                                self.force_opaque_in(composite::bounded(op).then_some((x0, y0, x1, y1)));
+                                self.changed();
+                                return;
+                            }
+                        }
+                    }
+                }
+                let rule = if evenodd { Fill::EvenOdd } else { Fill::NonZero };
+                self.draw_ref(
+                    PaintRef::from_paint(paint),
+                    state,
+                    Affine::IDENTITY,
+                    &mut || Some(r),
+                    true,
+                    &mut |ctx, _| {
+                        ctx.set_fill_rule(rule);
+                        ctx.fill_rect(&r);
+                    },
+                );
+                return;
+            }
+        }
         let path = fine_flatten(guard_path(path, self.width, self.height), self.width, self.height);
         self.record_layer_op(|| LayerOp::Fill {
             path: path.as_ref().clone(),
@@ -878,11 +1071,17 @@ impl Surface {
             state: OwnedDrawState::from_ref(state),
         });
         let rule = if evenodd { Fill::EvenOdd } else { Fill::NonZero };
-        let bounds = Some(path.bounding_box());
-        self.draw(paint, state, Affine::IDENTITY, bounds, &mut |ctx, _| {
-            ctx.set_fill_rule(rule);
-            ctx.fill_path(&path);
-        });
+        self.draw_ref(
+            PaintRef::from_paint(paint),
+            state,
+            Affine::IDENTITY,
+            &mut || Some(path.bounding_box()),
+            true,
+            &mut |ctx, _| {
+                ctx.set_fill_rule(rule);
+                ctx.fill_path(&path);
+            },
+        );
     }
 
     /// Strokes `path` (device coordinates) with `stroke` in the user space
@@ -900,12 +1099,12 @@ impl Surface {
             paint: paint.clone(),
             state: OwnedDrawState::from_ref(state),
         });
+        let t_inv = if t == Affine::IDENTITY { Affine::IDENTITY } else { t.inverse() };
         let user: std::borrow::Cow<'_, BezPath> = if t == Affine::IDENTITY {
             std::borrow::Cow::Borrowed(guarded.as_ref())
         } else {
-            std::borrow::Cow::Owned(t.inverse() * guarded.as_ref())
+            std::borrow::Cow::Owned(t_inv * guarded.as_ref())
         };
-        let mut stroke = stroke.clone();
         // A pen wider than the canvas many times over covers what the
         // canvas shows; the stroker's work grows with the width. pyro: the
         // pen is narrowed no further than twice the extent of the path and
@@ -918,7 +1117,6 @@ impl Surface {
         let scale = stretch(t);
         let mut limit = 4.0 * (f64::from(self.width) + f64::from(self.height)) / scale.max(1e-9);
         if stroke.width > limit {
-            let inverse = t.inverse();
             let canvas = Rect::new(0.0, 0.0, f64::from(self.width), f64::from(self.height));
             let corners = [
                 canvas.origin(),
@@ -926,34 +1124,46 @@ impl Surface {
                 Point::new(0.0, canvas.y1),
                 Point::new(canvas.x1, canvas.y1),
             ];
-            let reach = corners.iter().fold(user.bounding_box(), |r, c| r.union_pt(inverse * *c));
+            let reach = corners.iter().fold(user.bounding_box(), |r, c| r.union_pt(t_inv * *c));
             let extent = 2.0 * reach.width().hypot(reach.height());
             if extent.is_finite() {
                 limit = limit.max(extent.min(16.0 * limit));
             }
         }
-        if stroke.width > limit {
-            stroke.width = limit;
-        }
-        // Too many dashes to trace (a tiny pattern along a long path) draw
-        // the path solid, as Skia does past its dash count limit.
-        if !stroke.dash_pattern.is_empty() {
+        let drop_dashes = if !stroke.dash_pattern.is_empty() {
             let period: f64 = stroke.dash_pattern.iter().sum();
-            if period.is_nan() || period <= 0.0 || control_length(&user) / period > MAX_DASHES {
-                stroke.dash_pattern.clear();
+            period.is_nan() || period <= 0.0 || control_length(&user) / period > MAX_DASHES
+        } else {
+            false
+        };
+        let eff_stroke: std::borrow::Cow<'_, Stroke> = if stroke.width > limit || drop_dashes {
+            let mut s = stroke.clone();
+            if s.width > limit {
+                s.width = limit;
             }
-        }
-        let union = if stroke.dash_pattern.is_empty() { overlapping_polyline_stroke(&user, &stroke) } else { None };
+            if drop_dashes {
+                s.dash_pattern.clear();
+            }
+            std::borrow::Cow::Owned(s)
+        } else {
+            std::borrow::Cow::Borrowed(stroke)
+        };
+        let union = if eff_stroke.dash_pattern.is_empty() {
+            overlapping_polyline_stroke(&user, &eff_stroke)
+        } else {
+            None
+        };
         let curved_fill = if union.is_none()
-            && stroke.dash_pattern.is_empty()
-            && stroke.width > 0.0
+            && eff_stroke.dash_pattern.is_empty()
+            && eff_stroke.width > 0.0
             && user.elements().iter().any(|el| matches!(el, PathEl::QuadTo(..) | PathEl::CurveTo(..)))
         {
             let bounds = user.bounding_box();
             let max_dim = 16.0 * f64::from(self.width.max(self.height)).max(256.0) / scale.max(1e-3);
             if bounds.width() <= max_dim && bounds.height() <= max_dim {
                 let tol = (0.05 / scale.max(1e-3)).min(0.05);
-                let expanded = kurbo::stroke(user.elements().iter().copied(), &stroke, &kurbo::StrokeOpts::default(), tol);
+                let expanded =
+                    kurbo::stroke(user.elements().iter().copied(), &eff_stroke, &kurbo::StrokeOpts::default(), tol);
                 let mut flat = BezPath::new();
                 kurbo::flatten(expanded.elements().iter().copied(), tol, |el| flat.push(el));
                 Some(flat)
@@ -963,22 +1173,25 @@ impl Surface {
         } else {
             None
         };
-        let bounds = union
-            .as_ref()
-            .or(curved_fill.as_ref())
-            .map(|p| t.transform_rect_bbox(p.bounding_box()));
-        self.draw(paint, state, t, bounds, &mut |ctx, _| {
-            if let Some(union) = &union {
-                ctx.set_fill_rule(Fill::NonZero);
-                ctx.fill_path(union);
-            } else if let Some(expanded) = &curved_fill {
-                ctx.set_fill_rule(Fill::NonZero);
-                ctx.fill_path(expanded);
-            } else {
-                ctx.set_stroke(stroke.clone());
-                ctx.stroke_path(&user);
-            }
-        });
+        self.draw_ref(
+            PaintRef::from_paint(paint),
+            state,
+            t,
+            &mut || union.as_ref().or(curved_fill.as_ref()).map(|p| t.transform_rect_bbox(p.bounding_box())),
+            true,
+            &mut |ctx, _| {
+                if let Some(union) = &union {
+                    ctx.set_fill_rule(Fill::NonZero);
+                    ctx.fill_path(union);
+                } else if let Some(expanded) = &curved_fill {
+                    ctx.set_fill_rule(Fill::NonZero);
+                    ctx.fill_path(expanded);
+                } else {
+                    ctx.set_stroke(eff_stroke.as_ref().clone());
+                    ctx.stroke_path(&user);
+                }
+            },
+        );
     }
 
     /// `drawImage`: the `src` rectangle of `image` into the `dst` rectangle
@@ -991,17 +1204,116 @@ impl Surface {
             state: OwnedDrawState::from_ref(state),
         });
         let size = (f64::from(image.width()), f64::from(image.height()));
-        let Some((dst, mut to_dst)) = image_placement(size, src, dst) else { return };
+        let Some((clipped, dst, mut to_dst)) = image_placement(size, src, dst) else { return };
+        let t = state.transform;
+        if !invertible(t) {
+            return;
+        }
+        // Direct 1:1 integer pixel blit when no clip/shadow/filter and pure translation.
+        let has_filter = state.filter.is_some() && FILTER_RENDERER.get().is_some();
+        let [ta, tb, tc, td, te, tf] = t.as_coeffs();
+        if state.clip.is_empty()
+            && state.visible_shadow().is_none()
+            && !has_filter
+            && state.alpha.is_finite()
+            && ta == 1.0
+            && tb == 0.0
+            && tc == 0.0
+            && td == 1.0
+            && (dst.width() - clipped.width()).abs() == 0.0
+            && (dst.height() - clipped.height()).abs() == 0.0
+            && clipped.x0.fract() == 0.0
+            && clipped.y0.fract() == 0.0
+            && clipped.x1.fract() == 0.0
+            && clipped.y1.fract() == 0.0
+        {
+            let dev_x0 = dst.x0 + te;
+            let dev_y0 = dst.y0 + tf;
+            let dev_x1 = dst.x1 + te;
+            let dev_y1 = dst.y1 + tf;
+            if dev_x0.fract() == 0.0
+                && dev_y0.fract() == 0.0
+                && dev_x1.fract() == 0.0
+                && dev_y1.fract() == 0.0
+            {
+                let can_direct = state.composite != Composite::SourceOver
+                    || self.batch.as_ref().is_none_or(|b| b.ops == 0);
+                if can_direct {
+                    if state.composite == Composite::SourceOver && state.alpha <= 0.0 {
+                        return;
+                    }
+                    if state.composite != Composite::SourceOver {
+                        self.flush();
+                    }
+                    let Some((w, h)) = self.drawable() else { return };
+                    let (uw, uh) = (usize::from(w), usize::from(h));
+                    let dx0 = dev_x0.clamp(0.0, f64::from(w)) as usize;
+                    let dy0 = dev_y0.clamp(0.0, f64::from(h)) as usize;
+                    let dx1 = dev_x1.clamp(0.0, f64::from(w)) as usize;
+                    let dy1 = dev_y1.clamp(0.0, f64::from(h)) as usize;
+                    let copy_w = dx1.saturating_sub(dx0);
+                    let copy_h = dy1.saturating_sub(dy0);
+                    let op = state.composite;
+                    if copy_w == 0 || copy_h == 0 {
+                        if !composite::bounded(op) {
+                            if let Some(pixmap) = self.pixmap_mut_for_overwrite() {
+                                pixmap.data_as_u8_slice_mut().fill(0);
+                                self.force_opaque();
+                                self.changed();
+                            }
+                        }
+                        return;
+                    }
+                    let sx0 = (clipped.x0 as i64 + (dx0 as i64 - dev_x0 as i64)) as usize;
+                    let sy0 = (clipped.y0 as i64 + (dy0 as i64 - dev_y0 as i64)) as usize;
+                    let alpha = state.alpha.clamp(0.0, 1.0);
+                    let full_overwrite = op == Composite::Copy
+                        && (alpha - 1.0).abs() < 1e-6
+                        && dx0 == 0
+                        && dy0 == 0
+                        && copy_w == uw
+                        && copy_h == uh;
+                    let Some(pixmap) = (if full_overwrite {
+                        self.pixmap_mut_for_overwrite()
+                    } else {
+                        self.pixmap_mut()
+                    }) else {
+                        return;
+                    };
+                    composite::blit_rect(
+                        pixmap.data_as_u8_slice_mut(),
+                        uw,
+                        uh,
+                        (dx0, dy0),
+                        image.data_as_u8_slice(),
+                        usize::from(image.width()),
+                        (sx0, sy0),
+                        copy_w,
+                        copy_h,
+                        alpha,
+                        op,
+                    );
+                    self.force_opaque_in(composite::bounded(op).then_some((dx0, dy0, dx1, dy1)));
+                    self.changed();
+                    return;
+                }
+            }
+        }
         if !state.smoothing {
             // Break exact half-pixel ties downward when nearest-neighbor sampling
             // (matches Skia/Blink, e.g. WPT drawimage_canvas scenario 12).
             to_dst = Affine::translate((1e-5, 1e-5)) * to_dst;
         }
-        let pattern = Pattern { image: image.clone(), repeat_x: false, repeat_y: false, transform: to_dst };
-        let paint = Paint::Pattern(Arc::new(pattern));
-        let t = state.transform;
-        if !invertible(t) {
-            return;
+        let paint = PaintRef::Pattern { image, repeat_x: false, repeat_y: false, transform: to_dst };
+        // Axis-aligned transform fast path: skip BezPath allocation and use fill_rect.
+        if tb == 0.0 && tc == 0.0 {
+            let dev_rect = t.transform_rect_bbox(dst);
+            if rect_within_guard(dev_rect, self.width, self.height) {
+                self.draw_ref(paint, state, Affine::IDENTITY, &mut || Some(dev_rect), false, &mut |ctx, _| {
+                    ctx.fill_rect(&dev_rect);
+                });
+                return;
+            }
         }
         // The destination as a device path, guarded like any other.
         let mut raw_path = BezPath::new();
@@ -1012,10 +1324,14 @@ impl Surface {
         raw_path.close_path();
         let path = guard_path(&raw_path, self.width, self.height);
         let clip_pattern_band = !matches!(path, std::borrow::Cow::Borrowed(_));
-        let bounds = Some(path.bounding_box());
-        self.draw_with_opts(&paint, state, Affine::IDENTITY, bounds, clip_pattern_band, &mut |ctx, _| {
-            ctx.fill_path(&path)
-        });
+        self.draw_ref(
+            paint,
+            state,
+            Affine::IDENTITY,
+            &mut || Some(path.bounding_box()),
+            clip_pattern_band,
+            &mut |ctx, _| ctx.fill_path(&path),
+        );
     }
 
     /// `drawImage` of a `width` by `height` source without a bitmap (a canvas
@@ -1033,16 +1349,22 @@ impl Surface {
         if composite::bounded(state.composite) && state.filter.is_none() {
             return;
         }
-        let Some((dst, _)) = image_placement((f64::from(width), f64::from(height)), src, dst) else { return };
+        let Some((_, dst, _)) = image_placement((f64::from(width), f64::from(height)), src, dst) else { return };
         let t = state.transform;
         if !invertible(t) {
             return;
         }
         let raw_path = t * dst.to_path(0.1);
         let path = guard_path(&raw_path, self.width, self.height);
-        let paint = Paint::Color(Color::from_rgba8(0, 0, 0, 0));
-        let bounds = Some(path.bounding_box());
-        self.draw(&paint, state, Affine::IDENTITY, bounds, &mut |ctx, _| ctx.fill_path(&path));
+        let paint = PaintRef::Color(Color::from_rgba8(0, 0, 0, 0));
+        self.draw_ref(
+            paint,
+            state,
+            Affine::IDENTITY,
+            &mut || Some(path.bounding_box()),
+            true,
+            &mut |ctx, _| ctx.fill_path(&path),
+        );
     }
 
     /// Draws a laid out text at `origin` (user space: the alphabetic baseline
@@ -1070,21 +1392,27 @@ impl Surface {
         if device_size.is_nan() || device_size > 1e5 || !(e.abs() <= far && f.abs() <= far) {
             return;
         }
-        let bounds = if stroke.is_none() { layout.ink.map(|r| g.transform_rect_bbox(r)) } else { None };
-        self.draw(paint, state, g, bounds, &mut |ctx, resources| {
-            if let Some(stroke) = stroke {
-                ctx.set_stroke(stroke.clone());
-            }
-            for run in &layout.runs {
-                let glyphs = run.glyphs.iter().copied();
-                let mut builder = ctx.glyph_run(resources, &run.font).font_size(run.size).hint(false);
-                if let Some(skew) = run.skew {
-                    builder = builder.glyph_transform(Affine::skew(f64::from(skew).to_radians().tan(), 0.0));
+        self.draw_ref(
+            PaintRef::from_paint(paint),
+            state,
+            g,
+            &mut || if stroke.is_none() { layout.ink.map(|r| g.transform_rect_bbox(r)) } else { None },
+            true,
+            &mut |ctx, resources| {
+                if let Some(stroke) = stroke {
+                    ctx.set_stroke(stroke.clone());
                 }
-                let builder = builder.normalized_coords(bytemuck::cast_slice(&run.coords));
-                let _ = if stroke.is_some() { builder.stroke_glyphs(glyphs) } else { builder.fill_glyphs(glyphs) };
-            }
-        });
+                for run in &layout.runs {
+                    let glyphs = run.glyphs.iter().copied();
+                    let mut builder = ctx.glyph_run(resources, &run.font).font_size(run.size).hint(false);
+                    if let Some(skew) = run.skew {
+                        builder = builder.glyph_transform(Affine::skew(f64::from(skew).to_radians().tan(), 0.0));
+                    }
+                    let builder = builder.normalized_coords(bytemuck::cast_slice(&run.coords));
+                    let _ = if stroke.is_some() { builder.stroke_glyphs(glyphs) } else { builder.fill_glyphs(glyphs) };
+                }
+            },
+        );
     }
 
     /// `clearRect`: the rectangle (user space), within the clipping region,
@@ -1103,19 +1431,20 @@ impl Surface {
         let whole = Rect::new(0.0, 0.0, f64::from(w), f64::from(h));
         let axis_aligned = transform.as_coeffs()[1] == 0.0 && transform.as_coeffs()[2] == 0.0;
         if clip.is_empty() && axis_aligned && device.contains_rect(whole) {
-            // The whole bitmap: what was batched is dropped with it.
+            // The whole bitmap: what was batched is dropped with it, and clearing the backing
+            // buffer is deferred via `self.clean` so the next `flush()` overwrites directly with
+            // `TargetInit::Clear`.
             if let Some(batch) = self.batch.as_mut() {
                 batch.ctx.reset();
                 batch.ops = 0;
+                batch.active_clips.clear();
             }
-            let opaque = self.opaque && self.layers.is_empty();
-            match self.pixmap.as_mut().and_then(|b| Arc::get_mut(&mut b.pixmap)) {
-                Some(pixmap) if opaque => Self::opaque_black(pixmap),
-                Some(pixmap) => pixmap.data_as_u8_slice_mut().fill(0),
-                // Shared with a snapshot: no bitmap reads as transparent
-                // black (opaque black for an opaque canvas), and the next draw allocates a new one.
-                None => self.pixmap = None,
+            let unique = self.pixmap.as_mut().is_some_and(|b| Arc::get_mut(&mut b.pixmap).is_some());
+            if !unique {
+                // Shared with a snapshot: drop our reference so the snapshot keeps its pixels.
+                self.pixmap = None;
             }
+            self.clean = true;
             self.changed();
             return;
         }
@@ -1178,27 +1507,88 @@ impl Surface {
     /// Straight RGBA of the `w` by `h` rectangle at (`x`, `y`) (any of it
     /// outside the bitmap is transparent black).
     pub fn get_image_data(&mut self, x: i64, y: i64, w: u32, h: u32) -> Vec<u8> {
-        let mut out = vec![0u8; w as usize * h as usize * 4];
+        let total = w as usize * h as usize * 4;
+        if total == 0 {
+            return Vec::new();
+        }
         self.flush();
+        let opaque = self.opaque && self.layers.is_empty();
+        if self.clean {
+            let mut out = vec![0u8; total];
+            if opaque {
+                let Some((pw, ph)) = self.drawable() else { return out };
+                let (pw, ph) = (i64::from(pw), i64::from(ph));
+                let black = u32::from_ne_bytes([0, 0, 0, 255]);
+                let x0 = x.max(0);
+                let x1 = (x + i64::from(w)).min(pw);
+                if x0 < x1 {
+                    for row in 0..i64::from(h) {
+                        let sy = y + row;
+                        if sy < 0 || sy >= ph {
+                            continue;
+                        }
+                        let start = ((row * i64::from(w) + (x0 - x)) * 4) as usize;
+                        let len = ((x1 - x0) * 4) as usize;
+                        bytemuck::cast_slice_mut::<u8, u32>(&mut out[start..start + len]).fill(black);
+                    }
+                }
+            }
+            return out;
+        }
         self.materialize_opaque();
-        let Some(pixmap) = self.pixmap.as_ref() else { return out };
+        let Some(pixmap) = self.pixmap.as_ref() else { return vec![0u8; total] };
         let (pw, ph) = (i64::from(pixmap.width()), i64::from(pixmap.height()));
         let data = pixmap.data_as_u8_slice();
-        for row in 0..i64::from(h) {
-            let sy = y + row;
-            if sy < 0 || sy >= ph {
-                continue;
+        let in_bounds = x >= 0 && y >= 0 && x + i64::from(w) <= pw && y + i64::from(h) <= ph;
+        if in_bounds {
+            let mut out = Vec::with_capacity(total);
+            // SAFETY: every row below writes all `w * 4` bytes of each row (`h` rows = `total` bytes).
+            let out_slice = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr(), total) };
+            let row_bytes = w as usize * 4;
+            if x == 0 && i64::from(w) == pw {
+                let src = &data[(y * pw * 4) as usize..(y * pw * 4) as usize + total];
+                if opaque {
+                    out_slice.copy_from_slice(src);
+                } else {
+                    unpremultiply_copy(src, out_slice);
+                }
+            } else {
+                for row in 0..h as usize {
+                    let sy = y as usize + row;
+                    let src_start = (sy * pw as usize + x as usize) * 4;
+                    let src = &data[src_start..src_start + row_bytes];
+                    let dst = &mut out_slice[row * row_bytes..(row + 1) * row_bytes];
+                    if opaque {
+                        dst.copy_from_slice(src);
+                    } else {
+                        unpremultiply_copy(src, dst);
+                    }
+                }
             }
-            let x0 = x.max(0);
-            let x1 = (x + i64::from(w)).min(pw);
-            if x0 >= x1 {
-                continue;
+            // SAFETY: all `total` bytes were initialized above.
+            unsafe {
+                out.set_len(total);
             }
-            let src = &data[((sy * pw + x0) * 4) as usize..((sy * pw + x1) * 4) as usize];
-            let start = ((row * i64::from(w) + (x0 - x)) * 4) as usize;
-            let dst = &mut out[start..start + src.len()];
-            dst.copy_from_slice(src);
-            unpremultiply(dst);
+            return out;
+        }
+        let mut out = vec![0u8; total];
+        let x0 = x.max(0);
+        let x1 = (x + i64::from(w)).min(pw);
+        if x0 < x1 {
+            for row in 0..i64::from(h) {
+                let sy = y + row;
+                if sy < 0 || sy >= ph {
+                    continue;
+                }
+                let src = &data[((sy * pw + x0) * 4) as usize..((sy * pw + x1) * 4) as usize];
+                let start = ((row * i64::from(w) + (x0 - x)) * 4) as usize;
+                let dst = &mut out[start..start + src.len()];
+                if opaque {
+                    dst.copy_from_slice(src);
+                } else {
+                    unpremultiply_copy(src, dst);
+                }
+            }
         }
         out
     }
@@ -1233,19 +1623,29 @@ impl Surface {
             return;
         }
         self.flush();
-        let Some(pixmap) = self.pixmap_mut() else { return };
+        let opaque = self.opaque && self.layers.is_empty();
+        let full_overwrite = x0 == 0 && y0 == 0 && x1 == i64::from(pw) && y1 == i64::from(ph);
+        let Some(pixmap) = (if full_overwrite { self.pixmap_mut_for_overwrite() } else { self.pixmap_mut() }) else {
+            return;
+        };
         let pw = i64::from(pw);
         let out = pixmap.data_as_u8_slice_mut();
-        for y in y0..y1 {
-            let sy = y - dy;
-            let src_start = ((sy * i64::from(width) + (x0 - dx)) * 4) as usize;
-            let src = &data[src_start..src_start + ((x1 - x0) * 4) as usize];
-            let dst_start = ((y * pw + x0) * 4) as usize;
-            let dst = &mut out[dst_start..dst_start + src.len()];
-            dst.copy_from_slice(src);
-            premultiply(dst);
+        let copy_bytes = ((x1 - x0) * 4) as usize;
+        if dx == 0 && x0 == 0 && i64::from(width) == pw && x1 == pw {
+            let src_start = ((y0 - dy) * i64::from(width) * 4) as usize;
+            let dst_start = (y0 * pw * 4) as usize;
+            let len = ((y1 - y0) * pw * 4) as usize;
+            premultiply_copy(&data[src_start..src_start + len], &mut out[dst_start..dst_start + len], opaque);
+        } else {
+            for y in y0..y1 {
+                let sy = y - dy;
+                let src_start = ((sy * i64::from(width) + (x0 - dx)) * 4) as usize;
+                let src = &data[src_start..src_start + copy_bytes];
+                let dst_start = ((y * pw + x0) * 4) as usize;
+                let dst = &mut out[dst_start..dst_start + copy_bytes];
+                premultiply_copy(src, dst, opaque);
+            }
         }
-        self.force_opaque_in(Some((x0 as usize, y0 as usize, x1 as usize, y1 as usize)));
         self.changed();
     }
 
@@ -1259,11 +1659,28 @@ impl Surface {
     pub fn encode_with_cicp(&mut self, encoding: Encoding, cicp: Option<[u8; 4]>) -> Option<Vec<u8>> {
         let (w, h) = self.drawable()?;
         if let Encoding::Jpeg(quality) = encoding {
-            let premul = match self.premultiplied_rgba() {
-                Some(data) => data,
-                None => Arc::new(vec![0; usize::from(w) * usize::from(h) * 4]),
+            self.flush();
+            self.materialize_clean();
+            self.materialize_opaque();
+            let pixmap = match self.layers.first() {
+                Some(frame) => frame.pixmap.as_ref(),
+                None => self.pixmap.as_ref(),
             };
-            return codec::encode_premultiplied_jpeg(&premul, u32::from(w), u32::from(h), quality);
+            return match pixmap {
+                Some(bmp) => codec::encode_premultiplied_jpeg(bmp.data_as_u8_slice(), u32::from(w), u32::from(h), quality),
+                None => {
+                    let zeros = vec![0u8; usize::from(w) * usize::from(h) * 4];
+                    codec::encode_premultiplied_jpeg(&zeros, u32::from(w), u32::from(h), quality)
+                }
+            };
+        }
+        if self.opaque && self.layers.is_empty() {
+            self.flush();
+            self.materialize_clean();
+            self.materialize_opaque();
+            if let Some(bmp) = self.pixmap.as_ref() {
+                return codec::encode_with_cicp(bmp.data_as_u8_slice(), u32::from(w), u32::from(h), encoding, cicp);
+            }
         }
         let rgba = match self.straight_rgba() {
             Some(data) => data,
@@ -1274,23 +1691,13 @@ impl Surface {
 
     /// One draw: `draw` issues the geometry with the paint set, in the
     /// coordinate system `geometry` (the scene transform it should use).
-    fn draw(
+    #[allow(clippy::too_many_arguments)]
+    fn draw_ref(
         &mut self,
-        paint: &Paint,
+        paint: PaintRef<'_>,
         state: &DrawState<'_>,
         geometry: Affine,
-        bounds: Option<Rect>,
-        draw: &mut dyn FnMut(&mut RenderContext, &mut Resources),
-    ) {
-        self.draw_with_opts(paint, state, geometry, bounds, true, draw);
-    }
-
-    fn draw_with_opts(
-        &mut self,
-        paint: &Paint,
-        state: &DrawState<'_>,
-        geometry: Affine,
-        bounds: Option<Rect>,
+        bounds_fn: &mut dyn FnMut() -> Option<Rect>,
         clip_pattern_band: bool,
         draw: &mut dyn FnMut(&mut RenderContext, &mut Resources),
     ) {
@@ -1305,9 +1712,10 @@ impl Surface {
             if full {
                 self.flush();
             }
-            let batch = self
-                .batch
-                .get_or_insert_with(|| Box::new(Batch { ctx: settings(w, h), resources: Resources::new(), ops: 0 }));
+            let batch = self.batch.get_or_insert_with(|| {
+                Box::new(Batch { ctx: settings(w, h), resources: Resources::new(), ops: 0, active_clips: Vec::new() })
+            });
+            sync_batch_clips(batch, state.clip, w, h);
             emit(
                 &mut batch.ctx,
                 &mut batch.resources,
@@ -1315,7 +1723,7 @@ impl Surface {
                 state,
                 geometry,
                 state.alpha,
-                state.clip,
+                &[],
                 (w, h),
                 clip_pattern_band,
                 draw,
@@ -1325,6 +1733,7 @@ impl Surface {
             return;
         }
         self.flush();
+        let bounds = bounds_fn();
         let alpha = state.alpha.clamp(0.0, 1.0);
         // HTML canvas drawing model: when a filter is active, globalAlpha applies
         // to the source before the filter (and its shadow), so e.g. drop-shadow
@@ -1522,22 +1931,111 @@ impl Surface {
             }
         }
         let (w, h) = self.drawable()?;
-        let paths: Vec<ClipPath> = clip
-            .iter()
-            .map(|c| ClipPath { path: guard_path(&c.path, self.width, self.height).into_owned(), evenodd: c.evenodd })
-            .collect();
         let mask = Arc::new(coverage_with(&mut self.scratch_ctx, &mut self.scratch_pixmap, w, h, &mut |ctx| {
-            for c in &paths {
+            let mut pushed = 0usize;
+            for c in clip {
+                if let Some(r) = axis_aligned_rect(&c.path) {
+                    if rect_within_guard(r, self.width, self.height) {
+                        ctx.push_clip_rect(&r);
+                        pushed += 1;
+                        continue;
+                    }
+                }
                 ctx.set_fill_rule(if c.evenodd { Fill::EvenOdd } else { Fill::NonZero });
-                ctx.push_clip_path(&c.path);
+                ctx.push_clip_path(&guard_path(&c.path, self.width, self.height));
+                pushed += 1;
             }
             ctx.fill_rect(&Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
-            for _ in &paths {
+            for _ in 0..pushed {
                 ctx.pop_clip();
             }
         }));
         self.cached_clip = Some((clip.to_vec(), mask.clone()));
         Some(mask)
+    }
+}
+
+/// If `path` is a single simple axis-aligned rectangle, returns its normalized `Rect`.
+#[inline]
+fn axis_aligned_rect(path: &BezPath) -> Option<Rect> {
+    let els = path.elements();
+    let (a, b, c, d) = match els {
+        [PathEl::MoveTo(a), PathEl::LineTo(b), PathEl::LineTo(c), PathEl::LineTo(d)]
+        | [PathEl::MoveTo(a), PathEl::LineTo(b), PathEl::LineTo(c), PathEl::LineTo(d), PathEl::ClosePath] => {
+            (*a, *b, *c, *d)
+        }
+        [PathEl::MoveTo(a), PathEl::LineTo(b), PathEl::LineTo(c), PathEl::LineTo(d), PathEl::LineTo(e)]
+        | [PathEl::MoveTo(a), PathEl::LineTo(b), PathEl::LineTo(c), PathEl::LineTo(d), PathEl::LineTo(e), PathEl::ClosePath]
+            if *e == *a =>
+        {
+            (*a, *b, *c, *d)
+        }
+        _ => return None,
+    };
+    if !(a.x.is_finite()
+        && a.y.is_finite()
+        && b.x.is_finite()
+        && b.y.is_finite()
+        && c.x.is_finite()
+        && c.y.is_finite()
+        && d.x.is_finite()
+        && d.y.is_finite())
+    {
+        return None;
+    }
+    let horiz = a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x;
+    let vert = a.x == b.x && b.y == c.y && c.x == d.x && d.y == a.y;
+    if !horiz && !vert {
+        return None;
+    }
+    let (x0, x1) = if a.x <= c.x { (a.x, c.x) } else { (c.x, a.x) };
+    let (y0, y1) = if a.y <= c.y { (a.y, c.y) } else { (c.y, a.y) };
+    Some(Rect::new(x0, y0, x1, y1))
+}
+
+#[inline]
+fn rect_within_guard(r: Rect, width: u32, height: u32) -> bool {
+    let limit = 1e6 + 64.0 * f64::from(width.max(height));
+    r.x0.abs() <= limit && r.y0.abs() <= limit && r.x1.abs() <= limit && r.y1.abs() <= limit
+}
+
+#[inline]
+fn integer_rect_clamped(r: Rect, width: u32, height: u32) -> Option<(usize, usize, usize, usize)> {
+    if r.x0.fract() == 0.0 && r.y0.fract() == 0.0 && r.x1.fract() == 0.0 && r.y1.fract() == 0.0 {
+        let wf = f64::from(width);
+        let hf = f64::from(height);
+        let x0 = r.x0.clamp(0.0, wf) as usize;
+        let y0 = r.y0.clamp(0.0, hf) as usize;
+        let x1 = r.x1.clamp(0.0, wf) as usize;
+        let y1 = r.y1.clamp(0.0, hf) as usize;
+        Some((x0, y0, x1, y1))
+    } else {
+        None
+    }
+}
+
+fn sync_batch_clips(batch: &mut Batch, clip: &[ClipPath], w: u16, h: u16) {
+    let common = batch.active_clips.iter().zip(clip.iter()).take_while(|(a, b)| a == b).count();
+    let to_pop = batch.active_clips.len() - common;
+    for _ in 0..to_pop {
+        batch.ctx.pop_clip();
+    }
+    batch.active_clips.truncate(common);
+    if common < clip.len() {
+        batch.ctx.reset_transform();
+        let (uw, uh) = (u32::from(w), u32::from(h));
+        for c in &clip[common..] {
+            if let Some(r) = axis_aligned_rect(&c.path) {
+                if rect_within_guard(r, uw, uh) {
+                    batch.ctx.push_clip_rect(&r);
+                    batch.active_clips.push(c.clone());
+                    continue;
+                }
+            }
+            batch.ctx.set_fill_rule(if c.evenodd { Fill::EvenOdd } else { Fill::NonZero });
+            batch.ctx.push_clip_path(&guard_path(&c.path, uw, uh));
+            batch.active_clips.push(c.clone());
+        }
     }
 }
 
@@ -1558,16 +2056,18 @@ fn take_scratch_ctx(slot: &mut Option<Box<Batch>>, w: u16, h: u16) -> Box<Batch>
         if b.ctx.width() == w && b.ctx.height() == h {
             b.ctx.reset();
             b.ops = 0;
+            b.active_clips.clear();
             return b;
         }
     }
-    Box::new(Batch { ctx: settings(w, h), resources: Resources::new(), ops: 0 })
+    Box::new(Batch { ctx: settings(w, h), resources: Resources::new(), ops: 0, active_clips: Vec::new() })
 }
 
 fn take_scratch_pixmap(slot: &mut Option<Pixmap>, w: u16, h: u16) -> Pixmap {
-    if let Some(mut p) = slot.take() {
+    if let Some(p) = slot.take() {
         if p.width() == w && p.height() == h {
-            p.data_as_u8_slice_mut().fill(0);
+            // Every caller immediately renders the full `(w, h)` scene with `TargetInit::Clear`,
+            // overwriting all pixels without reading prior contents.
             return p;
         }
     }
@@ -1622,7 +2122,7 @@ enum ShadowSource {
 fn shadow_source_in(
     scratch_shadow: &mut Option<Pixmap>,
     scratch_shadow_ctx: &mut Option<Box<Batch>>,
-    paint: &Paint,
+    paint: PaintRef<'_>,
     state: &DrawState<'_>,
     geometry: Affine,
     bounds: Option<Rect>,
@@ -1707,9 +2207,9 @@ fn coverage_with(
     out
 }
 
-/// Where `drawImage` puts an image of `size`: `src` clipped to the image and
-/// `dst` with it, and the image-to-user transform; `None` when nothing is drawn.
-fn image_placement(size: (f64, f64), src: Rect, dst: Rect) -> Option<(Rect, Affine)> {
+/// Where `drawImage` puts an image of `size`: clipped `src`, `dst` with it,
+/// and the image-to-user transform; `None` when nothing is drawn.
+fn image_placement(size: (f64, f64), src: Rect, dst: Rect) -> Option<(Rect, Rect, Affine)> {
     let bounds = Rect::new(0.0, 0.0, size.0, size.1);
     let (src, dst) = (src.abs(), dst.abs());
     if src.width() == 0.0 || src.height() == 0.0 || dst.width() == 0.0 || dst.height() == 0.0 {
@@ -1729,7 +2229,7 @@ fn image_placement(size: (f64, f64), src: Rect, dst: Rect) -> Option<(Rect, Affi
     let to_dst = Affine::translate(dst.origin().to_vec2())
         * Affine::scale_non_uniform(sx, sy)
         * Affine::translate(-clipped.origin().to_vec2());
-    Some((dst, to_dst))
+    Some((clipped, dst, to_dst))
 }
 
 /// How much `t` stretches lengths at most (a bound on its largest singular
@@ -1749,10 +2249,189 @@ fn stretch(t: Affine) -> f64 {
 /// limit, a circular wedge for round), all oriented alike so that a nonzero fill unites them. `None` for a
 /// path with curves, a subpath without length, or when no join overreaches (kurbo's outline is
 /// exact then and stays the one used).
+/// Zero-allocation, transcendental-free pre-check for [`overlapping_polyline_stroke`].
+/// Returns `true` iff `path` is a valid polyline within `MAX_UNION_POINTS` where at least one join
+/// overreaches `radius * tan(turn / 2) > min(len1, len2)`.
+fn polyline_overreaches(path: &BezPath, radius: f64) -> bool {
+    #[inline]
+    fn join_overreaches(d1: Vec2, len1: f64, d2: Vec2, len2: f64, radius: f64) -> bool {
+        let dot = d1.dot(d2);
+        let min_len = len1.min(len2);
+        let one_plus = 1.0 + dot;
+        if one_plus <= 1e-12 {
+            let phi = dot.clamp(-1.0, 1.0).acos();
+            let reach = radius * (phi / 2.0).tan();
+            !(reach <= min_len)
+        } else {
+            // Exact half-angle identity: tan(phi / 2) = |cross| / (1 + dot).
+            !(radius * d1.cross(d2).abs() <= min_len * one_plus)
+        }
+    }
+
+    let mut total_points = 0usize;
+    let mut overreaches = false;
+
+    let mut has_subpath = false;
+    let mut closed = false;
+    let mut count = 0usize;
+    let mut first = Point::ZERO;
+    let mut second = Point::ZERO;
+    let mut prev_prev = Point::ZERO;
+    let mut prev = Point::ZERO;
+    let mut first_dir = Vec2::ZERO;
+    let mut first_len = 0.0f64;
+    let mut prev_dir = Vec2::ZERO;
+    let mut prev_len = 0.0f64;
+    let mut prev_prev_dir = Vec2::ZERO;
+    let mut prev_prev_len = 0.0f64;
+
+    let finish_subpath = |has_subpath: bool,
+                          closed: bool,
+                          mut count: usize,
+                          first: Point,
+                          prev: Point,
+                          prev_prev: Point,
+                          first_dir: Vec2,
+                          first_len: f64,
+                          prev_dir: Vec2,
+                          prev_len: f64,
+                          prev_prev_dir: Vec2,
+                          prev_prev_len: f64,
+                          total_points: &mut usize,
+                          overreaches: &mut bool|
+     -> bool {
+        if !has_subpath {
+            return true;
+        }
+        let (last, last_dir, last_len) = if closed && count > 1 && first == prev {
+            count -= 1;
+            (prev_prev, prev_prev_dir, prev_prev_len)
+        } else {
+            (prev, prev_dir, prev_len)
+        };
+        if count < 2 || (closed && count < 3) {
+            return false;
+        }
+        *total_points += count;
+        if *total_points > MAX_UNION_POINTS {
+            return false;
+        }
+        if closed && !*overreaches {
+            let v = first - last;
+            let close_len = v.hypot();
+            let close_dir = v / close_len;
+            if join_overreaches(last_dir, last_len, close_dir, close_len, radius)
+                || join_overreaches(close_dir, close_len, first_dir, first_len, radius)
+            {
+                *overreaches = true;
+            }
+        }
+        true
+    };
+
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(p) => {
+                if !finish_subpath(
+                    has_subpath,
+                    closed,
+                    count,
+                    first,
+                    prev,
+                    prev_prev,
+                    first_dir,
+                    first_len,
+                    prev_dir,
+                    prev_len,
+                    prev_prev_dir,
+                    prev_prev_len,
+                    &mut total_points,
+                    &mut overreaches,
+                ) {
+                    return false;
+                }
+                has_subpath = true;
+                closed = false;
+                count = 1;
+                first = p;
+                prev = p;
+                prev_prev = p;
+                prev_len = 0.0;
+                prev_prev_len = 0.0;
+            }
+            PathEl::LineTo(p) => {
+                if !has_subpath {
+                    return false;
+                }
+                if p == prev {
+                    continue;
+                }
+                let v = p - prev;
+                let len = v.hypot();
+                let dir = v / len;
+                if count == 1 {
+                    second = p;
+                    first_dir = dir;
+                    first_len = len;
+                } else if !overreaches && join_overreaches(prev_dir, prev_len, dir, len, radius) {
+                    overreaches = true;
+                }
+                prev_prev = prev;
+                prev_prev_dir = prev_dir;
+                prev_prev_len = prev_len;
+                prev = p;
+                prev_dir = dir;
+                prev_len = len;
+                count += 1;
+                if total_points + count > MAX_UNION_POINTS {
+                    return false;
+                }
+            }
+            PathEl::ClosePath => {
+                if !has_subpath {
+                    return false;
+                }
+                closed = true;
+                if count > 1 && first == prev {
+                    count -= 1;
+                    prev = prev_prev;
+                    prev_dir = prev_prev_dir;
+                    prev_len = prev_prev_len;
+                    // If `second` was the only other point, count == 2 which finish_subpath rejects.
+                    let _ = second;
+                }
+            }
+            _ => return false,
+        }
+    }
+    if !finish_subpath(
+        has_subpath,
+        closed,
+        count,
+        first,
+        prev,
+        prev_prev,
+        first_dir,
+        first_len,
+        prev_dir,
+        prev_len,
+        prev_prev_dir,
+        prev_prev_len,
+        &mut total_points,
+        &mut overreaches,
+    ) {
+        return false;
+    }
+    overreaches
+}
+
 fn overlapping_polyline_stroke(path: &BezPath, stroke: &Stroke) -> Option<BezPath> {
     use kurbo::{Join, Cap};
     let radius = stroke.width / 2.0;
     if !(radius.is_finite() && radius > 0.0) {
+        return None;
+    }
+    if !polyline_overreaches(path, radius) {
         return None;
     }
     // Subpaths as point lists without repeated points, and whether each was closed.
@@ -1776,36 +2455,9 @@ fn overlapping_polyline_stroke(path: &BezPath, stroke: &Stroke) -> Option<BezPat
             _ => return None,
         }
     }
-    // The work is linear in the points (a rectangle and a wedge each): past this many the kurbo outline
-    // is used, whose join artifacts only show where a pen overreaches.
-    if subpaths.iter().map(|(points, _)| points.len()).sum::<usize>() > MAX_UNION_POINTS {
-        return None;
-    }
     let direction = |a: Point, b: Point| (b - a) / (b - a).hypot();
     // A closed subpath's segments, in order, wrapping around.
     let segments = |points: &[Point], closed: bool| -> usize { if closed { points.len() } else { points.len() - 1 } };
-    let mut overreaches = false;
-    for (points, closed) in &subpaths {
-        if points.len() < 2 || (*closed && points.len() < 3) {
-            return None;
-        }
-        let n = points.len();
-        let count = segments(points, *closed);
-        for i in 0..count {
-            let (a, b) = (points[i], points[(i + 1) % n]);
-            let next = if *closed || i + 1 < count { Some((b, points[(i + 2) % n])) } else { None };
-            let Some((b, c)) = next else { continue };
-            let (d1, d2) = (direction(a, b), direction(b, c));
-            let phi = d1.dot(d2).clamp(-1.0, 1.0).acos();
-            let reach = radius * (phi / 2.0).tan();
-            if !(reach <= (b - a).hypot().min((c - b).hypot())) {
-                overreaches = true;
-            }
-        }
-    }
-    if !overreaches {
-        return None;
-    }
     let mut out = BezPath::new();
     let mut add = |mut shape: BezPath| {
         if shape.area() < 0.0 {
@@ -1972,7 +2624,7 @@ fn invertible(t: Affine) -> bool {
 fn emit(
     ctx: &mut RenderContext,
     resources: &mut Resources,
-    paint: &Paint,
+    paint: PaintRef<'_>,
     state: &DrawState<'_>,
     geometry: Affine,
     alpha: f32,
@@ -1985,62 +2637,77 @@ fn emit(
         return;
     }
     let t = state.transform;
-    // The paint is in the user space of the transform; vello applies the
-    // geometry's transform, then the paint transform.
-    let paint_transform = geometry.inverse() * t;
     let mut clips = 0;
     ctx.reset_transform();
     ctx.reset_paint_transform();
     for c in clip {
+        if let Some(r) = axis_aligned_rect(&c.path) {
+            if rect_within_guard(r, u32::from(w), u32::from(h)) {
+                ctx.push_clip_rect(&r);
+                clips += 1;
+                continue;
+            }
+        }
         ctx.set_fill_rule(if c.evenodd { Fill::EvenOdd } else { Fill::NonZero });
         ctx.push_clip_path(&guard_path(&c.path, u32::from(w), u32::from(h)));
         clips += 1;
     }
     let drawn = match paint {
-        Paint::Color(color) => {
+        PaintRef::Color(color) => {
             ctx.set_paint(color.multiply_alpha(alpha));
             true
         }
-        Paint::Gradient(g) => match gradient_paint(g, alpha) {
+        PaintRef::Gradient(g) => match gradient_paint(g, alpha) {
             Some(gradient) if invertible(t) => {
+                let paint_transform = if geometry == Affine::IDENTITY { t } else { geometry.inverse() * t };
                 ctx.set_paint(PaintType::Gradient(gradient));
                 ctx.set_paint_transform(paint_transform);
                 true
             }
             _ => false,
         },
-        Paint::Pattern(p) => {
-            let to_device = t * p.transform;
+        PaintRef::Pattern { image, repeat_x, repeat_y, transform } => {
+            let to_device = t * transform;
             if invertible(to_device) {
                 let quality = if state.smoothing { ImageQuality::Medium } else { ImageQuality::Low };
                 let extend = |repeat| if repeat { Extend::Repeat } else { Extend::Pad };
-                let image = Image {
-                    image: ImageSource::Pixmap(p.image.pixmap().clone()),
+                let img = Image {
+                    image: ImageSource::Pixmap(image.pixmap().clone()),
                     sampler: ImageSampler {
-                        x_extend: extend(p.repeat_x),
-                        y_extend: extend(p.repeat_y),
+                        x_extend: extend(repeat_x),
+                        y_extend: extend(repeat_y),
                         quality,
                         alpha,
                     },
                 };
                 // A pattern that does not repeat on an axis is transparent
                 // past its image there: clip to the image's band.
-                if clip_pattern_band && (!p.repeat_x || !p.repeat_y) {
+                if clip_pattern_band && (!repeat_x || !repeat_y) {
                     let inverse = to_device.inverse();
                     let canvas = inverse.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
-                    let (iw, ih) = (f64::from(p.image.width()), f64::from(p.image.height()));
+                    let (iw, ih) = (f64::from(image.width()), f64::from(image.height()));
                     let band = Rect::new(
-                        if p.repeat_x { canvas.x0.min(0.0) } else { 0.0 },
-                        if p.repeat_y { canvas.y0.min(0.0) } else { 0.0 },
-                        if p.repeat_x { canvas.x1.max(iw) } else { iw },
-                        if p.repeat_y { canvas.y1.max(ih) } else { ih },
+                        if repeat_x { canvas.x0.min(0.0) } else { 0.0 },
+                        if repeat_y { canvas.y0.min(0.0) } else { 0.0 },
+                        if repeat_x { canvas.x1.max(iw) } else { iw },
+                        if repeat_y { canvas.y1.max(ih) } else { ih },
                     );
-                    ctx.set_fill_rule(Fill::NonZero);
-                    ctx.push_clip_path(&(to_device * band.to_path(0.1)));
+                    let [_, b, c, _, _, _] = to_device.as_coeffs();
+                    if b == 0.0 && c == 0.0 {
+                        ctx.push_clip_rect(&to_device.transform_rect_bbox(band));
+                    } else {
+                        ctx.set_fill_rule(Fill::NonZero);
+                        ctx.push_clip_path(&(to_device * band.to_path(0.1)));
+                    }
                     clips += 1;
                 }
-                ctx.set_paint(PaintType::Image(image));
-                ctx.set_paint_transform(geometry.inverse() * to_device);
+                let paint_transform = if geometry == Affine::IDENTITY {
+                    to_device
+                } else {
+                    geometry.inverse() * to_device
+                };
+                ctx.set_paint(PaintType::Image(img));
+                ctx.set_paint_transform(paint_transform);
                 true
             } else {
                 false
@@ -2264,6 +2931,105 @@ unsafe fn premultiply_neon(mut ptr: *mut u8, chunks: usize) {
     }
 }
 
+/// Fused copy + premultiply (optionally forcing alpha=255 for opaque surfaces) in one pass.
+fn premultiply_copy(src: &[u8], dst: &mut [u8], force_opaque: bool) {
+    debug_assert_eq!(src.len(), dst.len());
+    let mut offset = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let chunks = src.len() / 64;
+        if chunks > 0 {
+            // SAFETY: `chunks * 64 <= src.len() == dst.len()`, pointers valid for 64-byte reads/writes.
+            unsafe {
+                premultiply_copy_neon(src.as_ptr(), dst.as_mut_ptr(), chunks, force_opaque);
+            }
+            offset = chunks * 64;
+        }
+    }
+    for (s, d) in src[offset..].chunks_exact(4).zip(dst[offset..].chunks_exact_mut(4)) {
+        let a = u32::from(s[3]);
+        if a == 255 {
+            d.copy_from_slice(s);
+        } else if a == 0 {
+            d[0] = 0;
+            d[1] = 0;
+            d[2] = 0;
+            d[3] = if force_opaque { 255 } else { 0 };
+        } else {
+            for k in 0..3 {
+                let t = u32::from(s[k]) * a + 128;
+                d[k] = ((t + (t >> 8)) >> 8) as u8;
+            }
+            d[3] = if force_opaque { 255 } else { s[3] };
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn premultiply_copy_neon(mut src: *const u8, mut dst: *mut u8, chunks: usize, force_opaque: bool) {
+    use std::arch::aarch64::*;
+    #[target_feature(enable = "neon")]
+    #[inline]
+    unsafe fn mul_chan(c: uint8x16_t, a: uint8x16_t, c128: uint16x8_t) -> uint8x16_t {
+        let t_lo = vaddq_u16(vmull_u8(vget_low_u8(c), vget_low_u8(a)), c128);
+        let r_lo = vshrn_n_u16::<8>(vaddq_u16(t_lo, vshrq_n_u16::<8>(t_lo)));
+        let t_hi = vaddq_u16(vmull_u8(vget_high_u8(c), vget_high_u8(a)), c128);
+        let r_hi = vshrn_n_u16::<8>(vaddq_u16(t_hi, vshrq_n_u16::<8>(t_hi)));
+        vcombine_u8(r_lo, r_hi)
+    }
+    unsafe {
+        let c128 = vdupq_n_u16(128);
+        let v255 = vdupq_n_u8(255);
+        for _ in 0..chunks {
+            let mut px = vld4q_u8(src);
+            if vminvq_u8(px.3) != 255 {
+                px.0 = mul_chan(px.0, px.3, c128);
+                px.1 = mul_chan(px.1, px.3, c128);
+                px.2 = mul_chan(px.2, px.3, c128);
+                if force_opaque {
+                    px.3 = v255;
+                }
+            }
+            vst4q_u8(dst, px);
+            src = src.add(64);
+            dst = dst.add(64);
+        }
+    }
+}
+
+fn unpremultiply_to_vec(src: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len());
+    // SAFETY: `unpremultiply_copy` initializes all `src.len()` bytes before `set_len`.
+    unsafe {
+        let dst = std::slice::from_raw_parts_mut(out.as_mut_ptr(), src.len());
+        unpremultiply_copy(src, dst);
+        out.set_len(src.len());
+    }
+    out
+}
+
+/// Fused copy + unpremultiply in one pass.
+fn unpremultiply_copy(src: &[u8], dst: &mut [u8]) {
+    debug_assert_eq!(src.len(), dst.len());
+    let mut offset = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let chunks = src.len() / 64;
+        if chunks > 0 {
+            // SAFETY: `chunks * 64 <= src.len() == dst.len()`, pointers valid for 64-byte reads/writes.
+            unsafe {
+                unpremultiply_copy_neon(src.as_ptr(), dst.as_mut_ptr(), chunks);
+            }
+            offset = chunks * 64;
+        }
+    }
+    if offset < src.len() {
+        dst[offset..].copy_from_slice(&src[offset..]);
+        unpremultiply(&mut dst[offset..]);
+    }
+}
+
 /// Premultiplied to straight, rounding as browsers do.
 pub fn unpremultiply(data: &mut [u8]) {
     static RECIP: std::sync::LazyLock<[u64; 256]> = std::sync::LazyLock::new(|| {
@@ -2316,38 +3082,90 @@ fn unpremultiply_scalar(data: &mut [u8], recip_table: &[u64; 256]) {
 }
 
 #[cfg(target_arch = "aarch64")]
+const UNPREMUL_RECIP30: [i32; 256] = {
+    let mut t = [0i32; 256];
+    let mut a = 1usize;
+    while a < 256 {
+        t[a] = ((1u64 << 30) / (a as u64) + 1) as i32;
+        a += 1;
+    }
+    t
+};
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn unpremul_chan_neon(
+    c: std::arch::aarch64::uint8x16_t,
+    half_a: std::arch::aarch64::uint8x16_t,
+    v255: std::arch::aarch64::uint8x16_t,
+    r0: std::arch::aarch64::int32x4_t,
+    r1: std::arch::aarch64::int32x4_t,
+    r2: std::arch::aarch64::int32x4_t,
+    r3: std::arch::aarch64::int32x4_t,
+) -> std::arch::aarch64::uint8x16_t {
+    use std::arch::aarch64::*;
+    let lo16 = vaddw_u8(vmull_u8(vget_low_u8(c), vget_low_u8(v255)), vget_low_u8(half_a));
+    let hi16 = vaddw_u8(vmull_high_u8(c, v255), vget_high_u8(half_a));
+    let n0 = vreinterpretq_s32_u32(vshll_n_u16::<1>(vget_low_u16(lo16)));
+    let n1 = vreinterpretq_s32_u32(vshll_high_n_u16::<1>(lo16));
+    let n2 = vreinterpretq_s32_u32(vshll_n_u16::<1>(vget_low_u16(hi16)));
+    let n3 = vreinterpretq_s32_u32(vshll_high_n_u16::<1>(hi16));
+    let q0 = vqdmulhq_s32(n0, r0);
+    let q1 = vqdmulhq_s32(n1, r1);
+    let q2 = vqdmulhq_s32(n2, r2);
+    let q3 = vqdmulhq_s32(n3, r3);
+    let out_lo = vcombine_u16(vqmovun_s32(q0), vqmovun_s32(q1));
+    let out_hi = vcombine_u16(vqmovun_s32(q2), vqmovun_s32(q3));
+    vcombine_u8(vqmovn_u16(out_lo), vqmovn_u16(out_hi))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn load_recip30_4(src: *const u8) -> (
+    std::arch::aarch64::int32x4_t,
+    std::arch::aarch64::int32x4_t,
+    std::arch::aarch64::int32x4_t,
+    std::arch::aarch64::int32x4_t,
+) {
+    use std::arch::aarch64::*;
+    unsafe {
+        let t = UNPREMUL_RECIP30.as_ptr();
+        let a0 = [
+            *t.add(*src.add(3) as usize),
+            *t.add(*src.add(7) as usize),
+            *t.add(*src.add(11) as usize),
+            *t.add(*src.add(15) as usize),
+        ];
+        let a1 = [
+            *t.add(*src.add(19) as usize),
+            *t.add(*src.add(23) as usize),
+            *t.add(*src.add(27) as usize),
+            *t.add(*src.add(31) as usize),
+        ];
+        let a2 = [
+            *t.add(*src.add(35) as usize),
+            *t.add(*src.add(39) as usize),
+            *t.add(*src.add(43) as usize),
+            *t.add(*src.add(47) as usize),
+        ];
+        let a3 = [
+            *t.add(*src.add(51) as usize),
+            *t.add(*src.add(55) as usize),
+            *t.add(*src.add(59) as usize),
+            *t.add(*src.add(63) as usize),
+        ];
+        (vld1q_s32(a0.as_ptr()), vld1q_s32(a1.as_ptr()), vld1q_s32(a2.as_ptr()), vld1q_s32(a3.as_ptr()))
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn unpremultiply_neon(mut ptr: *mut u8, chunks: usize) {
     use std::arch::aarch64::*;
-    #[target_feature(enable = "neon")]
-    #[inline]
-    unsafe fn unpremul_chan(
-        c: uint8x16_t,
-        half_a: uint8x16_t,
-        v255: uint8x16_t,
-        nz_mask: uint8x16_t,
-        a_f0: float32x4_t,
-        a_f1: float32x4_t,
-        a_f2: float32x4_t,
-        a_f3: float32x4_t,
-    ) -> uint8x16_t {
-        let lo16 = vaddw_u8(vmull_u8(vget_low_u8(c), vget_low_u8(v255)), vget_low_u8(half_a));
-        let hi16 = vaddw_u8(vmull_high_u8(c, v255), vget_high_u8(half_a));
-        let q0 = vcvtq_u32_f32(vdivq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16))), a_f0));
-        let q1 = vcvtq_u32_f32(vdivq_f32(vcvtq_f32_u32(vmovl_high_u16(lo16)), a_f1));
-        let q2 = vcvtq_u32_f32(vdivq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16))), a_f2));
-        let q3 = vcvtq_u32_f32(vdivq_f32(vcvtq_f32_u32(vmovl_high_u16(hi16)), a_f3));
-        let out_lo = vqmovn_u32(q0);
-        let out_lo = vcombine_u16(out_lo, vqmovn_u32(q1));
-        let out_hi = vqmovn_u32(q2);
-        let out_hi = vcombine_u16(out_hi, vqmovn_u32(q3));
-        let out = vcombine_u8(vqmovn_u16(out_lo), vqmovn_u16(out_hi));
-        vandq_u8(out, nz_mask)
-    }
-
     unsafe {
         let zero = vdupq_n_u8(0);
-        let one = vdupq_n_u8(1);
         let v255 = vdupq_n_u8(255);
         for _ in 0..chunks {
             let mut px = vld4q_u8(ptr);
@@ -2358,23 +3176,44 @@ unsafe fn unpremultiply_neon(mut ptr: *mut u8, chunks: usize) {
                     px.2 = zero;
                     vst4q_u8(ptr, px);
                 } else {
-                    let a = px.3;
-                    let nz_mask = vmvnq_u8(vceqq_u8(a, zero));
-                    let a_nz = vmaxq_u8(a, one);
-                    let half_a = vshrq_n_u8::<1>(a);
-                    let a_lo16 = vmovl_u8(vget_low_u8(a_nz));
-                    let a_hi16 = vmovl_high_u8(a_nz);
-                    let a_f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(a_lo16)));
-                    let a_f1 = vcvtq_f32_u32(vmovl_high_u16(a_lo16));
-                    let a_f2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(a_hi16)));
-                    let a_f3 = vcvtq_f32_u32(vmovl_high_u16(a_hi16));
-                    px.0 = unpremul_chan(px.0, half_a, v255, nz_mask, a_f0, a_f1, a_f2, a_f3);
-                    px.1 = unpremul_chan(px.1, half_a, v255, nz_mask, a_f0, a_f1, a_f2, a_f3);
-                    px.2 = unpremul_chan(px.2, half_a, v255, nz_mask, a_f0, a_f1, a_f2, a_f3);
+                    let half_a = vshrq_n_u8::<1>(px.3);
+                    let (r0, r1, r2, r3) = load_recip30_4(ptr);
+                    px.0 = unpremul_chan_neon(px.0, half_a, v255, r0, r1, r2, r3);
+                    px.1 = unpremul_chan_neon(px.1, half_a, v255, r0, r1, r2, r3);
+                    px.2 = unpremul_chan_neon(px.2, half_a, v255, r0, r1, r2, r3);
                     vst4q_u8(ptr, px);
                 }
             }
             ptr = ptr.add(64);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn unpremultiply_copy_neon(mut src: *const u8, mut dst: *mut u8, chunks: usize) {
+    use std::arch::aarch64::*;
+    unsafe {
+        let zero = vdupq_n_u8(0);
+        let v255 = vdupq_n_u8(255);
+        for _ in 0..chunks {
+            let mut px = vld4q_u8(src);
+            if vminvq_u8(px.3) != 255 {
+                if vmaxvq_u8(px.3) == 0 {
+                    px.0 = zero;
+                    px.1 = zero;
+                    px.2 = zero;
+                } else {
+                    let half_a = vshrq_n_u8::<1>(px.3);
+                    let (r0, r1, r2, r3) = load_recip30_4(src);
+                    px.0 = unpremul_chan_neon(px.0, half_a, v255, r0, r1, r2, r3);
+                    px.1 = unpremul_chan_neon(px.1, half_a, v255, r0, r1, r2, r3);
+                    px.2 = unpremul_chan_neon(px.2, half_a, v255, r0, r1, r2, r3);
+                }
+            }
+            vst4q_u8(dst, px);
+            src = src.add(64);
+            dst = dst.add(64);
         }
     }
 }
