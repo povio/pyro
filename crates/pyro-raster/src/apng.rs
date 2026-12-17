@@ -22,6 +22,8 @@ pub struct AnimatedRaster {
     /// Number of times to loop the animation; `0` means infinite looping.
     pub num_plays: u32,
     pub total_duration_ms: u64,
+    /// Precomputed cumulative end timestamps (ms) per frame for O(log N) `frame_at` lookup.
+    cumulative_ends: Vec<u64>,
 }
 
 impl PartialEq for AnimatedRaster {
@@ -36,6 +38,17 @@ impl PartialEq for AnimatedRaster {
 }
 
 impl AnimatedRaster {
+    /// Builds an `AnimatedRaster`, precomputing cumulative frame end times for binary search.
+    pub fn new(frames: Vec<AnimatedFrame>, num_plays: u32, total_duration_ms: u64) -> Self {
+        let mut cumulative_ends = Vec::with_capacity(frames.len());
+        let mut acc = 0u64;
+        for f in &frames {
+            acc = acc.saturating_add(u64::from(f.delay_ms));
+            cumulative_ends.push(acc);
+        }
+        Self { frames, num_plays, total_duration_ms, cumulative_ends }
+    }
+
     /// Returns the composited frame blob to display at `elapsed_ms` since animation start.
     pub fn frame_at(&self, elapsed_ms: f64) -> &Blob<u8> {
         debug_assert!(!self.frames.is_empty());
@@ -51,13 +64,22 @@ impl AnimatedRaster {
         if total <= 0.0 {
             return &self.frames.last().unwrap().blob;
         }
-        let mut pos = elapsed_ms % total;
+        let pos = elapsed_ms % total;
+        if self.cumulative_ends.len() == self.frames.len() {
+            // Find the first frame whose cumulative end is strictly greater than `pos`
+            // (matching `pos < delay` sequentially). Since delays are integer ms,
+            // `pos < end_u64` iff `(pos.floor() as u64) < end_u64`.
+            let pos_floor = pos.floor() as u64;
+            let idx = self.cumulative_ends.partition_point(|&end| end <= pos_floor);
+            return &self.frames[idx.min(self.frames.len() - 1)].blob;
+        }
+        let mut rem = pos;
         for frame in &self.frames {
             let delay = f64::from(frame.delay_ms);
-            if pos < delay {
+            if rem < delay {
                 return &frame.blob;
             }
-            pos -= delay;
+            rem -= delay;
         }
         &self.frames.last().unwrap().blob
     }
@@ -111,7 +133,7 @@ pub(crate) fn decode_apng(
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().map_err(|e| decode_error(e.to_string()))?;
 
-    let (canvas_w, canvas_h, num_frames, num_plays, idat_is_frame, icc_profile) = {
+    let (canvas_w, canvas_h, num_frames, num_plays, idat_is_frame, cicp_profile, icc_profile) = {
         let info = reader.info();
         let Some(ac) = info.animation_control() else {
             return Ok(None);
@@ -119,13 +141,22 @@ pub(crate) fn decode_apng(
         if ac.num_frames == 0 || ac.num_frames > MAX_APNG_FRAMES {
             return Ok(None);
         }
+        let cicp = info.coding_independent_code_points.and_then(|c| {
+            icc::cicp_profile(c.color_primaries, c.transfer_function, c.matrix_coefficients, c.is_video_full_range_image)
+        });
+        let icc = if cicp.is_none() {
+            info.icc_profile.as_deref().map(|b| b.to_vec())
+        } else {
+            None
+        };
         (
             info.width,
             info.height,
             ac.num_frames,
             ac.num_plays,
             info.frame_control().is_some(),
-            info.icc_profile.as_deref().map(|b| b.to_vec()),
+            cicp,
+            icc,
         )
     };
 
@@ -135,7 +166,7 @@ pub(crate) fn decode_apng(
         return Err(limit());
     }
 
-    let profile = icc::png_cicp_profile(bytes).or(icc_profile);
+    let profile = cicp_profile.or(icc_profile);
     let srgb_xform = profile.as_deref().and_then(icc::transform_to_srgb);
     let page = PageRasters { used: charge_ref.0.clone(), ..Default::default() };
 
@@ -150,6 +181,7 @@ pub(crate) fn decode_apng(
     }
 
     let mut canvas = vec![0u8; frame_bytes];
+    let mut saved_prev_buf: Vec<u8> = Vec::new();
     let mut frames: Vec<AnimatedFrame> = Vec::with_capacity(num_frames as usize);
     let mut total_duration_ms: u64 = 0;
 
@@ -178,13 +210,12 @@ pub(crate) fn decode_apng(
             return Err(decode_error("APNG frame exceeds canvas bounds"));
         }
 
-        // Save previous canvas region if dispose_op is Previous (and not frame 0, where
-        // Previous is equivalent to Background per APNG spec).
-        let saved_prev = if fc.dispose_op == png::DisposeOp::Previous && frame_idx > 0 {
-            Some(extract_region(&canvas, canvas_w, fx, fy, fw, fh))
-        } else {
-            None
-        };
+        let is_last_frame = frame_idx + 1 == num_frames;
+        // Save previous canvas region if dispose_op is Previous (and not frame 0 or last frame).
+        let has_saved_prev = !is_last_frame && fc.dispose_op == png::DisposeOp::Previous && frame_idx > 0;
+        if has_saved_prev {
+            extract_region_into(&canvas, canvas_w, fx, fy, fw, fh, &mut saved_prev_buf);
+        }
 
         // Decode subframe pixels to RGBA8 and blend onto canvas.
         let src = &raw_buf[..output_info.buffer_size()];
@@ -200,11 +231,20 @@ pub(crate) fn decode_apng(
             fc.blend_op,
         )?;
 
-        // Snapshot composited canvas for this frame, applying cICP / ICC color conversion.
-        let mut frame_pixels = canvas.clone();
-        if let Some(xform) = &srgb_xform {
-            icc::apply_srgb_transform(xform.as_ref(), &mut frame_pixels);
-        }
+        // Snapshot composited canvas for this frame, applying cICP / ICC color conversion directly.
+        let frame_pixels = if is_last_frame {
+            let mut last = std::mem::take(&mut canvas);
+            if let Some(xform) = &srgb_xform {
+                icc::apply_srgb_transform(xform, &mut last);
+            }
+            last
+        } else if let Some(xform) = &srgb_xform {
+            let mut dst = vec![0u8; frame_bytes];
+            icc::apply_srgb_transform_copy(xform, &canvas, &mut dst);
+            dst
+        } else {
+            canvas.clone()
+        };
 
         let charge = match first_charge.take() {
             Some(c) => c,
@@ -223,16 +263,18 @@ pub(crate) fn decode_apng(
         frames.push(AnimatedFrame { blob, delay_ms });
 
         // Apply disposal operation to the canvas for the NEXT frame.
-        match fc.dispose_op {
-            png::DisposeOp::None => {}
-            png::DisposeOp::Background => {
-                clear_region(&mut canvas, canvas_w, fx, fy, fw, fh);
-            }
-            png::DisposeOp::Previous => {
-                if let Some(prev) = saved_prev {
-                    restore_region(&mut canvas, canvas_w, fx, fy, fw, fh, &prev);
-                } else {
+        if !is_last_frame {
+            match fc.dispose_op {
+                png::DisposeOp::None => {}
+                png::DisposeOp::Background => {
                     clear_region(&mut canvas, canvas_w, fx, fy, fw, fh);
+                }
+                png::DisposeOp::Previous => {
+                    if has_saved_prev {
+                        restore_region(&mut canvas, canvas_w, fx, fy, fw, fh, &saved_prev_buf);
+                    } else {
+                        clear_region(&mut canvas, canvas_w, fx, fy, fw, fh);
+                    }
                 }
             }
         }
@@ -244,7 +286,7 @@ pub(crate) fn decode_apng(
 
     let first_blob = frames[0].blob.clone();
     let animation = if frames.len() > 1 {
-        Some(Arc::new(AnimatedRaster { frames, num_plays, total_duration_ms }))
+        Some(Arc::new(AnimatedRaster::new(frames, num_plays, total_duration_ms)))
     } else {
         None
     };
@@ -259,15 +301,15 @@ pub(crate) fn decode_apng(
     }))
 }
 
-fn extract_region(canvas: &[u8], canvas_w: u32, fx: u32, fy: u32, fw: u32, fh: u32) -> Vec<u8> {
+fn extract_region_into(canvas: &[u8], canvas_w: u32, fx: u32, fy: u32, fw: u32, fh: u32, out: &mut Vec<u8>) {
     let row_bytes = (fw as usize) * 4;
-    let mut out = vec![0u8; row_bytes * (fh as usize)];
+    let total = row_bytes * (fh as usize);
+    out.resize(total, 0);
     for y in 0..fh {
         let src_off = (((fy + y) as usize) * (canvas_w as usize) + (fx as usize)) * 4;
         let dst_off = (y as usize) * row_bytes;
         out[dst_off..dst_off + row_bytes].copy_from_slice(&canvas[src_off..src_off + row_bytes]);
     }
-    out
 }
 
 fn restore_region(canvas: &mut [u8], canvas_w: u32, fx: u32, fy: u32, fw: u32, fh: u32, saved: &[u8]) {
@@ -287,6 +329,13 @@ fn clear_region(canvas: &mut [u8], canvas_w: u32, fx: u32, fy: u32, fw: u32, fh:
     }
 }
 
+/// Exact integer rounding division by 255: `(x + 128 + ((x + 128) >> 8)) >> 8` for `x <= 65535`.
+#[inline(always)]
+fn div255(x: u32) -> u8 {
+    let t = x + 128;
+    ((t + (t >> 8)) >> 8) as u8
+}
+
 #[inline(always)]
 fn blend_over_pixel(dst: &mut [u8], sr: u8, sg: u8, sb: u8, sa: u8) {
     if sa == 0 {
@@ -300,16 +349,26 @@ fn blend_over_pixel(dst: &mut [u8], sr: u8, sg: u8, sb: u8, sa: u8) {
         dst[3] = sa;
         return;
     }
-    let sa_f = f32::from(sa) * (1.0 / 255.0);
-    let da_f = f32::from(da) * (1.0 / 255.0);
-    let inv_sa = 1.0 - sa_f;
-    let da_inv_sa = da_f * inv_sa;
-    let out_a = sa_f + da_inv_sa;
-    let inv_out_a = 1.0 / out_a;
-    dst[0] = ((f32::from(sr) * sa_f + f32::from(dst[0]) * da_inv_sa) * inv_out_a).round().clamp(0.0, 255.0) as u8;
-    dst[1] = ((f32::from(sg) * sa_f + f32::from(dst[1]) * da_inv_sa) * inv_out_a).round().clamp(0.0, 255.0) as u8;
-    dst[2] = ((f32::from(sb) * sa_f + f32::from(dst[2]) * da_inv_sa) * inv_out_a).round().clamp(0.0, 255.0) as u8;
-    dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+    let sa_u = u32::from(sa);
+    let inv_sa = 255 - sa_u;
+    if da == 255 {
+        // Fast integer Porter-Duff Over onto opaque destination: out_a = 255, no division needed.
+        dst[0] = div255(u32::from(sr) * sa_u + u32::from(dst[0]) * inv_sa);
+        dst[1] = div255(u32::from(sg) * sa_u + u32::from(dst[1]) * inv_sa);
+        dst[2] = div255(u32::from(sb) * sa_u + u32::from(dst[2]) * inv_sa);
+        return;
+    }
+    // General translucent-over-translucent Porter-Duff Over:
+    // a_s = sa * 255, a_d = da * (255 - sa), out_a_255 = a_s + a_d in [1..=65025].
+    // Multiply by 1.0f32 / (out_a_255 as f32) once instead of three u32 hardware divisions.
+    let a_s = sa_u * 255;
+    let a_d = u32::from(da) * inv_sa;
+    let out_a_255 = a_s + a_d;
+    let inv_out = 1.0f32 / (out_a_255 as f32);
+    dst[0] = (((u32::from(sr) * a_s + u32::from(dst[0]) * a_d) as f32) * inv_out + 0.5) as u8;
+    dst[1] = (((u32::from(sg) * a_s + u32::from(dst[1]) * a_d) as f32) * inv_out + 0.5) as u8;
+    dst[2] = (((u32::from(sb) * a_s + u32::from(dst[2]) * a_d) as f32) * inv_out + 0.5) as u8;
+    dst[3] = div255(out_a_255);
 }
 
 #[allow(clippy::too_many_arguments)]
