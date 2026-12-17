@@ -17,38 +17,32 @@ fn double(block: &[u8; 16]) -> [u8; 16] {
     ((v << 1) ^ if v >> 127 == 1 { 0x87 } else { 0 }).to_be_bytes()
 }
 
-/// The key-dependent masks L_*, L_$ and L_0, L_1, ... (made as far as a message needs).
-struct Masks {
+/// Precomputed key-dependent OCB masks: `L_*`, `L_$` and `L_0 .. L_31` (covers up to 2^32 blocks = 64 GiB).
+pub(super) struct CachedOcbKey {
+    cipher: Aes,
     star: [u8; 16],
     dollar: [u8; 16],
-    l: [[u8; 16]; 64],
-    l_len: usize,
+    l: [[u8; 16]; 32],
 }
 
-impl Masks {
-    fn new(cipher: &Aes) -> Masks {
+impl CachedOcbKey {
+    pub(super) fn new(key: &[u8]) -> JsResult<Self> {
+        let cipher = Aes::new(key)?;
         let mut star = [0u8; 16];
         cipher.encrypt(&mut star);
         let dollar = double(&star);
-        let mut l = [[0u8; 16]; 64];
+        let mut l = [[0u8; 16]; 32];
         l[0] = double(&dollar);
-        Masks { star, dollar, l, l_len: 1 }
-    }
-
-    /// L_{ntz(i)} for the 1-based block number `i`.
-    #[inline]
-    fn for_block(&mut self, i: usize) -> [u8; 16] {
-        let n = i.trailing_zeros() as usize;
-        while self.l_len <= n {
-            self.l[self.l_len] = double(&self.l[self.l_len - 1]);
-            self.l_len += 1;
+        for i in 1..32 {
+            l[i] = double(&l[i - 1]);
         }
-        self.l[n]
+        Ok(Self { cipher, star, dollar, l })
     }
 }
 
 /// HASH(K, A): the authenticated data folded into one block.
-fn hash(cipher: &Aes, masks: &mut Masks, aad: &[u8]) -> [u8; 16] {
+fn hash(key: &CachedOcbKey, aad: &[u8]) -> [u8; 16] {
+    let cipher = &key.cipher;
     let (mut sum, mut offset) = ([0u8; 16], [0u8; 16]);
     let mut blocks = aad.chunks_exact(16);
     let mut buf = [aes::Block::default(); 8];
@@ -56,7 +50,7 @@ fn hash(cipher: &Aes, masks: &mut Masks, aad: &[u8]) -> [u8; 16] {
     while blocks.len() >= 8 {
         for b in &mut buf {
             idx += 1;
-            xor16(&mut offset, &masks.for_block(idx));
+            xor16(&mut offset, &key.l[idx.trailing_zeros() as usize]);
             let chunk: &[u8; 16] = blocks.next().expect("8 blocks").try_into().expect("16-byte chunk");
             let mut blk = *chunk;
             xor16(&mut blk, &offset);
@@ -71,7 +65,7 @@ fn hash(cipher: &Aes, masks: &mut Masks, aad: &[u8]) -> [u8; 16] {
     if rem_blocks > 0 {
         for b in &mut buf[..rem_blocks] {
             idx += 1;
-            xor16(&mut offset, &masks.for_block(idx));
+            xor16(&mut offset, &key.l[idx.trailing_zeros() as usize]);
             let chunk: &[u8; 16] = blocks.next().expect("rem block").try_into().expect("16-byte chunk");
             let mut blk = *chunk;
             xor16(&mut blk, &offset);
@@ -84,7 +78,7 @@ fn hash(cipher: &Aes, masks: &mut Masks, aad: &[u8]) -> [u8; 16] {
     }
     let rest = blocks.remainder();
     if !rest.is_empty() {
-        xor16(&mut offset, &masks.star);
+        xor16(&mut offset, &key.star);
         let mut b = [0u8; 16];
         b[..rest.len()].copy_from_slice(rest);
         b[rest.len()] = 0x80;
@@ -97,8 +91,8 @@ fn hash(cipher: &Aes, masks: &mut Masks, aad: &[u8]) -> [u8; 16] {
 
 /// Encrypts `data` (the result is ciphertext || tag) or decrypts `data` (ciphertext || tag) and
 /// checks the tag, all in OperationErrors for bad parameters or a bad tag.
-pub(super) fn ocb(
-    cipher: &Aes,
+pub(super) fn ocb_cached(
+    key: &CachedOcbKey,
     encrypt: bool,
     nonce: &[u8],
     aad: &[u8],
@@ -119,7 +113,7 @@ pub(super) fn ocb(
         data.split_at(data.len() - tag_bytes)
     };
 
-    let mut masks = Masks::new(cipher);
+    let cipher = &key.cipher;
     // Nonce block: TAGLEN mod 128 in 7 bits, zeros, a 1, then the nonce. Its last 6 bits pick the
     // window of Stretch (Ktop and 64 more bits of it) that is Offset_0.
     let mut block = [0u8; 16];
@@ -140,23 +134,78 @@ pub(super) fn ocb(
         *o = if bit == 0 { stretch[byte + i] } else { (stretch[byte + i] << bit) | (stretch[byte + i + 1] >> (8 - bit)) };
     }
 
-    let mut out = Vec::with_capacity(data.len());
+    let full_len = body.len() & !15;
+    let rest = &body[full_len..];
+    let out_len = if encrypt { body.len() + tag_bytes } else { body.len() };
+    let mut out = vec![0u8; out_len];
     let mut checksum = [0u8; 16];
-    let mut blocks = body.chunks_exact(16);
+
+    #[cfg(target_arch = "aarch64")]
+    if let Aes::Armv8(hw) = cipher {
+        let (new_off, new_chk) =
+            unsafe { hw.ocb_crypt_blocks(encrypt, &key.l, offset, &body[..full_len], &mut out[..full_len]) };
+        offset = new_off;
+        checksum = new_chk;
+    } else {
+        ocb_crypt_generic(key, encrypt, &mut offset, &mut checksum, &body[..full_len], &mut out[..full_len]);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    ocb_crypt_generic(key, encrypt, &mut offset, &mut checksum, &body[..full_len], &mut out[..full_len]);
+
+    if !rest.is_empty() {
+        xor16(&mut offset, &key.star);
+        let mut pad = offset;
+        cipher.encrypt(&mut pad);
+        for (dst, (&r, &p)) in out[full_len..body.len()].iter_mut().zip(rest.iter().zip(&pad)) {
+            *dst = r ^ p;
+        }
+        // The checksum takes the plaintext tail, then a 1 bit.
+        let plain = if encrypt { rest } else { &out[full_len..body.len()] };
+        let mut padded = [0u8; 16];
+        padded[..plain.len()].copy_from_slice(plain);
+        padded[plain.len()] = 0x80;
+        xor16(&mut checksum, &padded);
+    }
+    xor16(&mut checksum, &offset);
+    xor16(&mut checksum, &key.dollar);
+    cipher.encrypt(&mut checksum);
+    if !aad.is_empty() {
+        xor16(&mut checksum, &hash(key, aad));
+    }
+    let tag = &checksum[..tag_bytes];
+    if encrypt {
+        out[body.len()..].copy_from_slice(tag);
+    } else if tag.iter().zip(given).fold(0u8, |diff, (a, b)| diff | (a ^ b)) != 0 {
+        return Err(operation_error("The AES-OCB authentication tag does not match"));
+    }
+    Ok(out)
+}
+
+fn ocb_crypt_generic(
+    key: &CachedOcbKey,
+    encrypt: bool,
+    offset: &mut [u8; 16],
+    checksum: &mut [u8; 16],
+    src: &[u8],
+    dst: &mut [u8],
+) {
+    let cipher = &key.cipher;
+    let mut blocks = src.chunks_exact(16);
+    let mut dst_blocks = dst.chunks_exact_mut(16);
     let mut buf = [aes::Block::default(); 8];
     let mut offsets = [[0u8; 16]; 8];
     let mut idx = 0usize;
     while blocks.len() >= 8 {
         for i in 0..8 {
             idx += 1;
-            xor16(&mut offset, &masks.for_block(idx));
-            offsets[i] = offset;
+            xor16(offset, &key.l[idx.trailing_zeros() as usize]);
+            offsets[i] = *offset;
             let chunk: &[u8; 16] = blocks.next().expect("8 blocks").try_into().expect("16-byte chunk");
             let mut blk = *chunk;
             if encrypt {
-                xor16(&mut checksum, &blk);
+                xor16(checksum, &blk);
             }
-            xor16(&mut blk, &offset);
+            xor16(&mut blk, offset);
             buf[i].copy_from_slice(&blk);
         }
         if encrypt {
@@ -168,23 +217,23 @@ pub(super) fn ocb(
             let mut b: [u8; 16] = buf[i].into();
             xor16(&mut b, &offsets[i]);
             if !encrypt {
-                xor16(&mut checksum, &b);
+                xor16(checksum, &b);
             }
-            out.extend_from_slice(&b);
+            dst_blocks.next().expect("8 dst").copy_from_slice(&b);
         }
     }
     let rem_blocks = blocks.len();
     if rem_blocks > 0 {
         for i in 0..rem_blocks {
             idx += 1;
-            xor16(&mut offset, &masks.for_block(idx));
-            offsets[i] = offset;
+            xor16(offset, &key.l[idx.trailing_zeros() as usize]);
+            offsets[i] = *offset;
             let chunk: &[u8; 16] = blocks.next().expect("rem block").try_into().expect("16-byte chunk");
             let mut blk = *chunk;
             if encrypt {
-                xor16(&mut checksum, &blk);
+                xor16(checksum, &blk);
             }
-            xor16(&mut blk, &offset);
+            xor16(&mut blk, offset);
             buf[i].copy_from_slice(&blk);
         }
         if encrypt {
@@ -196,34 +245,9 @@ pub(super) fn ocb(
             let mut b: [u8; 16] = buf[i].into();
             xor16(&mut b, &offsets[i]);
             if !encrypt {
-                xor16(&mut checksum, &b);
+                xor16(checksum, &b);
             }
-            out.extend_from_slice(&b);
+            dst_blocks.next().expect("rem dst").copy_from_slice(&b);
         }
     }
-    let rest = blocks.remainder();
-    if !rest.is_empty() {
-        xor16(&mut offset, &masks.star);
-        let mut pad = offset;
-        cipher.encrypt(&mut pad);
-        let start = out.len();
-        out.extend(rest.iter().zip(&pad).map(|(r, p)| r ^ p));
-        // The checksum takes the plaintext tail, then a 1 bit.
-        let plain = if encrypt { rest } else { &out[start..] };
-        let mut padded = [0u8; 16];
-        padded[..plain.len()].copy_from_slice(plain);
-        padded[plain.len()] = 0x80;
-        xor16(&mut checksum, &padded);
-    }
-    xor16(&mut checksum, &offset);
-    xor16(&mut checksum, &masks.dollar);
-    cipher.encrypt(&mut checksum);
-    xor16(&mut checksum, &hash(cipher, &mut masks, aad));
-    let tag = &checksum[..tag_bytes];
-    if encrypt {
-        out.extend_from_slice(tag);
-    } else if tag.iter().zip(given).fold(0u8, |diff, (a, b)| diff | (a ^ b)) != 0 {
-        return Err(operation_error("The AES-OCB authentication tag does not match"));
-    }
-    Ok(out)
 }

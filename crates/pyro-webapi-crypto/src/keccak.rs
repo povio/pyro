@@ -10,9 +10,342 @@ const RC: [u64; 24] = [
     0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
 ];
 
+#[cfg(target_arch = "aarch64")]
+mod arm_sha3 {
+    use super::RC;
+    use core::arch::aarch64::*;
+
+    #[inline]
+    pub(super) fn is_available() -> bool {
+        std::arch::is_aarch64_feature_detected!("sha3")
+    }
+
+    #[target_feature(enable = "sha3")]
+    pub(super) unsafe fn keccak_p_x2(a: &mut [uint64x2_t; 25], rounds: usize) {
+        let [
+            mut a00, mut a01, mut a02, mut a03, mut a04,
+            mut a05, mut a06, mut a07, mut a08, mut a09,
+            mut a10, mut a11, mut a12, mut a13, mut a14,
+            mut a15, mut a16, mut a17, mut a18, mut a19,
+            mut a20, mut a21, mut a22, mut a23, mut a24,
+        ] = *a;
+
+        for &rc in &RC[24 - rounds..] {
+            // Theta using EOR3 + RAX1
+            let c0 = veor3q_u64(veor3q_u64(a00, a05, a10), a15, a20);
+            let c1 = veor3q_u64(veor3q_u64(a01, a06, a11), a16, a21);
+            let c2 = veor3q_u64(veor3q_u64(a02, a07, a12), a17, a22);
+            let c3 = veor3q_u64(veor3q_u64(a03, a08, a13), a18, a23);
+            let c4 = veor3q_u64(veor3q_u64(a04, a09, a14), a19, a24);
+
+            let d0 = vrax1q_u64(c4, c1);
+            let d1 = vrax1q_u64(c0, c2);
+            let d2 = vrax1q_u64(c1, c3);
+            let d3 = vrax1q_u64(c2, c4);
+            let d4 = vrax1q_u64(c3, c0);
+
+            // Rho + Pi fused with Theta XOR via XAR (rotate_left(k) == rotate_right(64 - k))
+            let b00 = veorq_u64(a00, d0);
+            let b10 = vxarq_u64::<63>(a01, d1);
+            let b20 = vxarq_u64::<2>(a02, d2);
+            let b05 = vxarq_u64::<36>(a03, d3);
+            let b15 = vxarq_u64::<37>(a04, d4);
+
+            let b16 = vxarq_u64::<28>(a05, d0);
+            let b01 = vxarq_u64::<20>(a06, d1);
+            let b11 = vxarq_u64::<58>(a07, d2);
+            let b21 = vxarq_u64::<9>(a08, d3);
+            let b06 = vxarq_u64::<44>(a09, d4);
+
+            let b07 = vxarq_u64::<61>(a10, d0);
+            let b17 = vxarq_u64::<54>(a11, d1);
+            let b02 = vxarq_u64::<21>(a12, d2);
+            let b12 = vxarq_u64::<39>(a13, d3);
+            let b22 = vxarq_u64::<25>(a14, d4);
+
+            let b23 = vxarq_u64::<23>(a15, d0);
+            let b08 = vxarq_u64::<19>(a16, d1);
+            let b18 = vxarq_u64::<49>(a17, d2);
+            let b03 = vxarq_u64::<43>(a18, d3);
+            let b13 = vxarq_u64::<56>(a19, d4);
+
+            let b14 = vxarq_u64::<46>(a20, d0);
+            let b24 = vxarq_u64::<62>(a21, d1);
+            let b09 = vxarq_u64::<3>(a22, d2);
+            let b19 = vxarq_u64::<8>(a23, d3);
+            let b04 = vxarq_u64::<50>(a24, d4);
+
+            // Chi using BCAX(a, b, c) = a ^ (b & !c)
+            a00 = veorq_u64(vbcaxq_u64(b00, b02, b01), vdupq_n_u64(rc));
+            a01 = vbcaxq_u64(b01, b03, b02);
+            a02 = vbcaxq_u64(b02, b04, b03);
+            a03 = vbcaxq_u64(b03, b00, b04);
+            a04 = vbcaxq_u64(b04, b01, b00);
+
+            a05 = vbcaxq_u64(b05, b07, b06);
+            a06 = vbcaxq_u64(b06, b08, b07);
+            a07 = vbcaxq_u64(b07, b09, b08);
+            a08 = vbcaxq_u64(b08, b05, b09);
+            a09 = vbcaxq_u64(b09, b06, b05);
+
+            a10 = vbcaxq_u64(b10, b12, b11);
+            a11 = vbcaxq_u64(b11, b13, b12);
+            a12 = vbcaxq_u64(b12, b14, b13);
+            a13 = vbcaxq_u64(b13, b10, b14);
+            a14 = vbcaxq_u64(b14, b11, b10);
+
+            a15 = vbcaxq_u64(b15, b17, b16);
+            a16 = vbcaxq_u64(b16, b18, b17);
+            a17 = vbcaxq_u64(b17, b19, b18);
+            a18 = vbcaxq_u64(b18, b15, b19);
+            a19 = vbcaxq_u64(b19, b16, b15);
+
+            a20 = vbcaxq_u64(b20, b22, b21);
+            a21 = vbcaxq_u64(b21, b23, b22);
+            a22 = vbcaxq_u64(b22, b24, b23);
+            a23 = vbcaxq_u64(b23, b20, b24);
+            a24 = vbcaxq_u64(b24, b21, b20);
+        }
+
+        *a = [
+            a00, a01, a02, a03, a04,
+            a05, a06, a07, a08, a09,
+            a10, a11, a12, a13, a14,
+            a15, a16, a17, a18, a19,
+            a20, a21, a22, a23, a24,
+        ];
+    }
+}
+
+/// 2x-parallel Keccak-p[1600, rounds] over two independent states.
+#[cfg(test)]
+#[inline]
+pub(super) fn keccak_p_x2(s0: &mut [u64; 25], s1: &mut [u64; 25], rounds: usize) {
+    #[cfg(target_arch = "aarch64")]
+    if arm_sha3::is_available() {
+        use core::arch::aarch64::*;
+        unsafe {
+            let mut lanes = [vdupq_n_u64(0); 25];
+            for i in 0..25 {
+                let pair = [s0[i], s1[i]];
+                lanes[i] = vld1q_u64(pair.as_ptr());
+            }
+            arm_sha3::keccak_p_x2(&mut lanes, rounds);
+            for i in 0..25 {
+                let mut pair = [0u64; 2];
+                vst1q_u64(pair.as_mut_ptr(), lanes[i]);
+                s0[i] = pair[0];
+                s1[i] = pair[1];
+            }
+        }
+        return;
+    }
+    keccak_p(s0, rounds);
+    keccak_p(s1, rounds);
+}
+
+/// 2x-parallel Sponge for ML-DSA sampling (`ExpandA`, `ExpandS`, `ExpandMask`) and KT128/KT256 leaves.
+/// Stores interleaved `[u64; 2]` pairs (`[lane0, lane1]`) per state word so ARMv8.2-SHA3 `keccak_p_x2`
+/// loads/stores directly with zero scatter/gather repacking.
+pub(super) struct SpongeX2 {
+    lanes: [[u64; 2]; 25],
+    rate: usize,
+    rounds: usize,
+    pos: usize,
+}
+
+impl SpongeX2 {
+    pub(super) fn new(rate: usize, rounds: usize) -> Self {
+        Self { lanes: [[0; 2]; 25], rate, rounds, pos: 0 }
+    }
+
+    pub(super) fn shake128() -> Self {
+        Self::new(168, 24)
+    }
+
+    pub(super) fn shake256() -> Self {
+        Self::new(136, 24)
+    }
+
+    #[inline]
+    fn permute(&mut self) {
+        #[cfg(target_arch = "aarch64")]
+        if arm_sha3::is_available() {
+            // SAFETY: `[u64; 2]` has identical size and representation to `uint64x2_t`, and we load/store via vld1q/vst1q.
+            unsafe {
+                let mut v = [core::arch::aarch64::vdupq_n_u64(0); 25];
+                for i in 0..25 {
+                    v[i] = core::arch::aarch64::vld1q_u64(self.lanes[i].as_ptr());
+                }
+                arm_sha3::keccak_p_x2(&mut v, self.rounds);
+                for i in 0..25 {
+                    core::arch::aarch64::vst1q_u64(self.lanes[i].as_mut_ptr(), v[i]);
+                }
+            }
+            return;
+        }
+        let mut s0 = [0u64; 25];
+        let mut s1 = [0u64; 25];
+        for i in 0..25 {
+            s0[i] = self.lanes[i][0];
+            s1[i] = self.lanes[i][1];
+        }
+        keccak_p(&mut s0, self.rounds);
+        keccak_p(&mut s1, self.rounds);
+        for i in 0..25 {
+            self.lanes[i] = [s0[i], s1[i]];
+        }
+    }
+
+    /// Absorb identical prefix into both lanes (e.g., `rho`, `rho'`, `rho''`).
+    pub(super) fn absorb_same(&mut self, mut data: &[u8]) {
+        if self.pos == 0 {
+            let rate = self.rate;
+            while data.len() >= rate {
+                let (block, rest) = data.split_at(rate);
+                for (i, chunk) in block.chunks_exact(8).enumerate() {
+                    let w = u64::from_le_bytes(chunk.try_into().expect("8 bytes"));
+                    self.lanes[i][0] ^= w;
+                    self.lanes[i][1] ^= w;
+                }
+                self.permute();
+                data = rest;
+            }
+        }
+        while !data.is_empty() {
+            if self.pos.is_multiple_of(8) && data.len() >= 8 {
+                let w = u64::from_le_bytes(data[..8].try_into().expect("8 bytes"));
+                self.lanes[self.pos / 8][0] ^= w;
+                self.lanes[self.pos / 8][1] ^= w;
+                data = &data[8..];
+                self.pos += 8;
+            } else {
+                let w = (data[0] as u64) << (8 * (self.pos % 8));
+                self.lanes[self.pos / 8][0] ^= w;
+                self.lanes[self.pos / 8][1] ^= w;
+                data = &data[1..];
+                self.pos += 1;
+            }
+            if self.pos == self.rate {
+                self.permute();
+                self.pos = 0;
+            }
+        }
+    }
+
+    /// Absorb equal-length slices into lanes 0 and 1 in lockstep.
+    pub(super) fn absorb_pair(&mut self, mut d0: &[u8], mut d1: &[u8]) {
+        debug_assert_eq!(d0.len(), d1.len());
+        if self.pos == 0 {
+            let rate = self.rate;
+            while d0.len() >= rate {
+                let (b0, r0) = d0.split_at(rate);
+                let (b1, r1) = d1.split_at(rate);
+                for i in 0..(rate / 8) {
+                    let off = i * 8;
+                    self.lanes[i][0] ^= u64::from_le_bytes(b0[off..off + 8].try_into().expect("8 bytes"));
+                    self.lanes[i][1] ^= u64::from_le_bytes(b1[off..off + 8].try_into().expect("8 bytes"));
+                }
+                self.permute();
+                d0 = r0;
+                d1 = r1;
+            }
+        }
+        while !d0.is_empty() {
+            if self.pos.is_multiple_of(8) && d0.len() >= 8 {
+                self.lanes[self.pos / 8][0] ^= u64::from_le_bytes(d0[..8].try_into().expect("8 bytes"));
+                self.lanes[self.pos / 8][1] ^= u64::from_le_bytes(d1[..8].try_into().expect("8 bytes"));
+                d0 = &d0[8..];
+                d1 = &d1[8..];
+                self.pos += 8;
+            } else {
+                let shift = 8 * (self.pos % 8);
+                self.lanes[self.pos / 8][0] ^= (d0[0] as u64) << shift;
+                self.lanes[self.pos / 8][1] ^= (d1[0] as u64) << shift;
+                d0 = &d0[1..];
+                d1 = &d1[1..];
+                self.pos += 1;
+            }
+            if self.pos == self.rate {
+                self.permute();
+                self.pos = 0;
+            }
+        }
+    }
+
+    pub(super) fn finish(&mut self, domain: u8) {
+        let d = (domain as u64) << (8 * (self.pos % 8));
+        let end = 0x80u64 << (8 * ((self.rate - 1) % 8));
+        self.lanes[self.pos / 8][0] ^= d;
+        self.lanes[self.pos / 8][1] ^= d;
+        self.lanes[(self.rate - 1) / 8][0] ^= end;
+        self.lanes[(self.rate - 1) / 8][1] ^= end;
+        self.permute();
+        self.pos = 0;
+    }
+
+    pub(super) fn finish_shake(&mut self) {
+        self.finish(0x1f);
+    }
+
+    /// Squeeze one full rate block from both states, advancing to the next block on the next call.
+    pub(super) fn squeeze_block(&mut self, out0: &mut [u8], out1: &mut [u8]) {
+        debug_assert_eq!(out0.len(), self.rate);
+        debug_assert_eq!(out1.len(), self.rate);
+        if self.pos == self.rate {
+            self.permute();
+            self.pos = 0;
+        }
+        for i in 0..(self.rate / 8) {
+            let off = i * 8;
+            out0[off..off + 8].copy_from_slice(&self.lanes[i][0].to_le_bytes());
+            out1[off..off + 8].copy_from_slice(&self.lanes[i][1].to_le_bytes());
+        }
+        self.pos = self.rate;
+    }
+
+    pub(super) fn squeeze(&mut self, mut out0: &mut [u8], mut out1: &mut [u8]) {
+        debug_assert_eq!(out0.len(), out1.len());
+        while !out0.is_empty() {
+            if self.pos == self.rate {
+                self.permute();
+                self.pos = 0;
+            }
+            if self.pos.is_multiple_of(8) && out0.len() >= 8 {
+                let take = (self.rate - self.pos).min(out0.len()) & !7;
+                let (dst0, r0) = out0.split_at_mut(take);
+                let (dst1, r1) = out1.split_at_mut(take);
+                let base = self.pos / 8;
+                for i in 0..(take / 8) {
+                    dst0[i * 8..i * 8 + 8].copy_from_slice(&self.lanes[base + i][0].to_le_bytes());
+                    dst1[i * 8..i * 8 + 8].copy_from_slice(&self.lanes[base + i][1].to_le_bytes());
+                }
+                self.pos += take;
+                out0 = r0;
+                out1 = r1;
+            } else {
+                let take = (self.rate - self.pos).min(out0.len()).min(8 - (self.pos % 8));
+                let l0 = self.lanes[self.pos / 8][0].to_le_bytes();
+                let l1 = self.lanes[self.pos / 8][1].to_le_bytes();
+                let off = self.pos % 8;
+                out0[..take].copy_from_slice(&l0[off..off + take]);
+                out1[..take].copy_from_slice(&l1[off..off + take]);
+                self.pos += take;
+                out0 = &mut out0[take..];
+                out1 = &mut out1[take..];
+            }
+        }
+    }
+}
+
 /// Keccak-p[1600, rounds]: the last `rounds` of Keccak-f's 24 rounds.
 #[inline]
 fn keccak_p(a: &mut [u64; 25], rounds: usize) {
+    keccak_p_scalar(a, rounds);
+}
+
+#[inline]
+fn keccak_p_scalar(a: &mut [u64; 25], rounds: usize) {
     let [
         mut a00, mut a01, mut a02, mut a03, mut a04,
         mut a05, mut a06, mut a07, mut a08, mut a09,
@@ -96,6 +429,7 @@ fn keccak_p(a: &mut [u64; 25], rounds: usize) {
     ];
 }
 
+#[derive(Clone)]
 pub(super) struct Sponge {
     a: [u64; 25],
     rate: usize,
@@ -116,6 +450,14 @@ impl Sponge {
 
     pub(super) fn shake256() -> Sponge {
         Sponge::new(136, 24)
+    }
+
+    pub(super) fn sha3_256() -> Sponge {
+        Sponge::new(136, 24)
+    }
+
+    pub(super) fn sha3_512() -> Sponge {
+        Sponge::new(72, 24)
     }
 
     pub(super) fn absorb(&mut self, mut data: &[u8]) {
@@ -157,6 +499,10 @@ impl Sponge {
 
     pub(super) fn finish_shake(&mut self) {
         self.finish(0x1f);
+    }
+
+    pub(super) fn finish_sha3(&mut self) {
+        self.finish(0x06);
     }
 
     pub(super) fn squeeze(&mut self, mut out: &mut [u8]) {
@@ -294,8 +640,30 @@ fn kangaroo_twelve(bits: usize, message: &[u8], customization: &[u8], length: us
     node.absorb(&[3, 0, 0, 0, 0, 0, 0, 0]);
 
     let mut count = 0usize;
-    let mut cv = [0u8; 64];
+    let mut cv0 = [0u8; 64];
+    let mut cv1 = [0u8; 64];
     let cv_len = bits / 4;
+
+    // Fast path: full 8192-byte leaves directly from `message` processed 2 at a time via SpongeX2.
+    if part_idx == 0 {
+        while message.len() - part_off >= 2 * CHUNK {
+            let c0 = &message[part_off..part_off + CHUNK];
+            let c1 = &message[part_off + CHUNK..part_off + 2 * CHUNK];
+            let mut leaves = SpongeX2::new(rate, 12);
+            leaves.absorb_pair(c0, c1);
+            leaves.finish(0x0b);
+            leaves.squeeze(&mut cv0[..cv_len], &mut cv1[..cv_len]);
+            node.absorb(&cv0[..cv_len]);
+            node.absorb(&cv1[..cv_len]);
+            part_off += 2 * CHUNK;
+            count += 2;
+        }
+        if part_off == message.len() {
+            part_idx = 1;
+            part_off = 0;
+        }
+    }
+
     while part_idx < rem_parts.len() {
         let mut leaf = Sponge::new(rate, 12);
         let mut leaf_need = CHUNK;
@@ -311,8 +679,8 @@ fn kangaroo_twelve(bits: usize, message: &[u8], customization: &[u8], length: us
             }
         }
         leaf.finish(0x0b);
-        leaf.squeeze(&mut cv[..cv_len]);
-        node.absorb(&cv[..cv_len]);
+        leaf.squeeze(&mut cv0[..cv_len]);
+        node.absorb(&cv0[..cv_len]);
         count += 1;
     }
 
@@ -320,6 +688,34 @@ fn kangaroo_twelve(bits: usize, message: &[u8], customization: &[u8], length: us
     node.absorb(length_encode(count, &mut count_buf));
     node.absorb(&[0xff, 0xff]);
     node.output(0x06, length)
+}
+
+/// Pre-absorbed KMAC prefix sponge (for empty customization, or any key/customization pair).
+pub(super) struct CachedKmac {
+    bits: usize,
+    /// Sponge state after `cshake(bits, b"KMAC", customization)` + `absorb_bytepad_strings(&[key])`.
+    base: Sponge,
+    suffix: u8,
+}
+
+impl CachedKmac {
+    pub(super) fn new(bits: usize, key: &[u8], customization: &[u8]) -> Self {
+        let (mut sponge, suffix) = cshake(bits, b"KMAC", customization);
+        absorb_bytepad_strings(&mut sponge, &[key]);
+        Self { bits, base: sponge, suffix }
+    }
+
+    pub(super) fn matches(&self, bits: usize) -> bool {
+        self.bits == bits
+    }
+
+    pub(super) fn compute(&self, data: &[u8], length: usize) -> Vec<u8> {
+        let mut sponge = self.base.clone();
+        sponge.absorb(data);
+        let mut rbuf = [0u8; 9];
+        sponge.absorb(right_encode(length * 8, &mut rbuf));
+        sponge.output(self.suffix, length)
+    }
 }
 
 /// Digest or MAC of `data`, `length` bytes for the extendable-output functions. `first` and `second`
@@ -422,5 +818,36 @@ mod tests {
             hex(&compute("KT128", &pattern(8192), 32, b"", &[], 0).unwrap()),
             "48f256f6772f9edfb6a8b661ec92dc93b95ebd05a08a17b39ae3490870c926c3"
         );
+        // 3 * 8192 + 50 bytes exercises SpongeX2 2-leaf batching path in KT128 and KT256.
+        let big = pattern(3 * 8192 + 50);
+        let mut s0 = [0u64; 25];
+        let mut s1 = [0u64; 25];
+        for i in 0..25 {
+            s0[i] = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            s1[i] = (i as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        }
+        let (mut r0, mut r1) = (s0, s1);
+        keccak_p_scalar(&mut r0, 24);
+        keccak_p_scalar(&mut r1, 24);
+        let mut x1 = s0;
+        keccak_p(&mut x1, 24);
+        assert_eq!(x1, r0);
+        keccak_p_x2(&mut s0, &mut s1, 24);
+        assert_eq!(s0, r0);
+        assert_eq!(s1, r1);
+        let (mut r0, mut r1) = (s0, s1);
+        keccak_p_scalar(&mut r0, 12);
+        keccak_p_scalar(&mut r1, 12);
+        let mut x1 = s0;
+        keccak_p(&mut x1, 12);
+        assert_eq!(x1, r0);
+        keccak_p_x2(&mut s0, &mut s1, 12);
+        assert_eq!(s0, r0);
+        assert_eq!(s1, r1);
+        assert_eq!(compute("KT128", &big, 32, b"", &[], 0).unwrap().len(), 32);
+        assert_eq!(compute("KT256", &big, 64, b"cust", &[], 0).unwrap().len(), 64);
+        let key: Vec<u8> = (0x40..0x60).collect();
+        let cached = CachedKmac::new(128, &key, b"");
+        assert_eq!(cached.compute(&big[..1024], 32), compute("KMAC128", &big[..1024], 32, &key, b"", 0).unwrap());
     }
 }
