@@ -1612,11 +1612,21 @@ impl ResourceLoader for NetLoader {
                     net.cancel(native_id);
                     return;
                 }
-                if part.is_some() && !h.headers.contains_key(http::header::CONTENT_ENCODING) {
-                    total =
-                        h.headers.get(http::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.trim().parse().ok());
-                    if h.status.as_u16() == 206 {
-                        range_total = parse_content_range_total(&h.headers);
+                if !h.headers.contains_key(http::header::CONTENT_ENCODING) {
+                    let content_length = h
+                        .headers
+                        .get(http::header::CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok());
+                    if part.is_some() {
+                        total = content_length;
+                        if h.status.as_u16() == 206 {
+                            range_total = parse_content_range_total(&h.headers);
+                        }
+                    } else if let Some(len) = content_length.and_then(|n| usize::try_from(n).ok()) {
+                        const MAX_PREALLOC: usize = 16 * 1024 * 1024;
+                        if len > 0 {
+                            body.reserve(len.min(MAX_PREALLOC));
+                        }
                     }
                 }
                 head = Some(h);
@@ -5512,14 +5522,23 @@ impl Browser {
                 && resource.url != "about:blank"
                 && (old_origin == "null" || origin == "null" || old_origin != origin)
             {
+                let mut name_changed = false;
                 if let Some(mut doc) = self.doc_mut(page) {
                     if old_origin != "null" {
                         doc.main_frame.names_by_origin.insert(old_origin, old_name);
                     }
                     if origin != "null" {
                         if let Some(saved) = doc.main_frame.names_by_origin.get(&origin).cloned() {
-                            doc.main_frame.name = saved;
+                            if doc.main_frame.name != saved {
+                                doc.main_frame.name = saved;
+                                name_changed = true;
+                            }
                         }
+                    }
+                }
+                if name_changed {
+                    if let Some(p) = self.page(page.page) {
+                        p.frames.invalidate_child_name_cache();
                     }
                 }
             }

@@ -605,7 +605,10 @@ impl JsClass for Window {
                                     .names_by_origin
                                     .insert(child.main_frame.origin.clone(), name.clone());
                             }
-                            child.main_frame.name = name;
+                            if child.main_frame.name != name {
+                                child.main_frame.name = name;
+                                host.invalidate_child_name_cache();
+                            }
                         }
                     }
                     None => {
@@ -774,6 +777,14 @@ pub(crate) fn top_level_origin_keying_secure(host: &crate::frames::FrameHost, ke
 /// document are potentially trustworthy (also the page's `[SecureContext]` members,
 /// `PageHooks::is_secure_context`).
 pub(crate) fn frame_chain_secure(host: &crate::frames::FrameHost, mut key: crate::frames::FrameKey, url: &str) -> bool {
+    if key.child.is_none() {
+        if crate::matches_about_blank(url) || crate::matches_about_srcdoc(url) {
+            if let Some(secure) = host.creator_secure.get() {
+                return secure;
+            }
+        }
+        return document_trustworthy(host, key, url);
+    }
     let mut url = url.to_owned();
     loop {
         // A popup's about:blank / about:srcdoc document: its creator's state (`FrameHost::creator_secure`),
@@ -800,6 +811,66 @@ pub(crate) fn frame_chain_secure(host: &crate::frames::FrameHost, mut key: crate
     }
 }
 
+/// Fast path for checking whether a serialized origin string (`Frame::origin`) is a
+/// potentially trustworthy tuple origin without invoking `url::Url::parse`.
+/// Returns `None` for opaque / non-tuple origins (`"null"`, empty, or unparseable).
+#[inline]
+fn origin_str_trustworthy(origin: &str) -> Option<bool> {
+    if origin == "null" || origin.is_empty() {
+        return None;
+    }
+    fn ascii_host_port(rest: &str) -> Option<&str> {
+        let (host, port) = match rest.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (rest, None),
+        };
+        if host.is_empty()
+            || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+            || host
+                .strip_suffix('.')
+                .unwrap_or(host)
+                .rsplit('.')
+                .next()
+                .is_some_and(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()))
+                && host != "127.0.0.1"
+        {
+            return None;
+        }
+        if let Some(p) = port {
+            if p.is_empty() || p.parse::<u16>().is_err() {
+                return None;
+            }
+        }
+        Some(host)
+    }
+    if let Some(rest) = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("wss://")) {
+        if ascii_host_port(rest).is_some() {
+            return Some(true);
+        }
+    } else if let Some(rest) = origin.strip_prefix("http://") {
+        if let Some(host) = ascii_host_port(rest) {
+            if host == "127.0.0.1" {
+                return Some(true);
+            }
+            let host_no_dot = host.strip_suffix('.').unwrap_or(host);
+            if host_no_dot.eq_ignore_ascii_case("localhost")
+                || (host_no_dot.len() > ".localhost".len()
+                    && host_no_dot[host_no_dot.len() - ".localhost".len()..].eq_ignore_ascii_case(".localhost"))
+            {
+                return Some(true);
+            }
+            if !host.as_bytes()[0].is_ascii_digit() {
+                return Some(false);
+            }
+        }
+    }
+    pyro_net::Url::parse(origin)
+        .ok()
+        .map(|u| u.origin())
+        .filter(|o| o.is_tuple())
+        .map(|o| pyro_net::is_potentially_trustworthy_origin(&o))
+}
+
 /// Whether any ancestor frame's document of frame `key` is potentially trustworthy (Mixed Content
 /// § 4.3 for a document of an opaque origin, `PageHooks::embedder_trustworthy`).
 pub(crate) fn ancestor_trustworthy(host: &crate::frames::FrameHost, mut key: crate::frames::FrameKey) -> bool {
@@ -810,11 +881,7 @@ pub(crate) fn ancestor_trustworthy(host: &crate::frames::FrameHost, mut key: cra
         }
         key = parent;
         // The ancestor's tuple origin only: an opaque one (a `data:` ancestor) is not trustworthy.
-        let origin = host
-            .with_frame(key, |f| pyro_net::Url::parse(&f.origin).ok().map(|u| u.origin()))
-            .flatten()
-            .filter(|o| o.is_tuple());
-        if origin.is_some_and(|o| pyro_net::is_potentially_trustworthy_origin(&o)) {
+        if host.with_frame(key, |f| origin_str_trustworthy(&f.origin)).flatten() == Some(true) {
             return true;
         }
     }
@@ -826,12 +893,8 @@ pub(crate) fn ancestor_trustworthy(host: &crate::frames::FrameHost, mut key: cra
 /// from its creator (a popup's initial document from an http page is not trustworthy, though
 /// about:blank URLs are); an opaque origin by its URL (data:, a sandboxed frame).
 fn document_trustworthy(host: &crate::frames::FrameHost, key: crate::frames::FrameKey, url: &str) -> bool {
-    let origin = host
-        .with_frame(key, |f| pyro_net::Url::parse(&f.origin).ok().map(|u| u.origin()))
-        .flatten()
-        .filter(|o| o.is_tuple());
-    match origin {
-        Some(origin) => pyro_net::is_potentially_trustworthy_origin(&origin),
+    match host.with_frame(key, |f| origin_str_trustworthy(&f.origin)).flatten() {
+        Some(trustworthy) => trustworthy,
         None => {
             // A top-level `data:` document has an opaque origin and is NOT a secure context (Secure Contexts §3.1/§3.2).
             // Embedded `data:` iframes are checked via `frame_chain_secure` against their creator/parent.
@@ -1919,29 +1982,32 @@ pub(crate) fn refresh_frame_indices(
 ) -> JsResult<()> {
     let scope = realm.scope()?;
     let w = scope.global_data::<Window>().ok_or(JsError::ContextDestroyed)?;
-    let Some(define) = w.frame_definer.borrow().clone() else { return Ok(()) };
-    let count = host.document_tree_child_keys(key).len();
+    let count = host.document_tree_child_count(key);
     let old = w.frame_index_count.replace(count);
+    if count == old {
+        return Ok(());
+    }
+    let Some(define) = w.frame_definer.borrow().clone() else { return Ok(()) };
     for i in count..old {
         scope.global().delete(&i.to_string())?;
     }
-    for i in 0..count {
-        let host = Rc::downgrade(host);
-        let get = scope.function("get frame", move |s, this, _| {
-            if let Some(obj) = this.as_object() {
-                if s.is_cross_origin_window_proxy(obj) {
-                    return Err(JsError::dom("SecurityError", "Blocked a frame from accessing a cross-origin frame."));
+    if old < count {
+        let define_obj = define.get(&scope).as_object().ok_or(JsError::ContextDestroyed)?;
+        let global = scope.global().value();
+        for i in old..count {
+            let host = Rc::downgrade(host);
+            let get = scope.function("get frame", move |s, this, _| {
+                if let Some(obj) = this.as_object() {
+                    if s.is_cross_origin_window_proxy(obj) {
+                        return Err(JsError::dom("SecurityError", "Blocked a frame from accessing a cross-origin frame."));
+                    }
                 }
-            }
-            let Some(host) = host.upgrade() else { return Ok(s.undefined()) };
-            let Some(target) = host.document_tree_child_keys(key).get(i).copied() else { return Ok(s.undefined()) };
-            host.window_value_for_incumbent(s, key, target)
-        })?;
-        define
-            .get(&scope)
-            .as_object()
-            .ok_or(JsError::ContextDestroyed)?
-            .call(None, &[scope.global().value(), scope.string(&i.to_string()), get.value()])?;
+                let Some(host) = host.upgrade() else { return Ok(s.undefined()) };
+                let Some(target) = host.document_tree_child_keys(key).get(i).copied() else { return Ok(s.undefined()) };
+                host.window_value_for_incumbent(s, key, target)
+            })?;
+            define_obj.call(None, &[global, scope.string(&i.to_string()), get.value()])?;
+        }
     }
     Ok(())
 }

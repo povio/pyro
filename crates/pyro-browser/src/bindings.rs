@@ -1334,6 +1334,10 @@ impl PageHooks for Hooks {
             return None;
         }
         let host = self.frames.upgrade()?;
+        let hash = pyro_dom::window_name_hash(name.encode_utf16());
+        if !host.child_name_may_exist(hash) {
+            return None;
+        }
         if !host.matches(self.page, &self.loader) {
             return None;
         }
@@ -1350,6 +1354,9 @@ impl PageHooks for Hooks {
 
     fn named_child_may_exist(&self, hash: u64) -> bool {
         let Some(host) = self.frames.upgrade() else { return false };
+        if !host.child_name_may_exist(hash) {
+            return false;
+        }
         if !host.matches(self.page, &self.loader) {
             return false;
         }

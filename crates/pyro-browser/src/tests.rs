@@ -2071,3 +2071,81 @@ fn a_traversal_only_shows_urls_the_document_could_have_taken() {
         assert!(!nav.traversal_url_allowed(url), "{url}");
     }
 }
+
+#[test]
+fn matches_about_fast_paths_agree_with_url_parse() {
+    let ref_match = |url: &str, path: &str| {
+        url::Url::parse(url).is_ok_and(|u| {
+            u.scheme() == "about"
+                && u.path() == path
+                && u.username().is_empty()
+                && u.password().is_none()
+                && u.host().is_none()
+        })
+    };
+    let cases = [
+        "",
+        "about:blank",
+        "about:blank?q=1",
+        "about:blank#frag",
+        "about:blank?q=1#frag",
+        "ABOUT:blank",
+        "  about:blank  ",
+        "\tabout:blank\n",
+        "about:\tblank",
+        "about:blank/",
+        "about://blank",
+        "about:blank\0",
+        "about:srcdoc",
+        "about:srcdoc?x=1",
+        "about:srcdoc#top",
+        "ABOUT:srcdoc",
+        " about:srcdoc ",
+        "about:srcdoc/",
+        "about:other",
+        "https://example.com/about:blank",
+        "http://127.0.0.1:8080/",
+        "data:text/html,about:blank",
+        "blob:https://example.com/1234",
+        "not-a-url",
+    ];
+    for url in cases {
+        assert_eq!(crate::matches_about_blank(url), ref_match(url, "blank"), "blank mismatch for {url:?}");
+        assert_eq!(crate::matches_about_srcdoc(url), ref_match(url, "srcdoc"), "srcdoc mismatch for {url:?}");
+    }
+}
+
+#[test]
+fn child_name_cache_tracks_attach_rename_and_detach() {
+    let (mut t, _rec, page) = setup();
+    let host = t.browser.page(page).unwrap().frames.clone();
+    let hash = |s: &str| pyro_dom::window_name_hash(s.encode_utf16());
+    assert!(!host.child_name_may_exist(hash("alpha")));
+    eval(&t, page, "const f = document.createElement('iframe'); f.name = 'alpha'; document.body.appendChild(f); window.__f = f;");
+    t.run_until_idle(Some(Instant::now() + Duration::from_secs(2)));
+    assert!(host.child_name_may_exist(hash("alpha")));
+    assert!(!host.child_name_may_exist(hash("beta")));
+    eval(&t, page, "window.__f.contentWindow.name = 'beta';");
+    assert!(!host.child_name_may_exist(hash("alpha")));
+    assert!(host.child_name_may_exist(hash("beta")));
+    eval(&t, page, "window.__f.remove();");
+    t.run_until_idle(Some(Instant::now() + Duration::from_secs(2)));
+    assert!(!host.child_name_may_exist(hash("beta")));
+}
+
+#[test]
+fn spare_realm_preserved_across_initial_blank_and_consumed_on_navigation() {
+    let mut t = BrowserThread::new().unwrap();
+    let loader = Rc::new(StaticLoader::default());
+    loader.insert("http://spare.test/p", "text/html", "<p>hi</p>", Duration::ZERO);
+    t.browser.set_loader(Some(loader));
+    t.browser.prepare_spare_realm().unwrap();
+    assert!(crate::frames::has_spare_realm());
+    let page = t.browser.create_page().unwrap();
+    // Initial about:blank keeps the spare warm for the real navigation.
+    assert!(crate::frames::has_spare_realm());
+    goto(&mut t, page, "http://spare.test/p");
+    // The real navigation consumed the warm spare realm immediately.
+    assert!(!crate::frames::has_spare_realm());
+    assert!(!t.browser.page(page).unwrap().main_frame.main_realm().unwrap().is_deferred());
+}

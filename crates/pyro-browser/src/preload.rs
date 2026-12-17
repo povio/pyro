@@ -1283,31 +1283,36 @@ impl Browser {
             (s.consumed, s.integrity.clone(), s.cors)
         };
         let origin = self.doc(page).map(|p| p.main_frame.origin.clone()).unwrap_or_default();
-        let outcome = match result {
+        let mut outcome = Some(match result {
             Ok(r) => match crate::loader::integrity_error(r, integrity.as_deref(), cors, &origin) {
                 Some(e) => Err(e),
                 None => Ok(r.clone()),
             },
             Err(e) => Err(e.clone()),
-        };
+        });
         if let Some(mut doc) = self.doc_mut(page) {
             // Dropped meanwhile (the controller changed): not in the table, nothing to keep.
             let listed = doc.preloads.fetched.iter().any(|(_, s)| Rc::ptr_eq(s, &slot));
             let held = doc.preloads.fetched_bytes;
-            match &outcome {
-                Ok(r) if listed && !consumed && held + r.body.len() <= MAX_PRELOADED_BYTES => {
+            let keep_ok = matches!(&outcome, Some(Ok(r)) if listed && !consumed && held + r.body.len() <= MAX_PRELOADED_BYTES);
+            let keep_err = matches!(&outcome, Some(Err(e)) if listed && !consumed && !e.starts_with(pyro_net::csp::BLOCKED_BY_CSP));
+            if keep_ok {
+                if let Some(Ok(r)) = &outcome {
                     doc.preloads.fetched_bytes += r.body.len();
-                    slot.borrow_mut().result = Some(Ok(r.clone()));
                 }
-                Err(e) if listed && !consumed && !e.starts_with(pyro_net::csp::BLOCKED_BY_CSP) => {
-                    slot.borrow_mut().result = Some(Err(e.clone()));
-                }
-                _ if listed => doc.preloads.remove_fetched_slot(&slot),
-                _ => {}
+                let stored = if waiter.is_some() { outcome.clone() } else { outcome.take() };
+                slot.borrow_mut().result = stored;
+            } else if keep_err {
+                let stored = if waiter.is_some() { outcome.clone() } else { outcome.take() };
+                slot.borrow_mut().result = stored;
+            } else if listed {
+                doc.preloads.remove_fetched_slot(&slot);
             }
         }
         if let Some(waiter) = waiter {
-            waiter(self, outcome);
+            if let Some(outcome) = outcome {
+                waiter(self, outcome);
+            }
         }
         for follower in followers {
             follower(self, result.clone());
