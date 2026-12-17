@@ -83,8 +83,7 @@ fn hash_key(parent: u16, key: &[u8], bits: u32) -> (usize, usize) {
         ^ (p << 17)
         ^ (p << 41)
         ^ ((len as u64) << 56);
-    let mut h = x.wrapping_mul(HASH_MULT);
-    h ^= h >> 29;
+    let h = x.wrapping_mul(HASH_MULT);
     let s1 = ((h >> (64 - bits)) as usize) & mask;
     let s2 = ((h >> (64 - 2 * bits)) as usize) & mask;
     (s1, s2)
@@ -211,7 +210,6 @@ fn main() {
                 "wildcard root TLD collision at slot {slot}"
             );
             wc_tld2[slot] = packed;
-            // Verify any child under a wildcard TLD is an exception or suffix (handled cleanly).
             for (l2, c2) in &tc.children {
                 assert!(
                     c2.is_exception || c2.is_suffix,

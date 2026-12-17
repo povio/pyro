@@ -74,7 +74,8 @@ fn pack_lt8(b: &[u8]) -> u64 {
     }
 }
 
-/// SWAR reverse scan for `b'.'` in `body[..end]`.
+/// SWAR reverse scan for `b'.'` in `body[..end]` (requiring `end <= body.len()`).
+/// Avoids scalar byte loops whenever `body.len() >= 8` by using a masked `load_u64_le(0)`.
 #[inline(always)]
 fn rfind_dot(body: &[u8], mut i: usize) -> Option<usize> {
     let ptr = body.as_ptr();
@@ -90,12 +91,29 @@ fn rfind_dot(body: &[u8], mut i: usize) -> Option<usize> {
         }
         i = base;
     }
-    while i > 0 {
-        i -= 1;
-        // SAFETY: `i < body.len()`.
-        if unsafe { *ptr.add(i) } == b'.' {
-            return Some(i);
+    if i == 0 {
+        return None;
+    }
+    // `1 <= i <= 7`. If `body.len() >= 8`, load 8 bytes at 0 and mask to the low `i` bytes.
+    if body.len() >= 8 {
+        // SAFETY: `body.len() >= 8`.
+        let w = unsafe { load_u64_le(ptr, 0) };
+        let x = w ^ 0x2e2e_2e2e_2e2e_2e2e;
+        let mut hz = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+        let shift = (8 - i) * 8;
+        hz = (hz << shift) >> shift;
+        if hz != 0 {
+            return Some(7 - ((hz.leading_zeros() >> 3) as usize));
         }
+        return None;
+    }
+    // `body.len() < 8`: pack into a single zero-padded u64 and SWAR scan.
+    // SAFETY: `i <= body.len()`.
+    let w = pack_lt8(unsafe { body.get_unchecked(..i) });
+    let x = w ^ 0x2e2e_2e2e_2e2e_2e2e;
+    let hz = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+    if hz != 0 {
+        return Some(7 - ((hz.leading_zeros() >> 3) as usize));
     }
     None
 }
@@ -117,37 +135,12 @@ fn match_tail_gt16(extra: u32, tail: &[u8]) -> bool {
     &TAILS[off..off + tail.len()] == tail
 }
 
-/// Probes `D2_TABLE` for a key with `len <= 8` (`extra == 0`).
+/// Unified probe of `D2_TABLE` for any key with `len <= 12` given `(w0, extra)`
+/// (where `extra == 0` for `len <= 8`).
 #[inline(always)]
-fn probe_d2_le8(len: usize, w0: u64) -> u32 {
-    let x = w0 ^ ((len as u64) << 56);
-    let mut h = x.wrapping_mul(HASH_MULT);
-    h ^= h >> 29;
-    let expected_len = (len as u32) << 10;
-    let s1 = ((h >> (64 - D2_TABLE_BITS)) as usize) & D2_TABLE_MASK;
-    // SAFETY: `s1 <= D2_TABLE_MASK < D2_TABLE.len()`.
-    let e1 = unsafe { *D2_TABLE.get_unchecked(s1) };
-    if e1.w0 == w0 && (e1.meta & D2_LEN_MASK) == expected_len {
-        return e1.meta;
-    }
-    if (e1.meta & D2_FLAG_HAS_EVICTED) == 0 {
-        return 0;
-    }
-    let s2 = ((h >> (64 - 2 * D2_TABLE_BITS)) as usize) & D2_TABLE_MASK;
-    // SAFETY: `s2 <= D2_TABLE_MASK < D2_TABLE.len()`.
-    let e2 = unsafe { *D2_TABLE.get_unchecked(s2) };
-    if e2.w0 == w0 && (e2.meta & D2_LEN_MASK) == expected_len {
-        return e2.meta;
-    }
-    0
-}
-
-/// Probes `D2_TABLE` for a key with `8 <= len <= 12` given precomputed `(w0, extra)`.
-#[inline(always)]
-fn probe_d2_8_12(len: usize, w0: u64, extra: u32) -> u32 {
+fn probe_d2_le12(len: usize, w0: u64, extra: u32) -> u32 {
     let x = w0 ^ (extra as u64).rotate_left(13) ^ ((len as u64) << 56);
-    let mut h = x.wrapping_mul(HASH_MULT);
-    h ^= h >> 29;
+    let h = x.wrapping_mul(HASH_MULT);
     let expected_len = (len as u32) << 10;
     let s1 = ((h >> (64 - D2_TABLE_BITS)) as usize) & D2_TABLE_MASK;
     // SAFETY: `s1 <= D2_TABLE_MASK < D2_TABLE.len()`.
@@ -171,8 +164,7 @@ fn probe_d2_8_12(len: usize, w0: u64, extra: u32) -> u32 {
 #[inline(always)]
 fn probe_d2_13_16(len: usize, w0: u64, w1: u64) -> u32 {
     let x = w0 ^ w1.rotate_left(13) ^ ((len as u64) << 56);
-    let mut h = x.wrapping_mul(HASH_MULT);
-    h ^= h >> 29;
+    let h = x.wrapping_mul(HASH_MULT);
     let expected_len = (len as u32) << 10;
     let s1 = ((h >> (64 - D2_TABLE_BITS)) as usize) & D2_TABLE_MASK;
     // SAFETY: `s1 <= D2_TABLE_MASK < D2_TABLE.len()`.
@@ -211,8 +203,7 @@ fn lookup_d2_gt16(key: &[u8]) -> u32 {
     let w1 = unsafe { load_u64_le(ptr, len - 8) };
     let w2 = unsafe { load_u64_le(ptr, 8) };
     let x = w0 ^ w1.rotate_left(13) ^ w2.rotate_left(29) ^ ((len as u64) << 56);
-    let mut h = x.wrapping_mul(HASH_MULT);
-    h ^= h >> 29;
+    let h = x.wrapping_mul(HASH_MULT);
     let expected_len = (len as u32) << 10;
     let s1 = ((h >> (64 - D2_TABLE_BITS)) as usize) & D2_TABLE_MASK;
     let e1 = D2_TABLE[s1];
@@ -233,73 +224,57 @@ fn lookup_d2_gt16(key: &[u8]) -> u32 {
 }
 
 #[inline(always)]
-fn lookup_d3(parent: u16, label: &[u8]) -> u32 {
-    let len = label.len();
-    let ptr = label.as_ptr();
-    let expected = (parent as u32) | ((len as u32) << 20);
+fn probe_d3_le12(parent: u16, len: usize, w0: u64, extra: u32) -> u32 {
     let p = parent as u64;
-
-    if len <= 12 {
-        let (w0, extra) = if len >= 8 {
-            // SAFETY: `8 <= len <= 12`.
-            let w0 = unsafe { load_u64_le(ptr, 0) };
-            let w1 = unsafe { load_u64_le(ptr, len - 8) };
-            let extra = ((w1 >> ((15 - len) * 8)) >> 8) as u32;
-            (w0, extra)
-        } else {
-            (pack_lt8(label), 0u32)
-        };
-        let x = w0 ^ (extra as u64).rotate_left(13) ^ (p << 17) ^ (p << 41) ^ ((len as u64) << 56);
-        let mut h = x.wrapping_mul(HASH_MULT);
-        h ^= h >> 29;
-        let s1 = ((h >> (64 - D3_TABLE_BITS)) as usize) & D3_TABLE_MASK;
-        // SAFETY: `s1 <= D3_TABLE_MASK < D3_TABLE.len()`.
-        let e1 = unsafe { *D3_TABLE.get_unchecked(s1) };
-        if e1.w0 == w0 && e1.extra == extra && (e1.meta & D3_PARENT_AND_LEN_MASK) == expected {
-            return e1.meta;
-        }
-        if (e1.meta & D3_FLAG_HAS_EVICTED) == 0 {
-            return 0;
-        }
-        let s2 = ((h >> (64 - 2 * D3_TABLE_BITS)) as usize) & D3_TABLE_MASK;
-        // SAFETY: `s2 <= D3_TABLE_MASK < D3_TABLE.len()`.
-        let e2 = unsafe { *D3_TABLE.get_unchecked(s2) };
-        if e2.w0 == w0 && e2.extra == extra && (e2.meta & D3_PARENT_AND_LEN_MASK) == expected {
-            return e2.meta;
-        }
-        0
-    } else if len <= 16 {
-        // SAFETY: `13 <= len <= 16`.
-        let w0 = unsafe { load_u64_le(ptr, 0) };
-        let w1 = unsafe { load_u64_le(ptr, len - 8) };
-        let x = w0 ^ w1.rotate_left(13) ^ (p << 17) ^ (p << 41) ^ ((len as u64) << 56);
-        let mut h = x.wrapping_mul(HASH_MULT);
-        h ^= h >> 29;
-        let s1 = ((h >> (64 - D3_TABLE_BITS)) as usize) & D3_TABLE_MASK;
-        // SAFETY: `s1 <= D3_TABLE_MASK < D3_TABLE.len()`.
-        let e1 = unsafe { *D3_TABLE.get_unchecked(s1) };
-        if e1.w0 == w0
-            && (e1.meta & D3_PARENT_AND_LEN_MASK) == expected
-            && matches_tail_13_16(e1.extra, w1, len)
-        {
-            return e1.meta;
-        }
-        if (e1.meta & D3_FLAG_HAS_EVICTED) == 0 {
-            return 0;
-        }
-        let s2 = ((h >> (64 - 2 * D3_TABLE_BITS)) as usize) & D3_TABLE_MASK;
-        // SAFETY: `s2 <= D3_TABLE_MASK < D3_TABLE.len()`.
-        let e2 = unsafe { *D3_TABLE.get_unchecked(s2) };
-        if e2.w0 == w0
-            && (e2.meta & D3_PARENT_AND_LEN_MASK) == expected
-            && matches_tail_13_16(e2.extra, w1, len)
-        {
-            return e2.meta;
-        }
-        0
-    } else {
-        lookup_d3_gt16(parent, label)
+    let x = w0 ^ (extra as u64).rotate_left(13) ^ (p << 17) ^ (p << 41) ^ ((len as u64) << 56);
+    let h = x.wrapping_mul(HASH_MULT);
+    let expected = (parent as u32) | ((len as u32) << 20);
+    let s1 = ((h >> (64 - D3_TABLE_BITS)) as usize) & D3_TABLE_MASK;
+    // SAFETY: `s1 <= D3_TABLE_MASK < D3_TABLE.len()`.
+    let e1 = unsafe { *D3_TABLE.get_unchecked(s1) };
+    if e1.w0 == w0 && e1.extra == extra && (e1.meta & D3_PARENT_AND_LEN_MASK) == expected {
+        return e1.meta;
     }
+    if (e1.meta & D3_FLAG_HAS_EVICTED) == 0 {
+        return 0;
+    }
+    let s2 = ((h >> (64 - 2 * D3_TABLE_BITS)) as usize) & D3_TABLE_MASK;
+    // SAFETY: `s2 <= D3_TABLE_MASK < D3_TABLE.len()`.
+    let e2 = unsafe { *D3_TABLE.get_unchecked(s2) };
+    if e2.w0 == w0 && e2.extra == extra && (e2.meta & D3_PARENT_AND_LEN_MASK) == expected {
+        return e2.meta;
+    }
+    0
+}
+
+#[inline(always)]
+fn probe_d3_13_16(parent: u16, len: usize, w0: u64, w1: u64) -> u32 {
+    let p = parent as u64;
+    let x = w0 ^ w1.rotate_left(13) ^ (p << 17) ^ (p << 41) ^ ((len as u64) << 56);
+    let h = x.wrapping_mul(HASH_MULT);
+    let expected = (parent as u32) | ((len as u32) << 20);
+    let s1 = ((h >> (64 - D3_TABLE_BITS)) as usize) & D3_TABLE_MASK;
+    // SAFETY: `s1 <= D3_TABLE_MASK < D3_TABLE.len()`.
+    let e1 = unsafe { *D3_TABLE.get_unchecked(s1) };
+    if e1.w0 == w0
+        && (e1.meta & D3_PARENT_AND_LEN_MASK) == expected
+        && matches_tail_13_16(e1.extra, w1, len)
+    {
+        return e1.meta;
+    }
+    if (e1.meta & D3_FLAG_HAS_EVICTED) == 0 {
+        return 0;
+    }
+    let s2 = ((h >> (64 - 2 * D3_TABLE_BITS)) as usize) & D3_TABLE_MASK;
+    // SAFETY: `s2 <= D3_TABLE_MASK < D3_TABLE.len()`.
+    let e2 = unsafe { *D3_TABLE.get_unchecked(s2) };
+    if e2.w0 == w0
+        && (e2.meta & D3_PARENT_AND_LEN_MASK) == expected
+        && matches_tail_13_16(e2.extra, w1, len)
+    {
+        return e2.meta;
+    }
+    0
 }
 
 #[cold]
@@ -321,8 +296,7 @@ fn lookup_d3_gt16(parent: u16, label: &[u8]) -> u32 {
         ^ (p << 17)
         ^ (p << 41)
         ^ ((len as u64) << 56);
-    let mut h = x.wrapping_mul(HASH_MULT);
-    h ^= h >> 29;
+    let h = x.wrapping_mul(HASH_MULT);
     let expected = (parent as u32) | ((len as u32) << 20);
     let s1 = ((h >> (64 - D3_TABLE_BITS)) as usize) & D3_TABLE_MASK;
     let e1 = D3_TABLE[s1];
@@ -346,6 +320,7 @@ fn lookup_d3_gt16(parent: u16, label: &[u8]) -> u32 {
     0
 }
 
+/// Fused SWAR label split + depth-3+ trie walk.
 #[inline(always)]
 fn walk_d3(
     body: &[u8],
@@ -355,6 +330,7 @@ fn walk_d3(
     mut current_len: usize,
     mut best_len: usize,
 ) -> (usize, usize) {
+    let ptr = body.as_ptr();
     let mut domain_start_hint = usize::MAX;
 
     while pos > 0 {
@@ -371,13 +347,62 @@ fn walk_d3(
         }
 
         let end = pos;
-        let (next_pos, label_start) = match rfind_dot(body, end) {
-            Some(dot) => (dot, dot + 1),
-            None => (0, 0),
+        let (next_pos, label_start, label_len, child_meta) = if end >= 8 {
+            // SAFETY: `end <= body.len()` and `end >= 8`.
+            let w_hi = unsafe { load_u64_le(ptr, end - 8) };
+            let x = w_hi ^ 0x2e2e_2e2e_2e2e_2e2e;
+            let hz = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+            if hz != 0 {
+                let lz = hz.leading_zeros();
+                let label_len = (lz >> 3) as usize;
+                let w0 = (w_hi >> (56 - lz)) >> 8;
+                let next_pos = end - label_len - 1;
+                let meta = probe_d3_le12(cur_id, label_len, w0, 0);
+                (next_pos, next_pos + 1, label_len, meta)
+            } else {
+                let (next_pos, label_start) = match rfind_dot(body, end - 8) {
+                    Some(dot) => (dot, dot + 1),
+                    None => (0, 0),
+                };
+                let label_len = end - label_start;
+                let meta = if label_len <= 12 {
+                    // SAFETY: `label_len >= 8` => `label_start + 8 <= end <= body.len()`.
+                    let w0 = unsafe { load_u64_le(ptr, label_start) };
+                    let extra = ((w_hi >> ((15 - label_len) * 8)) >> 8) as u32;
+                    probe_d3_le12(cur_id, label_len, w0, extra)
+                } else if label_len <= 16 {
+                    let w0 = unsafe { load_u64_le(ptr, label_start) };
+                    probe_d3_13_16(cur_id, label_len, w0, w_hi)
+                } else {
+                    lookup_d3_gt16(cur_id, unsafe { body.get_unchecked(label_start..end) })
+                };
+                (next_pos, label_start, label_len, meta)
+            }
+        } else {
+            // `1 <= end <= 7`, and `body.len() >= 8` is typical here (since D2 had a dot).
+            let w = if body.len() >= 8 {
+                let raw = unsafe { load_u64_le(ptr, 0) };
+                let shift = (8 - end) * 8;
+                (raw << shift) >> shift
+            } else {
+                pack_lt8(unsafe { body.get_unchecked(..end) })
+            };
+            let x = w ^ 0x2e2e_2e2e_2e2e_2e2e;
+            let hz = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+            let (next_pos, label_start, label_len, w0) = if hz != 0 {
+                let dot = 7 - ((hz.leading_zeros() >> 3) as usize);
+                let w0 = (w >> (dot * 8)) >> 8;
+                (dot, dot + 1, end - (dot + 1), w0)
+            } else {
+                (0, 0, end, w)
+            };
+            (
+                next_pos,
+                label_start,
+                label_len,
+                probe_d3_le12(cur_id, label_len, w0, 0),
+            )
         };
-        // SAFETY: `label_start <= end <= body.len()`.
-        let label = unsafe { body.get_unchecked(label_start..end) };
-        let child_meta = lookup_d3(cur_id, label);
 
         if child_meta != 0 {
             if (child_meta & D3_FLAG_IS_EXCEPTION) != 0 {
@@ -385,7 +410,7 @@ fn walk_d3(
                 domain_start_hint = label_start;
                 break;
             }
-            current_len += 1 + label.len();
+            current_len += 1 + label_len;
             if (child_meta & D3_FLAG_IS_SUFFIX) != 0 {
                 best_len = current_len;
                 domain_start_hint = usize::MAX;
@@ -395,7 +420,7 @@ fn walk_d3(
             pos = next_pos;
         } else {
             if cur_wildcard {
-                best_len = current_len + 1 + label.len();
+                best_len = current_len + 1 + label_len;
                 domain_start_hint = usize::MAX;
             } else if best_len == current_len {
                 domain_start_hint = label_start;
@@ -413,7 +438,7 @@ fn is_wildcard_tld2_u16(tld_u16: u16) -> bool {
     unsafe { *WC_TLD2.get_unchecked((tld_u16 & 31) as usize) == tld_u16 }
 }
 
-/// Tail-called continuation when a D2 entry has children, wildcard, or exception.
+/// Tail-called continuation when a D2 entry has children or a wildcard.
 #[inline(never)]
 fn finish_special_suffix(
     name: &str,
@@ -423,55 +448,46 @@ fn finish_special_suffix(
     tld_len: usize,
     d2_meta: u32,
 ) -> Option<&str> {
-    let len = if (d2_meta & D2_FLAG_IS_EXCEPTION) != 0 {
-        tld_len
+    let best_len = if (d2_meta & D2_FLAG_IS_SUFFIX) != 0 {
+        d2_len
     } else {
-        let best_len = if (d2_meta & D2_FLAG_IS_SUFFIX) != 0 {
-            d2_len
-        } else {
-            tld_len
-        };
-        let cur_id = (d2_meta & 0x03FF) as u16;
-        let cur_wildcard = (d2_meta & D2_FLAG_HAS_WILDCARD) != 0;
-        if pos_before_d2 == 0 || (cur_id == 0 && !cur_wildcard) {
-            best_len
-        } else {
-            let body = unsafe { name.as_bytes().get_unchecked(..body_len) };
-            walk_d3(body, pos_before_d2, cur_id, cur_wildcard, d2_len, best_len).0
-        }
+        tld_len
+    };
+    let cur_id = (d2_meta & 0x03FF) as u16;
+    let cur_wildcard = (d2_meta & D2_FLAG_HAS_WILDCARD) != 0;
+    let len = if pos_before_d2 == 0 || (cur_id == 0 && !cur_wildcard) {
+        best_len
+    } else {
+        let body = unsafe { name.as_bytes().get_unchecked(..body_len) };
+        walk_d3(body, pos_before_d2, cur_id, cur_wildcard, d2_len, best_len).0
     };
     Some(unsafe { name.get_unchecked(body_len - len..body_len) })
 }
 
-/// Tail-called continuation when a D2 entry has children, wildcard, or exception.
+/// Tail-called continuation when a D2 entry has children or a wildcard.
 #[inline(never)]
 fn finish_special_domain(
     name: &str,
     body_len: usize,
     pos_before_d2: usize,
-    d2_start: usize,
     d2_len: usize,
     tld_len: usize,
     d2_meta: u32,
 ) -> Option<&str> {
     let bytes = name.as_bytes();
     let fqdn = body_len < bytes.len();
-    let (len, hint) = if (d2_meta & D2_FLAG_IS_EXCEPTION) != 0 {
-        (tld_len, d2_start)
+    let best_len = if (d2_meta & D2_FLAG_IS_SUFFIX) != 0 {
+        d2_len
     } else {
-        let best_len = if (d2_meta & D2_FLAG_IS_SUFFIX) != 0 {
-            d2_len
-        } else {
-            tld_len
-        };
-        let cur_id = (d2_meta & 0x03FF) as u16;
-        let cur_wildcard = (d2_meta & D2_FLAG_HAS_WILDCARD) != 0;
-        if pos_before_d2 == 0 || (cur_id == 0 && !cur_wildcard) {
-            (best_len, usize::MAX)
-        } else {
-            let body = unsafe { bytes.get_unchecked(..body_len) };
-            walk_d3(body, pos_before_d2, cur_id, cur_wildcard, d2_len, best_len)
-        }
+        tld_len
+    };
+    let cur_id = (d2_meta & 0x03FF) as u16;
+    let cur_wildcard = (d2_meta & D2_FLAG_HAS_WILDCARD) != 0;
+    let (len, hint) = if pos_before_d2 == 0 || (cur_id == 0 && !cur_wildcard) {
+        (best_len, usize::MAX)
+    } else {
+        let body = unsafe { bytes.get_unchecked(..body_len) };
+        walk_d3(body, pos_before_d2, cur_id, cur_wildcard, d2_len, best_len)
     };
     let suffix_len = if fqdn { len + 1 } else { len };
     if suffix_len == 0 || bytes.len() < suffix_len + 2 {
@@ -496,9 +512,6 @@ fn finish_special_is_ps(
     tld_len: usize,
     d2_meta: u32,
 ) -> bool {
-    if (d2_meta & D2_FLAG_IS_EXCEPTION) != 0 {
-        return false;
-    }
     let best_len = if (d2_meta & D2_FLAG_IS_SUFFIX) != 0 {
         d2_len
     } else {
@@ -514,7 +527,7 @@ fn finish_special_is_ps(
     len == body.len()
 }
 
-/// Cold path for `body.len() >= 8` when no dot exists in last 8 bytes (e.g. `"localhost"` or >=8B TLD)
+/// Cold path for `body.len() >= 8` when no dot exists in last 8 bytes (and `body.len() > 16`)
 /// or when `d2_len > 16`.
 #[cold]
 #[inline(never)]
@@ -536,7 +549,7 @@ fn lookup_long_fallback(body: &[u8], w_hi: u64) -> (usize, usize) {
     let d2_meta = if d2_len <= 12 {
         let w0 = unsafe { load_u64_le(ptr, d2_start) };
         let extra = ((w_hi >> ((15 - d2_len) * 8)) >> 8) as u32;
-        probe_d2_8_12(d2_len, w0, extra)
+        probe_d2_le12(d2_len, w0, extra)
     } else if d2_len <= 16 {
         let w0 = unsafe { load_u64_le(ptr, d2_start) };
         probe_d2_13_16(d2_len, w0, w_hi)
@@ -601,43 +614,37 @@ fn is_ps_long_fallback(body: &[u8], w_hi: u64) -> bool {
     lookup_long_fallback(body, w_hi).0 == body.len()
 }
 
-/// Resolution result for the inline fast path (handles `body.len() < 8` AND `body.len() >= 8`
-/// without any non-tail function calls!).
 enum FastResult {
-    /// Final `(suffix_len, domain_start_hint)` where `usize::MAX` means no hint.
     Done(usize, usize),
-    /// Depth-2 entry had children, wildcard, or exception; tail-call `finish_special_*`.
     Special {
         pos_before_d2: usize,
-        d2_start: usize,
         d2_len: usize,
         tld_len: usize,
         d2_meta: u32,
     },
-    /// Rare `body.len() >= 8` with no dot in last 8 bytes or `d2_len > 16`; tail-call `*_long_fallback`.
     LongFallback(u64),
 }
 
+/// Unified fast path:
+/// - Both `body_len >= 8` and `body_len < 8` use loop-free SWAR dot detection.
+/// - All `d2_len <= 12` cases share a single `probe_d2_le12` site (eliminating 4× code duplication).
 #[inline(always)]
 fn lookup_fast(body: &[u8]) -> FastResult {
     let body_len = body.len();
     let ptr = body.as_ptr();
 
-    if body_len >= 8 {
+    let (pos_before_d2, d2_start, d2_len, tld_len, tld_u16, d2_meta) = if body_len >= 8 {
         // SAFETY: `body_len >= 8`.
         let w_hi = unsafe { load_u64_le(ptr, body_len - 8) };
         let x = w_hi ^ 0x2e2e_2e2e_2e2e_2e2e;
         let hz = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
 
         if hz == 0 {
-            // Fast path for single-label hostnames of length 8..=16 (e.g. "localhost"):
-            // scan the prefix before the last 8 bytes with a single overlapping load.
             if body_len <= 16 {
                 let rem = body_len - 8;
                 if rem == 0 {
                     return FastResult::Done(8, usize::MAX);
                 }
-                // SAFETY: `body_len >= 8`.
                 let w_lo = unsafe { load_u64_le(ptr, 0) };
                 let x0 = w_lo ^ 0x2e2e_2e2e_2e2e_2e2e;
                 let mut hz0 =
@@ -654,13 +661,14 @@ fn lookup_fast(body: &[u8]) -> FastResult {
         let lz1 = hz.leading_zeros();
         let tld_len = (lz1 >> 3) as usize;
         let hz2 = hz ^ (1u64 << (63 - lz1));
+        let tld_u16 = (w_hi >> 48) as u16;
 
-        let (pos_before_d2, d2_start, d2_len, d2_meta) = if hz2 != 0 {
+        let (pos_before_d2, d2_start, d2_len, w0, extra) = if hz2 != 0 {
             let lz2 = hz2.leading_zeros();
             let d2_len = (lz2 >> 3) as usize;
             let dot2 = body_len - 1 - d2_len;
             let w0 = (w_hi >> (56 - lz2)) >> 8;
-            (dot2, dot2 + 1, d2_len, probe_d2_le8(d2_len, w0))
+            (dot2, dot2 + 1, d2_len, w0, 0u32)
         } else {
             let base = body_len.saturating_sub(16);
             let rem = (body_len - 8) - base;
@@ -681,93 +689,67 @@ fn lookup_fast(body: &[u8]) -> FastResult {
                     return FastResult::LongFallback(w_hi);
                 }
             } else {
-                // `body_len == 8` with 1 dot: check leading dot (`tld_len == 7`).
                 if tld_len == 7 {
                     return FastResult::Done(7, usize::MAX);
                 }
                 (0, 0)
             };
             let d2_len = body_len - d2_start;
-            let meta = if d2_len <= 12 {
-                // SAFETY: `d2_start + 8 <= body_len`.
-                let w0 = unsafe { load_u64_le(ptr, d2_start) };
-                let extra = ((w_hi >> ((15 - d2_len) * 8)) >> 8) as u32;
-                probe_d2_8_12(d2_len, w0, extra)
-            } else {
-                // SAFETY: `d2_start + 8 <= body_len`.
-                let w0 = unsafe { load_u64_le(ptr, d2_start) };
-                probe_d2_13_16(d2_len, w0, w_hi)
-            };
-            (pos_before_d2, d2_start, d2_len, meta)
-        };
-
-        if d2_meta == 0 {
-            if tld_len == 2 && is_wildcard_tld2_u16((w_hi >> 48) as u16) {
-                return FastResult::Done(d2_len, usize::MAX);
+            // SAFETY: `d2_start + 8 <= body_len`.
+            let w0 = unsafe { load_u64_le(ptr, d2_start) };
+            if d2_len > 12 {
+                let meta = probe_d2_13_16(d2_len, w0, w_hi);
+                return finish_d2_probe(pos_before_d2, d2_start, d2_len, tld_len, tld_u16, meta);
             }
-            return FastResult::Done(tld_len, d2_start);
-        }
-
-        if (d2_meta & D2_FLAG_IS_EXCEPTION) != 0 {
-            return FastResult::Done(tld_len, d2_start);
-        }
-
-        if (d2_meta & D2_SPECIAL_MASK) == 0 {
-            return FastResult::Done(d2_len, usize::MAX);
-        }
-
-        return FastResult::Special {
-            pos_before_d2,
-            d2_start,
-            d2_len,
-            tld_len,
-            d2_meta,
+            let extra = ((w_hi >> ((15 - d2_len) * 8)) >> 8) as u32;
+            (pos_before_d2, d2_start, d2_len, w0, extra)
         };
-    }
 
-    // Short body (`body_len < 8`: e.g. `"com"`, `"co.uk"`, `"www.ck"`, `""`).
-    let mut i = body_len;
-    let mut dot1 = usize::MAX;
-    while i > 0 {
-        i -= 1;
-        // SAFETY: `i < body_len`.
-        if unsafe { *ptr.add(i) } == b'.' {
-            dot1 = i;
-            break;
+        let meta = probe_d2_le12(d2_len, w0, extra);
+        (pos_before_d2, d2_start, d2_len, tld_len, tld_u16, meta)
+    } else {
+        // Loop-free SWAR path for `body_len < 8` (`""`, `"com"`, `"co.uk"`, `"www.ck"`, `"a.b.c"`).
+        let w = pack_lt8(body);
+        let x = w ^ 0x2e2e_2e2e_2e2e_2e2e;
+        let hz = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+        if hz == 0 {
+            return FastResult::Done(body_len, usize::MAX);
         }
-    }
-    if dot1 == usize::MAX {
-        return FastResult::Done(body_len, usize::MAX);
-    }
-    let tld_len = body_len - 1 - dot1;
-    if dot1 == 0 {
-        return FastResult::Done(tld_len, usize::MAX);
-    }
-    let mut j = dot1;
-    let mut pos_before_d2 = 0;
-    let mut d2_start = 0;
-    while j > 0 {
-        j -= 1;
-        // SAFETY: `j < dot1 < body_len`.
-        if unsafe { *ptr.add(j) } == b'.' {
-            pos_before_d2 = j;
-            d2_start = j + 1;
-            break;
+        let lz1 = hz.leading_zeros();
+        let dot1 = 7 - ((lz1 >> 3) as usize);
+        let tld_len = body_len - 1 - dot1;
+        if dot1 == 0 {
+            return FastResult::Done(tld_len, usize::MAX);
         }
-    }
-    let d2_len = body_len - d2_start;
-    // SAFETY: `d2_start <= body_len < 8`.
-    let d2_key = unsafe { body.get_unchecked(d2_start..body_len) };
-    let d2_meta = probe_d2_le8(d2_len, pack_lt8(d2_key));
+        let hz2 = hz ^ (1u64 << (63 - lz1));
+        let (pos_before_d2, d2_start, w0) = if hz2 != 0 {
+            let dot2 = 7 - ((hz2.leading_zeros() >> 3) as usize);
+            (dot2, dot2 + 1, (w >> (dot2 * 8)) >> 8)
+        } else {
+            (0, 0, w)
+        };
+        let d2_len = body_len - d2_start;
+        // Extract trailing 2 bytes directly from `w` (valid when `tld_len == 2` since `body_len >= 3`).
+        let tld_u16 = (w >> (body_len.wrapping_sub(2) * 8)) as u16;
+        let meta = probe_d2_le12(d2_len, w0, 0);
+        (pos_before_d2, d2_start, d2_len, tld_len, tld_u16, meta)
+    };
 
+    finish_d2_probe(pos_before_d2, d2_start, d2_len, tld_len, tld_u16, d2_meta)
+}
+
+#[inline(always)]
+fn finish_d2_probe(
+    pos_before_d2: usize,
+    d2_start: usize,
+    d2_len: usize,
+    tld_len: usize,
+    tld_u16: u16,
+    d2_meta: u32,
+) -> FastResult {
     if d2_meta == 0 {
-        if tld_len == 2 {
-            // SAFETY: `tld_len == 2` => `body_len >= 2`.
-            let tld_u16 =
-                u16::from_le(unsafe { ptr.add(body_len - 2).cast::<u16>().read_unaligned() });
-            if is_wildcard_tld2_u16(tld_u16) {
-                return FastResult::Done(d2_len, usize::MAX);
-            }
+        if tld_len == 2 && is_wildcard_tld2_u16(tld_u16) {
+            return FastResult::Done(d2_len, usize::MAX);
         }
         return FastResult::Done(tld_len, d2_start);
     }
@@ -782,7 +764,6 @@ fn lookup_fast(body: &[u8]) -> FastResult {
 
     FastResult::Special {
         pos_before_d2,
-        d2_start,
         d2_len,
         tld_len,
         d2_meta,
@@ -803,7 +784,6 @@ pub fn is_public_suffix(name: &str) -> bool {
             d2_len,
             tld_len,
             d2_meta,
-            ..
         } => finish_special_is_ps(bytes, pos_before_d2, d2_len, tld_len, d2_meta),
         FastResult::LongFallback(w_hi) => is_ps_long_fallback(bytes, w_hi),
     }
@@ -824,7 +804,6 @@ pub fn suffix_str(name: &str) -> Option<&str> {
             d2_len,
             tld_len,
             d2_meta,
-            ..
         } => {
             return finish_special_suffix(name, body_len, pos_before_d2, d2_len, tld_len, d2_meta);
         }
@@ -854,20 +833,11 @@ pub fn domain_str(name: &str) -> Option<&str> {
         FastResult::Done(len, hint) => (len, hint),
         FastResult::Special {
             pos_before_d2,
-            d2_start,
             d2_len,
             tld_len,
             d2_meta,
         } => {
-            return finish_special_domain(
-                name,
-                body_len,
-                pos_before_d2,
-                d2_start,
-                d2_len,
-                tld_len,
-                d2_meta,
-            );
+            return finish_special_domain(name, body_len, pos_before_d2, d2_len, tld_len, d2_meta);
         }
         FastResult::LongFallback(w_hi) => {
             return domain_str_long_fallback(name, body_len, w_hi);
@@ -1039,7 +1009,6 @@ mod tests {
             );
         };
 
-        // Test every single rule in psl_rules.txt with multiple prefixes & FQDN forms.
         for &(is_exc, is_wc, dom) in &rules {
             check(dom);
             check(&format!("{dom}."));
@@ -1056,7 +1025,6 @@ mod tests {
             }
         }
 
-        // Edge cases: empty, dots, short, exact 8B, 12B, 16B, >16B, >64B, NUL bytes, UTF-8.
         for edge in [
             "",
             ".",
