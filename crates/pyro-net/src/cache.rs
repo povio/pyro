@@ -146,6 +146,8 @@ impl Directives {
     }
 }
 
+pub(crate) type PrecomputedMime = std::sync::Arc<(String, Option<String>, Option<String>)>;
+
 /// A stored response returned by a lookup.
 #[derive(Clone, Debug)]
 pub(crate) struct Cached {
@@ -157,6 +159,8 @@ pub(crate) struct Cached {
     /// The body's size as it came over the network when stored (before decoding): Resource
     /// Timing's `encodedBodySize` of a response served from the cache.
     pub encoded_len: u64,
+    /// Precomputed `(mime, charset, multipart_boundary)` of `headers`.
+    pub mime_info: Option<PrecomputedMime>,
 }
 
 impl Cached {
@@ -272,6 +276,7 @@ struct Entry {
     response_directives: Directives,
     response_no_cache: bool,
     has_validators: bool,
+    mime_info: PrecomputedMime,
     protocol: Version,
     used: u64,
     size: usize,
@@ -345,6 +350,7 @@ impl Entry {
         self.response_directives = d;
         self.response_no_cache = no_cache;
         self.has_validators = validators;
+        self.mime_info = std::sync::Arc::new(crate::request::extract_mime_info(&self.headers));
     }
 
     #[inline]
@@ -377,6 +383,7 @@ impl Entry {
             body: self.body.clone(),
             protocol: self.protocol,
             encoded_len: self.encoded_len,
+            mime_info: Some(self.mime_info.clone()),
         }
     }
 
@@ -463,6 +470,7 @@ pub(crate) struct HttpCache {
     max_entry_bytes: usize,
     tick: u64,
     next_id: u64,
+    last_lru_id: u64,
     lru: BinaryHeap<Reverse<(u64, u64)>>,
     id_to_key: FxHashMap<u64, String>,
 }
@@ -479,6 +487,7 @@ impl HttpCache {
             max_entry_bytes: max_entry_bytes.min(max_bytes),
             tick: 0,
             next_id: 0,
+            last_lru_id: 0,
             lru: BinaryHeap::new(),
             id_to_key: FxHashMap::default(),
         }
@@ -503,6 +512,7 @@ impl HttpCache {
         self.nvs_index.clear();
         self.lru.clear();
         self.id_to_key.clear();
+        self.last_lru_id = 0;
         self.bytes = 0;
     }
 
@@ -573,25 +583,11 @@ impl HttpCache {
         if partition.is_none() && !self.shared {
             return Lookup::Miss;
         }
-        // Check exact URL bucket before parsing request directives when possible?
-        // Actually we need `req.no_store` and `req_range` even if present, but if the cache
-        // has no entries at all we can bail before parsing headers.
         if self.entries.is_empty() {
             return Lookup::Miss;
         }
-        let req = Directives::parse(request, true);
-        if req.no_store {
-            return Lookup::Miss;
-        }
-        let req_range = parse_request_range(request);
-        if matches!(req_range, Some(ByteRange::Unsupported)) {
-            return Lookup::Miss;
-        }
-        self.tick += 1;
-        let tick = self.tick;
-        // An entry stored under this very URL wins; failing that, one whose `No-Vary-Search` makes
-        // this URL equivalent to its own. The latter is served only while fresh: a revalidation
-        // would have to name the entry by its stored URL (`update_from_304`).
+        // Look up the candidate entry FIRST (1 FxHashMap probe) before parsing request
+        // Cache-Control / Pragma / Range headers, so cache misses exit immediately.
         let exact = key(url);
         let mut by_nvs = false;
         let entry = match self.entries.get_mut(exact).and_then(|v| v.iter_mut().find(|e| e.serves(partition, request, credentialed))) {
@@ -612,8 +608,23 @@ impl HttpCache {
                 entry
             }
         };
-        entry.used = tick;
+        let req = Directives::parse(request, true);
+        if req.no_store {
+            return Lookup::Miss;
+        }
+        let req_range = parse_request_range(request);
+        if matches!(req_range, Some(ByteRange::Unsupported)) {
+            return Lookup::Miss;
+        }
         let entry_id = entry.id;
+        let bump_lru = self.last_lru_id != entry_id;
+        let tick = if bump_lru {
+            self.tick += 1;
+            entry.used = self.tick;
+            self.tick
+        } else {
+            entry.used
+        };
         let age = entry.current_age(now);
         let lifetime = entry.freshness_lifetime;
         let outcome = {
@@ -679,7 +690,10 @@ impl HttpCache {
         if by_nvs && !matches!(outcome, Lookup::Hit(_)) {
             return Lookup::Miss;
         }
-        self.lru.push(Reverse((tick, entry_id)));
+        if bump_lru {
+            self.lru.push(Reverse((tick, entry_id)));
+            self.last_lru_id = entry_id;
+        }
         outcome
     }
 
@@ -863,6 +877,7 @@ impl HttpCache {
         let authorized = request.contains_key(header::AUTHORIZATION);
         let (corrected_initial_age, freshness_lifetime, response_directives, response_no_cache, has_validators) =
             Entry::compute_metadata(&headers, request_time, response_time, self.shared, authorized);
+        let mime_info = std::sync::Arc::new(crate::request::extract_mime_info(&headers));
         let entry = Entry {
             id,
             vary,
@@ -877,6 +892,7 @@ impl HttpCache {
             response_directives,
             response_no_cache,
             has_validators,
+            mime_info,
             protocol,
             used,
             size,
@@ -919,6 +935,7 @@ impl HttpCache {
         variants.push(entry);
         self.id_to_key.insert(id, k.to_owned());
         self.lru.push(Reverse((used, id)));
+        self.last_lru_id = id;
         if indexed {
             self.index_nvs(url, k);
         }

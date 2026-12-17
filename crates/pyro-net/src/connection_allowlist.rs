@@ -42,10 +42,11 @@ impl Matcher {
     /// Whether `url` (its scheme already normalized, [`normalized`]) is allowed by this entry.
     fn matches(&self, url: &Url) -> bool {
         match self {
-            Matcher::Origin { scheme, host, port } => match url.origin() {
-                url::Origin::Tuple(s, h, p) => s == *scheme && h.to_string() == *host && p == *port,
-                url::Origin::Opaque(_) => false,
-            },
+            Matcher::Origin { scheme, host, port } => {
+                url.port_or_known_default() == Some(*port)
+                    && url.scheme() == scheme
+                    && url.host_str() == Some(host.as_str())
+            }
             Matcher::Pattern(pattern) => pattern.test(urlpattern::UrlPatternMatchInput::Url(url.clone())).unwrap_or(false),
         }
     }
@@ -191,15 +192,15 @@ fn parse_inner_list(value: &str) -> Option<(Vec<Item>, Vec<(String, Param)>)> {
 }
 
 /// `url` with a WebSocket scheme turned into its HTTP twin, which patterns are written for.
-fn normalized(url: &Url) -> Url {
+fn normalized(url: &Url) -> Option<Url> {
     let twin = match url.scheme() {
         "ws" => "http",
         "wss" => "https",
-        _ => return url.clone(),
+        _ => return None,
     };
     let mut url = url.clone();
     let _ = url.set_scheme(twin);
-    url
+    Some(url)
 }
 
 fn compile(pattern: &str) -> Option<Matcher> {
@@ -267,8 +268,9 @@ impl ConnectionAllowlist {
         if redirected {
             return self.allow_redirects;
         }
-        let url = normalized(url);
-        self.matchers.iter().any(|m| m.matches(&url))
+        let rewritten = normalized(url);
+        let url = rewritten.as_ref().unwrap_or(url);
+        self.matchers.iter().any(|m| m.matches(url))
     }
 
     fn violation(&self, blocked: &Url) -> Violation {

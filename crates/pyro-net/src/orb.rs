@@ -156,6 +156,36 @@ const NEVER_SNIFFED: &[&str] = &[
     "text/vtt",
 ];
 
+/// Runs steps 1-6 without allocating `Gate` when a decision is already final.
+fn start_head(status: u16, essence: &str, headers: &HeaderMap, nosniff: bool, media: Media) -> Option<Decision> {
+    if !essence.is_empty() {
+        // `text/css` is the one safelisted type that is never sniffed: a stylesheet may start with
+        // anything a parser breaker does (the other two are checked for the breaker below).
+        if essence == "text/css" {
+            return Some(Decision::Allow);
+        }
+        if !safelisted(essence) {
+            if NEVER_SNIFFED.binary_search(&essence).is_ok() {
+                return Some(Decision::Block);
+            }
+            if status == 206 && blocklisted(essence) {
+                return Some(Decision::Block);
+            }
+            if nosniff && (blocklisted(essence) || essence == "text/plain") {
+                return Some(Decision::Block);
+            }
+        }
+    }
+    if media == Media::Subsequent {
+        return Some(Decision::Allow);
+    }
+    // "Validate a partial response given 0": a 206 must start at byte 0 of the resource.
+    if status == 206 && !content_range_starts_at_zero(headers) {
+        return Some(Decision::Block);
+    }
+    None
+}
+
 /// Steps 1-6 of the opaque-response-safelist check: the response head alone. `essence` is the
 /// lowercased essence of the extracted MIME type, empty when extracting it failed.
 pub fn start(
@@ -165,32 +195,26 @@ pub fn start(
     nosniff: bool,
     media: Media,
 ) -> Start {
-    if !essence.is_empty() {
-        // `text/css` is the one safelisted type that is never sniffed: a stylesheet may start with
-        // anything a parser breaker does (the other two are checked for the breaker below).
-        if essence == "text/css" {
-            return Start::Allow;
-        }
-        if !safelisted(essence) {
-            if NEVER_SNIFFED.binary_search(&essence).is_ok() {
-                return Start::Block;
-            }
-            if status == 206 && blocklisted(essence) {
-                return Start::Block;
-            }
-            if nosniff && (blocklisted(essence) || essence == "text/plain") {
-                return Start::Block;
-            }
-        }
+    match start_head(status, essence, headers, nosniff, media) {
+        Some(Decision::Allow | Decision::AllowMedia) => Start::Allow,
+        Some(Decision::Block) => Start::Block,
+        None => Start::Sniff(Gate { status, essence: essence.to_owned(), nosniff, media }),
     }
-    if media == Media::Subsequent {
-        return Start::Allow;
+}
+
+/// Whole-body ORB check (steps 1-17) without allocating a `Gate` when the body is already available.
+pub fn check_whole(
+    status: u16,
+    essence: &str,
+    headers: &HeaderMap,
+    nosniff: bool,
+    media: Media,
+    bytes: &[u8],
+) -> Decision {
+    if let Some(d) = start_head(status, essence, headers, nosniff, media) {
+        return d;
     }
-    // "Validate a partial response given 0": a 206 must start at byte 0 of the resource.
-    if status == 206 && !content_range_starts_at_zero(headers) {
-        return Start::Block;
-    }
-    Start::Sniff(Gate { status, essence: essence.to_owned(), nosniff, media })
+    finish_with_essence(status, essence, nosniff, media, bytes)
 }
 
 /// `Content-Range: bytes 0-N/total` (total a number or `*`).
@@ -217,61 +241,64 @@ impl Gate {
     /// Steps 7-17: `bytes` are the first up to [`SNIFF_LEN`] decoded body bytes (fewer only when
     /// the body is shorter).
     pub fn finish(&self, bytes: &[u8]) -> Decision {
-        let essence = self.essence.as_str();
-        // A JSON parser breaker is a syntax error as a script and no image, media or stylesheet
-        // (CORB blocked it whatever the type; the draft would let a JavaScript or SVG one through).
-        if starts_with_parser_breaker(bytes) {
-            return Decision::Block;
-        }
-        if safelisted(essence) {
-            return Decision::Allow;
-        }
-        if sniffs_as_audio_video(bytes) {
-            return if (self.media == Media::Initial || self.media == Media::Fetch) && (self.status == 200 || self.status == 206) {
-                if self.media == Media::Initial { Decision::AllowMedia } else { Decision::Allow }
-            } else {
-                Decision::Block
-            };
-        }
-        if matches!(self.media, Media::Initial | Media::Subsequent) {
-            return Decision::Block;
-        }
-        if sniffs_as_image(bytes) {
-            return Decision::Allow;
-        }
-        // Made this late because images and media are sniffed whatever their type or `nosniff`.
-        if self.nosniff {
-            return Decision::Block;
-        }
-        let ok = (200..300).contains(&self.status);
-        // No MIME type to judge by: allowed when the status is ok. The draft checks the status
-        // first, which blocks an unlabelled error status, and so does this.
-        if essence.is_empty() {
-            return if ok { Decision::Allow } else { Decision::Block };
-        }
-        if essence.starts_with("audio/") || essence.starts_with("image/") || essence.starts_with("video/") {
-            return Decision::Block;
-        }
-        // The draft blocks every error response here. Chrome does it for the protected types only
-        // (measured, headless 158 with `OpaqueResponseBlockingErrorsForAllFetches`: a 404 or 500 of
-        // HTML, JSON, XML or `text/plain` markup is an error; a 404 `text/plain`, `image/png` or
-        // `text/javascript` is not): an HTML, JSON or XML error page, or one that is plainly markup
-        // or JSON. Another error body is let through and not parsed. (A blocked `fetch()` is an
-        // opaque response with an empty body, so the draft's stricter rule costs a page nothing.)
-        if !ok {
-            return if blocklisted(essence) || (essence == "text/plain" && confirms_protected(essence, bytes)) {
-                Decision::Block
-            } else {
-                Decision::Allow
-            };
-        }
-        // Plainly HTML, XML or JSON under a protected type or `text/plain`: blocked from the first
-        // bytes; anything else is let through (see the module comment).
-        if (blocklisted(essence) || essence == "text/plain") && confirms_protected(essence, bytes) {
-            return Decision::Block;
-        }
-        Decision::Allow
+        finish_with_essence(self.status, self.essence.as_str(), self.nosniff, self.media, bytes)
     }
+}
+
+fn finish_with_essence(status: u16, essence: &str, nosniff: bool, media: Media, bytes: &[u8]) -> Decision {
+    // A JSON parser breaker is a syntax error as a script and no image, media or stylesheet
+    // (CORB blocked it whatever the type; the draft would let a JavaScript or SVG one through).
+    if starts_with_parser_breaker(bytes) {
+        return Decision::Block;
+    }
+    if safelisted(essence) {
+        return Decision::Allow;
+    }
+    if sniffs_as_audio_video(bytes) {
+        return if (media == Media::Initial || media == Media::Fetch) && (status == 200 || status == 206) {
+            if media == Media::Initial { Decision::AllowMedia } else { Decision::Allow }
+        } else {
+            Decision::Block
+        };
+    }
+    if matches!(media, Media::Initial | Media::Subsequent) {
+        return Decision::Block;
+    }
+    if sniffs_as_image(bytes) {
+        return Decision::Allow;
+    }
+    // Made this late because images and media are sniffed whatever their type or `nosniff`.
+    if nosniff {
+        return Decision::Block;
+    }
+    let ok = (200..300).contains(&status);
+    // No MIME type to judge by: allowed when the status is ok. The draft checks the status
+    // first, which blocks an unlabelled error status, and so does this.
+    if essence.is_empty() {
+        return if ok { Decision::Allow } else { Decision::Block };
+    }
+    if essence.starts_with("audio/") || essence.starts_with("image/") || essence.starts_with("video/") {
+        return Decision::Block;
+    }
+    // The draft blocks every error response here. Chrome does it for the protected types only
+    // (measured, headless 158 with `OpaqueResponseBlockingErrorsForAllFetches`: a 404 or 500 of
+    // HTML, JSON, XML or `text/plain` markup is an error; a 404 `text/plain`, `image/png` or
+    // `text/javascript` is not): an HTML, JSON or XML error page, or one that is plainly markup
+    // or JSON. Another error body is let through and not parsed. (A blocked `fetch()` is an
+    // opaque response with an empty body, so the draft's stricter rule costs a page nothing.)
+    if !ok {
+        return if blocklisted(essence) || (essence == "text/plain" && confirms_protected(essence, bytes)) {
+            Decision::Block
+        } else {
+            Decision::Allow
+        };
+    }
+    // Plainly HTML, XML or JSON under a protected type or `text/plain`: blocked from the first
+    // bytes; anything else is let through (see the module comment).
+    if (blocklisted(essence) || essence == "text/plain") && confirms_protected(essence, bytes) {
+        return Decision::Block;
+    }
+    Decision::Allow
 }
 
 /// URLs whose first response sniffed as media, newest last: a media element's later range
@@ -280,24 +307,31 @@ impl Gate {
 /// One per network client, so per browser context, like its HTTP cache and cookie jar: what one
 /// context played says nothing about another context's request for the same URL.
 #[derive(Default)]
-pub struct MediaSeen(std::sync::Mutex<Vec<String>>);
+pub struct MediaSeen {
+    has_any: std::sync::atomic::AtomicBool,
+    urls: std::sync::Mutex<Vec<String>>,
+}
 
 /// The most URLs kept by [`MediaSeen::remember`].
 const MEDIA_KEPT: usize = 64;
 
 impl MediaSeen {
     pub fn remember(&self, url: &str) {
-        let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = self.urls.lock().unwrap_or_else(|e| e.into_inner());
         if !kept.iter().any(|u| u == url) {
             if kept.len() >= MEDIA_KEPT {
                 kept.remove(0);
             }
             kept.push(url.to_owned());
+            self.has_any.store(true, std::sync::atomic::Ordering::Release);
         }
     }
 
     pub fn verified(&self, url: &str) -> bool {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|u| u == url)
+        if !self.has_any.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        self.urls.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|u| u == url)
     }
 }
 
@@ -362,7 +396,12 @@ fn starts_like_html(t: &[u8]) -> bool {
     if t.first() != Some(&b'<') {
         return false;
     }
-    let lower: Vec<u8> = t[1..].iter().take(16).map(u8::to_ascii_lowercase).collect();
+    let mut lower = [0u8; 16];
+    let n = (t.len() - 1).min(16);
+    for (dst, &src) in lower[..n].iter_mut().zip(&t[1..1 + n]) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let lower = &lower[..n];
     const TAGS: &[&[u8]] = &[
         b"!doctype html", b"html", b"head", b"script", b"iframe", b"h1", b"div", b"font", b"table", b"a", b"style", b"title",
         b"b", b"body", b"br", b"p",

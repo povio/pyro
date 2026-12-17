@@ -84,7 +84,7 @@ pub(crate) fn low_entropy() -> [(HeaderName, HeaderValue); 3] {
     [
         (HeaderName::from_static("sec-ch-ua"), HeaderValue::from_static(BRANDS)),
         (HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0")),
-        (HeaderName::from_static("sec-ch-ua-platform"), HeaderValue::from_str(platform()).unwrap_or(HeaderValue::from_static("\"\""))),
+        (HeaderName::from_static("sec-ch-ua-platform"), HeaderValue::from_static(platform())),
     ]
 }
 

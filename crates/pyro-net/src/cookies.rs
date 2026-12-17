@@ -241,6 +241,38 @@ pub fn partition_key(url: &Url) -> Option<String> {
     Some(format!("{scheme}://{}", site_of(&host_str(url)?)))
 }
 
+/// Zero-allocation check for `partition_key(url).as_deref() == Some(expected)`.
+pub(crate) fn partition_key_matches(url: &Url, expected: &str) -> bool {
+    let scheme = match url.scheme() {
+        "ws" | "http" => "http",
+        "wss" | "https" => "https",
+        _ => return false,
+    };
+    let Some(rest) = expected.strip_prefix(scheme).and_then(|r| r.strip_prefix("://")) else {
+        return false;
+    };
+    let Some(host) = host_str(url) else { return false };
+    site_of(&host) == rest
+}
+
+/// Zero-allocation check for `partition_key(a) == partition_key(b)`.
+pub(crate) fn partition_key_eq(a: &Url, b: &Url) -> bool {
+    let norm = |s: &str| match s {
+        "ws" | "http" => Some("http"),
+        "wss" | "https" => Some("https"),
+        _ => None,
+    };
+    match (norm(a.scheme()), norm(b.scheme())) {
+        (None, None) => true,
+        (Some(sa), Some(sb)) if sa == sb => match (host_str(a), host_str(b)) {
+            (Some(ha), Some(hb)) => site_of(&ha) == site_of(&hb),
+            (None, None) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// One storage access rule of a browser context (the WebDriver "Set Storage Access" command):
 /// unpartitioned cookies of `origin` embedded in a third-party context under `embedding` are
 /// blocked or allowed. `None` is the pattern `*`.
@@ -327,8 +359,7 @@ impl CookieBlocking {
     /// `Sec-Fetch-Storage-Access` for a cross-site request to `url`: `active` when the document was
     /// granted storage access for `url`'s site, else `none`.
     pub fn storage_access(&self, url: &Url) -> &'static str {
-        let site = partition_key(url);
-        if self.granted && site.is_some() && site == self.own_site {
+        if self.granted && self.own_site.as_deref().is_some_and(|own| partition_key_matches(url, own)) {
             "active"
         } else {
             "none"
@@ -341,12 +372,11 @@ impl CookieBlocking {
     /// that matches blocks. Without a matching rule the cookies are available (Chrome's default
     /// does not block third-party cookies).
     pub fn blocks(&self, url: &Url) -> bool {
-        let site = partition_key(url);
-        let third_party = self.cross_site_ancestor || site.as_deref() != Some(self.top_site.as_str());
+        let third_party = self.cross_site_ancestor || !partition_key_matches(url, &self.top_site);
         if !third_party {
             return false;
         }
-        if self.granted && site.is_some() && site == self.own_site {
+        if self.granted && self.own_site.as_deref().is_some_and(|own| partition_key_matches(url, own)) {
             return false;
         }
         let origin = url.origin().ascii_serialization();

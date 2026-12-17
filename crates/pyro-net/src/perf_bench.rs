@@ -344,3 +344,188 @@ fn perf_bench_all() {
         }
     }
 }
+
+#[test]
+#[ignore]
+fn perf_bench_round2() {
+    println!("=== pyro-net Round 2 benchmarks ===");
+
+    // R2-1: build_headers_https with cookies + cross-site partition check
+    {
+        let client = crate::NetClient::new(crate::NetConfig { shared_asset_cache: None, ..Default::default() }).unwrap();
+        let url = Url::parse("https://app.example.com/api/v1/items").unwrap();
+        let now = crate::cookies::now_secs();
+        {
+            let mut jar = client.cookies().lock().unwrap();
+            jar.set_from_header(&url, "sid=abc123; Path=/; Secure", crate::cookies::Access::Http, now);
+            jar.set_from_header(&url, "pref=dark; Path=/; Secure", crate::cookies::Access::Http, now);
+        }
+        let mut req = crate::Request::get(url, crate::Destination::Fetch);
+        req.origin = Some("https://app.example.com".into());
+        req.top_level_site = Some("https://app.example.com".into());
+        req.referrer = Some(Url::parse("https://app.example.com/dashboard").unwrap());
+        bench_ns("r2_build_headers_https_cookies", 100_000, || {
+            let h = client.bench_build_headers(&req);
+            black_box(h.len());
+        });
+    }
+
+    // R2-2: WS permessage-deflate compress (128 KiB JSON-like text)
+    {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let payload = b"{\"type\":\"event\",\"seq\":12345,\"data\":\"the quick brown fox jumps over the lazy dog\"}\n".repeat(1500);
+        let mut ctx = crate::ws_deflate::Deflate::new(crate::ws_deflate::Params::default());
+        bench_ns("r2_ws_deflate_compress_128k", 300, || {
+            let out = rt.block_on(ctx.compress(&payload)).unwrap();
+            black_box(out.len());
+        });
+    }
+
+    // R2-3: CORS needs_preflight & PreflightCache::covers
+    {
+        let mut simple_req = crate::Request::get(Url::parse("https://api.other.test/v1/data").unwrap(), crate::Destination::Fetch);
+        simple_req.method = http::Method::POST;
+        simple_req.headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("Application/X-WWW-Form-Urlencoded; charset=UTF-8"));
+        simple_req.headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+        bench_ns("r2_cors_needs_preflight_simple", 200_000, || {
+            black_box(crate::cors::needs_preflight(&simple_req));
+        });
+
+        let mut pf_req = crate::Request::get(Url::parse("https://api.other.test/v1/items").unwrap(), crate::Destination::Fetch);
+        pf_req.method = http::Method::PUT;
+        pf_req.top_level_site = Some("https://app.example.com".into());
+        pf_req.headers.insert(header::HeaderName::from_static("x-api-key"), HeaderValue::from_static("secret"));
+        pf_req.headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let mut pf_resp = HeaderMap::new();
+        pf_resp.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("https://app.example.com"));
+        pf_resp.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, PUT, DELETE"));
+        pf_resp.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("content-type, x-api-key, x-trace-id"));
+        pf_resp.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+        let mut pf_cache = crate::cors::PreflightCache::default();
+        pf_cache.record(204, &pf_resp, &pf_req, "https://app.example.com").unwrap();
+        bench_ns("r2_cors_preflight_cache_covers", 200_000, || {
+            black_box(pf_cache.covers(&pf_req, "https://app.example.com"));
+        });
+    }
+
+    // R2-4: HTTP cache lookup miss (populated cache)
+    {
+        let mut cache = crate::cache::HttpCache::new(64 * 1024 * 1024, 4 * 1024 * 1024);
+        let now = 1_761_031_680.0;
+        let mut req_h = HeaderMap::new();
+        req_h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, br"));
+        let mut resp_h = HeaderMap::new();
+        resp_h.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
+        for i in 0..100 {
+            let u = Url::parse(&format!("https://cdn.example.com/assets/chunk-{i}.js")).unwrap();
+            cache.insert(
+                Some("https://example.com\nhttps://example.com"),
+                &u,
+                &req_h,
+                false,
+                StatusCode::OK,
+                &resp_h,
+                Bytes::from_static(b"body"),
+                now,
+                now,
+                http::Version::HTTP_2,
+                4,
+            );
+        }
+        let miss_url = Url::parse("https://cdn.example.com/assets/not-cached.js").unwrap();
+        bench_ns("r2_http_cache_lookup_miss", 200_000, || {
+            let l = cache.lookup(
+                Some("https://example.com\nhttps://example.com"),
+                &miss_url,
+                &req_h,
+                false,
+                crate::CacheMode::Default,
+                now + 10.0,
+            );
+            black_box(matches!(l, crate::cache::Lookup::Miss));
+        });
+    }
+
+    // R2-5: referrer_for same-origin & cross-origin
+    {
+        let r = Url::parse("https://app.example.com/dashboard/settings?tab=security").unwrap();
+        let same = Url::parse("https://app.example.com/api/v1/user").unwrap();
+        let cross = Url::parse("https://cdn.other.net/static/app.js").unwrap();
+        bench_ns("r2_referrer_for_same_origin", 200_000, || {
+            let s = crate::referrer::referrer_for(&r, &same, crate::ReferrerPolicy::StrictOriginWhenCrossOrigin);
+            black_box(s);
+        });
+        bench_ns("r2_referrer_for_cross_origin", 200_000, || {
+            let s = crate::referrer::referrer_for(&r, &cross, crate::ReferrerPolicy::StrictOriginWhenCrossOrigin);
+            black_box(s);
+        });
+    }
+
+    // R2-6: ORB sniff + empty MediaSeen
+    {
+        let headers = HeaderMap::new();
+        let html_body = b"   <!DOCTYPE html><html><head><title>Secret</title></head><body>data</body></html>";
+        let media = crate::orb::MediaSeen::default();
+        bench_ns("r2_orb_html_sniff_whole", 200_000, || {
+            let d = match crate::orb::start(200, "text/plain", &headers, false, crate::orb::Media::No) {
+                crate::orb::Start::Sniff(g) => g.finish(html_body),
+                crate::orb::Start::Block => crate::orb::Decision::Block,
+                crate::orb::Start::Allow => crate::orb::Decision::Allow,
+            };
+            black_box(d);
+        });
+        bench_ns("r2_orb_media_seen_empty", 200_000, || {
+            black_box(media.verified("https://cdn.example.com/video.mp4"));
+        });
+    }
+
+    // R2-7: Zstd chunked streaming decode (256 KiB in 8 KiB chunks)
+    {
+        let raw_payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+        // Build valid multi-block zstd raw frame (64 KiB blocks)
+        let mut frame = 0xFD2F_B528u32.to_le_bytes().to_vec();
+        frame.push(0x00); // descriptor: no checksum, window descriptor present
+        frame.push(0x30); // window descriptor
+        let mut pieces = raw_payload.chunks(64 * 1024).peekable();
+        while let Some(piece) = pieces.next() {
+            let h = ((piece.len() as u32) << 3) | u32::from(pieces.peek().is_none());
+            frame.extend_from_slice(&h.to_le_bytes()[..3]);
+            frame.extend_from_slice(piece);
+        }
+        bench_ns("r2_zstd_decode_256k_8k_chunks", 500, || {
+            let mut z = crate::zstd::Zstd::new();
+            let mut total = 0usize;
+            for chunk in frame.chunks(8 * 1024) {
+                z.write_all(chunk).unwrap();
+                let out = std::mem::take(z.out());
+                total += out.len();
+            }
+            total += z.finish().unwrap().len();
+            black_box(total);
+        });
+    }
+
+    // R2-8: ConnectionAllowlist::allows & NoVarySearch
+    {
+        let resp_url = Url::parse("https://app.example.com/index.html").unwrap();
+        let allowlist = crate::connection_allowlist::ConnectionAllowlist::parse(
+            "(response-origin \"https://cdn.example.net/*\"); redirects=allow",
+            crate::csp::Disposition::Enforce,
+            &resp_url,
+        )
+        .unwrap();
+        let target = Url::parse("https://app.example.com/api/items").unwrap();
+        bench_ns("r2_conn_allowlist_origin_hit", 200_000, || {
+            black_box(allowlist.allows(&target, false));
+        });
+
+        let mut nvs_h = HeaderMap::new();
+        nvs_h.insert(header::HeaderName::from_static("no-vary-search"), HeaderValue::from_static("params"));
+        let a = Url::parse("https://app.example.com/page?utm_source=x&id=1").unwrap();
+        let b = Url::parse("https://app.example.com/page?utm_source=y&id=2").unwrap();
+        bench_ns("r2_nvs_from_headers_and_equiv", 100_000, || {
+            let nvs = crate::nvs::NoVarySearch::from_headers(&nvs_h);
+            black_box(nvs.equivalent(&a, &b));
+        });
+    }
+}

@@ -617,11 +617,17 @@ impl Shared {
         } else {
             Some(self.settings.lock().unwrap())
         };
-        let mut h = req.headers.clone();
+        let mut h = if req.headers.is_empty() {
+            HeaderMap::with_capacity(14)
+        } else {
+            let mut m = req.headers.clone();
+            m.reserve(14);
+            m
+        };
         // `Sec-Speculation-Tags` of a speculation-rules prefetch goes to same-site hops only (per
         // hop: a redirect to the initiator's site has it again, one to another site has not).
         if h.contains_key(SEC_SPECULATION_TAGS)
-            && req.referrer.as_ref().map(crate::cookies::partition_key) != Some(crate::cookies::partition_key(&req.url))
+            && !req.referrer.as_ref().is_some_and(|r| crate::cookies::partition_key_eq(r, &req.url))
         {
             h.remove(SEC_SPECULATION_TAGS);
         }
@@ -763,10 +769,11 @@ impl Shared {
             }
         }
         if let Some(r) = referrer {
-            // A serialized URL is ASCII: the value takes the string as it is.
-            if let Some(v) = crate::referrer::referrer_for(r, &req.url, req.referrer_policy)
-                .and_then(|v| HeaderValue::from_maybe_shared(Bytes::from(v)).ok())
-            {
+            // A serialized URL is ASCII: borrow when no stripping was needed, else take the owned buffer.
+            if let Some(v) = crate::referrer::referrer_for_cow(r, &req.url, req.referrer_policy).and_then(|v| match v {
+                Cow::Borrowed(s) => HeaderValue::from_str(s).ok(),
+                Cow::Owned(s) => HeaderValue::from_maybe_shared(Bytes::from(s)).ok(),
+            }) {
                 h.entry(header::REFERER).or_insert(v);
             }
         }
@@ -874,13 +881,20 @@ fn request_cookie_partition<'a>(request: &'a Request, url: &Url) -> Option<Cow<'
 fn cache_partition(request: &Request, url: &Url, initiator_site: Option<&str>) -> Option<String> {
     let top = request_cookie_partition(request, url)?;
     let is_nav = request.mode == RequestMode::Navigate;
-    let frame = match request.destination {
-        Destination::Document | Destination::Iframe if is_nav => crate::cookies::partition_key(url)?,
-        _ => initiator_site?.to_owned(),
+    let frame: Cow<'_, str> = match request.destination {
+        Destination::Document | Destination::Iframe if is_nav => Cow::Owned(crate::cookies::partition_key(url)?),
+        _ => Cow::Borrowed(initiator_site?),
     };
     let top_nav = request.destination == Destination::Document && is_nav;
-    let cross_ancestor = request.cross_site_ancestor || (!top_nav && top != frame);
-    Some(if cross_ancestor { format!("{top}\n{frame}\nx") } else { format!("{top}\n{frame}") })
+    let cross_ancestor = request.cross_site_ancestor || (!top_nav && top.as_ref() != frame.as_ref());
+    let mut out = String::with_capacity(top.len() + frame.len() + if cross_ancestor { 3 } else { 1 });
+    out.push_str(&top);
+    out.push('\n');
+    out.push_str(&frame);
+    if cross_ancestor {
+        out.push_str("\nx");
+    }
+    Some(out)
 }
 
 /// The jar a request reads its cookies from and stores them in: the ephemeral one of a credentialless
@@ -932,7 +946,7 @@ fn cookie_site_context(req: &Request, origin_url: Option<&Url>, site: FetchSite,
 fn cookie_partition_cross_site(request: &Request, url: &Url) -> bool {
     !is_top_level_cookie_request(request)
         && (request.cross_site_ancestor || request.top_level_site.as_deref().is_some_and(|top| {
-            crate::cookies::partition_key(url).as_deref() != Some(top)
+            !crate::cookies::partition_key_matches(url, top)
         }))
 }
 
@@ -1913,6 +1927,7 @@ fn http_client(
         .http1_max_headers(1024)
         .http2_initial_stream_window_size(2 * 1024 * 1024)
         .http2_initial_connection_window_size(8 * 1024 * 1024)
+        .http2_max_frame_size(128 * 1024)
         .build(connector.clone());
     (client, connector)
 }
@@ -2102,25 +2117,169 @@ pub fn resume_after_fork() -> std::io::Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Eq)]
 struct PoolKey {
     insecure: bool,
-    partition: Option<String>,
+    partition: String,
     cross_site_ancestor: bool,
     credentialed: bool,
 }
 
-impl PoolKey {
-    fn from_request(req: &Request, insecure: bool) -> Option<Self> {
-        let partition = req.pool_partition.clone().or_else(|| req.top_level_site.clone())?;
+#[derive(Copy, Clone, Debug)]
+struct PoolKeyRef<'a> {
+    insecure: bool,
+    partition: &'a str,
+    cross_site_ancestor: bool,
+    credentialed: bool,
+}
+
+trait PoolKeyLike {
+    fn parts(&self) -> (bool, &str, bool, bool);
+}
+
+impl PoolKeyLike for PoolKey {
+    #[inline]
+    fn parts(&self) -> (bool, &str, bool, bool) {
+        (self.insecure, &self.partition, self.cross_site_ancestor, self.credentialed)
+    }
+}
+
+impl PoolKeyLike for PoolKeyRef<'_> {
+    #[inline]
+    fn parts(&self) -> (bool, &str, bool, bool) {
+        (self.insecure, self.partition, self.cross_site_ancestor, self.credentialed)
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn PoolKeyLike + 'a> for PoolKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn PoolKeyLike + 'a) {
+        self
+    }
+}
+
+impl PartialEq for PoolKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl std::hash::Hash for PoolKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl PartialEq for dyn PoolKeyLike + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn PoolKeyLike + '_ {}
+
+impl std::hash::Hash for dyn PoolKeyLike + '_ {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl<'a> PoolKeyRef<'a> {
+    #[inline]
+    fn from_request(req: &'a Request, insecure: bool) -> Option<Self> {
+        let partition = req.pool_partition.as_deref().or(req.top_level_site.as_deref())?;
         let credentialed = !matches!(req.credentials, Credentials::Omit);
-        Some(PoolKey {
+        Some(PoolKeyRef {
             insecure,
-            partition: Some(partition),
+            partition,
             cross_site_ancestor: req.cross_site_ancestor,
             credentialed,
         })
     }
+
+    fn to_owned_key(self) -> PoolKey {
+        PoolKey {
+            insecure: self.insecure,
+            partition: self.partition.to_owned(),
+            cross_site_ancestor: self.cross_site_ancestor,
+            credentialed: self.credentialed,
+        }
+    }
+}
+
+/// Zero-allocation borrowed lookup key for per-origin semaphore and H2 origin tracking on `Io`.
+#[derive(Clone, Debug, Eq)]
+struct OriginKey {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+#[derive(Copy, Clone)]
+struct OriginKeyRef<'a>(&'a str, &'a str, u16);
+
+trait OriginKeyLike {
+    fn parts(&self) -> (&str, &str, u16);
+}
+
+impl OriginKeyLike for OriginKey {
+    #[inline]
+    fn parts(&self) -> (&str, &str, u16) {
+        (&self.scheme, &self.host, self.port)
+    }
+}
+
+impl OriginKeyLike for OriginKeyRef<'_> {
+    #[inline]
+    fn parts(&self) -> (&str, &str, u16) {
+        (self.0, self.1, self.2)
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn OriginKeyLike + 'a> for OriginKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn OriginKeyLike + 'a) {
+        self
+    }
+}
+
+impl PartialEq for OriginKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl std::hash::Hash for OriginKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl PartialEq for dyn OriginKeyLike + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn OriginKeyLike + '_ {}
+
+impl std::hash::Hash for dyn OriginKeyLike + '_ {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+#[inline]
+fn origin_key_ref(url: &Url) -> OriginKeyRef<'_> {
+    OriginKeyRef(url.scheme(), url.host_str().unwrap_or(""), url.port_or_known_default().unwrap_or(0))
 }
 
 struct Io {
@@ -2131,20 +2290,20 @@ struct Io {
     /// Built at the first request made while certificate errors are ignored.
     insecure: std::cell::OnceCell<(HttpClient, ProbeConnector<BaseConnector>)>,
     /// Partitioned connection pools keyed by Fetch network partition key + credentials mode.
-    partitions: std::cell::RefCell<HashMap<PoolKey, (PoolEntry, u64)>>,
+    partitions: std::cell::RefCell<rustc_hash::FxHashMap<PoolKey, (PoolEntry, u64)>>,
     partition_tick: std::cell::Cell<u64>,
     /// The HTTP/2 connections of `client` and of `insecure`.
     sessions: Arc<H2Sessions>,
     insecure_sessions: Arc<H2Sessions>,
-    preflight: Mutex<PreflightCache>,
-    per_origin: Mutex<HashMap<url::Origin, Arc<Semaphore>>>,
+    preflight: std::cell::RefCell<PreflightCache>,
+    per_origin: std::cell::RefCell<rustc_hash::FxHashMap<OriginKey, Arc<Semaphore>>>,
     /// Origins whose semaphore grew to `max_per_h2_origin`.
-    h2_origins: Mutex<HashSet<url::Origin>>,
+    h2_origins: std::cell::RefCell<rustc_hash::FxHashSet<OriginKey>>,
     /// This state itself, for work that outlives the request that started
     /// it (a `stale-while-revalidate` background revalidation).
     me: std::rc::Weak<Io>,
     /// Cache keys being revalidated in the background: one at a time each.
-    background_revalidations: Mutex<HashSet<String>>,
+    background_revalidations: std::cell::RefCell<rustc_hash::FxHashSet<String>>,
 }
 
 fn io_main(
@@ -2185,19 +2344,19 @@ fn io_main(
         );
         let io = std::rc::Rc::new_cyclic(|me| Io {
             me: me.clone(),
-            background_revalidations: Mutex::new(HashSet::new()),
+            background_revalidations: std::cell::RefCell::new(rustc_hash::FxHashSet::default()),
             shared,
             cookies,
             client,
             connector,
             insecure: std::cell::OnceCell::new(),
-            partitions: std::cell::RefCell::new(HashMap::new()),
+            partitions: std::cell::RefCell::new(rustc_hash::FxHashMap::default()),
             partition_tick: std::cell::Cell::new(0),
             sessions,
             insecure_sessions: Arc::new(H2Sessions::default()),
-            preflight: Mutex::new(PreflightCache::default()),
-            per_origin: Mutex::new(HashMap::new()),
-            h2_origins: Mutex::new(HashSet::new()),
+            preflight: std::cell::RefCell::new(PreflightCache::default()),
+            per_origin: std::cell::RefCell::new(rustc_hash::FxHashMap::default()),
+            h2_origins: std::cell::RefCell::new(rustc_hash::FxHashSet::default()),
         });
         let tasks: std::rc::Rc<std::cell::RefCell<HashMap<RequestId, Task>>> = Default::default();
         let priorities = ParserPriorities::default();
@@ -2481,15 +2640,43 @@ fn orb_sniff(seen: &crate::orb::MediaSeen, gate: &crate::orb::Gate, url: &str, f
 /// [`orb_begin`] and the stages after it for a response whose whole body is at hand: `Ok(true)`
 /// when the body is to be dropped (a blocked `fetch()`), `Err` when the response fails.
 fn orb_check_whole(seen: &crate::orb::MediaSeen, req: &Request, head: &ResponseHead, body: &[u8]) -> Result<bool, NetError> {
-    let gate = match orb_begin(seen, req, head)? {
-        OrbBegin::Pass => return Ok(false),
-        OrbBegin::Empty => return Ok(true),
-        OrbBegin::Sniff(gate) => gate,
+    use crate::orb::{self, Decision, Media};
+    if head.kind != ResponseKind::Opaque
+        || req.mode != RequestMode::NoCors
+        || !req.destination.is_orb_checked()
+        || !matches!(head.url.scheme(), "http" | "https")
+    {
+        return Ok(false);
+    }
+    let media = match req.destination {
+        Destination::Audio | Destination::Video => {
+            let ranged = req
+                .headers
+                .get(header::RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("bytes="))
+                .and_then(|v| v.split('-').next())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .is_some_and(|start| start > 0);
+            if ranged && seen.verified(head.url.as_str()) {
+                Media::Subsequent
+            } else {
+                Media::Initial
+            }
+        }
+        Destination::Fetch => Media::Fetch,
+        _ => Media::No,
     };
-    match orb_sniff(seen, &gate, head.url.as_str(), &body[..body.len().min(crate::orb::SNIFF_LEN)]) {
-        Ok(()) => Ok(false),
-        Err(e) if orb_neuters(req) && orb_is_block(&e) => Ok(true),
-        Err(e) => Err(e),
+    let (status, nosniff) = (head.status.as_u16(), is_nosniff(&head.headers));
+    let first = &body[..body.len().min(orb::SNIFF_LEN)];
+    match orb::check_whole(status, &head.mime, &head.headers, nosniff, media, first) {
+        Decision::Allow => Ok(false),
+        Decision::AllowMedia => {
+            seen.remember(head.url.as_str());
+            Ok(false)
+        }
+        Decision::Block if orb_neuters(req) => Ok(true),
+        Decision::Block => Err(NetError::Blocked(orb::BLOCKED.into())),
     }
 }
 
@@ -3016,22 +3203,28 @@ fn classify(e: &hyper_util::client::legacy::Error) -> SendError {
 
 impl Io {
     fn origin_semaphore(&self, url: &Url) -> Arc<Semaphore> {
-        // Keyed by the origin itself (`Hash + Eq`), not its serialization.
-        let mut m = self.per_origin.lock().unwrap();
-        m.entry(url.origin()).or_insert_with(|| Arc::new(Semaphore::new(self.shared.config.max_per_origin))).clone()
+        let kr = origin_key_ref(url);
+        let mut m = self.per_origin.borrow_mut();
+        if let Some(sem) = m.get(&kr as &dyn OriginKeyLike) {
+            return sem.clone();
+        }
+        let sem = Arc::new(Semaphore::new(self.shared.config.max_per_origin));
+        m.insert(OriginKey { scheme: kr.0.to_owned(), host: kr.1.to_owned(), port: kr.2 }, sem.clone());
+        sem
     }
 
     /// An origin that answered over HTTP/2 multiplexes one connection: the
     /// six-connection limit no longer applies to it.
     fn multiplexing(&self, url: &Url) {
-        let key = url.origin();
-        let mut h2_origins = self.h2_origins.lock().unwrap();
-        if !h2_origins.contains(&key) {
+        let kr = origin_key_ref(url);
+        let lookup: &dyn OriginKeyLike = &kr;
+        let mut h2_origins = self.h2_origins.borrow_mut();
+        if !h2_origins.contains(lookup) {
             let cfg = &self.shared.config;
-            if let Some(semaphore) = self.per_origin.lock().unwrap().get(&key) {
+            if let Some(semaphore) = self.per_origin.borrow().get(lookup) {
                 semaphore.add_permits(cfg.max_per_h2_origin.saturating_sub(cfg.max_per_origin));
             }
-            h2_origins.insert(key);
+            h2_origins.insert(OriginKey { scheme: kr.0.to_owned(), host: kr.1.to_owned(), port: kr.2 });
         }
     }
 
@@ -3090,7 +3283,7 @@ impl Io {
         spelled: &[(http::HeaderName, Bytes)],
         body: Option<Bytes>,
         mut on_early_hints: Option<&mut (dyn FnMut(HeaderMap) + '_)>,
-        pool_key: Option<&PoolKey>,
+        pool_key: Option<PoolKeyRef<'_>>,
         allow_421_retry: bool,
     ) -> Result<http::Response<hyper::body::Incoming>, SendError> {
         // On a tunnel the proxy sees this header at CONNECT, and it must not
@@ -3269,12 +3462,12 @@ impl Io {
         (client, sessions)
     }
 
-    fn pooled_for(&self, key: Option<&PoolKey>) -> (HttpClient, Arc<H2Sessions>) {
+    fn pooled_for(&self, key: Option<PoolKeyRef<'_>>) -> (HttpClient, Arc<H2Sessions>) {
         let (client, sessions, _) = self.pooled_entry_for(key);
         (client, sessions)
     }
 
-    fn pooled_entry_for(&self, key: Option<&PoolKey>) -> PoolEntry {
+    fn pooled_entry_for(&self, key: Option<PoolKeyRef<'_>>) -> PoolEntry {
         let Some(key) = key else {
             let (c, s, conn) = self.pooled_entry();
             return (c.clone(), s.clone(), conn.clone());
@@ -3282,7 +3475,7 @@ impl Io {
         let tick = self.partition_tick.get().wrapping_add(1);
         self.partition_tick.set(tick);
         let mut partitions = self.partitions.borrow_mut();
-        if let Some((existing, used)) = partitions.get_mut(key) {
+        if let Some((existing, used)) = partitions.get_mut(&key as &dyn PoolKeyLike) {
             *used = tick;
             return existing.clone();
         }
@@ -3301,7 +3494,7 @@ impl Io {
             self.shared.resolver.clone(),
         );
         let entry = (client, sessions, connector);
-        partitions.insert(key.clone(), (entry.clone(), tick));
+        partitions.insert(key.to_owned_key(), (entry.clone(), tick));
         entry
     }
 
@@ -3317,8 +3510,8 @@ impl Io {
             crate::secure_context::InsecureStep::Block => return,
         }
         let Ok(uri) = req.url.as_str().parse::<http::Uri>() else { return };
-        let pool_key = PoolKey::from_request(&req, self.shared.ignore_certificate_errors.load(Ordering::Relaxed));
-        let (_, _, connector) = self.pooled_entry_for(pool_key.as_ref());
+        let pool_key = PoolKeyRef::from_request(&req, self.shared.ignore_certificate_errors.load(Ordering::Relaxed));
+        let (_, _, connector) = self.pooled_entry_for(pool_key);
         connector.preconnect(uri).await;
     }
 
@@ -3606,7 +3799,7 @@ impl Io {
             // CORS preflight.
             if cors_cross && cors::needs_preflight(&req) {
                 let origin = req.origin.clone().unwrap_or_else(|| "null".into());
-                let covered = self.preflight.lock().unwrap().covers(&req, &origin);
+                let covered = self.preflight.borrow_mut().covers(&req, &origin);
                 if !covered {
                     let mut ph = cors::preflight_request_headers(&req, &origin);
                     // The preflight is a browser-made request of the same agent: it carries the agent's default
@@ -3626,14 +3819,14 @@ impl Io {
                         }
                     }
                     let _permit = self.origin_semaphore(&url).acquire_owned().await;
-                    let pool_key = PoolKey::from_request(&req, self.shared.ignore_certificate_errors.load(Ordering::Relaxed));
-                    let resp = self.send_with_hints(Method::OPTIONS, &url, ph, &[], None, None, pool_key.as_ref(), true).await?;
+                    let pool_key = PoolKeyRef::from_request(&req, self.shared.ignore_certificate_errors.load(Ordering::Relaxed));
+                    let resp = self.send_with_hints(Method::OPTIONS, &url, ph, &[], None, None, pool_key, true).await?;
                     let status = resp.status().as_u16();
                     let rh = resp.headers().clone();
                     // Only the head counts: a preflight body is not waited for (one that never
                     // ends must not stall the request). An unread HTTP/1 body costs its connection.
                     drop(resp);
-                    self.preflight.lock().unwrap().record(status, &rh, &req, &origin).map_err(NetError::Cors)?;
+                    self.preflight.borrow_mut().record(status, &rh, &req, &origin).map_err(NetError::Cors)?;
                 }
             }
 
@@ -3907,6 +4100,7 @@ impl Io {
                     body: Bytes::new(),
                     protocol: Version::HTTP_11,
                     encoded_len: 0,
+                    mime_info: None,
                 };
                 return self.serve_cached(id, &req, sink, &url, cached, hop, false, 0);
             }
@@ -3942,12 +4136,12 @@ impl Io {
                 let mut deliver_hints = |hdrs: HeaderMap| {
                     deliver(sink, ResponseEvent::EarlyHints { url: url.clone(), headers: hdrs });
                 };
-                let pool_key = PoolKey::from_request(&req, self.shared.ignore_certificate_errors.load(Ordering::Relaxed));
+                let pool_key = PoolKeyRef::from_request(&req, self.shared.ignore_certificate_errors.load(Ordering::Relaxed));
                 let allow_421 = !(req.body_from_stream && req.body.is_some());
                 let sent = if auth_interceptor.is_some() || basic_retry {
-                    self.send_with_hints(method.clone(), &url, headers.clone(), &req.header_case, body.clone(), Some(&mut deliver_hints), pool_key.as_ref(), allow_421).await
+                    self.send_with_hints(method.clone(), &url, headers.clone(), &req.header_case, body.clone(), Some(&mut deliver_hints), pool_key, allow_421).await
                 } else {
-                    self.send_with_hints(method.clone(), &url, std::mem::take(&mut headers), &req.header_case, body.take(), Some(&mut deliver_hints), pool_key.as_ref(), allow_421).await
+                    self.send_with_hints(method.clone(), &url, std::mem::take(&mut headers), &req.header_case, body.take(), Some(&mut deliver_hints), pool_key, allow_421).await
                 };
                 // `resp` is None for a 407 to CONNECT: no response to fall back on.
                 let (resp, proxy, scheme, realm) = match sent {
@@ -4006,7 +4200,7 @@ impl Io {
                     Err(e) => {
                         if cors_cross && cors::needs_preflight(&req) {
                             let origin = req.origin.as_deref().unwrap_or("null");
-                            self.preflight.lock().unwrap().clear(&req, origin);
+                            self.preflight.borrow_mut().clear(&req, origin);
                         }
                         // Network Error Logging: a failure to get a response (a report upload has no policy).
                         if let (Some((phase, kind)), true) = (nel_failure(&e), req.destination != Destination::Report) {
@@ -4114,8 +4308,14 @@ impl Io {
                 .extensions()
                 .get::<hyper::ext::ReasonPhrase>()
                 .map(|r| String::from_utf8_lossy(r.as_bytes()).into_owned());
-            let resp_headers = own_headers(std::mem::take(resp.headers_mut()));
             let protocol = resp.version();
+            // HTTP/2 HPACK headers are decoded into independent allocations (not slices of an
+            // HTTP/1 400 KB read buffer), so only HTTP/1 needs `own_headers` repacking.
+            let resp_headers = if protocol == Version::HTTP_2 {
+                std::mem::take(resp.headers_mut())
+            } else {
+                own_headers(std::mem::take(resp.headers_mut()))
+            };
             // A connection opened for this request reports its phases; the
             // request went out once it was ready.
             let conn_info = resp.extensions().get::<crate::timing::ConnInfo>();
@@ -4430,7 +4630,7 @@ impl Io {
                 let origin = req.origin.as_deref().unwrap_or("null");
                 if let Err(err) = cors::cors_check(&resp_headers, origin, req.credentials) {
                     if cors::needs_preflight(&req) {
-                        self.preflight.lock().unwrap().clear(&req, origin);
+                        self.preflight.borrow_mut().clear(&req, origin);
                     }
                     return Err(NetError::Cors(err));
                 }
@@ -4489,7 +4689,7 @@ impl Io {
                 // request is "cross-site" here when its top-level site is not the response's site; a same-site
                 // cross-origin initiator, or a cross-site frame inside the response site's own page, is first party.
                 let cross_site = req.destination != Destination::Document
-                    && req.top_level_site.as_deref().is_some_and(|top| crate::cookies::partition_key(&url).as_deref() != Some(top));
+                    && req.top_level_site.as_deref().is_some_and(|top| !crate::cookies::partition_key_matches(&url, top));
                 if clear.cookies {
                     let partition = request_cookie_partition(&req, &url).map(Cow::into_owned);
                     let only = cross_site.then_some(partition.as_deref().unwrap_or(""));
@@ -4760,6 +4960,7 @@ impl Io {
                             body: full_body,
                             protocol,
                             encoded_len: prefix.encoded_len + tail.len() as u64,
+                            mime_info: None,
                         };
                         crate::timing::note_timing_allow(&url, &combined.headers, timing_origin.as_deref());
                         let hop = Hop { cors_cross, same_origin: basic_tainting, redirected: redirects > 0 };
@@ -4965,7 +5166,7 @@ impl Io {
     ) {
         let Some(io) = self.me.upgrade() else { return };
         let key = url.as_str().split('#').next().unwrap_or_default().to_owned();
-        if !self.background_revalidations.lock().unwrap().insert(key.clone()) {
+        if !self.background_revalidations.borrow_mut().insert(key.clone()) {
             return;
         }
         let mut conditional = sent.clone();
@@ -5020,7 +5221,7 @@ impl Io {
                 );
             };
             revalidation.await;
-            io.background_revalidations.lock().unwrap().remove(&key);
+            io.background_revalidations.borrow_mut().remove(&key);
         });
     }
 
@@ -5057,8 +5258,34 @@ impl Io {
         // Resource Timing reports the size the body had on the wire when it was stored.
         let stored = cached.encoded_len;
         crate::timing::note(|t| t.stored_encoded_len = Some(stored));
-        let mut head = self.head(url, cached.status, cached.headers, kind, hop.redirected).over(cached.protocol);
-        head.from_cache = from_cache;
+        let head = match cached.mime_info {
+            Some(info) => ResponseHead {
+                url: url.clone(),
+                status: cached.status,
+                status_text: if cached.protocol == Version::HTTP_2 {
+                    String::new()
+                } else {
+                    cached.status.canonical_reason().unwrap_or("").to_owned()
+                },
+                headers: cached.headers,
+                mime: info.0.clone(),
+                charset: info.1.clone(),
+                multipart_boundary: info.2.clone(),
+                redirected: hop.redirected,
+                from_cache,
+                from_prefetch_cache: false,
+                kind,
+                remote_addr: None,
+                protocol: Version::HTTP_11,
+                timing: crate::timing::current(),
+            }
+            .over(cached.protocol),
+            None => {
+                let mut h = self.head(url, cached.status, cached.headers, kind, hop.redirected).over(cached.protocol);
+                h.from_cache = from_cache;
+                h
+            }
+        };
         // The stored response may come from a CORS or same-origin request: Opaque Response
         // Blocking judges it again for this no-cors one.
         let body = if orb_check_whole(&self.shared.orb_media, req, &head, &body)? { Bytes::new() } else { body };
