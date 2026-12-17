@@ -75,6 +75,10 @@ pub struct NodeTree {
     /// paint child offsets) are memoised against it. Starts at 1 so that a
     /// stamp of 0 is never current.
     geometry_generation: AtomicU64,
+    /// Bumped whenever geometry or non-geometric hit-testable paint state
+    /// (`REPAINT` / `REBUILD_STACKING_CONTEXT`) changes; unchanged on no-op and
+    /// text-only resolves so `element_from_point` caches stay warm.
+    hit_generation: AtomicU64,
     pub(crate) anchor_clip_steps: AtomicU64,
     /// pyro: a box of this tree has been hidden by `position-visibility` (or `anchors-valid`) or
     /// queried a visibility anchor: until then `Node::hidden_by_anchor` has no ancestor to look at.
@@ -133,6 +137,7 @@ impl NodeTree {
             scroll_state_queries: Default::default(),
             anchor_query_samples: Default::default(),
             geometry_generation: AtomicU64::new(1),
+            hit_generation: AtomicU64::new(1),
             anchor_clip_steps: AtomicU64::new(0),
             anchor_hiding: std::sync::atomic::AtomicBool::new(false),
             anchor_visibility: Default::default(),
@@ -179,6 +184,16 @@ impl NodeTree {
 
     pub(crate) fn bump_geometry_generation(&self) {
         self.geometry_generation.fetch_add(1, Ordering::Relaxed);
+        self.hit_generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// See the `hit_generation` field.
+    pub fn hit_generation(&self) -> u64 {
+        self.hit_generation.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn bump_hit_generation(&self) {
+        self.hit_generation.fetch_add(1, Ordering::Relaxed);
     }
 
     /// pyro: forgets the anchor visibility and scroll offsets memoised for this generation (a

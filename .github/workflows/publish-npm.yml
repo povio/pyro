@@ -717,8 +717,8 @@ jobs:
           bun run build
           # Everything, fork mode included.
           PYRO_BIN="$RUNNER_TEMP/extracted/pyro-rust-v$VERSION-macos-arm64-fork/pyro" bun test ./test
-          # The standard build has no fork mode.
-          PYRO_BIN="$RUNNER_TEMP/extracted/pyro-rust-v$VERSION-macos-arm64/pyro" bun test test/binary.test.ts test/screenshot.test.ts
+          # The standard build has no fork mode or bytecode cache (links system JSC).
+          PYRO_BYTECODE_CACHE=0 PYRO_BIN="$RUNNER_TEMP/extracted/pyro-rust-v$VERSION-macos-arm64/pyro" bun test test/binary.test.ts test/screenshot.test.ts
       - name: Publish the GitHub release
         env:
           TAG: ${{ github.ref_name }}

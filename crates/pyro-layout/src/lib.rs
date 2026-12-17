@@ -788,9 +788,29 @@ impl BlitzGeometry {
         }
     }
 
-    /// The pointer's and focus's elements, which the node list does not carry.
-    fn sync_interaction(&self, dom: &Dom, style: &StyleEngine, style_only: bool, just_resolved_full: bool) {
+    /// Reads the page's current interaction state from `dom`.
+    fn read_interaction_states(dom: &Dom, style: &StyleEngine) -> pyro_render::InteractionStates {
         let doc = style.document();
+        pyro_render::InteractionStates {
+            hovered: dom.hovered_render_key(doc),
+            focused: dom.focused(doc).ok().flatten().map(pyro_dom::snapshot::render_key),
+            active: dom.activated(doc).map(pyro_dom::snapshot::render_key),
+            focus_visible: dom.focus_visible(doc),
+            vertical_scroll_disabled: dom.vertical_scroll_disabled(doc),
+            navigation_urls: dom.navigation_urls().clone(),
+            marker_group: dom.marker_focus(doc).map(|(owner, ring)| (pyro_dom::snapshot::render_key(owner), ring)),
+            cv_selection: dom
+                .selection_nodes()
+                .map(|(first, last)| (pyro_dom::snapshot::render_key(first), pyro_dom::snapshot::render_key(last))),
+        }
+    }
+
+    /// Stages interaction state before `sync_document` when it has changed so
+    /// delta/fast/rebuild syncs apply it before `doc.resolve`.
+    fn stage_interaction(&self, dom: &Dom, style: &StyleEngine, style_only: bool) -> StagedInteraction {
+        let doc = style.document();
+        let track = style.track_style_changes();
+        let need_track = self.last_track_style_changes.get() != Some(track);
         let hovered = dom.hovered_render_key(doc);
         let focused = dom.focused(doc).ok().flatten().map(pyro_dom::snapshot::render_key);
         let active = dom.activated(doc).map(pyro_dom::snapshot::render_key);
@@ -803,8 +823,7 @@ impl BlitzGeometry {
             .selection_nodes()
             .map(|(first, last)| (pyro_dom::snapshot::render_key(first), pyro_dom::snapshot::render_key(last)));
         if !self.uses_scroll_markers.get() {
-            let mut prev_ref = self.last_interaction.borrow_mut();
-            if let Some(prev) = prev_ref.as_mut() {
+            if let Some(prev) = self.last_interaction.borrow().as_ref() {
                 if prev.hovered == hovered
                     && prev.focused == focused
                     && prev.active == active
@@ -813,17 +832,24 @@ impl BlitzGeometry {
                     && prev.navigation_urls == *nav_urls_ref
                     && prev.marker_group == marker_group
                     && prev.selection == selection
-                    && (!prev.style_only || style_only || just_resolved_full)
+                    && (!prev.style_only || style_only)
                 {
-                    if just_resolved_full {
-                        prev.style_only = false;
+                    if need_track {
+                        RENDERER.with(|r| {
+                            if let Ok(mut r) = r.try_borrow_mut() {
+                                if let Some(r) = r.as_mut() {
+                                    r.set_track_style_changes(self.page, track);
+                                    self.last_track_style_changes.set(Some(track));
+                                }
+                            }
+                        });
                     }
-                    return;
+                    return StagedInteraction::Unchanged;
                 }
             }
         }
         let navigation_urls = nav_urls_ref.clone();
-        *self.last_interaction.borrow_mut() = Some(InteractionState {
+        let states = pyro_render::InteractionStates {
             hovered,
             focused,
             active,
@@ -831,37 +857,143 @@ impl BlitzGeometry {
             vertical_scroll_disabled,
             navigation_urls: navigation_urls.clone(),
             marker_group,
-            selection,
-            style_only,
+            cv_selection: selection,
+        };
+        let staged = RENDERER.with(|r| {
+            let Ok(mut r) = r.try_borrow_mut() else { return false };
+            let Some(r) = r.as_mut() else { return false };
+            if need_track {
+                r.set_track_style_changes(self.page, track);
+                self.last_track_style_changes.set(Some(track));
+            }
+            r.stage_interaction_states(self.page, states);
+            true
         });
-        let track = style.track_style_changes();
-        RENDERER.with(|r| {
-            if let Ok(mut r) = r.try_borrow_mut() {
-                if let Some(r) = r.as_mut() {
-                    if self.last_track_style_changes.get() != Some(track) {
-                        r.set_track_style_changes(self.page, track);
-                        self.last_track_style_changes.set(Some(track));
-                    }
-                    r.set_focused_scroll_group(self.page, marker_group);
-                    // (A selection change is journaled for the engine only while an element follows it.)
-                    dom.set_selection_tracked(r.has_content_visibility_auto(self.page));
-                    r.set_content_visibility_selection(self.page, selection);
-                    r.set_interaction_states(self.page, hovered, focused, active, focus_visible, vertical_scroll_disabled, navigation_urls, style_only);
-                    self.had_incremental_sync.set(true);
-                    let uses_markers = r.uses_scroll_markers(self.page);
-                    self.uses_scroll_markers.set(uses_markers);
-                    if uses_markers {
-                        let target_states = r.scroll_target_states(self.page);
-                        dom.set_scroll_target_states(
-                            doc,
-                            target_states
-                                .into_iter()
-                                .filter_map(|(key, bits)| Some((pyro_dom::geometry::node_of(dom, key)?, bits))),
-                        );
+        if staged {
+            StagedInteraction::Staged(InteractionState {
+                hovered,
+                focused,
+                active,
+                focus_visible,
+                vertical_scroll_disabled,
+                navigation_urls,
+                marker_group,
+                selection,
+                style_only,
+            })
+        } else {
+            StagedInteraction::NoRenderer
+        }
+    }
+
+    /// Completes interaction state synchronization after `sync_document` when
+    /// it was not already fused before `doc.resolve`, and syncs scroll target
+    /// states back to `dom`.
+    fn finish_interaction(
+        &self,
+        dom: &Dom,
+        style: &StyleEngine,
+        style_only: bool,
+        just_resolved_full: bool,
+        staged: StagedInteraction,
+    ) {
+        let doc = style.document();
+        match staged {
+            StagedInteraction::Unchanged => {
+                if just_resolved_full {
+                    if let Some(prev) = self.last_interaction.borrow_mut().as_mut() {
+                        prev.style_only = false;
                     }
                 }
             }
-        });
+            StagedInteraction::Staged(mut next_cache) => {
+                RENDERER.with(|r| {
+                    if let Ok(mut r) = r.try_borrow_mut() {
+                        if let Some(r) = r.as_mut() {
+                            let has_cv_auto = r.has_content_visibility_auto(self.page);
+                            dom.set_selection_tracked(has_cv_auto);
+                            if let Some(states) = r.take_staged_interaction(self.page) {
+                                r.set_focused_scroll_group(self.page, states.marker_group);
+                                r.set_content_visibility_selection(self.page, states.cv_selection);
+                                r.set_interaction_states(
+                                    self.page,
+                                    states.hovered,
+                                    states.focused,
+                                    states.active,
+                                    states.focus_visible,
+                                    states.vertical_scroll_disabled,
+                                    states.navigation_urls,
+                                    style_only,
+                                );
+                                self.had_incremental_sync.set(true);
+                            }
+                            if just_resolved_full {
+                                next_cache.style_only = false;
+                            }
+                            *self.last_interaction.borrow_mut() = Some(next_cache);
+                            let uses_markers = r.uses_scroll_markers(self.page);
+                            self.uses_scroll_markers.set(uses_markers);
+                            if uses_markers {
+                                let target_states = r.scroll_target_states(self.page);
+                                dom.set_scroll_target_states(
+                                    doc,
+                                    target_states
+                                        .into_iter()
+                                        .filter_map(|(key, bits)| Some((pyro_dom::geometry::node_of(dom, key)?, bits))),
+                                );
+                            }
+                        }
+                    }
+                });
+            }
+            StagedInteraction::NoRenderer => {
+                RENDERER.with(|r| {
+                    if let Ok(mut r) = r.try_borrow_mut() {
+                        if let Some(r) = r.as_mut() {
+                            let has_cv_auto = r.has_content_visibility_auto(self.page);
+                            dom.set_selection_tracked(has_cv_auto);
+                            let states = Self::read_interaction_states(dom, style);
+                            if states.marker_group.is_some() || (states.cv_selection.is_some() && has_cv_auto) {
+                                r.set_focused_scroll_group(self.page, states.marker_group);
+                                r.set_content_visibility_selection(self.page, states.cv_selection);
+                                r.set_interaction_states(
+                                    self.page,
+                                    states.hovered,
+                                    states.focused,
+                                    states.active,
+                                    states.focus_visible,
+                                    states.vertical_scroll_disabled,
+                                    states.navigation_urls.clone(),
+                                    style_only,
+                                );
+                                *self.last_interaction.borrow_mut() = Some(InteractionState {
+                                    hovered: states.hovered,
+                                    focused: states.focused,
+                                    active: states.active,
+                                    focus_visible: states.focus_visible,
+                                    vertical_scroll_disabled: states.vertical_scroll_disabled,
+                                    navigation_urls: states.navigation_urls,
+                                    marker_group: states.marker_group,
+                                    selection: states.cv_selection,
+                                    style_only: if just_resolved_full { false } else { style_only },
+                                });
+                            }
+                            let uses_markers = r.uses_scroll_markers(self.page);
+                            self.uses_scroll_markers.set(uses_markers);
+                            if uses_markers {
+                                let target_states = r.scroll_target_states(self.page);
+                                dom.set_scroll_target_states(
+                                    doc,
+                                    target_states
+                                        .into_iter()
+                                        .filter_map(|(key, bits)| Some((pyro_dom::geometry::node_of(dom, key)?, bits))),
+                                );
+                            }
+                        }
+                    }
+                });
+            }
+        }
     }
 
     /// pyro: releases the image bodies of requests its document referenced at the last sync and no
@@ -1384,11 +1516,20 @@ impl BlitzGeometry {
             if pyro_render::profiling::on() {
                 LAYOUT_NS.fetch_add((t.fetch + t.layout).as_nanos() as u64, Ordering::Relaxed);
             }
-            return SyncOutcome::Full { interaction_synced, resolved_full: !style_only };
+            return SyncOutcome::Full { resolved_full: !style_only };
         }
         self.reset_mirror_tracking();
         SyncOutcome::Incremental { resolved_full: false }
     }
+}
+
+enum StagedInteraction {
+    /// Interaction state is unchanged since last sync.
+    Unchanged,
+    /// Interaction state was staged in the renderer before `sync_document`.
+    Staged(InteractionState),
+    /// Renderer was not yet initialized when staging was attempted.
+    NoRenderer,
 }
 
 enum SyncOutcome {
@@ -1396,8 +1537,8 @@ enum SyncOutcome {
     InertSkipped,
     /// Incremental sync completed (or no-op); `resolved_full` is true if full layout resolved.
     Incremental { resolved_full: bool },
-    /// Full snapshot sync completed; `interaction_synced` is true if `sync_interaction` can be skipped.
-    Full { interaction_synced: bool, resolved_full: bool },
+    /// Full snapshot sync completed.
+    Full { resolved_full: bool },
 }
 
 #[inline]
@@ -1587,6 +1728,12 @@ impl BlitzGeometry {
                 self.reset_mirror_tracking();
             }
         }
+        // Told before every sync, so the first restyle after the engine
+        // learns to track (and the first sync, which creates the document)
+        // records what it replaces. Interaction state is staged before
+        // `sync_document` when changed so delta/fast/rebuild syncs apply it
+        // before `doc.resolve`.
+        let staged = self.stage_interaction(dom, style, style_only);
         // The page's animated values now, sampled at this sync.
         let mut anim_sent = false;
         if let Some(frame) = style.take_animation_frame() {
@@ -1608,20 +1755,14 @@ impl BlitzGeometry {
         if let Some(t) = t {
             profile::add(1, t.elapsed());
         }
-        match outcome {
-            SyncOutcome::InertSkipped => {
-                self.sync_interaction(dom, style, style_only, false);
-            }
-            SyncOutcome::Incremental { resolved_full } => {
-                self.sync_interaction(dom, style, style_only, resolved_full);
-                self.retain_referenced_images();
-            }
-            SyncOutcome::Full { interaction_synced, resolved_full } => {
-                if !interaction_synced {
-                    self.sync_interaction(dom, style, style_only, resolved_full);
-                }
-                self.retain_referenced_images();
-            }
+        let (just_resolved_full, should_retain) = match outcome {
+            SyncOutcome::InertSkipped => (false, false),
+            SyncOutcome::Incremental { resolved_full } => (resolved_full, true),
+            SyncOutcome::Full { resolved_full } => (resolved_full, true),
+        };
+        self.finish_interaction(dom, style, style_only, just_resolved_full, staged);
+        if should_retain {
+            self.retain_referenced_images();
         }
     }
 
@@ -1719,6 +1860,18 @@ impl GeometrySource for BlitzGeometry {
     }
 
     fn layout_stale(&self) -> bool {
+        self.stale()
+            || self.scroll_layout_stale.get()
+            || (!IN_PDF_SYNC.with(|f| f.get())
+                && RENDERER.with(|r| {
+                    r.try_borrow()
+                        .ok()
+                        .and_then(|r| r.as_ref().map(|r| r.has_pending_screen_restore(self.page)))
+                        .unwrap_or(false)
+                }))
+    }
+
+    fn screen_layout_stale(&self) -> bool {
         self.stale() || self.scroll_layout_stale.get()
     }
 
@@ -2689,6 +2842,24 @@ impl GeometrySource for BlitzGeometry {
         })
     }
 
+    fn hit_generation(&self) -> u64 {
+        RENDERER.with(|r| {
+            r.try_borrow()
+                .ok()
+                .and_then(|r| Some(r.as_ref()?.hit_generation(self.page)))
+                .unwrap_or(0)
+        })
+    }
+
+    fn element_has_generated_before_after(&self, key: u64) -> bool {
+        RENDERER.with(|r| {
+            r.try_borrow()
+                .ok()
+                .and_then(|r| Some(r.as_ref()?.element_has_generated_before_after(self.page, key)))
+                .unwrap_or(true)
+        })
+    }
+
     fn has_sticky(&self) -> bool {
         RENDERER.with(|r| r.try_borrow().ok().and_then(|r| Some(r.as_ref()?.has_sticky(self.page))).unwrap_or(false))
     }
@@ -2929,6 +3100,21 @@ pub fn paint_page(
     })
 }
 
+thread_local! {
+    static IN_PDF_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Syncs `dom` to its Blitz mirror for `Page.printToPDF` without forcing a
+/// pending print-to-screen viewport restore when the DOM/style state is unchanged.
+pub fn sync_for_pdf(dom: &Dom, layout: &Layout) -> Option<()> {
+    IN_PDF_SYNC.with(|f| {
+        let prev = f.replace(true);
+        let res = layout.synced_geometry_source(dom).map(|_| ());
+        f.set(prev);
+        res
+    })
+}
+
 /// [`print_pdf`] up to the PDF writing ([`pyro_render::Renderer::write_pdf`],
 /// which another thread can do).
 pub fn paint_pdf(
@@ -2936,7 +3122,12 @@ pub fn paint_pdf(
     layout: &Layout,
     opts: &pyro_render::PdfOptions,
 ) -> Option<Result<pyro_render::PdfPaint, String>> {
-    let source = layout.synced_geometry_source(dom)?;
+    let source = IN_PDF_SYNC.with(|f| {
+        let prev = f.replace(true);
+        let res = layout.synced_geometry_source(dom);
+        f.set(prev);
+        res
+    })?;
     let page = source.as_any().downcast_ref::<BlitzGeometry>()?.page;
     let v = layout.viewport();
     RENDERER.with(|r| {
@@ -3779,6 +3970,146 @@ mod tests {
             matches!(second, Some(Ok(pyro_render::LiveCapturePaint::Tile(_)))),
             "adoptedStyleSheets page should use DirtyTile capture"
         );
+    }
+
+    #[test]
+    fn per_element_generated_pseudo_and_inline_display_match_style() {
+        let (dom, doc, layout) = page(
+            r#"<!doctype html><html><head><style>
+              .pseudo::before { content: "prefix"; }
+              .flex { display: flex; }
+            </style></head><body>
+              <button id=a class=pseudo>One</button>
+              <button id=b>Two</button>
+              <span id=sp>inline</span>
+              <div id=dv>block</div>
+              <div class=flex><span id=flex_item>blockified</span></div>
+            </body></html>"#,
+        );
+        let dom = dom.borrow();
+        let style = layout.style();
+        let a = find(&dom, doc, "#a");
+        let b = find(&dom, doc, "#b");
+        let sp = find(&dom, doc, "#sp");
+        let dv = find(&dom, doc, "#dv");
+        let flex_item = find(&dom, doc, "#flex_item");
+
+        assert!(style.may_have_generated_before_after(&dom));
+        assert!(style.element_has_generated_before_after(&dom, a));
+        assert!(!style.element_has_generated_before_after(&dom, b));
+        assert!(!style.element_has_generated_before_after(&dom, sp));
+
+        assert!(style.is_inline_display(&dom, sp));
+        assert!(!style.is_inline_display(&dom, dv));
+        assert!(!style.is_inline_display(&dom, flex_item));
+    }
+
+    #[test]
+    fn stacking_only_and_text_input_value_edits_keep_geometry_generation() {
+        let (dom, doc, layout) = page(
+            r#"<!doctype html><html><head><style>
+              #box { position: relative; width: 100px; height: 40px; z-index: 1; }
+              #txt { width: 160px; }
+              #ph { width: 160px; }
+              #btn { width: auto; }
+            </style></head><body>
+              <div id=box>box</div>
+              <input id=txt type=text value="alpha">
+              <input id=ph type=text placeholder="Hint">
+              <input id=btn type=button value="Go">
+            </body></html>"#,
+        );
+        let geo_gen = |dom: &Dom| layout.synced_geometry_source(dom).unwrap().geometry_generation();
+        let (bx, txt, ph, btn) = {
+            let d = dom.borrow();
+            (find(&d, doc, "#box"), find(&d, doc, "#txt"), find(&d, doc, "#ph"), find(&d, doc, "#btn"))
+        };
+        let _ = layout.client_rect(&dom.borrow(), bx);
+        let gen0 = geo_gen(&dom.borrow());
+        assert!(gen0 > 0);
+
+        // No-op query does not bump geometry generation.
+        let _ = layout.client_rect(&dom.borrow(), bx);
+        assert_eq!(geo_gen(&dom.borrow()), gen0);
+
+        // Stacking-context-only change (`z-index`, `opacity`) skips relayout.
+        dom.borrow_mut().set_attribute(bx, "style", "z-index: 5; opacity: 0.7;").unwrap();
+        let _ = layout.client_rect(&dom.borrow(), bx);
+        assert_eq!(geo_gen(&dom.borrow()), gen0, "stacking-only change should not bump geometry_generation");
+
+        // Non-empty -> non-empty text <input value="..."> edit avoids relayout.
+        dom.borrow_mut().set_attribute(txt, "value", "beta").unwrap();
+        let _ = layout.client_rect(&dom.borrow(), txt);
+        assert_eq!(geo_gen(&dom.borrow()), gen0, "text input value edit should not bump geometry_generation");
+
+        // Empty -> non-empty (:placeholder-shown transition) preserves full layout.
+        dom.borrow_mut().set_attribute(ph, "value", "filled").unwrap();
+        let _ = layout.client_rect(&dom.borrow(), ph);
+        assert!(geo_gen(&dom.borrow()) > gen0, ":placeholder-shown transition must run layout");
+
+        let gen1 = geo_gen(&dom.borrow());
+        // Button input value edit changes button label width -> runs layout.
+        dom.borrow_mut().set_attribute(btn, "value", "Submit Form").unwrap();
+        let _ = layout.client_rect(&dom.borrow(), btn);
+        assert!(geo_gen(&dom.borrow()) > gen1, "button input value edit must run layout");
+    }
+
+    #[test]
+    fn text_only_flush_handles_flex_grid_and_table_cell_definite_width() {
+        let (dom, doc, layout) = page(
+            r#"<!doctype html><html><head><style>
+              .flex { display: flex; width: 300px; }
+              .grid { display: grid; width: 300px; }
+              .cell { display: table-cell; width: 300px; }
+              .item { width: 200px; min-width: 0; font: 14px sans-serif; }
+            </style></head><body>
+              <div class=flex><div id=f class=item>A</div></div>
+              <div class=grid><div id=g class=item>B</div></div>
+              <div class=cell><div id=t class=item>C</div></div>
+            </body></html>"#,
+        );
+        let geo_gen = |dom: &Dom| layout.synced_geometry_source(dom).unwrap().geometry_generation();
+        let (f, g, t) = {
+            let d = dom.borrow();
+            (find(&d, doc, "#f"), find(&d, doc, "#g"), find(&d, doc, "#t"))
+        };
+        let _ = layout.client_rect(&dom.borrow(), f);
+        let gen0 = geo_gen(&dom.borrow());
+        assert!(gen0 > 0);
+
+        for (node, new_text) in [(f, "A1"), (g, "B2"), (t, "C3")] {
+            let text_node = dom.borrow().children(node).unwrap().next().unwrap();
+            dom.borrow_mut().set_text_content(text_node, new_text).unwrap();
+            let _ = layout.client_rect(&dom.borrow(), node);
+            assert_eq!(
+                geo_gen(&dom.borrow()),
+                gen0,
+                "single-line text edit inside definite-width container should take text-only fast path"
+            );
+        }
+    }
+
+    #[test]
+    fn fused_hover_sync_applies_hover_styles_in_single_resolve() {
+        let (dom, doc, layout) = page(
+            r#"<!doctype html><html><head><style>
+              #btn { width: 80px; height: 30px; background: red; }
+              #btn:hover { width: 120px; background: blue; }
+            </style></head><body><button id=btn>Hi</button></body></html>"#,
+        );
+        let geo_gen = |dom: &Dom| layout.synced_geometry_source(dom).unwrap().geometry_generation();
+        let btn = find(&dom.borrow(), doc, "#btn");
+        assert_eq!(layout.client_rect(&dom.borrow(), btn).unwrap().width, 80.0);
+        let gen0 = geo_gen(&dom.borrow());
+
+        dom.borrow_mut().set_hovered(doc, Some(btn));
+        assert_eq!(layout.client_rect(&dom.borrow(), btn).unwrap().width, 120.0);
+        assert_eq!(
+            geo_gen(&dom.borrow()) - gen0,
+            1,
+            "hover transition should resolve once via fused sync"
+        );
+        assert_eq!(layout.computed_style_value(&dom.borrow(), btn, "background-color"), "rgb(0, 0, 255)");
     }
 }
 

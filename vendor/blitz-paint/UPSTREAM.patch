@@ -4672,7 +4672,7 @@ diff --git a/packages/blitz-paint/src/lib.rs b/packages/blitz-paint/src/lib.rs
  /// The default color for text selection highlights
  const SELECTION_COLOR: Color = Color::from_rgb8(180, 213, 255);
  
-@@ -50,6 +73,315 @@
+@@ -50,6 +73,318 @@
      x_offset: u32,
      y_offset: u32,
  ) {
@@ -4748,6 +4748,7 @@ diff --git a/packages/blitz-paint/src/lib.rs b/packages/blitz-paint/src/lib.rs
 +    #[cfg(feature = "svg")]
 +    let _raster_scope = anyrender_svg::PageRasterScope::enter(&doc.raster_budget);
 +    doc.ensure_paint_tree();
++    doc.ensure_inline_svgs();
 +    let scale = doc.viewport().scale_f64();
 +    let (width, height) = doc.viewport().window_size;
 +    let widgets = HashMap::new();
@@ -4820,6 +4821,7 @@ diff --git a/packages/blitz-paint/src/lib.rs b/packages/blitz-paint/src/lib.rs
 +    #[cfg(feature = "svg")]
 +    let _raster_scope = anyrender_svg::PageRasterScope::enter(&doc.raster_budget);
 +    doc.ensure_paint_tree();
++    doc.ensure_inline_svgs();
 +    let (vp_w, vp_h) = doc.viewport().window_size;
 +    let inline_info = {
 +        let node = doc.get_node(id)?;
@@ -4984,11 +4986,12 @@ diff --git a/packages/blitz-paint/src/lib.rs b/packages/blitz-paint/src/lib.rs
 +    // Painting walks `paint_children` and the stacking contexts, which a
 +    // resolve only marks stale.
 +    doc.ensure_paint_tree();
++    doc.ensure_inline_svgs();
 +
      // Run `.paint()` on every custom widget in the document (and all subdocuments) ahead of time.
      // This helps us avoid borrow-checker issues as we recurse down the tree (`.paint()` require `&mut self`).
      //
-@@ -59,7 +391,7 @@
+@@ -59,7 +394,7 @@
      #[cfg(feature = "custom-widget")]
      build_custom_widget_scenes(&mut custom_widget_scenes, doc, scene, scale);
  
@@ -4997,7 +5000,7 @@ diff --git a/packages/blitz-paint/src/lib.rs b/packages/blitz-paint/src/lib.rs
          doc,
          scale,
          width,
-@@ -68,6 +400,11 @@
+@@ -68,6 +403,11 @@
          y_offset as f64,
          &custom_widget_scenes,
      );
@@ -5009,7 +5012,7 @@ diff --git a/packages/blitz-paint/src/lib.rs b/packages/blitz-paint/src/lib.rs
      generator.paint_scene(scene);
  
      // println!(
-@@ -78,6 +415,134 @@
+@@ -78,6 +418,135 @@
      // );
  }
  
@@ -5120,6 +5123,7 @@ diff --git a/packages/blitz-paint/src/lib.rs b/packages/blitz-paint/src/lib.rs
 +    // Painting walks `paint_children` and the stacking contexts, which a
 +    // resolve only marks stale.
 +    doc.ensure_paint_tree();
++    doc.ensure_inline_svgs();
 +    #[allow(unused_mut)]
 +    let mut custom_widget_scenes: CustomWidgetSceneMap = HashMap::new();
 +    #[cfg(feature = "custom-widget")]
@@ -5144,7 +5148,7 @@ diff --git a/packages/blitz-paint/src/lib.rs b/packages/blitz-paint/src/lib.rs
  #[cfg(feature = "custom-widget")]
  fn build_custom_widget_scenes(
      custom_widget_scenes: &mut CustomWidgetSceneMap,
-@@ -142,3 +607,9 @@
+@@ -142,3 +611,9 @@
  
      Some(widget_scene)
  }
@@ -7981,7 +7985,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              |scene| {
                  // If the element has a CSS `mask`, then push an isolation layer for the
                  // masked content. The mask is applied when the layer is popped below.
-@@ -608,861 +2359,10179 @@
+@@ -608,861 +2359,10176 @@
                  // Save it so that the mask can be drawn untransformed by scroll offsets.
                  let unscrolled_transform = cx.transform;
  
@@ -18797,12 +18801,9 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +            m.append_children(root_id, &[html]);
 +            obj
 +        };
-+        doc.get_node_mut(obj_id)
-+            .unwrap()
-+            .element_data_mut()
-+            .unwrap()
-+            .set_sub_document(Box::new(sub));
++        doc.set_sub_document(obj_id, Box::new(sub));
 +        doc.resolve(0.0);
++        doc.ensure_inline_svgs();
 +
 +        let widgets = CustomWidgetSceneMap::default();
 +        let painter = BlitzDomPainter::new(&doc, 1.0, 200, 200, 0.0, 0.0, &widgets);
@@ -35734,13 +35735,13 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +                            })
 +                        }
 +                        None => skew_angle
-+                            .map(|angle| Affine::skew(angle.to_radians().tan() as f64, 0.0)),
++                            .map(|angle| Affine::skew(-angle.to_radians().tan() as f64, 0.0)),
 +                    };
 +                    (transform * shift, glyph_xform)
 +                }
 +                None => (
 +                    transform,
-+                    skew_angle.map(|angle| Affine::skew(angle.to_radians().tan() as f64, 0.0)),
++                    skew_angle.map(|angle| Affine::skew(-angle.to_radians().tan() as f64, 0.0)),
 +                ),
 +            };
 +            let transform = if relative {
@@ -36831,7 +36832,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +    let synthesis = run.synthesis();
 +    let glyph_xform = synthesis
 +        .skew()
-+        .map(|angle| Affine::skew(angle.to_radians().tan() as f64, 0.0));
++        .map(|angle| Affine::skew(-angle.to_radians().tan() as f64, 0.0));
 +    let embolden = if FONT_EMBOLDEN_ENABLED {
 +        font_embolden(font_size as f64, color, transform)
 +    } else {
@@ -36940,7 +36941,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +    let synthesis = run.synthesis();
 +    let glyph_xform = synthesis
 +        .skew()
-+        .map(|angle| Affine::skew(angle.to_radians().tan() as f64, 0.0));
++        .map(|angle| Affine::skew(-angle.to_radians().tan() as f64, 0.0));
 +    let embolden = if FONT_EMBOLDEN_ENABLED {
 +        font_embolden(font_size as f64, color, transform)
 +    } else {

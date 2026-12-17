@@ -1073,11 +1073,12 @@ fn box_visible_with_cs(dom: &Dom, layout: &Layout, id: NodeId, cs: Option<pyro_d
         return false;
     }
     if cs.is_some_and(|c| c.display_contents) {
+        let mut self_visible = None;
         return dom.children(id).into_iter().flatten().any(|c| match dom.node(c).map(|n| &n.kind) {
             Ok(NodeKind::Element(_)) => box_visible(dom, layout, c),
             Ok(NodeKind::Text(t)) => {
                 !t.trim().is_empty()
-                    && layout.is_visible(dom, id)
+                    && *self_visible.get_or_insert_with(|| layout.is_visible(dom, id))
                     && layout.text_rect(dom, c).is_some_and(|r| r.width > 0.0 && r.height > 0.0)
             }
             _ => false,
@@ -1085,7 +1086,7 @@ fn box_visible_with_cs(dom: &Dom, layout: &Layout, id: NodeId, cs: Option<pyro_d
     }
     !cs.is_some_and(|c| c.visibility_hidden)
         && layout.is_visible(dom, id)
-        && layout.client_rect(dom, id).is_some_and(|r| r.width > 0.0 && r.height > 0.0)
+        && layout.client_rect_already_visible(dom, id).is_some_and(|r| r.width > 0.0 && r.height > 0.0)
 }
 
 /// Like [`box_visible`], reusing an already-computed `client_rect` to avoid a

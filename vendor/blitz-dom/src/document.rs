@@ -756,6 +756,9 @@ pub struct BaseDocument {
     pub(crate) viewport_svgs: RefCell<HashMap<NodeId, ((u32, u32, u64), Option<Arc<crate::node::SvgImageData>>)>>,
     /// pyro (SECURITY): the same for [`BaseDocument::inline_svg_unfiltered`].
     pub(crate) unfiltered_svgs: RefCell<HashMap<NodeId, ((u32, u32), Option<Arc<crate::node::SvgImageData>>)>>,
+    /// Inline `<svg>` nodes whose `usvg::Tree` has not yet been materialized or was
+    /// invalidated by a paint-only descendant mutation (`ensure_inline_svgs`).
+    pub dirty_inline_svgs: HashSet<NodeId>,
     pub(crate) has_svg_image_documents: bool,
     /// A resolve ran since the paint tree was last built: `ensure_paint_tree`
     /// rebuilds the nodes flagged `PAINT_TREE_DIRTY` before the next paint or
@@ -1255,6 +1258,7 @@ impl BaseDocument {
             #[cfg(feature = "svg")]
             viewport_svgs: RefCell::new(HashMap::new()),
             unfiltered_svgs: RefCell::new(HashMap::new()),
+            dirty_inline_svgs: HashSet::new(),
             has_svg_image_documents: false,
             paint_tree_dirty: true,
             hit_overflow_dirty: true,
@@ -5065,6 +5069,111 @@ impl BaseDocument {
         svg
     }
 
+    /// Materializes a single inline `<svg>` node into [`crate::node::ImageData::Svg`]
+    /// if it is currently pending or dirty.
+    #[cfg(feature = "svg")]
+    pub fn ensure_inline_svg(&mut self, node_id: NodeId) {
+        if self.dirty_inline_svgs.remove(&node_id) {
+            self.materialize_inline_svg(node_id);
+        }
+    }
+
+    /// Materializes all pending or dirty inline `<svg>` nodes into
+    /// [`crate::node::ImageData::Svg`], and recurses into sub-documents.
+    pub fn ensure_inline_svgs(&mut self) {
+        #[cfg(feature = "svg")]
+        if !self.dirty_inline_svgs.is_empty() {
+            let mut dirty: Vec<NodeId> = std::mem::take(&mut self.dirty_inline_svgs)
+                .into_iter()
+                .collect();
+            dirty.sort_unstable_by_key(|id| id.as_u64());
+            for node_id in dirty {
+                self.materialize_inline_svg(node_id);
+            }
+        }
+        #[cfg(feature = "svg")]
+        for entry in self.svg_image_documents.values_mut() {
+            entry.document.inner_mut().ensure_inline_svgs();
+        }
+        for &node_id in &self.sub_document_nodes {
+            if let Some(mut sub_doc) = self
+                .nodes
+                .get_mut(node_id)
+                .and_then(|node| node.subdoc_mut())
+                .map(|doc| doc.inner_mut())
+            {
+                sub_doc.ensure_inline_svgs();
+            }
+        }
+    }
+
+    /// Materializes a single inline `<svg>` element if needed and returns its `usvg::Tree`.
+    #[cfg(feature = "svg")]
+    pub fn svg_data(&mut self, node_id: NodeId) -> Option<&usvg::Tree> {
+        self.ensure_inline_svg(node_id);
+        self.get_node(node_id)?.element_data()?.svg_data()
+    }
+
+    #[cfg(feature = "svg")]
+    fn materialize_inline_svg(&mut self, node_id: NodeId) {
+        let Some(node) = self.nodes.get(node_id) else {
+            return;
+        };
+        if !node.flags.is_in_document() {
+            return;
+        }
+        let Some(el) = node.element_data() else {
+            return;
+        };
+        if el.name.local != markup5ever::local_name!("svg") {
+            return;
+        }
+        // pyro: noting whether the source depends on the root's laid-out size
+        // (`SvgImageData::viewport_dependent`)
+        let (source, viewport_dependent) =
+            node.svg_source_for_viewport(None, Some(&self.stylist));
+        self.viewport_svgs.borrow_mut().remove(&node_id);
+        self.unfiltered_svgs.borrow_mut().remove(&node_id);
+        let outer_html = self.with_svg_sprites(source);
+        // pyro: with the resources it references in the page's other `<svg>`s.
+        let outer_html =
+            self.with_root_svg_view(node_id, self.with_cross_svg_references(outer_html));
+        match crate::util::parse_svg_resources(
+            outer_html.as_bytes(),
+            Some(&self.svg_images),
+            &self.raster_budget,
+        ) {
+            Ok(mut svg) => {
+                // pyro: without a `viewBox` its content is laid out in its CSS box
+                // (`SvgImageData::sized`, at paint).
+                if svg.intrinsic_dimensions.view_box.is_none() {
+                    svg.inline_source =
+                        crate::util::SvgSource::copy(&outer_html, &self.raster_budget);
+                }
+                svg.viewport_dependent = viewport_dependent;
+                if let Some(el) = self
+                    .get_node_mut(node_id)
+                    .and_then(|n| n.element_data_mut())
+                {
+                    el.special_data = crate::node::SpecialElementData::Image(Box::new(
+                        crate::node::ImageData::Svg(svg),
+                    ));
+                }
+            }
+            Err(err) => {
+                #[cfg(feature = "tracing")]
+                tracing::warn!(
+                    node_id = ?node_id,
+                    html = outer_html,
+                    error = ?err,
+                    "SVG parse failed",
+                );
+                #[cfg(not(feature = "tracing"))]
+                let _ = err;
+            }
+        }
+    }
+
     /// pyro (SECURITY): the `<foreignObject>`s of the inline `<svg>` `svg` (box construction's list).
     pub fn svg_foreign_object_nodes(&self, svg: NodeId) -> &[NodeId] {
         self.svg_foreign_objects.get(&svg).map_or(&[], |objects| &objects[..])
@@ -7463,6 +7572,7 @@ impl BaseDocument {
             }
             doc.resolve(0.0);
             doc.ensure_paint_tree();
+            doc.ensure_inline_svgs();
             let mut bytes = std::mem::size_of::<Self>() + std::mem::size_of::<NodeTree>() + doc.nodes.slot_bytes();
             for (_, node) in doc.nodes.iter() {
                 bytes = bytes.saturating_add(node.children.capacity() * std::mem::size_of::<NodeId>());

@@ -1167,6 +1167,12 @@ pub trait GeometrySource {
     fn layout_stale(&self) -> bool {
         self.stale()
     }
+    /// pyro: whether the document's screen layout itself is out of date with its own state
+    /// (arrived sub-resources or scroll offsets), excluding lazy post-PDF viewport restores that
+    /// do not alter screen geometry.
+    fn screen_layout_stale(&self) -> bool {
+        self.layout_stale()
+    }
     /// Monotonic counter bumped only when laid-out box geometry changed (0 if unsupported).
     fn geometry_generation(&self) -> u64 {
         0
@@ -1488,6 +1494,16 @@ pub trait GeometrySource {
     /// answers `None` for `::before` / `::after` of every element as of the
     /// last sync (no element is styled with a generated one).
     fn may_have_generated_before_after(&self) -> bool {
+        true
+    }
+    /// Generation bumped on geometry changes and non-geometric paint/hit-test
+    /// changes (`pointer-events`, `visibility`), but not on no-op or text-only syncs.
+    fn hit_generation(&self) -> u64 {
+        self.geometry_generation()
+    }
+    /// Whether the element keyed `key` currently has generated `::before` or
+    /// `::after` pseudo-element styles.
+    fn element_has_generated_before_after(&self, _key: u64) -> bool {
         true
     }
     /// The element a hit at document point (`x`, `y`) lands on through the pseudo-elements of a

@@ -2059,15 +2059,18 @@ impl Waiters {
     pub(super) fn only_timers_left(&self, browser: &Browser) -> bool {
         !self.list.is_empty()
             && self.list.iter().all(|w| {
-                matches!(w.phase, Phase::Settle { .. } | Phase::Await(_))
-                    && browser.page_work(w.job.pid).is_some_and(|work| {
-                        work.tasks == 0
-                            && work.requests == 0
-                            && work.event_streams == 0
-                            && work.observers == 0
-                            && work.scrolls == 0
-                            && work.navigations == 0
-                    })
+                let work = match &w.phase {
+                    Phase::Settle { after, .. } => browser.page_work_since(w.job.pid, *after),
+                    Phase::Await(_) => browser.page_work(w.job.pid),
+                    _ => return false,
+                };
+                work.is_some_and(|work| {
+                    work.tasks == 0
+                        && work.requests == 0
+                        && work.observers == 0
+                        && work.scrolls == 0
+                        && work.navigations == 0
+                })
             })
     }
 
@@ -4360,11 +4363,11 @@ impl Names<'_> {
                 }
             }
             Ok(NodeKind::Element(_)) => {
-                let is_block = style
-                    .computed(dom, c)
-                    .is_some_and(|s| s.box_kind != pyro_dom::style::BoxKind::Inline || s.atomic_inline);
+                if !opts.allow_hidden && aria_true(dom, c, "aria-hidden") {
+                    return;
+                }
                 let token = self.alternative(c, opts);
-                if is_block || local(dom, c) == Some("br") {
+                if !style.is_inline_display(dom, c) || local(dom, c) == Some("br") {
                     out.push(' ');
                     out.push_str(&token);
                     out.push(' ');
@@ -5530,10 +5533,10 @@ fn aria_tree_hidden_memo(
     hidden
 }
 
-/// Zero-allocation leaf text check for simple name-from-content elements (e.g.
-/// `<button>btn 1999</button>`, `<a>Home</a>`, `<td>42</td>`, `<h1>Title</h1>`).
+/// Zero-allocation leaf and shallow-subtree text check for simple name-from-content
+/// elements (e.g. `<button>btn 1999</button>`, `<button><svg aria-hidden="true">...</svg><span>Save</span></button>`).
 /// Returns `Some(matched)` when the element's accessible name is provably its
-/// single text child, or `None` to fall back to full `Names::name_for`.
+/// text content, or `None` to fall back to full `Names::name_for`.
 #[inline]
 fn try_match_leaf_accessible_name(
     dom: &Dom,
@@ -5576,11 +5579,20 @@ fn try_match_leaf_accessible_name(
             return None;
         }
     }
-    if e.attr("aria-labelledby").is_some()
-        || e.attr("aria-label").is_some()
-        || (has_shadows && dom.shadow_root(el).ok().flatten().is_some())
-        || *pseudo_content.get_or_init(|| style.may_have_generated_before_after(dom))
-    {
+    let has_aria_attrs = (!e.attrs.is_empty()
+        && (e.attr("aria-labelledby").is_some()
+            || e.attr("aria-label").is_some()
+            || e.attr("aria-owns").is_some()))
+        || (dom.has_internals()
+            && (dom.default_aria(el, "aria-labelledby").is_some()
+                || dom.default_aria(el, "aria-label").is_some()))
+        || (dom.has_aria_explicit_refs()
+            && dom.aria_explicit_refs(el, "internals:aria-labelledby").is_some());
+    if has_aria_attrs || (has_shadows && dom.shadow_root(el).ok().flatten().is_some()) {
+        return None;
+    }
+    let any_pseudo = *pseudo_content.get_or_init(|| style.may_have_generated_before_after(dom));
+    if any_pseudo && style.element_has_generated_before_after(dom, el) {
         return None;
     }
     let mut children = dom.children(el).into_iter().flatten();
@@ -5589,9 +5601,118 @@ fn try_match_leaf_accessible_name(
             if !t.trim().is_empty() {
                 return Some(want.matches_str(t));
             }
+            return None;
         }
     }
-    None
+    if !want.can_stream_ascii() {
+        return None;
+    }
+    #[derive(Clone, Copy)]
+    enum Step {
+        Node(NodeId),
+        Space,
+    }
+    let mut stack = [Step::Space; 32];
+    let mut top = 0usize;
+    let push_children = |parent: NodeId, stack: &mut [Step; 32], top: &mut usize| -> bool {
+        let base = *top;
+        for c in dom.children(parent).into_iter().flatten() {
+            if *top >= stack.len() {
+                return false;
+            }
+            stack[*top] = Step::Node(c);
+            *top += 1;
+        }
+        stack[base..*top].reverse();
+        true
+    };
+    if !push_children(el, &mut stack, &mut top) {
+        return None;
+    }
+    let mut st = StreamTextState::new(want);
+    let mut visited = 0usize;
+    while top > 0 {
+        top -= 1;
+        match stack[top] {
+            Step::Space => {
+                if st.feed(" ") {
+                    return Some(true);
+                }
+                if st.failed {
+                    return Some(false);
+                }
+            }
+            Step::Node(c) => match dom.node(c).map(|n| &n.kind) {
+                Ok(NodeKind::Text(t)) => {
+                    visited += 1;
+                    if visited > 16 {
+                        return None;
+                    }
+                    if st.feed(t) {
+                        return Some(true);
+                    }
+                    if st.failed {
+                        return Some(false);
+                    }
+                }
+                Ok(NodeKind::Element(ce)) => {
+                    if aria_true(dom, c, "aria-hidden") {
+                        continue;
+                    }
+                    if !ce.is_html() {
+                        return None;
+                    }
+                    let ctag = &*ce.name.local;
+                    if matches!(ctag, "style" | "script" | "noscript" | "template") {
+                        continue;
+                    }
+                    visited += 1;
+                    if visited > 16 {
+                        return None;
+                    }
+                    if matches!(
+                        ctag,
+                        "input" | "textarea" | "select" | "output" | "fieldset" | "table"
+                            | "figure" | "img" | "area" | "svg" | "br" | "optgroup" | "option" | "slot"
+                    ) {
+                        return None;
+                    }
+                    if has_aria_labelledby(dom, c)
+                        || aria_attr(dom, c, "aria-label").is_some()
+                        || ce.attr("title").is_some()
+                        || ce.attr("aria-owns").is_some()
+                        || (has_shadows && (dom.shadow_root(c).ok().flatten().is_some() || non_slotted(dom, c)))
+                        || (any_pseudo && style.element_has_generated_before_after(dom, c))
+                        || style.has_display_none(dom, c)
+                        || style.has_visibility_hidden_inherited(dom, c)
+                    {
+                        return None;
+                    }
+                    if !style.is_inline_display(dom, c) {
+                        if st.feed(" ") {
+                            return Some(true);
+                        }
+                        if st.failed {
+                            return Some(false);
+                        }
+                        if top >= stack.len() {
+                            return None;
+                        }
+                        stack[top] = Step::Space;
+                        top += 1;
+                    }
+                    if !push_children(c, &mut stack, &mut top) {
+                        return None;
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    if !st.started {
+        return None;
+    }
+    Some(st.finish())
 }
 
 #[inline]
@@ -6435,22 +6556,24 @@ impl Locator {
                 // Check leaf accessible name BEFORE expensive hidden/visibility checks:
                 // rejects 99.9% of non-matching elements (e.g. 2,000-row tables) in ~5 ns each.
                 let mut name_checked = false;
-                if let Some(ref want) = prepared_name {
-                    if let Some(matched) = try_match_leaf_accessible_name(
-                        &dom,
-                        doc,
-                        style,
-                        &pseudo_content,
-                        has_shadows,
-                        &has_labels,
-                        el,
-                        &role,
-                        want,
-                    ) {
-                        if !matched {
-                            continue;
+                if !self.include_hidden {
+                    if let Some(ref want) = prepared_name {
+                        if let Some(matched) = try_match_leaf_accessible_name(
+                            &dom,
+                            doc,
+                            style,
+                            &pseudo_content,
+                            has_shadows,
+                            &has_labels,
+                            el,
+                            &role,
+                            want,
+                        ) {
+                            if !matched {
+                                continue;
+                            }
+                            name_checked = true;
                         }
-                        name_checked = true;
                     }
                 }
                 if !self.include_hidden {
@@ -6595,16 +6718,16 @@ impl<'a> PreparedFilter<'a> {
     }
 
     fn keeps(&self, page: &PageDom, selectors: &RefCell<SelectorCache>, n: NodeId) -> CdpResult<bool> {
-        if let Some(want) = self.filter.visible {
-            if is_visible(page, n) != want {
-                return Ok(false);
-            }
-        }
         if self.has_text.is_some() || self.has_not_text.is_some() {
             let dom = page.dom.borrow();
             if self.has_text.as_ref().is_some_and(|p| !p.matches_text_content(&dom, n))
                 || self.has_not_text.as_ref().is_some_and(|p| p.matches_text_content(&dom, n))
             {
+                return Ok(false);
+            }
+        }
+        if let Some(want) = self.filter.visible {
+            if is_visible(page, n) != want {
                 return Ok(false);
             }
         }
@@ -10525,5 +10648,75 @@ mod tests {
         assert_eq!(expired[0].1, 2);
         assert!(!running.was_answered("s1", 1));
         assert!(running.was_answered("s1", 2));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn leaf_and_shallow_subtree_accessible_name_fast_path() {
+        struct NoFetch;
+        impl pyro_render::Fetcher for NoFetch {
+            fn fetch(&self, url: String, done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>) {
+                done(Err(format!("{url}: offline")));
+            }
+        }
+        pyro_layout::install(std::sync::Arc::new(NoFetch));
+        let html = r#"<!doctype html><html><head><style>
+            .with-before::before { content: "Pre "; }
+        </style></head><body>
+            <button id=icon_btn><svg aria-hidden="true" width="16" height="16"><path d="M0 0h16v16z"/></svg><span>Save</span></button>
+            <button id=block_btn><div>Hello</div><span>World</span></button>
+            <button id=pseudo_btn class="with-before"><span>Go</span></button>
+            <button id=aria_child_btn><span aria-label="Custom">Text</span></button>
+        </body></html>"#;
+        let dom_ref = Rc::new(RefCell::new(Dom::new()));
+        let doc = pyro_dom::parse::parse_document(&dom_ref, "http://test/", html);
+        dom_ref.borrow_mut().set_document_active(doc, true).unwrap();
+        let mut layout = Layout::new(doc);
+        layout.style_mut().discover_style_elements(&dom_ref.borrow());
+        let dom = dom_ref.borrow();
+        let style = layout.style();
+        let _ = style.may_have_generated_before_after(&dom);
+        let pseudo_content = PseudoContent::new();
+        let has_labels = std::cell::OnceCell::new();
+
+        let by_id = |id: &str| {
+            dom.query_selector(doc, &pyro_dom::select::parse_selectors(&format!("#{id}")).unwrap())
+                .unwrap()
+                .unwrap()
+        };
+        let icon_btn = by_id("icon_btn");
+        let block_btn = by_id("block_btn");
+        let pseudo_btn = by_id("pseudo_btn");
+        let aria_child_btn = by_id("aria_child_btn");
+
+        let pat_save = Pattern { text: "Save".into(), compiled: None };
+        let prep_save = PreparedPattern::new(&pat_save, true);
+        let pat_other = Pattern { text: "Cancel".into(), compiled: None };
+        let prep_other = PreparedPattern::new(&pat_other, true);
+        let pat_hello_world = Pattern { text: "Hello World".into(), compiled: None };
+        let prep_hw = PreparedPattern::new(&pat_hello_world, true);
+
+        assert_eq!(
+            try_match_leaf_accessible_name(&dom, doc, style, &pseudo_content, false, &has_labels, icon_btn, "button", &prep_save),
+            Some(true)
+        );
+        assert_eq!(
+            try_match_leaf_accessible_name(&dom, doc, style, &pseudo_content, false, &has_labels, icon_btn, "button", &prep_other),
+            Some(false)
+        );
+        assert_eq!(
+            try_match_leaf_accessible_name(&dom, doc, style, &pseudo_content, false, &has_labels, block_btn, "button", &prep_hw),
+            Some(true)
+        );
+        // Document has ::before, so pseudo_btn falls back to None, while icon_btn succeeded!
+        assert_eq!(
+            try_match_leaf_accessible_name(&dom, doc, style, &pseudo_content, false, &has_labels, pseudo_btn, "button", &prep_save),
+            None
+        );
+        // Descendant aria-label falls back to None.
+        assert_eq!(
+            try_match_leaf_accessible_name(&dom, doc, style, &pseudo_content, false, &has_labels, aria_child_btn, "button", &prep_save),
+            None
+        );
     }
 }

@@ -568,7 +568,7 @@ impl DocumentMutator<'_> {
         if node_is_in_document {
             self.doc.snapshot_node(node_id, &name.local);
 
-            self.restyle_for_attribute_change(node_id, &name.local);
+            self.restyle_for_attribute_change_with_value(node_id, &name.local, Some(value));
             self.restyle_siblings_for_attribute_change(node_id, &name, Some(value));
             let is_ol_or_li_attr = match &*name.local {
                 "start" | "reversed" => self.doc.nodes[node_id]
@@ -918,7 +918,7 @@ impl DocumentMutator<'_> {
         if node_is_in_document {
             self.doc.snapshot_node(node_id, &name.local);
 
-            self.restyle_for_attribute_change(node_id, &name.local);
+            self.restyle_for_attribute_change_with_value(node_id, &name.local, None);
             self.restyle_siblings_for_attribute_change(node_id, &name, None);
             let is_ol_or_li_attr = match &*name.local {
                 "start" | "reversed" => self.doc.nodes[node_id]
@@ -1234,11 +1234,17 @@ impl DocumentMutator<'_> {
     fn batch_detach_from_parent(&mut self, parent_id: NodeId, removing: &[NodeId], drop_nodes: bool) {
         let mut set = style::FxHashSet::default();
         set.reserve(removing.len());
+        let mut detached = Vec::with_capacity(removing.len());
         let mut any_element = false;
         let mut min_idx = usize::MAX;
-        let mut detached_count = 0usize;
+        // Pass 1: run relative-selector invalidation while `parent.children` and
+        // all `removing` nodes are still alive in the tree (`Node::forward` /
+        // `Node::backward` read sibling `NodeId`s out of `parent.children`).
         for &node_id in removing {
-            if self.doc.nodes.get(node_id).and_then(|n| n.parent) != Some(parent_id) {
+            if self.doc.nodes.get(node_id).is_none() {
+                continue;
+            }
+            if self.doc.nodes[node_id].parent != Some(parent_id) {
                 if drop_nodes {
                     self.remove_and_drop_node(node_id);
                 } else {
@@ -1249,21 +1255,14 @@ impl DocumentMutator<'_> {
             if !set.insert(node_id) {
                 continue;
             }
+            detached.push(node_id);
             any_element |= self.doc.nodes[node_id].is_element();
             if let Some(hint) = self.doc.nodes[node_id].child_index() {
                 min_idx = min_idx.min(hint);
             }
             self.doc.invalidate_relative_selectors_for_removal(node_id);
-            self.process_removed_subtree(node_id);
-            self.doc.unlist_hoisted_leaving(node_id);
-            if drop_nodes {
-                let _ = self.doc.drop_node_ignoring_parent(node_id);
-            } else {
-                self.doc.nodes[node_id].parent = None;
-            }
-            detached_count += 1;
         }
-        if detached_count == 0 {
+        if detached.is_empty() {
             return;
         }
         let parent_is_in_doc = self.doc.nodes[parent_id].flags.is_in_document();
@@ -1294,21 +1293,32 @@ impl DocumentMutator<'_> {
                 .child_index_hint
                 .store(idx as u32, std::sync::atomic::Ordering::Relaxed);
         }
+        // Pass 2: tear down and optionally drop the detached nodes now that
+        // `parent.children` no longer references them.
+        for &node_id in &detached {
+            self.process_removed_subtree(node_id);
+            self.doc.unlist_hoisted_leaving(node_id);
+            if drop_nodes {
+                let _ = self.doc.drop_node_ignoring_parent(node_id);
+            } else {
+                self.doc.nodes[node_id].parent = None;
+            }
+        }
         if parent_is_in_doc {
             self.restyle_for_child_list_change(parent_id, first_removed_idx..first_removed_idx, any_element);
             if self.doc.nodes[parent_id].data.is_element_with_tag_name(&local_name!("slot")) {
                 self.doc.invalidate_slot_dependents(parent_id);
             }
-            for &node_id in removing {
-                if set.contains(&node_id) {
-                    devtools!(
-                        self,
-                        MutationRecord::NodeRemoved(NodeRemoved { parent_id, node_id })
-                    );
-                }
+            for &node_id in &detached {
+                let _ = node_id;
+                devtools!(
+                    self,
+                    MutationRecord::NodeRemoved(NodeRemoved { parent_id, node_id })
+                );
             }
         }
         self.maybe_record_node(parent_id);
+        self.doc.bump_text_content_version();
     }
 
     /// Like [`Self::remove_and_drop_node`], but calls `on_drop` with the id of
@@ -1526,6 +1536,10 @@ impl DocumentMutator<'_> {
     }
 
     fn restyle_for_attribute_change(&mut self, node_id: NodeId, attr: &LocalName) {
+        self.restyle_for_attribute_change_with_value(node_id, attr, None);
+    }
+
+    fn restyle_for_attribute_change_with_value(&mut self, node_id: NodeId, attr: &LocalName, new_value: Option<&str>) {
         // pyro: `exportparts` changes which `::part()` rules match descendants in nested shadow trees.
         if &**attr == "exportparts" {
             let node = &mut self.doc.nodes[node_id];
@@ -1552,13 +1566,29 @@ impl DocumentMutator<'_> {
         // Attributes that box construction or layout read directly. Any other attribute only
         // reaches layout through the cascade, so its damage comes from the computed-style diff.
         // Inline SVG is rendered from its serialized source, so every SVG attribute counts.
-        let is_svg = node
-            .element_data()
-            .is_some_and(|element| element.name.ns == markup5ever::ns!(svg));
+        // Inline SVG is rendered from its serialized source, so SVG attributes must
+        // damage the SVG, but only layout-affecting `<svg>` / `<foreignObject>` attrs
+        // need `ALL_DAMAGE`; descendant geometry/presentation attrs (`d`, `fill`, etc.)
+        // only invalidate the cached `usvg::Tree` (`REPAINT`).
+        let (is_svg_layout_attr, is_svg_paint_attr) = node.element_data().map_or((false, false), |element| {
+            if element.name.ns != markup5ever::ns!(svg) {
+                (false, false)
+            } else if element.name.local == local_name!("svg") {
+                if matches!(&**attr, "width" | "height" | "viewBox" | "preserveAspectRatio") {
+                    (true, false)
+                } else {
+                    (false, !is_style)
+                }
+            } else if element.name.local == local_name!("foreignObject") {
+                (true, false)
+            } else {
+                (false, !is_style)
+            }
+        });
         let is_meter = node
             .element_data()
             .is_some_and(|element| element.name.ns == markup5ever::ns!(html) && element.name.local == local_name!("meter"));
-        let read_by_layout = is_svg
+        let read_by_layout = is_svg_layout_attr
             || (is_meter && matches!(&**attr, "min" | "max" | "low" | "high" | "optimum"))
             || matches!(
                 *attr,
@@ -1607,6 +1637,9 @@ impl DocumentMutator<'_> {
         let restyles_cells = restyles_cells
             || *attr == local_name!("dir")
             || matches!(&**attr, "headingoffset" | "headingreset");
+        let paint_only_edit = is_svg_paint_attr
+            || (*attr == local_name!("value")
+                && is_paint_only_text_input_value_edit(node, new_value.unwrap_or("")));
         if let Some(mut data) = node.try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
             data.hint |= if is_style {
                 RestyleHint::RESTYLE_STYLE_ATTRIBUTE
@@ -1616,11 +1649,13 @@ impl DocumentMutator<'_> {
             if restyles_cells {
                 data.hint |= RestyleHint::RESTYLE_DESCENDANTS;
             }
-            if read_by_layout {
+            if paint_only_edit {
+                data.damage.insert(style::selector_parser::RestyleDamage::REPAINT);
+            } else if read_by_layout {
                 data.damage.insert(ALL_DAMAGE);
             }
         }
-        if read_by_layout {
+        if read_by_layout || paint_only_edit {
             node.mark_damaged();
         }
         let picture_parent = if matches!(
@@ -3169,6 +3204,76 @@ fn is_state_attribute(element: &QualName, name: &QualName, engine: bool) -> bool
 #[inline]
 fn is_lp_state(name: &QualName) -> bool {
     &*name.local == "state" && &*name.ns == crate::PYRO_STATE_NS
+}
+
+/// Returns `true` when updating `<input value="...">` only alters the text
+/// painted inside an already-built text-entry control without affecting box
+/// construction, `:placeholder-shown`, or intrinsic layout sizing.
+fn is_paint_only_text_input_value_edit(node: &Node, new_value: &str) -> bool {
+    if !node.flags.is_in_document() {
+        return false;
+    }
+    let Some(el) = node.element_data() else {
+        return false;
+    };
+    if el.name.ns != markup5ever::ns!(html) || el.name.local != local_name!("input") {
+        return false;
+    }
+    let Some(input_data) = el.text_input_data() else {
+        return false;
+    };
+    let is_text_entry_type = match el.attr(local_name!("type")) {
+        None => true,
+        Some(t) => {
+            let t = t.trim();
+            t.is_empty()
+                || t.eq_ignore_ascii_case("text")
+                || t.eq_ignore_ascii_case("search")
+                || t.eq_ignore_ascii_case("tel")
+                || t.eq_ignore_ascii_case("url")
+                || t.eq_ignore_ascii_case("email")
+                || t.eq_ignore_ascii_case("password")
+                || t.eq_ignore_ascii_case("number")
+        }
+    };
+    if !is_text_entry_type {
+        return false;
+    }
+    if input_data.editor.raw_text().is_empty() != new_value.is_empty() {
+        return false;
+    }
+    let Some(style) = node.primary_styles() else {
+        return false;
+    };
+    if style.get_ui().field_sizing == style::values::computed::FieldSizing::Content {
+        return false;
+    }
+    use style::values::computed::{MaxSize, Size};
+    let pos = style.get_position();
+    let is_intrinsic_size = |s: &Size| {
+        matches!(
+            s,
+            Size::MinContent
+                | Size::MaxContent
+                | Size::FitContent
+                | Size::FitContentFunction(_)
+                | Size::CalcSizeMinContent(_)
+                | Size::CalcSizeMaxContent(_)
+                | Size::CalcSizeFitContent(_)
+        )
+    };
+    let is_intrinsic_max = |s: &MaxSize| {
+        matches!(
+            s,
+            MaxSize::MinContent
+                | MaxSize::MaxContent
+                | MaxSize::FitContent
+                | MaxSize::FitContentFunction(_)
+        )
+    };
+    !is_intrinsic_size(&pos.width)
+        && !is_intrinsic_size(&pos.min_width)
+        && !is_intrinsic_max(&pos.max_width)
 }
 
 /// Set 'checked' state on an input based on given attributevalue

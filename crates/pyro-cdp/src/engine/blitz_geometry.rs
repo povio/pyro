@@ -507,7 +507,7 @@ pub(crate) fn wake_parked(document: &str) {
 /// Blitz geometry (print through the render thread).
 pub(crate) fn sync_for_pdf(page_dom: &pyro_webapi::PageDom) -> Option<()> {
     let dom = page_dom.dom.borrow();
-    page_dom.layout().synced_geometry_source(&dom).map(|_| ())
+    pyro_layout::sync_for_pdf(&dom, &page_dom.layout())
 }
 
 /// Paints an `Area::Viewport` capture directly on the browser thread's live Blitz document

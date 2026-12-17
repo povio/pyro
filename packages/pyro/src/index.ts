@@ -23,8 +23,11 @@
 // `connect()` to `lp.wsEndpoint` and `adopt()` them (or `page({ as })` them
 // directly) instead of booting their own.
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { mkdirSync } from 'node:fs';
 import { open, rm, type FileHandle } from 'node:fs/promises';
 import { createServer } from 'node:net';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { resolveBinary } from './binary.js';
 import { localeScript } from './locale.js';
 import { Cdp, CdpError } from './cdp.js';
@@ -335,13 +338,26 @@ export class Pyro {
    */
   static async launch(opts: ConnectOptions & { bin?: string; args?: string[]; env?: Record<string, string>; stderr?: 'inherit' | 'ignore' } = {}): Promise<Pyro> {
     const port = await freePort();
+    const env: Record<string, string | undefined> = { ...process.env, ...opts.env, PYRO_PARENT_PID: String(process.pid) };
+    const rawCache = env.PYRO_BYTECODE_CACHE?.trim().toLowerCase();
+    if (rawCache === '0' || rawCache === 'off' || rawCache === 'false' || rawCache === '') {
+      delete env.PYRO_BYTECODE_CACHE;
+    } else if (
+      env.PYRO_BYTECODE_CACHE === undefined &&
+      process.platform !== 'win32' &&
+      !(process.platform === 'darwin' && process.arch === 'x64') &&
+      !opts.args?.some((a) => a === '--bytecode-cache' || a.startsWith('--bytecode-cache='))
+    ) {
+      const cacheDir = defaultBytecodeCacheDir();
+      if (cacheDir) env.PYRO_BYTECODE_CACHE = cacheDir;
+    }
     const child = spawn(opts.bin ?? resolveBinary(), ['serve', '--host', '127.0.0.1', '--port', String(port), ...(opts.args ?? [])], {
       stdio: ['ignore', 'ignore', opts.stderr ?? 'inherit'],
       detached: process.platform !== 'win32',
       // `serve --parent-pid`: a runner may stop this process without running
       // its exit handlers (bun test --parallel workers), and the browser's
       // process group would outlive it.
-      env: { ...process.env, ...opts.env, PYRO_PARENT_PID: String(process.pid) },
+      env,
     });
     let spawnError: Error | undefined;
     child.once('error', (error) => { spawnError = error; });
@@ -881,6 +897,17 @@ export class Page {
 
   async [Symbol.asyncDispose](): Promise<void> {
     this.close();
+  }
+}
+
+function defaultBytecodeCacheDir(): string | undefined {
+  const base = process.env.XDG_CACHE_HOME || join(homedir(), process.platform === 'darwin' ? 'Library/Caches' : '.cache');
+  const dir = join(base, 'pyro', 'bytecode-cache');
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return dir;
+  } catch {
+    return undefined;
   }
 }
 

@@ -73,7 +73,7 @@ export function verdict(t, test, refs) {
 // Runs in the page: resolves {done: true} once the page is ready for its screenshot (above), or {done: false} after
 // `ms`. Layout is forced first: pyro requests a page's web fonts when layout first needs them, and its
 // document.fonts.ready does not wait for fonts not requested yet.
-function settle(ms) {
+export function settle(ms) {
   return new Promise((resolve) => {
     const timer = setTimeout(() => resolve({ done: false, wait: !!document.documentElement?.classList.contains('reftest-wait') }), ms);
     let observer = null;
@@ -165,12 +165,12 @@ async function render(page, cdp, base, url, deadline, st) {
 
 /** The reference cache's key: the viewport and the full URL the reference loads from (the origin is the test's:
  *  an http test and an https or www one with the same relative reference render it from different origins). */
-export const refKey = (viewport, base, url, forcedColors = false) => `${viewport.width}x${viewport.height}${forcedColors ? ' fc' : ''} ${url === 'about:blank' ? url : `${base}/${url}`}`;
+export const refKey = (viewport, base, url, forcedColors = false, dpr = 1) => `${viewport.width}x${viewport.height}${dpr !== 1 ? ` @${dpr}x` : ''}${forcedColors ? ' fc' : ''} ${url === 'about:blank' ? url : `${base}/${url}`}`;
 const cache = new Map();
 const CACHE_MAX = 48; // ~92 MB of 800x600 RGBA renders
 /** A reference's render, from the cache when this runner rendered it before at this viewport. */
-async function renderRef(page, cdp, base, url, viewport, deadline, st, forcedColors = false) {
-  const key = refKey(viewport, base, url, forcedColors);
+async function renderRef(page, cdp, base, url, viewport, deadline, st, forcedColors = false, dpr = 1) {
+  const key = refKey(viewport, base, url, forcedColors, dpr);
   const hit = cache.get(key);
   if (hit) { cache.delete(key); cache.set(key, hit); if (st) st.cached = (st.cached ?? 0) + 1; return hit; }
   if (st) st.renders = (st.renders ?? 0) + 1;
@@ -208,13 +208,15 @@ export async function runReftest(page, t, base, limit) {
   const cdp = await page.context().newCDPSession(page);
   const forcedColors = t.url.startsWith('forced-colors-mode/');
   if (forcedColors) await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'forced-colors', value: 'active' }] });
+  const dpr = t.deviceScaleFactor ?? 1;
+  if (dpr !== 1) await cdp.send('Emulation.setDeviceMetricsOverride', { width: viewport.width, height: viewport.height, deviceScaleFactor: dpr, mobile: false });
   st.setup = Date.now() - t1;
   try {
     const test = await render(page, cdp, base, t.url, deadline, st);
     if (test.timeout) return { status: 'timeout', ms: Date.now() - t0, subtests: [], stages: st, error: test.wait ? 'reftest-wait was not removed' : 'the page did not load' };
     const refs = [];
     for (const r of t.refs) {
-      const shot = await renderRef(page, cdp, base, r.url, viewport, deadline, st, forcedColors);
+      const shot = await renderRef(page, cdp, base, r.url, viewport, deadline, st, forcedColors, dpr);
       if (shot.timeout) return { status: 'timeout', ms: Date.now() - t0, subtests: [], stages: st, error: shot.late ? `no time left for reference ${r.url}` : `reference ${r.url} ${shot.wait ? 'kept reftest-wait' : 'did not load'}` };
       refs.push(shot);
     }
@@ -224,6 +226,7 @@ export async function runReftest(page, t, base, limit) {
     if (!v.pass) await keep(t, test, refs);
     return { status: 'complete', ms: Date.now() - t0, stages: st, subtests: [{ name: 'reftest', status: v.pass ? 'Pass' : 'Fail', msg: v.msg.slice(0, 300) }] };
   } finally {
+    if (dpr !== 1) await cdp.send('Emulation.clearDeviceMetricsOverride').catch(() => {});
     if (forcedColors) await cdp.send('Emulation.setEmulatedMedia', { features: [] }).catch(() => {});
     cdp.detach().catch(() => {});
   }

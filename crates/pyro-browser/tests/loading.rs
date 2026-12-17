@@ -929,6 +929,32 @@ fn history_methods_accept_an_unbound_receiver() {
     assert!(!rec.log.borrow().iter().any(|l| l.starts_with("exception")), "{:?}", rec.log.borrow());
 }
 
+#[test]
+fn history_and_location_wrappers_survive_gc() {
+    let (thread, rec, page) = nav_setup();
+    // Wrap `history.replaceState` and set an expando on `location` without holding JS
+    // references to `window.history` or `window.location`.
+    assert_eq!(
+        js(
+            &thread,
+            page,
+            "(() => { \
+                const orig = history.replaceState; \
+                history.replaceState = function(...args) { return orig.apply(history, args); }; \
+                window.__isWrapped = () => history.replaceState !== orig; \
+                location.__tag = 'kept'; \
+                return window.__isWrapped() + ':' + location.__tag; \
+            })()"
+        ),
+        "true:kept"
+    );
+    // Force full synchronous GC (same as `--fork` pre-fork GC).
+    thread.browser.engine.collect_garbage_now();
+    thread.browser.engine.collect_garbage_now();
+    assert_eq!(js(&thread, page, "window.__isWrapped() + ':' + location.__tag"), "true:kept");
+    assert!(!rec.log.borrow().iter().any(|l| l.starts_with("exception")), "{:?}", rec.log.borrow());
+}
+
 #[derive(Default)]
 struct OrderRecorder {
     log: RefCell<Vec<String>>,

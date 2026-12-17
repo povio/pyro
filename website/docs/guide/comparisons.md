@@ -25,7 +25,7 @@ Pyro is built for **headless automation at scale** — CI test suites, scraping 
 - **One round trip per test:** With `@povio/pyro/e2e`, an entire scenario (`click`, `fill`, `check`, `check.request`) runs inside the browser in one `Pyro.run` command (~3 ms/test on a pre-booted page vs ~34 ms in Playwright).
 - **Copy-on-write fork mode:** Boot your app once, sign in once, and fork a clean isolated page per test in ~20 ms — no repeated app boot or login tax.
 - **Drop-in Playwright migration:** Swap `playwright` / `@playwright/test` imports to `@povio/pyro/wright` and keep your existing suite without downloading Chromium (~14.7 ms vs ~41–44 ms on the same benchmark).
-- **Real WPT coverage:** Pyro tracks the full Web Platform Tests suite (testharness, reftests, and crashtests) directly against Chrome 157 on every nightly run — see the [live WPT status dashboard](/status/wpt.html).
+- **Real WPT coverage:** Pyro tracks all 7 automatable Web Platform Tests suites (testharness including workers and ShadowRealms, reftests, print reftests, crashtests, wdspec, aamtest, and test262) directly against Chrome 157 in CI — see the [live WPT status dashboard](/status/wpt.html).
 
 ### Pyro vs Lightpanda
 

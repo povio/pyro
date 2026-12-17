@@ -45,6 +45,7 @@ rustc-hash = "2"
 # Only for the `pyro_pgo_training` signal handler (scripts/pgo) and the
 # `heap-profile` feature.
 libc = "0.2"
+serde_json.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

@@ -3542,28 +3542,56 @@ fn classify(e: &hyper_util::client::legacy::Error) -> SendError {
     SendError::Net(NetError::Other(text))
 }
 
+const LOOPBACK_MAX_PER_ORIGIN: usize = 32;
+
+fn is_loopback_origin(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(d)) => {
+            d.eq_ignore_ascii_case("localhost")
+                || (d.len() > ".localhost".len() && d[d.len() - ".localhost".len()..].eq_ignore_ascii_case(".localhost"))
+        }
+        Some(url::Host::Ipv4(a)) => a.is_loopback(),
+        Some(url::Host::Ipv6(a)) => a.is_loopback(),
+        None => false,
+    }
+}
+
+fn origin_limit(config: &NetConfig, url: &Url) -> usize {
+    let base = config.max_per_origin;
+    if is_loopback_origin(url) {
+        base.max(LOOPBACK_MAX_PER_ORIGIN)
+    } else {
+        base
+    }
+}
+
 impl Io {
+    fn origin_limit(&self, url: &Url) -> usize {
+        origin_limit(&self.shared.config, url)
+    }
+
     fn origin_semaphore(&self, url: &Url) -> Arc<Semaphore> {
         let kr = origin_key_ref(url);
         let mut m = self.per_origin.borrow_mut();
         if let Some(sem) = m.get(&kr as &dyn OriginKeyLike) {
             return sem.clone();
         }
-        let sem = Arc::new(Semaphore::new(self.shared.config.max_per_origin));
+        let sem = Arc::new(Semaphore::new(self.origin_limit(url)));
         m.insert(OriginKey { scheme: kr.0.to_owned(), host: kr.1.to_owned(), port: kr.2 }, sem.clone());
         sem
     }
 
     /// An origin that answered over HTTP/2 multiplexes one connection: the
-    /// six-connection limit no longer applies to it.
+    /// HTTP/1.1 connection limit no longer applies to it.
     fn multiplexing(&self, url: &Url) {
         let kr = origin_key_ref(url);
         let lookup: &dyn OriginKeyLike = &kr;
         let mut h2_origins = self.h2_origins.borrow_mut();
         if !h2_origins.contains(lookup) {
             let cfg = &self.shared.config;
+            let limit = self.origin_limit(url);
             if let Some(semaphore) = self.per_origin.borrow().get(lookup) {
-                semaphore.add_permits(cfg.max_per_h2_origin.saturating_sub(cfg.max_per_origin));
+                semaphore.add_permits(cfg.max_per_h2_origin.saturating_sub(limit));
             }
             h2_origins.insert(OriginKey { scheme: kr.0.to_owned(), host: kr.1.to_owned(), port: kr.2 });
         }
@@ -6971,6 +6999,61 @@ mod fork_tests {
                 Err(crate::SubscriptionError::Closed) => break,
                 Err(other) => panic!("observers did not close before suspend_for_fork returned: {other:?}"),
             }
+        }
+        let _ = server.join();
+    }
+
+    #[test]
+    fn loopback_origins_allow_higher_http1_concurrency() {
+        let cfg = NetConfig::default();
+        for loopback in [
+            "http://127.0.0.1:5173/src/main.tsx",
+            "http://localhost:3000/app.js",
+            "http://app.LOCALHOST:8080/chunk.js",
+            "http://[::1]:5173/index.js",
+        ] {
+            let url = Url::parse(loopback).unwrap();
+            assert_eq!(super::origin_limit(&cfg, &url), 32, "{loopback}");
+        }
+        for remote in ["https://example.com/app.js", "http://192.168.1.10/app.js"] {
+            let url = Url::parse(remote).unwrap();
+            assert_eq!(super::origin_limit(&cfg, &url), 6, "{remote}");
+        }
+
+        // End-to-end: 16 concurrent HTTP/1.1 requests to 127.0.0.1 are all in flight at once.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        const CONCURRENT: usize = 16;
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let mut conns = Vec::with_capacity(CONCURRENT);
+            for _ in 0..CONCURRENT {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                conns.push(stream);
+            }
+            for mut stream in conns {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            }
+        });
+
+        let client = NetClient::new(cfg).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        for i in 0..CONCURRENT {
+            let tx = tx.clone();
+            let url = Url::parse(&format!("http://127.0.0.1:{port}/{i}")).unwrap();
+            client.fetch(
+                Request::get(url, Destination::Script),
+                Box::new(move |ev| {
+                    if matches!(ev, ResponseEvent::Finished { .. } | ResponseEvent::Failed(_)) {
+                        let _ = tx.send(matches!(ev, ResponseEvent::Finished { .. }));
+                    }
+                }),
+            );
+        }
+        for _ in 0..CONCURRENT {
+            assert!(rx.recv_timeout(Duration::from_secs(5)).expect("all 16 requests in flight"));
         }
         let _ = server.join();
     }

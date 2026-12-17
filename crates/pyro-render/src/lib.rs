@@ -555,6 +555,19 @@ pub struct Live {
     pub interaction: Option<(Option<u64>, Option<u64>)>,
 }
 
+/// All per-page interaction state applied to a mirror document before resolving.
+#[derive(Clone, Debug)]
+pub struct InteractionStates {
+    pub hovered: Option<u64>,
+    pub focused: Option<u64>,
+    pub active: Option<u64>,
+    pub focus_visible: bool,
+    pub vertical_scroll_disabled: bool,
+    pub navigation_urls: (Option<String>, Option<String>, Option<String>),
+    pub marker_group: Option<(u64, bool)>,
+    pub cv_selection: Option<(u64, u64)>,
+}
+
 /// Attribute the snapshot puts on the element a screenshot is clipped to.
 pub const CLIP_ATTRIBUTE: &str = "data-pyro-render-clip";
 
@@ -1445,6 +1458,9 @@ pub struct Renderer {
     /// pyro: the pages whose selection changed what `content-visibility: auto` holds relevant
     /// since the last [`Renderer::set_interaction_states`].
     cv_selection_changed: std::collections::HashSet<u64>,
+    /// Interaction state staged by `BlitzGeometry::sync_inner` to fuse into the
+    /// upcoming sync pass before `doc.resolve`.
+    pending_interaction: PageMap<InteractionStates>,
     /// pyro: each page's scroll directions as last told ([`Renderer::set_scroll_directions`]),
     /// which a document built again takes at its next sync.
     scroll_directions: PageMap<Vec<(u64, (i8, i8))>>,
@@ -1975,6 +1991,7 @@ impl Renderer {
             focused_scroll_group: PageMap::default(),
             canvas_placeholders: PageMap::default(),
             cv_selection_changed: Default::default(),
+            pending_interaction: PageMap::default(),
             scroll_directions: PageMap::default(),
             snapped: PageMap::default(),
             scroll_targets: PageMap::default(),
@@ -2119,6 +2136,7 @@ impl Renderer {
         self.invalidate_fb(page);
         self.mirrors.remove(&page);
         self.animations.remove(&page);
+        self.pending_interaction.remove(&page);
         if let Some(scroll) = self.timeline_scroll.get_mut(&page) {
             scroll.applied = false;
         }
@@ -2342,6 +2360,14 @@ impl Renderer {
 
     pub fn geometry_generation(&self, page: u64) -> u64 {
         self.mirrors.get(&page).map_or(0, |m| m.doc.root_node().tree().geometry_generation())
+    }
+
+    pub fn hit_generation(&self, page: u64) -> u64 {
+        self.mirrors.get(&page).map_or(0, |m| m.doc.root_node().tree().hit_generation())
+    }
+
+    pub fn has_pending_screen_restore(&self, page: u64) -> bool {
+        self.mirrors.get(&page).is_some_and(|m| m.pending_screen_viewport.is_some())
     }
 
     /// pyro: the pointer's client position on `page` (`None`: it left): whether the scroll
@@ -2797,6 +2823,9 @@ impl Renderer {
         }
         let (doc, bridge, clip, interest_anchors) = match &snap.live {
             Some(live) => {
+                if let Some(m) = self.mirrors.get_mut(&live.page) {
+                    restore_screen_viewport(m);
+                }
                 let stats = self.mirror_with_visit(snap, live, fetcher, style_only, visit_fn);
                 if !style_only {
                     self.ensure_mirror_fonts(live.page);
@@ -2873,7 +2902,9 @@ impl Renderer {
                         );
                     }
                 }
-                if let Some((hovered, focused)) = live.interaction {
+                if let Some(states) = self.pending_interaction.remove(&live.page) {
+                    self.apply_interaction_to_mirror(live.page, states);
+                } else if let Some((hovered, focused)) = live.interaction {
                     if let Some(m) = self.mirrors.get_mut(&live.page) {
                         m.doc.set_focus_ring(snap.focus_visible);
                         m.doc.set_active_to(snap.active.and_then(|k| m.node(k)));
@@ -3476,6 +3507,11 @@ impl Renderer {
         m.set_popover_anchors(anchors);
         m.doc.clear_content_visibility_forcing();
         self.apply_animations(page);
+        if let Some(states) = self.pending_interaction.remove(&page) {
+            if self.apply_interaction_to_mirror(page, states) {
+                fast_style_tracked = None;
+            }
+        }
         let need_layout = !style_only
             || self
                 .mirrors
@@ -3561,6 +3597,9 @@ impl Renderer {
             }
         }
         self.apply_animations(page);
+        if let Some(states) = self.pending_interaction.remove(&page) {
+            self.apply_interaction_to_mirror(page, states);
+        }
         // (Scroll-driven animations' values follow the layout: a style read lays the document out
         // too, else a new view timeline subject samples the last layout, which lacks it. So do the
         // active scroll marker's and the buttons' states.)
@@ -3639,6 +3678,64 @@ impl Renderer {
         }
     }
 
+    /// Stages interaction state to be applied inside the next sync pass before
+    /// `doc.resolve`, avoiding a duplicate resolve per geometry step.
+    pub fn stage_interaction_states(&mut self, page: u64, states: InteractionStates) {
+        self.pending_interaction.insert(page, states);
+    }
+
+    /// Removes and returns any staged interaction state that was not consumed
+    /// by a sync pass (e.g. if a snapshot bailed early).
+    pub fn take_staged_interaction(&mut self, page: u64) -> Option<InteractionStates> {
+        self.pending_interaction.remove(&page)
+    }
+
+    fn apply_interaction_fields(
+        &mut self,
+        page: u64,
+        hovered: Option<u64>,
+        focused: Option<u64>,
+        active: Option<u64>,
+        focus_visible: bool,
+        vertical_scroll_disabled: bool,
+        navigation_urls: &(Option<String>, Option<String>, Option<String>),
+    ) -> bool {
+        // The ring first, so a newly focused node gets it as it is focused.
+        let changed = match self.mirrors.get_mut(&page) {
+            Some(m) => {
+                let active = active.and_then(|k| m.node(k));
+                let ring = m.doc.set_focus_ring(focus_visible);
+                let vscroll = m.doc.set_vertical_scroll_disabled(vertical_scroll_disabled);
+                let nav = m.doc.set_navigation_urls(navigation_urls_of(navigation_urls));
+                m.doc.set_active_to(active) || ring || vscroll || nav
+            }
+            None => false,
+        };
+        let changed = self.mark_interaction(page, hovered, focused) || changed;
+        // (The selection moved relevance: laid out again, as a focus does.)
+        self.cv_selection_changed.remove(&page) || changed
+    }
+
+    fn apply_interaction_to_mirror(&mut self, page: u64, states: InteractionStates) -> bool {
+        self.set_focused_scroll_group(page, states.marker_group);
+        self.set_content_visibility_selection(page, states.cv_selection);
+        let changed = self.apply_interaction_fields(
+            page,
+            states.hovered,
+            states.focused,
+            states.active,
+            states.focus_visible,
+            states.vertical_scroll_disabled,
+            &states.navigation_urls,
+        );
+        if changed {
+            if let Some(m) = self.mirrors.get_mut(&page) {
+                m.undisplayed.get_mut().clear();
+            }
+        }
+        changed
+    }
+
     pub fn set_interaction_states(
         &mut self,
         page: u64,
@@ -3650,20 +3747,15 @@ impl Renderer {
         navigation_urls: (Option<String>, Option<String>, Option<String>),
         style_only: bool,
     ) {
-        // The ring first, so a newly focused node gets it as it is focused.
-        let changed = match self.mirrors.get_mut(&page) {
-            Some(m) => {
-                let active = active.and_then(|k| m.node(k));
-                let ring = m.doc.set_focus_ring(focus_visible);
-                let vscroll = m.doc.set_vertical_scroll_disabled(vertical_scroll_disabled);
-                let nav = m.doc.set_navigation_urls(navigation_urls_of(&navigation_urls));
-                m.doc.set_active_to(active) || ring || vscroll || nav
-            }
-            None => false,
-        };
-        let changed = self.mark_interaction(page, hovered, focused) || changed;
-        // (The selection moved relevance: laid out again, as a focus does.)
-        let changed = self.cv_selection_changed.remove(&page) || changed;
+        let changed = self.apply_interaction_fields(
+            page,
+            hovered,
+            focused,
+            active,
+            focus_visible,
+            vertical_scroll_disabled,
+            &navigation_urls,
+        );
         self.settle_interaction(page, changed, style_only);
     }
 
@@ -3694,12 +3786,17 @@ impl Renderer {
     /// [`Renderer::set_interaction`] without the restyle: whether anything changed.
     fn mark_interaction(&mut self, page: u64, hovered: Option<u64>, focused: Option<u64>) -> bool {
         // pyro: the pointer over a scroll pseudo-element's box hovers it and its originating element.
-        let pointer = self.pointer.get(&page).copied();
+        let uses_scroll_markers = self.mirrors.get(&page).is_some_and(|m| m.doc.uses_scroll_markers());
+        let pseudo_hover = if uses_scroll_markers {
+            let pointer = self.pointer.get(&page).copied();
+            self.at_page_scroll(page, |m| {
+                let scroll = m.doc.viewport_scroll();
+                m.doc.hover_scroll_pseudos(pointer.map(|(x, y)| ((x + scroll.x) as f32, (y + scroll.y) as f32)))
+            })
+        } else {
+            None
+        };
         let group = self.focused_scroll_group.get(&page).copied();
-        let pseudo_hover = self.at_page_scroll(page, |m| {
-            let scroll = m.doc.viewport_scroll();
-            m.doc.hover_scroll_pseudos(pointer.map(|(x, y)| ((x + scroll.x) as f32, (y + scroll.y) as f32)))
-        });
         let Some(m) = self.mirrors.get_mut(&page) else { return false };
         let hover = hovered.and_then(|k| m.node(k));
         let focus = focused.and_then(|k| m.node(k));
@@ -3961,7 +4058,9 @@ impl Renderer {
             }
         }
         let result = (|| {
-            self.mirrors.get_mut(&page)?.doc.ensure_paint_tree();
+            let doc = &mut self.mirrors.get_mut(&page)?.doc;
+            doc.ensure_paint_tree();
+            doc.ensure_inline_svgs();
             let doc = &self.mirrors.get(&page)?.doc;
             let scale = doc.viewport().scale_f64();
             let viewport_size = {
@@ -4089,7 +4188,9 @@ impl Renderer {
         let mut is_backdrops = Vec::new();
         let mut inline_rects = Vec::new();
         let mut boxes = Vec::new();
-        self.mirrors.get_mut(&page)?.doc.ensure_paint_tree();
+        let doc = &mut self.mirrors.get_mut(&page)?.doc;
+        doc.ensure_paint_tree();
+        doc.ensure_inline_svgs();
         let mirror = self.mirrors.get(&page)?;
         let doc = &mirror.doc;
         let geom = geometry::Geometry::default();
@@ -5535,6 +5636,12 @@ impl Renderer {
     /// `None` for every element.
     pub fn may_have_generated_before_after(&self, page: u64) -> bool {
         self.mirrors.get(&page).is_some_and(|m| m.doc.may_have_generated_before_after())
+    }
+
+    pub fn element_has_generated_before_after(&self, page: u64, key: u64) -> bool {
+        let Some(m) = self.mirrors.get(&page) else { return false };
+        let Some(id) = m.node(key) else { return false };
+        m.doc.element_has_generated_before_after(id)
     }
 
     /// The box of the element keyed `key` in `page`'s persistent document,
@@ -7278,10 +7385,11 @@ impl Renderer {
         let physical = |css: f64| (css * dpr).round() as u32;
 
         let m = self.mirrors.get_mut(&page).ok_or(RenderError::NoElement)?;
+        let restored = restore_screen_viewport(m);
         let clip = opts.clip.and_then(|k| m.node(k));
         let doc = &mut m.doc;
         doc.set_image_time_ms(opts.image_time_ms);
-        if doc.clear_content_visibility_forcing() {
+        if restored || doc.clear_content_visibility_forcing() {
             crate::color_profile::with_document_color_profiles(doc, |doc| doc.resolve(0.0));
         }
         doc.commit_anchor_frame();
@@ -7465,7 +7573,14 @@ impl Renderer {
     ) -> Result<PdfPaint, RenderError> {
         let m = self.mirrors.get_mut(&page).ok_or(RenderError::NoElement)?;
         m.bridge.drain_and_settle(&mut m.doc, Instant::now() + Duration::from_secs(2));
-        let paint = paint_document(&mut m.doc, viewport, dpr.clamp(0.1, 16.0), opts, Timings::default())?;
+        let paint = paint_document_with_saved(
+            &mut m.doc,
+            viewport,
+            dpr.clamp(0.1, 16.0),
+            opts,
+            Timings::default(),
+            Some((&mut m.pending_screen_viewport, &mut m.print_layout_size)),
+        )?;
         Ok(paint)
     }
 
@@ -7567,6 +7682,7 @@ impl Renderer {
         let threshold = (!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD);
         let subpixel = self.subpixel_text_positioning;
         let m = self.mirrors.get_mut(&page)?;
+        restore_screen_viewport(m);
         // Retry any external SVG `<image>`/`<feImage>` or `<use>` sprites whose async network
         // fetches finished since the last mirror sync.
         if !m.pending_svg_images.is_empty() || !m.pending_sprites.is_empty() {
@@ -8392,7 +8508,18 @@ fn paint_document(
     viewport: (u32, u32),
     dpr: f64,
     opts: &PdfOptions,
+    timings: Timings,
+) -> Result<PdfPaint, RenderError> {
+    paint_document_with_saved(doc, viewport, dpr, opts, timings, None)
+}
+
+fn paint_document_with_saved(
+    doc: &mut blitz_dom::BaseDocument,
+    viewport: (u32, u32),
+    dpr: f64,
+    opts: &PdfOptions,
     mut timings: Timings,
+    saved_mirror: Option<(&mut Option<BlitzViewport>, &mut Option<(((f32, f32), (f32, f32)), f64)>)>,
 ) -> Result<PdfPaint, RenderError> {
     let t = Instant::now();
     doc.set_viewport_scroll(blitz_dom::Point { x: 0.0, y: 0.0 });
@@ -8426,7 +8553,7 @@ fn paint_document(
         });
     }
     if pages.is_empty() {
-        return paint_paper(doc, viewport, dpr, opts, timings, t);
+        return paint_paper(doc, viewport, dpr, opts, timings, t, saved_mirror);
     }
     let root = doc.root_element();
     let (size, overflow) = (root.final_layout().size, *root.scrollable_overflow());
@@ -8501,6 +8628,68 @@ fn keep_ranges(pages: Vec<PdfPage>, ranges: &[(usize, usize)]) -> Result<Vec<Pdf
     Ok(kept)
 }
 
+/// Applies `@page { size; margin }` declarations from `style_sheets` to `opts` for the
+/// paper-cut printing path, matching Chrome's `Page.printToPDF` geometry.
+fn resolve_css_page(
+    opts: &PdfOptions,
+    style_sheets: &[String],
+) -> ((f64, f64), [f64; 4], Option<PageArea>) {
+    if style_sheets.is_empty() {
+        return (opts.paper, opts.margins, opts.page_area);
+    }
+    let css_size = if !opts.place_on_paper {
+        page_box::fixed_page_size(style_sheets.iter().map(String::as_str), None, opts.print_media)
+    } else {
+        None
+    };
+    let css_margins = page_box::page_margins(style_sheets.iter().map(String::as_str), None, opts.print_media);
+    if css_size.is_none() && css_margins.iter().all(Option::is_none) {
+        return (opts.paper, opts.margins, opts.page_area);
+    }
+    let to_px = |pt: f64| pt / pdf::PX_TO_PT;
+    // Chrome snaps CSS @page sizes to a 300-dpi dot grid (`floor(px * 300/96 + 0.5) * 96/300`).
+    let snap_300dpi = |px: f64| (px * (300.0 / 96.0) + 0.5).floor() * (96.0 / 300.0);
+    let (paper, paper_pt) = match css_size {
+        Some((w_px, h_px)) => {
+            let p = (snap_300dpi(w_px), snap_300dpi(h_px));
+            (p, (w_px * pdf::PX_TO_PT, h_px * pdf::PX_TO_PT))
+        }
+        None => {
+            let pt = match opts.page_area {
+                Some(area) => (area.paper.0 as f64, area.paper.1 as f64),
+                None => ((opts.paper.0 * pdf::PX_TO_PT).round(), (opts.paper.1 * pdf::PX_TO_PT).round()),
+            };
+            (opts.paper, pt)
+        }
+    };
+    let mut margins_pt = match opts.page_area {
+        Some(area) => area.margins.map(f64::from),
+        None => opts.margins.map(|m| (m * pdf::PX_TO_PT).floor()),
+    };
+    for (i, m) in css_margins.into_iter().enumerate() {
+        if let Some(px) = m {
+            // Keep exact CSS @page margin points for content-box width/height, matching Chrome's layout.
+            margins_pt[i] = px.max(0.0) * pdf::PX_TO_PT;
+        }
+    }
+    let content_pt = (
+        (paper_pt.0 - margins_pt[3] - margins_pt[1]).max(1.0),
+        (paper_pt.1 - margins_pt[0] - margins_pt[2]).max(1.0),
+    );
+    let (origin_top, origin_left) = (to_px(margins_pt[0]).round(), to_px(margins_pt[3]).round());
+    let margins = [
+        origin_top,
+        (paper.0 - origin_left - to_px(content_pt.0)).max(0.0),
+        (paper.1 - origin_top - to_px(content_pt.1)).max(0.0),
+        origin_left,
+    ];
+    let page_area = Some(PageArea {
+        paper: (paper_pt.0 as f32, paper_pt.1 as f32),
+        margins: margins_pt.map(|m| m as f32),
+    });
+    (paper, margins, page_area)
+}
+
 /// [`paint_document`] without page boxes: the document cut into the paper's
 /// content box. When the content box is not the viewport's width, the
 /// document is styled and laid out once at that width for printing (and back
@@ -8514,22 +8703,32 @@ fn paint_paper(
     opts: &PdfOptions,
     mut timings: Timings,
     t: Instant,
+    mut saved_mirror: Option<(&mut Option<BlitzViewport>, &mut Option<(((f32, f32), (f32, f32)), f64)>)>,
 ) -> Result<PdfPaint, RenderError> {
-    let [top, right, bottom, left] = opts.margins;
+    let style_sheets = page_rule_texts(doc);
+    let (paper, margins, page_area) = resolve_css_page(opts, &style_sheets);
+    let [top, right, bottom, left] = margins;
     let scale = opts.scale.clamp(0.1, 2.0);
-    let content = ((opts.paper.0 - left - right).max(1.0), (opts.paper.1 - top - bottom).max(1.0));
+    let content = ((paper.0 - left - right).max(1.0), (paper.1 - top - bottom).max(1.0));
     // The print layout's viewport (CSS px).
     let (cw, ch) = (content.0 / scale, content.1 / scale);
-    let mut saved = None;
+    let mut local_saved: Option<BlitzViewport> = None;
+    let mut local_print_size: Option<(((f32, f32), (f32, f32)), f64)> = None;
+    let defer_restore = saved_mirror.is_some();
+    let (saved, print_size) = match saved_mirror.as_mut() {
+        Some((s, p)) => (&mut **s, &mut **p),
+        None => (&mut local_saved, &mut local_print_size),
+    };
     // What layout gets at a scale: the content fills the page area rounded up, and
     // viewport units and the initial containing block see it rounded down.
-    let sizes = |factor: f32| match opts.page_area {
+    let sizes = |factor: f32| match page_area {
         Some(area) => area.layout_sizes(factor),
         None => {
             let (w, h) = (content.0 * factor as f64, content.1 * factor as f64);
             ((w.ceil(), h.ceil()), (w.floor(), h.floor()))
         }
     };
+    let pair = |s: (f64, f64)| (s.0 as f32, s.1 as f32);
     let relayout = |doc: &mut blitz_dom::BaseDocument,
                     saved: &mut Option<BlitzViewport>,
                     (available, initial): ((f64, f64), (f64, f64))| {
@@ -8537,23 +8736,35 @@ fn paint_paper(
         let mut print = screen.clone();
         print.window_size = ((initial.0 * dpr).round().max(1.0) as u32, (initial.1 * dpr).round().max(1.0) as u32);
         doc.set_viewport(print);
-        let pair = |s: (f64, f64)| (s.0 as f32, s.1 as f32);
         doc.set_layout_size(Some((pair(initial), pair(available))));
         doc.resolve(0.0);
     };
     let factor = 1.0 / scale as f32;
     let (holds, initial) = sizes(factor);
     let (holds_w, holds_h) = holds;
-    if holds_w != viewport.0 as f64 || initial.0 != viewport.0 as f64 {
-        relayout(doc, &mut saved, (holds, initial));
-    }
-    let width = document_width(doc);
-    let shrink = shrink_to_fit(width, holds_w);
-    // The scale Blink lays out at: in `f32`, as a page's size depends on it.
-    let shrunk_factor = factor * (width.min(holds_w * MAX_SHRINK) as f32 / holds_w as f32);
-    if shrink < 1.0 {
-        relayout(doc, &mut saved, sizes(shrunk_factor));
-    }
+    let base_key = (pair(initial), pair(holds));
+    let (shrink, shrunk_factor) = if saved.is_some()
+        && print_size.is_some_and(|(k, _)| k == base_key)
+    {
+        let cached_shrink = print_size.unwrap().1;
+        let sf = if cached_shrink < 1.0 { factor / cached_shrink as f32 } else { factor };
+        (cached_shrink, sf)
+    } else {
+        if holds_w != viewport.0 as f64 || initial.0 != viewport.0 as f64 || saved.is_some() {
+            relayout(doc, saved, (holds, initial));
+        }
+        let width = document_width(doc);
+        let shrink = shrink_to_fit(width, holds_w);
+        // The scale Blink lays out at: in `f32`, as a page's size depends on it.
+        let shrunk_factor = factor * (width.min(holds_w * MAX_SHRINK) as f32 / holds_w as f32);
+        if shrink < 1.0 {
+            relayout(doc, saved, sizes(shrunk_factor));
+        }
+        if saved.is_some() {
+            *print_size = Some((base_key, shrink));
+        }
+        (shrink, shrunk_factor)
+    };
     let (cw, ch) = (cw / shrink, ch / shrink);
     let width = if saved.is_some() { cw } else { viewport.0 as f64 };
     let root = doc.root_element();
@@ -8584,10 +8795,13 @@ fn paint_paper(
         Ok(pages) => pages,
         Err(e) => {
             // The screen layout comes back whatever happens to the print.
-            if let Some(v) = saved {
-                doc.set_layout_size(None);
-                doc.set_viewport(v);
-                doc.resolve(0.0);
+            if !defer_restore {
+                if let Some(v) = saved.take() {
+                    *print_size = None;
+                    doc.set_layout_size(None);
+                    doc.set_viewport(v);
+                    doc.resolve(0.0);
+                }
             }
             return Err(e);
         }
@@ -8601,20 +8815,23 @@ fn paint_paper(
     });
     let mut extras = pdf_extras(doc, &runs, dpr, opts.tagged);
     extras.slice_height = ph;
-    extras.shown_height = match opts.page_area {
+    extras.shown_height = match page_area {
         Some(area) => area.shown_height(if shrink < 1.0 { shrunk_factor } else { factor }) * dpr,
         None => ch * dpr,
     };
     extras.canvas = if opts.print_background { canvas_color(doc) } else { None };
     let relaid = saved.is_some();
-    if let Some(v) = saved {
-        doc.set_layout_size(None);
-        doc.set_viewport(v);
-        doc.resolve(0.0);
+    if !defer_restore {
+        if let Some(v) = saved.take() {
+            *print_size = None;
+            doc.set_layout_size(None);
+            doc.set_viewport(v);
+            doc.resolve(0.0);
+        }
     }
     timings.scene = t.elapsed();
     let placement = pdf::Placement {
-        paper: (opts.paper.0 * pdf::PX_TO_PT, opts.paper.1 * pdf::PX_TO_PT),
+        paper: (paper.0 * pdf::PX_TO_PT, paper.1 * pdf::PX_TO_PT),
         offset: (left * pdf::PX_TO_PT, top * pdf::PX_TO_PT),
         scale: scale * shrink,
     };
@@ -9872,11 +10089,22 @@ fn viewport_of(snap: &Snapshot) -> BlitzViewport {
     viewport
 }
 
+fn restore_screen_viewport(m: &mut mirror::Mirror) -> bool {
+    let Some(vp) = m.pending_screen_viewport.take() else {
+        return false;
+    };
+    m.print_layout_size = None;
+    m.doc.set_layout_size(None);
+    m.doc.set_viewport(vp);
+    true
+}
+
 fn update_mirror_viewport(m: &mut mirror::Mirror, viewport: (u32, u32, f64, bool, bool)) -> bool {
+    let restored = restore_screen_viewport(m);
     let (w, h, dpr, dark, print) = viewport;
     let dpr_bits = dpr.to_bits();
     if (m.viewport.0, m.viewport.1, m.viewport.2, m.viewport.3, m.viewport.4) == (w, h, dpr_bits, dark, print) {
-        return false;
+        return restored;
     }
     let clamped_dpr = dpr.clamp(0.1, 16.0);
     let physical = |css: u32| (css as f64 * clamped_dpr).round() as u32;
@@ -10152,7 +10380,7 @@ mod settle_resolution_tests {
         assert_eq!((bounds.x, bounds.y, bounds.width, bounds.height), (0.0, 0.0, 50.0, 20.0));
         assert_eq!(renderer.paint(&snap, Area::Viewport, &fetcher).unwrap().hash, before);
         eprintln!("clean prepare full resolve generation advances={advances}");
-        assert_eq!(advances, 1, "settle already resolved the unchanged resource-free document");
+        assert_eq!(advances, 0, "unchanged document does not bump geometry_generation");
     }
 
     #[test]
@@ -10431,6 +10659,58 @@ mod settle_resolution_tests {
         );
         eprintln!("clean full delta resolve generation advances={advances}");
         assert_eq!(advances, 1, "normal successful settling already resolved this mutation");
+    }
+
+    #[test]
+    fn inline_svg_stays_pending_on_geometry_sync_and_materializes_on_paint() {
+        let source = "<!doctype html><style>body{margin:0}</style><svg id=box width='120' height='60' viewBox='0 0 120 60'><rect id=r width='120' height='60' fill='red'/></svg>";
+        let (snap, svg_key) = fixture(source);
+        let (blue_snap, _) = fixture(&source.replace("fill='red'", "fill='blue'"));
+        let fetcher: Arc<dyn Fetcher> = Arc::new(NoFetch);
+        let mut renderer = Renderer::new();
+        renderer.sync_layout(&snap, &fetcher).unwrap();
+        let bounds = renderer.element_box(1, svg_key).unwrap();
+        assert_eq!((bounds.width, bounds.height), (120.0, 60.0));
+        {
+            let doc = &renderer.mirrors[&1].doc;
+            let svg_id = renderer.mirrors[&1].node(svg_key).unwrap();
+            let img = doc.get_node(svg_id).unwrap().element_data().unwrap().image_data();
+            assert!(
+                matches!(img, Some(blitz_dom::node::ImageData::InlineSvgPending(_))),
+                "geometry-only sync should defer inline SVG usvg parsing"
+            );
+        }
+        let red_hash = renderer.paint(&snap, Area::Viewport, &fetcher).unwrap().hash;
+        {
+            let doc = &renderer.mirrors[&1].doc;
+            let svg_id = renderer.mirrors[&1].node(svg_key).unwrap();
+            let img = doc.get_node(svg_id).unwrap().element_data().unwrap().image_data();
+            assert!(
+                matches!(img, Some(blitz_dom::node::ImageData::Svg(_))),
+                "paint must materialize inline SVG"
+            );
+        }
+        let gen_before = renderer.mirrors[&1].doc.root_node().tree().geometry_generation();
+        let blue_nodes = &blue_snap.live.as_ref().unwrap().tree.nodes;
+        let rect_node = blue_nodes
+            .iter()
+            .find(|n| matches!(&n.kind, TreeKind::Element { attrs, .. } if attrs.iter().any(|(k, v)| &*k.local == "id" && v == "r")))
+            .unwrap();
+        renderer
+            .sync_delta(
+                1,
+                &[DeltaOp::Node { key: rect_node.key, kind: rect_node.kind.clone() }],
+                (200, 100, 1.0, false, false),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            renderer.mirrors[&1].doc.root_node().tree().geometry_generation(),
+            gen_before,
+            "paint-only SVG descendant edit must not invalidate layout geometry"
+        );
+        let blue_hash = renderer.paint(&blue_snap, Area::Viewport, &fetcher).unwrap().hash;
+        assert_ne!(red_hash, blue_hash, "materialized inline SVG repaint must reflect updated fill");
     }
 
     /// The blitz node of the element with `id` in `page`'s mirrored document.
@@ -11012,7 +11292,7 @@ fn marker_content_image_size(
             Some((r.width as f32 / dx, r.height as f32 / dy))
         }
         ImageData::Svg(s) => Some((s.tree.size().width(), s.tree.size().height())),
-        ImageData::None => None,
+        ImageData::InlineSvgPending(_) | ImageData::None => None,
     };
     let mut stack = vec![doc.root_node().id];
     while let Some(nid) = stack.pop() {

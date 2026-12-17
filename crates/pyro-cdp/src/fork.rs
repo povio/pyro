@@ -141,6 +141,9 @@ fn fast_exit() -> bool {
 /// Ends a forked child that is done. With the fast exit, without the C
 /// library's exit handlers and destructors: nothing in it is needed any more.
 fn exit_child(code: i32) -> ! {
+    if let Some(cache) = pyro_js::bytecode_cache::default() {
+        cache.flush(Duration::from_millis(500));
+    }
     if fast_exit() {
         // `_exit` skips the profile runtime's exit hook.
         #[cfg(pyro_pgo_training)]

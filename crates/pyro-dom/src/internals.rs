@@ -79,8 +79,18 @@ impl Dom {
         Ok(())
     }
 
+    /// Whether any element in this DOM has `ElementInternals` attached.
+    #[inline]
+    pub fn has_internals(&self) -> bool {
+        !self.internals.is_empty()
+    }
+
     /// The default ARIA value `ElementInternals` set for the content attribute `name`.
+    #[inline]
     pub fn default_aria(&self, el: NodeId, name: &str) -> Option<&str> {
+        if self.internals.is_empty() {
+            return None;
+        }
         let i = self.check(el).ok()?;
         self.internals.map.get(&i)?.aria.iter().find(|(k, _)| &**k == name).map(|(_, v)| &**v)
     }
@@ -153,11 +163,6 @@ impl Dom {
 
     /// The custom states of element `i` for a renderer (`:state()`),
     /// separated by U+001F (a state may contain whitespace); `None` without.
-    #[inline]
-    pub(crate) fn has_internals(&self) -> bool {
-        !self.internals.map.is_empty()
-    }
-
     pub(crate) fn render_custom_states(&self, i: u32) -> Option<String> {
         if self.internals.map.is_empty() {
             return None;

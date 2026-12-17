@@ -145,6 +145,7 @@ pub fn record_transition_boxes(
     #[cfg(feature = "svg")]
     let _raster_scope = anyrender_svg::PageRasterScope::enter(&doc.raster_budget);
     doc.ensure_paint_tree();
+    doc.ensure_inline_svgs();
     let scale = doc.viewport().scale_f64();
     let (width, height) = doc.viewport().window_size;
     let widgets = HashMap::new();
@@ -217,6 +218,7 @@ pub fn paint_element_subtree(doc: &mut BaseDocument, id: NodeId, scale: f64) -> 
     #[cfg(feature = "svg")]
     let _raster_scope = anyrender_svg::PageRasterScope::enter(&doc.raster_budget);
     doc.ensure_paint_tree();
+    doc.ensure_inline_svgs();
     let (vp_w, vp_h) = doc.viewport().window_size;
     let inline_info = {
         let node = doc.get_node(id)?;
@@ -381,6 +383,7 @@ fn paint_scene_inner(
     // Painting walks `paint_children` and the stacking contexts, which a
     // resolve only marks stale.
     doc.ensure_paint_tree();
+    doc.ensure_inline_svgs();
 
     // Run `.paint()` on every custom widget in the document (and all subdocuments) ahead of time.
     // This helps us avoid borrow-checker issues as we recurse down the tree (`.paint()` require `&mut self`).
@@ -522,6 +525,7 @@ pub fn paint_scene_recording_text(
     // Painting walks `paint_children` and the stacking contexts, which a
     // resolve only marks stale.
     doc.ensure_paint_tree();
+    doc.ensure_inline_svgs();
     #[allow(unused_mut)]
     let mut custom_widget_scenes: CustomWidgetSceneMap = HashMap::new();
     #[cfg(feature = "custom-widget")]

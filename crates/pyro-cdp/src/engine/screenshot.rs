@@ -1319,7 +1319,7 @@ impl EngineHost {
             print_background: bool,
             page_ranges: Option<String>,
             transfer_mode: Option<String>,
-            // Accepted, not produced.
+            #[serde(rename = "preferCSSPageSize", alias = "preferCssPageSize")]
             prefer_css_page_size: Option<bool>,
             #[allow(dead_code)]
             display_header_footer: Option<bool>,

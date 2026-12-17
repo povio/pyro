@@ -1254,7 +1254,7 @@ impl Layout {
     /// bytes) although neither the document nor its style changed: the next geometry query lays
     /// out again and may move boxes, which `observation_stamp` does not say.
     pub fn geometry_stale(&self) -> bool {
-        self.external.as_ref().is_some_and(|s| s.active() && s.layout_stale())
+        self.external.as_ref().is_some_and(|s| s.active() && s.screen_layout_stale())
     }
 
     /// pyro: whether the CSS images the last completed layout asked for are still loading
@@ -3135,6 +3135,15 @@ impl Layout {
         Some(self.bounding_client_rect_for_visible(dom, el))
     }
 
+    /// Like [`Self::client_rect`] when the caller has already verified `self.is_visible(dom, el)`.
+    pub fn client_rect_already_visible(&self, dom: &Dom, el: NodeId) -> Option<Rect> {
+        self.sync_before_rect_query(dom);
+        if crate::svg_geometry::has_non_rendered_svg_ancestor(dom, el) {
+            return None;
+        }
+        Some(self.bounding_client_rect_for_visible(dom, el))
+    }
+
     /// `el`'s CSS boxes as quads in client coordinates (CDP
     /// `DOM.getBoxModel`/`getContentQuads`): the engine's quads moved by the
     /// same scroll and sticky offsets as its client rect. `None` when it is
@@ -4601,7 +4610,7 @@ impl Layout {
         let synced = self.synced_geometry_source(dom);
         let cacheable = synced.is_some() && dom.open_select_pickers_empty();
         let hit_gen = |src: Option<&Rc<dyn GeometrySource>>| {
-            let g = src.map_or(0, |s| s.geometry_generation());
+            let g = src.map_or(0, |s| s.hit_generation());
             if g != 0 { g } else { self.syncs.get() }
         };
         let sync_gen = hit_gen(synced);

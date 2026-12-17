@@ -1154,7 +1154,7 @@ impl FrameHost {
             let scope = realm.scope()?;
             pyro_webapi::rebind_window(&scope, dom.clone())?;
             // Per document, not per Window: a new History object.
-            scope.forget_identity(pyro_js::IdentityKey(window::KEY_HISTORY, 0));
+            window::reset_history(&scope);
         }
         loader::install_module_fetcher(self.sched.clone(), key, realm);
         self.push_realm(key, None, realm)?;

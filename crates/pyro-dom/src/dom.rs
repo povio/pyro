@@ -5392,6 +5392,12 @@ impl Dom {
         }
     }
 
+    /// Whether any element in this DOM has explicitly reflected ARIA element references.
+    #[inline]
+    pub fn has_aria_explicit_refs(&self) -> bool {
+        !self.aria_explicit_refs.is_empty()
+    }
+
     /// Returns explicitly reflected ARIA element references for `(id, attr)`, if any.
     pub fn aria_explicit_refs(&self, id: NodeId, attr: &str) -> Option<&[NodeId]> {
         if self.aria_explicit_refs.is_empty() {

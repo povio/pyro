@@ -24,6 +24,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[cfg(all(feature = "heap-profile", unix))]
 mod heap_profile;
+mod mux_mp4;
 mod panic_info;
 
 /// The same heap, sampled (`heap_profile`).
@@ -307,6 +308,8 @@ fn main() -> ExitCode {
             init_browser_process();
             fetch(&args[1..])
         }
+        Some("mux-mp4") => mux_mp4::mux_mp4_main(&args[1..]),
+        Some("audio-duration") => mux_mp4::audio_duration_main(&args[1..]),
         Some("help") | Some("--help") | Some("-h") | None => {
             print!("{USAGE}\n{}", pyro_agent::AGENT_COMMANDS_HELP);
             ExitCode::SUCCESS

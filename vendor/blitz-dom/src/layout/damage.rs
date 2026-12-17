@@ -181,6 +181,11 @@ impl BaseDocument {
             return RestyleDamage::empty();
         };
         let mut damage = own_damage;
+        if !self.anchor_transform_dirty.is_empty() && self.anchor_transform_dirty.remove(&node_id) {
+            damage |= ONLY_RELAYOUT;
+        }
+        #[cfg(feature = "svg")]
+        let own_effective_damage = damage;
         if !own_damage.is_empty() {
             if !self.anchor_transform_users.get_mut().is_empty()
                 && let Some((old, blocks)) = self.anchor_transform_users.get_mut().get_mut(&node_id)
@@ -266,10 +271,50 @@ impl BaseDocument {
             }
         }
         damage |= damage_from_children;
-        if !self.anchor_transform_dirty.is_empty() && self.anchor_transform_dirty.remove(&node_id) { damage |= ONLY_RELAYOUT; }
 
         // Put children back
         self.nodes[node_id].children = children;
+
+        // An inline `<svg>` whose own style/attributes did not cause layout damage and whose
+        // descendant damage involves no `<foreignObject>` keeps its CSS layout box and Taffy cache:
+        // mark its `usvg::Tree` stale for lazy materialization (`dirty_inline_svgs`) and keep
+        // damage to `REPAINT` (plus any own stacking-context rebuild).
+        #[cfg(feature = "svg")]
+        let is_svg = self.nodes[node_id]
+            .data
+            .is_element_with_tag_name(&local_name!("svg"));
+        #[cfg(feature = "svg")]
+        let mut svg_paint_only = false;
+        #[cfg(feature = "svg")]
+        if is_svg && (!damage.is_empty() || !damage_from_children.is_empty()) {
+            let own_reaches_layout = reaches_layout(own_effective_damage)
+                || own_effective_damage.intersects(RestyleDamage::RECALCULATE_OVERFLOW | REORDER_CHILDREN);
+            let constructed = self.nodes[node_id].layout_children.borrow().is_some()
+                && self.nodes[node_id].element_data().is_some_and(|e| {
+                    matches!(
+                        e.image_data(),
+                        Some(crate::node::ImageData::Svg(_) | crate::node::ImageData::InlineSvgPending(_))
+                    )
+                });
+            let fo_damage = !damage_from_children.is_empty()
+                && self.svg_damage_involves_foreign_object(node_id);
+            if !own_reaches_layout && constructed && !fo_damage {
+                svg_paint_only = true;
+                if !damage_from_children.is_empty()
+                    || own_effective_damage.contains(RestyleDamage::REPAINT)
+                {
+                    self.dirty_inline_svgs.insert(node_id);
+                    self.viewport_svgs.borrow_mut().remove(&node_id);
+                    self.unfiltered_svgs.borrow_mut().remove(&node_id);
+                }
+                let mut kept = own_effective_damage;
+                if !damage_from_children.is_empty() {
+                    kept.insert(RestyleDamage::REPAINT);
+                }
+                damage = kept;
+                pos_child = false;
+            }
+        }
 
         if reorder {
             damage.insert(CONSTRUCT_FC);
@@ -294,13 +339,10 @@ impl BaseDocument {
 
         // An inline `<svg>` is rendered from a snapshot of its subtree (with
         // `currentColor` resolved) taken during box construction, so it must be
-        // rebuilt whenever the style of the `<svg>` or any descendant changes.
+        // rebuilt whenever the style of the `<svg>` or any descendant changes
+        // (unless handled via `svg_paint_only` above).
         #[cfg(feature = "svg")]
-        if !damage.is_empty()
-            && self.nodes[node_id]
-                .data
-                .is_element_with_tag_name(&local_name!("svg"))
-        {
+        if !damage.is_empty() && is_svg && !svg_paint_only {
             damage.insert(CONSTRUCT_BOX);
         }
 
@@ -409,6 +451,57 @@ impl BaseDocument {
 
         // Propagate damage to parent
         damage_for_parent
+    }
+
+    /// Returns `true` if any damaged descendant path under `svg_id` involves a `<foreignObject>`
+    /// (existing `<foreignObject>` detached/removed/damaged, or newly added/revealed one).
+    #[cfg(feature = "svg")]
+    fn svg_damage_involves_foreign_object(&self, svg_id: NodeId) -> bool {
+        if let Some(foreign_objects) = self.svg_foreign_objects.get(&svg_id) {
+            for &fo in foreign_objects {
+                let Some(mut cur) = self.nodes.get(fo) else {
+                    return true;
+                };
+                if !cur.flags.is_in_document() || !cur.has_no_damage_below() {
+                    return true;
+                }
+                loop {
+                    let Some(pid) = cur.parent else {
+                        return true;
+                    };
+                    if pid == svg_id {
+                        break;
+                    }
+                    let Some(parent) = self.nodes.get(pid) else {
+                        return true;
+                    };
+                    if parent.damage().is_some_and(|d| !d.is_empty()) {
+                        return true;
+                    }
+                    cur = parent;
+                }
+            }
+        }
+        let mut stack: Vec<NodeId> = self.nodes[svg_id]
+            .children
+            .iter()
+            .copied()
+            .filter(|&cid| self.nodes.get(cid).is_some_and(|n| !n.has_no_damage_below()))
+            .collect();
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.nodes.get(id) else {
+                continue;
+            };
+            if super::construct::is_foreign_object(node) {
+                return true;
+            }
+            for &cid in &node.children {
+                if self.nodes.get(cid).is_some_and(|n| !n.has_no_damage_below()) {
+                    stack.push(cid);
+                }
+            }
+        }
+        false
     }
 
     /// Notes `node_id` in its table if it is a table cell: to transform and visit in the paint

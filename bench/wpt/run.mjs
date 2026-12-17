@@ -20,21 +20,22 @@
 // same worker (window.open popups, focus, storage), which changes with sharding; --reuse-context keeps one context
 // per worker, as this runner used to.
 // Reads window.__pyroWptReport, the shim's object, which a page's own global `report` cannot replace (bench/wpt/testharnessreport.js, served by serve.mjs) once the harness completes.
-import { createRequire } from 'node:module';
 import { spawn, execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_DIRS, REFTEST_DIRS, allDirs, discover, discoverReftests, plan, shard, readBaselineAt, readJson } from './lib.mjs';
+import { DEFAULT_DIRS, REFTEST_DIRS, allDirs, discover, discoverReftests, plan, shard, readBaselineAt, readJson, requireBench } from './lib.mjs';
 import { REFTEST_CONTEXT, reftestEnv, runReftest, testharnessEnv } from './reftest.mjs';
 import { CRASHTEST_DIRS, discoverCrashtests, runCrashtest } from './crashtest.mjs';
+import { PRINT_REFTEST_DIRS, discoverPrintReftests, runPrintReftest } from './print-reftest.mjs';
+import { AAMTEST_DIRS, discoverAamtests } from './aamtest.mjs';
+import { WDSPEC_DIRS, discoverWdspec, runPytestSuite } from './wdspec.mjs';
+import { TEST262_DIRS, discoverTest262, runTest262Suite } from './test262.mjs';
 import { BROWSER_HOST, readLogTail, startProxy, startWptserve } from './wptserve.mjs';
 import { installTestdriver } from './testdriver.mjs';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const require = createRequire(path.join(HERE, '..', 'package.json'));
-const { chromium } = require('playwright-core');
 
 const argv = process.argv.slice(2);
 const opt = (k, d) => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : d; };
@@ -42,10 +43,19 @@ const WPT = path.resolve(opt('--wpt'));
 const [LABEL, BIN] = (opt('--bin', 'x=') ?? '').split(/=(.*)/s);
 const OUT = opt('--out');
 const KIND = opt('--kind', 'testharness');
-if (!['testharness', 'reftest', 'crashtest'].includes(KIND)) throw new Error(`--kind ${KIND}: expected testharness, reftest or crashtest`);
-const KIND_DIRS = KIND === 'reftest' ? REFTEST_DIRS : KIND === 'crashtest' ? CRASHTEST_DIRS : DEFAULT_DIRS;
-// Reftests and crashtests render: the reftest environment and viewport, and a page whose browser died runs again alone.
-const RENDERS = KIND !== 'testharness';
+const KIND_MAP = {
+  testharness: DEFAULT_DIRS,
+  reftest: REFTEST_DIRS,
+  crashtest: CRASHTEST_DIRS,
+  'print-reftest': PRINT_REFTEST_DIRS,
+  aamtest: AAMTEST_DIRS,
+  wdspec: WDSPEC_DIRS,
+  test262: TEST262_DIRS,
+};
+if (!Object.hasOwn(KIND_MAP, KIND)) throw new Error(`--kind ${KIND}: expected ${Object.keys(KIND_MAP).join(', ')}`);
+const KIND_DIRS = KIND_MAP[KIND];
+// Reftests, crashtests and print-reftests render: the reftest environment and viewport, and a page whose browser died runs again alone.
+const RENDERS = KIND === 'reftest' || KIND === 'crashtest' || KIND === 'print-reftest';
 // --dirs all: every directory of the checkout (fetch-wpt.sh --all), the kind's own first.
 const DIRS = opt('--dirs') === 'all' ? (KIND_DIRS.includes('.') ? KIND_DIRS : allDirs(WPT, KIND_DIRS)) : opt('--dirs', KIND_DIRS.join(',')).split(',');
 const JOBS = Number(opt('--jobs', 6));
@@ -74,7 +84,19 @@ if (!(SHARD >= 0 && SHARD < SHARDS)) throw new Error(`--shard ${opt('--shard')}:
 if (!(REPEAT >= 1)) throw new Error(`--repeat ${opt('--repeat')}: expected N >= 1`);
 
 function selectTests() {
-  const { tests, excluded, info } = KIND === 'reftest' ? discoverReftests(WPT, DIRS, { wptserve: WPTSERVE, testdriver: TESTDRIVER }) : KIND === 'crashtest' ? discoverCrashtests(WPT, DIRS, { wptserve: WPTSERVE, testdriver: TESTDRIVER }) : discover(WPT, DIRS, { sampleEncoding: SAMPLE, wptserve: WPTSERVE, testdriver: TESTDRIVER, workerGlobals });
+  const { tests, excluded, info } = KIND === 'reftest'
+    ? discoverReftests(WPT, DIRS, { wptserve: WPTSERVE, testdriver: TESTDRIVER })
+    : KIND === 'crashtest'
+      ? discoverCrashtests(WPT, DIRS, { wptserve: WPTSERVE, testdriver: TESTDRIVER })
+      : KIND === 'print-reftest'
+        ? discoverPrintReftests(WPT, DIRS, { wptserve: WPTSERVE, testdriver: TESTDRIVER })
+        : KIND === 'aamtest'
+          ? discoverAamtests(WPT, DIRS)
+          : KIND === 'wdspec'
+            ? discoverWdspec(WPT, DIRS)
+            : KIND === 'test262'
+              ? discoverTest262(WPT, DIRS)
+              : discover(WPT, DIRS, { sampleEncoding: SAMPLE, wptserve: WPTSERVE, testdriver: TESTDRIVER, workerGlobals });
   let sel = tests;
   const M = opt('--match') && new RegExp(opt('--match'));
   if (M) sel = sel.filter((t) => M.test(t.url));
@@ -133,7 +155,7 @@ if (!BASE && WPTSERVE) {
     probing = false;
     if (misses >= 3) serverLost(`(wptserve) stopped answering; log: ${wptserve.logFile}`, wptserve.logFile);
   }, 10000).unref();
-} else if (!BASE) {
+} else if (!BASE && KIND !== 'wdspec' && KIND !== 'aamtest' && KIND !== 'test262') {
   server = spawn(process.execPath, [path.join(HERE, 'serve.mjs'), WPT, '0'], { stdio: ['ignore', 'pipe', 'inherit'] });
   const line = await new Promise((r, j) => {
     readline.createInterface({ input: server.stdout }).once('line', r);
@@ -142,6 +164,26 @@ if (!BASE && WPTSERVE) {
   BASE = `http://127.0.0.1:${line.match(/(\d+)$/)[1]}`;
   server.once('exit', (code) => { if (!finishing) serverLost(`(serve.mjs) exited (${code})`); });
 }
+
+if (KIND === 'wdspec' || KIND === 'aamtest' || KIND === 'test262') {
+  const tStart = Date.now();
+  const out = KIND === 'test262'
+    ? await runTest262Suite({ wpt: WPT, bin: BIN, tests, jobs: JOBS, timeout: TIMEOUT, label: LABEL })
+    : await runPytestSuite({ wpt: WPT, bin: BIN, tests, jobs: JOBS, timeout: TIMEOUT, longTimeout: LONG, wptserve, proxy, label: LABEL });
+  const wallMs = Date.now() - tStart;
+  const ru = process.resourceUsage();
+  const run = {
+    label: LABEL, bin: BIN, kind: KIND, mode: GATE ? 'gate' : 'full', shard: `${SHARD}/${SHARDS}`, dirs: opt('--dirs') === 'all' ? ['all'] : DIRS, jobs: JOBS,
+    restricted: RESTRICTED, reuseContext: REUSE, server: SERVER, testdriver: TESTDRIVER, workerGlobals, wptRevision: WPT_REVISION, discovered, plan: tests.map((t) => t.url), skipped,
+    wallMs, loopLagMs: { p50: 0, p99: 0, max: 0, samples: 0 }, browserCpuS: out.browserCpuS, runnerCpuS: (ru.userCPUTime + ru.systemCPUTime) / 1e6, serverCpuS: 0,
+    restarts: out.restarts, watchdogKills: out.watchdogKills, excluded, ...(info ? { info } : {}), results: out.results,
+  };
+  if (OUT) fs.writeFileSync(OUT, JSON.stringify(run));
+  console.error(`${LABEL}: done ${tests.length} pages in ${(wallMs / 1000).toFixed(1)} s`);
+  wptserve?.stop();
+  process.exit(0);
+}
+const { chromium } = requireBench('playwright-core');
 
 // The origin a page loads from, as wptrunner picks it from the file name under wptserve: `.https.` (and
 // `.serviceworker.`) pages over https, `.www.` pages from the www subdomain. `.h2.` names and `?wpt_flags=h2` from wptserve's HTTP/2 server (the h2 port, https); `?wpt_flags=https` over https.
@@ -279,6 +321,7 @@ async function runOne(slot, t, gen) {
   const page = await openPage(slot, t);
   if (KIND === 'reftest') return runReftest(page, t, baseFor(t.url), t.limit);
   if (KIND === 'crashtest') return runCrashtest(page, t, baseFor(t.url), t.limit);
+  if (KIND === 'print-reftest') return runPrintReftest(page, t, baseFor(t.url), t.limit);
   const forcedColors = t.url.startsWith('forced-colors-mode/');
   const fcCdp = forcedColors ? await page.context().newCDPSession(page) : null;
   if (fcCdp) await fcCdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'forced-colors', value: 'active' }] });
@@ -503,7 +546,7 @@ async function worker(q) {
     }
     if (r.status === 'hang') { slot.browser = slot.ctx = slot.page = null; restarts++; await restartBrowser(gen); }
     if (r.status === 'timeout') await resetSlot(slot);
-    const { est, limit, retried, solo: alone, refs, fuzzy, viewport, ...meta } = t;
+    const { est, limit, retried, solo: alone, refs, fuzzy, viewport, deviceScaleFactor, pageRanges, ...meta } = t;
     inflight.delete(w);
     trace(`end ${w} ${t.url} ${r.status} ${r.ms ?? ''}`);
     // A reftest's stage timings, and the worker's own time around the page (`gap`: from the previous page's end to

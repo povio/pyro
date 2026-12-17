@@ -214,6 +214,13 @@ pub(crate) fn module_source_with_url(source: &str, url: &str) -> String {
 
 /// What [`module_source_with_url`] puts before the source.
 pub(crate) fn module_prefix(url: &str) -> String {
+    if url.bytes().all(|b| (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\') {
+        let mut out = String::with_capacity("import.meta.url = \"\";\n".len() + url.len());
+        out.push_str("import.meta.url = \"");
+        out.push_str(url);
+        out.push_str("\";\n");
+        return out;
+    }
     let url = serde_json::to_string(url)
         .expect("a URL string is serializable")
         .replace('\u{2028}', "\\u2028")
@@ -5539,5 +5546,22 @@ mod tests {
         other.dispose();
         assert!(gone(&keep, "foreign"));
         assert!(!gone(&keep, "Function('')"));
+    }
+
+    #[test]
+    fn module_prefix_fast_path_matches_json_escaping() {
+        for url in [
+            "http://127.0.0.1:5173/src/main.tsx?t=123",
+            "https://example.com/a/b/c.js#hash",
+            "http://example.com/with\"quote\\slash\nnewline\u{2028}ls\u{2029}ps\u{e9}",
+            "http://example.com/\x00\x1f\x7f",
+            "",
+        ] {
+            let expected = format!(
+                "import.meta.url = {};\n",
+                serde_json::to_string(url).unwrap().replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029")
+            );
+            assert_eq!(super::module_prefix(url), expected, "{url:?}");
+        }
     }
 }

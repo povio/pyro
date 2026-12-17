@@ -139,6 +139,12 @@ pub(crate) struct Mirror {
     /// Per-page geometry caches (boxes, transforms, inline fragments), stored
     /// directly on the mirror so queries do one page lookup instead of two.
     pub(crate) geometry: crate::geometry::Geometry,
+    /// Screen viewport saved by `paint_paper` while the mirror stays in print
+    /// layout; restored lazily on the next screen-mode sync or paint.
+    pub(crate) pending_screen_viewport: Option<blitz_traits::shell::Viewport>,
+    /// `((initial, holds), shrink)` cached while the mirror stays in print
+    /// layout (`pending_screen_viewport.is_some()`).
+    pub(crate) print_layout_size: Option<(((f32, f32), (f32, f32)), f64)>,
     /// Metadata of the last `Area::Viewport` live capture cached on `RenderWorker`,
     /// enabling zero-copy dirty-rect partial rasterization without a second `BaseDocument`.
     pub(crate) live_fb_meta: Option<crate::LiveFbMeta>,
@@ -579,6 +585,8 @@ impl Mirror {
             dom_slots,
             extra_nodes,
             geometry: Default::default(),
+            pending_screen_viewport: None,
+            print_layout_size: None,
             live_fb_meta: None,
             last_fast_style_only_safe: false,
             has_vtt_overlays: false,
@@ -751,6 +759,8 @@ impl Mirror {
             dom_slots,
             extra_nodes,
             geometry: Default::default(),
+            pending_screen_viewport: None,
+            print_layout_size: None,
             live_fb_meta: None,
             last_fast_style_only_safe: false,
             has_vtt_overlays: false,

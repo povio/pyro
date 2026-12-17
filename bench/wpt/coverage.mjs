@@ -12,6 +12,10 @@ import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_DIRS, NON_TEST_TOP, REFTEST_DIRS, discover, discoverReftests } from './lib.mjs';
 import { discoverCrashtests } from './crashtest.mjs';
+import { discoverPrintReftests } from './print-reftest.mjs';
+import { discoverAamtests } from './aamtest.mjs';
+import { discoverWdspec } from './wdspec.mjs';
+import { discoverTest262 } from './test262.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const argv = process.argv.slice(2);
@@ -46,25 +50,25 @@ const under = (rel, dirs) => dirs.some((d) => d === '.' || rel === d || rel.star
 
 // Kinds no runner of ours takes, with the reason.
 const NO_RUNNER = {
-  'print-reftest': 'print reftest (no print runner)',
   manual: 'manual test',
   visual: 'visual test (no reference)',
-  wdspec: 'wdspec (WebDriver, Python)',
-  aamtest: 'accessibility API test',
-  test262: 'test262 (JavaScript engine suite)',
 };
-const WORKER = /\.(worker|sharedworker|serviceworker|sharedworker-module|serviceworker-module|worker-module)\.html/;
+const WORKER = /\.(worker|sharedworker|serviceworker|audioworklet|sharedworker-module|serviceworker-module|worker-module)\.html/;
 const SHADOWREALM = /\.any\.shadowrealm[\w-]*\.html|\.shadowrealm[\w-]*\.html/;
 
 const m = await manifest();
 const top = fs.readdirSync(WPT, { withFileTypes: true }).filter((e) => e.isDirectory() && !e.name.startsWith('.') && !NON_TEST_TOP.includes(e.name)).map((e) => e.name).sort();
 
-const th = { reasons: new Map() }, rt = { reasons: new Map() }, ct = { reasons: new Map() };
-th.urls = new Set(discover(WPT, top, { reasons: th.reasons }).tests.map((t) => t.url));
+const th = { reasons: new Map() }, rt = { reasons: new Map() }, ct = { reasons: new Map() }, prt = { reasons: new Map() }, aam = { reasons: new Map() }, wd = { reasons: new Map() }, t262 = { reasons: new Map() };
+th.urls = new Set(discover(WPT, top, { reasons: th.reasons, wptserve: true, testdriver: true, workerGlobals: true }).tests.map((t) => t.url));
 rt.urls = new Set(discoverReftests(WPT, top, { reasons: rt.reasons, wptserve: true, testdriver: true }).tests.map((t) => t.url));
 ct.urls = new Set(discoverCrashtests(WPT, ['.'], { reasons: ct.reasons, wptserve: true, testdriver: true }).tests.map((t) => t.url));
-const GATE_DIRS = { testharness: DEFAULT_DIRS, reftest: REFTEST_DIRS, crashtest: ['.'] };
-const DISC = { testharness: th, reftest: rt, crashtest: ct };
+prt.urls = new Set(discoverPrintReftests(WPT, ['.'], { reasons: prt.reasons, wptserve: true, testdriver: true }).tests.map((t) => t.url));
+aam.urls = new Set(discoverAamtests(WPT, ['.']).tests.map((t) => t.url));
+wd.urls = new Set(discoverWdspec(WPT, ['webdriver', 'infrastructure']).tests.map((t) => t.url));
+t262.urls = new Set(discoverTest262(WPT, ['third_party/test262/test', 'infrastructure/test262']).tests.map((t) => t.url));
+const GATE_DIRS = { testharness: ['.'], reftest: ['.'], crashtest: ['.'], 'print-reftest': ['.'], aamtest: ['.'], wdspec: ['.'], test262: ['.'] };
+const DISC = { testharness: th, reftest: rt, crashtest: ct, 'print-reftest': prt, aamtest: aam, wdspec: wd, test262: t262 };
 
 function* leaves(tree, prefix = '') {
   for (const [k, v] of Object.entries(tree)) {
@@ -75,7 +79,7 @@ function* leaves(tree, prefix = '') {
 
 const blank = () => ({ total: 0, gate: 0, runnable: 0, notRun: {} });
 const kinds = {}, areas = {};
-const seen = { testharness: new Set(), reftest: new Set(), crashtest: new Set() };
+const seen = Object.fromEntries(Object.keys(DISC).map((k) => [k, new Set()]));
 const count = (kind, area, status, reason) => {
   for (const o of [(kinds[kind] ??= blank()), ((areas[area] ??= {})[kind] ??= blank())]) {
     o.total++;
