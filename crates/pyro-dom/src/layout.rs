@@ -1116,6 +1116,20 @@ impl Layout {
             dom.element(id).is_ok_and(|e| e.is_html() && &*e.name.local == "style")
                 && may_declare(&dom.child_text_content(id))
         };
+        if !dom.tracked_styles_overflow {
+            if dom.tracked_styles.is_empty() {
+                return false;
+            }
+            if dom.shadow_root_count() == 0 {
+                let Ok(doc_idx) = dom.check(self.style.document()) else { return false };
+                return dom.tracked_styles.iter().any(|&idx| {
+                    dom.slot_live(idx)
+                        && dom.n(idx).in_document_tree()
+                        && dom.n(idx).owner_doc == doc_idx
+                        && in_style(dom.id_of(idx))
+                });
+            }
+        }
         // pyro: a shadow tree's `<style>` inserted in this task has no registered sheet yet and
         // is not among the document's descendants; its `@font-face` is declared all the same
         // (`document.fonts.ready` waits for the face its styles ask for, WPT css-shadow font-face-*).
@@ -9932,9 +9946,24 @@ impl Layout {
             if self.computed(dom, el).display_contents {
                 return declared.map(Cow::Owned).unwrap_or(Cow::Borrowed("auto"));
             }
+            let el_style = self.style.stylo_style(dom, el);
             // Descendants of a replaced element (via CSS `content: <image>` or HTML replaced/void
             // controls/media) generate no box (css-content-3, css-pseudo `pseudo-replaced-elements`).
+            // Also check ancestor transforms in the same single ancestor walk.
+            let mut has_transform = false;
+            if let Some(s) = el_style.as_ref() {
+                use style::values::computed::{Rotate, Scale, Translate};
+                let box_style = s.get_box();
+                if !box_style.transform.0.is_empty()
+                    || !matches!(box_style.scale, Scale::None)
+                    || !matches!(box_style.rotate, Rotate::None)
+                    || !matches!(box_style.translate, Translate::None)
+                {
+                    has_transform = true;
+                }
+            }
             {
+                use style::values::computed::{Rotate, Scale, Translate};
                 use style::values::generics::counters::{Content, ContentItem};
                 let mut cur = dom.parent_element(el).ok().flatten();
                 while let Some(anc) = cur {
@@ -9948,13 +9977,27 @@ impl Layout {
                         ) {
                             return declared.map(Cow::Owned).unwrap_or(Cow::Borrowed("auto"));
                         }
+                        if !has_transform {
+                            let box_style = anc_style.get_box();
+                            if !box_style.transform.0.is_empty()
+                                || !matches!(box_style.scale, Scale::None)
+                                || !matches!(box_style.rotate, Rotate::None)
+                                || !matches!(box_style.translate, Translate::None)
+                            {
+                                has_transform = true;
+                            }
+                        }
                     }
                     cur = dom.parent_element(anc).ok().flatten();
                 }
             }
             // A non-replaced inline box has no used width or height: the computed value stands (CSSOM
             // resolved value: the property does not apply; WPT cssom `getComputedStyle-resolved-min-max-clamping`).
-            if self.style.computed_display(dom, el).as_deref() == Some("inline") {
+            let is_inline = match el_style.as_ref() {
+                Some(s) => s.get_box().display == style::values::specified::box_::Display::Inline,
+                None => self.style.computed_display(dom, el).as_deref() == Some("inline"),
+            };
+            if is_inline {
                 let is_rendered_legend = || {
                     dom.parent_element(el).ok().flatten().is_some_and(|p| {
                         dom.element(p).is_ok_and(|pe| pe.is_html() && &*pe.name.local == "fieldset")
@@ -10012,34 +10055,18 @@ impl Layout {
             }
             // The used size: content box, or border box under `box-sizing: border-box`.
             let Some(b) = self.layout_box(dom, el) else { return Cow::Borrowed("auto") };
-            if !self.style.style_overridden() {
-                use style::values::computed::{Rotate, Scale, Translate};
-                let mut cur = Some(el);
-                let mut has_transform = false;
-                while let Some(node) = cur {
-                    if let Some(s) = self.style.stylo_style(dom, node) {
-                        let box_style = s.get_box();
-                        if !box_style.transform.0.is_empty()
-                            || !matches!(box_style.scale, Scale::None)
-                            || !matches!(box_style.rotate, Rotate::None)
-                            || !matches!(box_style.translate, Translate::None)
-                        {
-                            has_transform = true;
-                            break;
-                        }
-                    }
-                    cur = dom.parent_element(node).ok().flatten();
-                }
-                if has_transform {
-                    if let Some(used) = self.synced_geometry_source(dom)
-                        .and_then(|source| source.resolved_style_value(crate::snapshot::render_key(el), name))
-                        .filter(|value| value.ends_with("px"))
-                    {
-                        return Cow::Owned(used);
-                    }
+            if !self.style.style_overridden() && has_transform {
+                if let Some(used) = self.synced_geometry_source(dom)
+                    .and_then(|source| source.resolved_style_value(crate::snapshot::render_key(el), name))
+                    .filter(|value| value.ends_with("px"))
+                {
+                    return Cow::Owned(used);
                 }
             }
-            let border_box = self.style.computed_value(dom, el, "box-sizing").as_deref() == Some("border-box");
+            let border_box = match el_style.as_ref() {
+                Some(s) => s.get_position().box_sizing == style::computed_values::box_sizing::T::BorderBox,
+                None => self.style.computed_value(dom, el, "box-sizing").as_deref() == Some("border-box"),
+            };
             let (size, start, end) =
                 if name == "width" { (b.rect.width, LEFT, RIGHT) } else { (b.rect.height, TOP, BOTTOM) };
             let inset =

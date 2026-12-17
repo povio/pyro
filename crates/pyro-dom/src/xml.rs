@@ -1164,6 +1164,7 @@ fn create(dom: &mut Dom, kind: NodeKind, owner: u32) -> (u32, u32) {
             if e.is_html() {
                 // `<base>` elements make `document_base_url` look for one.
                 dom.base_seen |= &*e.name.local == "base";
+                dom.meta_seen |= &*e.name.local == "meta";
                 match &*e.name.local {
                     "select" => dom.select_seen = true,
                     "iframe" | "frame" | "object" | "embed" => {

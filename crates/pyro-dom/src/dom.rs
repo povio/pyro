@@ -254,6 +254,20 @@ pub struct IntrinsicDims {
     pub ratio: Option<f64>,
 }
 
+/// Cached per-shadow-root slot lookup and assignment tables, invalidated on `Dom::version`.
+#[derive(Default)]
+struct ShadowSlotCache {
+    by_name: rustc_hash::FxHashMap<Box<str>, u32>,
+    assigned: Option<rustc_hash::FxHashMap<u32, Vec<u32>>>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SummaryUpdate {
+    None,
+    AddPlain,
+    Full,
+}
+
 pub struct Dom {
     pub(crate) blob_hyperlinks: Option<Box<crate::blob_hyperlinks::BlobHyperlinks>>,
     /// Process-unique id (caches keyed by DOM identity and `version`).
@@ -263,6 +277,9 @@ pub struct Dom {
     walk: Vec<Walk>,
     /// Lazily-built Euler-tour `(enter, exit)` + `subtree_mask` cache (`select_query::EulerWalk`).
     pub(crate) euler_cache: std::cell::RefCell<Option<crate::select_query::EulerWalk>>,
+    pub(crate) has_euler_cache: std::cell::Cell<bool>,
+    /// Lazy per-shadow-root slot lookup/assignment cache, keyed by `Dom::version`.
+    slot_cache: std::cell::RefCell<Option<(u64, rustc_hash::FxHashMap<u32, ShadowSlotCache>)>>,
     /// Per-element connect generation for active CSS animations/transitions: bumped when an
     /// animated element (or any ancestor) is disconnected from the document, even if re-parented
     /// in the same task.
@@ -327,6 +344,8 @@ pub struct Dom {
     candidates: Vec<u32>,
     /// A `<base>` element was created; until then no document walks for one.
     pub(crate) base_seen: bool,
+    /// A `<meta>` element was created; until then `page_color_scheme` skips walking the DOM.
+    pub(crate) meta_seen: bool,
     /// Bumped whenever a document's viewport `<meta>` changes
     /// (`Dom::viewport_meta_version`).
     pub(crate) viewport_meta_version: u64,
@@ -424,7 +443,7 @@ pub struct Dom {
     custom_definition_owners: rustc_hash::FxHashMap<u32, CustomDefinitionOwner>,
     /// Shadow roots ever attached (selective style invalidation does not
     /// model slot assignment, so consumers fall back to full invalidation).
-    shadow_roots: u32,
+    pub(crate) shadow_roots: u32,
     /// Elements created by the parser or cloned with `on*` attributes whose
     /// handlers the bindings have not compiled yet.
     pending_inline_handlers: Vec<NodeId>,
@@ -578,6 +597,8 @@ impl Dom {
             slots: Vec::new(),
             walk: Vec::new(),
             euler_cache: std::cell::RefCell::new(None),
+            has_euler_cache: std::cell::Cell::new(false),
+            slot_cache: std::cell::RefCell::new(None),
             animated_nodes: std::cell::RefCell::new(rustc_hash::FxHashMap::default()),
             has_semantic_index: std::cell::Cell::new(false),
             free: Vec::new(),
@@ -642,6 +663,7 @@ impl Dom {
             cleared_adopted_shadow_roots: Vec::new(),
             pending_shadow_adopted: Vec::new(),
             base_seen: false,
+            meta_seen: false,
             viewport_meta_version: 0,
             parsing_written: false,
             media_seen: false,
@@ -2019,6 +2041,9 @@ impl Dom {
     /// color schemes.
     pub fn page_color_scheme(&self, doc: NodeId) -> style::values::specified::color::ColorSchemeFlags {
         use style::values::specified::color::ColorSchemeFlags;
+        if !self.meta_seen {
+            return ColorSchemeFlags::empty();
+        }
         let Ok(doc_idx) = self.check(doc) else { return ColorSchemeFlags::empty() };
         let mut i = doc_idx;
         while i != NIL {
@@ -2642,6 +2667,7 @@ impl Dom {
     fn create_element_in_owner(&mut self, owner: u32, name: QualName, push_candidate: bool) -> u32 {
         let is_template = name.ns == ns!(html) && name.local == local_name!("template");
         self.base_seen |= name.local == local_name!("base");
+        self.meta_seen |= name.local == local_name!("meta");
         let mut track_iframe = false;
         let mut track_resource = false;
         match name.local {
@@ -2673,13 +2699,7 @@ impl Dom {
             _ => {}
         }
         self.selectedcontent_seen |= name.ns == ns!(html) && &*name.local == "selectedcontent";
-        let data = match self.free_elements.pop() {
-            Some(mut recycled) => {
-                recycled.reset(name);
-                recycled
-            }
-            None => Box::new(ElementData::new(name)),
-        };
+        let data = self.take_or_new_element(name);
         let idx = self.alloc_raw(NodeKind::Element(data), owner);
         self.track_removal_node(idx, track_iframe, track_resource);
         if !self.registry_associations.is_empty() {
@@ -2694,6 +2714,17 @@ impl Dom {
             self.candidates.push(idx);
         }
         idx
+    }
+
+    #[inline]
+    pub(crate) fn take_or_new_element(&mut self, name: QualName) -> Box<ElementData> {
+        match self.free_elements.pop() {
+            Some(mut recycled) => {
+                recycled.reset(name);
+                recycled
+            }
+            None => Box::new(ElementData::new(name)),
+        }
     }
 
     /// `document.createElement(localName)`.
@@ -3133,6 +3164,52 @@ impl Dom {
         r
     }
 
+    fn ensure_slot_cache_for<R>(&self, sr: u32, f: impl FnOnce(&mut ShadowSlotCache) -> R) -> R {
+        let ver = self.version;
+        let mut guard = self.slot_cache.borrow_mut();
+        let map = match &mut *guard {
+            Some((v, m)) if *v == ver => m,
+            slot => {
+                *slot = Some((ver, rustc_hash::FxHashMap::default()));
+                &mut slot.as_mut().unwrap().1
+            }
+        };
+        let entry = map.entry(sr).or_insert_with(|| {
+            let mut by_name = rustc_hash::FxHashMap::default();
+            let mut cur = self.n(sr).first_child;
+            while cur != NIL {
+                if self.is_slot(cur) {
+                    let sname = self.n(cur).element().and_then(|e| e.attr_local(&local_name!("name"))).unwrap_or("");
+                    if !by_name.contains_key(sname) {
+                        by_name.insert(Box::<str>::from(sname), cur);
+                    }
+                }
+                cur = self.following_in(cur, sr);
+            }
+            ShadowSlotCache { by_name, assigned: None }
+        });
+        f(entry)
+    }
+
+    fn ensure_slot_assigned_map<'a>(&self, host: u32, cache: &'a mut ShadowSlotCache) -> &'a rustc_hash::FxHashMap<u32, Vec<u32>> {
+        cache.assigned.get_or_insert_with(|| {
+            let mut assigned: rustc_hash::FxHashMap<u32, Vec<u32>> = rustc_hash::FxHashMap::default();
+            if !cache.by_name.is_empty() {
+                let mut c = self.n(host).first_child;
+                while c != NIL {
+                    if matches!(self.n(c).kind, NodeKind::Element(_) | NodeKind::Text(_)) {
+                        let sname = self.n(c).element().and_then(|e| e.attr_local(&local_name!("slot"))).unwrap_or("");
+                        if let Some(&slot_idx) = cache.by_name.get(sname) {
+                            assigned.entry(slot_idx).or_default().push(c);
+                        }
+                    }
+                    c = self.n(c).next;
+                }
+            }
+            assigned
+        })
+    }
+
     /// DOM "find a slot": by name, or (a root assigning manually) the slot whose manually
     /// assigned nodes hold `i` (`HTMLSlotElement.assign()`).
     pub(crate) fn find_slot(&self, i: u32, open_only: bool) -> Option<u32> {
@@ -3159,16 +3236,7 @@ impl Dom {
             });
         }
         let name = self.n(i).element().and_then(|e| e.attr_local(&local_name!("slot"))).unwrap_or("");
-        let mut cur = self.n(sr).first_child;
-        while cur != NIL {
-            if self.is_slot(cur)
-                && self.n(cur).element().and_then(|e| e.attr_local(&local_name!("name"))).unwrap_or("") == name
-            {
-                return Some(cur);
-            }
-            cur = self.following_in(cur, sr);
-        }
-        None
+        self.ensure_slot_cache_for(sr, |cache| cache.by_name.get(name).copied())
     }
 
     /// Those of `kids` (children of the shadow host `host`) no slot of its shadow tree takes, as
@@ -3244,7 +3312,8 @@ impl Dom {
     }
 
     pub(crate) fn has_slot_assigned(&self, slot: u32) -> bool {
-        let host = match &self.n(self.root_idx(slot)).kind {
+        let sr = self.root_idx(slot);
+        let host = match &self.n(sr).kind {
             NodeKind::Fragment(f) if f.shadow.is_some() && f.flags & shadow_flags::MANUAL_SLOTS != 0 => {
                 let Some(list) = self.slot_state.manual.get(&self.id_of(slot)) else { return false };
                 return list
@@ -3255,11 +3324,18 @@ impl Dom {
             NodeKind::Fragment(f) if f.shadow.is_some() => f.host,
             _ => return false,
         };
-        self.child_idx_iter(host).any(|c| self.find_slot(c, false) == Some(slot))
+        if host == NIL {
+            return false;
+        }
+        self.ensure_slot_cache_for(sr, |cache| {
+            let assigned = self.ensure_slot_assigned_map(host, cache);
+            assigned.get(&slot).is_some_and(|v| !v.is_empty())
+        })
     }
 
     pub(crate) fn slot_assigned(&self, slot: u32) -> Vec<u32> {
-        let host = match &self.n(self.root_idx(slot)).kind {
+        let sr = self.root_idx(slot);
+        let host = match &self.n(sr).kind {
             NodeKind::Fragment(f) if f.shadow.is_some() && f.flags & shadow_flags::MANUAL_SLOTS != 0 => {
                 // DOM "find slottables" of a manually assigning root: the slot's manually
                 // assigned nodes that are children of the host, in the order they were given.
@@ -3275,7 +3351,13 @@ impl Dom {
             NodeKind::Fragment(f) if f.shadow.is_some() => f.host,
             _ => return Vec::new(),
         };
-        self.child_idx_iter(host).filter(|&c| self.find_slot(c, false) == Some(slot)).collect()
+        if host == NIL {
+            return Vec::new();
+        }
+        self.ensure_slot_cache_for(sr, |cache| {
+            let assigned = self.ensure_slot_assigned_map(host, cache);
+            assigned.get(&slot).cloned().unwrap_or_default()
+        })
     }
 
     /// DOM "find flattened slottables".
@@ -3658,11 +3740,13 @@ impl Dom {
         if anc == node {
             return true;
         }
-        if let Ok(guard) = self.euler_cache.try_borrow() {
-            if let Some(walk) = guard.as_ref().filter(|w| w.tree_version == self.tree_version()) {
-                if let (Some(ea), Some(en)) = (walk.entry_by_idx(anc), walk.entry_by_idx(node)) {
-                    if ea.is_present() && en.is_present() {
-                        return ea.is_inclusive_ancestor_of(en);
+        if self.has_euler_cache.get() {
+            if let Ok(guard) = self.euler_cache.try_borrow() {
+                if let Some(walk) = guard.as_ref().filter(|w| w.tree_version == self.tree_version()) {
+                    if let (Some(ea), Some(en)) = (walk.entry_by_idx(anc), walk.entry_by_idx(node)) {
+                        if ea.is_present() && en.is_present() {
+                            return ea.is_inclusive_ancestor_of(en);
+                        }
                     }
                 }
             }
@@ -4227,14 +4311,18 @@ impl Dom {
             && !self.selectedcontent_seen
             && self.internals.faces == 0
             && self.nonces.csp_documents.is_empty()
-            && (!self.n(parent).is_connected() || !self.has_any_listeners())
             && !self.reactions.any_custom
             && !self.upgrades.enabled
         {
             let k = nodes[0];
             let p_node = self.n(parent);
             let k_node = self.n(k);
-            if k_node.owner_doc == p_node.owner_doc
+            let no_k_listeners = !p_node.is_connected()
+                || !self.has_any_listeners()
+                || (!self.has_node_listener_or_pin(k)
+                    && (k_node.first_child == NIL || !self.has_node_listener_or_pin(k_node.first_child)));
+            if no_k_listeners
+                && k_node.owner_doc == p_node.owner_doc
                 && matches!(
                     &p_node.kind,
                     NodeKind::Element(pe)
@@ -4460,6 +4548,101 @@ impl Dom {
         debug_assert!(parent != NIL);
         let prev = self.n(node).prev;
         let next = self.n(node).next;
+        if self.n(node).first_child == NIL
+            && self.shadow_roots == 0
+            && !self.mutation.any_registration()
+            && !self.touch_watch_on()
+            && self.live_ranges.is_empty()
+            && self.live_iterators.is_empty()
+            && self.value_ranges.is_empty()
+            && !self.reactions.any_custom
+            && self.internals.faces == 0
+            && self.validation_bubble.is_none()
+            && !self.top_layer.has_any_remove_state()
+            && (!self.n(node).is_connected() || self.animated_nodes.borrow().is_empty())
+            && matches!(
+                &self.n(parent).kind,
+                NodeKind::Element(pe)
+                    if pe.is_html()
+                        && !matches!(
+                            pe.name.local,
+                            local_name!("script")
+                                | local_name!("style")
+                                | local_name!("picture")
+                                | local_name!("textarea")
+                                | local_name!("select")
+                        )
+            )
+            && match &self.n(node).kind {
+                NodeKind::Text(_) => true,
+                NodeKind::Element(ke) => {
+                    ke.is_html()
+                        && ke.shadow_root == NIL
+                        && matches!(
+                            ke.name.local,
+                            local_name!("div")
+                                | local_name!("p")
+                                | local_name!("span")
+                                | local_name!("li")
+                                | local_name!("ul")
+                                | local_name!("ol")
+                                | local_name!("tr")
+                                | local_name!("td")
+                                | local_name!("th")
+                                | local_name!("tbody")
+                                | local_name!("thead")
+                                | local_name!("table")
+                                | local_name!("section")
+                                | local_name!("article")
+                                | local_name!("header")
+                                | local_name!("footer")
+                                | local_name!("nav")
+                                | local_name!("main")
+                                | local_name!("aside")
+                                | local_name!("h1")
+                                | local_name!("h2")
+                                | local_name!("h3")
+                                | local_name!("h4")
+                                | local_name!("h5")
+                                | local_name!("h6")
+                                | local_name!("strong")
+                                | local_name!("em")
+                                | local_name!("b")
+                                | local_name!("i")
+                                | local_name!("small")
+                                | local_name!("code")
+                                | local_name!("pre")
+                                | local_name!("blockquote")
+                                | local_name!("br")
+                                | local_name!("hr")
+                                | local_name!("label")
+                                | local_name!("dt")
+                                | local_name!("dd")
+                                | local_name!("dl")
+                                | local_name!("figure")
+                                | local_name!("figcaption")
+                                | local_name!("button")
+                        )
+                }
+                _ => false,
+            }
+        {
+            let doc = self.n(node).owner_doc;
+            let not_focused = !matches!(&self.n(doc).kind, NodeKind::Document(d) if d.focused == node);
+            if not_focused {
+                self.note_removal(node);
+                self.unlink(node);
+                if let Some(e) = self.n_mut(node).element_mut() {
+                    e.set_parser_form(None);
+                }
+                self.bump_tree();
+                if self.journal_mode.get() == JournalMode::Active {
+                    self.note(Change::Removed(parent, node, next));
+                }
+                self.candidates.push(node);
+                return;
+            }
+        }
         if !self.value_ranges.is_empty() && self.is_connected_idx(node) {
             self.disconnect_subtree_value_ranges(node);
         }
@@ -5479,6 +5662,16 @@ impl Dom {
     }
 
     pub(crate) fn edit_attrs<R>(&mut self, i: u32, name: &QualName, f: impl FnOnce(&mut ElementData) -> R) -> R {
+        self.edit_attrs_with_summary(i, name, SummaryUpdate::Full, f)
+    }
+
+    fn edit_attrs_with_summary<R>(
+        &mut self,
+        i: u32,
+        name: &QualName,
+        summary_update: SummaryUpdate,
+        f: impl FnOnce(&mut ElementData) -> R,
+    ) -> R {
         let plain = name.ns == ns!();
         if plain && matches!(&*name.local, "elementtiming" | "containertiming") {
             self.timing_attr_seen = true;
@@ -5561,7 +5754,13 @@ impl Dom {
             }
         }
         if plain {
-            self.resummarize(i);
+            match summary_update {
+                SummaryUpdate::None => {}
+                SummaryUpdate::AddPlain => {
+                    self.walk[i as usize].sum |= attr_bit(&name.local);
+                }
+                SummaryUpdate::Full => self.resummarize(i),
+            }
         }
         if let Some(old) = old_id {
             self.id_attr_changed(i, old);
@@ -5703,7 +5902,12 @@ impl Dom {
         if !self.attr_wtf16.is_empty() {
             self.attr_wtf16.remove(&(i, name.local.to_string()));
         }
-        let old = self.edit_attrs(i, &name, |el| el.replace_attr_value(k, value.into()));
+        let summary_update = if name.ns == ns!() && name.local == local_name!("class") {
+            SummaryUpdate::Full
+        } else {
+            SummaryUpdate::None
+        };
+        let old = self.edit_attrs_with_summary(i, &name, summary_update, |el| el.replace_attr_value(k, value.into()));
         if name.ns == ns!() && name.local == local_name!("style") {
             let el = self.n_mut(i).element_mut().unwrap();
             el.set_semantic_style(None);
@@ -5731,8 +5935,13 @@ impl Dom {
     }
     pub(crate) fn append_attr(&mut self, i: u32, name: QualName, value: &str) {
         self.note_style_attr(i, &name, None);
+        let summary_update = if name.ns == ns!() && name.local == local_name!("class") {
+            SummaryUpdate::Full
+        } else {
+            SummaryUpdate::AddPlain
+        };
         let attr = Attr { name: name.clone(), value: value.into() };
-        self.edit_attrs(i, &name, |el| el.push_attr(attr));
+        self.edit_attrs_with_summary(i, &name, summary_update, |el| el.push_attr(attr));
         if name.ns == ns!() && name.local == local_name!("style") {
             self.note_inline_style(i);
         }
@@ -6315,12 +6524,26 @@ impl Dom {
             let units: Vec<u16> = data.encode_utf16().collect();
             return self.replace_data_wtf16(id, offset, count, &units);
         };
-        let old = s.to_owned();
-        let old_len = utf16_len(&old);
+        let need_old = self.mutation.has_character_data_observer();
+        let old = if need_old { Some(s.to_owned()) } else { None };
+        let has_ranges = !self.live_ranges.is_empty();
+        let old_len = if has_ranges { utf16_len(s) } else { 0 };
+        let unchanged = &s[a..b] == data;
         let old_value = self.tracked_textarea_value(self.n(i).parent);
-        self.n_mut(i).kind.char_data_mut().unwrap().replace_range(a..b, data);
-        let unchanged = self.n(i).kind.char_data() == Some(old.as_str());
-        self.finish_replace_data(i, &old, old_len, offset, count, utf16_len(data), old_value, unchanged);
+        if !unchanged {
+            self.n_mut(i).kind.char_data_mut().unwrap().replace_range(a..b, data);
+        }
+        let added_len = if has_ranges { utf16_len(data) } else { 0 };
+        self.finish_replace_data(
+            i,
+            old.as_deref().unwrap_or(""),
+            old_len,
+            offset,
+            count,
+            added_len,
+            old_value,
+            unchanged,
+        );
         Ok(())
     }
 
@@ -6831,6 +7054,7 @@ impl Dom {
             self.journal = Vec::new();
         }
         self.euler_cache.borrow_mut().take();
+        self.has_euler_cache.set(false);
     }
 
     fn free_slot(&mut self, i: u32, component_root: u32) {

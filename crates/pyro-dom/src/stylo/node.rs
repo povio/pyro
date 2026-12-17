@@ -749,70 +749,128 @@ impl<'a, C: CxSource<'a>> TElement for SNode<'a, C> {
         cached.as_ref().map(|(_, b)| b.borrow_arc())
     }
     fn state(&self) -> ElementState {
-        let mut s = ElementState::empty();
-        let mut set = |pc: PseudoClass, flag: ElementState| {
-            if self.matches(pc) {
-                s |= flag;
-            }
+        let dom = self.cx().dom;
+        let idx = self.i();
+        let Some(e) = dom.n(idx).element() else {
+            return ElementState::empty();
         };
+        let mut s = ElementState::empty();
         // Every state `match_non_ts_pseudo_class` answers from, so
         // invalidation snapshots see each one change.
-        set(PseudoClass::Hover, ElementState::HOVER);
-        set(PseudoClass::Active, ElementState::ACTIVE);
-        set(PseudoClass::Focus, ElementState::FOCUS);
-        set(PseudoClass::FocusWithin, ElementState::FOCUS_WITHIN);
-        set(PseudoClass::FocusVisible, ElementState::FOCUSRING);
-        set(PseudoClass::Checked, ElementState::CHECKED);
-        set(PseudoClass::Indeterminate, ElementState::INDETERMINATE);
-        set(PseudoClass::Disabled, ElementState::DISABLED);
-        set(PseudoClass::Enabled, ElementState::ENABLED);
-        set(PseudoClass::Required, ElementState::REQUIRED);
-        set(PseudoClass::Optional, ElementState::OPTIONAL_);
-        set(PseudoClass::ReadOnly, ElementState::READONLY);
-        set(PseudoClass::ReadWrite, ElementState::READWRITE);
-        set(PseudoClass::Link, ElementState::UNVISITED);
-        set(PseudoClass::PlaceholderShown, ElementState::PLACEHOLDER_SHOWN);
-        set(PseudoClass::Defined, ElementState::DEFINED);
-        set(PseudoClass::Default, ElementState::DEFAULT);
-        set(PseudoClass::Valid, ElementState::VALID);
-        set(PseudoClass::Invalid, ElementState::INVALID);
-        set(PseudoClass::Open, ElementState::OPEN);
-        set(PseudoClass::Modal, ElementState::MODAL);
-        set(PseudoClass::Target, ElementState::URLTARGET);
-        set(PseudoClass::InRange, ElementState::INRANGE);
-        set(PseudoClass::OutOfRange, ElementState::OUTOFRANGE);
-        set(PseudoClass::UserValid, ElementState::USER_VALID);
-        set(PseudoClass::UserInvalid, ElementState::USER_INVALID);
-        set(PseudoClass::InterestSource, style::selector_parser::INTEREST_SOURCE);
-        set(PseudoClass::InterestTarget, style::selector_parser::INTEREST_TARGET);
-        set(PseudoClass::Granted, style::selector_parser::GRANTED);
-        set(PseudoClass::XrOverlay, style::selector_parser::XR_OVERLAY);
-        set(PseudoClass::AnimatedImage, style::selector_parser::ANIMATED_IMAGE);
-        set(PseudoClass::ToolFormActive, style::selector_parser::TOOL_FORM_ACTIVE);
-        set(PseudoClass::ToolSubmitActive, style::selector_parser::TOOL_SUBMIT_ACTIVE);
-        set(PseudoClass::Filtered, style::selector_parser::FILTERED);
-        set(PseudoClass::ActiveOption, style::selector_parser::ACTIVE_OPTION);
-        set(PseudoClass::NavigationSource, style::selector_parser::NAVIGATION_SOURCE);
-        if self.cx().popovers.contains(&self.i()) || self.matches(PseudoClass::PopoverOpen) {
+        if self.matches(PseudoClass::Hover) { s |= ElementState::HOVER; }
+        if self.matches(PseudoClass::Active) { s |= ElementState::ACTIVE; }
+        if self.matches(PseudoClass::Focus) { s |= ElementState::FOCUS; }
+        if self.matches(PseudoClass::FocusWithin) { s |= ElementState::FOCUS_WITHIN; }
+        if self.matches(PseudoClass::FocusVisible) { s |= ElementState::FOCUSRING; }
+        let is_html = e.is_html();
+        let local: &str = &e.name.local;
+        let form_associated = e.flags & crate::node::element_flags::FORM_ASSOCIATED != 0;
+        if is_html
+            && (matches!(
+                local,
+                "input"
+                    | "textarea"
+                    | "select"
+                    | "button"
+                    | "output"
+                    | "form"
+                    | "fieldset"
+                    | "option"
+                    | "optgroup"
+                    | "progress"
+                    | "menuitemcheckbox"
+                    | "menuitemradio"
+            ) || form_associated)
+        {
+            if self.matches(PseudoClass::Checked) { s |= ElementState::CHECKED; }
+            if self.matches(PseudoClass::Indeterminate) { s |= ElementState::INDETERMINATE; }
+            if self.matches(PseudoClass::Disabled) {
+                s |= ElementState::DISABLED;
+            } else if self.matches(PseudoClass::Enabled) {
+                s |= ElementState::ENABLED;
+            }
+            if matches!(local, "input" | "textarea" | "select") {
+                if self.matches(PseudoClass::Required) {
+                    s |= ElementState::REQUIRED;
+                } else if self.matches(PseudoClass::Optional) {
+                    s |= ElementState::OPTIONAL_;
+                }
+            }
+            if matches!(local, "input" | "textarea") && self.matches(PseudoClass::PlaceholderShown) {
+                s |= ElementState::PLACEHOLDER_SHOWN;
+            }
+            if self.matches(PseudoClass::Default) { s |= ElementState::DEFAULT; }
+            let is_valid = self.matches(PseudoClass::Valid);
+            let is_invalid = !is_valid && self.matches(PseudoClass::Invalid);
+            if is_valid {
+                s |= ElementState::VALID;
+            } else if is_invalid {
+                s |= ElementState::INVALID;
+            }
+            if local == "input" {
+                if self.matches(PseudoClass::InRange) {
+                    s |= ElementState::INRANGE;
+                } else if self.matches(PseudoClass::OutOfRange) {
+                    s |= ElementState::OUTOFRANGE;
+                }
+            }
+            if e.control().is_some_and(|c| c.user_validity) {
+                if is_valid {
+                    s |= ElementState::USER_VALID;
+                } else if is_invalid {
+                    s |= ElementState::USER_INVALID;
+                }
+            }
+        }
+        if self.matches(PseudoClass::ReadWrite) {
+            s |= ElementState::READWRITE;
+        } else if self.matches(PseudoClass::ReadOnly) {
+            s |= ElementState::READONLY;
+        }
+        if matches!(local, "a" | "area") && self.matches(PseudoClass::Link) {
+            s |= ElementState::UNVISITED;
+        }
+        if e.is_defined() {
+            s |= ElementState::DEFINED;
+        }
+        if is_html && matches!(local, "details" | "dialog" | "select" | "input" | "menuitem") && self.matches(PseudoClass::Open) {
+            s |= ElementState::OPEN;
+        }
+        if self.matches(PseudoClass::Target) { s |= ElementState::URLTARGET; }
+        let has_global = dom.has_any_global_render_state();
+        if has_global {
+            if self.matches(PseudoClass::Modal) { s |= ElementState::MODAL; }
+            if self.matches(PseudoClass::InterestSource) { s |= style::selector_parser::INTEREST_SOURCE; }
+            if self.matches(PseudoClass::InterestTarget) { s |= style::selector_parser::INTEREST_TARGET; }
+            if self.matches(PseudoClass::Granted) { s |= style::selector_parser::GRANTED; }
+            if self.matches(PseudoClass::XrOverlay) { s |= style::selector_parser::XR_OVERLAY; }
+            if self.matches(PseudoClass::AnimatedImage) { s |= style::selector_parser::ANIMATED_IMAGE; }
+            if self.matches(PseudoClass::ToolFormActive) { s |= style::selector_parser::TOOL_FORM_ACTIVE; }
+            if self.matches(PseudoClass::ToolSubmitActive) { s |= style::selector_parser::TOOL_SUBMIT_ACTIVE; }
+            if self.matches(PseudoClass::Filtered) { s |= style::selector_parser::FILTERED; }
+            if self.matches(PseudoClass::ActiveOption) { s |= style::selector_parser::ACTIVE_OPTION; }
+            if self.matches(PseudoClass::NavigationSource) { s |= style::selector_parser::NAVIGATION_SOURCE; }
+            if dom.is_dialog_in_top_layer_idx(idx) {
+                s |= ElementState::TOPMOST_MODAL;
+            }
+            if dom.view_transition_scope_idx(idx).is_some() {
+                s |= ElementState::ACTIVE_VIEW_TRANSITION;
+            }
+            if dom.view_transition_active_idx(idx).is_some() {
+                s |= style::selector_parser::ACTIVE_VIEW_TRANSITION_ROOT;
+            }
+            // Fullscreen: `:fullscreen`, and `:modal` too.
+            if dom.is_fullscreen_idx(idx) {
+                s |= ElementState::FULLSCREEN | ElementState::MODAL;
+            }
+            if dom.is_picture_in_picture_idx(idx) {
+                s |= ElementState::PICTURE_IN_PICTURE;
+            }
+        }
+        if self.cx().popovers.contains(&idx) || (has_global && self.matches(PseudoClass::PopoverOpen)) {
             s |= ElementState::POPOVER_OPEN;
         }
-        if self.cx().dom.is_dialog_in_top_layer_idx(self.i()) {
-            s |= ElementState::TOPMOST_MODAL;
-        }
-        if self.cx().dom.view_transition_scope_idx(self.i()).is_some() {
-            s |= ElementState::ACTIVE_VIEW_TRANSITION;
-        }
-        if self.cx().dom.view_transition_active_idx(self.i()).is_some() {
-            s |= style::selector_parser::ACTIVE_VIEW_TRANSITION_ROOT;
-        }
-        // Fullscreen: `:fullscreen`, and `:modal` too.
-        if self.cx().dom.is_fullscreen_idx(self.i()) {
-            s |= ElementState::FULLSCREEN | ElementState::MODAL;
-        }
-        if self.cx().dom.is_picture_in_picture_idx(self.i()) {
-            s |= ElementState::PICTURE_IN_PICTURE;
-        }
-        if self.cx().dom.is_html_media_idx(self.i()) {
+        if dom.is_html_media_idx(idx) {
             let ms = self.cx().dom.media_css_state(self.cx().dom.id_of(self.i()));
             if ms.paused {
                 s |= ElementState::PAUSED;

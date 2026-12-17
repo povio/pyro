@@ -841,7 +841,10 @@ impl SelectorCache {
         Ok(match self.latin1.get_key_value(chars) {
             Some((key, q)) => (key.clone(), q.clone()),
             None => {
-                let q = Rc::new(self.get(&chars.iter().map(|&c| char::from(c)).collect::<String>())?);
+                let q = Rc::new(match std::str::from_utf8(chars) {
+                    Ok(ascii) => self.get(ascii)?,
+                    Err(_) => self.get(&chars.iter().map(|&c| char::from(c)).collect::<String>())?,
+                });
                 self.make_room(self.latin1.len());
                 let key: Rc<[u8]> = chars.into();
                 self.latin1.insert(key.clone(), q.clone());

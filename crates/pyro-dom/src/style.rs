@@ -1859,8 +1859,29 @@ impl StyleEngine {
         if let Some(c) = self.memo.borrow().get(el) {
             return Some(c);
         }
-        let style = self.stylo_style(dom, el)?;
+        let external = self.external.borrow();
+        let (source, _) = external.as_ref()?;
+        let override_active = self.style_overridden();
+        let fetch_style = |node: NodeId| -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
+            if override_active {
+                self.stylo_style(dom, node)
+            } else {
+                source.element_style(crate::snapshot::render_key(node))
+            }
+        };
+        let style = fetch_style(el)?;
         let parent = flat_tree_parent_element(dom, idx).map(|p| dom.id_of(p));
+        let blocking = dom.topmost_blocking_for(self.doc);
+        // Fast path: parent already memoized (or root element) — avoid Vec allocation.
+        if let Some(p) = parent {
+            let cached = self.memo.borrow().get(p);
+            if let Some(above) = cached {
+                return Some(self.derive_and_memoize(dom, el, idx, &style, parent, &above, blocking));
+            }
+        } else {
+            let above = ComputedStyle::default();
+            return Some(self.derive_and_memoize(dom, el, idx, &style, None, &above, blocking));
+        }
         // The ancestors not memoized yet, nearest first, up to the first that is memoized or has
         // no computed style (its descendants derive from the default, as for the root). A loop,
         // not a call per level: a tree thousands of levels deep needs no stack for it.
@@ -1873,18 +1894,19 @@ impl StyleEngine {
                 break;
             }
             let Some(p_idx) = self.owns(dom, p) else { break };
-            let Some(p_style) = self.stylo_style(dom, p) else { break };
+            let Some(p_style) = fetch_style(p) else { break };
             next = flat_tree_parent_element(dom, p_idx).map(|pp| dom.id_of(pp));
             chain.push((p, p_idx, p_style, next));
         }
         for (p, p_idx, p_style, p_parent) in chain.into_iter().rev() {
-            above = self.derive_and_memoize(dom, p, p_idx, &p_style, p_parent, &above);
+            above = self.derive_and_memoize(dom, p, p_idx, &p_style, p_parent, &above, blocking);
         }
-        Some(self.derive_and_memoize(dom, el, idx, &style, parent, &above))
+        Some(self.derive_and_memoize(dom, el, idx, &style, parent, &above, blocking))
     }
 
     /// `computed_stylo` for one element whose parent's computed style is `above`: derives it,
     /// applies the menu-list and modal-dialog rules and memoizes it.
+    #[allow(clippy::too_many_arguments)]
     fn derive_and_memoize(
         &self,
         dom: &Dom,
@@ -1893,6 +1915,7 @@ impl StyleEngine {
         style: &style::servo_arc::Arc<style::properties::ComputedValues>,
         parent: Option<NodeId>,
         above: &ComputedStyle,
+        blocking: Option<NodeId>,
     ) -> ComputedStyle {
         let e = dom.n(idx).element().expect("element");
         let mut c = derive_computed(style, e, above);
@@ -1900,12 +1923,12 @@ impl StyleEngine {
         // `display` but generate no box, as in Chromium's menu list; those of a customizable
         // select whose picker is open are rendered (laid out in the picker: the renderer's
         // `element_displayed` agrees), so they are focusable areas (`option.focus()`).
-        if parent.is_some_and(|p| dom.element(p).is_ok_and(is_menu_list) && !dom.is_select_picker_open(p)) {
+        if dom.select_seen && parent.is_some_and(|p| dom.element(p).is_ok_and(is_menu_list) && !dom.is_select_picker_open(p)) {
             c.in_display_none = true;
         }
         // A modal dialog or fullscreen element blocks its document: the root is inert and the
         // topmost blocking element's subtree escapes ancestor inertness.
-        if let Some(blocking) = dom.topmost_blocking_for(self.doc) {
+        if let Some(blocking) = blocking {
             if blocking == el {
                 c.host_inert = e.is_html() && e.attr("inert").is_some();
             } else if parent.is_none() {
@@ -2938,13 +2961,7 @@ impl StyleEngine {
             }
         }
         // Each sheet's rules match the elements of its own tree (a shadow root's, or the document's).
-        let mut texts: Vec<(NodeId, String)> = Vec::new();
-        self.for_each_scoped_author_sheet(dom, &mut |scope, text| texts.push((scope, text.to_owned())));
-        texts.extend(unregistered.iter().filter_map(|(n, _)| {
-            let idx = dom.check(*n).ok()?;
-            Some((dom.id_of(dom.root_idx(idx)), dom.child_text_content(*n).into_owned()))
-        }));
-        let mut parsed_sheets: Vec<Rc<crate::timing::ParsedSheetRules>> = Vec::with_capacity(texts.len());
+        let mut parsed_sheets: Vec<Rc<crate::timing::ParsedSheetRules>> = Vec::new();
         {
             use std::hash::Hasher;
             let mut cache_guard = self.timing_sheet_cache.borrow_mut();
@@ -2955,18 +2972,27 @@ impl StyleEngine {
             if map.len() > 256 {
                 map.clear();
             }
-            for (scope, text) in &texts {
+            let viewport = &self.viewport;
+            let mut push_sheet = |scope: NodeId, text: &str| {
                 let mut h = rustc_hash::FxHasher::default();
                 h.write_usize(text.len());
                 h.write(text.as_bytes());
                 let key_hash = h.finish();
                 let entry = map
-                    .entry((*scope, key_hash))
-                    .or_insert_with(|| Rc::new(crate::timing::TimingRules::parse_sheet_scoped(*scope, text, &self.viewport)));
+                    .entry((scope, key_hash))
+                    .or_insert_with(|| Rc::new(crate::timing::TimingRules::parse_sheet_scoped(scope, text, viewport)));
                 parsed_sheets.push(entry.clone());
+            };
+            self.for_each_scoped_author_sheet(dom, &mut |scope, text| push_sheet(scope, text));
+            for (n, _) in &unregistered {
+                if let Ok(idx) = dom.check(*n) {
+                    let scope = dom.id_of(dom.root_idx(idx));
+                    let text = dom.child_text_content(*n);
+                    push_sheet(scope, &text);
+                }
             }
         }
-        let mut rules = crate::timing::TimingRules::from_parsed_sheets(parsed_sheets.iter().map(|s| &**s));
+        let mut rules = crate::timing::TimingRules::from_rc_sheets(parsed_sheets);
         rules.geometry = self.external.borrow().as_ref().map(|(source, _)| Rc::downgrade(source));
         let rules = Rc::new(rules);
         *self.timing_rules.borrow_mut() = Some((key, unregistered, rules.clone()));

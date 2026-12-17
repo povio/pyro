@@ -642,6 +642,11 @@ impl Dom {
         !self.events.map.is_empty() || !self.events.pin_on_connect.is_empty()
     }
 
+    #[inline]
+    pub(crate) fn has_node_listener_or_pin(&self, idx: u32) -> bool {
+        self.events.map.contains_key(&TargetKey::Node(idx)) || self.events.pin_on_connect.contains(&idx)
+    }
+
     pub(crate) fn note_connected_listeners(&mut self, root: u32) {
         if self.events.map.is_empty() && self.events.pin_on_connect.is_empty() {
             return;
@@ -796,6 +801,9 @@ impl Dom {
     /// Retargets `a` against `b` (DOM "retarget").
     fn retarget(&self, a: TargetKey, b: TargetKey) -> TargetKey {
         let TargetKey::Node(mut ai) = a else { return a };
+        if self.shadow_roots == 0 || !self.n(ai).in_shadow_tree() {
+            return a;
+        }
         loop {
             let root = self.root_idx(ai);
             let host = match &self.n(root).kind {
@@ -915,6 +923,30 @@ impl Dom {
 
     /// Builds the event path: (invocation target, shadow-adjusted target).
     pub fn event_path(&self, target: TargetKey, ev: &EventState) -> Vec<(TargetKey, TargetKey)> {
+        if self.shadow_roots == 0 {
+            if let TargetKey::Node(mut i) = target {
+                if !self.slot_live(i) {
+                    return Vec::new();
+                }
+                let mut path = Vec::with_capacity(16);
+                path.push((target, target));
+                loop {
+                    let p = self.n(i).parent;
+                    if p != NIL {
+                        path.push((TargetKey::Node(p), target));
+                        i = p;
+                        continue;
+                    }
+                    if matches!(&self.n(i).kind, NodeKind::Document(_)) && &*ev.ty != "load" {
+                        if let Some(&w) = self.events.windows.get(&i) {
+                            path.push((TargetKey::Other(w), target));
+                        }
+                    }
+                    break;
+                }
+                return path;
+            }
+        }
         let origin_root = match target {
             TargetKey::Node(i) if self.slot_live(i) => self.root_idx(i),
             TargetKey::Node(_) => return Vec::new(),
@@ -1042,29 +1074,38 @@ pub fn dispatch_on_path(
             // Steps 6.10 and 6.11 ("clearTargets"), decided before listeners
             // can move nodes: the outermost target or relatedTarget the event
             // exposes is a node of a shadow tree.
-            let in_shadow = |key: TargetKey| matches!(key, TargetKey::Node(i) if d.slot_live(i) && d.in_shadow_tree(i));
-            let clear = items
-                .iter()
-                .rev()
-                .find(|item| item.at_target())
-                .is_some_and(|item| in_shadow(item.target) || item.related_target.is_some_and(in_shadow));
+            let clear = if d.shadow_roots == 0 {
+                false
+            } else {
+                let in_shadow = |key: TargetKey| matches!(key, TargetKey::Node(i) if d.slot_live(i) && d.in_shadow_tree(i));
+                items
+                    .iter()
+                    .rev()
+                    .find(|item| item.at_target())
+                    .is_some_and(|item| in_shadow(item.target) || item.related_target.is_some_and(in_shadow))
+            };
             ev.target = Some(target);
             // The event object keeps its path list between dispatches.
             ev.path.clear();
             ev.path_meta.clear();
-            for p in &items {
-                let k = p.invocation_target;
-                ev.path.push(k);
-                let (root_closed, slot_closed) = match k {
-                    TargetKey::Node(i) if d.slot_live(i) => {
-                        let rc = matches!(&d.n(i).kind, NodeKind::Fragment(f) if f.shadow == Some(crate::ShadowRootMode::Closed));
-                        let sc = d.is_slot(i)
-                            && matches!(&d.n(d.root_idx(i)).kind, NodeKind::Fragment(f) if f.shadow == Some(crate::ShadowRootMode::Closed));
-                        (rc, sc)
-                    }
-                    _ => (false, false),
-                };
-                ev.path_meta.push((root_closed, slot_closed));
+            if d.shadow_roots == 0 {
+                ev.path.extend(items.iter().map(|p| p.invocation_target));
+                ev.path_meta.resize(items.len(), (false, false));
+            } else {
+                for p in &items {
+                    let k = p.invocation_target;
+                    ev.path.push(k);
+                    let (root_closed, slot_closed) = match k {
+                        TargetKey::Node(i) if d.slot_live(i) => {
+                            let rc = matches!(&d.n(i).kind, NodeKind::Fragment(f) if f.shadow == Some(crate::ShadowRootMode::Closed));
+                            let sc = d.is_slot(i)
+                                && matches!(&d.n(d.root_idx(i)).kind, NodeKind::Fragment(f) if f.shadow == Some(crate::ShadowRootMode::Closed));
+                            (rc, sc)
+                        }
+                        _ => (false, false),
+                    };
+                    ev.path_meta.push((root_closed, slot_closed));
+                }
             }
             (items, clear)
         }

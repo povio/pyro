@@ -382,6 +382,7 @@ impl Dom {
         if euler.tree_version != self.tree_version() {
             // Stale walk from an earlier tree structure: drop it instead of
             // walking live parent pointers against an outdated entries table.
+            self.has_euler_cache.set(false);
             return;
         }
         if euler.entries.get(i as usize).is_some_and(|e| e.is_present()) {
@@ -417,6 +418,7 @@ impl Dom {
         if needs_build {
             let built = EulerWalk::build(self, r);
             *self.euler_cache.borrow_mut() = Some(built);
+            self.has_euler_cache.set(true);
         }
         Ok(std::cell::Ref::map(self.euler_cache.borrow(), |opt| opt.as_ref().unwrap()))
     }
@@ -1447,6 +1449,14 @@ pub(crate) struct Cx<'a> {
     euler: Option<&'a EulerWalk>,
     /// O(1) amortized `:nth-child` cursor: `(parent_slot, last_child_slot, last_1based_pos)`.
     nth_cache: Cell<(u32, u32, i32)>,
+    /// O(1) amortized `:nth-last-child` cursor: `(parent_slot, last_child_slot, last_1based_pos)`.
+    nth_last_cache: Cell<(u32, u32, i32)>,
+    /// O(1) amortized `:nth-of-type` cursor: `(parent_slot, last_child_slot, last_1based_pos)`.
+    nth_type_cache: Cell<(u32, u32, i32)>,
+    /// O(1) amortized `:nth-last-of-type` cursor: `(parent_slot, last_child_slot, last_1based_pos)`.
+    nth_last_type_cache: Cell<(u32, u32, i32)>,
+    /// O(1) amortized `~` (`LaterSibling`) miss barrier: `(parent_slot, compound_ptr, last_known_miss_sib)`.
+    later_sib_miss: Cell<(u32, usize, u32)>,
 }
 
 /// How a compound failed to match from an element (`selectors`'
@@ -1465,8 +1475,23 @@ impl<'a> Cx<'a> {
     #[inline]
     pub(crate) fn new(dom: &'a Dom, list: &FastList, doc: u32, scope: u32) -> Cx<'a> {
         let nth_cache = Cell::new((NIL, NIL, 0));
+        let nth_last_cache = Cell::new((NIL, NIL, 0));
+        let nth_type_cache = Cell::new((NIL, NIL, 0));
+        let nth_last_type_cache = Cell::new((NIL, NIL, 0));
+        let later_sib_miss = Cell::new((NIL, 0, NIL));
         if !list.needs_doc {
-            return Cx { dom, quirks: false, html_doc: false, scope, euler: None, nth_cache };
+            return Cx {
+                dom,
+                quirks: false,
+                html_doc: false,
+                scope,
+                euler: None,
+                nth_cache,
+                nth_last_cache,
+                nth_type_cache,
+                nth_last_type_cache,
+                later_sib_miss,
+            };
         }
         match &dom.n(doc).kind {
             NodeKind::Document(d) => Cx {
@@ -1476,8 +1501,23 @@ impl<'a> Cx<'a> {
                 scope,
                 euler: None,
                 nth_cache,
+                nth_last_cache,
+                nth_type_cache,
+                nth_last_type_cache,
+                later_sib_miss,
             },
-            _ => Cx { dom, quirks: false, html_doc: false, scope, euler: None, nth_cache },
+            _ => Cx {
+                dom,
+                quirks: false,
+                html_doc: false,
+                scope,
+                euler: None,
+                nth_cache,
+                nth_last_cache,
+                nth_type_cache,
+                nth_last_type_cache,
+                later_sib_miss,
+            },
         }
     }
 
@@ -1490,6 +1530,10 @@ impl<'a> Cx<'a> {
             scope: self.scope,
             euler: Some(euler),
             nth_cache: Cell::new((NIL, NIL, 0)),
+            nth_last_cache: Cell::new((NIL, NIL, 0)),
+            nth_type_cache: Cell::new((NIL, NIL, 0)),
+            nth_last_type_cache: Cell::new((NIL, NIL, 0)),
+            later_sib_miss: Cell::new((NIL, 0, NIL)),
         }
     }
 
@@ -1586,8 +1630,19 @@ impl<'a> Cx<'a> {
                 Res::Restart
             }
             FastComb::LaterSibling => {
-                let mut sib = node.prev;
+                let parent = node.parent;
+                let c_ptr = c as *const Compound as usize;
+                let (mp, mc, miss_barrier) = self.later_sib_miss.get();
+                let barrier = if mp == parent && mc == c_ptr { miss_barrier } else { NIL };
+                let first_sib = node.prev;
+                let mut sib = first_sib;
                 while sib != NIL {
+                    if sib == barrier {
+                        if first_sib != NIL {
+                            self.later_sib_miss.set((parent, c_ptr, first_sib));
+                        }
+                        return Res::Restart;
+                    }
                     let w = self.dom.w(sib);
                     if w.sum != 0 && !self.rejects(c, w.sum) {
                         let snode = self.dom.n(sib);
@@ -1605,6 +1660,9 @@ impl<'a> Cx<'a> {
                         }
                     }
                     sib = self.dom.n(sib).prev;
+                }
+                if first_sib != NIL {
+                    self.later_sib_miss.set((parent, c_ptr, first_sib));
                 }
                 Res::Restart
             }
@@ -1664,6 +1722,27 @@ impl<'a> Cx<'a> {
     #[inline]
     fn nth_last_child_index(&self, idx: u32) -> i32 {
         let walk = self.dom.walk_slice();
+        let parent = walk[idx as usize].parent;
+        let (cached_parent, cached_slot, cached_pos) = self.nth_last_cache.get();
+        if parent == cached_parent && cached_slot != NIL {
+            if idx == cached_slot {
+                return cached_pos;
+            }
+            // Forward tree-order fast path: walk prev to cached_slot (usually 1 step).
+            let mut delta = 1i32;
+            let mut cur = self.dom.n(idx).prev;
+            while cur != NIL {
+                if cur == cached_slot {
+                    let pos = cached_pos - delta;
+                    self.nth_last_cache.set((parent, idx, pos));
+                    return pos;
+                }
+                if walk[cur as usize].sum != 0 {
+                    delta += 1;
+                }
+                cur = self.dom.n(cur).prev;
+            }
+        }
         let mut pos = 1i32;
         let mut cur = walk[idx as usize].next;
         while cur != NIL {
@@ -1672,6 +1751,7 @@ impl<'a> Cx<'a> {
             }
             cur = walk[cur as usize].next;
         }
+        self.nth_last_cache.set((parent, idx, pos));
         pos
     }
 
@@ -1788,9 +1868,25 @@ impl<'a> Cx<'a> {
     #[inline]
     fn nth_of_type_index(&self, idx: u32, e: &ElementData) -> i32 {
         let walk = self.dom.walk_slice();
+        let parent = walk[idx as usize].parent;
+        let (cached_parent, cached_slot, cached_pos) = self.nth_type_cache.get();
+        let cache_same_type = parent == cached_parent
+            && cached_slot != NIL
+            && self
+                .dom
+                .n(cached_slot)
+                .element()
+                .is_some_and(|ce| ce.name.local == e.name.local && ce.name.ns == e.name.ns);
+        if cache_same_type && idx == cached_slot {
+            return cached_pos;
+        }
         let mut pos = 1i32;
         let mut cur = self.dom.n(idx).prev;
         while cur != NIL {
+            if cache_same_type && cur == cached_slot {
+                pos += cached_pos;
+                break;
+            }
             if walk[cur as usize].sum != 0 {
                 if let Some(ce) = self.dom.n(cur).element() {
                     if ce.name.local == e.name.local && ce.name.ns == e.name.ns {
@@ -1800,12 +1896,44 @@ impl<'a> Cx<'a> {
             }
             cur = self.dom.n(cur).prev;
         }
+        self.nth_type_cache.set((parent, idx, pos));
         pos
     }
 
     #[inline]
     fn nth_last_of_type_index(&self, idx: u32, e: &ElementData) -> i32 {
         let walk = self.dom.walk_slice();
+        let parent = walk[idx as usize].parent;
+        let (cached_parent, cached_slot, cached_pos) = self.nth_last_type_cache.get();
+        if parent == cached_parent
+            && cached_slot != NIL
+            && self
+                .dom
+                .n(cached_slot)
+                .element()
+                .is_some_and(|ce| ce.name.local == e.name.local && ce.name.ns == e.name.ns)
+        {
+            if idx == cached_slot {
+                return cached_pos;
+            }
+            let mut delta = 1i32;
+            let mut cur = self.dom.n(idx).prev;
+            while cur != NIL {
+                if cur == cached_slot {
+                    let pos = cached_pos - delta;
+                    self.nth_last_type_cache.set((parent, idx, pos));
+                    return pos;
+                }
+                if walk[cur as usize].sum != 0 {
+                    if let Some(ce) = self.dom.n(cur).element() {
+                        if ce.name.local == e.name.local && ce.name.ns == e.name.ns {
+                            delta += 1;
+                        }
+                    }
+                }
+                cur = self.dom.n(cur).prev;
+            }
+        }
         let mut pos = 1i32;
         let mut cur = walk[idx as usize].next;
         while cur != NIL {
@@ -1818,6 +1946,7 @@ impl<'a> Cx<'a> {
             }
             cur = walk[cur as usize].next;
         }
+        self.nth_last_type_cache.set((parent, idx, pos));
         pos
     }
 
@@ -2313,17 +2442,30 @@ impl Dom {
                     }
                     return;
                 }
-                SingleFast::SingleGeneral { mask, expected, .. } => {
-                    let (mask, expected) = (*mask, *expected);
+                SingleFast::SingleGeneral { mask, expected, quick } => {
+                    let (mask, expected, quick) = (*mask, *expected, *quick);
                     let sel = &list.selectors[0];
                     if sel.compounds.len() == 1 {
                         let subj = &sel.compounds[0];
                         while cur != NIL {
                             let w = walk[cur as usize];
                             if (w.sum & mask) == expected {
-                                if let NodeKind::Element(e) = &self.n(cur).kind {
-                                    if cx.compound(subj, cur, e) && !found(cur) {
-                                        return;
+                                let quick_ok = match quick {
+                                    QuickPseudo::None => true,
+                                    QuickPseudo::Empty => w.first_child == NIL || cx.is_empty_element(cur),
+                                    QuickPseudo::LastChild => {
+                                        w.next == NIL
+                                            || (walk[w.next as usize].sum == 0 && !cx.has_next_element_sibling(cur))
+                                    }
+                                    QuickPseudo::FirstChild => {
+                                        self.n(cur).prev == NIL || !cx.has_prev_element_sibling(cur)
+                                    }
+                                };
+                                if quick_ok {
+                                    if let NodeKind::Element(e) = &self.n(cur).kind {
+                                        if cx.compound(subj, cur, e) && !found(cur) {
+                                            return;
+                                        }
                                     }
                                 }
                             }
@@ -2333,10 +2475,23 @@ impl Dom {
                         while cur != NIL {
                             let w = walk[cur as usize];
                             if (w.sum & mask) == expected {
-                                let n = self.n(cur);
-                                if let NodeKind::Element(e) = &n.kind {
-                                    if cx.complex(sel, cur, n, e) && !found(cur) {
-                                        return;
+                                let quick_ok = match quick {
+                                    QuickPseudo::None => true,
+                                    QuickPseudo::Empty => w.first_child == NIL || cx.is_empty_element(cur),
+                                    QuickPseudo::LastChild => {
+                                        w.next == NIL
+                                            || (walk[w.next as usize].sum == 0 && !cx.has_next_element_sibling(cur))
+                                    }
+                                    QuickPseudo::FirstChild => {
+                                        self.n(cur).prev == NIL || !cx.has_prev_element_sibling(cur)
+                                    }
+                                };
+                                if quick_ok {
+                                    let n = self.n(cur);
+                                    if let NodeKind::Element(e) = &n.kind {
+                                        if cx.complex(sel, cur, n, e) && !found(cur) {
+                                            return;
+                                        }
                                     }
                                 }
                             }

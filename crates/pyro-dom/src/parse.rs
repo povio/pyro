@@ -35,16 +35,25 @@ trait DomAccess {
         None
     }
     fn with<R>(&self, f: impl FnOnce(&mut Dom) -> R) -> R;
+    fn with_ref<R>(&self, f: impl FnOnce(&Dom) -> R) -> R {
+        self.with(|d| f(d))
+    }
 }
 impl DomAccess for DomRef {
     fn with<R>(&self, f: impl FnOnce(&mut Dom) -> R) -> R {
         f(&mut self.borrow_mut())
+    }
+    fn with_ref<R>(&self, f: impl FnOnce(&Dom) -> R) -> R {
+        f(&self.borrow())
     }
 }
 struct Borrowed<'a>(RefCell<&'a mut Dom>);
 impl DomAccess for Borrowed<'_> {
     fn with<R>(&self, f: impl FnOnce(&mut Dom) -> R) -> R {
         f(&mut self.0.borrow_mut())
+    }
+    fn with_ref<R>(&self, f: impl FnOnce(&Dom) -> R) -> R {
+        f(&*self.0.borrow())
     }
 }
 
@@ -241,11 +250,17 @@ fn insert_node(dom: &mut Dom, parent: u32, before: u32, child: NodeOrText<u32>) 
                 dom.unlink_raw(n);
             }
             let owner = dom.n(parent).owner_doc;
-            dom.set_owner_raw(n, owner);
+            if dom.n(n).owner_doc != owner {
+                dom.set_owner_raw(n, owner);
+            }
             let prev = if before == NIL { dom.n(parent).last_child } else { dom.n(before).prev };
             dom.link_raw(n, parent, before);
-            dom.slots_after_child_change(parent, &[n]);
-            dom.queue_child_list(parent, &[n], &[], prev, before);
+            if dom.shadow_roots != 0 {
+                dom.slots_after_child_change(parent, &[n]);
+            }
+            if dom.mutation.any_registration() || dom.touch_watch_on() {
+                dom.queue_child_list(parent, &[n], &[], prev, before);
+            }
             dom.resources_after_parser_insert(n);
             if dom.internals.faces != 0 {
                 dom.faces_after_tree_change(n);
@@ -269,14 +284,19 @@ fn insert_node(dom: &mut Dom, parent: u32, before: u32, child: NodeOrText<u32>) 
             // connectedCallback (queued just above), in shadow-including
             // tree order.
             // (`upgrades_after_insert` returns at once until a custom element was ever defined.)
-            if dom.n(n).element().is_some_and(|e| e.shadow_root != NIL) && dom.is_connected_idx(parent) {
+            if dom.shadow_roots != 0
+                && dom.n(n).element().is_some_and(|e| e.shadow_root != NIL)
+                && dom.is_connected_idx(parent)
+            {
                 dom.upgrades_after_insert(n);
             }
             // Nonce hiding applies to what the parser inserts as to what a script does (after
             // the connected reaction: a custom element's `attributeChangedCallback` for the
             // emptied attribute follows its `connectedCallback`). Returns at once without a
             // header-delivered policy.
-            dom.hide_nonces(n);
+            if !dom.nonces.csp_documents.is_empty() {
+                dom.hide_nonces(n);
+            }
         }
     }
 }
@@ -299,7 +319,7 @@ impl<A: DomAccess> TreeSink for Sink<A> {
     }
     fn elem_name<'a>(&'a self, target: &'a u32) -> ElemNameRef {
         let target = self.resolve_handle(*target);
-        self.dom.with(|d| {
+        self.dom.with_ref(|d| {
             let name = &d.n(target).element().expect("element").name;
             ElemNameRef { ns: name.ns.clone(), local: name.local.clone() }
         })
@@ -883,18 +903,17 @@ impl<A: DomAccess> Sink<A> {
     fn new_element(&self, d: &mut Dom, name: QualName, attrs: Vec<Attribute>, template: bool) -> u32 {
         let owner = self.doc_owner(d);
         d.base_seen |= name.local == local_name!("base");
-        let is_details = name.local == local_name!("details") && name.ns == markup5ever::ns!(html);
-        let is_style = name.local == local_name!("style") && name.ns == markup5ever::ns!(html);
+        d.meta_seen |= name.local == local_name!("meta");
+        let is_html = name.ns == markup5ever::ns!(html);
+        let is_details = is_html && name.local == local_name!("details");
+        let is_style = is_html && name.local == local_name!("style");
+        let is_canvas = name.local == local_name!("canvas");
+        let is_form = name.local == local_name!("form");
         let mut track_iframe = false;
         let mut track_resource = false;
         match name.local {
             local_name!("audio") | local_name!("video") | local_name!("track") => d.media_seen = true,
-            local_name!("canvas") => {
-                d.canvas_seen = true;
-                d.drawable_canvas_seen |= attrs
-                    .iter()
-                    .any(|a| a.name.ns == ns!() && &*a.name.local == "content" && a.value.eq_ignore_ascii_case("drawable"));
-            }
+            local_name!("canvas") => d.canvas_seen = true,
             local_name!("select") => d.select_seen = true,
             local_name!("dialog") => d.dialog_seen = true,
             local_name!("input") => d.input_seen = true,
@@ -916,37 +935,46 @@ impl<A: DomAccess> Sink<A> {
                 d.removal_resource_seen = true;
                 track_resource = true;
             }
-            local_name!("form")
-                if attrs.iter().any(|a| a.name.ns == ns!() && &*a.name.local == "toolname") =>
-            {
-                d.tool_forms_seen = true;
-            }
             local_name!("animate") if name.ns == markup5ever::ns!(svg) => d.smil_seen = true,
             _ if name.ns == markup5ever::ns!(svg) && matches!(&*name.local, "animateTransform" | "set" | "animateMotion") => d.smil_seen = true,
             _ => {}
         }
-        if !d.inline_transitions_seen || !d.inline_url_seen {
-            for a in &attrs {
-                d.note_layout_resource_attr(&name, &a.name.local, &a.value);
-                if d.inline_transitions_seen && d.inline_url_seen {
-                    break;
+        // Single fused pass over parsed attributes: detects drawable canvas, toolname,
+        // layout resource attrs, `is`, `elementtiming`/`containertiming`, inline `on*`
+        // handlers, and inline `style`, while converting `Attribute` -> `crate::node::Attr`.
+        let check_layout_res = !d.inline_transitions_seen || !d.inline_url_seen;
+        let mut is_value: Option<html5ever::LocalName> = None;
+        let mut has_inline_handler = false;
+        let mut has_inline_style = false;
+        let mut dom_attrs = Vec::with_capacity(attrs.len());
+        for a in attrs {
+            if a.name.ns == ns!() {
+                let loc: &str = &a.name.local;
+                if is_canvas && loc == "content" && a.value.eq_ignore_ascii_case("drawable") {
+                    d.drawable_canvas_seen = true;
+                } else if is_form && loc == "toolname" {
+                    d.tool_forms_seen = true;
+                } else if is_html && is_value.is_none() && loc == "is" {
+                    is_value = Some(html5ever::LocalName::from(&*a.value));
+                } else if loc == "elementtiming" || loc == "containertiming" {
+                    d.timing_attr_seen = true;
+                } else if loc == "style" {
+                    has_inline_style = true;
+                } else if loc.len() > 2 && loc.starts_with("on") {
+                    has_inline_handler = true;
                 }
             }
+            if check_layout_res && (!d.inline_transitions_seen || !d.inline_url_seen) {
+                d.note_layout_resource_attr(&name, &a.name.local, &a.value);
+            }
+            dom_attrs.push(crate::node::Attr { name: a.name, value: (&*a.value).into() });
         }
-        let mut el = ElementData::new(name);
-        if el.is_html() {
-            el.is_value = attrs
-                .iter()
-                .find(|a| a.name.ns == ns!() && &*a.name.local == "is")
-                .map(|a| html5ever::LocalName::from(&*a.value));
-        }
+        let mut el = d.take_or_new_element(name);
+        el.is_value = is_value;
         el.set_parser_needs_registry(true);
-        if attrs.iter().any(|a| a.name.ns == ns!() && matches!(&*a.name.local, "elementtiming" | "containertiming")) {
-            d.timing_attr_seen = true;
+        if !dom_attrs.is_empty() {
+            el.set_attrs(dom_attrs);
         }
-        el.set_attrs(
-            attrs.into_iter().map(|a| crate::node::Attr { name: a.name, value: (&*a.value).into() }).collect(),
-        );
         el.flags = self.elem_flags;
         // HTML: a script the document's parser creates has its force async set
         // to false. A fragment parser's scripts keep it: once connected they
@@ -964,15 +992,19 @@ impl<A: DomAccess> Sink<A> {
             // Until `pop` (`Dom::resources_element_popped`).
             el.flags |= crate::node::element_flags::STYLE_PARSING;
         }
-        let i = d.alloc_raw(NodeKind::Element(Box::new(el)), owner);
+        let i = d.alloc_raw(NodeKind::Element(el), owner);
         d.track_removal_node(i, track_iframe, track_resource);
         if template {
             let inert = d.inert_doc_for_pub(owner);
             let frag = d.alloc_raw(NodeKind::Fragment(FragmentData::new(i, None, 0)), inert);
             d.n_mut(i).element_mut().unwrap().set_template_contents(frag);
         }
-        d.note_inline_handlers(i);
-        d.note_inline_style(i);
+        if has_inline_handler {
+            d.note_inline_handlers(i);
+        }
+        if has_inline_style {
+            d.note_inline_style(i);
+        }
         if is_details {
             d.details_created(i);
         }
