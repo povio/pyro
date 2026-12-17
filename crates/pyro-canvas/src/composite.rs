@@ -2829,6 +2829,69 @@ unsafe fn colorize_alpha_u8_row_neon(mut dst: *mut u8, mut src: *const u8, chunk
     }
 }
 
+/// Directly composites an unblurred (`blur == 0`) shadow of `src` (`sw` by `sh`, premultiplied)
+/// placed at `src_origin` onto `dst` (`w` by `h`, premultiplied) using `SourceOver`, avoiding all
+/// intermediate `f32` alpha and RGBA shadow buffers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_unblurred_shadow_source_over(
+    dst: &mut [u8],
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    src_origin: (isize, isize),
+    w: usize,
+    h: usize,
+    alpha: f32,
+    shadow: &Shadow,
+) {
+    let ox0 = src_origin.0.max(0).min(w as isize) as usize;
+    let oy0 = src_origin.1.max(0).min(h as isize) as usize;
+    let ox1 = (src_origin.0 + sw as isize).max(0).min(w as isize) as usize;
+    let oy1 = (src_origin.1 + sh as isize).max(0).min(h as isize) as usize;
+    if ox0 >= ox1 || oy0 >= oy1 {
+        return;
+    }
+    let c = shadow.color.multiply_alpha(alpha.clamp(0.0, 1.0)).premultiply().to_rgba8();
+    let (cr, cg, cb, ca) = (u32::from(c.r), u32::from(c.g), u32::from(c.b), u32::from(c.a));
+    if ca == 0 {
+        return;
+    }
+    let sx_off = (ox0 as isize - src_origin.0) as usize;
+    for y in oy0..oy1 {
+        let sy = (y as isize - src_origin.1) as usize;
+        let srow = &src[(sy * sw + sx_off) * 4..(sy * sw + sx_off + (ox1 - ox0)) * 4];
+        let drow = &mut dst[(y * w + ox0) * 4..(y * w + ox1) * 4];
+        for (d, s) in drow.chunks_exact_mut(4).zip(srow.chunks_exact(4)) {
+            let sa = u32::from(s[3]);
+            if sa == 0 {
+                continue;
+            }
+            let (sr, sg, sb, sha) = if sa == 255 {
+                (cr, cg, cb, ca)
+            } else {
+                (
+                    u32::from(div255(cr * sa)),
+                    u32::from(div255(cg * sa)),
+                    u32::from(div255(cb * sa)),
+                    u32::from(div255(ca * sa)),
+                )
+            };
+            if sha == 255 {
+                d[0] = sr as u8;
+                d[1] = sg as u8;
+                d[2] = sb as u8;
+                d[3] = 255;
+            } else if sha != 0 {
+                let inv = 255 - sha;
+                d[0] = div255(sr * 255 + u32::from(d[0]) * inv);
+                d[1] = div255(sg * 255 + u32::from(d[1]) * inv);
+                d[2] = div255(sb * 255 + u32::from(d[2]) * inv);
+                d[3] = div255(sha * 255 + u32::from(d[3]) * inv);
+            }
+        }
+    }
+}
+
 /// Computes the shadow of an already-rendered source subrect `src` (`sw` by `sh`, placed at
 /// `src_origin` in device space), adding `reach` zero-padding around its non-zero alpha bbox so
 /// the blur extends smoothly outside `src` without requiring a second `vello_cpu` rasterization.
