@@ -437,6 +437,21 @@ pub(crate) fn eq_utf16_str(a: &[u16], b: &str) -> bool {
     a.iter().copied().eq(b.encode_utf16())
 }
 
+/// Maximum byte length of a dynamic property key cached by [`with_prop_key`].
+const PROP_KEY_CACHE_MAX_LEN: usize = 64;
+/// Number of direct-mapped slots in the per-thread property key cache (power of two).
+const PROP_KEY_CACHE_SLOTS: usize = 256;
+
+struct PropKeyEntry {
+    len: u8,
+    bytes: [u8; PROP_KEY_CACHE_MAX_LEN],
+    js: Option<JsString>,
+}
+
+impl PropKeyEntry {
+    const EMPTY: Self = Self { len: 0, bytes: [0; PROP_KEY_CACHE_MAX_LEN], js: None };
+}
+
 thread_local! {
     /// One JSC string per static name, keyed by the name's address and
     /// length: no hashing of the characters, and literals are deduplicated
@@ -446,6 +461,51 @@ thread_local! {
     /// for the thread's lifetime.
     static ATOMS: RefCell<rustc_hash::FxHashMap<(usize, usize), JsString>> =
         RefCell::new(rustc_hash::FxHashMap::default());
+
+    /// Small direct-mapped cache of short property keys for `Object::get`/`set`/`has`/`delete(&str)`.
+    /// Avoids allocating, atomizing, and releasing a fresh `JSStringRef` on repeated
+    /// string-literal or dynamic property lookups.
+    static PROP_KEYS: RefCell<Box<[PropKeyEntry; PROP_KEY_CACHE_SLOTS]>> =
+        RefCell::new(Box::new([const { PropKeyEntry::EMPTY }; PROP_KEY_CACHE_SLOTS]));
+}
+
+#[inline]
+fn prop_key_slot(bytes: &[u8]) -> usize {
+    use std::hash::Hasher;
+    let mut h = rustc_hash::FxHasher::default();
+    h.write(bytes);
+    (h.finish() as usize) & (PROP_KEY_CACHE_SLOTS - 1)
+}
+
+/// Runs `f` with a `JSStringRef` for `name`, using the per-thread direct-mapped
+/// property-key cache for short names (`<= 64` bytes). The `RefCell` borrow is
+/// released before `f` runs so re-entrant JS callbacks can safely use the cache,
+/// and the cached `JsString` is retained across `f` (atomic refcount bump vs
+/// malloc+copy+release) so re-entrant slot eviction remains sound.
+#[inline]
+pub(crate) fn with_prop_key<R>(name: &str, f: impl FnOnce(sys::JSStringRef) -> R) -> R {
+    let bytes = name.as_bytes();
+    if bytes.len() <= PROP_KEY_CACHE_MAX_LEN {
+        let slot = prop_key_slot(bytes);
+        let retained = PROP_KEYS.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let entry = &mut cache[slot];
+            if let Some(js) = &entry.js {
+                if entry.len as usize == bytes.len() && &entry.bytes[..bytes.len()] == bytes {
+                    return js.clone();
+                }
+            }
+            let js = JsString::new(name);
+            entry.len = bytes.len() as u8;
+            entry.bytes[..bytes.len()].copy_from_slice(bytes);
+            let out = js.clone();
+            entry.js = Some(js);
+            out
+        });
+        return f(retained.as_raw());
+    }
+    let js = JsString::new(name);
+    f(js.as_raw())
 }
 
 /// The thread's JSC string for the static name `name`, made on first use:

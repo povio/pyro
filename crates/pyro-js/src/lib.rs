@@ -406,4 +406,92 @@ mod bench_tests {
              then_micro_10k={then_micro_ms:.2}ms plain_obj_100k={plain_obj_ms:.2}ms"
         );
     }
+
+    struct BenchCollection;
+    impl JsClass for BenchCollection {
+        const NAME: &'static str = "BenchCollection";
+        type Data = u32;
+        type Parent = NoParent;
+        fn define(def: &mut ClassDef<Self>) {
+            def.pure_getter_typed("length", GetterResult::Number, |s, d| Ok(s.number(f64::from(*d))));
+            def.pure_method("item", 1, |s, d, a| {
+                let i = a.get(0).to_number()? as u32;
+                Ok(if i < *d { s.number(f64::from(i)) } else { s.null() })
+            });
+            def.indexed(|s, d, i| Ok((i < *d).then(|| s.number(f64::from(i)))));
+            def.named_properties_are_announced();
+            def.named(false, |s, d, name| {
+                if name == "namedTarget" {
+                    Ok(Some(s.number(f64::from(*d))))
+                } else {
+                    Ok(None)
+                }
+            });
+            def.legacy_platform_object();
+        }
+    }
+
+    #[test]
+    fn announced_named_properties_work_with_indexed_callbacks() {
+        let engine = Engine::new().expect("engine");
+        engine.register::<BenchCollection>();
+        let realm = engine.create_realm(RealmOptions::default()).unwrap();
+        let s = realm.scope().unwrap();
+        let coll = s.wrap::<BenchCollection>(5, None).unwrap();
+        s.global().set_atom("coll", coll.value()).unwrap();
+
+        // Warm up IC on prototype getter, indexed lookup, and unannounced miss.
+        let r = s
+            .eval(
+                "(() => { let sum = 0; for (let i = 0; i < 200; i++) sum += coll.length + coll[2]; return sum; })()",
+                None,
+                1,
+            )
+            .unwrap()
+            .to_number()
+            .unwrap();
+        assert_eq!(r, 200.0 * 7.0);
+
+        // Announce the named property and verify it becomes visible even after IC warmup.
+        engine.impure_names().announce("namedTarget");
+        let v = s.eval("coll.namedTarget", None, 1).unwrap().to_number().unwrap();
+        assert_eq!(v, 5.0);
+        // Indexed and prototype members still work.
+        assert_eq!(s.eval("coll[4]", None, 1).unwrap().to_number().unwrap(), 4.0);
+        assert_eq!(s.eval("coll.length", None, 1).unwrap().to_number().unwrap(), 5.0);
+        assert_eq!(s.eval("coll.item(3)", None, 1).unwrap().to_number().unwrap(), 3.0);
+    }
+
+    #[test]
+    fn named_filter_skips_miss_and_allows_hit() {
+        struct FilteredObj;
+        impl JsClass for FilteredObj {
+            const NAME: &'static str = "FilteredObj";
+            type Data = u32;
+            type Parent = NoParent;
+            fn define(def: &mut ClassDef<Self>) {
+                def.named_filter(|_d, name| match name {
+                    NameUnits::Latin1(b) => b == b"tag",
+                    NameUnits::Utf16(u) => u == [b't' as u16, b'a' as u16, b'g' as u16],
+                });
+                def.named(false, |s, d, name| {
+                    if name == "tag" {
+                        Ok(Some(s.number(f64::from(*d))))
+                    } else {
+                        Ok(None)
+                    }
+                });
+            }
+        }
+
+        let engine = Engine::new().expect("engine");
+        engine.register::<FilteredObj>();
+        let realm = engine.create_realm(RealmOptions::default()).unwrap();
+        let s = realm.scope().unwrap();
+        let o = s.wrap::<FilteredObj>(42, None).unwrap();
+        s.global().set_atom("o", o.value()).unwrap();
+
+        assert_eq!(s.eval("o.tag", None, 1).unwrap().to_number().unwrap(), 42.0);
+        assert!(s.eval("o.missing", None, 1).unwrap().is_undefined());
+    }
 }
