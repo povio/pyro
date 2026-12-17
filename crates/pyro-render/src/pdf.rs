@@ -98,6 +98,9 @@ struct FontEntry {
     instances: FxHashMap<Box<[i16]>, Font>,
     /// By glyph id: the character the cmap maps to it (the lowest code point).
     chars: Vec<Option<char>>,
+    /// Secondary code points in the cmap that map to the same glyph id as a
+    /// lower code point (avoids re-parsing `skrifa::FontRef` per glyph run).
+    alias_cmap: FxHashMap<char, u32>,
     /// The bundled font list bullets are drawn with.
     marker: bool,
 }
@@ -174,6 +177,10 @@ fn instance(data: &FontData, coords: &[i16]) -> Option<Font> {
 const MAX_CACHED_FONTS: usize = 128;
 /// Maximum number of converted PDF images retained in [`PdfCache`].
 const MAX_CACHED_IMAGES: usize = 256;
+/// Maximum number of blurred box-shadow images retained in [`PdfCache`].
+const MAX_CACHED_SHADOWS: usize = 128;
+
+type ShadowKey = (i64, i64, i64, i64, [u8; 4]);
 
 /// Fonts and images converted for krilla, kept across documents with LRU bounding.
 #[derive(Default)]
@@ -181,6 +188,7 @@ pub struct PdfCache {
     tick: u64,
     fonts: FxHashMap<(u64, u32), (u64, Option<FontEntry>)>,
     images: FxHashMap<(u64, Option<(u32, u32)>), (u64, Option<krilla::image::Image>)>,
+    shadows: FxHashMap<ShadowKey, (u64, Option<(krilla::image::Image, (f64, f64))>)>,
 }
 
 impl PdfCache {
@@ -224,6 +232,7 @@ impl PdfCache {
                 None => return (now, None),
             };
             let mut chars = Vec::new();
+            let mut alias_cmap = FxHashMap::default();
             use skrifa::MetadataProvider;
             if let Ok(f) = skrifa::FontRef::from_index(data.data.as_ref(), data.index) {
                 // Mappings come in code point order.
@@ -233,12 +242,18 @@ impl PdfCache {
                         if glyph >= chars.len() {
                             chars.resize(glyph + 1, None);
                         }
-                        chars[glyph].get_or_insert(c);
+                        if let Some(existing) = chars[glyph] {
+                            if existing != c {
+                                alias_cmap.insert(c, glyph as u32);
+                            }
+                        } else {
+                            chars[glyph] = Some(c);
+                        }
                     }
                 }
             }
             let marker = data.data.as_ref() == blitz_dom::BULLET_FONT;
-            (now, Some(FontEntry { font, instances: FxHashMap::default(), chars, marker }))
+            (now, Some(FontEntry { font, instances: FxHashMap::default(), chars, alias_cmap, marker }))
         });
         slot.0 = now;
         let entry = slot.1.as_mut()?;
@@ -608,22 +623,26 @@ pub fn write(
             let next = std::sync::atomic::AtomicUsize::new(0);
             let results: Vec<std::sync::Mutex<Vec<((u64, Option<(u32, u32)>), Option<krilla::image::Image>)>>> =
                 (0..workers).map(|_| std::sync::Mutex::new(Vec::new())).collect();
-            std::thread::scope(|s| {
-                for slot in &results {
-                    s.spawn(|| {
+            let jobs_ref = &jobs;
+            let next_ref = &next;
+            let tasks: Vec<_> = results
+                .iter()
+                .map(|slot| {
+                    move || {
                         let mut local = Vec::new();
                         loop {
-                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if idx >= jobs.len() {
+                            let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= jobs_ref.len() {
                                 break;
                             }
-                            let (key, data) = jobs[idx];
+                            let (key, data) = jobs_ref[idx];
                             local.push((key, prepare_image(data, key.1)));
                         }
                         *slot.lock().unwrap_or_else(|e| e.into_inner()) = local;
-                    });
-                }
-            });
+                    }
+                })
+                .collect();
+            crate::compare::run_parallel(tasks);
             for slot in results {
                 for (key, img) in slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
                     cache.insert_prepared(key, img);
@@ -631,9 +650,40 @@ pub fn write(
             }
         }
     }
+    let y_sorted = pages.windows(2).all(|w| w[0].y0 <= w[1].y0 && w[0].y1 <= w[1].y1);
     // For multi-page documents, spatially bucket commands into page Y-intervals
     // in a single O(Commands) pass instead of replaying every command on every page.
     let spatial = (placed.len() > 1).then(|| bucket_commands(scene, &pages, extras, &recorded, dpr));
+    let link_buckets = extras.filter(|ex| !ex.links.is_empty() && placed.len() > 1).map(|ex| {
+        let mut buckets: Vec<Vec<usize>> = (0..pages.len()).map(|_| Vec::new()).collect();
+        for (li, link) in ex.links.iter().enumerate() {
+            let mut y0 = f64::INFINITY;
+            let mut y1 = f64::NEG_INFINITY;
+            for r in &link.rects {
+                y0 = y0.min(r.y0);
+                y1 = y1.max(r.y1);
+            }
+            if !(y0 < y1) {
+                continue;
+            }
+            if y_sorted {
+                let start = pages.partition_point(|p| p.y1 <= y0);
+                for (p_idx, page) in pages.iter().enumerate().skip(start) {
+                    if page.y0 >= y1 {
+                        break;
+                    }
+                    buckets[p_idx].push(li);
+                }
+            } else {
+                for (p_idx, page) in pages.iter().enumerate() {
+                    if y1 > page.y0 && y0 < page.y1 {
+                        buckets[p_idx].push(li);
+                    }
+                }
+            }
+        }
+        buckets
+    });
     for (page_idx, (page, placement)) in placed.iter().enumerate() {
         let placement = *placement;
         let (w, h) = match placement {
@@ -694,13 +744,27 @@ pub fn write(
         if let Some(ex) = extras {
             // `scale` already includes the placement's scale.
             let offset = placement.map_or((0.0, 0.0), |p| p.offset);
-            for link in &ex.links {
-                let Some(annotation) = link_annotation(link, *page, shown, &pages, offset, scale) else { continue };
+            let mut emit_link = |link: &Link| {
+                let Some(annotation) = link_annotation(link, *page, shown, &pages, y_sorted, offset, scale) else {
+                    return;
+                };
                 stats.links += 1;
                 if tagged {
                     leaves.push((p.add_tagged_annotation(annotation), Some(link.structure)));
                 } else {
                     p.add_annotation(annotation);
+                }
+            };
+            match &link_buckets {
+                Some(buckets) => {
+                    for &li in &buckets[page_idx] {
+                        emit_link(&ex.links[li]);
+                    }
+                }
+                None => {
+                    for link in &ex.links {
+                        emit_link(link);
+                    }
                 }
             }
         }
@@ -737,6 +801,7 @@ fn link_annotation(
     page: Rect,
     shown: Rect,
     pages: &[Rect],
+    y_sorted: bool,
     offset: (f64, f64),
     content_scale: f64,
 ) -> Option<krilla::annotation::Annotation> {
@@ -761,7 +826,12 @@ fn link_annotation(
         LinkTarget::Uri(uri) => Target::Action(krilla::action::LinkAction::new(uri.clone()).into()),
         LinkTarget::Internal(x, y) => {
             // A target in a margin dropped at a cut is at the next page's top.
-            let i = pages.iter().position(|p| *y < p.y1)?;
+            let i = if y_sorted {
+                let idx = pages.partition_point(|p| p.y1 <= *y);
+                (idx < pages.len()).then_some(idx)?
+            } else {
+                pages.iter().position(|p| *y < p.y1)?
+            };
             let px = (x - pages[i].x0).max(0.0) * content_scale + offset.0;
             let py = (y - pages[i].y0).max(0.0) * content_scale + offset.1;
             let dest = krilla::destination::XyzDestination::new(i, KPoint::from_xy(px as f32, py as f32));
@@ -994,18 +1064,13 @@ fn glyph_texts_into(
         return;
     };
     text.push_str(&r.text);
-    use skrifa::MetadataProvider;
-    let charmap = std::cell::OnceCell::new();
     // The cmap character `glyph` stands for in place of `ch`, if any.
     let as_cmap = |ch: char, glyph: u32| {
         let own = entry.char(glyph)?;
         if own == ch {
             return Some(own);
         }
-        let charmap = charmap.get_or_init(|| {
-            skrifa::FontRef::from_index(c.font_data.data.as_ref(), c.font_data.index).ok().map(|f| f.charmap())
-        });
-        let mapped = charmap.as_ref().and_then(|m| m.map(ch)).is_some_and(|g| g.to_u32() == glyph);
+        let mapped = entry.alias_cmap.get(&ch).copied() == Some(glyph);
         (mapped || (ch.is_whitespace() && own.is_whitespace())).then_some(own)
     };
     let n = c.glyphs.len();
@@ -1322,9 +1387,7 @@ impl Replay<'_, '_> {
                     }
                 }
                 RenderCommand::Fill(c) => {
-                    if !self.visible(c.transform.transform_rect_bbox(c.shape.bounding_box())) {
-                        continue;
-                    }
+                    // `bucket_commands` already intersected this command's bounds with `self.page`.
                     if c.shape.area().abs() < 1e-3 || matches!(&c.brush, Paint::Solid(col) if col.components[3] == 0.0)
                     {
                         self.stats.degenerate_skipped += 1;
@@ -1334,10 +1397,6 @@ impl Replay<'_, '_> {
                     self.fill(&c.shape, c.transform, c.fill, &c.brush, c.brush_transform);
                 }
                 RenderCommand::Stroke(c) => {
-                    let bounds = c.shape.bounding_box().inflate(c.style.width, c.style.width);
-                    if !self.visible(c.transform.transform_rect_bbox(bounds)) {
-                        continue;
-                    }
                     let Some(paint) = self.paint(&c.brush, c.brush_transform) else { continue };
                     let Some(path) = to_path(&c.shape, Affine::IDENTITY) else { continue };
                     self.stats.strokes += 1;
@@ -1353,23 +1412,6 @@ impl Replay<'_, '_> {
                 RenderCommand::GlyphRun(c) => {
                     let source = self.recorded.run_of.get(glyph_run_idx[cmd_idx] as usize).copied().flatten();
                     if c.glyphs.is_empty() {
-                        continue;
-                    }
-                    let bounds = match self.extras.and(source).and_then(|i| self.recorded.runs.get(i)) {
-                        Some(r) => r.bounds.inflate(-0.5, 0.5 - r.bounds.height() / 2.0),
-                        None => {
-                            let size = c.font_size as f64;
-                            let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-                            for g in &c.glyphs {
-                                x0 = x0.min(g.x as f64);
-                                y0 = y0.min(g.y as f64);
-                                x1 = x1.max(g.x as f64);
-                                y1 = y1.max(g.y as f64);
-                            }
-                            c.transform.transform_rect_bbox(Rect::new(x0 - size, y0 - size * 1.5, x1 + size * 2.0, y1 + size))
-                        }
-                    };
-                    if !self.visible(bounds) {
                         continue;
                     }
                     self.glyph_run(c, source);
@@ -1594,8 +1636,36 @@ impl Replay<'_, '_> {
         // Only the part on this page (a page-sized shadow crossing pages
         // becomes one image per page).
         let limit = c.transform.inverse().transform_rect_bbox(self.page.inflate(1.0, 1.0));
-        let Some((image, area)) = shadow_image(c.rect, c.radius, sigma, [color.r, color.g, color.b, color.a], limit)
-        else {
+        let rgba = [color.r, color.g, color.b, color.a];
+        let full_area = c.rect.inflate(sigma * 3.0, sigma * 3.0);
+        let unclipped = sigma.is_finite()
+            && full_area.width() > 0.0
+            && full_area.height() > 0.0
+            && limit.x0 <= full_area.x0
+            && limit.y0 <= full_area.y0
+            && limit.x1 >= full_area.x1
+            && limit.y1 >= full_area.y1;
+        let Some((image, area)) = (if unclipped {
+            let q = |v: f64| (v * 256.0).round() as i64;
+            let key: ShadowKey = (q(c.rect.width()), q(c.rect.height()), q(c.radius), q(sigma), rgba);
+            let now = self.cache.next_tick();
+            if !self.cache.shadows.contains_key(&key) {
+                PdfCache::evict_lru(&mut self.cache.shadows, MAX_CACHED_SHADOWS);
+            }
+            let slot = self.cache.shadows.entry(key).or_insert_with(|| {
+                let local_rect = Rect::new(0.0, 0.0, c.rect.width(), c.rect.height());
+                let local_limit = local_rect.inflate(sigma * 3.0 + 1.0, sigma * 3.0 + 1.0);
+                let built = shadow_image(local_rect, c.radius, sigma, rgba, local_limit)
+                    .map(|(img, a)| (img, (a.width(), a.height())));
+                (now, built)
+            });
+            slot.0 = now;
+            slot.1.as_ref().map(|(img, (aw, ah))| {
+                (img.clone(), Rect::new(full_area.x0, full_area.y0, full_area.x0 + *aw, full_area.y0 + *ah))
+            })
+        } else {
+            shadow_image(c.rect, c.radius, sigma, rgba, limit)
+        }) else {
             return;
         };
         let Some(size) = Size::from_wh(area.width() as f32, area.height() as f32) else { return };
@@ -2047,30 +2117,71 @@ fn shadow_mask(rect: Rect, radius: f64, sigma: f64, color: [u8; 4], limit: Rect)
     }
     let s = sigma / cell;
     let half = (s * 3.0).ceil() as isize;
-    let kernel: Vec<f32> = (-half..=half).map(|i| (-(i as f64).powi(2) / (2.0 * s * s)).exp() as f32).collect();
+    let half_u = half as usize;
+    let mut kernel: Vec<f32> = (-half..=half).map(|i| (-(i as f64).powi(2) / (2.0 * s * s)).exp() as f32).collect();
     let total: f32 = kernel.iter().sum();
-    let kernel: Vec<f32> = kernel.iter().map(|k| k / total).collect();
-    // One pass along lines of `len` samples `step` apart, `count` lines `stride` apart.
-    let blur = |src: &[f32], dst: &mut [f32], len: usize, count: usize, stride: usize, step: usize| {
-        for line in 0..count {
-            for i in 0..len {
-                let mut acc = 0.0;
-                for (k, weight) in kernel.iter().enumerate() {
-                    let j = i as isize + k as isize - half;
-                    if j >= 0 && (j as usize) < len {
-                        acc += src[line * stride + j as usize * step] * weight;
-                    }
+    for k in &mut kernel {
+        *k /= total;
+    }
+    // Horizontal pass (row-major contiguous, splitting bounds-check-free interior from edges).
+    let mut tmp = vec![0f32; w * h];
+    let interior_end = w.saturating_sub(half_u);
+    for y in 0..h {
+        let src = &cov[y * w..(y + 1) * w];
+        let dst = &mut tmp[y * w..(y + 1) * w];
+        let left_end = half_u.min(w);
+        for x in 0..left_end {
+            let mut acc = 0.0f32;
+            for (k, &weight) in kernel.iter().enumerate() {
+                let j = x as isize + k as isize - half;
+                if j >= 0 && (j as usize) < w {
+                    acc += src[j as usize] * weight;
                 }
-                dst[line * stride + i * step] = acc;
+            }
+            dst[x] = acc;
+        }
+        if half_u < interior_end {
+            for x in half_u..interior_end {
+                let win = &src[x - half_u..x - half_u + kernel.len()];
+                let mut acc = 0.0f32;
+                for (&v, &weight) in win.iter().zip(&kernel) {
+                    acc += v * weight;
+                }
+                dst[x] = acc;
             }
         }
-    };
-    let mut tmp = vec![0f32; w * h];
-    blur(&cov, &mut tmp, w, h, w, 1);
-    blur(&tmp, &mut cov, h, w, 1, w);
-    let a = color[3] as f32 / 255.0;
-    let alpha: Vec<u8> = cov.iter().map(|v| (v * a * 255.0).round().clamp(0.0, 255.0) as u8).collect();
-    let rgb: Vec<u8> = std::iter::repeat_n([color[0], color[1], color[2]], w * h).flatten().collect();
+        for x in interior_end.max(left_end)..w {
+            let mut acc = 0.0f32;
+            for (k, &weight) in kernel.iter().enumerate() {
+                let j = x as isize + k as isize - half;
+                if j >= 0 && (j as usize) < w {
+                    acc += src[j as usize] * weight;
+                }
+            }
+            dst[x] = acc;
+        }
+    }
+    // Vertical pass: outer y, inner k, innermost contiguous x (cache-friendly + SIMD auto-vectorized).
+    cov.fill(0.0);
+    for y in 0..h {
+        let dst = &mut cov[y * w..(y + 1) * w];
+        for (k, &weight) in kernel.iter().enumerate() {
+            let sy = y as isize + k as isize - half;
+            if sy >= 0 && (sy as usize) < h {
+                let src = &tmp[sy as usize * w..(sy as usize + 1) * w];
+                for (d, &v) in dst.iter_mut().zip(src) {
+                    *d += v * weight;
+                }
+            }
+        }
+    }
+    let a = color[3] as f32;
+    let alpha: Vec<u8> = cov.iter().map(|&v| (v * a).round().clamp(0.0, 255.0) as u8).collect();
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    let c3 = [color[0], color[1], color[2]];
+    for _ in 0..w * h {
+        rgb.extend_from_slice(&c3);
+    }
     Some((ShadowImage { rgb: rgb.into(), alpha: alpha.into(), size: (w as u32, h as u32) }, area))
 }
 

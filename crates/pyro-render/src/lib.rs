@@ -2262,12 +2262,22 @@ impl Renderer {
     pub fn set_timeline_scroll(&mut self, page: u64, elements: Vec<(u64, (f64, f64))>, viewport: (f64, f64)) -> bool {
         // A document that exists takes them now: the animated values of the next sync are computed
         // (from its scroll timelines) before that sync applies anything.
+        let mut all_present = false;
         let invalidated = self.mirrors.get_mut(&page).is_some_and(|m| {
-            let map = elements.iter().filter_map(|&(key, o)| Some((m.node(key)?, o))).collect();
+            let mut resolved = 0usize;
+            let map = elements
+                .iter()
+                .filter_map(|&(key, o)| {
+                    let id = m.node(key)?;
+                    resolved += 1;
+                    Some((id, o))
+                })
+                .collect();
+            all_present = resolved == elements.len();
             m.doc.set_timeline_scroll(map, viewport)
         });
-        // (Applied again at the next sync: an element scrolled before the document has it.)
-        self.timeline_scroll.insert(page, TimelineScroll { elements, viewport, applied: false });
+        // (Applied again at the next sync when the document didn't exist or lacked a scrolled element.)
+        self.timeline_scroll.insert(page, TimelineScroll { elements, viewport, applied: all_present });
         invalidated
     }
 
@@ -2275,7 +2285,12 @@ impl Renderer {
     /// towards the start, 1 towards the end; `u64::MAX`: the viewport), which
     /// `scroll-state(scrolled)` follows. Whether the document's styles are stale now.
     pub fn set_scroll_directions(&mut self, page: u64, directions: Vec<(u64, (i8, i8))>) -> bool {
-        let changed = self.mirrors.get_mut(&page).is_some_and(|m| m.set_scroll_directions(&directions));
+        let changed = self.mirrors.get_mut(&page).is_some_and(|m| {
+            if directions.iter().any(|&(k, _)| k != u64::MAX && m.node(k).is_none()) {
+                m.scroll_meta_dirty = true;
+            }
+            m.set_scroll_directions(&directions)
+        });
         self.scroll_directions.insert(page, directions);
         changed
     }
@@ -2284,7 +2299,12 @@ impl Renderer {
     /// (x, y) they are snapped on), which `scroll-state(snapped)` follows. Whether the
     /// document's styles are stale now.
     pub fn set_snapped(&mut self, page: u64, snapped: Vec<(u64, (bool, bool))>) -> bool {
-        let changed = self.mirrors.get_mut(&page).is_some_and(|m| m.set_snapped(&snapped));
+        let changed = self.mirrors.get_mut(&page).is_some_and(|m| {
+            if snapped.iter().any(|&(k, _)| m.node(k).is_none()) {
+                m.scroll_meta_dirty = true;
+            }
+            m.set_snapped(&snapped)
+        });
         self.snapped.insert(page, snapped);
         changed
     }
@@ -2293,7 +2313,12 @@ impl Renderer {
     /// under `u64::MAX`, and its target's), which scroll marker selection follows. Whether the
     /// document's styles are stale now.
     pub fn set_scroll_targets(&mut self, page: u64, targets: Vec<(u64, u64)>) -> bool {
-        let changed = self.mirrors.get_mut(&page).is_some_and(|m| m.set_scroll_targets(&targets));
+        let changed = self.mirrors.get_mut(&page).is_some_and(|m| {
+            if targets.iter().any(|&(s, t)| (s != u64::MAX && m.node(s).is_none()) || m.node(t).is_none()) {
+                m.scroll_meta_dirty = true;
+            }
+            m.set_scroll_targets(&targets)
+        });
         self.scroll_targets.insert(page, targets);
         changed
     }
@@ -2302,7 +2327,12 @@ impl Renderer {
     /// edges: bit 0 top, 1 right, 2 bottom, 3 left), which `scroll-state(stuck)` follows. Whether
     /// the document's styles are stale now.
     pub fn set_stuck(&mut self, page: u64, stuck: Vec<(u64, u8)>) -> bool {
-        let changed = self.mirrors.get_mut(&page).is_some_and(|m| m.set_stuck(&stuck));
+        let changed = self.mirrors.get_mut(&page).is_some_and(|m| {
+            if stuck.iter().any(|&(k, _)| m.node(k).is_none()) {
+                m.scroll_meta_dirty = true;
+            }
+            m.set_stuck(&stuck)
+        });
         self.stuck.insert(page, stuck);
         changed
     }
@@ -2314,17 +2344,20 @@ impl Renderer {
 
     fn apply_animations(&mut self, page: u64) {
         if let Some(m) = self.mirrors.get_mut(&page) {
-            if let Some(directions) = self.scroll_directions.get(&page) {
-                m.set_scroll_directions(directions);
-            }
-            if let Some(snapped) = self.snapped.get(&page) {
-                m.set_snapped(snapped);
-            }
-            if let Some(stuck) = self.stuck.get(&page) {
-                m.set_stuck(stuck);
-            }
-            if let Some(targets) = self.scroll_targets.get(&page) {
-                m.set_scroll_targets(targets);
+            if m.scroll_meta_dirty {
+                if let Some(directions) = self.scroll_directions.get(&page) {
+                    m.set_scroll_directions(directions);
+                }
+                if let Some(snapped) = self.snapped.get(&page) {
+                    m.set_snapped(snapped);
+                }
+                if let Some(stuck) = self.stuck.get(&page) {
+                    m.set_stuck(stuck);
+                }
+                if let Some(targets) = self.scroll_targets.get(&page) {
+                    m.set_scroll_targets(targets);
+                }
+                m.scroll_meta_dirty = false;
             }
         }
         if let (Some(m), Some(scroll)) = (self.mirrors.get_mut(&page), self.timeline_scroll.get_mut(&page)) {
@@ -2620,6 +2653,14 @@ impl Renderer {
                     self.ensure_mirror_fonts(live.page);
                 }
                 timings.mirror = Some(stats);
+                if stats.mutations > 0 {
+                    if let Some(m) = self.mirrors.get_mut(&live.page) {
+                        m.scroll_meta_dirty = true;
+                    }
+                    if let Some(scroll) = self.timeline_scroll.get_mut(&live.page) {
+                        scroll.applied = false;
+                    }
+                }
                 if let Some(offsets) = &snap.element_scroll {
                     self.timeline_scroll.insert(
                         live.page,
@@ -3286,9 +3327,6 @@ impl Renderer {
             .map_err(|_| RenderError::BadArea("fast dom changes do not fit the document".into()))?;
         m.set_popover_anchors(anchors);
         m.doc.clear_content_visibility_forcing();
-        if let Some(scroll) = self.timeline_scroll.get_mut(&page) {
-            scroll.applied = false;
-        }
         self.apply_animations(page);
         let need_layout = !style_only
             || self
@@ -3367,8 +3405,12 @@ impl Renderer {
         m.set_popover_anchors(anchors);
         // pyro: a new state of the page determines `content-visibility: auto` relevance anew.
         m.doc.clear_content_visibility_forcing();
-        if let Some(scroll) = self.timeline_scroll.get_mut(&page) {
-            scroll.applied = false;
+        let added_nodes = ops.iter().any(|op| matches!(op, DeltaOp::Children { nodes, .. } if !nodes.is_empty()));
+        if added_nodes {
+            m.scroll_meta_dirty = true;
+            if let Some(scroll) = self.timeline_scroll.get_mut(&page) {
+                scroll.applied = false;
+            }
         }
         self.apply_animations(page);
         // (Scroll-driven animations' values follow the layout: a style read lays the document out
@@ -8259,10 +8301,7 @@ fn pdf_extras(doc: &blitz_dom::BaseDocument, runs: &[blitz_paint::TextRun], dpr:
             if fragment.is_empty() || fragment.eq_ignore_ascii_case("top") {
                 return Some(pdf::LinkTarget::Internal(0.0, 0.0));
             }
-            let target = doc
-                .tree()
-                .iter()
-                .find_map(|(tid, n)| (n.element_data()?.attr(local_name!("id"))? == fragment).then_some(tid))?;
+            let target = doc.get_element_by_id(fragment)?;
             let r = element_bounds(doc, target, dpr)?;
             return Some(pdf::LinkTarget::Internal(r.x0, r.y0));
         }

@@ -268,12 +268,69 @@ impl LayoutBox {
 struct TransformSlot {
     epoch: u32,
     id: NodeId,
-    value: (Affine, bool, bool),
+    /// `(transform, fixed, projective, has_transform)`
+    value: (Affine, bool, bool, bool),
 }
 
 impl Default for TransformSlot {
     fn default() -> Self {
-        Self { epoch: 0, id: NodeId::default(), value: (Affine::IDENTITY, false, false) }
+        Self { epoch: 0, id: NodeId::default(), value: (Affine::IDENTITY, false, false, false) }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct AncestorFlagSlot {
+    epoch: u32,
+    id: NodeId,
+    /// bit 0: canvas_fallback known, bit 1: canvas_fallback value
+    /// bit 2: clamp_hidden known, bit 3: clamp_hidden value
+    bits: u8,
+}
+
+struct AncestorFlagsCache {
+    generation: u64,
+    epoch: u32,
+    max_slot: usize,
+    slots: Vec<AncestorFlagSlot>,
+}
+
+impl Default for AncestorFlagsCache {
+    fn default() -> Self {
+        Self { generation: u64::MAX, epoch: 1, max_slot: 0, slots: Vec::new() }
+    }
+}
+
+impl AncestorFlagsCache {
+    #[inline]
+    fn reset_if_stale(&mut self, generation: u64) {
+        if self.generation != generation {
+            self.generation = generation;
+            reset_dense_slots(&mut self.slots, &mut self.epoch, &mut self.max_slot);
+        }
+    }
+
+    #[inline]
+    fn get_bits(&self, id: NodeId) -> u8 {
+        let slot = id.as_u64() as u32 as usize;
+        match self.slots.get(slot) {
+            Some(entry) if entry.epoch == self.epoch && entry.id == id => entry.bits,
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    fn set_bits(&mut self, id: NodeId, mask: u8, val: u8) {
+        let slot = id.as_u64() as u32 as usize;
+        self.max_slot = self.max_slot.max(slot);
+        if slot >= self.slots.len() {
+            self.slots.resize(slot + 1, AncestorFlagSlot::default());
+        }
+        let entry = &mut self.slots[slot];
+        if entry.epoch == self.epoch && entry.id == id {
+            entry.bits = (entry.bits & !mask) | val;
+        } else {
+            *entry = AncestorFlagSlot { epoch: self.epoch, id, bits: val };
+        }
     }
 }
 
@@ -327,14 +384,14 @@ impl TransformCache {
     }
 
     #[inline]
-    fn get(&self, id: NodeId) -> Option<(Affine, bool, bool)> {
+    fn get(&self, id: NodeId) -> Option<(Affine, bool, bool, bool)> {
         let slot = id.as_u64() as u32 as usize;
         let entry = self.slots.get(slot)?;
         (entry.epoch == self.epoch && entry.id == id).then_some(entry.value)
     }
 
     #[inline]
-    fn insert(&mut self, id: NodeId, value: (Affine, bool, bool)) {
+    fn insert(&mut self, id: NodeId, value: (Affine, bool, bool, bool)) {
         let slot = id.as_u64() as u32 as usize;
         self.max_slot = self.max_slot.max(slot);
         if slot >= self.slots.len() {
@@ -401,6 +458,7 @@ pub(crate) struct Geometry {
     inline_cache: std::cell::RefCell<InlineCache>,
     transform_cache: std::cell::RefCell<TransformCache>,
     box_cache: std::cell::RefCell<BoxCache>,
+    ancestor_flags: std::cell::RefCell<AncestorFlagsCache>,
     table_row_cache: std::cell::RefCell<TableRowCache>,
 }
 
@@ -541,47 +599,208 @@ impl Geometry {
         Some([origin.x, origin.y])
     }
 
+    /// Cached version of [`in_canvas_fallback`] using prefix-memoized DOM parent chain.
+    fn in_canvas_fallback_cached(&self, doc: &BaseDocument, id: NodeId) -> bool {
+        const KNOWN: u8 = 1 << 0;
+        const VALUE: u8 = 1 << 1;
+        const MASK: u8 = KNOWN | VALUE;
+        let generation = doc.root_node().tree().geometry_generation();
+        let mut cache = self.ancestor_flags.borrow_mut();
+        cache.reset_if_stale(generation);
+        let bits = cache.get_bits(id);
+        if (bits & KNOWN) != 0 {
+            return (bits & VALUE) != 0;
+        }
+        let is_non_drawable_canvas = |node: &blitz_dom::Node| -> bool {
+            node.element_data()
+                .is_some_and(|e| &*e.name.local == "canvas" && !e.is_drawable_canvas())
+        };
+        let Some(p) = doc.get_node(id).and_then(|n| n.parent) else {
+            cache.set_bits(id, MASK, KNOWN);
+            return false;
+        };
+        let p_bits = cache.get_bits(p);
+        if (p_bits & KNOWN) != 0 {
+            let val = (p_bits & VALUE) != 0 || doc.get_node(p).is_some_and(is_non_drawable_canvas);
+            cache.set_bits(id, MASK, KNOWN | if val { VALUE } else { 0 });
+            return val;
+        }
+        let mut chain = Vec::new();
+        chain.push(id);
+        let mut cur = p;
+        let mut base = false;
+        loop {
+            let Some(node) = doc.get_node(cur) else {
+                break;
+            };
+            if is_non_drawable_canvas(node) {
+                base = true;
+                break;
+            }
+            let c_bits = cache.get_bits(cur);
+            if (c_bits & KNOWN) != 0 {
+                base = (c_bits & VALUE) != 0;
+                break;
+            }
+            chain.push(cur);
+            match node.parent {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+        let val_bits = KNOWN | if base { VALUE } else { 0 };
+        for nid in chain {
+            cache.set_bits(nid, MASK, val_bits);
+        }
+        base
+    }
+
+    /// Cached version of [`hidden_by_clamp`] using prefix-memoized `layout_parent` chain.
+    fn hidden_by_clamp_cached(&self, doc: &BaseDocument, id: NodeId) -> bool {
+        const KNOWN: u8 = 1 << 2;
+        const VALUE: u8 = 1 << 3;
+        const MASK: u8 = KNOWN | VALUE;
+        let generation = doc.root_node().tree().geometry_generation();
+        let mut cache = self.ancestor_flags.borrow_mut();
+        cache.reset_if_stale(generation);
+        let bits = cache.get_bits(id);
+        if (bits & KNOWN) != 0 {
+            return (bits & VALUE) != 0;
+        }
+        let Some(node) = doc.get_node(id) else {
+            cache.set_bits(id, MASK, KNOWN);
+            return false;
+        };
+        if node.flags.contains(blitz_dom::node::NodeFlags::HIDDEN_BY_CLAMP) {
+            cache.set_bits(id, MASK, KNOWN | VALUE);
+            return true;
+        }
+        let Some(lp) = node.layout_parent.get() else {
+            cache.set_bits(id, MASK, KNOWN);
+            return false;
+        };
+        let lp_bits = cache.get_bits(lp);
+        if (lp_bits & KNOWN) != 0 {
+            let val = (lp_bits & VALUE) != 0;
+            cache.set_bits(id, MASK, KNOWN | if val { VALUE } else { 0 });
+            return val;
+        }
+        let mut chain = Vec::new();
+        chain.push(id);
+        let mut cur = lp;
+        let mut base = false;
+        loop {
+            let c_bits = cache.get_bits(cur);
+            if (c_bits & KNOWN) != 0 {
+                base = (c_bits & VALUE) != 0;
+                break;
+            }
+            let Some(n) = doc.get_node(cur) else {
+                break;
+            };
+            if n.flags.contains(blitz_dom::node::NodeFlags::HIDDEN_BY_CLAMP) {
+                cache.set_bits(cur, MASK, KNOWN | VALUE);
+                base = true;
+                break;
+            }
+            chain.push(cur);
+            match n.layout_parent.get() {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+        let val_bits = KNOWN | if base { VALUE } else { 0 };
+        for nid in chain {
+            cache.set_bits(nid, MASK, val_bits);
+        }
+        base
+    }
+
+    /// Whether any node on `id`'s containing-block chain has a CSS transform, 3D plane, or
+    /// `TRANSFORM_HIDES` flag (O(1) via [`TransformCache`]).
+    #[inline]
+    fn has_transform_on_chain(&self, doc: &BaseDocument, id: NodeId) -> bool {
+        self.transform_and_planes_full(doc, id).is_some_and(|(_, _, _, has_tf)| has_tf)
+    }
+
     /// [`Self::transform`], and whether a plane on the chain is placed by its homography (drawn
     /// through a perspective, or in a context element placed so; then [`Self::projective`] places
     /// the box). Cached per `(geometry_generation, scale)` so repeated queries on the same layout
     /// resolve in O(1) instead of walking the containing-block chain.
+    #[inline]
     fn transform_and_planes(&self, doc: &BaseDocument, id: NodeId) -> Option<(Affine, bool, bool)> {
+        self.transform_and_planes_full(doc, id).map(|(t, fixed, proj, _)| (t, fixed, proj))
+    }
+
+    fn transform_and_planes_full(&self, doc: &BaseDocument, id: NodeId) -> Option<(Affine, bool, bool, bool)> {
         let generation = doc.root_node().tree().geometry_generation();
         let scale = doc.viewport().scale_f64();
         let scale_bits = scale.to_bits();
-        {
-            let mut cache = self.transform_cache.borrow_mut();
-            if !cache.reset_if_stale(generation, scale_bits) {
-                if let Some(hit) = cache.get(id) {
-                    return Some(hit);
-                }
+        let mut cache = self.transform_cache.borrow_mut();
+        if !cache.reset_if_stale(generation, scale_bits) {
+            if let Some(hit) = cache.get(id) {
+                return Some(hit);
             }
         }
+        let node_has_tf = |node: &blitz_dom::Node| -> bool {
+            node.transform().is_some()
+                || node.plane_3d().is_some()
+                || node.flags.contains(blitz_dom::node::NodeFlags::TRANSFORM_HIDES)
+        };
         let multicol = doc.has_multicol();
         if !multicol {
+            let node = doc.get_node(id)?;
+            // Fast path: root or immediate containing block already cached (zero heap allocations).
+            match node.containing_block() {
+                None => {
+                    let fixed = node
+                        .primary_styles()
+                        .is_some_and(|s| s.clone_position() == style::computed_values::position::T::Fixed);
+                    let projective = node.plane_3d().is_some_and(is_projective_plane);
+                    let has_tf = node_has_tf(node);
+                    let t = placement(doc, node, scale);
+                    let val = (t, fixed, projective, has_tf);
+                    cache.insert(node.id, val);
+                    return Some(val);
+                }
+                Some(pid) => {
+                    if let Some((pt, pfixed, pproj, phas_tf)) = cache.get(pid) {
+                        let p = doc.get_node(pid)?;
+                        let scroll = p.scroll_offset();
+                        let base = pt * Affine::translate((-scroll.x, -scroll.y));
+                        let fixed = pfixed
+                            || node
+                                .primary_styles()
+                                .is_some_and(|s| s.clone_position() == style::computed_values::position::T::Fixed);
+                        let projective = pproj || node.plane_3d().is_some_and(is_projective_plane);
+                        let has_tf = phas_tf || node_has_tf(node);
+                        let t = base * placement(doc, node, scale);
+                        let val = (t, fixed, projective, has_tf);
+                        cache.insert(node.id, val);
+                        return Some(val);
+                    }
+                }
+            }
             // Walk up until we hit either the root or an already-cached ancestor,
             // then compose downward and cache every node along the suffix.
             let mut chain: Vec<&blitz_dom::Node> = Vec::new();
-            let mut cur = Some(id);
-            let mut base_state: Option<(NodeId, Affine, bool, bool)> = None;
-            {
-                let cache = self.transform_cache.borrow();
-                while let Some(i) = cur {
-                    if let Some((t, fixed, proj)) = cache.get(i) {
-                        base_state = Some((i, t, fixed, proj));
-                        break;
-                    }
-                    let node = doc.get_node(i)?;
-                    chain.push(node);
-                    cur = node.containing_block();
+            chain.push(node);
+            let mut cur = node.containing_block();
+            let mut base_state: Option<(NodeId, Affine, bool, bool, bool)> = None;
+            while let Some(i) = cur {
+                if let Some((t, fixed, proj, has_tf)) = cache.get(i) {
+                    base_state = Some((i, t, fixed, proj, has_tf));
+                    break;
                 }
+                let n = doc.get_node(i)?;
+                chain.push(n);
+                cur = n.containing_block();
             }
-            let (mut t, mut fixed, mut projective, mut parent) = match base_state {
-                Some((pid, t, f, p)) => (t, f, p, Some(doc.get_node(pid)?)),
-                None => (Affine::IDENTITY, false, false, None),
+            let (mut t, mut fixed, mut projective, mut has_tf, mut parent) = match base_state {
+                Some((pid, t, f, p, tf)) => (t, f, p, tf, Some(doc.get_node(pid)?)),
+                None => (Affine::IDENTITY, false, false, false, None),
             };
-            let mut cache = self.transform_cache.borrow_mut();
-            for &node in chain.iter().rev() {
+            for &n in chain.iter().rev() {
                 let base = match parent {
                     Some(p) => {
                         let scroll = p.scroll_offset();
@@ -590,22 +809,25 @@ impl Geometry {
                     None => Affine::IDENTITY,
                 };
                 fixed = fixed
-                    || node
+                    || n
                         .primary_styles()
                         .is_some_and(|s| s.clone_position() == style::computed_values::position::T::Fixed);
-                projective |= node.plane_3d().is_some_and(is_projective_plane);
-                t = base * placement(doc, node, scale);
-                cache.insert(node.id, (t, fixed, projective));
-                parent = Some(node);
+                projective |= n.plane_3d().is_some_and(is_projective_plane);
+                has_tf |= node_has_tf(n);
+                t = base * placement(doc, n, scale);
+                cache.insert(n.id, (t, fixed, projective, has_tf));
+                parent = Some(n);
             }
-            return Some((t, fixed, projective));
+            return Some((t, fixed, projective, has_tf));
         }
         let mut chain = Vec::new();
         let mut projective = false;
+        let mut has_tf = false;
         let mut cur = Some(id);
         while let Some(i) = cur {
             let node = doc.get_node(i)?;
             projective |= node.plane_3d().is_some_and(is_projective_plane);
+            has_tf |= node_has_tf(node);
             chain.push(node);
             cur = node.containing_block();
         }
@@ -631,8 +853,9 @@ impl Geometry {
             t = base * placement(doc, node, scale);
             parent = Some(node);
         }
-        self.transform_cache.borrow_mut().insert(id, (t, fixed, projective));
-        Some((t, fixed, projective))
+        let val = (t, fixed, projective, has_tf);
+        cache.insert(id, val);
+        Some(val)
     }
 
     /// pyro (lane H2): `id`'s border box to the document as a homography (CSS px), when a plane
@@ -1264,7 +1487,7 @@ impl Geometry {
             border: [l.border.top + g.2, l.border.right + g.1, l.border.bottom + g.3, l.border.left + g.0].map(f64::from),
             padding: [l.padding.top, l.padding.right, l.padding.bottom, l.padding.left].map(f64::from),
             position: BoxPosition::Static,
-            hidden: hidden_by_clamp(doc, id),
+            hidden: self.hidden_by_clamp_cached(doc, id),
             layout_origin,
             items_in_phases: false,
         })
@@ -1295,7 +1518,7 @@ impl Geometry {
         // The fallback content of a canvas that is not drawable is not rendered: no box, though
         // an earlier layout (while `content` was `drawable`) may have left one on it (WPT
         // draw-element-image/layout-canvas-children).
-        if in_canvas_fallback(doc, id) {
+        if self.in_canvas_fallback_cached(doc, id) {
             return None;
         }
         let mut b = self.adjusted_box(doc, id)?;
@@ -1341,7 +1564,13 @@ impl Geometry {
             padding: b.padding.map(unit),
             position: box_position(doc.get_node(id)?),
             hidden: b.hidden,
-            layout_origin: self.untransformed_origin(doc, id).or(b.layout_origin).map(|origin| origin.map(unit)),
+            layout_origin: if self.has_transform_on_chain(doc, id) {
+                self.untransformed_origin(doc, id)
+            } else {
+                None
+            }
+            .or(b.layout_origin)
+            .map(|origin| origin.map(unit)),
             items_in_phases: doc.get_node(id).is_some_and(|node| node.items_in_phases()),
         })
     }
@@ -3102,22 +3331,6 @@ pub(crate) fn describe(doc: &BaseDocument, id: NodeId) -> String {
         cur = n.parent;
     }
     out.join("\n  ")
-}
-
-/// Whether `id` is a descendant of a `<canvas>` whose content is not drawable (its fallback
-/// content, which is never laid out).
-fn in_canvas_fallback(doc: &BaseDocument, id: NodeId) -> bool {
-    let mut cur = doc.get_node(id).and_then(|n| n.parent);
-    while let Some(p) = cur {
-        let Some(node) = doc.get_node(p) else { return false };
-        if let Some(element) = node.element_data() {
-            if tag(doc, p) == Some("canvas") && !element.is_drawable_canvas() {
-                return true;
-            }
-        }
-        cur = node.parent;
-    }
-    false
 }
 
 fn tag(doc: &BaseDocument, id: NodeId) -> Option<&str> {

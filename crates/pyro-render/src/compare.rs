@@ -766,21 +766,45 @@ fn encode_png_band(rgba: &[u8], width: usize, is_first: bool, is_last: bool) -> 
         let dst = &mut row_buf[1..];
         if stride >= 4 {
             dst[..4].copy_from_slice(&row[..4]);
-            let mut dst_chunks = dst[4..].chunks_exact_mut(16);
-            let mut cur_chunks = row[4..].chunks_exact(16);
-            let mut prev_chunks = row[..stride - 4].chunks_exact(16);
-            for ((dc, cc), pc) in dst_chunks.by_ref().zip(cur_chunks.by_ref()).zip(prev_chunks.by_ref()) {
-                for i in 0..16 {
-                    dc[i] = cc[i].wrapping_sub(pc[i]);
+            #[cfg(target_arch = "aarch64")]
+            {
+                use std::arch::aarch64::{vld1q_u8, vst1q_u8, vsubq_u8};
+                let mut i = 4usize;
+                let end = stride - ((stride - 4) & 15);
+                // SAFETY: `i + 16 <= stride == row.len() == dst.len()` and `i >= 4`.
+                unsafe {
+                    let src_ptr = row.as_ptr();
+                    let dst_ptr = dst.as_mut_ptr();
+                    while i < end {
+                        let cur = vld1q_u8(src_ptr.add(i));
+                        let prev = vld1q_u8(src_ptr.add(i - 4));
+                        vst1q_u8(dst_ptr.add(i), vsubq_u8(cur, prev));
+                        i += 16;
+                    }
+                }
+                while i < stride {
+                    dst[i] = row[i].wrapping_sub(row[i - 4]);
+                    i += 1;
                 }
             }
-            for ((d, &cur), &prev) in dst_chunks
-                .into_remainder()
-                .iter_mut()
-                .zip(cur_chunks.remainder())
-                .zip(prev_chunks.remainder())
+            #[cfg(not(target_arch = "aarch64"))]
             {
-                *d = cur.wrapping_sub(prev);
+                let mut dst_chunks = dst[4..].chunks_exact_mut(16);
+                let mut cur_chunks = row[4..].chunks_exact(16);
+                let mut prev_chunks = row[..stride - 4].chunks_exact(16);
+                for ((dc, cc), pc) in dst_chunks.by_ref().zip(cur_chunks.by_ref()).zip(prev_chunks.by_ref()) {
+                    for i in 0..16 {
+                        dc[i] = cc[i].wrapping_sub(pc[i]);
+                    }
+                }
+                for ((d, &cur), &prev) in dst_chunks
+                    .into_remainder()
+                    .iter_mut()
+                    .zip(cur_chunks.remainder())
+                    .zip(prev_chunks.remainder())
+                {
+                    *d = cur.wrapping_sub(prev);
+                }
             }
         } else {
             dst.copy_from_slice(row);
@@ -977,11 +1001,41 @@ fn splice(parts: &[Vec<u8>], height: u16, interval: u16) -> Result<Vec<u8>, Stri
 
 /// The image's RGB, 3 bytes a pixel (ffmpeg's `rgb24`), alpha dropped.
 pub fn encode_rgb24(img: &RgbaImage) -> Vec<u8> {
-    let mut out = vec![0u8; img.data.len() / 4 * 3];
-    for (o, p) in out.chunks_exact_mut(3).zip(img.data.chunks_exact(4)) {
-        o.copy_from_slice(&p[..3]);
+    let pixels = img.data.len() / 4;
+    let out_len = pixels * 3;
+    let mut out = Vec::with_capacity(out_len);
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{uint8x16x3_t, vld4q_u8, vst3q_u8};
+        let chunks = pixels / 16;
+        // SAFETY: `src` has `pixels * 4 >= chunks * 64` bytes; `out` has capacity `pixels * 3`.
+        // Every byte in `0..out_len` is initialized before `out.set_len(out_len)`.
+        unsafe {
+            let mut src = img.data.as_ptr();
+            let mut dst = out.as_mut_ptr();
+            for _ in 0..chunks {
+                let rgba = vld4q_u8(src);
+                vst3q_u8(dst, uint8x16x3_t(rgba.0, rgba.1, rgba.2));
+                src = src.add(64);
+                dst = dst.add(48);
+            }
+            for _ in (chunks * 16)..pixels {
+                std::ptr::copy_nonoverlapping(src, dst, 3);
+                src = src.add(4);
+                dst = dst.add(3);
+            }
+            out.set_len(out_len);
+        }
+        return out;
     }
-    out
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        out.resize(out_len, 0);
+        for (o, p) in out.chunks_exact_mut(3).zip(img.data.chunks_exact(4)) {
+            o.copy_from_slice(&p[..3]);
+        }
+        out
+    }
 }
 
 /// Gray padding of [`encode_yuv420p`] frames (ffmpeg's `gray`, as Playwright
@@ -1033,18 +1087,7 @@ fn yuv420p_band(img: &RgbaImage, w: usize, h: usize, cy0: usize, ys: &mut [u8], 
     let cw = w.div_ceil(2);
     let (iw, ih) = ((img.width as usize).min(w), (img.height as usize).min(h));
     let stride = img.width as usize * 4;
-    for (i, yrow) in ys.chunks_exact_mut(w).enumerate() {
-        let y = 2 * cy0 + i;
-        if y < ih {
-            let src = &img.data[y * stride..y * stride + iw * 4];
-            for (p, out) in src.chunks_exact(4).zip(&mut yrow[..iw]) {
-                *out = luma(p[0].into(), p[1].into(), p[2].into());
-            }
-            yrow[iw..].fill(PAD_Y);
-        } else {
-            yrow.fill(PAD_Y);
-        }
-    }
+
     // Pixels of a 2x2 block past the frame's last odd row or column repeat the edge.
     let px = |x: usize, y: usize| -> [i32; 3] {
         let (x, y) = (x.min(w - 1), y.min(h - 1));
@@ -1055,27 +1098,210 @@ fn yuv420p_band(img: &RgbaImage, w: usize, h: usize, cy0: usize, ys: &mut [u8], 
             [PAD_RGB; 3]
         }
     };
-    for (i, (urow, vrow)) in us.chunks_exact_mut(cw).zip(vs.chunks_exact_mut(cw)).enumerate() {
+
+    let chroma_rows = us.len() / cw;
+    let mut y_rem = ys;
+    for i in 0..chroma_rows {
         let (y0, y1) = (2 * (cy0 + i), 2 * (cy0 + i) + 1);
-        // Whole blocks inside the image: the fast path.
-        let inner = if y1 < ih { iw / 2 } else { 0 };
-        if inner > 0 {
-            let r0 = &img.data[y0 * stride..y0 * stride + inner * 8];
-            let r1 = &img.data[y1 * stride..y1 * stride + inner * 8];
-            for (((a, b), u), v) in
-                r0.chunks_exact(8).zip(r1.chunks_exact(8)).zip(&mut urow[..inner]).zip(&mut vrow[..inner])
-            {
-                let r = i32::from(a[0]) + i32::from(a[4]) + i32::from(b[0]) + i32::from(b[4]);
-                let g = i32::from(a[1]) + i32::from(a[5]) + i32::from(b[1]) + i32::from(b[5]);
-                let bl = i32::from(a[2]) + i32::from(a[6]) + i32::from(b[2]) + i32::from(b[6]);
-                (*u, *v) = chroma(r, g, bl);
+        let (yrow0, rest) = y_rem.split_at_mut(w);
+        let (yrow1_opt, next_rem) = if rest.len() >= w {
+            let (r1, r2) = rest.split_at_mut(w);
+            (Some(r1), r2)
+        } else {
+            (None, rest)
+        };
+        y_rem = next_rem;
+        let urow = &mut us[i * cw..(i + 1) * cw];
+        let vrow = &mut vs[i * cw..(i + 1) * cw];
+
+        if let Some(yrow1) = yrow1_opt {
+            if y1 < ih {
+                let inner = iw / 2;
+                let r0 = &img.data[y0 * stride..y0 * stride + iw * 4];
+                let r1 = &img.data[y1 * stride..y1 * stride + iw * 4];
+                let mut cx = 0usize;
+
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let vec_blocks = inner / 8; // 8 chroma pixels = 16 luma pixels per row
+                    if vec_blocks > 0 {
+                        // SAFETY: `vec_blocks * 16 <= iw <= w` and `vec_blocks * 8 <= inner <= cw`.
+                        unsafe {
+                            yuv420p_pair_neon(
+                                r0.as_ptr(),
+                                r1.as_ptr(),
+                                yrow0.as_mut_ptr(),
+                                yrow1.as_mut_ptr(),
+                                urow.as_mut_ptr(),
+                                vrow.as_mut_ptr(),
+                                vec_blocks,
+                            );
+                        }
+                        cx = vec_blocks * 8;
+                    }
+                }
+
+                // Remaining whole 2x2 blocks inside `iw`.
+                while cx < inner {
+                    let x = cx * 2;
+                    let a = &r0[x * 4..x * 4 + 8];
+                    let b = &r1[x * 4..x * 4 + 8];
+                    let (r00, g00, b00): (i32, i32, i32) = (a[0].into(), a[1].into(), a[2].into());
+                    let (r01, g01, b01): (i32, i32, i32) = (a[4].into(), a[5].into(), a[6].into());
+                    let (r10, g10, b10): (i32, i32, i32) = (b[0].into(), b[1].into(), b[2].into());
+                    let (r11, g11, b11): (i32, i32, i32) = (b[4].into(), b[5].into(), b[6].into());
+                    yrow0[x] = luma(r00, g00, b00);
+                    yrow0[x + 1] = luma(r01, g01, b01);
+                    yrow1[x] = luma(r10, g10, b10);
+                    yrow1[x + 1] = luma(r11, g11, b11);
+                    (urow[cx], vrow[cx]) = chroma(r00 + r01 + r10 + r11, g00 + g01 + g10 + g11, b00 + b01 + b10 + b11);
+                    cx += 1;
+                }
+                // Trailing odd pixel column inside `iw`.
+                if inner * 2 < iw {
+                    let x = inner * 2;
+                    let a = &r0[x * 4..x * 4 + 4];
+                    let b = &r1[x * 4..x * 4 + 4];
+                    yrow0[x] = luma(a[0].into(), a[1].into(), a[2].into());
+                    yrow1[x] = luma(b[0].into(), b[1].into(), b[2].into());
+                }
+                yrow0[iw..].fill(PAD_Y);
+                yrow1[iw..].fill(PAD_Y);
+                for cxi in inner..cw {
+                    let (x0, x1) = (2 * cxi, 2 * cxi + 1);
+                    let [a, b, c, d] = [px(x0, y0), px(x1, y0), px(x0, y1), px(x1, y1)];
+                    let sum = |k: usize| a[k] + b[k] + c[k] + d[k];
+                    (urow[cxi], vrow[cxi]) = chroma(sum(0), sum(1), sum(2));
+                }
+                continue;
+            }
+            // One or both rows are past `ih`: fill luma rows and chroma edges.
+            for (y, yrow) in [(y0, yrow0), (y1, yrow1)] {
+                if y < ih {
+                    let src = &img.data[y * stride..y * stride + iw * 4];
+                    for (p, out) in src.chunks_exact(4).zip(&mut yrow[..iw]) {
+                        *out = luma(p[0].into(), p[1].into(), p[2].into());
+                    }
+                    yrow[iw..].fill(PAD_Y);
+                } else {
+                    yrow.fill(PAD_Y);
+                }
+            }
+        } else {
+            // Final odd row of an odd-height frame.
+            if y0 < ih {
+                let src = &img.data[y0 * stride..y0 * stride + iw * 4];
+                for (p, out) in src.chunks_exact(4).zip(&mut yrow0[..iw]) {
+                    *out = luma(p[0].into(), p[1].into(), p[2].into());
+                }
+                yrow0[iw..].fill(PAD_Y);
+            } else {
+                yrow0.fill(PAD_Y);
             }
         }
-        for cx in inner..cw {
+        for cx in 0..cw {
             let (x0, x1) = (2 * cx, 2 * cx + 1);
             let [a, b, c, d] = [px(x0, y0), px(x1, y0), px(x0, y1), px(x1, y1)];
             let sum = |k: usize| a[k] + b[k] + c[k] + d[k];
             (urow[cx], vrow[cx]) = chroma(sum(0), sum(1), sum(2));
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn yuv420p_pair_neon(
+    mut r0: *const u8,
+    mut r1: *const u8,
+    mut y0: *mut u8,
+    mut y1: *mut u8,
+    mut u: *mut u8,
+    mut v: *mut u8,
+    blocks: usize,
+) {
+    use std::arch::aarch64::*;
+    unsafe {
+        let c66 = vdup_n_u8(66);
+        let c129 = vdup_n_u8(129);
+        let c25 = vdup_n_u8(25);
+        let c128_u16 = vdupq_n_u16(128);
+        let c16_u8 = vdup_n_u8(16);
+
+        let c512 = vdupq_n_s32(512);
+        let c128_s16 = vdupq_n_s16(128);
+        let cm38 = vdup_n_s16(-38);
+        let cm74 = vdup_n_s16(-74);
+        let c112 = vdup_n_s16(112);
+        let cm94 = vdup_n_s16(-94);
+        let cm18 = vdup_n_s16(-18);
+
+        for _ in 0..blocks {
+            let p0 = vld4q_u8(r0);
+            let p1 = vld4q_u8(r1);
+
+            // Row 0 luma (16 pixels): (((66*r + 129*g + 25*b + 128) >> 8) + 16)
+            let mut y0_lo = vmlal_u8(c128_u16, vget_low_u8(p0.0), c66);
+            y0_lo = vmlal_u8(y0_lo, vget_low_u8(p0.1), c129);
+            y0_lo = vmlal_u8(y0_lo, vget_low_u8(p0.2), c25);
+            let y0_lo8 = vadd_u8(vshrn_n_u16(y0_lo, 8), c16_u8);
+
+            let mut y0_hi = vmlal_u8(c128_u16, vget_high_u8(p0.0), c66);
+            y0_hi = vmlal_u8(y0_hi, vget_high_u8(p0.1), c129);
+            y0_hi = vmlal_u8(y0_hi, vget_high_u8(p0.2), c25);
+            let y0_hi8 = vadd_u8(vshrn_n_u16(y0_hi, 8), c16_u8);
+            vst1q_u8(y0, vcombine_u8(y0_lo8, y0_hi8));
+
+            // Row 1 luma (16 pixels)
+            let mut y1_lo = vmlal_u8(c128_u16, vget_low_u8(p1.0), c66);
+            y1_lo = vmlal_u8(y1_lo, vget_low_u8(p1.1), c129);
+            y1_lo = vmlal_u8(y1_lo, vget_low_u8(p1.2), c25);
+            let y1_lo8 = vadd_u8(vshrn_n_u16(y1_lo, 8), c16_u8);
+
+            let mut y1_hi = vmlal_u8(c128_u16, vget_high_u8(p1.0), c66);
+            y1_hi = vmlal_u8(y1_hi, vget_high_u8(p1.1), c129);
+            y1_hi = vmlal_u8(y1_hi, vget_high_u8(p1.2), c25);
+            let y1_hi8 = vadd_u8(vshrn_n_u16(y1_hi, 8), c16_u8);
+            vst1q_u8(y1, vcombine_u8(y1_lo8, y1_hi8));
+
+            // 2x2 channel sums (8 chroma pixels, each in 0..=1020)
+            let rs = vreinterpretq_s16_u16(vpadalq_u8(vpaddlq_u8(p0.0), p1.0));
+            let gs = vreinterpretq_s16_u16(vpadalq_u8(vpaddlq_u8(p0.1), p1.1));
+            let bs = vreinterpretq_s16_u16(vpadalq_u8(vpaddlq_u8(p0.2), p1.2));
+
+            let (r_lo, r_hi) = (vget_low_s16(rs), vget_high_s16(rs));
+            let (g_lo, g_hi) = (vget_low_s16(gs), vget_high_s16(gs));
+            let (b_lo, b_hi) = (vget_low_s16(bs), vget_high_s16(bs));
+
+            // U = (((-38*r - 74*g + 112*b + 512) >> 10) + 128)
+            let mut u_lo = vmlal_s16(c512, r_lo, cm38);
+            u_lo = vmlal_s16(u_lo, g_lo, cm74);
+            u_lo = vmlal_s16(u_lo, b_lo, c112);
+
+            let mut u_hi = vmlal_s16(c512, r_hi, cm38);
+            u_hi = vmlal_s16(u_hi, g_hi, cm74);
+            u_hi = vmlal_s16(u_hi, b_hi, c112);
+
+            let u16v = vaddq_s16(vcombine_s16(vshrn_n_s32(u_lo, 10), vshrn_n_s32(u_hi, 10)), c128_s16);
+            vst1_u8(u, vmovn_u16(vreinterpretq_u16_s16(u16v)));
+
+            // V = (((112*r - 94*g - 18*b + 512) >> 10) + 128)
+            let mut v_lo = vmlal_s16(c512, r_lo, c112);
+            v_lo = vmlal_s16(v_lo, g_lo, cm94);
+            v_lo = vmlal_s16(v_lo, b_lo, cm18);
+
+            let mut v_hi = vmlal_s16(c512, r_hi, c112);
+            v_hi = vmlal_s16(v_hi, g_hi, cm94);
+            v_hi = vmlal_s16(v_hi, b_hi, cm18);
+
+            let v16v = vaddq_s16(vcombine_s16(vshrn_n_s32(v_lo, 10), vshrn_n_s32(v_hi, 10)), c128_s16);
+            vst1_u8(v, vmovn_u16(vreinterpretq_u16_s16(v16v)));
+
+            r0 = r0.add(64);
+            r1 = r1.add(64);
+            y0 = y0.add(16);
+            y1 = y1.add(16);
+            u = u.add(8);
+            v = v.add(8);
         }
     }
 }
@@ -1129,20 +1355,34 @@ pub fn compare(a: &RgbaImage, b: &RgbaImage, tolerance: u8, stop_after: Option<u
         let n = (a.width as u64 * a.height as u64).max(b.width as u64 * b.height as u64);
         return CompareResult { equal: false, diff_pixels: n };
     }
-    if a.data == b.data {
-        return CompareResult { equal: true, diff_pixels: 0 };
-    }
     let mut diff = 0u64;
-    // 16 pixels at a time with a byte compare; per pixel only on a mismatch.
-    for (ca, cb) in a.data.chunks(64).zip(b.data.chunks(64)) {
-        if ca == cb {
-            continue;
+    // Single pass: 256-byte (64-pixel) memcmp skips equal regions at memory bandwidth
+    // without a redundant full-buffer pre-scan when any pixel differs.
+    if tolerance == 0 {
+        for (ca, cb) in a.data.chunks(256).zip(b.data.chunks(256)) {
+            if ca == cb {
+                continue;
+            }
+            for (pa, pb) in ca.chunks_exact(4).zip(cb.chunks_exact(4)) {
+                if pa != pb {
+                    diff += 1;
+                    if stop_after.is_some_and(|n| diff > n) {
+                        return CompareResult { equal: false, diff_pixels: diff };
+                    }
+                }
+            }
         }
-        for (pa, pb) in ca.chunks_exact(4).zip(cb.chunks_exact(4)) {
-            if channel_diff(pa, pb) > tolerance {
-                diff += 1;
-                if stop_after.is_some_and(|n| diff > n) {
-                    return CompareResult { equal: false, diff_pixels: diff };
+    } else {
+        for (ca, cb) in a.data.chunks(256).zip(b.data.chunks(256)) {
+            if ca == cb {
+                continue;
+            }
+            for (pa, pb) in ca.chunks_exact(4).zip(cb.chunks_exact(4)) {
+                if channel_diff(pa, pb) > tolerance {
+                    diff += 1;
+                    if stop_after.is_some_and(|n| diff > n) {
+                        return CompareResult { equal: false, diff_pixels: diff };
+                    }
                 }
             }
         }
@@ -1334,5 +1574,75 @@ mod tests {
         }
         let encoded = encode_png(&alpha);
         assert_eq!(decode_png(&encoded).expect("alpha decode"), alpha);
+    }
+
+    #[test]
+    fn yuv420p_and_rgb24_match_scalar_bit_exact() {
+        let scalar_yuv = |img: &RgbaImage, width: u32, height: u32| -> Vec<u8> {
+            let (w, h) = (width as usize, height as usize);
+            let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+            let (iw, ih) = ((img.width as usize).min(w), (img.height as usize).min(h));
+            let stride = img.width as usize * 4;
+            let mut out = vec![0u8; w * h + 2 * cw * ch];
+            let (ys, uv) = out.split_at_mut(w * h);
+            let (us, vs) = uv.split_at_mut(cw * ch);
+            for y in 0..h {
+                for x in 0..w {
+                    ys[y * w + x] = if x < iw && y < ih {
+                        let o = y * stride + x * 4;
+                        luma(img.data[o].into(), img.data[o + 1].into(), img.data[o + 2].into())
+                    } else {
+                        PAD_Y
+                    };
+                }
+            }
+            let px = |x: usize, y: usize| -> [i32; 3] {
+                let (x, y) = (x.min(w - 1), y.min(h - 1));
+                if x < iw && y < ih {
+                    let o = y * stride + x * 4;
+                    [img.data[o].into(), img.data[o + 1].into(), img.data[o + 2].into()]
+                } else {
+                    [PAD_RGB; 3]
+                }
+            };
+            for cy in 0..ch {
+                for cx in 0..cw {
+                    let [a, b, c, d] = [px(2 * cx, 2 * cy), px(2 * cx + 1, 2 * cy), px(2 * cx, 2 * cy + 1), px(2 * cx + 1, 2 * cy + 1)];
+                    (us[cy * cw + cx], vs[cy * cw + cx]) =
+                        chroma(a[0] + b[0] + c[0] + d[0], a[1] + b[1] + c[1] + d[1], a[2] + b[2] + c[2] + d[2]);
+                }
+            }
+            out
+        };
+        for &(iw, ih, fw, fh) in &[(16, 2, 16, 2), (33, 19, 33, 19), (64, 48, 64, 48), (50, 30, 64, 40), (70, 50, 49, 33)] {
+            let img = busy(iw, ih);
+            assert_eq!(encode_yuv420p(&img, fw, fh), scalar_yuv(&img, fw, fh), "yuv {iw}x{ih}->{fw}x{fh}");
+            let scalar_rgb: Vec<u8> = img.data.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+            assert_eq!(encode_rgb24(&img), scalar_rgb, "rgb24 {iw}x{ih}");
+        }
+        // Extreme corner colors (0 and 255 in every channel combination) across 16+ pixels.
+        let mut ext = Vec::new();
+        for r in [0u8, 255] {
+            for g in [0u8, 255] {
+                for b in [0u8, 255] {
+                    ext.extend_from_slice(&[r, g, b, 255, b, r, g, 0, g, b, r, 128, r, r, r, 255]);
+                }
+            }
+        }
+        let img = RgbaImage { width: 16, height: 2, data: ext };
+        assert_eq!(encode_yuv420p(&img, 16, 2), scalar_yuv(&img, 16, 2), "yuv extremes");
+    }
+
+    #[test]
+    fn png_small_single_band_roundtrip_bit_exact() {
+        for (w, h) in [(1, 1), (2, 1), (3, 3), (17, 13), (64, 17), (200, 100)] {
+            let img = busy(w, h);
+            let encoded = encode_png(&img);
+            assert_eq!(decode_png(&encoded).expect("decode_png small"), img, "small {w}x{h}");
+            let via_image = image::load_from_memory_with_format(&encoded, image::ImageFormat::Png)
+                .expect("image crate small")
+                .to_rgba8();
+            assert_eq!(via_image.as_raw(), &img.data, "image crate small {w}x{h}");
+        }
     }
 }
