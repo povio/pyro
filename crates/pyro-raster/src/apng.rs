@@ -371,6 +371,83 @@ fn blend_over_pixel(dst: &mut [u8], sr: u8, sg: u8, sb: u8, sa: u8) {
     dst[3] = div255(out_a_255);
 }
 
+#[inline]
+fn blend_over_rgba_row(s_row: &[u8], d_row: &mut [u8]) {
+    let pixels = s_row.len() / 4;
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let sp = s_row.as_ptr();
+        let dp = d_row.as_mut_ptr();
+        let v255 = vdup_n_u8(255);
+        let v128 = vdupq_n_u16(128);
+        while i + 8 <= pixels {
+            let s = vld4_u8(sp.add(i * 4));
+            let sa = s.3;
+            // Fast skip: all 8 source pixels fully transparent.
+            if vmaxv_u8(sa) == 0 {
+                i += 8;
+                continue;
+            }
+            // Fast copy: all 8 source pixels fully opaque.
+            if vminv_u8(sa) == 255 {
+                vst4_u8(dp.add(i * 4), s);
+                i += 8;
+                continue;
+            }
+            let d = vld4_u8(dp.add(i * 4));
+            // Fast copy: all 8 dest pixels fully transparent.
+            if vmaxv_u8(d.3) == 0 {
+                // Only write pixels where sa > 0; for sa == 0 dest is already transparent (0).
+                let nz = vtst_u8(sa, sa);
+                let out = uint8x8x4_t(
+                    vbsl_u8(nz, s.0, d.0),
+                    vbsl_u8(nz, s.1, d.1),
+                    vbsl_u8(nz, s.2, d.2),
+                    vbsl_u8(nz, sa, d.3),
+                );
+                vst4_u8(dp.add(i * 4), out);
+                i += 8;
+                continue;
+            }
+            // Fast NEON Porter-Duff Over onto opaque destination (`da == 255` across all 8 pixels):
+            // exact `div255(sr * sa + dr * (255 - sa))` in 16-bit integer NEON, zero division.
+            if vminv_u8(d.3) == 255 {
+                let inv_sa = vsub_u8(v255, sa);
+                #[inline(always)]
+                unsafe fn blend_ch(sc: uint8x8_t, dc: uint8x8_t, sa: uint8x8_t, inv_sa: uint8x8_t, v128: uint16x8_t) -> uint8x8_t {
+                    unsafe {
+                        let prod = vmlal_u8(vmull_u8(sc, sa), dc, inv_sa);
+                        let t = vaddq_u16(prod, v128);
+                        vshrn_n_u16(vaddq_u16(t, vshrq_n_u16(t, 8)), 8)
+                    }
+                }
+                let out = uint8x8x4_t(
+                    blend_ch(s.0, d.0, sa, inv_sa, v128),
+                    blend_ch(s.1, d.1, sa, inv_sa, v128),
+                    blend_ch(s.2, d.2, sa, inv_sa, v128),
+                    v255,
+                );
+                vst4_u8(dp.add(i * 4), out);
+                i += 8;
+                continue;
+            }
+            // Mixed translucent-over-translucent: scalar fallback for these 8 pixels.
+            for k in 0..8 {
+                let off = (i + k) * 4;
+                blend_over_pixel(&mut d_row[off..off + 4], s_row[off], s_row[off + 1], s_row[off + 2], s_row[off + 3]);
+            }
+            i += 8;
+        }
+    }
+    while i < pixels {
+        let off = i * 4;
+        blend_over_pixel(&mut d_row[off..off + 4], s_row[off], s_row[off + 1], s_row[off + 2], s_row[off + 3]);
+        i += 1;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn blend_subframe(
     canvas: &mut [u8],
@@ -415,9 +492,7 @@ fn blend_subframe(
                 let d_off = ((fy as usize) + y) * canvas_stride + dst_x_off;
                 let s_row = &src[s_off..s_off + dst_row_bytes];
                 let d_row = &mut canvas[d_off..d_off + dst_row_bytes];
-                for (s_px, d_px) in s_row.chunks_exact(4).zip(d_row.chunks_exact_mut(4)) {
-                    blend_over_pixel(d_px, s_px[0], s_px[1], s_px[2], s_px[3]);
-                }
+                blend_over_rgba_row(s_row, d_row);
             }
         }
         (png::ColorType::Rgb, _) => {
@@ -427,11 +502,27 @@ fn blend_subframe(
                 let d_off = ((fy as usize) + y) * canvas_stride + dst_x_off;
                 let s_row = &src[s_off..s_off + src_row_bytes];
                 let d_row = &mut canvas[d_off..d_off + dst_row_bytes];
-                for (s_px, d_px) in s_row.chunks_exact(3).zip(d_row.chunks_exact_mut(4)) {
-                    d_px[0] = s_px[0];
-                    d_px[1] = s_px[1];
-                    d_px[2] = s_px[2];
-                    d_px[3] = 255;
+                let mut i = 0usize;
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    use std::arch::aarch64::*;
+                    let sp = s_row.as_ptr();
+                    let dp = d_row.as_mut_ptr();
+                    let alpha = vdupq_n_u8(255);
+                    while i + 16 <= fw_usize {
+                        let rgb = vld3q_u8(sp.add(i * 3));
+                        vst4q_u8(dp.add(i * 4), uint8x16x4_t(rgb.0, rgb.1, rgb.2, alpha));
+                        i += 16;
+                    }
+                }
+                while i < fw_usize {
+                    let s = &s_row[i * 3..i * 3 + 3];
+                    let d = &mut d_row[i * 4..i * 4 + 4];
+                    d[0] = s[0];
+                    d[1] = s[1];
+                    d[2] = s[2];
+                    d[3] = 255;
+                    i += 1;
                 }
             }
         }
@@ -442,11 +533,27 @@ fn blend_subframe(
                 let d_off = ((fy as usize) + y) * canvas_stride + dst_x_off;
                 let s_row = &src[s_off..s_off + src_row_bytes];
                 let d_row = &mut canvas[d_off..d_off + dst_row_bytes];
-                for (&v, d_px) in s_row.iter().zip(d_row.chunks_exact_mut(4)) {
-                    d_px[0] = v;
-                    d_px[1] = v;
-                    d_px[2] = v;
-                    d_px[3] = 255;
+                let mut i = 0usize;
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    use std::arch::aarch64::*;
+                    let sp = s_row.as_ptr();
+                    let dp = d_row.as_mut_ptr();
+                    let alpha = vdupq_n_u8(255);
+                    while i + 16 <= fw_usize {
+                        let g = vld1q_u8(sp.add(i));
+                        vst4q_u8(dp.add(i * 4), uint8x16x4_t(g, g, g, alpha));
+                        i += 16;
+                    }
+                }
+                while i < fw_usize {
+                    let v = s_row[i];
+                    let d = &mut d_row[i * 4..i * 4 + 4];
+                    d[0] = v;
+                    d[1] = v;
+                    d[2] = v;
+                    d[3] = 255;
+                    i += 1;
                 }
             }
         }
@@ -456,11 +563,26 @@ fn blend_subframe(
                 let d_off = ((fy as usize) + y) * canvas_stride + dst_x_off;
                 let s_row = &src[s_off..s_off + src_row_bytes];
                 let d_row = &mut canvas[d_off..d_off + dst_row_bytes];
-                for (s_px, d_px) in s_row.chunks_exact(2).zip(d_row.chunks_exact_mut(4)) {
-                    d_px[0] = s_px[0];
-                    d_px[1] = s_px[0];
-                    d_px[2] = s_px[0];
-                    d_px[3] = s_px[1];
+                let mut i = 0usize;
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    use std::arch::aarch64::*;
+                    let sp = s_row.as_ptr();
+                    let dp = d_row.as_mut_ptr();
+                    while i + 16 <= fw_usize {
+                        let ga = vld2q_u8(sp.add(i * 2));
+                        vst4q_u8(dp.add(i * 4), uint8x16x4_t(ga.0, ga.0, ga.0, ga.1));
+                        i += 16;
+                    }
+                }
+                while i < fw_usize {
+                    let s = &s_row[i * 2..i * 2 + 2];
+                    let d = &mut d_row[i * 4..i * 4 + 4];
+                    d[0] = s[0];
+                    d[1] = s[0];
+                    d[2] = s[0];
+                    d[3] = s[1];
+                    i += 1;
                 }
             }
         }
@@ -478,4 +600,16 @@ fn blend_subframe(
         (png::ColorType::Indexed, _) => unreachable!(),
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn test_blend_over_rgba_row(s_row: &[u8], d_row: &mut [u8]) {
+    blend_over_rgba_row(s_row, d_row);
+}
+
+#[cfg(test)]
+pub(crate) fn test_blend_over_rgba_row_scalar(s_row: &[u8], d_row: &mut [u8]) {
+    for (s_px, d_px) in s_row.chunks_exact(4).zip(d_row.chunks_exact_mut(4)) {
+        blend_over_pixel(d_px, s_px[0], s_px[1], s_px[2], s_px[3]);
+    }
 }

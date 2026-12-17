@@ -1233,24 +1233,126 @@ fn decode_png_direct(
                                 }
                             }
                             png::ColorType::Rgb => {
-                                for p in buf.chunks_exact(6) {
-                                    rgba.push(u16be_to_u8(p[0], p[1]));
-                                    rgba.push(u16be_to_u8(p[2], p[3]));
-                                    rgba.push(u16be_to_u8(p[4], p[5]));
-                                    rgba.push(255);
+                                let pixels = buf.len() / 6;
+                                debug_assert_eq!(pixels * 4, available);
+                                // SAFETY: `rgba` has capacity `available == pixels * 4`, every byte written below.
+                                unsafe {
+                                    let src_ptr = buf.as_ptr();
+                                    let dst_ptr = rgba.as_mut_ptr();
+                                    let mut i = 0usize;
+                                    #[cfg(target_arch = "aarch64")]
+                                    {
+                                        use std::arch::aarch64::*;
+                                        #[inline(always)]
+                                        unsafe fn be16x8_to_u8(raw: uint16x8_t, v255: uint32x4_t, vbias: uint32x4_t) -> uint8x8_t {
+                                            unsafe {
+                                                let swapped = vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(raw)));
+                                                let lo = vshrq_n_u32(vmlaq_u32(vbias, vmovl_u16(vget_low_u16(swapped)), v255), 16);
+                                                let hi = vshrq_n_u32(vmlaq_u32(vbias, vmovl_u16(vget_high_u16(swapped)), v255), 16);
+                                                vmovn_u16(vcombine_u16(vmovn_u32(lo), vmovn_u32(hi)))
+                                            }
+                                        }
+                                        let v255 = vdupq_n_u32(255);
+                                        let vbias = vdupq_n_u32(32895);
+                                        let alpha = vdup_n_u8(255);
+                                        while i + 8 <= pixels {
+                                            let rgb16 = vld3q_u16(src_ptr.add(i * 6).cast());
+                                            let r = be16x8_to_u8(rgb16.0, v255, vbias);
+                                            let g = be16x8_to_u8(rgb16.1, v255, vbias);
+                                            let b = be16x8_to_u8(rgb16.2, v255, vbias);
+                                            vst4_u8(dst_ptr.add(i * 4), uint8x8x4_t(r, g, b, alpha));
+                                            i += 8;
+                                        }
+                                    }
+                                    while i < pixels {
+                                        let s = src_ptr.add(i * 6);
+                                        let d = dst_ptr.add(i * 4);
+                                        *d = u16be_to_u8(*s, *s.add(1));
+                                        *d.add(1) = u16be_to_u8(*s.add(2), *s.add(3));
+                                        *d.add(2) = u16be_to_u8(*s.add(4), *s.add(5));
+                                        *d.add(3) = 255;
+                                        i += 1;
+                                    }
+                                    rgba.set_len(pixels * 4);
                                 }
                             }
                             png::ColorType::GrayscaleAlpha => {
-                                for p in buf.chunks_exact(4) {
-                                    let g = u16be_to_u8(p[0], p[1]);
-                                    let a = u16be_to_u8(p[2], p[3]);
-                                    rgba.extend_from_slice(&[g, g, g, a]);
+                                let pixels = buf.len() / 4;
+                                debug_assert_eq!(pixels * 4, available);
+                                unsafe {
+                                    let src_ptr = buf.as_ptr();
+                                    let dst_ptr = rgba.as_mut_ptr();
+                                    let mut i = 0usize;
+                                    #[cfg(target_arch = "aarch64")]
+                                    {
+                                        use std::arch::aarch64::*;
+                                        #[inline(always)]
+                                        unsafe fn be16x8_to_u8(raw: uint16x8_t, v255: uint32x4_t, vbias: uint32x4_t) -> uint8x8_t {
+                                            unsafe {
+                                                let swapped = vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(raw)));
+                                                let lo = vshrq_n_u32(vmlaq_u32(vbias, vmovl_u16(vget_low_u16(swapped)), v255), 16);
+                                                let hi = vshrq_n_u32(vmlaq_u32(vbias, vmovl_u16(vget_high_u16(swapped)), v255), 16);
+                                                vmovn_u16(vcombine_u16(vmovn_u32(lo), vmovn_u32(hi)))
+                                            }
+                                        }
+                                        let v255 = vdupq_n_u32(255);
+                                        let vbias = vdupq_n_u32(32895);
+                                        while i + 8 <= pixels {
+                                            let ga16 = vld2q_u16(src_ptr.add(i * 4).cast());
+                                            let g = be16x8_to_u8(ga16.0, v255, vbias);
+                                            let a = be16x8_to_u8(ga16.1, v255, vbias);
+                                            vst4_u8(dst_ptr.add(i * 4), uint8x8x4_t(g, g, g, a));
+                                            i += 8;
+                                        }
+                                    }
+                                    while i < pixels {
+                                        let s = src_ptr.add(i * 4);
+                                        let d = dst_ptr.add(i * 4);
+                                        let g = u16be_to_u8(*s, *s.add(1));
+                                        let a = u16be_to_u8(*s.add(2), *s.add(3));
+                                        *d = g;
+                                        *d.add(1) = g;
+                                        *d.add(2) = g;
+                                        *d.add(3) = a;
+                                        i += 1;
+                                    }
+                                    rgba.set_len(pixels * 4);
                                 }
                             }
                             png::ColorType::Grayscale => {
-                                for c in buf.chunks_exact(2) {
-                                    let g = u16be_to_u8(c[0], c[1]);
-                                    rgba.extend_from_slice(&[g, g, g, 255]);
+                                let pixels = buf.len() / 2;
+                                debug_assert_eq!(pixels * 4, available);
+                                unsafe {
+                                    let src_ptr = buf.as_ptr();
+                                    let dst_ptr = rgba.as_mut_ptr();
+                                    let mut i = 0usize;
+                                    #[cfg(target_arch = "aarch64")]
+                                    {
+                                        use std::arch::aarch64::*;
+                                        let v255 = vdupq_n_u32(255);
+                                        let vbias = vdupq_n_u32(32895);
+                                        let alpha = vdup_n_u8(255);
+                                        while i + 8 <= pixels {
+                                            let raw = vld1q_u8(src_ptr.add(i * 2));
+                                            let swapped = vreinterpretq_u16_u8(vrev16q_u8(raw));
+                                            let lo = vshrq_n_u32(vmlaq_u32(vbias, vmovl_u16(vget_low_u16(swapped)), v255), 16);
+                                            let hi = vshrq_n_u32(vmlaq_u32(vbias, vmovl_u16(vget_high_u16(swapped)), v255), 16);
+                                            let g = vmovn_u16(vcombine_u16(vmovn_u32(lo), vmovn_u32(hi)));
+                                            vst4_u8(dst_ptr.add(i * 4), uint8x8x4_t(g, g, g, alpha));
+                                            i += 8;
+                                        }
+                                    }
+                                    while i < pixels {
+                                        let s = src_ptr.add(i * 2);
+                                        let d = dst_ptr.add(i * 4);
+                                        let g = u16be_to_u8(*s, *s.add(1));
+                                        *d = g;
+                                        *d.add(1) = g;
+                                        *d.add(2) = g;
+                                        *d.add(3) = 255;
+                                        i += 1;
+                                    }
+                                    rgba.set_len(pixels * 4);
                                 }
                             }
                             png::ColorType::Indexed => unreachable!(),
@@ -1950,14 +2052,39 @@ fn tiff_orientation(tiff: &[u8]) -> Option<u8> {
 
 #[inline]
 fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    let first_lower = needle[0].to_ascii_lowercase();
-    let first_upper = needle[0].to_ascii_uppercase();
     let len = needle.len();
-    if haystack.len() < len {
+    if len == 0 || haystack.len() < len {
         return None;
     }
+    let first_lower = needle[0].to_ascii_lowercase();
+    let first_upper = needle[0].to_ascii_uppercase();
     let limit = haystack.len() - len + 1;
-    let mut i = 0;
+    let mut i = 0usize;
+
+    #[cfg(target_arch = "aarch64")]
+    if first_lower != first_upper {
+        // ASCII letter: `(b | 0x20) == first_lower` matches both cases in 1 NEON op (16 bytes/iter).
+        unsafe {
+            use std::arch::aarch64::*;
+            let ptr = haystack.as_ptr();
+            let vmask = vdupq_n_u8(0x20);
+            let vtarget = vdupq_n_u8(first_lower);
+            while i + 16 <= limit {
+                let chunk = vld1q_u8(ptr.add(i));
+                let eq = vceqq_u8(vorrq_u8(chunk, vmask), vtarget);
+                if vmaxvq_u8(eq) != 0 {
+                    for j in i..i + 16 {
+                        let b = *ptr.add(j);
+                        if (b | 0x20) == first_lower && haystack[j..j + len].eq_ignore_ascii_case(needle) {
+                            return Some(j);
+                        }
+                    }
+                }
+                i += 16;
+            }
+        }
+    }
+
     while i < limit {
         let b = haystack[i];
         if (b == first_lower || b == first_upper) && haystack[i..i + len].eq_ignore_ascii_case(needle) {
@@ -1971,7 +2098,11 @@ fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// Rewrites CSS Color 4 `color(display-p3 r g b [/ a])` in an SVG document to `rgb(...)` /
 /// `rgba(...)` in sRGB (`to_srgb = true`) or Display-P3 (`to_srgb = false`) for `usvg`.
 pub fn rewrite_svg_display_p3(source: &[u8], to_srgb: bool) -> Option<Vec<u8>> {
-    find_ascii_ci(source, b"display-p3")?;
+    use std::fmt::Write as _;
+    // First check `display-p3` existence; remember its position so we can skip straight to nearby
+    // `color(` without rescanning any prefix before the first `display-p3` (only up to 16 bytes
+    // before `display-p3` can hold `color(` + whitespace).
+    let first_p3 = find_ascii_ci(source, b"display-p3")?;
     let text = std::str::from_utf8(source).ok()?;
     let text_bytes = text.as_bytes();
     let parse_chan = |tok: &str| -> Option<f64> {
@@ -1995,9 +2126,18 @@ pub fn rewrite_svg_display_p3(source: &[u8], to_srgb: bool) -> Option<Vec<u8>> {
     };
     let mut out = String::with_capacity(text.len());
     let mut pos = 0;
+    // Walk back across ASCII whitespace before `first_p3` to find any preceding `color(`.
+    let mut search_from = first_p3;
+    while search_from > 0 && text_bytes[search_from - 1].is_ascii_whitespace() {
+        search_from -= 1;
+    }
+    search_from = search_from.saturating_sub(6);
+    while search_from > 0 && !text.is_char_boundary(search_from) {
+        search_from -= 1;
+    }
     let mut changed = false;
-    while let Some(rel) = find_ascii_ci(&text_bytes[pos..], b"color(") {
-        let start = pos + rel;
+    while let Some(rel) = find_ascii_ci(&text_bytes[search_from..], b"color(") {
+        let start = search_from + rel;
         let Some(end_rel) = text[start + 6..].find(')') else { break };
         let end = start + 6 + end_rel;
         let inner = text[start + 6..end].trim();
@@ -2006,7 +2146,7 @@ pub fn rewrite_svg_display_p3(source: &[u8], to_srgb: bool) -> Option<Vec<u8>> {
             None => (inner, None),
         };
         let mut parts = rgb_part.split_whitespace();
-        let replaced = match (parts.next(), parts.next(), parts.next(), parts.next(), parts.next()) {
+        let parsed = match (parts.next(), parts.next(), parts.next(), parts.next(), parts.next()) {
             (Some(cs), Some(rs), Some(gs), Some(bs), None) if cs.eq_ignore_ascii_case("display-p3") => {
                 if let (Some(r), Some(g), Some(b)) = (parse_chan(rs), parse_chan(gs), parse_chan(bs)) {
                     let (ro, go, bo) = if to_srgb {
@@ -2024,9 +2164,9 @@ pub fn rewrite_svg_display_p3(source: &[u8], to_srgb: bool) -> Option<Vec<u8>> {
                         )
                     };
                     if let Some(a_str) = alpha_part {
-                        parse_chan(a_str).map(|a| format!("rgba({ro}, {go}, {bo}, {})", a.clamp(0.0, 1.0)))
+                        parse_chan(a_str).map(|a| (ro, go, bo, Some(a.clamp(0.0, 1.0))))
                     } else {
-                        Some(format!("rgb({ro}, {go}, {bo})"))
+                        Some((ro, go, bo, None))
                     }
                 } else {
                     None
@@ -2034,14 +2174,20 @@ pub fn rewrite_svg_display_p3(source: &[u8], to_srgb: bool) -> Option<Vec<u8>> {
             }
             _ => None,
         };
-        if let Some(rep) = replaced {
+        if let Some((ro, go, bo, alpha)) = parsed {
             out.push_str(&text[pos..start]);
-            out.push_str(&rep);
+            if let Some(a) = alpha {
+                let _ = write!(out, "rgba({ro}, {go}, {bo}, {a})");
+            } else {
+                let _ = write!(out, "rgb({ro}, {go}, {bo})");
+            }
             pos = end + 1;
+            search_from = pos;
             changed = true;
         } else {
             out.push_str(&text[pos..start + 6]);
             pos = start + 6;
+            search_from = pos;
         }
     }
     if !changed {
@@ -2288,6 +2434,83 @@ mod tests {
             image::DynamicImage::ImageRgba16(rgba16.clone()).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
             let raster = PageRasters::default().decode(bytes.get_ref()).unwrap();
             assert_eq!(raster.blob.data(), image::DynamicImage::ImageRgba16(rgba16).into_rgba8().as_raw());
+
+            // RGB16
+            let rgb16 = image::ImageBuffer::<image::Rgb<u16>, Vec<u16>>::from_fn(w, h, |x, y| {
+                image::Rgb([(x * 1000) as u16, (y * 1500) as u16, ((x + y) * 700) as u16])
+            });
+            let mut bytes = Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb16(rgb16.clone()).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            let raster = PageRasters::default().decode(bytes.get_ref()).unwrap();
+            assert_eq!(raster.blob.data(), image::DynamicImage::ImageRgb16(rgb16).into_rgba8().as_raw());
+
+            // Luma16
+            let luma16 = image::ImageBuffer::<image::Luma<u16>, Vec<u16>>::from_fn(w, h, |x, y| {
+                image::Luma([((x * 1300 + y * 900) & 0xffff) as u16])
+            });
+            let mut bytes = Cursor::new(Vec::new());
+            image::DynamicImage::ImageLuma16(luma16.clone()).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            let raster = PageRasters::default().decode(bytes.get_ref()).unwrap();
+            assert_eq!(raster.blob.data(), image::DynamicImage::ImageLuma16(luma16).into_rgba8().as_raw());
+
+            // LumaA16
+            let lumaa16 = image::ImageBuffer::<image::LumaA<u16>, Vec<u16>>::from_fn(w, h, |x, y| {
+                image::LumaA([((x * 1300) & 0xffff) as u16, ((y * 1700) & 0xffff) as u16])
+            });
+            let mut bytes = Cursor::new(Vec::new());
+            image::DynamicImage::ImageLumaA16(lumaa16.clone()).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            let raster = PageRasters::default().decode(bytes.get_ref()).unwrap();
+            assert_eq!(raster.blob.data(), image::DynamicImage::ImageLumaA16(lumaa16).into_rgba8().as_raw());
         }
+    }
+
+    #[test]
+    fn apng_neon_blend_matches_scalar_reference() {
+        for (w, h) in [(17u32, 5u32), (64u32, 16u32)] {
+            let n = (w * h * 4) as usize;
+            let src: Vec<u8> = (0..n)
+                .map(|i| {
+                    let px = i / 4;
+                    if i % 4 == 3 {
+                        match (px / 8) % 5 {
+                            0 => 0,
+                            1 => 255,
+                            2 => 128,
+                            3 => ((px * 37) & 0xff) as u8,
+                            _ => 64,
+                        }
+                    } else {
+                        ((i * 19 + 7) & 0xff) as u8
+                    }
+                })
+                .collect();
+            for dst_alpha_mode in [0u8, 255, 180] {
+                let mut dst_neon: Vec<u8> = (0..n)
+                    .map(|i| if i % 4 == 3 { dst_alpha_mode } else { ((i * 11 + 3) & 0xff) as u8 })
+                    .collect();
+                let mut dst_ref = dst_neon.clone();
+                apng::test_blend_over_rgba_row(&src, &mut dst_neon);
+                apng::test_blend_over_rgba_row_scalar(&src, &mut dst_ref);
+                assert_eq!(dst_neon, dst_ref, "APNG blend mismatch for {w}x{h} dst_a={dst_alpha_mode}");
+            }
+        }
+    }
+
+    #[test]
+    fn rewrite_svg_display_p3_handles_negative_and_positive() {
+        let plain = b"<svg><rect width='100' height='100' fill='rgb(1,2,3)'/></svg>";
+        assert!(rewrite_svg_display_p3(plain, true).is_none());
+        let p3 = b"<svg><rect fill='color(display-p3 1 0 0)'/><circle fill='COLOR(DISPLAY-P3 0 1 0 / 0.5)'/></svg>";
+        let out = String::from_utf8(rewrite_svg_display_p3(p3, false).unwrap()).unwrap();
+        assert_eq!(out, "<svg><rect fill='rgb(255, 0, 0)'/><circle fill='rgba(0, 255, 0, 0.5)'/></svg>");
+    }
+
+    #[test]
+    fn pq_neon_matches_scalar_within_1_lsb() {
+        let buf: Vec<f32> = (0..4096 * 4).map(|i| ((i * 17) % 1009) as f32 / 1009.0).collect();
+        let (old_out, new_out) = jxl::test_pq_neon_vs_scalar(&buf, 4096 * 4);
+        assert_eq!(old_out.len(), new_out.len());
+        let max_diff = old_out.iter().zip(&new_out).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+        assert!(max_diff <= 1, "PQ NEON max_diff={max_diff}");
     }
 }

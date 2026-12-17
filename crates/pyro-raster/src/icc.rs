@@ -375,10 +375,65 @@ pub fn is_non_srgb_rgb(icc: &[u8]) -> bool {
     transform_to_srgb(icc).is_some()
 }
 
-/// Whether `icc` is a CMYK ICC profile `moxcms` reads.
+/// Whether `icc` is a CMYK ICC profile `moxcms` reads (checks `ICC_CACHE` first to avoid
+/// re-parsing the profile on repeated CMYK JPEGs).
 pub fn is_cmyk(icc: &[u8]) -> bool {
-    icc.get(16..20) == Some(b"CMYK")
-        && ColorProfile::new_from_slice(icc).is_ok_and(|p| p.color_space == DataColorSpace::Cmyk)
+    if icc.get(16..20) != Some(b"CMYK") {
+        return false;
+    }
+    let key = (xxhash_rust::xxh3::xxh3_64(icc), icc.len(), TransformKind::CmykToSrgb);
+    {
+        let cache = ICC_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get(&key) {
+            if entry.icc.as_ref() == icc {
+                return entry.transform.is_some();
+            }
+        }
+    }
+    ColorProfile::new_from_slice(icc).is_ok_and(|p| p.color_space == DataColorSpace::Cmyk)
+}
+
+/// Bitwise-inverts `src` into `dst` (Adobe CMYK -> ICC CMYK), using NEON `vmvnq_u8` on aarch64.
+#[inline]
+fn invert_bytes(src: &[u8], dst: &mut [u8]) {
+    debug_assert_eq!(src.len(), dst.len());
+    let len = src.len();
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        while i + 16 <= len {
+            vst1q_u8(dp.add(i), vmvnq_u8(vld1q_u8(sp.add(i))));
+            i += 16;
+        }
+    }
+    while i < len {
+        dst[i] = !src[i];
+        i += 1;
+    }
+}
+
+/// Sets every 4th byte (alpha channel) of `rgba` to 255, using NEON `vorrq_u8` on aarch64.
+#[inline]
+fn fill_opaque_alpha(rgba: &mut [u8]) {
+    let len = rgba.len();
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let dp = rgba.as_mut_ptr();
+        let mask = vreinterpretq_u8_u32(vdupq_n_u32(0xff00_0000));
+        while i + 16 <= len {
+            let v = vld1q_u8(dp.add(i));
+            vst1q_u8(dp.add(i), vorrq_u8(v, mask));
+            i += 16;
+        }
+    }
+    for px in rgba[i..].chunks_exact_mut(4) {
+        px[3] = 255;
+    }
 }
 
 fn cmyk_transform(icc: &[u8], kind: TransformKind, dst_profile: fn() -> ColorProfile, cmyk: &[u8]) -> Option<Vec<u8>> {
@@ -393,15 +448,11 @@ fn cmyk_transform(icc: &[u8], kind: TransformKind, dst_profile: fn() -> ColorPro
     let mut out = vec![0u8; cmyk.len()];
     let mut src = [0u8; 4096];
     for (in_chunk, out_chunk) in cmyk.chunks(src.len()).zip(out.chunks_mut(src.len())) {
-        for (dst_b, &src_b) in src[..in_chunk.len()].iter_mut().zip(in_chunk) {
-            // JPEG/libjpeg stores CMYK channels inverted (255 = 0% ink, 0 = 100% ink);
-            // ICC CMYK expects 0 = 0% ink, 255 = 100% ink.
-            *dst_b = !src_b;
-        }
+        // JPEG/libjpeg stores CMYK channels inverted (255 = 0% ink, 0 = 100% ink);
+        // ICC CMYK expects 0 = 0% ink, 255 = 100% ink.
+        invert_bytes(in_chunk, &mut src[..in_chunk.len()]);
         transform.transform(&src[..in_chunk.len()], out_chunk).ok()?;
-        for px in out_chunk.chunks_exact_mut(4) {
-            px[3] = 255;
-        }
+        fill_opaque_alpha(out_chunk);
     }
     Some(out)
 }
@@ -420,15 +471,11 @@ pub(crate) fn cmyk_to_srgb_in_place(icc: &[u8], buf: &mut [u8]) -> bool {
     };
     let mut src = [0u8; 4096];
     for chunk in buf.chunks_mut(src.len()) {
-        for (dst_b, &src_b) in src[..chunk.len()].iter_mut().zip(chunk.iter()) {
-            *dst_b = !src_b;
-        }
+        invert_bytes(chunk, &mut src[..chunk.len()]);
         if transform.transform(&src[..chunk.len()], chunk).is_err() {
             return false;
         }
-        for px in chunk.chunks_exact_mut(4) {
-            px[3] = 255;
-        }
+        fill_opaque_alpha(chunk);
     }
     true
 }
