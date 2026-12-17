@@ -2561,14 +2561,18 @@ impl StyleEngine {
             if let Ok(e) = dom.element(el) {
                 if e.is_html() {
                     if let Some(inline) = e.attr("style") {
-                        let parsed = InlineStyle::parse(inline);
-                        if let Some((val, _)) = parsed.get("display") {
-                            let v = val.trim();
-                            if v.eq_ignore_ascii_case("none") {
-                                return true;
-                            }
-                            if !v.eq_ignore_ascii_case("revert") && !v.eq_ignore_ascii_case("revert-layer") && !v.eq_ignore_ascii_case("unset") && !v.eq_ignore_ascii_case("initial") && !v.eq_ignore_ascii_case("inherit") {
-                                return false;
+                        if inline.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"display"))
+                            || inline.contains('\\')
+                        {
+                            let parsed = InlineStyle::parse(inline);
+                            if let Some((val, _)) = parsed.get("display") {
+                                let v = val.trim();
+                                if v.eq_ignore_ascii_case("none") {
+                                    return true;
+                                }
+                                if !v.eq_ignore_ascii_case("revert") && !v.eq_ignore_ascii_case("revert-layer") && !v.eq_ignore_ascii_case("unset") && !v.eq_ignore_ascii_case("initial") && !v.eq_ignore_ascii_case("inherit") {
+                                    return false;
+                                }
                             }
                         }
                     }

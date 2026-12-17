@@ -18,9 +18,35 @@ pub type TypedStyleValues = std::sync::Arc<Vec<(String, String)>>;
 
 /// The declarations of `text` as the cascade parses a `style` attribute
 /// (invalid ones dropped).
+#[allow(dead_code)]
 pub(crate) fn parse_block(text: &str) -> PropertyDeclarationBlock {
     super::enable_features();
     style::properties::parse_style_attribute(text, &url_data(), None, QuirksMode::NoQuirks, CssRuleType::Style)
+}
+
+/// Parses one `property: value` declaration directly without formatting `"property: value"`.
+pub(crate) fn parse_single_declaration(property: &str, value: &str) -> Option<PropertyDeclarationBlock> {
+    super::enable_features();
+    let id = PropertyId::parse_enabled_for_all_content(property).ok()?;
+    let mut decls = SourcePropertyDeclaration::default();
+    style::properties::parse_one_declaration_into(
+        &mut decls,
+        id,
+        value,
+        Origin::Author,
+        &url_data(),
+        None,
+        ParsingMode::DEFAULT,
+        QuirksMode::NoQuirks,
+        CssRuleType::Style,
+    )
+    .ok()?;
+    let mut block = PropertyDeclarationBlock::new();
+    let mut updates = SourcePropertyDeclarationUpdate::default();
+    if block.prepare_for_update(&decls, Importance::Normal, &mut updates) {
+        block.update(decls.drain(), Importance::Normal, &mut updates);
+    }
+    Some(block)
 }
 
 /// One declaration block, parsed from its text.

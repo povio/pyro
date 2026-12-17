@@ -95,8 +95,86 @@ pub const FRAME_ATTRIBUTE: &str = "data-pyro-frame";
 /// pyro (security review cycle 8): the page's own `data-pyro-*` attributes are written like any
 /// other (CSS matches them in the renderer); the engine's travel under names carrying the
 /// document's nonce ([`engine_name`]), which page content cannot know, so none collides.
-fn page_attribute_allowed(name: &QualName, engine: &[String], nonce: &str) -> bool {
-    if engine.is_empty()
+#[inline]
+fn ascii_ci_eq_pair(prefix: Option<&str>, local: &str, rhs: &str) -> bool {
+    match prefix.filter(|p| !p.is_empty()) {
+        Some(p) => {
+            let need = p.len() + 1 + local.len();
+            let bytes = rhs.as_bytes();
+            bytes.len() == need
+                && bytes[p.len()] == b':'
+                && bytes[..p.len()].eq_ignore_ascii_case(p.as_bytes())
+                && bytes[p.len() + 1..].eq_ignore_ascii_case(local.as_bytes())
+        }
+        None => local.eq_ignore_ascii_case(rhs),
+    }
+}
+
+#[inline]
+fn starts_with_nonce_prefix_ci(prefix: Option<&str>, local: &str, nonce: &str) -> bool {
+    if nonce.is_empty() {
+        return false;
+    }
+    let head = ENGINE_ATTRIBUTE_PREFIX.as_bytes();
+    let nb = nonce.as_bytes();
+    let need = head.len() + nb.len() + 1;
+    let p = prefix.filter(|p| !p.is_empty());
+    let mut matched = 0usize;
+    let mut check_slice = |s: &[u8]| -> Option<bool> {
+        for &b in s {
+            let want = if matched < head.len() {
+                head[matched]
+            } else if matched < head.len() + nb.len() {
+                nb[matched - head.len()]
+            } else {
+                b'-'
+            };
+            if !b.eq_ignore_ascii_case(&want) {
+                return Some(false);
+            }
+            matched += 1;
+            if matched == need {
+                return Some(true);
+            }
+        }
+        None
+    };
+    if let Some(p) = p {
+        if let Some(done) = check_slice(p.as_bytes()) {
+            return done;
+        }
+        if let Some(done) = check_slice(b":") {
+            return done;
+        }
+    }
+    check_slice(local.as_bytes()).unwrap_or(false)
+}
+
+#[inline]
+fn qual_matches_engine_attr(page: &QualName, eng: &QualName) -> bool {
+    let p_prefix = page.prefix.as_ref().map(|p| &**p).filter(|p| !p.is_empty());
+    let e_prefix = eng.prefix.as_ref().map(|p| &**p).filter(|p| !p.is_empty());
+    let same_serialised = match (p_prefix, e_prefix) {
+        (Some(pp), Some(ep)) => pp.eq_ignore_ascii_case(ep) && page.local.eq_ignore_ascii_case(&eng.local),
+        (None, None) => page.local.eq_ignore_ascii_case(&eng.local),
+        _ => false,
+    };
+    if same_serialised {
+        return true;
+    }
+    // Original `reserved(&local)` also rejects when `page.local` equals `eng`'s serialised name.
+    p_prefix.is_some() && ascii_ci_eq_pair(e_prefix, &eng.local, &page.local)
+}
+
+fn page_attribute_allowed_slice(
+    name: &QualName,
+    engine_attrs: &[RAttr<'_>],
+    own_state_atom: &markup5ever::Namespace,
+    mark_name: Option<&str>,
+    nonce: &str,
+) -> bool {
+    if engine_attrs.is_empty()
+        && mark_name.is_none()
         && name.prefix.as_ref().is_none_or(|p| p.is_empty())
         && !str::eq_ignore_ascii_case(&name.local, "srcdoc")
         && (nonce.is_empty()
@@ -106,18 +184,23 @@ fn page_attribute_allowed(name: &QualName, engine: &[String], nonce: &str) -> bo
     {
         return true;
     }
-    let local = name.local.to_string().to_ascii_lowercase();
-    let serialised = match &name.prefix {
-        Some(prefix) if !prefix.is_empty() => format!("{prefix}:{}", name.local).to_ascii_lowercase(),
-        _ => local.clone(),
-    };
-    let own = (!nonce.is_empty()).then(|| format!("{ENGINE_ATTRIBUTE_PREFIX}{nonce}-"));
-    let reserved = |n: &str| {
-        n.eq_ignore_ascii_case("srcdoc")
-            || own.as_deref().is_some_and(|own| n.starts_with(own))
-            || engine.iter().any(|e| e == n)
-    };
-    !(reserved(&local) || reserved(&serialised))
+    let p = name.prefix.as_ref().map(|p| &**p);
+    if str::eq_ignore_ascii_case(&name.local, "srcdoc") || ascii_ci_eq_pair(p, &name.local, "srcdoc") {
+        return false;
+    }
+    if starts_with_nonce_prefix_ci(None, &name.local, nonce)
+        || (p.is_some_and(|s| !s.is_empty()) && starts_with_nonce_prefix_ci(p, &name.local, nonce))
+    {
+        return false;
+    }
+    if let Some(mark) = mark_name {
+        if str::eq_ignore_ascii_case(&name.local, mark) || ascii_ci_eq_pair(p, &name.local, mark) {
+            return false;
+        }
+    }
+    !engine_attrs
+        .iter()
+        .any(|ea| *ea.name.ns != *own_state_atom && qual_matches_engine_attr(name, &ea.name))
 }
 
 /// pyro: the name an engine attribute (`canonical`, of the [`ENGINE_ATTRIBUTE_PREFIX`] family:
@@ -1283,9 +1366,9 @@ impl Dom {
                         &nonce_owned
                     };
                     if attrs.len() == page_end && opts.mark.is_none() {
-                        attrs.retain(|a| page_attribute_allowed(&a.name, &[], nonce));
+                        let empty_ns = markup5ever::ns!();
+                        attrs.retain(|a| page_attribute_allowed_slice(&a.name, &[], &empty_ns, None, nonce));
                     } else {
-                        let page: Vec<RAttr<'_>> = attrs.drain(..page_end).collect();
                         let state_ns_owned;
                         let own_state_ns: &str = if doc == walk_doc {
                             &scratch.walk_state_ns_str
@@ -1298,8 +1381,7 @@ impl Dom {
                         } else {
                             markup5ever::Namespace::from(own_state_ns)
                         };
-                        // pyro: the engine's reserved ones under their nonce names ([`engine_name`]).
-                        for a in attrs.iter_mut() {
+                        for a in attrs[page_end..].iter_mut() {
                             if a.name.ns == ns!() && a.name.local.starts_with(ENGINE_ATTRIBUTE_PREFIX) {
                                 let renamed = engine_name(nonce, &a.name.local);
                                 a.name = Cow::Owned(QualName::new(None, ns!(), renamed.into()));
@@ -1308,20 +1390,33 @@ impl Dom {
                                 a.name = Cow::Owned(QualName::new(None, own_state_atom.clone(), a.name.local.clone()));
                             }
                         }
-                        // (The engine's state, in the nonce namespace, collides with no page attribute.)
-                        let mut engine: Vec<String> = attrs
-                            .iter()
-                            .filter(|a| *a.name.ns != own_state_atom)
-                            .map(|a| match &a.name.prefix {
-                                Some(prefix) if !prefix.is_empty() => format!("{prefix}:{}", a.name.local),
-                                _ => a.name.local.to_string(),
-                            })
-                            .map(|name| name.to_ascii_lowercase())
-                            .collect();
-                        if let Some((_, name)) = opts.mark {
-                            engine.push(name.to_ascii_lowercase());
+                        let mark_name = opts.mark.map(|(_, m)| m);
+                        let mut write = 0usize;
+                        for read in 0..page_end {
+                            let allowed = {
+                                let (page, engine_slice) = attrs.split_at(page_end);
+                                page_attribute_allowed_slice(
+                                    &page[read].name,
+                                    engine_slice,
+                                    &own_state_atom,
+                                    mark_name,
+                                    nonce,
+                                )
+                            };
+                            if allowed {
+                                if write != read {
+                                    attrs.swap(write, read);
+                                }
+                                write += 1;
+                            }
                         }
-                        attrs.extend(page.into_iter().filter(|a| page_attribute_allowed(&a.name, &engine, nonce)));
+                        let engine_len = attrs.len() - page_end;
+                        if write < page_end {
+                            attrs.drain(write..page_end);
+                        }
+                        if engine_len > 0 {
+                            attrs.rotate_right(engine_len);
+                        }
                     }
                     let tag = if needs_tag { self.serialized_tag_cow(n) } else { Cow::Borrowed("") };
                     let void = html

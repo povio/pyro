@@ -315,6 +315,12 @@ pub struct Dom {
     version: u64,
     /// See `tree_version()`.
     tree_version: u64,
+    /// Bumped only when node parent/child/sibling topology changes (link/unlink).
+    topology_version: u64,
+    /// Bumped when topology or an element's `class` attribute changes.
+    class_version: u64,
+    /// Document index currently hosting an active direct fragment parse (`fragment_target`).
+    pub(crate) fragment_parse_owner: u32,
     /// Bumped when a node connects to / disconnects from an active document tree
     /// or when a document's active flag changes.
     connectivity_version: u64,
@@ -615,6 +621,9 @@ impl Dom {
             tool_forms_seen: false,
             version: 0,
             tree_version: 0,
+            topology_version: 0,
+            class_version: 0,
+            fragment_parse_owner: NIL,
             connectivity_version: 0,
             style_text_revision: 0,
             hook_epoch: 0,
@@ -1126,6 +1135,18 @@ impl Dom {
     /// i.e. the mutations that invalidate XPath iterator results.
     pub fn tree_version(&self) -> u64 {
         self.tree_version
+    }
+
+    /// Monotonic counter bumped only on tree topology mutations (node link/unlink).
+    #[inline]
+    pub fn topology_version(&self) -> u64 {
+        self.topology_version
+    }
+
+    /// Monotonic counter bumped on topology mutations or `class` attribute edits.
+    #[inline]
+    pub(crate) fn class_version(&self) -> u64 {
+        self.class_version
     }
 
     /// Monotonic counter bumped only when active-document connectivity changes.
@@ -3118,6 +3139,7 @@ impl Dom {
     }
     /// Makes the new, empty document `doc` the fragment parser's host:
     /// not connected (see `DocumentData::fragment_parse_host`).
+    #[allow(dead_code)]
     pub(crate) fn make_fragment_parse_host(&mut self, doc: u32) {
         debug_assert_eq!(self.n(doc).first_child, NIL, "an empty document");
         self.doc_data_mut(doc).fragment_parse_host = true;
@@ -3661,12 +3683,11 @@ impl Dom {
         }
         if self.has_euler_cache.get() {
             if let Ok(guard) = self.euler_cache.try_borrow() {
-                if let Some(walk) = guard.as_ref().filter(|w| w.tree_version == self.tree_version()) {
+                if let Some(walk) = guard.as_ref().filter(|w| w.topology_version == self.topology_version()) {
                     if let (Some(ea), Some(en)) = (walk.entry_by_idx(anc), walk.entry_by_idx(node)) {
                         if ea.is_present() && en.is_present() {
                             return ea.is_inclusive_ancestor_of(en);
                         }
-                    }
                 }
             }
         }
@@ -4408,6 +4429,8 @@ impl Dom {
             self.n_mut(before).prev = node;
         }
         self.n_mut(parent).add_child_count();
+        self.topology_version = self.topology_version.wrapping_add(1);
+        self.class_version = self.class_version.wrapping_add(1);
         self.tree_linked(node);
         if self.is_connected_idx(node) {
             self.connectivity_version = self.connectivity_version.wrapping_add(1);
@@ -4450,6 +4473,8 @@ impl Dom {
             self.n_mut(next).prev = prev;
         }
         self.n_mut(parent).sub_child_count();
+        self.topology_version = self.topology_version.wrapping_add(1);
+        self.class_version = self.class_version.wrapping_add(1);
         let n = self.n_mut(node);
         n.parent = NIL;
         n.prev = NIL;
@@ -5529,6 +5554,8 @@ impl Dom {
         el.push_class_attr(value);
         debug_assert!(el.derived_in_step());
         self.resummarize(i);
+        self.class_version = self.class_version.wrapping_add(1);
+        self.euler_after_attr(i);
         self.bump_tree();
         if self.journal_mode.get() == JournalMode::Active {
             self.note(Change::Attr(i, local_name!("class").get_hash(), false));
@@ -5641,6 +5668,9 @@ impl Dom {
         if track_href && old_href.as_deref() != crate::blob_hyperlinks::hyperlink_href(el) {
             self.capture_hyperlink_blob(i);
         }
+        if plain && needs_resummarize {
+            self.resummarize(i);
+        }
         self.euler_after_attr(i);
         if let Some(old) = old_range_type {
             let new_type = self.input_type_idx(i);
@@ -5687,6 +5717,9 @@ impl Dom {
                     self.walk[i as usize].sum |= attr_bit(&name.local);
                 }
                 SummaryUpdate::Full => self.resummarize(i),
+            }
+            if name.local == local_name!("class") {
+                self.class_version = self.class_version.wrapping_add(1);
             }
         }
         if let Some(old) = old_id {
@@ -6260,6 +6293,8 @@ impl Dom {
                     pn.add_child_count();
                     self.walk[i as usize].first_child = t;
                 }
+                self.topology_version = self.topology_version.wrapping_add(1);
+                self.class_version = self.class_version.wrapping_add(1);
                 self.bump_tree();
                 if self.journal_mode.get() == JournalMode::Active {
                     self.note(Change::Inserted(i, t));
@@ -6298,6 +6333,7 @@ impl Dom {
                     if s.as_str() != value {
                         s.clear();
                         s.push_str(value);
+                        self.euler_after_text(t, true);
                         self.bump_tree();
                         self.note(Change::Text(t));
                     } else {
@@ -6458,6 +6494,10 @@ impl Dom {
             // only (see change_attr).
             self.tree_version = self.tree_version.wrapping_add(1);
         } else {
+            let non_empty = self.n(i).kind.char_data().is_some_and(|s| !s.is_empty());
+            if non_empty {
+                self.euler_after_text(i, true);
+            }
             self.bump_tree();
             self.note(Change::Text(i));
         }
