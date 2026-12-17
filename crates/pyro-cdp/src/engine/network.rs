@@ -803,8 +803,18 @@ impl EngineHost {
         // field by field next to it.
         if let Some((method, params)) = state.network.translator.translate(&event) {
             let sessions = &self.sessions;
-            for session in state.sessions.iter().filter(|s| sessions.get(*s).is_some_and(|s| s.network_enabled)) {
-                self.out.push(crate::msg::event_frame(method, &params, Some(session)));
+            let mut iter = state.sessions.iter().filter(|s| sessions.get(&**s).is_some_and(|s| s.network_enabled));
+            if let Some(first) = iter.next() {
+                if let Some(second) = iter.next() {
+                    let raw = serde_json::value::to_raw_value(&params).expect("CDP params serialize");
+                    self.out.push(crate::msg::event_frame(method, &*raw, Some(first)));
+                    self.out.push(crate::msg::event_frame(method, &*raw, Some(second)));
+                    for session in iter {
+                        self.out.push(crate::msg::event_frame(method, &*raw, Some(session)));
+                    }
+                } else {
+                    self.out.push(crate::msg::event_frame(method, &params, Some(first)));
+                }
             }
         }
     }

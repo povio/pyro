@@ -18,25 +18,43 @@ pub(crate) fn context_id(realm: RealmId) -> ExecutionContextId {
     i64::from(realm.0)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ContextAuxData<'a> {
+    is_default: bool,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    frame_id: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ContextDescription<'a> {
+    id: ExecutionContextId,
+    origin: &'a str,
+    name: &'a str,
+    unique_id: String,
+    aux_data: ContextAuxData<'a>,
+}
+
 /// `Runtime.ExecutionContextDescription` for a realm of `frame_id`.
-pub(crate) fn context_description(
+pub(crate) fn context_description<'a>(
     realm: RealmId,
-    world: Option<&str>,
-    origin: &str,
-    frame_id: &str,
-) -> serde_json::Value {
-    let origin = if origin == "null" { "" } else { origin };
-    json!({
-        "id": context_id(realm),
-        "origin": origin,
-        "name": world.unwrap_or(""),
-        "uniqueId": format!("{}", realm.0),
-        "auxData": {
-            "isDefault": world.is_none(),
-            "type": if world.is_none() { "default" } else { "isolated" },
-            "frameId": frame_id,
+    world: Option<&'a str>,
+    origin: &'a str,
+    frame_id: &'a str,
+) -> ContextDescription<'a> {
+    ContextDescription {
+        id: context_id(realm),
+        origin: if origin == "null" { "" } else { origin },
+        name: world.unwrap_or(""),
+        unique_id: realm.0.to_string(),
+        aux_data: ContextAuxData {
+            is_default: world.is_none(),
+            kind: if world.is_none() { "default" } else { "isolated" },
+            frame_id,
         },
-    })
+    }
 }
 
 /// Most `awaitPromise` replies that may wait for settlement per connection.
@@ -949,9 +967,13 @@ impl EngineHost {
                 continue;
             };
             for r in &realms {
+                #[derive(Serialize)]
+                struct ContextCreated<'a> {
+                    context: &'a ContextDescription<'a>,
+                }
                 let origin = r.realm.origin().unwrap_or_default();
                 let context = context_description(r.realm.id(), r.world.as_deref(), &origin, &info.id.0);
-                self.event("Runtime.executionContextCreated", &json!({ "context": context }), session_id);
+                self.event("Runtime.executionContextCreated", &ContextCreated { context: &context }, session_id);
             }
         }
     }
@@ -1370,9 +1392,15 @@ impl EngineHost {
 
     /// `Runtime.bindingCalled` to the page's sessions that added the binding.
     pub(super) fn on_binding_called(&mut self, page: PageKey, realm_id: RealmId, name: String, payload: String) {
-        let params = json!({ "name": name, "payload": payload, "executionContextId": context_id(realm_id) });
-        let sessions = self.sessions_of(page, |s| s.bindings.contains(&name));
-        self.event_to("Runtime.bindingCalled", &params, &sessions);
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Params<'a> {
+            name: &'a str,
+            payload: &'a str,
+            execution_context_id: ExecutionContextId,
+        }
+        let params = Params { name: &name, payload: &payload, execution_context_id: context_id(realm_id) };
+        self.event_to_page(page, |s| s.bindings.contains(&name), "Runtime.bindingCalled", &params);
     }
 
     pub(super) fn on_console(
