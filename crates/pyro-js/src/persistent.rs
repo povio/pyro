@@ -207,7 +207,7 @@ impl Drop for HeldValue {
                 root,
                 array,
                 self.index,
-                sys::JSValueMakeUndefined(root),
+                crate::value::undefined_raw(root),
                 std::ptr::null_mut(),
             )
         };
@@ -249,13 +249,19 @@ impl RootedVec {
 
     /// Raw values for a call; every element stays protected by `self`.
     /// Uses an inline stack buffer for up to 8 arguments.
+    #[inline]
     pub(crate) fn with_raw<R>(&self, f: impl FnOnce(&[sys::JSValueRef]) -> R) -> R {
+        if self.items.is_empty() {
+            return f(&[]);
+        }
         if self.items.len() <= 8 {
-            let mut inline = [ptr::null(); 8];
+            let mut inline = [std::mem::MaybeUninit::<sys::JSValueRef>::uninit(); 8];
             for (slot, p) in inline.iter_mut().zip(&self.items) {
-                *slot = p.as_raw();
+                slot.write(p.as_raw());
             }
-            f(&inline[..self.items.len()])
+            // SAFETY: the first `self.items.len()` slots were initialized above.
+            let slice = unsafe { std::slice::from_raw_parts(inline.as_ptr().cast::<sys::JSValueRef>(), self.items.len()) };
+            f(slice)
         } else {
             let raw: Vec<sys::JSValueRef> = self.items.iter().map(|p| p.as_raw()).collect();
             f(&raw)

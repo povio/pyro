@@ -69,7 +69,7 @@ impl<'s> Value<'s> {
                 IMM_UNDEFINED => return JsType::Undefined,
                 IMM_NULL => return JsType::Null,
                 IMM_TRUE | IMM_FALSE => return JsType::Boolean,
-                _ if (bits & IMM_INT32_TAG) == IMM_INT32_TAG => return JsType::Number,
+                _ if is_number_bits(bits) => return JsType::Number,
                 _ => {}
             }
         }
@@ -116,10 +116,18 @@ impl<'s> Value<'s> {
         }
         unsafe { sys::JSValueIsBoolean(self.ctx, self.raw) }
     }
+    #[inline]
     pub fn is_number(&self) -> bool {
+        if immediates_verified() {
+            return is_number_bits(self.raw as usize);
+        }
         unsafe { sys::JSValueIsNumber(self.ctx, self.raw) }
     }
+    #[inline]
     pub fn is_string(&self) -> bool {
+        if is_non_cell(self.raw) {
+            return false;
+        }
         unsafe { sys::JSValueIsString(self.ctx, self.raw) }
     }
 
@@ -128,6 +136,9 @@ impl<'s> Value<'s> {
     /// units, borrowed for as long as this value is. Callers that want a
     /// `String` for anything but a lookup should use `to_string`.
     pub fn string_units(&self) -> Option<StringUnits<'_>> {
+        if is_non_cell(self.raw) {
+            return None;
+        }
         let f = sys::spi::get().value_string_characters?;
         let mut len = 0usize;
         let mut is_8bit = false;
@@ -153,7 +164,11 @@ impl<'s> Value<'s> {
         sys::spi::direct_strings()?;
         self.string_units()
     }
+    #[inline]
     pub fn is_symbol(&self) -> bool {
+        if is_non_cell(self.raw) {
+            return false;
+        }
         unsafe { sys::JSValueIsSymbol(self.ctx, self.raw) }
     }
     #[inline]
@@ -163,10 +178,18 @@ impl<'s> Value<'s> {
         }
         unsafe { sys::JSValueIsObject(self.ctx, self.raw) }
     }
+    #[inline]
     pub fn is_array(&self) -> bool {
+        if is_non_cell(self.raw) {
+            return false;
+        }
         unsafe { sys::JSValueIsArray(self.ctx, self.raw) }
     }
+    #[inline]
     pub fn is_date(&self) -> bool {
+        if is_non_cell(self.raw) {
+            return false;
+        }
         unsafe { sys::JSValueIsDate(self.ctx, self.raw) }
     }
     pub fn is_function(&self) -> bool {
@@ -194,12 +217,33 @@ impl<'s> Value<'s> {
     }
 
     /// ToBoolean (never throws).
+    #[inline]
     pub fn to_bool(&self) -> bool {
+        if immediates_verified() {
+            let bits = self.raw as usize;
+            if let Some(b) = decode_immediate_bool(bits) {
+                return b;
+            }
+        }
         unsafe { sys::JSValueToBoolean(self.ctx, self.raw) }
     }
 
     /// ToNumber (may run user `valueOf` and throw).
+    #[inline]
     pub fn to_number(&self) -> JsResult<f64> {
+        if immediates_verified() {
+            if let Some(n) = decode_immediate_number(self.raw as usize) {
+                if !crate::engine::callback_tls().terminating.get() {
+                    return Ok(n);
+                }
+            }
+        }
+        self.to_number_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn to_number_slow(&self) -> JsResult<f64> {
         let _pool = crate::autorelease::Pool::new();
         let mut exc = ptr::null();
         let n = unsafe { sys::JSValueToNumber(self.ctx, self.raw, &mut exc) };
@@ -221,10 +265,16 @@ impl<'s> Value<'s> {
     #[inline]
     pub fn with_known_str<R>(&self, f: impl FnOnce(&str) -> JsResult<R>) -> JsResult<R> {
         if !crate::engine::callback_tls().terminating.get() {
-            if let Some(crate::StringUnits::Latin1(bytes)) = self.string_units() {
-                if bytes.is_ascii() {
-                    // SAFETY: ASCII bytes are UTF-8.
-                    return f(unsafe { std::str::from_utf8_unchecked(bytes) });
+            if let Some(units) = self.string_units() {
+                match units {
+                    crate::StringUnits::Latin1(bytes) if bytes.is_ascii() => {
+                        // SAFETY: ASCII bytes are UTF-8.
+                        return f(unsafe { std::str::from_utf8_unchecked(bytes) });
+                    }
+                    units => {
+                        let owned = units.to_string_lossy();
+                        return f(&owned);
+                    }
                 }
             }
             let mut exc = ptr::null();
@@ -242,10 +292,16 @@ impl<'s> Value<'s> {
     #[inline]
     pub fn with_str<R>(&self, f: impl FnOnce(&str) -> JsResult<R>) -> JsResult<R> {
         if !crate::engine::callback_tls().terminating.get() {
-            if let Some(crate::StringUnits::Latin1(bytes)) = self.string_units() {
-                if bytes.is_ascii() {
-                    // SAFETY: ASCII bytes are UTF-8.
-                    return f(unsafe { std::str::from_utf8_unchecked(bytes) });
+            if let Some(units) = self.string_units() {
+                match units {
+                    crate::StringUnits::Latin1(bytes) if bytes.is_ascii() => {
+                        // SAFETY: ASCII bytes are UTF-8.
+                        return f(unsafe { std::str::from_utf8_unchecked(bytes) });
+                    }
+                    units => {
+                        let owned = units.to_string_lossy();
+                        return f(&owned);
+                    }
                 }
             }
             if self.is_string() {
@@ -309,7 +365,29 @@ impl<'s> Value<'s> {
         }
     }
 
+    #[inline]
     pub fn strict_equals(&self, other: Value<'_>) -> bool {
+        if immediates_verified() {
+            let a = self.raw as usize;
+            let b = other.raw as usize;
+            if a == b {
+                // Only NaN is not strictly equal to itself.
+                if is_double_bits(a) {
+                    let d = decode_double_bits(a);
+                    return !d.is_nan();
+                }
+                return true;
+            }
+            let a_num = is_number_bits(a);
+            let b_num = is_number_bits(b);
+            if a_num && b_num {
+                return decode_immediate_number(a).unwrap_or(f64::NAN)
+                    == decode_immediate_number(b).unwrap_or(f64::NAN);
+            }
+            if a_num || b_num || (a & NOT_CELL_MASK != 0) || (b & NOT_CELL_MASK != 0) {
+                return false;
+            }
+        }
         unsafe { sys::JSValueIsStrictEqual(self.ctx, self.raw, other.raw) }
     }
 
@@ -360,27 +438,30 @@ impl<'s> Object<'s> {
     }
 
     fn get_raw_name(&self, name: sys::JSStringRef) -> JsResult<Value<'s>> {
-        let _pool = crate::autorelease::Pool::new();
+        let tls = crate::engine::callback_tls();
+        let _pool = crate::autorelease::Pool::new_with(tls);
         let mut exc = ptr::null();
         let v = unsafe { sys::JSObjectGetProperty(self.ctx, self.raw, name, &mut exc) };
-        check(self.ctx, exc)?;
+        check_with(tls, self.ctx, exc)?;
         Ok(unsafe { Value::from_raw(self.ctx, v) })
     }
 
     pub fn get_index(&self, index: u32) -> JsResult<Value<'s>> {
-        let _pool = crate::autorelease::Pool::new();
+        let tls = crate::engine::callback_tls();
+        let _pool = crate::autorelease::Pool::new_with(tls);
         let mut exc = ptr::null();
         let v = unsafe { sys::JSObjectGetPropertyAtIndex(self.ctx, self.raw, index, &mut exc) };
-        check(self.ctx, exc)?;
+        check_with(tls, self.ctx, exc)?;
         Ok(unsafe { Value::from_raw(self.ctx, v) })
     }
 
     /// `obj[key]` for an arbitrary key value (string, symbol, number).
     pub fn get_key(&self, key: Value<'_>) -> JsResult<Value<'s>> {
-        let _pool = crate::autorelease::Pool::new();
+        let tls = crate::engine::callback_tls();
+        let _pool = crate::autorelease::Pool::new_with(tls);
         let mut exc = ptr::null();
         let v = unsafe { sys::JSObjectGetPropertyForKey(self.ctx, self.raw, key.raw, &mut exc) };
-        check(self.ctx, exc)?;
+        check_with(tls, self.ctx, exc)?;
         Ok(unsafe { Value::from_raw(self.ctx, v) })
     }
 
@@ -408,17 +489,19 @@ impl<'s> Object<'s> {
     }
 
     fn set_raw_name(&self, name: sys::JSStringRef, value: Value<'_>, attrs: sys::JSPropertyAttributes) -> JsResult<()> {
-        let _pool = crate::autorelease::Pool::new();
+        let tls = crate::engine::callback_tls();
+        let _pool = crate::autorelease::Pool::new_with(tls);
         let mut exc = ptr::null();
         unsafe { sys::JSObjectSetProperty(self.ctx, self.raw, name, value.raw, attrs, &mut exc) };
-        check(self.ctx, exc)
+        check_with(tls, self.ctx, exc)
     }
 
     pub fn set_index(&self, index: u32, value: Value<'_>) -> JsResult<()> {
-        let _pool = crate::autorelease::Pool::new();
+        let tls = crate::engine::callback_tls();
+        let _pool = crate::autorelease::Pool::new_with(tls);
         let mut exc = ptr::null();
         unsafe { sys::JSObjectSetPropertyAtIndex(self.ctx, self.raw, index, value.raw, &mut exc) };
-        check(self.ctx, exc)
+        check_with(tls, self.ctx, exc)
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -465,15 +548,15 @@ impl<'s> Object<'s> {
     /// (stack locals, or use [`Object::call_rooted`] for values collected on
     /// the heap); JSC roots them for the duration of the call.
     pub fn call(&self, this: Option<Object<'_>>, args: &[Value<'_>]) -> JsResult<Value<'s>> {
-        let _pool = crate::autorelease::Pool::new();
-        let _entry = crate::engine::EntryGuard::enter(self.ctx);
-        let raw_args = RawArgs::new(args);
+        let tls = crate::engine::callback_tls();
+        let _pool = crate::autorelease::Pool::new_with(tls);
+        let _entry = crate::engine::EntryGuard::enter_with(self.ctx, tls);
         let mut exc = ptr::null();
         let this_raw = this.map_or(ptr::null_mut(), |o| o.raw);
-        let v = unsafe {
-            sys::JSObjectCallAsFunction(self.ctx, self.raw, this_raw, raw_args.len(), raw_args.as_ptr(), &mut exc)
-        };
-        check(self.ctx, exc)?;
+        let v = with_raw_args(args, |raw| unsafe {
+            sys::JSObjectCallAsFunction(self.ctx, self.raw, this_raw, raw.len(), raw.as_ptr(), &mut exc)
+        });
+        check_with(tls, self.ctx, exc)?;
         Ok(unsafe { Value::from_raw(self.ctx, v) })
     }
 
@@ -486,60 +569,52 @@ impl<'s> Object<'s> {
     /// Calls with arguments held in a [`crate::RootedVec`]: the safe way to pass
     /// many arguments that were produced one by one (each conversion may GC).
     pub fn call_rooted(&self, this: Option<Object<'_>>, args: &crate::RootedVec) -> JsResult<Value<'s>> {
-        let _pool = crate::autorelease::Pool::new();
-        let _entry = crate::engine::EntryGuard::enter(self.ctx);
+        let tls = crate::engine::callback_tls();
+        let _pool = crate::autorelease::Pool::new_with(tls);
+        let _entry = crate::engine::EntryGuard::enter_with(self.ctx, tls);
         let mut exc = ptr::null();
         let this_raw = this.map_or(ptr::null_mut(), |o| o.raw);
         let v = args.with_raw(|raw| unsafe {
             sys::JSObjectCallAsFunction(self.ctx, self.raw, this_raw, raw.len(), raw.as_ptr(), &mut exc)
         });
-        check(self.ctx, exc)?;
+        check_with(tls, self.ctx, exc)?;
         Ok(unsafe { Value::from_raw(self.ctx, v) })
     }
 
     pub fn construct(&self, args: &[Value<'_>]) -> JsResult<Object<'s>> {
-        let _pool = crate::autorelease::Pool::new();
-        let _entry = crate::engine::EntryGuard::enter(self.ctx);
-        let raw_args = RawArgs::new(args);
+        let tls = crate::engine::callback_tls();
+        let _pool = crate::autorelease::Pool::new_with(tls);
+        let _entry = crate::engine::EntryGuard::enter_with(self.ctx, tls);
         let mut exc = ptr::null();
-        let o =
-            unsafe { sys::JSObjectCallAsConstructor(self.ctx, self.raw, raw_args.len(), raw_args.as_ptr(), &mut exc) };
-        check(self.ctx, exc)?;
+        let o = with_raw_args(args, |raw| unsafe {
+            sys::JSObjectCallAsConstructor(self.ctx, self.raw, raw.len(), raw.as_ptr(), &mut exc)
+        });
+        check_with(tls, self.ctx, exc)?;
         Ok(unsafe { Object::from_raw(self.ctx, o) })
     }
 }
 
-/// Argument buffer: inline on the stack for up to 8 values so the raw refs stay
-/// visible to the conservative scanner without heap allocation.
-struct RawArgs {
-    inline: [sys::JSValueRef; 8],
-    heap: Vec<sys::JSValueRef>,
-    len: usize,
-}
-
-impl RawArgs {
-    fn new(args: &[Value<'_>]) -> RawArgs {
-        let mut r = RawArgs { inline: [ptr::null(); 8], heap: Vec::new(), len: args.len() };
-        if args.len() <= 8 {
-            for (slot, a) in r.inline.iter_mut().zip(args) {
-                *slot = a.raw;
-            }
-        } else {
-            // The originals in `args` remain the GC roots; this copy only feeds
-            // the call, which roots them again before allocating.
-            r.heap = args.iter().map(|a| a.raw).collect();
-        }
-        r
+/// Argument buffer: inline on the stack for up to 8 values (uninitialized tail)
+/// so the raw refs stay visible to the conservative scanner without heap
+/// allocation or zero-filling unused slots.
+#[inline]
+fn with_raw_args<R>(args: &[Value<'_>], f: impl FnOnce(&[sys::JSValueRef]) -> R) -> R {
+    if args.is_empty() {
+        return f(&[]);
     }
-    fn len(&self) -> usize {
-        self.len
-    }
-    fn as_ptr(&self) -> *const sys::JSValueRef {
-        if self.len <= 8 {
-            self.inline.as_ptr()
-        } else {
-            self.heap.as_ptr()
+    if args.len() <= 8 {
+        let mut inline = [std::mem::MaybeUninit::<sys::JSValueRef>::uninit(); 8];
+        for (slot, a) in inline.iter_mut().zip(args) {
+            slot.write(a.raw);
         }
+        // SAFETY: the first `args.len()` slots were initialized above.
+        let slice = unsafe { std::slice::from_raw_parts(inline.as_ptr().cast::<sys::JSValueRef>(), args.len()) };
+        f(slice)
+    } else {
+        // The originals in `args` remain the GC roots; this copy only feeds
+        // the call, which roots them again before allocating.
+        let heap: Vec<sys::JSValueRef> = args.iter().map(|a| a.raw).collect();
+        f(&heap)
     }
 }
 
@@ -547,8 +622,17 @@ impl RawArgs {
 /// termination is propagating every call reports `Terminated` (even if page
 /// code caught the termination value); back at depth 0 the termination state
 /// is reset.
+#[inline]
 pub(crate) fn check(ctx: sys::JSContextRef, exc: sys::JSValueRef) -> JsResult<()> {
-    let tls = crate::engine::callback_tls();
+    check_with(crate::engine::callback_tls(), ctx, exc)
+}
+
+#[inline]
+pub(crate) fn check_with(
+    tls: &'static crate::engine::CallbackTls,
+    ctx: sys::JSContextRef,
+    exc: sys::JSValueRef,
+) -> JsResult<()> {
     if tls.terminating.get() {
         if tls.depth.get() == 0 {
             crate::engine::finish_termination(ctx);
@@ -627,10 +711,11 @@ impl<'s> Args<'s> {
     }
 
     /// Argument `i`, or `undefined` when absent.
+    #[inline]
     pub fn get(&self, i: usize) -> Value<'s> {
         match self.raw.get(i) {
             Some(v) => unsafe { Value::from_raw(self.ctx, *v) },
-            None => unsafe { Value::from_raw(self.ctx, sys::JSValueMakeUndefined(self.ctx)) },
+            None => unsafe { Value::from_raw(self.ctx, undefined_raw(self.ctx)) },
         }
     }
 
@@ -665,11 +750,75 @@ const IMM_FALSE: usize = 0x6;
 const IMM_TRUE: usize = 0x7;
 const IMM_UNDEFINED: usize = 0xa;
 const IMM_INT32_TAG: usize = 0xfffe_0000_0000_0000;
+const IMM_NUMBER_TAG: usize = 0xfffe_0000_0000_0000;
+const DOUBLE_ENCODE_OFFSET: u64 = 1u64 << 49;
+const PURE_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
 const NOT_CELL_MASK: usize = 0xfffe_0000_0000_0000 | 0x2;
 
 #[inline]
 pub(crate) fn is_non_cell(raw: sys::JSValueRef) -> bool {
     immediates_verified() && (raw as usize & NOT_CELL_MASK != 0)
+}
+
+#[inline]
+pub(crate) unsafe fn undefined_raw(ctx: sys::JSContextRef) -> sys::JSValueRef {
+    if immediates_verified() {
+        IMM_UNDEFINED as sys::JSValueRef
+    } else {
+        unsafe { sys::JSValueMakeUndefined(ctx) }
+    }
+}
+
+#[inline]
+fn is_number_bits(bits: usize) -> bool {
+    (bits & IMM_NUMBER_TAG) != 0
+}
+
+#[inline]
+fn is_int32_bits(bits: usize) -> bool {
+    (bits & IMM_INT32_TAG) == IMM_INT32_TAG
+}
+
+#[inline]
+fn is_double_bits(bits: usize) -> bool {
+    let tag = bits & IMM_NUMBER_TAG;
+    tag != 0 && tag != IMM_INT32_TAG
+}
+
+#[inline]
+fn decode_double_bits(bits: usize) -> f64 {
+    f64::from_bits((bits as u64).wrapping_sub(DOUBLE_ENCODE_OFFSET))
+}
+
+#[inline]
+fn encode_double_bits(n: f64) -> usize {
+    let raw = if n.is_nan() { PURE_NAN_BITS } else { n.to_bits() };
+    raw.wrapping_add(DOUBLE_ENCODE_OFFSET) as usize
+}
+
+#[inline]
+fn decode_immediate_number(bits: usize) -> Option<f64> {
+    if is_int32_bits(bits) {
+        return Some(f64::from(bits as u32 as i32));
+    }
+    if is_number_bits(bits) {
+        return Some(decode_double_bits(bits));
+    }
+    None
+}
+
+#[inline]
+fn decode_immediate_bool(bits: usize) -> Option<bool> {
+    match bits {
+        IMM_UNDEFINED | IMM_NULL | IMM_FALSE => Some(false),
+        IMM_TRUE => Some(true),
+        _ if is_int32_bits(bits) => Some((bits as u32) != 0),
+        _ if is_number_bits(bits) => {
+            let d = decode_double_bits(bits);
+            Some(d != 0.0 && !d.is_nan())
+        }
+        _ => None,
+    }
 }
 
 /// 0: not checked; 1: the immediates match this JavaScriptCore; 2: they do not.
@@ -696,35 +845,47 @@ pub(crate) fn verify_immediates(ctx: sys::JSContextRef) {
             && [0i32, 1, -1, 2000, i32::MAX, i32::MIN]
                 .iter()
                 .all(|&i| sys::JSValueMakeNumber(ctx, f64::from(i)) as usize == IMM_INT32_TAG | i as u32 as usize)
+            && [-0.0f64, 0.5, -1.5, 1e20, f64::INFINITY, f64::NEG_INFINITY, f64::NAN]
+                .iter()
+                .all(|&d| {
+                    let raw = sys::JSValueMakeNumber(ctx, d) as usize;
+                    raw == encode_double_bits(d) && is_double_bits(raw)
+                })
     };
     IMMEDIATES.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
 }
 
 /// Value constructors bound to a scope.
 impl<'s> Scope<'s> {
+    #[inline]
     pub fn undefined(&self) -> Value<'s> {
         if immediates_verified() {
             return unsafe { Value::from_raw(self.ctx, IMM_UNDEFINED as sys::JSValueRef) };
         }
         unsafe { Value::from_raw(self.ctx, sys::JSValueMakeUndefined(self.ctx)) }
     }
+    #[inline]
     pub fn null(&self) -> Value<'s> {
         if immediates_verified() {
             return unsafe { Value::from_raw(self.ctx, IMM_NULL as sys::JSValueRef) };
         }
         unsafe { Value::from_raw(self.ctx, sys::JSValueMakeNull(self.ctx)) }
     }
+    #[inline]
     pub fn boolean(&self, b: bool) -> Value<'s> {
         if immediates_verified() {
             return unsafe { Value::from_raw(self.ctx, (if b { IMM_TRUE } else { IMM_FALSE }) as sys::JSValueRef) };
         }
         unsafe { Value::from_raw(self.ctx, sys::JSValueMakeBoolean(self.ctx, b)) }
     }
+    #[inline]
     pub fn number(&self, n: f64) -> Value<'s> {
-        // An int32 (not negative zero) is an immediate: no call into JSC.
-        let i = n as i32;
-        if f64::from(i) == n && (i != 0 || n.is_sign_positive()) && immediates_verified() {
-            return unsafe { Value::from_raw(self.ctx, (IMM_INT32_TAG | i as u32 as usize) as sys::JSValueRef) };
+        if immediates_verified() {
+            let i = n as i32;
+            if f64::from(i) == n && (i != 0 || n.is_sign_positive()) {
+                return unsafe { Value::from_raw(self.ctx, (IMM_INT32_TAG | i as u32 as usize) as sys::JSValueRef) };
+            }
+            return unsafe { Value::from_raw(self.ctx, encode_double_bits(n) as sys::JSValueRef) };
         }
         unsafe { Value::from_raw(self.ctx, sys::JSValueMakeNumber(self.ctx, n)) }
     }
@@ -779,9 +940,10 @@ impl<'s> Scope<'s> {
         unsafe { Object::from_raw(self.ctx, sys::JSObjectMake(self.ctx, ptr::null(), ptr::null_mut())) }
     }
     pub fn array(&self, items: &[Value<'_>]) -> JsResult<Object<'s>> {
-        let raw = RawArgs::new(items);
         let mut exc = ptr::null();
-        let o = unsafe { sys::JSObjectMakeArray(self.ctx, raw.len(), raw.as_ptr(), &mut exc) };
+        let o = with_raw_args(items, |raw| unsafe {
+            sys::JSObjectMakeArray(self.ctx, raw.len(), raw.as_ptr(), &mut exc)
+        });
         check(self.ctx, exc)?;
         Ok(unsafe { Object::from_raw(self.ctx, o) })
     }
@@ -826,9 +988,8 @@ impl<'s> Scope<'s> {
     /// `new Date(time)` with the realm's intrinsic `Date`.
     pub fn date(&self, time: f64) -> JsResult<Object<'s>> {
         let arg = self.number(time);
-        let raw = RawArgs::new(std::slice::from_ref(&arg));
         let mut exc = ptr::null();
-        let o = unsafe { sys::JSObjectMakeDate(self.ctx, raw.len(), raw.as_ptr(), &mut exc) };
+        let o = unsafe { sys::JSObjectMakeDate(self.ctx, 1, &arg.raw, &mut exc) };
         check(self.ctx, exc)?;
         Ok(unsafe { Object::from_raw(self.ctx, o) })
     }
@@ -933,5 +1094,83 @@ impl Drop for SharedSabContents {
 impl std::fmt::Debug for SharedSabContents {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "SharedSabContents({:p})", self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nan_boxed_immediates_match_jsc_semantics() {
+        let engine = crate::Engine::new().unwrap();
+        let realm = engine.create_realm(Default::default()).unwrap();
+        let s = realm.scope().unwrap();
+        let cases = [
+            0.0f64,
+            -0.0,
+            1.0,
+            -1.0,
+            42.0,
+            0.5,
+            -1.5,
+            f64::from(i32::MAX),
+            f64::from(i32::MIN),
+            f64::from(i32::MAX) + 1.0,
+            f64::from(i32::MIN) - 1.0,
+            1e20,
+            -1e-300,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        for &n in &cases {
+            let v = s.number(n);
+            assert!(v.is_number(), "{n}");
+            assert_eq!(v.ty(), JsType::Number, "{n}");
+            assert!(!v.is_object(), "{n}");
+            assert!(!v.is_string(), "{n}");
+            let back = v.to_number().unwrap();
+            if n.is_nan() {
+                assert!(back.is_nan());
+                assert!(!v.strict_equals(v));
+                assert!(!v.to_bool());
+            } else {
+                assert_eq!(back, n);
+                assert_eq!(back.to_bits(), n.to_bits(), "sign bit of {n}");
+                assert!(v.strict_equals(v), "{n}");
+                assert_eq!(v.to_bool(), n != 0.0, "{n}");
+            }
+        }
+        // +0 === -0 in JS
+        assert!(s.number(0.0).strict_equals(s.number(-0.0)));
+        assert!(s.number(-0.0).strict_equals(s.number(0.0)));
+        // int32 === double representing same value (e.g. 1.0 from JS vs Rust)
+        let js_neg_zero = s.eval("-0", None, 1).unwrap();
+        assert!(js_neg_zero.is_number());
+        assert_eq!(js_neg_zero.to_number().unwrap().to_bits(), (-0.0f64).to_bits());
+        assert!(js_neg_zero.strict_equals(s.number(0.0)));
+        assert!(!js_neg_zero.to_bool());
+
+        let js_float = s.eval("123.75", None, 1).unwrap();
+        assert!(js_float.is_number());
+        assert_eq!(js_float.to_number().unwrap(), 123.75);
+        assert!(js_float.strict_equals(s.number(123.75)));
+        assert!(!js_float.strict_equals(s.number(123.0)));
+        assert!(js_float.to_bool());
+
+        let js_nan = s.eval("NaN", None, 1).unwrap();
+        assert!(js_nan.is_number());
+        assert!(js_nan.to_number().unwrap().is_nan());
+        assert!(!js_nan.strict_equals(js_nan));
+        assert!(!js_nan.to_bool());
+
+        assert!(!s.undefined().to_bool());
+        assert!(!s.null().to_bool());
+        assert!(!s.boolean(false).to_bool());
+        assert!(s.boolean(true).to_bool());
+        assert!(s.undefined().strict_equals(s.undefined()));
+        assert!(!s.undefined().strict_equals(s.null()));
+        assert!(!s.boolean(true).strict_equals(s.number(1.0)));
     }
 }

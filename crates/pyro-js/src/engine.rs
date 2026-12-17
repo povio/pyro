@@ -144,6 +144,14 @@ pub(crate) struct EngineInner {
     pub(crate) hooks: RefCell<Option<Rc<dyn EngineHooks>>>,
     pub(crate) next_realm_id: Cell<u32>,
     terminate: Arc<TerminateState>,
+    /// Whether JSC's execution time limit is currently armed (lazily enabled
+    /// when a `TerminateHandle` or interrupt check is created so top-level VM
+    /// entries do not pay a CPU-time syscall per call when nothing can fire).
+    watchdog_armed: Cell<bool>,
+    /// Whether an interrupt check is currently installed on this engine.
+    interrupt_check_active: Cell<bool>,
+    /// Whether at least one `TerminateHandle` has been handed out.
+    terminate_handle_issued: Cell<bool>,
     /// Payload headers queued by GC finalizers, which may run on any thread.
     pub(crate) finalized: Arc<class::FinalizeQueue>,
     /// Payloads of the owned wrappers that were alive when `shutdown` took
@@ -182,6 +190,11 @@ pub(crate) struct EngineInner {
     deferred_waker: RefCell<Option<Box<DeferredWaker>>>,
     /// Cross-origin WindowProxy delegate callback (patch 0057).
     cross_origin_proxy_delegate: RefCell<Option<Box<CrossOriginProxyDelegate>>>,
+    /// Fast flags avoiding JS helper entries / `object_realm` FFI calls when no
+    /// popup or cross-origin WindowProxy has ever been created in this engine.
+    pub(crate) has_popup_proxies: Cell<bool>,
+    pub(crate) has_cross_origin_windows: Cell<bool>,
+    has_cross_origin_delegate: Cell<bool>,
     /// Garbage collections seen, for sweeping the realms' interned strings.
     pub(crate) collections: crate::interned::Collections,
     /// The property hooks' switches (see [`class::HookState`]).
@@ -800,6 +813,8 @@ pub(crate) struct CallbackTls {
     pub depth: Cell<u32>,
     /// A termination is propagating through the VM on this thread.
     pub terminating: Cell<bool>,
+    /// An Objective-C autorelease pool is active on this thread (macOS system JSC).
+    pub pool_active: Cell<bool>,
     /// Context of the innermost Rust-to-JavaScript entry (script evaluation
     /// or a call from native code) still running, null when none is: the
     /// realm whose script is running, which the embedder reads as the
@@ -817,7 +832,8 @@ thread_local! {
     static DETACHED: RefCell<Vec<Weak<EngineInner>>> = const { RefCell::new(Vec::new()) };
     static CALLBACK: CallbackTls =
         const { CallbackTls {
-            depth: Cell::new(0), terminating: Cell::new(false), entry: Cell::new(std::ptr::null()),
+            depth: Cell::new(0), terminating: Cell::new(false), pool_active: Cell::new(false),
+            entry: Cell::new(std::ptr::null()),
             recording: Cell::new(false),
             entered_last: Cell::new(0),
             creation_turn_observed: Cell::new(false), creation_turn: Cell::new(1),
@@ -829,12 +845,19 @@ thread_local! {
 
 /// Marks a Rust-to-JavaScript entry in `ctx` for its duration (see
 /// [`CallbackTls::entry`]). One thread-local swap on entry and one on exit.
-pub(crate) struct EntryGuard(sys::JSContextRef);
+pub(crate) struct EntryGuard {
+    outer: sys::JSContextRef,
+    tls: &'static CallbackTls,
+}
 
 impl EntryGuard {
     #[inline]
     pub(crate) fn enter(ctx: sys::JSContextRef) -> Self {
-        let tls = callback_tls();
+        Self::enter_with(ctx, callback_tls())
+    }
+
+    #[inline]
+    pub(crate) fn enter_with(ctx: sys::JSContextRef, tls: &'static CallbackTls) -> Self {
         if tls.entered_last.get() != ctx as usize {
             note_entered(ctx, tls);
         }
@@ -842,7 +865,7 @@ impl EntryGuard {
         if tls.recording.get() {
             log_entry(ctx);
         }
-        Self(outer)
+        Self { outer, tls }
     }
 }
 
@@ -1021,12 +1044,12 @@ pub(crate) fn entered_since_reset(ctx: sys::JSContextRef) -> bool {
 impl Drop for EntryGuard {
     #[inline]
     fn drop(&mut self) {
-        let tls = callback_tls();
-        tls.entry.set(self.0);
+        let tls = self.tls;
+        tls.entry.set(self.outer);
         if tls.recording.get() {
-            log_entry(self.0);
+            log_entry(self.outer);
         }
-        if self.0.is_null() && tls.creation_turn_observed.replace(false) {
+        if self.outer.is_null() && tls.creation_turn_observed.replace(false) {
             tls.creation_turn.set(tls.creation_turn.get().wrapping_add(1));
         }
     }
@@ -1408,6 +1431,9 @@ impl Engine {
             hooks: RefCell::new(None),
             next_realm_id: Cell::new(1),
             terminate: terminate.clone(),
+            watchdog_armed: Cell::new(false),
+            interrupt_check_active: Cell::new(false),
+            terminate_handle_issued: Cell::new(false),
             finalized: Arc::new(class::FinalizeQueue::default()),
             orphaned: RefCell::new(Vec::new()),
             dead_tracked: Cell::new(match sys::spi::get().tracked() {
@@ -1424,6 +1450,9 @@ impl Engine {
             lingering: RefCell::new(Vec::new()),
             deferred_waker: RefCell::new(None),
             cross_origin_proxy_delegate: RefCell::new(None),
+            has_popup_proxies: Cell::new(false),
+            has_cross_origin_windows: Cell::new(false),
+            has_cross_origin_delegate: Cell::new(false),
             collections: crate::interned::Collections::new(),
             coop_on: Cell::new(false),
             coop_flag: Cell::new(std::ptr::null_mut()),
@@ -1440,10 +1469,8 @@ impl Engine {
             proof_stack_words: Cell::new(0),
             refusal_detail: RefCell::new(None),
         });
-        if caps.termination {
-            // Poll the termination flag every 50 ms of continuous JS execution.
-            arm_watchdog(group, &terminate);
-        }
+        // Watchdog is armed lazily in `terminate_handle` / `set_interrupt_check`
+        // so engines that never request termination avoid a per-entry CPU-time syscall.
         if set_current {
             CURRENT.with(|c| *c.borrow_mut() = Rc::downgrade(&inner));
             callback_tls().terminating.set(false);
@@ -1507,7 +1534,10 @@ impl Engine {
     /// owner of the thread notice external events (a client disconnecting)
     /// without a second thread. It must be cheap and must not call JSC.
     pub fn set_interrupt_check(&self, check: Option<Rc<dyn Fn() -> bool>>) {
+        let has_check = check.is_some();
         INTERRUPT_CHECK.with(|c| *c.borrow_mut() = check);
+        self.inner.interrupt_check_active.set(has_check);
+        self.inner.sync_watchdog();
     }
 
     /// Thread-safe handle to request termination of running JavaScript.
@@ -1515,6 +1545,8 @@ impl Engine {
         if !self.inner.caps.termination {
             return Err(JsError::Unsupported(&"JSContextGroupSetExecutionTimeLimit"));
         }
+        self.inner.terminate_handle_issued.set(true);
+        self.inner.sync_watchdog();
         Ok(TerminateHandle(self.inner.terminate.clone()))
     }
 
@@ -1815,17 +1847,36 @@ impl Engine {
         let info = &*boxed as *const CrossOriginProxyDelegate as *mut std::ffi::c_void;
         unsafe { set(self.inner.group, Some(cross_origin_proxy_delegate_trampoline), info) };
         *self.inner.cross_origin_proxy_delegate.borrow_mut() = Some(boxed);
+        self.inner.has_cross_origin_delegate.set(true);
         true
     }
 }
 
 impl EngineInner {
+    #[inline]
+    pub(crate) fn has_popup_proxies(&self) -> bool {
+        self.has_popup_proxies.get()
+    }
+
+    #[inline]
+    pub(crate) fn has_cross_origin_delegate_installed(&self) -> bool {
+        self.has_cross_origin_delegate.get()
+    }
+
+    #[inline]
+    pub(crate) fn has_cross_origin_window_proxies(&self) -> bool {
+        self.has_popup_proxies.get() || self.has_cross_origin_windows.get() || self.has_cross_origin_delegate.get()
+    }
+
     pub(crate) fn has_cross_origin_delegate(
         &self,
         scope: &Scope<'_>,
         proxy: Object<'_>,
         target_realm: &Realm,
     ) -> bool {
+        if !self.has_cross_origin_delegate.get() {
+            return false;
+        }
         let borrow = self.cross_origin_proxy_delegate.borrow();
         let Some(cb) = borrow.as_ref() else { return false };
         cb(scope, proxy, target_realm).is_some()
@@ -2143,6 +2194,8 @@ impl Engine {
         }
         *inner.hooks.borrow_mut() = None;
         INTERRUPT_CHECK.with(|c| *c.borrow_mut() = None);
+        inner.interrupt_check_active.set(false);
+        inner.sync_watchdog();
         if self.untouched() {
             if Rc::strong_count(inner) != 1 {
                 return Err("a handle still refers to the engine");
@@ -2625,6 +2678,24 @@ impl TerminateHandle {
     }
 }
 
+impl EngineInner {
+    fn sync_watchdog(&self) {
+        if !self.caps.termination || self.is_shut_down() {
+            return;
+        }
+        let want = self.interrupt_check_active.get() || self.terminate_handle_issued.get();
+        if want == self.watchdog_armed.get() {
+            return;
+        }
+        if want {
+            arm_watchdog(self.group, &self.terminate);
+        } else if let Some(clear) = sys::spi::get().clear_execution_time_limit {
+            unsafe { clear(self.group) };
+        }
+        self.watchdog_armed.set(want);
+    }
+}
+
 fn arm_watchdog(group: sys::JSContextGroupRef, state: &Arc<TerminateState>) {
     if let Some(set) = sys::spi::get().set_execution_time_limit {
         // SAFETY: the Arc pointer stays valid: EngineInner owns a clone and
@@ -2644,7 +2715,7 @@ pub(crate) struct WatchdogPause<'a>(Option<&'a EngineInner>);
 impl<'a> WatchdogPause<'a> {
     pub(crate) fn new(engine: &'a EngineInner) -> Self {
         let spi = sys::spi::get();
-        if !engine.caps.termination || callback_tls().depth.get() > 0 || spi.set_execution_time_limit.is_none() {
+        if !engine.watchdog_armed.get() || callback_tls().depth.get() > 0 || spi.set_execution_time_limit.is_none() {
             return WatchdogPause(None);
         }
         let Some(clear) = spi.clear_execution_time_limit else { return WatchdogPause(None) };
@@ -2657,7 +2728,9 @@ impl<'a> WatchdogPause<'a> {
 impl Drop for WatchdogPause<'_> {
     fn drop(&mut self) {
         if let Some(engine) = self.0 {
-            arm_watchdog(engine.group, &engine.terminate);
+            if engine.watchdog_armed.get() {
+                arm_watchdog(engine.group, &engine.terminate);
+            }
         }
     }
 }

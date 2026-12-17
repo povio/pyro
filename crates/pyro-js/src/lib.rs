@@ -90,6 +90,11 @@ mod bench_tests {
                 let n = a.get(0).to_number()?;
                 Ok(s.number(f64::from(*d) + n))
             });
+            def.lenient_accessor(
+                "onclick",
+                |s, d| Ok(s.number(f64::from(*d))),
+                |_s, _d, _v| Ok(()),
+            );
             def.named(false, |s, d, name| {
                 if name == "tag" {
                     Ok(Some(s.number(f64::from(*d))))
@@ -171,9 +176,33 @@ mod bench_tests {
         }
         let call_rooted_ms = t5.elapsed().as_secs_f64() * 1000.0;
 
+        let t6 = Instant::now();
+        s.eval("let s = 0; for (let i = 0; i < 50000; i++) { s += node.onclick; node.onclick = i; } s;", None, 1)
+            .unwrap();
+        let lenient_ms = t6.elapsed().as_secs_f64() * 1000.0;
+
+        let t7 = Instant::now();
+        let mut acc = 0.0f64;
+        for i in 0..200000u32 {
+            let v = s.number(f64::from(i) + 0.5);
+            if v.is_number() {
+                acc += v.to_number().unwrap();
+            }
+        }
+        std::hint::black_box(acc);
+        let float_num_ms = t7.elapsed().as_secs_f64() * 1000.0;
+
+        let t8 = Instant::now();
+        for i in 0..50000u32 {
+            let _ = s.wrap::<BenchNode>(i, None).unwrap();
+            let _ = s.wrap::<OtherNode>(i, None).unwrap();
+        }
+        let alt_wrap_ms = t8.elapsed().as_secs_f64() * 1000.0;
+
         println!(
             "BENCH realm_50={realm_ms:.2}ms method_100k={method_ms:.2}ms prop_get_set_100k={prop_ms:.2}ms \
-             brand_miss_10k={brand_miss_ms:.2}ms named_hook_50k={named_ms:.2}ms call_rooted_50k={call_rooted_ms:.2}ms"
+             brand_miss_10k={brand_miss_ms:.2}ms named_hook_50k={named_ms:.2}ms call_rooted_50k={call_rooted_ms:.2}ms \
+             lenient_50k={lenient_ms:.2}ms float_num_200k={float_num_ms:.2}ms alt_wrap_100k={alt_wrap_ms:.2}ms"
         );
     }
 }
