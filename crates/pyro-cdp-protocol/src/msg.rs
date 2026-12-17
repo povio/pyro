@@ -248,10 +248,25 @@ fn find_json_special(b: &[u8], mut i: usize) -> usize {
     i
 }
 
+#[inline]
+fn parse_hex4(hex: &[u8]) -> Option<u16> {
+    let mut v = 0u16;
+    for &c in hex {
+        let d = match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            b'A'..=b'F' => c - b'A' + 10,
+            _ => return None,
+        };
+        v = (v << 4) | u16::from(d);
+    }
+    Some(v)
+}
+
 /// Scans a JSON string literal starting at the opening `"` (`b[start] == b'"'`),
-/// validating RFC 8259 syntax (no unescaped control chars `< 0x20`, valid escapes).
-/// Returns the byte index immediately after the closing `"`, or `None` on invalid
-/// syntax or `\uD800`..`\uDFFF` surrogate escapes (so callers can fall back to `serde_json`).
+/// validating RFC 8259 syntax (no unescaped control chars `< 0x20`, valid escapes
+/// including UTF-16 surrogate pairs). Returns the byte index immediately after
+/// the closing `"`, or `None` on invalid syntax.
 pub fn skip_json_string(b: &[u8], start: usize) -> Option<usize> {
     if b.get(start) != Some(&b'"') {
         return None;
@@ -278,15 +293,22 @@ pub fn skip_json_string(b: &[u8], start: usize) -> Option<usize> {
                 match esc {
                     b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => i += 1,
                     b'u' => {
-                        let hex = b.get(i + 1..i + 5)?;
-                        if !hex.iter().all(|c| c.is_ascii_hexdigit()) {
-                            return None;
-                        }
-                        // Surrogates (D800..DFFF) need pair validation; let serde_json handle them.
-                        if (hex[0] | 0x20) == b'd' && matches!(hex[1] | 0x20, b'8' | b'9' | b'a'..=b'f') {
-                            return None;
-                        }
+                        let code = parse_hex4(b.get(i + 1..i + 5)?)?;
                         i += 5;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            // High surrogate must be followed by `\u` + low surrogate.
+                            if b.get(i) != Some(&b'\\') || b.get(i + 1) != Some(&b'u') {
+                                return None;
+                            }
+                            let low = parse_hex4(b.get(i + 2..i + 6)?)?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return None;
+                            }
+                            i += 6;
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            // Unpaired low surrogate is invalid JSON.
+                            return None;
+                        }
                     }
                     _ => return None,
                 }
@@ -540,18 +562,49 @@ pub fn is_plain_json_str(s: &str) -> bool {
     chunks.remainder().iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\')
 }
 
+/// Appends the JSON-escaped contents of `s` (without surrounding quotes) to `buf`,
+/// copying plain spans in bulk using NEON/SWAR scanning.
+pub fn write_json_str_contents(buf: &mut Vec<u8>, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let b = s.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < b.len() {
+        i = find_json_special(b, i);
+        if i >= b.len() {
+            break;
+        }
+        if i > start {
+            buf.extend_from_slice(&b[start..i]);
+        }
+        match b[i] {
+            b'"' => buf.extend_from_slice(br#"\""#),
+            b'\\' => buf.extend_from_slice(br#"\\"#),
+            b'\x08' => buf.extend_from_slice(br#"\b"#),
+            b'\x0c' => buf.extend_from_slice(br#"\f"#),
+            b'\n' => buf.extend_from_slice(br#"\n"#),
+            b'\r' => buf.extend_from_slice(br#"\r"#),
+            b'\t' => buf.extend_from_slice(br#"\t"#),
+            other => {
+                buf.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX[(other >> 4) as usize], HEX[(other & 0xF) as usize]]);
+            }
+        }
+        i += 1;
+        start = i;
+    }
+    if start < b.len() {
+        buf.extend_from_slice(&b[start..]);
+    }
+}
+
 /// Appends `s` as a JSON string literal: verbatim when nothing needs
-/// escaping, through `serde_json` otherwise.
+/// escaping, or bulk-escaped via [`write_json_str_contents`] otherwise.
 #[inline]
 pub fn write_json_str(buf: &mut Vec<u8>, s: &str) {
-    if is_plain_json_str(s) {
-        buf.reserve(s.len() + 2);
-        buf.push(b'"');
-        buf.extend_from_slice(s.as_bytes());
-        buf.push(b'"');
-    } else {
-        serde_json::to_writer(&mut *buf, s).expect("a str serializes");
-    }
+    buf.reserve(s.len() + 2);
+    buf.push(b'"');
+    write_json_str_contents(buf, s);
+    buf.push(b'"');
 }
 
 /// Appends `,"sessionId":".."` when there is a session.
@@ -903,9 +956,20 @@ mod tests {
         let err = parse_command(r#"{"id":9,"method":"X.y"} trailing"#).unwrap_err();
         assert_eq!(err.error.code, code::PARSE_ERROR);
 
-        // Surrogate pair in params falls back to serde_json and still succeeds
-        let cmd = parse_command(r#"{"id":5,"method":"X.y","params":{"s":"\uD83D\uDE00"}}"#).unwrap();
+        // Surrogate pair in params succeeds directly in fast_parse_command
+        let cmd = fast_parse_command(r#"{"id":5,"method":"X.y","params":{"s":"\uD83D\uDE00"}}"#).unwrap();
         assert_eq!(cmd.id, 5);
+        // Unpaired high or low surrogate falls back to serde_json (returns None from fast path)
+        assert!(fast_parse_command(r#"{"id":5,"method":"X.y","params":{"s":"\uD83D"}}"#).is_none());
+        assert!(fast_parse_command(r#"{"id":5,"method":"X.y","params":{"s":"\uDE00"}}"#).is_none());
+
+        // write_json_str_contents matches serde_json string escaping
+        let tricky = "plain ".repeat(10) + "\"quoted\"\\\n\t\r\x08\x0c\x01\x1f tail";
+        let mut buf = Vec::new();
+        buf.push(b'"');
+        write_json_str_contents(&mut buf, &tricky);
+        buf.push(b'"');
+        assert_eq!(String::from_utf8(buf).unwrap(), serde_json::to_string(&tricky).unwrap());
     }
 
     #[test]
@@ -1002,10 +1066,11 @@ mod tests {
                 }
             }
         }
-        // Escapes: BMP \uD7FF is plain, surrogates defer to serde_json.
+        // Escapes: BMP \uD7FF and valid surrogate pairs succeed; unpaired surrogates defer to serde_json.
         assert_eq!(skip_json_string(br#""a\uD7FFb""#, 0), Some(10));
         assert_eq!(skip_json_string(br#""a\ud7ffb""#, 0), Some(10));
-        assert_eq!(skip_json_string(br#""\uD83D\uDE00""#, 0), None);
+        assert_eq!(skip_json_string(br#""\uD83D\uDE00""#, 0), Some(14));
+        assert_eq!(skip_json_string(br#""\uD83D""#, 0), None);
         assert_eq!(skip_json_string(br#""\udc00""#, 0), None);
         assert_eq!(skip_json_string(br#""\u00e9\n\t\/\b\f\r\"\\ok""#, 0), Some(26));
         assert_eq!(skip_json_string(br#""\x""#, 0), None);

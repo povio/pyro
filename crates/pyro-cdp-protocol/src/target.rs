@@ -595,6 +595,11 @@ pub struct Browser<H: Host> {
     targets: Vec<TargetEntry>,
     workers: Vec<WorkerEntry>,
     sessions: FastMap<String, SessionEntry>,
+    /// Secondary index: target_id -> session_ids attached to that target, for
+    /// O(1) target teardown and attachment queries instead of O(T * S) scans.
+    sessions_by_target: FastMap<String, Vec<String>>,
+    /// Number of live worker sessions (when 0, `detach_worker_sessions` is O(1)).
+    worker_session_count: usize,
     browser_sessions: FastSet<String>,
     /// The last handled message polled the prepared-page pool.
     pool_poll: bool,
@@ -678,6 +683,8 @@ impl<H: Host> Browser<H> {
             targets: Vec::new(),
             workers: Vec::new(),
             sessions: FastMap::default(),
+            sessions_by_target: FastMap::default(),
+            worker_session_count: 0,
             browser_sessions: FastSet::default(),
             pool_poll: false,
             next_id: 1,
@@ -884,8 +891,11 @@ impl<H: Host> Browser<H> {
         if !self.prepared_profile_active(self.targets[pos].prepared_profile.expect("checked")) {
             return Err(CdpError::invalid_params("Prepared profile was retired"));
         }
-        let sessions: Vec<String> =
-            self.sessions.iter().filter(|(_, s)| s.target_id == target_id).map(|(id, _)| id.clone()).collect();
+        let sessions: Vec<String> = self
+            .sessions_by_target
+            .get(target_id)
+            .cloned()
+            .unwrap_or_default();
         for session in sessions {
             self.detach_session(&session, &mut Discard);
         }
@@ -1228,15 +1238,24 @@ impl<H: Host> Browser<H> {
                 } else {
                     None
                 };
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct AcquireReply<'a> {
+                    target_id: &'a str,
+                    browser_context_id: &'a str,
+                    session_id: Option<&'a str>,
+                    url: &'a str,
+                    ready: bool,
+                }
                 out.send(msg::result_frame(
                     id,
-                    &serde_json::json!({
-                        "targetId": target_id,
-                        "browserContextId": entry.context_id,
-                        "sessionId": session_id,
-                        "url": url,
-                        "ready": ready,
-                    }),
+                    &AcquireReply {
+                        target_id: &target_id,
+                        browser_context_id: &entry.context_id,
+                        session_id: session_id.as_deref(),
+                        url: &url,
+                        ready,
+                    },
                     cmd.session_id(),
                 ));
                 // The replacement boots once the thread is quiet (`needs_refill`).
@@ -1244,10 +1263,16 @@ impl<H: Host> Browser<H> {
             }
             "capabilities" => {
                 // `sharedProfiles`: profiles have names every client of this server can adopt.
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct CapabilitiesReply {
+                    fork: bool,
+                    shared_profiles: bool,
+                }
                 let fork = self.fork.is_some();
                 out.send(msg::result_frame(
                     id,
-                    &serde_json::json!({ "fork": fork, "sharedProfiles": fork }),
+                    &CapabilitiesReply { fork, shared_profiles: fork },
                     cmd.session_id(),
                 ));
             }
@@ -1506,9 +1531,39 @@ impl<H: Host> Browser<H> {
         }
     }
 
+    fn insert_session(&mut self, session_id: String, entry: SessionEntry) {
+        if entry.worker.is_some() {
+            self.worker_session_count += 1;
+        }
+        self.sessions_by_target.entry(entry.target_id.clone()).or_default().push(session_id.clone());
+        self.sessions.insert(session_id, entry);
+    }
+
+    fn remove_session_entry(&mut self, session_id: &str) -> Option<SessionEntry> {
+        let entry = self.sessions.remove(session_id)?;
+        if entry.worker.is_some() {
+            self.worker_session_count -= 1;
+        }
+        if let Some(list) = self.sessions_by_target.get_mut(&entry.target_id) {
+            if let Some(pos) = list.iter().position(|id| id == session_id) {
+                list.swap_remove(pos);
+            }
+            if list.is_empty() {
+                self.sessions_by_target.remove(&entry.target_id);
+            }
+        }
+        Some(entry)
+    }
+
+    fn target_has_session(&self, target_id: &str, tab: bool) -> bool {
+        self.sessions_by_target.get(target_id).is_some_and(|ids| {
+            ids.iter().any(|id| self.sessions.get(id).is_some_and(|s| s.tab == tab))
+        })
+    }
+
     /// The tab target of `target` (`id` is its `tab_id`).
     fn tab_info<'a>(&self, target: &'a TargetEntry, id: &'a str, url: &'a str, title: &'a str) -> TargetInfo<'a> {
-        let attached = self.sessions.values().any(|s| s.tab && s.target_id == target.id);
+        let attached = self.target_has_session(&target.id, true);
         TargetInfo {
             kind: "tab",
             target_id: id,
@@ -1534,10 +1589,13 @@ impl<H: Host> Browser<H> {
             "Target.setAutoAttach" => {
                 let params: AutoAttachParams = cmd.params()?;
                 out.send(msg::empty_result_frame(cmd.id, Some(session_id)));
-                let attached = self
-                    .sessions
-                    .values()
-                    .any(|s| !s.tab && s.target_id == target_id && s.parent.as_deref() == Some(session_id));
+                let attached = self.sessions_by_target.get(target_id).is_some_and(|ids| {
+                    ids.iter().any(|id| {
+                        self.sessions
+                            .get(id)
+                            .is_some_and(|s| !s.tab && s.parent.as_deref() == Some(session_id))
+                    })
+                });
                 if params.auto_attach && includes(params.filter.as_deref(), "page", true) && !attached {
                     // A popup waits for `Runtime.runIfWaitingForDebugger` on its page session.
                     let paused = self.target(target_id)?.pending_url.is_some();
@@ -1577,7 +1635,7 @@ impl<H: Host> Browser<H> {
         }
         let page = self.target(target_id)?.page;
         let session_id = self.mint("");
-        self.sessions.insert(
+        self.insert_session(
             session_id.clone(),
             SessionEntry {
                 target_id: target_id.to_owned(),
@@ -1637,10 +1695,13 @@ impl<H: Host> Browser<H> {
                     self.targets
                         .iter()
                         .filter(|t| {
-                            !self
-                                .sessions
-                                .values()
-                                .any(|s| s.target_id == t.id && s.parent.is_none() && s.tab == tab_attach)
+                            !self.sessions_by_target.get(&t.id).is_some_and(|ids| {
+                                ids.iter().any(|id| {
+                                    self.sessions
+                                        .get(id)
+                                        .is_some_and(|s| s.parent.is_none() && s.tab == tab_attach)
+                                })
+                            })
                         })
                         .map(|t| t.id.clone())
                         .collect()
@@ -1722,7 +1783,7 @@ impl<H: Host> Browser<H> {
                         let target = self.target(&target_id)?;
                         let url = self.host.page_url(target.page);
                         let title = self.host.page_title(target.page);
-                        let attached = self.sessions.values().any(|s| !s.tab && s.target_id == target.id);
+                        let attached = self.target_has_session(&target.id, false);
                         let info = self.info(target, &url, &title, attached);
                         out.send(msg::result_frame(id, &TargetInfoReply { target_info: info }, cmd.session_id()));
                     }
@@ -1747,7 +1808,7 @@ impl<H: Host> Browser<H> {
                         .map(|t| {
                             let url = self.host.page_url(t.page);
                             let title = self.host.page_title(t.page);
-                            let attached = self.sessions.values().any(|s| !s.tab && s.target_id == t.id);
+                            let attached = self.target_has_session(&t.id, false);
                             (url, title, attached)
                         })
                         .collect()
@@ -2028,7 +2089,7 @@ impl<H: Host> Browser<H> {
         }
         let page = self.target(target_id)?.page;
         let session_id = self.mint("");
-        self.sessions.insert(
+        self.insert_session(
             session_id.clone(),
             SessionEntry {
                 target_id: target_id.to_owned(),
@@ -2043,14 +2104,7 @@ impl<H: Host> Browser<H> {
         let url = self.host.page_url(page);
         let title = self.host.page_title(page);
         let target = self.target(target_id)?;
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Attached<'a> {
-            session_id: &'a str,
-            target_info: TargetInfo<'a>,
-            waiting_for_debugger: bool,
-        }
-        let event = Attached {
+        let event = AttachedEvent {
             session_id: &session_id,
             target_info: self.info(target, &url, &title, true),
             waiting_for_debugger,
@@ -2089,10 +2143,10 @@ impl<H: Host> Browser<H> {
             for child in children {
                 self.detach_session(&child, out);
             }
-        } else {
+        } else if self.worker_session_count > 0 {
             self.detach_worker_sessions(session_id, out);
         }
-        let Some(session) = self.sessions.remove(session_id) else { return };
+        let Some(session) = self.remove_session_entry(session_id) else { return };
         if let Some(worker) = session.worker {
             self.host.worker_session_detached(worker, session_id);
         }
@@ -2105,8 +2159,10 @@ impl<H: Host> Browser<H> {
             ));
             return;
         }
-        if let Some(target) = self.targets.iter().find(|t| t.id == session.target_id) {
-            self.host.session_detached(target.page, session_id);
+        if let Some(page) = session.page {
+            if self.targets.iter().any(|t| t.id == session.target_id) {
+                self.host.session_detached(page, session_id);
+            }
         }
         out.send(msg::event_frame(
             "Target.detachedFromTarget",
@@ -2116,37 +2172,49 @@ impl<H: Host> Browser<H> {
     }
 
     fn close_target(&mut self, target_id: &str, out: &mut dyn Sink) {
+        let target_pos = self.targets.iter().position(|t| t.id == target_id);
+        let target_page = target_pos.map(|pos| self.targets[pos].page);
         // Page sessions before tab sessions (a page session's events go to its tab's session).
-        let mut sessions: Vec<(bool, String)> =
-            self.sessions.iter().filter(|(_, s)| s.target_id == target_id).map(|(k, s)| (s.tab, k.clone())).collect();
-        sessions.sort();
-        for (tab, session_id) in &sessions {
-            if !*tab {
-                self.detach_worker_sessions(session_id, out);
-            }
-            if *tab {
-                if self.sessions.remove(session_id).is_some() {
-                    let tid = tab_id(target_id);
+        if let Some(sids) = self.sessions_by_target.remove(target_id) {
+            let mut sessions: Vec<(bool, String)> = sids
+                .into_iter()
+                .filter_map(|k| self.sessions.get(&k).map(|s| (s.tab, k)))
+                .collect();
+            sessions.sort();
+            for (tab, session_id) in &sessions {
+                if !*tab && self.worker_session_count > 0 {
+                    self.detach_worker_sessions(session_id, out);
+                }
+                if *tab {
+                    if let Some(session) = self.sessions.remove(session_id) {
+                        if session.worker.is_some() {
+                            self.worker_session_count -= 1;
+                        }
+                        let tid = tab_id(target_id);
+                        out.send(msg::event_frame(
+                            "Target.detachedFromTarget",
+                            &DetachedEvent { session_id, target_id: Some(&tid) },
+                            None,
+                        ));
+                    }
+                    continue;
+                }
+                if let Some(session) = self.sessions.remove(session_id) {
+                    if session.worker.is_some() {
+                        self.worker_session_count -= 1;
+                    }
+                    if let Some(page) = target_page {
+                        self.host.session_detached(page, session_id);
+                    }
                     out.send(msg::event_frame(
                         "Target.detachedFromTarget",
-                        &DetachedEvent { session_id, target_id: Some(&tid) },
-                        None,
+                        &DetachedEvent { session_id, target_id: Some(target_id) },
+                        session.parent.as_deref(),
                     ));
                 }
-                continue;
-            }
-            if let Some(session) = self.sessions.remove(session_id) {
-                if let Some(target) = self.targets.iter().find(|t| t.id == session.target_id) {
-                    self.host.session_detached(target.page, session_id);
-                }
-                out.send(msg::event_frame(
-                    "Target.detachedFromTarget",
-                    &DetachedEvent { session_id, target_id: Some(target_id) },
-                    session.parent.as_deref(),
-                ));
             }
         }
-        if let Some(pos) = self.targets.iter().position(|t| t.id == target_id) {
+        if let Some(pos) = target_pos {
             let target = self.targets.remove(pos);
             if target.prepared_profile.is_some() {
                 self.refill_blocked = false;
@@ -2272,8 +2340,8 @@ impl<H: Host> Browser<H> {
                 self.workers.push(WorkerEntry { key: worker, page, target_id, url, service, context_id });
                 let index = self.workers.len() - 1;
                 if self.discover {
-                    let params = serde_json::json!({ "targetInfo": self.worker_info(index, false) });
-                    out.send(msg::event_frame("Target.targetCreated", &params, None));
+                    let info = self.worker_target_info(index, false);
+                    out.send(msg::event_frame("Target.targetCreated", &TargetInfoReply { target_info: info }, None));
                 }
                 if service {
                     if self.auto_attach {
@@ -2285,11 +2353,15 @@ impl<H: Host> Browser<H> {
                     return;
                 };
                 let parents: Vec<String> = self
-                    .sessions
-                    .iter()
-                    .filter(|(_, s)| s.target_id == target_id && s.auto_attach_workers)
-                    .map(|(id, _)| id.clone())
-                    .collect();
+                    .sessions_by_target
+                    .get(&target_id)
+                    .map(|ids| {
+                        ids.iter()
+                            .filter(|id| self.sessions.get(*id).is_some_and(|s| s.auto_attach_workers))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 for parent in parents {
                     self.attach_worker(index, Some(&parent), out);
                 }
@@ -2297,26 +2369,38 @@ impl<H: Host> Browser<H> {
             WorkerChange::Stopped { worker } => {
                 let Some(pos) = self.workers.iter().position(|w| w.key == worker) else { return };
                 let entry = self.workers.remove(pos);
-                let sessions: Vec<String> =
-                    self.sessions.iter().filter(|(_, s)| s.worker == Some(worker)).map(|(id, _)| id.clone()).collect();
+                let sessions: Vec<String> = self
+                    .sessions_by_target
+                    .get(&entry.target_id)
+                    .cloned()
+                    .unwrap_or_default();
                 for session in sessions {
                     self.detach_session(&session, out);
                 }
                 if self.discover {
-                    let params = serde_json::json!({ "targetId": entry.target_id });
-                    out.send(msg::event_frame("Target.targetDestroyed", &params, None));
+                    out.send(msg::event_frame(
+                        "Target.targetDestroyed",
+                        &TargetIdReply { target_id: &entry.target_id },
+                        None,
+                    ));
                 }
             }
         }
     }
 
-    fn worker_info(&self, index: usize, attached: bool) -> serde_json::Value {
+    fn worker_target_info(&self, index: usize, attached: bool) -> TargetInfo<'_> {
         let worker = &self.workers[index];
-        serde_json::json!({
-            "targetId": worker.target_id, "type": if worker.service { "service_worker" } else { "worker" },
-            "title": "", "url": worker.url,
-            "attached": attached, "canAccessOpener": false, "browserContextId": worker.context_id,
-        })
+        TargetInfo {
+            target_id: &worker.target_id,
+            kind: if worker.service { "service_worker" } else { "worker" },
+            title: "",
+            url: &worker.url,
+            attached,
+            can_access_opener: false,
+            opener_id: None,
+            opener_frame_id: None,
+            browser_context_id: worker.context_id.as_deref(),
+        }
     }
 
     /// Attaches `parent`, a session of the worker's page (`None`: the browser
@@ -2330,7 +2414,7 @@ impl<H: Host> Browser<H> {
             return;
         }
         let session_id = self.mint("");
-        self.sessions.insert(
+        self.insert_session(
             session_id.clone(),
             SessionEntry {
                 target_id: self.workers[index].target_id.clone(),
@@ -2344,13 +2428,18 @@ impl<H: Host> Browser<H> {
         );
         // A worker never waits for the debugger: its console calls and exceptions
         // are replayed by `Runtime.enable` instead.
-        let params = serde_json::json!({
-            "sessionId": session_id, "targetInfo": self.worker_info(index, true), "waitingForDebugger": false,
-        });
-        out.send(msg::event_frame("Target.attachedToTarget", &params, parent));
+        let event = AttachedEvent {
+            session_id: &session_id,
+            target_info: self.worker_target_info(index, true),
+            waiting_for_debugger: false,
+        };
+        out.send(msg::event_frame("Target.attachedToTarget", &event, parent));
     }
 
     fn detach_worker_sessions(&mut self, parent: &str, out: &mut dyn Sink) {
+        if self.worker_session_count == 0 {
+            return;
+        }
         let children: Vec<String> = self
             .sessions
             .iter()
@@ -2380,8 +2469,8 @@ impl<H: Host> Browser<H> {
                     .iter()
                     .position(|w| w.key == worker)
                     .ok_or_else(|| CdpError::server("The worker is gone"))?;
-                let info = self.worker_info(index, true);
-                out.send(msg::result_frame(cmd.id, &serde_json::json!({ "targetInfo": info }), Some(session_id)));
+                let info = self.worker_target_info(index, true);
+                out.send(msg::result_frame(cmd.id, &TargetInfoReply { target_info: info }, Some(session_id)));
             }
             _ => self.host.worker_command(worker, session_id, cmd, out),
         }
@@ -2418,7 +2507,7 @@ impl<H: Host> Browser<H> {
         let target = &self.targets[index];
         let url = self.host.page_url(target.page);
         let title = self.host.page_title(target.page);
-        let attached = self.sessions.values().any(|s| !s.tab && s.target_id == target.id);
+        let attached = self.target_has_session(&target.id, false);
         if self.discover_tabs {
             let tab_id = tab_id(&target.id);
             out.send(msg::event_frame(
