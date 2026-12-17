@@ -247,7 +247,7 @@ pub(crate) fn decode_animated_webp(
             return Err(invalid("WebP frame dimensions mismatch"));
         }
         if let Some(xform) = &srgb_xform {
-            icc::apply_srgb_transform(xform.as_ref(), &mut raw);
+            icc::apply_srgb_transform(xform, &mut raw);
         }
         let charge = match first_charge.take() {
             Some(c) => c,
@@ -271,7 +271,7 @@ pub(crate) fn decode_animated_webp(
     }
 
     let first_blob = frames[0].blob.clone();
-    let animation = Some(Arc::new(AnimatedRaster { frames, num_plays, total_duration_ms }));
+    let animation = Some(Arc::new(AnimatedRaster::new(frames, num_plays, total_duration_ms)));
     Ok(Some(Raster {
         width: canvas_w,
         height: canvas_h,

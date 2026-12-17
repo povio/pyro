@@ -245,13 +245,52 @@ mod macos {
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
     // CoreGraphics bitmap flags (CGImageAlphaInfo + CGBitmapInfo).
+    const K_CG_IMAGE_ALPHA_NONE: u32 = 0;
     const K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
+    const K_CG_IMAGE_ALPHA_NONE_SKIP_LAST: u32 = 5;
+    const K_CG_IMAGE_ALPHA_NONE_SKIP_FIRST: u32 = 6;
     const K_CG_BITMAP_FLOAT_COMPONENTS: u32 = 1 << 8;
     #[cfg(target_endian = "little")]
     const K_CG_BITMAP_BYTE_ORDER_32_HOST: u32 = 2 << 12; // kCGBitmapByteOrder32Little
     #[cfg(target_endian = "big")]
     const K_CG_BITMAP_BYTE_ORDER_32_HOST: u32 = 4 << 12; // kCGBitmapByteOrder32Big
     const K_CG_BLEND_MODE_COPY: i32 = 17;
+
+    /// Process-global cached sRGB `CGColorSpaceRef` (thread-safe, immortal).
+    struct ImmortalCf(CFTypeRef);
+    // SAFETY: CoreGraphics `CGColorSpace` and immutable `CFString` constants are thread-safe.
+    unsafe impl Send for ImmortalCf {}
+    unsafe impl Sync for ImmortalCf {}
+
+    static SRGB_COLOR_SPACE: std::sync::LazyLock<ImmortalCf> = std::sync::LazyLock::new(|| {
+        // SAFETY: `kCGColorSpaceSRGB` is a valid CoreGraphics constant.
+        ImmortalCf(unsafe { CGColorSpaceCreateWithName(kCGColorSpaceSRGB) })
+    });
+
+    static CF_KEY_AVIS: std::sync::LazyLock<ImmortalCf> = std::sync::LazyLock::new(|| {
+        let s = b"{AVIS}";
+        ImmortalCf(unsafe {
+            CFStringCreateWithBytes(ptr::null(), s.as_ptr(), s.len() as isize, K_CF_STRING_ENCODING_UTF8, false)
+        })
+    });
+
+    static CF_KEY_LOOP_COUNT: std::sync::LazyLock<ImmortalCf> = std::sync::LazyLock::new(|| {
+        let s = b"LoopCount";
+        ImmortalCf(unsafe {
+            CFStringCreateWithBytes(ptr::null(), s.as_ptr(), s.len() as isize, K_CF_STRING_ENCODING_UTF8, false)
+        })
+    });
+
+    /// Fixed-point reciprocal LUT for `round(c * 255 / a)` = `(c * INV_ALPHA[a] + 32768) >> 16`.
+    static UNPREMUL_INV_ALPHA_F32: [f32; 256] = {
+        let mut lut = [0.0f32; 256];
+        let mut a = 1usize;
+        while a < 256 {
+            lut[a] = 255.0 / (a as f32);
+            a += 1;
+        }
+        lut
+    };
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -335,6 +374,7 @@ mod macos {
         fn CGImageGetWidth(image: CGImageRef) -> usize;
         fn CGImageGetHeight(image: CGImageRef) -> usize;
         fn CGImageGetBitsPerComponent(image: CGImageRef) -> usize;
+        fn CGImageGetAlphaInfo(image: CGImageRef) -> u32;
         fn CGBitmapContextCreate(
             data: *mut c_void,
             width: usize,
@@ -431,6 +471,10 @@ mod macos {
 
     pub(super) fn geometry(bytes: &[u8]) -> ImageResult<(u32, u32, u8)> {
         let src = create_source(bytes)?;
+        geometry_from_src(&src)
+    }
+
+    fn geometry_from_src(src: &CfGuard) -> ImageResult<(u32, u32, u8)> {
         // SAFETY: `src.as_ptr()` is a valid CGImageSourceRef.
         let props = CfGuard::new(unsafe { CGImageSourceCopyPropertiesAtIndex(src.as_ptr(), 0, ptr::null()) });
 
@@ -476,17 +520,30 @@ mod macos {
         decode_rgba_at(bytes, 0, max_alloc)
     }
 
-    /// Unpremultiplies straight RGBA8 in-place (skipping fully transparent/opaque pixels).
+    #[inline]
+    fn cg_image_is_opaque(img: &CfGuard) -> bool {
+        // SAFETY: `img.as_ptr()` is a valid CGImageRef.
+        let info = unsafe { CGImageGetAlphaInfo(img.as_ptr()) };
+        matches!(
+            info,
+            K_CG_IMAGE_ALPHA_NONE | K_CG_IMAGE_ALPHA_NONE_SKIP_LAST | K_CG_IMAGE_ALPHA_NONE_SKIP_FIRST
+        )
+    }
+
+    /// Unpremultiplies straight RGBA8 in-place using a precomputed `255.0 / a` LUT (no per-pixel float divide).
     #[inline]
     fn unpremultiply_rgba8(rgba: &mut [u8]) {
         for px in rgba.chunks_exact_mut(4) {
             let a = px[3];
+            if a == 255 {
+                continue;
+            }
             if a == 0 {
                 px[0] = 0;
                 px[1] = 0;
                 px[2] = 0;
-            } else if a < 255 {
-                let inv_a = 255.0f32 / f32::from(a);
+            } else {
+                let inv_a = UNPREMUL_INV_ALPHA_F32[usize::from(a)];
                 px[0] = (f32::from(px[0]) * inv_a + 0.5) as u8;
                 px[1] = (f32::from(px[1]) * inv_a + 0.5) as u8;
                 px[2] = (f32::from(px[2]) * inv_a + 0.5) as u8;
@@ -494,8 +551,57 @@ mod macos {
         }
     }
 
-    fn unpremultiply_f32_to_rgba8(float_buf: &[f32], expected_rgba: usize) -> Vec<u8> {
-        let mut rgba = vec![0u8; expected_rgba];
+    fn unpremultiply_f32_to_rgba8(float_buf: &[f32], expected_rgba: usize, opaque: bool) -> Vec<u8> {
+        let mut rgba: Vec<u8> = Vec::with_capacity(expected_rgba);
+        if opaque {
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                use std::arch::aarch64::*;
+                let pixels = expected_rgba / 4;
+                let dst_ptr: *mut u8 = rgba.as_mut_ptr();
+                let src_ptr = float_buf.as_ptr();
+                let vzero = vdupq_n_f32(0.0);
+                let vone = vdupq_n_f32(1.0);
+                let v255 = vdupq_n_f32(255.0);
+                let vhalf = vdupq_n_f32(0.5);
+                let mut i = 0usize;
+                while i + 4 <= pixels {
+                    let base = src_ptr.add(i * 4);
+                    let p0 = vaddq_f32(vmulq_f32(vminq_f32(vmaxq_f32(vld1q_f32(base), vzero), vone), v255), vhalf);
+                    let p1 = vaddq_f32(vmulq_f32(vminq_f32(vmaxq_f32(vld1q_f32(base.add(4)), vzero), vone), v255), vhalf);
+                    let p2 = vaddq_f32(vmulq_f32(vminq_f32(vmaxq_f32(vld1q_f32(base.add(8)), vzero), vone), v255), vhalf);
+                    let p3 = vaddq_f32(vmulq_f32(vminq_f32(vmaxq_f32(vld1q_f32(base.add(12)), vzero), vone), v255), vhalf);
+                    let u01 = vcombine_u16(vmovn_u32(vcvtq_u32_f32(p0)), vmovn_u32(vcvtq_u32_f32(p1)));
+                    let u23 = vcombine_u16(vmovn_u32(vcvtq_u32_f32(p2)), vmovn_u32(vcvtq_u32_f32(p3)));
+                    let bytes = vcombine_u8(vmovn_u16(u01), vmovn_u16(u23));
+                    vst1q_u8(dst_ptr.add(i * 4), bytes);
+                    i += 4;
+                }
+                while i < pixels {
+                    let s = &float_buf[i * 4..i * 4 + 4];
+                    let d = dst_ptr.add(i * 4);
+                    *d = f32_to_u8(s[0]);
+                    *d.add(1) = f32_to_u8(s[1]);
+                    *d.add(2) = f32_to_u8(s[2]);
+                    *d.add(3) = 255;
+                    i += 1;
+                }
+                rgba.set_len(expected_rgba);
+                return rgba;
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                rgba.resize(expected_rgba, 0);
+                for (dst, px) in rgba.chunks_exact_mut(4).zip(float_buf.chunks_exact(4)) {
+                    dst[0] = f32_to_u8(px[0]);
+                    dst[1] = f32_to_u8(px[1]);
+                    dst[2] = f32_to_u8(px[2]);
+                    dst[3] = 255;
+                }
+                return rgba;
+            }
+        }
+        rgba.resize(expected_rgba, 0);
         for (dst, px) in rgba.chunks_exact_mut(4).zip(float_buf.chunks_exact(4)) {
             let a = px[3];
             if !a.is_finite() || a <= 0.0 {
@@ -521,10 +627,11 @@ mod macos {
         w_usize: usize,
         h_usize: usize,
         expected_rgba: usize,
-        color_space: &CfGuard,
+        color_space: CGColorSpaceRef,
         use_8bit: bool,
         float_buf: &mut Vec<f32>,
     ) -> ImageResult<Vec<u8>> {
+        let opaque = cg_image_is_opaque(draw_img);
         let rect = CGRect {
             origin: CGPoint { x: 0.0, y: 0.0 },
             size: CGSize { width: w_usize as f64, height: h_usize as f64 },
@@ -540,7 +647,7 @@ mod macos {
                     h_usize,
                     8,
                     bytes_per_row,
-                    color_space.as_ptr(),
+                    color_space,
                     K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
                 )
             })
@@ -551,7 +658,9 @@ mod macos {
                 CGContextDrawImage(ctx.as_ptr(), rect, draw_img.as_ptr());
             }
             drop(ctx);
-            unpremultiply_rgba8(&mut rgba);
+            if !opaque {
+                unpremultiply_rgba8(&mut rgba);
+            }
             Ok(rgba)
         } else {
             let float_count = w_usize
@@ -573,7 +682,7 @@ mod macos {
                     h_usize,
                     32,
                     bytes_per_row,
-                    color_space.as_ptr(),
+                    color_space,
                     bitmap_info,
                 )
             })
@@ -584,7 +693,7 @@ mod macos {
                 CGContextDrawImage(ctx.as_ptr(), rect, draw_img.as_ptr());
             }
             drop(ctx);
-            Ok(unpremultiply_f32_to_rgba8(float_buf, expected_rgba))
+            Ok(unpremultiply_f32_to_rgba8(float_buf, expected_rgba, opaque))
         }
     }
 
@@ -641,15 +750,16 @@ mod macos {
             return Err(limit());
         }
 
-        // SAFETY: `kCGColorSpaceSRGB` is a valid CoreGraphics constant.
-        let color_space = CfGuard::new(unsafe { CGColorSpaceCreateWithName(kCGColorSpaceSRGB) })
-            .ok_or_else(|| decode_err("CGColorSpaceCreateWithName(sRGB) failed"))?;
+        let color_space = SRGB_COLOR_SPACE.0;
+        if color_space.is_null() {
+            return Err(decode_err("CGColorSpaceCreateWithName(sRGB) failed"));
+        }
 
         // Re-tag the image as sRGB when we want CoreGraphics to pass through its RGB samples
         // without applying a mismatched QuickTime/BT.709 transfer curve.
         let draw_img = if is_quicktime_nclc_srgb || is_rec2020_709 {
             // SAFETY: `img` and `color_space` are valid CGImageRef and CGColorSpaceRef.
-            CfGuard::new(unsafe { CGImageCreateCopyWithColorSpace(img.as_ptr(), color_space.as_ptr()) })
+            CfGuard::new(unsafe { CGImageCreateCopyWithColorSpace(img.as_ptr(), color_space) })
                 .unwrap_or(img)
         } else {
             img
@@ -661,9 +771,9 @@ mod macos {
                 || profile_name.as_deref().is_none_or(|n| n.contains("sRGB")));
 
         let mut float_buf = Vec::new();
-        let mut rgba = draw_cg_image(&draw_img, w_usize, h_usize, expected_rgba, &color_space, use_8bit, &mut float_buf)?;
+        let mut rgba = draw_cg_image(&draw_img, w_usize, h_usize, expected_rgba, color_space, use_8bit, &mut float_buf)?;
         if is_rec2020_709 {
-            if let Ok(profile) = moxcms::ColorProfile::new_bt2020().encode() {
+            if let Some(profile) = crate::icc::cicp_profile(9, 1, 0, true) {
                 crate::icc::to_srgb(&profile, &mut rgba);
             }
         }
@@ -694,14 +804,6 @@ mod macos {
         ok.then_some(out)
     }
 
-    fn cf_str(s: &[u8]) -> Option<CfGuard> {
-        let len = isize::try_from(s.len()).ok()?;
-        // SAFETY: `s.as_ptr()` is valid UTF-8 for `len` bytes.
-        CfGuard::new(unsafe {
-            CFStringCreateWithBytes(ptr::null(), s.as_ptr(), len, K_CF_STRING_ENCODING_UTF8, false)
-        })
-    }
-
     pub(super) fn is_animated(bytes: &[u8]) -> bool {
         let Ok(src) = create_source(bytes) else { return false };
         // SAFETY: `src.as_ptr()` is a valid CGImageSourceRef.
@@ -723,7 +825,7 @@ mod macos {
                 Ok(None)
             };
         }
-        let (width, height, orientation) = match geometry(bytes) {
+        let (width, height, orientation) = match geometry_from_src(&src) {
             Ok(g) => g,
             Err(_) if !finished => return Ok(None),
             Err(e) => return Err(e.to_string()),
@@ -738,16 +840,16 @@ mod macos {
                 frames: vec![(0, None)],
             }));
         }
-        let k_avis = cf_str(b"{AVIS}");
-        let k_loop_count = cf_str(b"LoopCount");
+        let k_avis = CF_KEY_AVIS.0;
+        let k_loop_count = CF_KEY_LOOP_COUNT.0;
         let mut repetition_count = f64::INFINITY;
-        if let (Some(k_avis_ref), Some(k_loop_ref)) = (&k_avis, &k_loop_count) {
+        if !k_avis.is_null() && !k_loop_count.is_null() {
             // SAFETY: `src.as_ptr()` is a valid CGImageSourceRef.
             if let Some(top) = CfGuard::new(unsafe { CGImageSourceCopyProperties(src.as_ptr(), ptr::null()) }) {
                 // SAFETY: `top` is a valid CFDictionaryRef.
-                let avis_dict = unsafe { CFDictionaryGetValue(top.as_ptr(), k_avis_ref.as_ptr()) };
+                let avis_dict = unsafe { CFDictionaryGetValue(top.as_ptr(), k_avis) };
                 if !avis_dict.is_null() {
-                    if let Some(loops) = dict_i32(avis_dict, k_loop_ref.as_ptr()).filter(|&v| v > 0) {
+                    if let Some(loops) = dict_i32(avis_dict, k_loop_count).filter(|&v| v > 0) {
                         repetition_count = f64::from(loops);
                     }
                 }
@@ -767,10 +869,11 @@ mod macos {
             let mut delay_us = 100_000u64;
             // SAFETY: `src.as_ptr()` is a valid CGImageSourceRef and `i < count`.
             if let Some(props) = CfGuard::new(unsafe { CGImageSourceCopyPropertiesAtIndex(src.as_ptr(), i, ptr::null()) }) {
-                let avis_dict = k_avis
-                    .as_ref()
-                    .map(|k| unsafe { CFDictionaryGetValue(props.as_ptr(), k.as_ptr()) })
-                    .unwrap_or(ptr::null());
+                let avis_dict = if !k_avis.is_null() {
+                    unsafe { CFDictionaryGetValue(props.as_ptr(), k_avis) }
+                } else {
+                    ptr::null()
+                };
                 // SAFETY: `props` is a valid CFDictionaryRef.
                 let gif_dict = unsafe { CFDictionaryGetValue(props.as_ptr(), k_gif) };
                 let dict = if !avis_dict.is_null() { avis_dict } else { gif_dict };
@@ -803,23 +906,25 @@ mod macos {
         if count < 2 {
             return None;
         }
-        let k_avis = cf_str(b"{AVIS}");
-        let k_loop_count = cf_str(b"LoopCount");
+        let k_avis = CF_KEY_AVIS.0;
+        let k_loop_count = CF_KEY_LOOP_COUNT.0;
         let mut num_plays = 0u32;
-        if let (Some(k_avis_ref), Some(k_loop_ref)) = (&k_avis, &k_loop_count) {
+        if !k_avis.is_null() && !k_loop_count.is_null() {
             // SAFETY: `src.as_ptr()` is a valid CGImageSourceRef.
             if let Some(top) = CfGuard::new(unsafe { CGImageSourceCopyProperties(src.as_ptr(), ptr::null()) }) {
                 // SAFETY: `top` is a valid CFDictionaryRef.
-                let avis_dict = unsafe { CFDictionaryGetValue(top.as_ptr(), k_avis_ref.as_ptr()) };
+                let avis_dict = unsafe { CFDictionaryGetValue(top.as_ptr(), k_avis) };
                 if !avis_dict.is_null() {
-                    if let Some(loops) = dict_i32(avis_dict, k_loop_ref.as_ptr()).filter(|&v| v >= 0) {
+                    if let Some(loops) = dict_i32(avis_dict, k_loop_count).filter(|&v| v >= 0) {
                         num_plays = loops as u32;
                     }
                 }
             }
         }
-        // SAFETY: `kCGColorSpaceSRGB` is a valid CoreGraphics constant.
-        let color_space = CfGuard::new(unsafe { CGColorSpaceCreateWithName(kCGColorSpaceSRGB) })?;
+        let color_space = SRGB_COLOR_SPACE.0;
+        if color_space.is_null() {
+            return None;
+        }
         let (mut canvas_w, mut canvas_h) = (0u32, 0u32);
         let mut out_frames = Vec::with_capacity(count);
         let mut float_buf: Vec<f32> = Vec::new();
@@ -866,10 +971,11 @@ mod macos {
                 }
                 // SAFETY: `props` is a valid CFDictionaryRef.
                 let gif_dict = unsafe { CFDictionaryGetValue(props.as_ptr(), k_gif) };
-                let avis_dict = k_avis
-                    .as_ref()
-                    .map(|k| unsafe { CFDictionaryGetValue(props.as_ptr(), k.as_ptr()) })
-                    .unwrap_or(ptr::null());
+                let avis_dict = if !k_avis.is_null() {
+                    unsafe { CFDictionaryGetValue(props.as_ptr(), k_avis) }
+                } else {
+                    ptr::null()
+                };
                 let dict = if !gif_dict.is_null() { gif_dict } else { avis_dict };
                 if !dict.is_null() {
                     if let Some(secs) = dict_f64(dict, k_unclamped).or_else(|| dict_f64(dict, k_delay)) {
@@ -881,7 +987,7 @@ mod macos {
             }
 
             let use_8bit = bpc <= 8 && profile_name.as_deref().is_none_or(|n| n.contains("sRGB"));
-            let rgba = draw_cg_image(&img, w_usize, h_usize, expected_rgba, &color_space, use_8bit, &mut float_buf).ok()?;
+            let rgba = draw_cg_image(&img, w_usize, h_usize, expected_rgba, color_space, use_8bit, &mut float_buf).ok()?;
             out_frames.push((rgba, delay_ms));
         }
         Some((canvas_w, canvas_h, num_plays, out_frames))
@@ -945,11 +1051,11 @@ mod macos {
                     height: h,
                     blob: first_blob,
                     orientation: 1,
-                    animation: Some(Arc::new(AnimatedRaster {
+                    animation: Some(Arc::new(AnimatedRaster::new(
                         frames,
                         num_plays,
                         total_duration_ms,
-                    })),
+                    ))),
                     density: (1.0, 1.0),
                 }));
             }
@@ -1039,6 +1145,38 @@ mod jxl_rs {
         }
     }
 
+    /// Vectorized `f32 -> u8` clamp+scale+round for interleaved `f32` channels (`[0.0, 1.0] -> 0..=255`).
+    #[inline]
+    fn f32_slice_to_u8(src: &[f32], dst: &mut [u8]) {
+        debug_assert_eq!(src.len(), dst.len());
+        let len = src.len();
+        let mut i = 0usize;
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::*;
+            let src_ptr = src.as_ptr();
+            let dst_ptr = dst.as_mut_ptr();
+            let vzero = vdupq_n_f32(0.0);
+            let vone = vdupq_n_f32(1.0);
+            let v255 = vdupq_n_f32(255.0);
+            let vhalf = vdupq_n_f32(0.5);
+            while i + 16 <= len {
+                let p0 = vfmaq_f32(vhalf, vminq_f32(vmaxq_f32(vld1q_f32(src_ptr.add(i)), vzero), vone), v255);
+                let p1 = vfmaq_f32(vhalf, vminq_f32(vmaxq_f32(vld1q_f32(src_ptr.add(i + 4)), vzero), vone), v255);
+                let p2 = vfmaq_f32(vhalf, vminq_f32(vmaxq_f32(vld1q_f32(src_ptr.add(i + 8)), vzero), vone), v255);
+                let p3 = vfmaq_f32(vhalf, vminq_f32(vmaxq_f32(vld1q_f32(src_ptr.add(i + 12)), vzero), vone), v255);
+                let u01 = vcombine_u16(vmovn_u32(vcvtq_u32_f32(p0)), vmovn_u32(vcvtq_u32_f32(p1)));
+                let u23 = vcombine_u16(vmovn_u32(vcvtq_u32_f32(p2)), vmovn_u32(vcvtq_u32_f32(p3)));
+                vst1q_u8(dst_ptr.add(i), vcombine_u8(vmovn_u16(u01), vmovn_u16(u23)));
+                i += 16;
+            }
+        }
+        while i < len {
+            dst[i] = f32_to_u8(src[i]);
+            i += 1;
+        }
+    }
+
     const LUT_SIZE: usize = 4096;
 
     static PQ_TO_NITS_LUT: std::sync::LazyLock<[f32; LUT_SIZE + 1]> = std::sync::LazyLock::new(|| {
@@ -1060,39 +1198,50 @@ mod jxl_rs {
         })
     });
 
-    static LINEAR_TO_SRGB_LUT: std::sync::LazyLock<[f32; LUT_SIZE + 1]> = std::sync::LazyLock::new(|| {
+    /// Precomputed 4096-entry linear-to-sRGB LUT scaled to `[0.0, 255.0]` for direct rounding to `u8`.
+    /// Index 0..=4096 covers `[0.0, 1.0]` with max interpolation error < 0.05 LSB of 8-bit sRGB.
+    static LINEAR_TO_SRGB_U8_LUT: std::sync::LazyLock<[u8; LUT_SIZE + 1]> = std::sync::LazyLock::new(|| {
         std::array::from_fn(|i| {
             let c = (i as f64) / (LUT_SIZE as f64);
-            if c <= 0.003_130_8 {
-                (12.92 * c) as f32
+            let s = if c <= 0.003_130_8 {
+                12.92 * c
             } else {
-                (1.055 * c.powf(1.0 / 2.4) - 0.055) as f32
-            }
+                1.055 * c.powf(1.0 / 2.4) - 0.055
+            };
+            (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
         })
     });
 
-    #[inline]
-    fn pq_to_nits(e: f32) -> f32 {
-        let lut = &*PQ_TO_NITS_LUT;
+    /// Fast 256-entry sub-table for the dark linear region `[0, 0.0031308]` so even shadow values
+    /// below 1/4096 have exact 8-bit sRGB quantization without any per-channel `powf` or lerp.
+    #[inline(always)]
+    fn linear_to_srgb_u8(lut: &[u8; LUT_SIZE + 1], c: f32) -> u8 {
+        if c <= 0.003_130_8 {
+            if !c.is_finite() || c <= 0.0 {
+                0
+            } else {
+                (c * (12.92 * 255.0) + 0.5) as u8
+            }
+        } else if c >= 1.0 {
+            255
+        } else {
+            let idx = (c * (LUT_SIZE as f32) + 0.5) as usize;
+            // SAFETY: `c in (0.0031308, 1.0)` => `idx <= LUT_SIZE`.
+            unsafe { *lut.get_unchecked(idx.min(LUT_SIZE)) }
+        }
+    }
+
+    #[inline(always)]
+    fn pq_to_nits_lut(lut: &[f32; LUT_SIZE + 1], e: f32) -> f32 {
+        // Branch-free clamp + unchecked LUT indexing (idx guaranteed in 0..LUT_SIZE).
         let x = e.clamp(0.0, 1.0) * (LUT_SIZE as f32);
         let idx = (x as usize).min(LUT_SIZE - 1);
         let frac = x - (idx as f32);
-        let a = lut[idx];
-        a + (lut[idx + 1] - a) * frac
-    }
-
-    #[inline]
-    fn linear_to_srgb(c: f32) -> f32 {
-        let c = c.clamp(0.0, 1.0);
-        if c <= 0.003_130_8 {
-            12.92 * c
-        } else {
-            let lut = &*LINEAR_TO_SRGB_LUT;
-            let x = c * (LUT_SIZE as f32);
-            let idx = (x as usize).min(LUT_SIZE - 1);
-            let frac = x - (idx as f32);
-            let a = lut[idx];
-            a + (lut[idx + 1] - a) * frac
+        // SAFETY: `idx < LUT_SIZE` and `lut.len() == LUT_SIZE + 1`, so `idx + 1 <= LUT_SIZE`.
+        unsafe {
+            let a = *lut.get_unchecked(idx);
+            let b = *lut.get_unchecked(idx + 1);
+            a + (b - a) * frac
         }
     }
 
@@ -1105,6 +1254,7 @@ mod jxl_rs {
         expected_rgba: usize,
     ) -> Vec<u8> {
         const SDR_WHITE: f32 = 203.0;
+        const INV_SDR_WHITE: f32 = 1.0 / SDR_WHITE;
         let peak_nits = if tone_map.intensity_target == 255.0
             || tone_map.intensity_target >= 10000.0
             || tone_map.intensity_target <= 0.0
@@ -1113,50 +1263,204 @@ mod jxl_rs {
         } else {
             tone_map.intensity_target
         };
-        let peak_norm = peak_nits / SDR_WHITE;
-        let mut rgba = vec![0u8; expected_rgba];
-        let stride = if is_gray { 2 } else { 4 };
-        for (dst, px) in rgba.chunks_exact_mut(4).zip(buf.chunks_exact(stride)) {
-            let (r, g, b, a) = if is_gray {
-                let l = pq_to_nits(px[0]);
-                (l, l, l, px[1])
-            } else {
-                let r = pq_to_nits(px[0]);
-                let g = pq_to_nits(px[1]);
-                let b = pq_to_nits(px[2]);
-                let (rs, gs, bs) = match tone_map.primaries {
-                    Some(JxlPrimaries::BT2100) => (
-                        1.660_491 * r - 0.587_641_1 * g - 0.072_849_9 * b,
-                        -0.124_550_5 * r + 1.132_899_9 * g - 0.008_349_4 * b,
-                        -0.018_150_8 * r - 0.100_578_9 * g + 1.118_729_7 * b,
-                    ),
-                    Some(JxlPrimaries::P3) => (
-                        1.224_940_1 * r - 0.224_940_1 * g,
-                        -0.042_056_9 * r + 1.042_056_9 * g,
-                        -0.019_637_6 * r - 0.078_636_1 * g + 1.098_273_7 * b,
-                    ),
-                    _ => (r, g, b),
+        let peak_norm = peak_nits * INV_SDR_WHITE;
+        let inv_peak_sq = 1.0 / (peak_norm * peak_norm);
+        let pq_lut: &[f32; LUT_SIZE + 1] = &PQ_TO_NITS_LUT;
+        let srgb_lut: &[u8; LUT_SIZE + 1] = &LINEAR_TO_SRGB_U8_LUT;
+        let mut rgba: Vec<u8> = Vec::with_capacity(expected_rgba);
+        // SAFETY: every byte in `0..expected_rgba` is written below before `set_len`.
+        let dst_ptr: *mut u8 = rgba.as_mut_ptr();
+        let pixel_count = expected_rgba / 4;
+        if is_gray {
+            let n = pixel_count.min(buf.len() / 2);
+            for (idx, px) in buf[..n * 2].chunks_exact(2).enumerate() {
+                let l = pq_to_nits_lut(pq_lut, px[0]);
+                let v = if l > 0.0 {
+                    let l_norm = l * INV_SDR_WHITE;
+                    let l_out = l_norm * (1.0 + l_norm * inv_peak_sq) / (1.0 + l_norm);
+                    linear_to_srgb_u8(srgb_lut, l_out)
+                } else {
+                    0
                 };
-                (rs, gs, bs, px[3])
-            };
-            let y = (0.2126 * r.max(0.0) + 0.7152 * g.max(0.0) + 0.0722 * b.max(0.0)).max(0.0);
-            let (ro, go, bo) = if y > 0.0 {
-                let l_norm = y / SDR_WHITE;
-                let l_out = l_norm * (1.0 + l_norm / (peak_norm * peak_norm)) / (1.0 + l_norm);
-                let scale = l_out / y;
-                (
-                    linear_to_srgb(r * scale),
-                    linear_to_srgb(g * scale),
-                    linear_to_srgb(b * scale),
-                )
-            } else {
-                (0.0, 0.0, 0.0)
-            };
-            dst[0] = f32_to_u8(ro);
-            dst[1] = f32_to_u8(go);
-            dst[2] = f32_to_u8(bo);
-            dst[3] = f32_to_u8(a);
+                unsafe {
+                    let d = dst_ptr.add(idx * 4);
+                    *d = v;
+                    *d.add(1) = v;
+                    *d.add(2) = v;
+                    *d.add(3) = f32_to_u8(px[1]);
+                }
+            }
+            if n < pixel_count {
+                unsafe { std::ptr::write_bytes(dst_ptr.add(n * 4), 0, (pixel_count - n) * 4) };
+            }
+            unsafe { rgba.set_len(expected_rgba) };
+            return rgba;
         }
+        let n = pixel_count.min(buf.len() / 4);
+        let run_rgb = |m: Option<[f32; 9]>| {
+            let mut idx = 0usize;
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                use std::arch::aarch64::*;
+                let src_ptr = buf.as_ptr();
+                let vzero = vdupq_n_f32(0.0);
+                let vone = vdupq_n_f32(1.0);
+                let vlut = vdupq_n_f32(LUT_SIZE as f32);
+                let vmax_idx = vdupq_n_u32((LUT_SIZE - 1) as u32);
+                let vinv_sdr = vdupq_n_f32(INV_SDR_WHITE);
+                let vinv_sdr_peak = vdupq_n_f32(INV_SDR_WHITE * inv_peak_sq);
+                let vlr = vdupq_n_f32(0.2126);
+                let vlg = vdupq_n_f32(0.7152);
+                let vlb = vdupq_n_f32(0.0722);
+                let v255 = vdupq_n_f32(255.0);
+                let vhalf = vdupq_n_f32(0.5);
+                let (m0, m1, m2, m3, m4, m5, m6, m7, m8) = match m {
+                    Some(m) => (
+                        vdupq_n_f32(m[0]), vdupq_n_f32(m[1]), vdupq_n_f32(m[2]),
+                        vdupq_n_f32(m[3]), vdupq_n_f32(m[4]), vdupq_n_f32(m[5]),
+                        vdupq_n_f32(m[6]), vdupq_n_f32(m[7]), vdupq_n_f32(m[8]),
+                    ),
+                    None => (vzero, vzero, vzero, vzero, vzero, vzero, vzero, vzero, vzero),
+                };
+                let has_mat = m.is_some();
+                let pq_ptr = pq_lut.as_ptr();
+
+                #[inline(always)]
+                unsafe fn gather_pq_4(pq_ptr: *const f32, v: float32x4_t, vzero: float32x4_t, vone: float32x4_t, vlut: float32x4_t, vmax_idx: uint32x4_t) -> float32x4_t {
+                    unsafe {
+                        let x = vmulq_f32(vminq_f32(vmaxq_f32(v, vzero), vone), vlut);
+                        let vi = vminq_u32(vcvtq_u32_f32(x), vmax_idx);
+                        let frac = vsubq_f32(x, vcvtq_f32_u32(vi));
+                        let mut idxs = [0u32; 4];
+                        vst1q_u32(idxs.as_mut_ptr(), vi);
+                        let a = [
+                            *pq_ptr.add(idxs[0] as usize),
+                            *pq_ptr.add(idxs[1] as usize),
+                            *pq_ptr.add(idxs[2] as usize),
+                            *pq_ptr.add(idxs[3] as usize),
+                        ];
+                        let b = [
+                            *pq_ptr.add(idxs[0] as usize + 1),
+                            *pq_ptr.add(idxs[1] as usize + 1),
+                            *pq_ptr.add(idxs[2] as usize + 1),
+                            *pq_ptr.add(idxs[3] as usize + 1),
+                        ];
+                        let va = vld1q_f32(a.as_ptr());
+                        let vb = vld1q_f32(b.as_ptr());
+                        vfmaq_f32(va, vsubq_f32(vb, va), frac)
+                    }
+                }
+
+                while idx + 4 <= n {
+                    let px4 = vld4q_f32(src_ptr.add(idx * 4));
+                    let r0 = gather_pq_4(pq_ptr, px4.0, vzero, vone, vlut, vmax_idx);
+                    let g0 = gather_pq_4(pq_ptr, px4.1, vzero, vone, vlut, vmax_idx);
+                    let b0 = gather_pq_4(pq_ptr, px4.2, vzero, vone, vlut, vmax_idx);
+                    let (r, g, b) = if has_mat {
+                        (
+                            vfmaq_f32(vfmaq_f32(vmulq_f32(m0, r0), m1, g0), m2, b0),
+                            vfmaq_f32(vfmaq_f32(vmulq_f32(m3, r0), m4, g0), m5, b0),
+                            vfmaq_f32(vfmaq_f32(vmulq_f32(m6, r0), m7, g0), m8, b0),
+                        )
+                    } else {
+                        (r0, g0, b0)
+                    };
+                    let y = vfmaq_f32(
+                        vfmaq_f32(vmulq_f32(vlr, vmaxq_f32(r, vzero)), vlg, vmaxq_f32(g, vzero)),
+                        vlb,
+                        vmaxq_f32(b, vzero),
+                    );
+                    let l_norm = vmulq_f32(y, vinv_sdr);
+                    let num = vfmaq_f32(vinv_sdr, l_norm, vinv_sdr_peak);
+                    let den = vaddq_f32(vone, l_norm);
+                    let raw_scale = vdivq_f32(num, den);
+                    let pos_mask = vcgtq_f32(y, vzero);
+                    let scale = vbslq_f32(pos_mask, raw_scale, vzero);
+
+                    let rs = vmulq_f32(r, scale);
+                    let gs = vmulq_f32(g, scale);
+                    let bs = vmulq_f32(b, scale);
+
+                    // Compute LUT indices for all 4 pixels in parallel (clamped to [0, 1]).
+                    let rs_cl = vminq_f32(vmaxq_f32(rs, vzero), vone);
+                    let gs_cl = vminq_f32(vmaxq_f32(gs, vzero), vone);
+                    let bs_cl = vminq_f32(vmaxq_f32(bs, vzero), vone);
+                    let r_idx = vcvtq_u32_f32(vfmaq_f32(vhalf, rs_cl, vlut));
+                    let g_idx = vcvtq_u32_f32(vfmaq_f32(vhalf, gs_cl, vlut));
+                    let b_idx = vcvtq_u32_f32(vfmaq_f32(vhalf, bs_cl, vlut));
+                    let a_u32 = vcvtq_u32_f32(vfmaq_f32(vhalf, vminq_f32(vmaxq_f32(px4.3, vzero), vone), v255));
+
+                    let mut ri = [0u32; 4];
+                    let mut gi = [0u32; 4];
+                    let mut bi = [0u32; 4];
+                    let mut ai = [0u32; 4];
+                    vst1q_u32(ri.as_mut_ptr(), r_idx);
+                    vst1q_u32(gi.as_mut_ptr(), g_idx);
+                    vst1q_u32(bi.as_mut_ptr(), b_idx);
+                    vst1q_u32(ai.as_mut_ptr(), a_u32);
+
+                    let d = dst_ptr.add(idx * 4);
+                    for k in 0..4 {
+                        *d.add(k * 4) = *srgb_lut.get_unchecked(ri[k] as usize);
+                        *d.add(k * 4 + 1) = *srgb_lut.get_unchecked(gi[k] as usize);
+                        *d.add(k * 4 + 2) = *srgb_lut.get_unchecked(bi[k] as usize);
+                        *d.add(k * 4 + 3) = ai[k] as u8;
+                    }
+                    idx += 4;
+                }
+            }
+            while idx < n {
+                let px = &buf[idx * 4..idx * 4 + 4];
+                let r0 = pq_to_nits_lut(pq_lut, px[0]);
+                let g0 = pq_to_nits_lut(pq_lut, px[1]);
+                let b0 = pq_to_nits_lut(pq_lut, px[2]);
+                let (r, g, b) = match m {
+                    Some(m) => (
+                        m[0] * r0 + m[1] * g0 + m[2] * b0,
+                        m[3] * r0 + m[4] * g0 + m[5] * b0,
+                        m[6] * r0 + m[7] * g0 + m[8] * b0,
+                    ),
+                    None => (r0, g0, b0),
+                };
+                let y = 0.2126 * r.max(0.0) + 0.7152 * g.max(0.0) + 0.0722 * b.max(0.0);
+                let (ro, go, bo) = if y > 0.0 {
+                    let l_norm = y * INV_SDR_WHITE;
+                    let scale = (INV_SDR_WHITE + l_norm * (INV_SDR_WHITE * inv_peak_sq)) / (1.0 + l_norm);
+                    (
+                        linear_to_srgb_u8(srgb_lut, r * scale),
+                        linear_to_srgb_u8(srgb_lut, g * scale),
+                        linear_to_srgb_u8(srgb_lut, b * scale),
+                    )
+                } else {
+                    (0, 0, 0)
+                };
+                unsafe {
+                    let d = dst_ptr.add(idx * 4);
+                    *d = ro;
+                    *d.add(1) = go;
+                    *d.add(2) = bo;
+                    *d.add(3) = f32_to_u8(px[3]);
+                }
+                idx += 1;
+            }
+        };
+        match tone_map.primaries {
+            Some(JxlPrimaries::BT2100) => run_rgb(Some([
+                1.660_491, -0.587_641_1, -0.072_849_9,
+                -0.124_550_5, 1.132_899_9, -0.008_349_4,
+                -0.018_150_8, -0.100_578_9, 1.118_729_7,
+            ])),
+            Some(JxlPrimaries::P3) => run_rgb(Some([
+                1.224_940_1, -0.224_940_1, 0.0,
+                -0.042_056_9, 1.042_056_9, 0.0,
+                -0.019_637_6, -0.078_636_1, 1.098_273_7,
+            ])),
+            _ => run_rgb(None),
+        }
+        if n < pixel_count {
+            unsafe { std::ptr::write_bytes(dst_ptr.add(n * 4), 0, (pixel_count - n) * 4) };
+        }
+        unsafe { rgba.set_len(expected_rgba) };
         rgba
     }
 
@@ -1208,19 +1512,22 @@ mod jxl_rs {
 
     fn moxcms_transform_f32(
         icc: &[u8],
+        kind: crate::icc::F32TransformKind,
         src_layout: moxcms::Layout,
         dst_layout: moxcms::Layout,
         intent: moxcms::RenderingIntent,
     ) -> Option<Arc<dyn moxcms::TransformExecutor<f32> + Send + Sync>> {
-        let from_p = moxcms::ColorProfile::new_from_slice(icc).ok()?;
-        let to_p = moxcms::ColorProfile::new_srgb();
-        let opts = moxcms::TransformOptions {
-            rendering_intent: intent,
-            ..Default::default()
-        };
-        from_p
-            .create_transform_f32(src_layout, &to_p, dst_layout, opts)
-            .ok()
+        crate::icc::cached_f32_transform(icc, kind, |icc| {
+            let from_p = moxcms::ColorProfile::new_from_slice(icc).ok()?;
+            let to_p = moxcms::ColorProfile::new_srgb();
+            let opts = moxcms::TransformOptions {
+                rendering_intent: intent,
+                ..Default::default()
+            };
+            from_p
+                .create_transform_f32(src_layout, &to_p, dst_layout, opts)
+                .ok()
+        })
     }
 
     /// Builds a CMYK-to-sRGB `f32` transform matching `skcms`/`libjxl` for ICC v2 `lut16Type` Lab
@@ -1229,28 +1536,30 @@ mod jxl_rs {
     fn cmyk_transform_f32(
         icc: &[u8],
     ) -> Option<Arc<dyn moxcms::TransformExecutor<f32> + Send + Sync>> {
-        let parsed = moxcms::ColorProfile::new_from_slice(icc).ok()?;
-        let is_v2_lab_lut = parsed.color_space == moxcms::DataColorSpace::Cmyk
-            && parsed.pcs == moxcms::DataColorSpace::Lab
-            && matches!(parsed.lut_a_to_b_perceptual, Some(moxcms::LutWarehouse::Lut(_)))
-            && icc.get(8) == Some(&2);
-        let from_p = if is_v2_lab_lut {
-            let mut v4 = icc.to_vec();
-            v4[8] = 4;
-            v4[9] = 0x30;
-            moxcms::ColorProfile::new_from_slice(&v4).unwrap_or(parsed)
-        } else {
-            parsed
-        };
-        let to_p = moxcms::ColorProfile::new_srgb();
-        let opts = moxcms::TransformOptions {
-            rendering_intent: moxcms::RenderingIntent::Perceptual,
-            prefer_fixed_point: false,
-            ..Default::default()
-        };
-        from_p
-            .create_transform_f32(moxcms::Layout::Rgba, &to_p, moxcms::Layout::Rgb, opts)
-            .ok()
+        crate::icc::cached_f32_transform(icc, crate::icc::F32TransformKind::CmykToRgbPerceptual, |icc| {
+            let parsed = moxcms::ColorProfile::new_from_slice(icc).ok()?;
+            let is_v2_lab_lut = parsed.color_space == moxcms::DataColorSpace::Cmyk
+                && parsed.pcs == moxcms::DataColorSpace::Lab
+                && matches!(parsed.lut_a_to_b_perceptual, Some(moxcms::LutWarehouse::Lut(_)))
+                && icc.get(8) == Some(&2);
+            let from_p = if is_v2_lab_lut {
+                let mut v4 = icc.to_vec();
+                v4[8] = 4;
+                v4[9] = 0x30;
+                moxcms::ColorProfile::new_from_slice(&v4).unwrap_or(parsed)
+            } else {
+                parsed
+            };
+            let to_p = moxcms::ColorProfile::new_srgb();
+            let opts = moxcms::TransformOptions {
+                rendering_intent: moxcms::RenderingIntent::Perceptual,
+                prefer_fixed_point: false,
+                ..Default::default()
+            };
+            from_p
+                .create_transform_f32(moxcms::Layout::Rgba, &to_p, moxcms::Layout::Rgb, opts)
+                .ok()
+        })
     }
 
     fn configure_pipeline(dec: &mut JxlDecoder, info: &JxlBasicInfo) -> ImageResult<ColorPipeline> {
@@ -1346,6 +1655,7 @@ mod jxl_rs {
             let transform = icc.as_deref().and_then(|icc| {
                 moxcms_transform_f32(
                     icc,
+                    crate::icc::F32TransformKind::GrayAlphaToRgbaPerceptual,
                     moxcms::Layout::GrayAlpha,
                     moxcms::Layout::Rgba,
                     moxcms::RenderingIntent::Perceptual,
@@ -1361,6 +1671,7 @@ mod jxl_rs {
                 icc.as_deref().and_then(|icc| {
                     moxcms_transform_f32(
                         icc,
+                        crate::icc::F32TransformKind::RgbaToRgbaPerceptual,
                         moxcms::Layout::Rgba,
                         moxcms::Layout::Rgba,
                         moxcms::RenderingIntent::Perceptual,
@@ -1470,7 +1781,7 @@ mod jxl_rs {
         }
 
         fn to_rgba_vec(&self, pipeline: &ColorPipeline) -> ImageResult<Vec<u8>> {
-            let pixel_count = self.w * self.h;
+            const CHUNK_PX: usize = 1024;
             let expected_rgba = rgba_bytes(self.w as u64, self.h as u64)?;
             match pipeline {
                 ColorPipeline::DirectSrgbU8 => Ok(self.u8_buf.clone()),
@@ -1480,18 +1791,30 @@ mod jxl_rs {
                     }
                     let mut rgba = vec![0u8; expected_rgba];
                     if let Some(tf) = transform {
-                        let mut dst = vec![0.0f32; pixel_count * 4];
-                        if tf.transform(&self.f32_buf, &mut dst).is_ok() {
-                            for ((out_px, dst_px), src_px) in rgba
+                        let mut dst = [0.0f32; CHUNK_PX * 4];
+                        let mut ok = true;
+                        for (out_chunk, src_chunk) in rgba
+                            .chunks_mut(CHUNK_PX * 4)
+                            .zip(self.f32_buf.chunks(CHUNK_PX * 2))
+                        {
+                            let px_n = src_chunk.len() / 2;
+                            let dst_slice = &mut dst[..px_n * 4];
+                            if tf.transform(src_chunk, dst_slice).is_err() {
+                                ok = false;
+                                break;
+                            }
+                            for ((out_px, dst_px), src_px) in out_chunk
                                 .chunks_exact_mut(4)
-                                .zip(dst.chunks_exact(4))
-                                .zip(self.f32_buf.chunks_exact(2))
+                                .zip(dst_slice.chunks_exact(4))
+                                .zip(src_chunk.chunks_exact(2))
                             {
                                 out_px[0] = f32_to_u8(dst_px[0]);
                                 out_px[1] = f32_to_u8(dst_px[1]);
                                 out_px[2] = f32_to_u8(dst_px[2]);
                                 out_px[3] = f32_to_u8(src_px[1]);
                             }
+                        }
+                        if ok {
                             return Ok(rgba);
                         }
                     }
@@ -1510,64 +1833,82 @@ mod jxl_rs {
                     }
                     let mut rgba = vec![0u8; expected_rgba];
                     if let Some(tf) = transform {
-                        let mut dst = vec![0.0f32; pixel_count * 4];
-                        if tf.transform(&self.f32_buf, &mut dst).is_ok() {
-                            for ((out_px, dst_px), src_px) in rgba
-                                .chunks_exact_mut(4)
-                                .zip(dst.chunks_exact(4))
-                                .zip(self.f32_buf.chunks_exact(4))
-                            {
-                                out_px[0] = f32_to_u8(dst_px[0]);
-                                out_px[1] = f32_to_u8(dst_px[1]);
-                                out_px[2] = f32_to_u8(dst_px[2]);
-                                out_px[3] = f32_to_u8(src_px[3]);
+                        let mut dst = [0.0f32; CHUNK_PX * 4];
+                        let mut ok = true;
+                        for (out_chunk, src_chunk) in rgba
+                            .chunks_mut(CHUNK_PX * 4)
+                            .zip(self.f32_buf.chunks(CHUNK_PX * 4))
+                        {
+                            let dst_slice = &mut dst[..src_chunk.len()];
+                            if tf.transform(src_chunk, dst_slice).is_err() {
+                                ok = false;
+                                break;
                             }
+                            // Preserve exact source alpha channel, then NEON convert all 4 lanes at once.
+                            for (dst_px, src_px) in dst_slice.chunks_exact_mut(4).zip(src_chunk.chunks_exact(4)) {
+                                dst_px[3] = src_px[3];
+                            }
+                            f32_slice_to_u8(dst_slice, out_chunk);
+                        }
+                        if ok {
                             return Ok(rgba);
                         }
                     }
-                    for (out_px, px) in rgba.chunks_exact_mut(4).zip(self.f32_buf.chunks_exact(4)) {
-                        out_px[0] = f32_to_u8(px[0]);
-                        out_px[1] = f32_to_u8(px[1]);
-                        out_px[2] = f32_to_u8(px[2]);
-                        out_px[3] = f32_to_u8(px[3]);
-                    }
+                    f32_slice_to_u8(&self.f32_buf, &mut rgba);
                     Ok(rgba)
                 }
                 ColorPipeline::CmykF32 {
                     has_alpha,
                     transform,
                 } => {
-                    let mut cmyk = vec![0.0f32; pixel_count * 4];
-                    for (dst_px, px) in cmyk.chunks_exact_mut(4).zip(self.f32_buf.chunks_exact(4)) {
-                        // JXL encodes CMYK as `1.0 - ink`; `moxcms` expects ink in `[0, 1]`.
-                        dst_px[0] = 1.0 - px[0];
-                        dst_px[1] = 1.0 - px[1];
-                        dst_px[2] = 1.0 - px[2];
-                        dst_px[3] = 1.0 - px[3];
-                    }
-                    let mut rgb = vec![0.0f32; pixel_count * 3];
-                    let converted = transform
-                        .as_ref()
-                        .and_then(|tf| tf.transform(&cmyk, &mut rgb).ok())
-                        .is_some();
-                    if !converted {
-                        for (cmyk_px, rgb_px) in cmyk.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
-                            let k = cmyk_px[3];
-                            rgb_px[0] = (1.0 - cmyk_px[0]) * (1.0 - k);
-                            rgb_px[1] = (1.0 - cmyk_px[1]) * (1.0 - k);
-                            rgb_px[2] = (1.0 - cmyk_px[2]) * (1.0 - k);
-                        }
-                    }
                     let mut rgba = vec![0u8; expected_rgba];
-                    for (idx, (out_px, rgb_px)) in rgba.chunks_exact_mut(4).zip(rgb.chunks_exact(3)).enumerate() {
-                        out_px[0] = f32_to_u8(rgb_px[0]);
-                        out_px[1] = f32_to_u8(rgb_px[1]);
-                        out_px[2] = f32_to_u8(rgb_px[2]);
-                        out_px[3] = if *has_alpha {
-                            f32_to_u8(self.alpha_f32_buf[idx])
+                    let mut cmyk_chunk = [0.0f32; CHUNK_PX * 4];
+                    let mut rgb_chunk = [0.0f32; CHUNK_PX * 3];
+                    let mut base_px = 0usize;
+                    for (out_chunk, src_chunk) in rgba
+                        .chunks_mut(CHUNK_PX * 4)
+                        .zip(self.f32_buf.chunks(CHUNK_PX * 4))
+                    {
+                        let px_n = src_chunk.len() / 4;
+                        let cmyk_slice = &mut cmyk_chunk[..px_n * 4];
+                        let rgb_slice = &mut rgb_chunk[..px_n * 3];
+                        for (dst_b, &src_b) in cmyk_slice.iter_mut().zip(src_chunk.iter()) {
+                            // JXL encodes CMYK as `1.0 - ink`; `moxcms` expects ink in `[0, 1]`.
+                            *dst_b = 1.0 - src_b;
+                        }
+                        let converted = transform
+                            .as_ref()
+                            .and_then(|tf| tf.transform(cmyk_slice, rgb_slice).ok())
+                            .is_some();
+                        if !converted {
+                            for (cmyk_px, rgb_px) in cmyk_slice.chunks_exact(4).zip(rgb_slice.chunks_exact_mut(3)) {
+                                let k = cmyk_px[3];
+                                rgb_px[0] = (1.0 - cmyk_px[0]) * (1.0 - k);
+                                rgb_px[1] = (1.0 - cmyk_px[1]) * (1.0 - k);
+                                rgb_px[2] = (1.0 - cmyk_px[2]) * (1.0 - k);
+                            }
+                        }
+                        if *has_alpha {
+                            let alpha_slice = &self.alpha_f32_buf[base_px..base_px + px_n];
+                            for ((out_px, rgb_px), &a) in out_chunk
+                                .chunks_exact_mut(4)
+                                .zip(rgb_slice.chunks_exact(3))
+                                .zip(alpha_slice.iter())
+                            {
+                                out_px[0] = f32_to_u8(rgb_px[0]);
+                                out_px[1] = f32_to_u8(rgb_px[1]);
+                                out_px[2] = f32_to_u8(rgb_px[2]);
+                                out_px[3] = f32_to_u8(a);
+                            }
                         } else {
-                            255
-                        };
+                            for (out_px, rgb_px) in out_chunk.chunks_exact_mut(4).zip(rgb_slice.chunks_exact(3)) {
+                                out_px[0] = f32_to_u8(rgb_px[0]);
+                                out_px[1] = f32_to_u8(rgb_px[1]);
+                                out_px[2] = f32_to_u8(rgb_px[2]);
+                                out_px[3] = 255;
+                            }
+                        }
+                        base_px += px_n;
                     }
                     Ok(rgba)
                 }
@@ -1936,11 +2277,11 @@ mod jxl_rs {
             height: h,
             blob: first_blob,
             orientation,
-            animation: Some(Arc::new(AnimatedRaster {
+            animation: Some(Arc::new(AnimatedRaster::new(
                 frames,
                 num_plays,
                 total_duration_ms,
-            })),
+            ))),
             density: (1.0, 1.0),
         }))
     }
@@ -2063,4 +2404,49 @@ mod jxl_rs {
         }
         Err(decode_err("JPEG XL frame index out of range".into()))
     }
+
+    #[cfg(test)]
+    pub(super) fn test_pq_vs_scalar(buf: &[f32], expected_rgba: usize) -> (Vec<u8>, Vec<u8>) {
+        let new_out = pq_to_srgb_rgba(
+            buf,
+            false,
+            &PqToneMap { primaries: Some(JxlPrimaries::BT2100), intensity_target: 1000.0 },
+            expected_rgba,
+        );
+        // Scalar reference
+        const INV_SDR_WHITE: f32 = 1.0 / 203.0;
+        let peak_norm = 1000.0 * INV_SDR_WHITE;
+        let inv_peak_sq = 1.0 / (peak_norm * peak_norm);
+        let pq_lut = &*PQ_TO_NITS_LUT;
+        let srgb_lut = &*LINEAR_TO_SRGB_U8_LUT;
+        let m: [f32; 9] = [
+            1.660_491, -0.587_641_1, -0.072_849_9,
+            -0.124_550_5, 1.132_899_9, -0.008_349_4,
+            -0.018_150_8, -0.100_578_9, 1.118_729_7,
+        ];
+        let mut ref_out = vec![0u8; expected_rgba];
+        for (dst, px) in ref_out.chunks_exact_mut(4).zip(buf.chunks_exact(4)) {
+            let r0 = pq_to_nits_lut(pq_lut, px[0]);
+            let g0 = pq_to_nits_lut(pq_lut, px[1]);
+            let b0 = pq_to_nits_lut(pq_lut, px[2]);
+            let r = m[0] * r0 + m[1] * g0 + m[2] * b0;
+            let g = m[3] * r0 + m[4] * g0 + m[5] * b0;
+            let b = m[6] * r0 + m[7] * g0 + m[8] * b0;
+            let y = 0.2126 * r.max(0.0) + 0.7152 * g.max(0.0) + 0.0722 * b.max(0.0);
+            if y > 0.0 {
+                let l_norm = y * INV_SDR_WHITE;
+                let scale = (INV_SDR_WHITE + l_norm * (INV_SDR_WHITE * inv_peak_sq)) / (1.0 + l_norm);
+                dst[0] = linear_to_srgb_u8(srgb_lut, r * scale);
+                dst[1] = linear_to_srgb_u8(srgb_lut, g * scale);
+                dst[2] = linear_to_srgb_u8(srgb_lut, b * scale);
+            }
+            dst[3] = f32_to_u8(px[3]);
+        }
+        (ref_out, new_out)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_pq_neon_vs_scalar(buf: &[f32], expected_rgba: usize) -> (Vec<u8>, Vec<u8>) {
+    jxl_rs::test_pq_vs_scalar(buf, expected_rgba)
 }

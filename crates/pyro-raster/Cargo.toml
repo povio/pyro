@@ -11,7 +11,7 @@ rustc-hash = "2"
 image = { version = "0.25", default-features = false, features = ["gif"] }
 png = "0.18"
 libjpeg-turbo-rs = "0.9.0"
-moxcms = { version = "0.8", features = ["any_to_any"] }
+moxcms = { version = "0.8", features = ["any_to_any", "in_place", "neon_shaper_optimized_paths", "avx_shaper_optimized_paths", "sse_shaper_optimized_paths"] }
 jxl = { version = "0.8.0", features = ["brotli"] }
 imagesize = "0.14"
 linebender_resource_handle = "0.1.1"

@@ -81,7 +81,7 @@ pub(crate) fn decode_animated_gif(
 
     let num_plays = gif_num_plays(bytes);
     let first_blob = frames[0].blob.clone();
-    let animation = Some(Arc::new(AnimatedRaster { frames, num_plays, total_duration_ms }));
+    let animation = Some(Arc::new(AnimatedRaster::new(frames, num_plays, total_duration_ms)));
     Ok(Some(Raster {
         width: canvas_w,
         height: canvas_h,
@@ -125,7 +125,7 @@ fn decode_animated_gif_fallback(
     }
     let num_plays = gif_num_plays(bytes);
     let first_blob = frames[0].blob.clone();
-    let animation = Some(Arc::new(AnimatedRaster { frames, num_plays, total_duration_ms }));
+    let animation = Some(Arc::new(AnimatedRaster::new(frames, num_plays, total_duration_ms)));
     Ok(Some(Raster {
         width: canvas_w,
         height: canvas_h,
@@ -136,16 +136,69 @@ fn decode_animated_gif_fallback(
     }))
 }
 
-/// Parses the GIF NETSCAPE2.0 / ANIMEXTS1.0 loop count (`0` = infinite, `n > 0` = `n + 1` plays).
+/// Parses the GIF NETSCAPE2.0 / ANIMEXTS1.0 loop count (`0` = infinite, `n > 0` = `n + 1` plays)
+/// by walking GIF block headers and skipping LZW / extension sub-blocks in O(blocks) instead of
+/// scanning every byte of compressed image data.
 /// If no looping application extension is present, a GIF plays once (`1`).
 fn gif_num_plays(bytes: &[u8]) -> u32 {
-    const NETSCAPE: &[u8] = b"\x21\xff\x0bNETSCAPE2.0\x03\x01";
-    const ANIMEXTS: &[u8] = b"\x21\xff\x0bANIMEXTS1.0\x03\x01";
-    for needle in [NETSCAPE, ANIMEXTS] {
-        if let Some(pos) = bytes.windows(needle.len()).position(|w| w == needle) {
-            if let Some(count) = u16_at(bytes, pos + needle.len()) {
-                return if count == 0 { 0 } else { u32::from(count).saturating_add(1) };
+    if !bytes.starts_with(b"GIF87a") && !bytes.starts_with(b"GIF89a") {
+        return 1;
+    }
+    let Some(&flags) = bytes.get(10) else { return 1 };
+    let mut at = 13usize;
+    if flags & 0x80 != 0 {
+        at += 3 << ((flags & 7) + 1);
+    }
+    while let Some(&b) = bytes.get(at) {
+        match b {
+            0x21 => {
+                let Some(&label) = bytes.get(at + 1) else { break };
+                at += 2;
+                if label == 0xff {
+                    // Application Extension: 11-byte block ("NETSCAPE2.0" / "ANIMEXTS1.0")
+                    // followed by sub-block `0x03 0x01 <u16-le loop_count>`.
+                    if bytes.get(at) == Some(&11) {
+                        if let Some(app_id) = bytes.get(at + 1..at + 12) {
+                            if app_id == b"NETSCAPE2.0" || app_id == b"ANIMEXTS1.0" {
+                                if bytes.get(at + 12..at + 14) == Some(&[0x03, 0x01]) {
+                                    if let Some(count) = u16_at(bytes, at + 14) {
+                                        return if count == 0 {
+                                            0
+                                        } else {
+                                            u32::from(count).saturating_add(1)
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                loop {
+                    let Some(&len) = bytes.get(at) else { return 1 };
+                    at += 1 + usize::from(len);
+                    if len == 0 {
+                        break;
+                    }
+                }
             }
+            0x2c => {
+                let Some(&lflags) = bytes.get(at + 9) else { break };
+                at += 10;
+                if lflags & 0x80 != 0 {
+                    at += 3 << ((lflags & 7) + 1);
+                }
+                // LZW minimum code size + sub-blocks.
+                at += 1;
+                loop {
+                    let Some(&len) = bytes.get(at) else { return 1 };
+                    at += 1 + usize::from(len);
+                    if len == 0 {
+                        break;
+                    }
+                }
+            }
+            0x3b => break,
+            _ => break,
         }
     }
     1
@@ -271,11 +324,7 @@ pub(crate) fn decode_gif(
     }
 
     let first_blob = frames[0].blob.clone();
-    let animation = Some(Arc::new(AnimatedRaster {
-        frames,
-        num_plays: 0,
-        total_duration_ms,
-    }));
+    let animation = Some(Arc::new(AnimatedRaster::new(frames, 0, total_duration_ms)));
 
     Ok(Some(Raster {
         width: canvas_w,
