@@ -135,6 +135,25 @@ const video = [
   },
 ];
 
+const audit = [
+  {
+    text: 'Site & App Audit',
+    items: [
+      { text: 'Overview', link: '/audit/overview' },
+      { text: 'CLI (pyro audit)', link: '/audit/cli' },
+      { text: 'SDK (@povio/pyro/audit)', link: '/audit/sdk' },
+    ],
+  },
+  {
+    text: 'Related',
+    items: [
+      { text: 'Visual tests & screenshots', link: '/e2e/screenshots' },
+      { text: 'Rendering: screenshots & PDF', link: '/guide/rendering' },
+      { text: 'CLI reference', link: '/reference/cli' },
+    ],
+  },
+];
+
 const scraping = [
   {
     text: 'Scraping and automation',
@@ -236,6 +255,7 @@ export default defineConfig({
       },
       { text: 'PDF', link: '/pdf/overview', activeMatch: '^/pdf/' },
       { text: 'Video', link: '/video/overview', activeMatch: '^/video/' },
+      { text: 'Audit', link: '/audit/overview', activeMatch: '^/audit/' },
       { text: 'Scraping', link: '/scraping/overview', activeMatch: '^/scraping/' },
       {
         text: 'Docs',
@@ -255,6 +275,7 @@ export default defineConfig({
       '/e2e/': [...e2e, e2eRecipes, ...playwright],
       '/pdf/': pdf,
       '/video/': video,
+      '/audit/': audit,
       '/scraping/': [...scraping, scrapingRecipes],
       '/recipes/': recipes,
       '/guide/': [...guide, ...reference],
