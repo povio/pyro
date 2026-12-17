@@ -9,16 +9,6 @@ use pyro_js::JsResult;
 use std::sync::OnceLock;
 
 const MASK56: u64 = (1u64 << 56) - 1;
-const TWO_P: [u64; 8] = [
-    MASK56 - 1,
-    MASK56,
-    MASK56,
-    MASK56,
-    MASK56 - 2,
-    MASK56,
-    MASK56,
-    2 * MASK56 + 1,
-];
 
 /// Ed448 curve parameter d = -39081 mod p.
 const ED448_D: Fe = Fe([
@@ -142,6 +132,7 @@ impl Fe {
         diff == 0
     }
 
+    #[inline(always)]
     fn add(&self, rhs: &Self) -> Fe {
         let mut out = [0u64; 8];
         let mut carry = 0u64;
@@ -150,120 +141,236 @@ impl Fe {
             out[i] = v & MASK56;
             carry = v >> 56;
         }
-        // Carry out of bit 448: carry * 2^448 ≡ carry * (2^224 + 1)
-        Self::fold_carry(out, carry as u128)
+        // Carry out of bit 448 is at most 1: fold directly into limbs 0 and 4.
+        let v0 = out[0] + carry;
+        out[0] = v0 & MASK56;
+        let mut c = v0 >> 56;
+        for i in 1..4 {
+            let v = out[i] + c;
+            out[i] = v & MASK56;
+            c = v >> 56;
+        }
+        let v4 = out[4] + carry + c;
+        out[4] = v4 & MASK56;
+        let mut c = v4 >> 56;
+        for i in 5..8 {
+            let v = out[i] + c;
+            out[i] = v & MASK56;
+            c = v >> 56;
+        }
+        // Final wrap carry `c` (at most 1) can only happen if limbs 4..7 were all MASK56, leaving them 0.
+        out[0] += c;
+        out[4] += c;
+        Fe(out)
     }
 
+    #[inline(always)]
     fn sub(&self, rhs: &Self) -> Fe {
-        let mut tmp = [0i128; 8];
-        let mut carry = 0i128;
+        // Compute (2p + self - rhs) in unsigned u64 using bias 2^56 per limb:
+        // TWO_P[i] <= 2^57 - 1, rhs[i] < 2^56, so `TWO_P[i] + self[i] - rhs[i]` is always >= 0!
+        // Specifically: TWO_P[i] = 2^56 - 1 (except i=0: 2^56-2, i=4: 2^56-3, i=7: 2^57-1).
+        // Add 2*p = (2^448 - 2^224 - 1)*2 = 2^449 - 2^225 - 2:
+        // Use borrow-free unsigned subtraction with 4*p:
+        // 4*p limbs: [4*2^56 - 4, 4*2^56 - 4 ...]. Even simpler: use 2*p with standard borrow in u64!
+        // Since self < 2^448 and rhs < 2^448, `2p + self - rhs` is in `[0, 3p)`.
+        // At each limb i, `TWO_P[i] + self[i] + carry - rhs[i]`:
+        // Check minimum value: for i=0, TWO_P[0]=MASK56-1, rhs[0]<=MASK56, min = -1.
+        // So add `2^56` and subtract 1 from next limb's TWO_P (i.e. bias):
+        // Biased TWO_P + 2^56 - 1:
+        // limb 0: 2^56 + (2^56 - 2) = 2*2^56 - 2, borrow=1 -> limb 1 gets -1
+        // limb 1..3: 2^56 + (2^56 - 1) - 1 = 2*2^56 - 2
+        // limb 4: 2^56 + (2^56 - 3) - 1 = 2*2^56 - 4
+        // limb 5..6: 2^56 + (2^56 - 1) - 1 = 2*2^56 - 2
+        // limb 7: (2*2^56 - 1) - 1 = 2*2^56 - 2 (no extra +2^56 needed since 2*2^56 - 2 >= 2^56 - 1)
+        const BIASED: [u64; 8] = [
+            2 * (1u64 << 56) - 2,
+            2 * (1u64 << 56) - 2,
+            2 * (1u64 << 56) - 2,
+            2 * (1u64 << 56) - 2,
+            2 * (1u64 << 56) - 4,
+            2 * (1u64 << 56) - 2,
+            2 * (1u64 << 56) - 2,
+            2 * (1u64 << 56) - 2,
+        ];
+        let mut out = [0u64; 8];
+        let mut carry = 0u64;
         for i in 0..8 {
-            let v = (TWO_P[i] as i128) + (self.0[i] as i128) - (rhs.0[i] as i128) + carry;
-            tmp[i] = v & (MASK56 as i128);
+            let v = BIASED[i] + self.0[i] + carry - rhs.0[i];
+            out[i] = v & MASK56;
             carry = v >> 56;
         }
-        // `2p + self - rhs` is in [0, 3p), so final carry >= 0.
-        let out = tmp.map(|x| x as u64);
-        Self::fold_carry(out, carry as u128)
+        // carry is in [0, 3]. Fold into limbs 0 and 4.
+        let v0 = out[0] + carry;
+        out[0] = v0 & MASK56;
+        let mut c = v0 >> 56;
+        for i in 1..4 {
+            let v = out[i] + c;
+            out[i] = v & MASK56;
+            c = v >> 56;
+        }
+        let v4 = out[4] + carry + c;
+        out[4] = v4 & MASK56;
+        let mut c = v4 >> 56;
+        for i in 5..8 {
+            let v = out[i] + c;
+            out[i] = v & MASK56;
+            c = v >> 56;
+        }
+        out[0] += c;
+        out[4] += c;
+        Fe(out)
     }
 
+    #[inline(always)]
     fn neg(&self) -> Fe {
         Fe::ZERO.sub(self)
     }
 
-    fn fold_carry(mut out: [u64; 8], mut carry: u128) -> Fe {
-        for _ in 0..2 {
-            if carry == 0 {
-                break;
-            }
-            let c0 = carry;
-            carry = 0;
-            for i in 0..8 {
-                let extra = if i == 0 || i == 4 { c0 } else { 0 };
-                let v = (out[i] as u128) + extra + carry;
-                out[i] = (v as u64) & MASK56;
-                carry = v >> 56;
-            }
+    #[inline(always)]
+    fn reduce_limbs(mut c: [u128; 8]) -> Fe {
+        // Single-pass carry propagation + Goldilocks fold (carry <= ~2^66, so at most 2 short folds).
+        let mut out = [0u64; 8];
+        let mut carry = 0u128;
+        for i in 0..8 {
+            let v = c[i] + carry;
+            out[i] = (v as u64) & MASK56;
+            carry = v >> 56;
         }
-        // At most 1 carry bit remains if limbs 4..7 wrapped.
-        if carry != 0 {
-            let c0 = carry;
-            carry = 0;
-            for i in 0..8 {
-                let extra = if i == 0 || i == 4 { c0 } else { 0 };
-                let v = (out[i] as u128) + extra + carry;
-                out[i] = (v as u64) & MASK56;
-                carry = v >> 56;
+        // Carry <= 2^68 fits in 2 limbs; fold `carry * (2^224 + 1)` into limbs 0..1 and 4..5.
+        let c_lo = (carry as u64) & MASK56;
+        let c_hi = (carry >> 56) as u64;
+        let v0 = out[0] + c_lo;
+        out[0] = v0 & MASK56;
+        let v1 = out[1] + c_hi + (v0 >> 56);
+        out[1] = v1 & MASK56;
+        let v2 = out[2] + (v1 >> 56);
+        out[2] = v2 & MASK56;
+        let v3 = out[3] + (v2 >> 56);
+        out[3] = v3 & MASK56;
+        let v4 = out[4] + c_lo + (v3 >> 56);
+        out[4] = v4 & MASK56;
+        let v5 = out[5] + c_hi + (v4 >> 56);
+        out[5] = v5 & MASK56;
+        let v6 = out[6] + (v5 >> 56);
+        out[6] = v6 & MASK56;
+        let v7 = out[7] + (v6 >> 56);
+        out[7] = v7 & MASK56;
+        let wrap = v7 >> 56;
+        if wrap != 0 {
+            let mut k = wrap;
+            for i in 0..4 {
+                let v = out[i] + k;
+                out[i] = v & MASK56;
+                k = v >> 56;
             }
+            k += wrap;
+            for i in 4..8 {
+                let v = out[i] + k;
+                out[i] = v & MASK56;
+                k = v >> 56;
+            }
+            out[0] += k;
+            out[4] += k;
         }
+        let _ = &mut c;
         Fe(out)
     }
 
+    /// Goldilocks Karatsuba multiplication modulo p = 2^448 - 2^224 - 1 (48 muls instead of 64).
+    /// Writing a = a0 + phi*a1 and b = b0 + phi*b1 where phi = 2^224 (phi^2 = phi + 1):
+    /// a * b = (a0*b0 + a1*b1) + phi * ((a0 + a1)*(b0 + b1) - a0*b0)
+    ///       = lo + hi + phi * (mid - lo)  where mid = (a0+a1)*(b0+b1), lo = a0*b0, hi = a1*b1.
+    /// Wait: (a0 + phi*a1)(b0 + phi*b1) = a0*b0 + phi*(a0*b1 + a1*b0) + (phi+1)*a1*b1
+    ///       = (a0*b0 + a1*b1) + phi*((a0+a1)(b0+b1) - a0*b0).
+    /// Using 3 4x4 products (16 muls each = 48 muls total).
+    #[inline]
     fn mul(&self, rhs: &Self) -> Fe {
-        let mut c = [0u128; 16];
-        for i in 0..8 {
-            let ai = self.0[i] as u128;
-            for j in 0..8 {
-                c[i + j] += ai * (rhs.0[j] as u128);
+        let a = &self.0;
+        let b = &rhs.0;
+        let a0 = [a[0] as u128, a[1] as u128, a[2] as u128, a[3] as u128];
+        let a1 = [a[4] as u128, a[5] as u128, a[6] as u128, a[7] as u128];
+        let b0 = [b[0] as u128, b[1] as u128, b[2] as u128, b[3] as u128];
+        let b1 = [b[4] as u128, b[5] as u128, b[6] as u128, b[7] as u128];
+        let as_ = [a0[0] + a1[0], a0[1] + a1[1], a0[2] + a1[2], a0[3] + a1[3]];
+        let bs = [b0[0] + b1[0], b0[1] + b1[1], b0[2] + b1[2], b0[3] + b1[3]];
+
+        // 4x4 products (7 limbs each: indices 0..7)
+        let mut lo = [0u128; 7];
+        let mut hi = [0u128; 7];
+        let mut mid = [0u128; 7];
+        for i in 0..4 {
+            for j in 0..4 {
+                lo[i + j] += a0[i] * b0[j];
+                hi[i + j] += a1[i] * b1[j];
+                mid[i + j] += as_[i] * bs[j];
             }
         }
-        for k in (12..16).rev() {
-            c[k - 8] += c[k];
-            c[k - 4] += c[k];
+        // Result in phi-basis: R = (lo + hi) + phi * (mid - lo)
+        // Note: mid[k] >= lo[k] + hi[k] >= lo[k] ALWAYS because a, b >= 0!
+        // Fold upper limbs (k = 4..7, representing phi * 2^(56*(k-4))):
+        // For L = lo + hi: L[k] (k>=4) adds to limb k-4 of phi-part (i.e. limb k of 8-limb result).
+        // For H = mid - lo: H[k] (k>=4) represents phi^2 * 2^(56*(k-4)) = (phi + 1) * 2^(56*(k-4)),
+        // so it adds to BOTH limb k-4 AND limb k of the 8-limb result!
+        let mut c = [0u128; 8];
+        for k in 0..4 {
+            c[k] = lo[k] + hi[k];
+            c[k + 4] = mid[k] - lo[k];
         }
-        for k in (8..12).rev() {
-            c[k - 8] += c[k];
-            c[k - 4] += c[k];
+        for k in 4..7 {
+            let l_up = lo[k] + hi[k];
+            let h_up = mid[k] - lo[k];
+            c[k] += l_up + h_up;
+            c[k - 4] += h_up;
         }
-        let mut out = [0u64; 8];
-        let mut carry = 0u128;
-        for i in 0..8 {
-            let v = c[i] + carry;
-            out[i] = (v as u64) & MASK56;
-            carry = v >> 56;
-        }
-        Self::fold_carry(out, carry)
-    }
-
-    fn mul_small(&self, s: u64) -> Fe {
-        let mut out = [0u64; 8];
-        let mut carry = 0u128;
-        let s = s as u128;
-        for i in 0..8 {
-            let v = (self.0[i] as u128) * s + carry;
-            out[i] = (v as u64) & MASK56;
-            carry = v >> 56;
-        }
-        Self::fold_carry(out, carry)
+        Self::reduce_limbs(c)
     }
 
     #[inline]
-    fn sq(&self) -> Fe {
-        let mut c = [0u128; 16];
+    fn mul_small(&self, s: u64) -> Fe {
+        let mut c = [0u128; 8];
+        let s = s as u128;
         for i in 0..8 {
-            let ai = self.0[i] as u128;
-            c[2 * i] += ai * ai;
-            let ai2 = ai << 1;
-            for j in (i + 1)..8 {
-                c[i + j] += ai2 * (self.0[j] as u128);
+            c[i] = (self.0[i] as u128) * s;
+        }
+        Self::reduce_limbs(c)
+    }
+
+    /// Goldilocks Karatsuba squaring modulo p = 2^448 - 2^224 - 1 (30 muls instead of 36).
+    #[inline]
+    fn sq(&self) -> Fe {
+        let a = &self.0;
+        let a0 = [a[0] as u128, a[1] as u128, a[2] as u128, a[3] as u128];
+        let a1 = [a[4] as u128, a[5] as u128, a[6] as u128, a[7] as u128];
+        let as_ = [a0[0] + a1[0], a0[1] + a1[1], a0[2] + a1[2], a0[3] + a1[3]];
+
+        let mut lo = [0u128; 7];
+        let mut hi = [0u128; 7];
+        let mut mid = [0u128; 7];
+        for i in 0..4 {
+            lo[2 * i] += a0[i] * a0[i];
+            hi[2 * i] += a1[i] * a1[i];
+            mid[2 * i] += as_[i] * as_[i];
+            let a0_2 = a0[i] << 1;
+            let a1_2 = a1[i] << 1;
+            let as_2 = as_[i] << 1;
+            for j in (i + 1)..4 {
+                lo[i + j] += a0_2 * a0[j];
+                hi[i + j] += a1_2 * a1[j];
+                mid[i + j] += as_2 * as_[j];
             }
         }
-        for k in (12..16).rev() {
-            c[k - 8] += c[k];
-            c[k - 4] += c[k];
+        let mut c = [0u128; 8];
+        for k in 0..4 {
+            c[k] = lo[k] + hi[k];
+            c[k + 4] = mid[k] - lo[k];
         }
-        for k in (8..12).rev() {
-            c[k - 8] += c[k];
-            c[k - 4] += c[k];
+        for k in 4..7 {
+            let l_up = lo[k] + hi[k];
+            let h_up = mid[k] - lo[k];
+            c[k] += l_up + h_up;
+            c[k - 4] += h_up;
         }
-        let mut out = [0u64; 8];
-        let mut carry = 0u128;
-        for i in 0..8 {
-            let v = c[i] + carry;
-            out[i] = (v as u64) & MASK56;
-            carry = v >> 56;
-        }
-        Self::fold_carry(out, carry)
+        Self::reduce_limbs(c)
     }
 
     /// Compute self^(2^n) by n squarings.
@@ -414,7 +521,7 @@ impl Point {
         let b = a.sq();
         let c = self.x.mul(&other.x);
         let d = self.y.mul(&other.y);
-        let e = ED448_D.mul(&c).mul(&d);
+        let e = c.mul(&d).mul_small(39081).neg();
         let f = b.sub(&e);
         let g = b.add(&e);
         let h = self.x.add(&self.y).mul(&other.x.add(&other.y));
@@ -425,19 +532,39 @@ impl Point {
         }
     }
 
-    fn neg(&self) -> Point {
-        Point { x: self.x.neg(), y: self.y, z: self.z }
+    /// Mixed addition: `self` (projective) + `other` (affine, `z = 1`).
+    /// Saves 1 full field multiplication (`a = self.z` directly instead of `self.z * other.z`).
+    #[inline(always)]
+    fn add_affine(&self, ox: &Fe, oy: &Fe) -> Point {
+        let a = self.z;
+        let b = a.sq();
+        let c = self.x.mul(ox);
+        let d = self.y.mul(oy);
+        // e = d_curve * c * d where d_curve = -39081 mod p, so e = -39081 * (c * d)
+        let e = c.mul(&d).mul_small(39081).neg();
+        let f = b.sub(&e);
+        let g = b.add(&e);
+        let h = self.x.add(&self.y).mul(&ox.add(oy));
+        Point {
+            x: a.mul(&f).mul(&h.sub(&c).sub(&d)),
+            y: a.mul(&g).mul(&d.sub(&c)),
+            z: f.mul(&g),
+        }
     }
 
-    /// Public-scalar multiplication (used by Ed448 verify) via 5-bit wNAF.
-    fn scalar_mul(&self, scalar_le: &[u8; 57]) -> Point {
+    /// Build precomputed 5-bit wNAF odd-multiples table `[P, 3P, ..., 15P]` normalized to affine `(x, y)`.
+    fn build_wnaf_table(&self) -> [(Fe, Fe); 8] {
         let p2 = self.double();
-        let mut table = [Point::IDENTITY; 8];
-        table[0] = *self;
+        let mut pts = [Point::IDENTITY; 8];
+        pts[0] = *self;
         for i in 1..8 {
-            table[i] = table[i - 1].add(&p2);
+            pts[i] = pts[i - 1].add(&p2);
         }
+        batch_to_affine_8(&pts)
+    }
 
+    /// Public-scalar multiplication using a precomputed affine wNAF table.
+    fn scalar_mul_with_table(table: &[(Fe, Fe); 8], scalar_le: &[u8; 57]) -> Point {
         // Convert 57-byte little-endian scalar to 5-bit wNAF digits in [-15, 15].
         let mut naf = [0i8; 457];
         let mut window = (scalar_le[0] as u32)
@@ -472,33 +599,53 @@ impl Point {
             return Point::IDENTITY;
         };
         let d_top = naf[top];
-        let mut acc = if d_top > 0 { table[(d_top as usize - 1) / 2] } else { table[((-d_top) as usize - 1) / 2].neg() };
+        let (tx, ty) = table[(d_top.unsigned_abs() as usize - 1) / 2];
+        let mut acc = Point { x: if d_top > 0 { tx } else { tx.neg() }, y: ty, z: Fe::ONE };
         for &d in naf[..top].iter().rev() {
             acc = acc.double();
             if d > 0 {
-                acc = acc.add(&table[(d as usize - 1) / 2]);
+                let (px, py) = table[(d as usize - 1) / 2];
+                acc = acc.add_affine(&px, &py);
             } else if d < 0 {
-                acc = acc.add(&table[((-d) as usize - 1) / 2].neg());
+                let (px, py) = table[((-d) as usize - 1) / 2];
+                acc = acc.add_affine(&px.neg(), &py);
             }
         }
         acc
     }
 
     fn base_scalar_mul(scalar_le: &[u8; 57]) -> Point {
-        static BASE_TABLE: OnceLock<Box<[[Point; 15]; 114]>> = OnceLock::new();
+        static BASE_TABLE: OnceLock<Box<[[(Fe, Fe); 15]; 114]>> = OnceLock::new();
         let table = BASE_TABLE.get_or_init(|| {
-            let mut tbl = Box::new([[Point::IDENTITY; 15]; 114]);
+            let mut proj = Vec::with_capacity(114 * 15);
             let mut base = Point::BASE;
-            for nibble_idx in 0..114 {
-                tbl[nibble_idx][0] = base;
+            for _ in 0..114 {
+                let mut row = [Point::IDENTITY; 15];
+                row[0] = base;
                 for j in 1..15 {
-                    tbl[nibble_idx][j] = if (j + 1) % 2 == 0 {
-                        tbl[nibble_idx][(j + 1) / 2 - 1].double()
+                    row[j] = if (j + 1) % 2 == 0 {
+                        row[(j + 1) / 2 - 1].double()
                     } else {
-                        tbl[nibble_idx][j - 1].add(&base)
+                        row[j - 1].add(&base)
                     };
                 }
-                base = tbl[nibble_idx][7].double(); // 16 * base
+                base = row[7].double(); // 16 * base
+                proj.extend_from_slice(&row);
+            }
+            // Montgomery batch inversion: 1 field inversion for all 1710 points!
+            let n = proj.len();
+            let mut prefix = Vec::with_capacity(n);
+            let mut acc = Fe::ONE;
+            for p in &proj {
+                acc = acc.mul(&p.z);
+                prefix.push(acc);
+            }
+            let mut inv = acc.inv();
+            let mut tbl = Box::new([[(Fe::ZERO, Fe::ONE); 15]; 114]);
+            for idx in (0..n).rev() {
+                let z_inv = if idx == 0 { inv } else { inv.mul(&prefix[idx - 1]) };
+                inv = inv.mul(&proj[idx].z);
+                tbl[idx / 15][idx % 15] = (proj[idx].x.mul(&z_inv), proj[idx].y.mul(&z_inv));
             }
             tbl
         });
@@ -506,11 +653,13 @@ impl Point {
         for (i, &byte) in scalar_le.iter().enumerate() {
             let lo = (byte & 0x0f) as usize;
             if lo != 0 {
-                acc = acc.add(&table[i * 2][lo - 1]);
+                let (px, py) = table[i * 2][lo - 1];
+                acc = acc.add_affine(&px, &py);
             }
             let hi = (byte >> 4) as usize;
             if hi != 0 {
-                acc = acc.add(&table[i * 2 + 1][hi - 1]);
+                let (px, py) = table[i * 2 + 1][hi - 1];
+                acc = acc.add_affine(&px, &py);
             }
         }
         acc
@@ -695,14 +844,33 @@ pub(super) fn ed448_sign(seed: &[u8], data: &[u8], context: &[u8]) -> JsResult<V
 
 pub(super) struct Ed448VerifyingKey {
     public: [u8; 57],
-    point: Option<Point>,
+    wnaf_table: Option<[(Fe, Fe); 8]>,
+}
+
+fn batch_to_affine_8(pts: &[Point; 8]) -> [(Fe, Fe); 8] {
+    let mut prefix = [Fe::ONE; 8];
+    let mut acc = Fe::ONE;
+    for i in 0..8 {
+        acc = acc.mul(&pts[i].z);
+        prefix[i] = acc;
+    }
+    let mut inv = acc.inv();
+    let mut out = [(Fe::ZERO, Fe::ONE); 8];
+    for i in (0..8).rev() {
+        let z_inv = if i == 0 { inv } else { inv.mul(&prefix[i - 1]) };
+        inv = inv.mul(&pts[i].z);
+        out[i] = (pts[i].x.mul(&z_inv), pts[i].y.mul(&z_inv));
+    }
+    out
 }
 
 pub(super) fn ed448_parse_verifying(public: &[u8]) -> JsResult<Ed448VerifyingKey> {
     let public: [u8; 57] = public.try_into().map_err(|_| data_error("Invalid Ed448 public key"))?;
     // Reject small-order public key (cofactor h = 4).
-    let point = Point::decode(&public).filter(|p| !p.double().double().is_identity());
-    Ok(Ed448VerifyingKey { public, point })
+    let wnaf_table = Point::decode(&public)
+        .filter(|p| !p.double().double().is_identity())
+        .map(|p| p.build_wnaf_table());
+    Ok(Ed448VerifyingKey { public, wnaf_table })
 }
 
 pub(super) fn ed448_verify_cached(
@@ -714,7 +882,7 @@ pub(super) fn ed448_verify_cached(
     if context.len() > 255 {
         return Err(operation_error("The Ed448 context must be at most 255 bytes"));
     }
-    let Some(a_point) = key.point else {
+    let Some(a_table) = key.wnaf_table.as_ref() else {
         return Ok(false);
     };
     if signature.len() != 114 {
@@ -738,7 +906,7 @@ pub(super) fn ed448_verify_cached(
     let k_bytes = le_to_scalar_mod_l(&k_hash);
 
     let lhs = Point::base_scalar_mul(s_bytes);
-    let rhs = r_point.add(&a_point.scalar_mul(&k_bytes));
+    let rhs = r_point.add(&Point::scalar_mul_with_table(a_table, &k_bytes));
     Ok(lhs.eq(&rhs))
 }
 

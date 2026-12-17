@@ -226,29 +226,36 @@ unsafe fn compress_into_neon(x: &Block, y: &Block, out: &mut Block, xor_out: boo
     }
 
     #[inline(always)]
-    unsafe fn rotr24(v: uint64x2_t) -> uint64x2_t {
-        unsafe { vorrq_u64(vshrq_n_u64::<24>(v), vshlq_n_u64::<40>(v)) }
+    unsafe fn rotr24(v: uint64x2_t, shuf24: uint8x16_t) -> uint64x2_t {
+        unsafe { vreinterpretq_u64_u8(vqtbl1q_u8(vreinterpretq_u8_u64(v), shuf24)) }
     }
 
     #[inline(always)]
-    unsafe fn rotr16(v: uint64x2_t) -> uint64x2_t {
-        unsafe { vorrq_u64(vshrq_n_u64::<16>(v), vshlq_n_u64::<48>(v)) }
+    unsafe fn rotr16(v: uint64x2_t, shuf16: uint8x16_t) -> uint64x2_t {
+        unsafe { vreinterpretq_u64_u8(vqtbl1q_u8(vreinterpretq_u8_u64(v), shuf16)) }
     }
 
     #[inline(always)]
     unsafe fn rotr63(v: uint64x2_t) -> uint64x2_t {
-        unsafe { vorrq_u64(vshrq_n_u64::<63>(v), vshlq_n_u64::<1>(v)) }
+        unsafe { vsriq_n_u64::<63>(vaddq_u64(v, v), v) }
     }
 
     #[inline(always)]
-    unsafe fn g_round_vec(a: &mut uint64x2_t, b: &mut uint64x2_t, c: &mut uint64x2_t, d: &mut uint64x2_t) {
+    unsafe fn g_round_vec(
+        a: &mut uint64x2_t,
+        b: &mut uint64x2_t,
+        c: &mut uint64x2_t,
+        d: &mut uint64x2_t,
+        shuf24: uint8x16_t,
+        shuf16: uint8x16_t,
+    ) {
         unsafe {
             *a = blamka_g_vec(*a, *b);
             *d = rotr32(veorq_u64(*d, *a));
             *c = blamka_g_vec(*c, *d);
-            *b = rotr24(veorq_u64(*b, *c));
+            *b = rotr24(veorq_u64(*b, *c), shuf24);
             *a = blamka_g_vec(*a, *b);
-            *d = rotr16(veorq_u64(*d, *a));
+            *d = rotr16(veorq_u64(*d, *a), shuf16);
             *c = blamka_g_vec(*c, *d);
             *b = rotr63(veorq_u64(*b, *c));
         }
@@ -264,10 +271,12 @@ unsafe fn compress_into_neon(x: &Block, y: &Block, out: &mut Block, xor_out: boo
         c1: &mut uint64x2_t,
         d0: &mut uint64x2_t,
         d1: &mut uint64x2_t,
+        shuf24: uint8x16_t,
+        shuf16: uint8x16_t,
     ) {
         unsafe {
-            g_round_vec(a0, b0, c0, d0);
-            g_round_vec(a1, b1, c1, d1);
+            g_round_vec(a0, b0, c0, d0, shuf24, shuf16);
+            g_round_vec(a1, b1, c1, d1, shuf24, shuf16);
 
             let mut rb0 = vextq_u64::<1>(*b0, *b1);
             let mut rb1 = vextq_u64::<1>(*b1, *b0);
@@ -276,8 +285,8 @@ unsafe fn compress_into_neon(x: &Block, y: &Block, out: &mut Block, xor_out: boo
             let mut rd0 = vextq_u64::<1>(*d1, *d0);
             let mut rd1 = vextq_u64::<1>(*d0, *d1);
 
-            g_round_vec(a0, &mut rb0, &mut rc0, &mut rd0);
-            g_round_vec(a1, &mut rb1, &mut rc1, &mut rd1);
+            g_round_vec(a0, &mut rb0, &mut rc0, &mut rd0, shuf24, shuf16);
+            g_round_vec(a1, &mut rb1, &mut rc1, &mut rd1, shuf24, shuf16);
 
             *b0 = vextq_u64::<1>(rb1, rb0);
             *b1 = vextq_u64::<1>(rb0, rb1);
@@ -289,68 +298,77 @@ unsafe fn compress_into_neon(x: &Block, y: &Block, out: &mut Block, xor_out: boo
     }
 
     unsafe {
-        let mut r = [vdupq_n_u64(0); 64];
-        let mut z = [vdupq_n_u64(0); 64];
-        for i in 0..64 {
-            let vx = vld1q_u64(x.as_ptr().add(i * 2));
-            let vy = vld1q_u64(y.as_ptr().add(i * 2));
-            let vr = veorq_u64(vx, vy);
-            r[i] = vr;
-            z[i] = vr;
-        }
+        // Byte-rotation masks for rotr24 (3 bytes) and rotr16 (2 bytes) on each 64-bit lane.
+        const SHUF24: [u8; 16] = [3, 4, 5, 6, 7, 0, 1, 2, 11, 12, 13, 14, 15, 8, 9, 10];
+        const SHUF16: [u8; 16] = [2, 3, 4, 5, 6, 7, 0, 1, 10, 11, 12, 13, 14, 15, 8, 9];
+        let shuf24 = vld1q_u8(SHUF24.as_ptr());
+        let shuf16 = vld1q_u8(SHUF16.as_ptr());
+
+        let mut r = std::mem::MaybeUninit::<[uint64x2_t; 64]>::uninit();
+        let mut z = std::mem::MaybeUninit::<[uint64x2_t; 64]>::uninit();
+        let rp = r.as_mut_ptr() as *mut uint64x2_t;
+        let zp = z.as_mut_ptr() as *mut uint64x2_t;
+
+        // Fuse x ^ y directly with row permutation (avoids one full 1 KiB load/store pass).
         for row in 0..8 {
             let base = row * 8;
-            let (mut a0, mut a1, mut b0, mut b1, mut c0, mut c1, mut d0, mut d1) = (
-                z[base],
-                z[base + 1],
-                z[base + 2],
-                z[base + 3],
-                z[base + 4],
-                z[base + 5],
-                z[base + 6],
-                z[base + 7],
-            );
-            permute_8x2(&mut a0, &mut a1, &mut b0, &mut b1, &mut c0, &mut c1, &mut d0, &mut d1);
-            z[base] = a0;
-            z[base + 1] = a1;
-            z[base + 2] = b0;
-            z[base + 3] = b1;
-            z[base + 4] = c0;
-            z[base + 5] = c1;
-            z[base + 6] = d0;
-            z[base + 7] = d1;
+            let mut a0 = veorq_u64(vld1q_u64(x.as_ptr().add(base * 2)), vld1q_u64(y.as_ptr().add(base * 2)));
+            let mut a1 = veorq_u64(vld1q_u64(x.as_ptr().add((base + 1) * 2)), vld1q_u64(y.as_ptr().add((base + 1) * 2)));
+            let mut b0 = veorq_u64(vld1q_u64(x.as_ptr().add((base + 2) * 2)), vld1q_u64(y.as_ptr().add((base + 2) * 2)));
+            let mut b1 = veorq_u64(vld1q_u64(x.as_ptr().add((base + 3) * 2)), vld1q_u64(y.as_ptr().add((base + 3) * 2)));
+            let mut c0 = veorq_u64(vld1q_u64(x.as_ptr().add((base + 4) * 2)), vld1q_u64(y.as_ptr().add((base + 4) * 2)));
+            let mut c1 = veorq_u64(vld1q_u64(x.as_ptr().add((base + 5) * 2)), vld1q_u64(y.as_ptr().add((base + 5) * 2)));
+            let mut d0 = veorq_u64(vld1q_u64(x.as_ptr().add((base + 6) * 2)), vld1q_u64(y.as_ptr().add((base + 6) * 2)));
+            let mut d1 = veorq_u64(vld1q_u64(x.as_ptr().add((base + 7) * 2)), vld1q_u64(y.as_ptr().add((base + 7) * 2)));
+            rp.add(base).write(a0);
+            rp.add(base + 1).write(a1);
+            rp.add(base + 2).write(b0);
+            rp.add(base + 3).write(b1);
+            rp.add(base + 4).write(c0);
+            rp.add(base + 5).write(c1);
+            rp.add(base + 6).write(d0);
+            rp.add(base + 7).write(d1);
+            permute_8x2(&mut a0, &mut a1, &mut b0, &mut b1, &mut c0, &mut c1, &mut d0, &mut d1, shuf24, shuf16);
+            zp.add(base).write(a0);
+            zp.add(base + 1).write(a1);
+            zp.add(base + 2).write(b0);
+            zp.add(base + 3).write(b1);
+            zp.add(base + 4).write(c0);
+            zp.add(base + 5).write(c1);
+            zp.add(base + 6).write(d0);
+            zp.add(base + 7).write(d1);
         }
+
+        // Fuse column permutation directly with final XOR & store into `out`.
         for col in 0..8 {
-            let (mut a0, mut a1, mut b0, mut b1, mut c0, mut c1, mut d0, mut d1) = (
-                z[col],
-                z[col + 8],
-                z[col + 16],
-                z[col + 24],
-                z[col + 32],
-                z[col + 40],
-                z[col + 48],
-                z[col + 56],
-            );
-            permute_8x2(&mut a0, &mut a1, &mut b0, &mut b1, &mut c0, &mut c1, &mut d0, &mut d1);
-            z[col] = a0;
-            z[col + 8] = a1;
-            z[col + 16] = b0;
-            z[col + 24] = b1;
-            z[col + 32] = c0;
-            z[col + 40] = c1;
-            z[col + 48] = d0;
-            z[col + 56] = d1;
+            let mut a0 = *zp.add(col);
+            let mut a1 = *zp.add(col + 8);
+            let mut b0 = *zp.add(col + 16);
+            let mut b1 = *zp.add(col + 24);
+            let mut c0 = *zp.add(col + 32);
+            let mut c1 = *zp.add(col + 40);
+            let mut d0 = *zp.add(col + 48);
+            let mut d1 = *zp.add(col + 56);
+            permute_8x2(&mut a0, &mut a1, &mut b0, &mut b1, &mut c0, &mut c1, &mut d0, &mut d1, shuf24, shuf16);
+            zp.add(col).write(a0);
+            zp.add(col + 8).write(a1);
+            zp.add(col + 16).write(b0);
+            zp.add(col + 24).write(b1);
+            zp.add(col + 32).write(c0);
+            zp.add(col + 40).write(c1);
+            zp.add(col + 48).write(d0);
+            zp.add(col + 56).write(d1);
         }
         if xor_out {
             for i in 0..64 {
                 let p = out.as_mut_ptr().add(i * 2);
                 let prev = vld1q_u64(p);
-                vst1q_u64(p, veorq_u64(prev, veorq_u64(r[i], z[i])));
+                vst1q_u64(p, veorq_u64(prev, veorq_u64(*rp.add(i), *zp.add(i))));
             }
         } else {
             for i in 0..64 {
                 let p = out.as_mut_ptr().add(i * 2);
-                vst1q_u64(p, veorq_u64(r[i], z[i]));
+                vst1q_u64(p, veorq_u64(*rp.add(i), *zp.add(i)));
             }
         }
     }
@@ -494,16 +512,19 @@ pub(super) fn derive(
         let mut addr_counter = 0u64;
         let mut addr_block = [0u64; 128];
         let mut addr_batch = usize::MAX;
+        let lane_base = lane * lane_length;
+        let slice_base = slice * segment_length;
+        let start_pos = if pass == 0 || slice == 3 { 0 } else { (slice + 1) * segment_length };
         for index in starting_index..segment_length {
-            let curr_offset = lane * lane_length + slice * segment_length + index;
-            let prev_offset = if curr_offset.is_multiple_of(lane_length) {
-                curr_offset + lane_length - 1
+            let curr_offset = lane_base + slice_base + index;
+            let prev_offset = if slice == 0 && index == 0 {
+                lane_base + lane_length - 1
             } else {
                 curr_offset - 1
             };
 
             let (j1, j2) = if data_independent {
-                let batch = index / 128;
+                let batch = index >> 7;
                 if batch != addr_batch {
                     addr_counter += 1;
                     let mut input_block = [0u64; 128];
@@ -518,7 +539,7 @@ pub(super) fn derive(
                     addr_block = compress(&zero, &inner);
                     addr_batch = batch;
                 }
-                let w = addr_block[index % 128];
+                let w = addr_block[index & 127];
                 ((w & 0xffff_ffff) as u32, (w >> 32) as u32)
             } else {
                 // SAFETY: `prev_offset` is in the same lane (already written) or prior slice.
@@ -526,14 +547,14 @@ pub(super) fn derive(
                 ((w & 0xffff_ffff) as u32, (w >> 32) as u32)
             };
 
-            let ref_lane = if pass == 0 && slice == 0 { lane } else { (j2 as usize) % p };
+            let ref_lane = if pass == 0 && slice == 0 || p == 1 { lane } else { (j2 as usize) % p };
             let ref_area = if pass == 0 {
                 if slice == 0 {
                     index - 1
                 } else if ref_lane == lane {
-                    slice * segment_length + index - 1
+                    slice_base + index - 1
                 } else {
-                    slice * segment_length - usize::from(index == 0)
+                    slice_base - usize::from(index == 0)
                 }
             } else if ref_lane == lane {
                 lane_length - segment_length + index - 1
@@ -544,8 +565,8 @@ pub(super) fn derive(
             let x = ((j1 as u64) * (j1 as u64)) >> 32;
             let y = ((ref_area as u64) * x) >> 32;
             let rel_pos = (ref_area as u64) - 1 - y;
-            let start_pos = if pass == 0 || slice == 3 { 0 } else { (slice + 1) * segment_length };
-            let ref_index = (start_pos + rel_pos as usize) % lane_length;
+            let sum_pos = start_pos + rel_pos as usize;
+            let ref_index = if sum_pos >= lane_length { sum_pos - lane_length } else { sum_pos };
             let ref_offset = ref_lane * lane_length + ref_index;
 
             // SAFETY: `prev_offset` and `ref_offset` are disjoint from `curr_offset` and from all other
@@ -559,41 +580,15 @@ pub(super) fn derive(
         }
     }
 
-    let parallel = p > 1 && segment_length >= 64;
+    let max_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let workers = p.min(max_threads);
+    let parallel = workers > 1 && segment_length >= 64;
     let shared = SharedBlocks(blocks.as_mut_ptr());
-    let run_lane_all_passes = |lane: usize, barrier: Option<&std::sync::Barrier>| {
-        for pass in 0..passes {
-            for slice in 0..4usize {
-                let data_independent =
-                    variant == Variant::Argon2i || (variant == Variant::Argon2id && pass == 0 && slice < 2);
-                let starting_index = if pass == 0 && slice == 0 { 2 } else { 0 };
-                unsafe {
-                    fill_lane_segment(
-                        shared.0,
-                        p,
-                        segment_length,
-                        lane_length,
-                        memory_blocks,
-                        passes,
-                        variant,
-                        pass,
-                        slice,
-                        lane,
-                        data_independent,
-                        starting_index,
-                    );
-                }
-                if let Some(b) = barrier {
-                    b.wait();
-                }
-            }
-        }
-    };
     if parallel {
-        let barrier = std::sync::Barrier::new(p);
+        let barrier = std::sync::Barrier::new(workers);
         let ptr = &shared;
         std::thread::scope(|scope| {
-            for lane in 1..p {
+            for worker_id in 1..workers {
                 let barrier = &barrier;
                 scope.spawn(move || {
                     for pass in 0..passes {
@@ -601,28 +596,59 @@ pub(super) fn derive(
                             let data_independent =
                                 variant == Variant::Argon2i || (variant == Variant::Argon2id && pass == 0 && slice < 2);
                             let starting_index = if pass == 0 && slice == 0 { 2 } else { 0 };
-                            unsafe {
-                                fill_lane_segment(
-                                    ptr.0,
-                                    p,
-                                    segment_length,
-                                    lane_length,
-                                    memory_blocks,
-                                    passes,
-                                    variant,
-                                    pass,
-                                    slice,
-                                    lane,
-                                    data_independent,
-                                    starting_index,
-                                );
+                            let mut lane = worker_id;
+                            while lane < p {
+                                unsafe {
+                                    fill_lane_segment(
+                                        ptr.0,
+                                        p,
+                                        segment_length,
+                                        lane_length,
+                                        memory_blocks,
+                                        passes,
+                                        variant,
+                                        pass,
+                                        slice,
+                                        lane,
+                                        data_independent,
+                                        starting_index,
+                                    );
+                                }
+                                lane += workers;
                             }
                             barrier.wait();
                         }
                     }
                 });
             }
-            run_lane_all_passes(0, Some(&barrier));
+            for pass in 0..passes {
+                for slice in 0..4usize {
+                    let data_independent =
+                        variant == Variant::Argon2i || (variant == Variant::Argon2id && pass == 0 && slice < 2);
+                    let starting_index = if pass == 0 && slice == 0 { 2 } else { 0 };
+                    let mut lane = 0usize;
+                    while lane < p {
+                        unsafe {
+                            fill_lane_segment(
+                                ptr.0,
+                                p,
+                                segment_length,
+                                lane_length,
+                                memory_blocks,
+                                passes,
+                                variant,
+                                pass,
+                                slice,
+                                lane,
+                                data_independent,
+                                starting_index,
+                            );
+                        }
+                        lane += workers;
+                    }
+                    barrier.wait();
+                }
+            }
         });
     } else {
         for pass in 0..passes {
