@@ -16,9 +16,10 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use hyper_util::client::legacy::connect::dns::{GaiResolver, Name};
+use rustc_hash::FxHashMap;
 use tokio::sync::watch;
 use tower_service::Service;
 
@@ -195,18 +196,28 @@ pub(crate) fn served_locally() {
     });
 }
 
+/// Short-TTL positive DNS cache for production `TimedResolver::new()`:
+/// avoids repeated `getaddrinfo` blocking-pool round-trips on reconnects and
+/// across partitioned connection pools while bounding staleness.
+const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
+const DNS_CACHE_CAP: usize = 512;
+
+type DnsCache = Arc<Mutex<FxHashMap<Box<str>, (Arc<[SocketAddr]>, Instant)>>>;
+
 /// Host name resolution for the connector: `getaddrinfo` (hyper's resolver)
 /// with one lookup per name in flight at a time, so concurrent connects to
 /// one host (a page's six parallel connections to a fresh origin, each of
 /// which hyper resolves on its own) share a single `getaddrinfo` instead of
 /// each running one on a blocking-pool thread; `localhost` is loopback
-/// without a lookup (RFC 6761), in `getaddrinfo`'s order. Nothing is kept
-/// once a lookup ends (no cache): every later connect resolves again. Each
-/// connect notes the lookup's times on the connection it opens.
+/// without a lookup (RFC 6761), in `getaddrinfo`'s order. `TimedResolver::new`
+/// keeps a bounded short-TTL cache of resolved addresses (invalidated on
+/// network changes); `TimedResolver::over` is uncached for custom resolvers.
+/// Each connect notes the lookup's times on the connection it opens.
 #[derive(Clone)]
 pub(crate) struct TimedResolver<R = GaiResolver> {
     inner: R,
     inflight: Inflight,
+    cache: Option<DnsCache>,
 }
 
 /// Addresses of one lookup, shared by the connects that waited for it.
@@ -219,13 +230,24 @@ type Addrs = std::vec::IntoIter<SocketAddr>;
 
 impl TimedResolver {
     pub(crate) fn new() -> Self {
-        Self::over(GaiResolver::new())
+        TimedResolver {
+            inner: GaiResolver::new(),
+            inflight: Inflight::default(),
+            cache: Some(DnsCache::default()),
+        }
+    }
+
+    pub(crate) fn clear_cache(&self) {
+        if let Some(cache) = &self.cache {
+            cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
     }
 }
 
 impl<R> TimedResolver<R> {
+    #[cfg(test)]
     pub(crate) fn over(inner: R) -> Self {
-        TimedResolver { inner, inflight: Inflight::default() }
+        TimedResolver { inner, inflight: Inflight::default(), cache: None }
     }
 }
 
@@ -301,8 +323,27 @@ where
             }
             result
         };
-        if let Some(addrs) = loopback(name.as_str()) {
+        let host = name.as_str();
+        if let Some(addrs) = loopback(host) {
             return Box::pin(std::future::ready(noted(Ok(addrs.into_iter()))));
+        }
+        // IP literals need no `getaddrinfo` call; check before cache/inflight.
+        if !host.is_empty() && (host.as_bytes()[0].is_ascii_digit() || host.contains(':')) {
+            let unbracketed = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
+            if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+                return Box::pin(std::future::ready(noted(Ok(vec![SocketAddr::new(ip, 0)].into_iter()))));
+            }
+        }
+        if let Some(cache) = &self.cache {
+            let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((addrs, at)) = map.get(name.as_str()) {
+                if at.elapsed() < DNS_CACHE_TTL {
+                    let out = addrs.to_vec().into_iter();
+                    drop(map);
+                    return Box::pin(std::future::ready(noted(Ok(out))));
+                }
+                map.remove(name.as_str());
+            }
         }
         let mut inflight = self.inflight.lock().unwrap();
         if let Some(rx) = inflight.get(name.as_str()) {
@@ -320,12 +361,27 @@ where
             });
         }
         let (tx, rx) = watch::channel(None);
-        inflight.insert(name.as_str().into(), rx);
+        let key: Box<str> = name.as_str().into();
+        inflight.insert(key.clone(), rx);
         drop(inflight);
-        let leader = Leader { inflight: self.inflight.clone(), name: name.as_str().into(), tx };
+        let leader = Leader { inflight: self.inflight.clone(), name: key.clone(), tx };
+        let cache = self.cache.clone();
         let resolving = self.inner.call(name);
         Box::pin(async move {
             let result = resolving.await.map(|addrs| addrs.collect::<Vec<_>>());
+            if let (Ok(addrs), Some(cache)) = (&result, cache) {
+                if !addrs.is_empty() {
+                    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if map.len() >= DNS_CACHE_CAP {
+                        let now = Instant::now();
+                        map.retain(|_, (_, at)| now.saturating_duration_since(*at) < DNS_CACHE_TTL);
+                        if map.len() >= DNS_CACHE_CAP {
+                            map.clear();
+                        }
+                    }
+                    map.insert(key, (Arc::from(addrs.as_slice()), Instant::now()));
+                }
+            }
             leader.finish(&result);
             noted(result.map(Vec::into_iter))
         })

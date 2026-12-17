@@ -46,12 +46,205 @@ pub enum PolicySource {
     Meta,
 }
 
+const KW_UNSAFE_INLINE: u16 = 1 << 0;
+const KW_UNSAFE_EVAL: u16 = 1 << 1;
+const KW_WASM_UNSAFE_EVAL: u16 = 1 << 2;
+const KW_TRUSTED_TYPES_EVAL: u16 = 1 << 3;
+const KW_STRICT_DYNAMIC: u16 = 1 << 4;
+const KW_STRICT_DYNAMIC_URL: u16 = 1 << 5;
+const KW_UNSAFE_HASHES: u16 = 1 << 6;
+const KW_REPORT_SAMPLE: u16 = 1 << 7;
+const KW_INLINE_SPECULATION_RULES: u16 = 1 << 8;
+const KW_UNSAFE_WEBTRANSPORT_HASHES: u16 = 1 << 9;
+const KW_REPORT_SHA256: u16 = 1 << 10;
+const KW_REPORT_SHA384: u16 = 1 << 11;
+const KW_REPORT_SHA512: u16 = 1 << 12;
+
+#[derive(Clone, Debug)]
+enum ParsedPort {
+    None,
+    Any,
+    Exact(u16),
+}
+
+#[derive(Clone, Debug)]
+enum ParsedHost {
+    Any,
+    WildcardSub(String),
+    Exact(String),
+}
+
+#[derive(Clone, Debug)]
+enum ParsedPath {
+    Empty,
+    Prefix(String),
+    Exact(String),
+}
+
+#[derive(Clone, Debug)]
+enum ParsedSource {
+    Wildcard,
+    SelfKw,
+    Scheme(String),
+    Host {
+        scheme: Option<String>,
+        host: ParsedHost,
+        port: ParsedPort,
+        path: ParsedPath,
+    },
+}
+
+#[derive(Clone, Debug, Default)]
+struct ParsedDirective {
+    flags: u16,
+    is_none: bool,
+    url_sources: Vec<ParsedSource>,
+    nonces: Vec<String>,
+    hashes: Vec<(HashAlgorithm, String)>,
+    eval_hashes: Vec<(HashAlgorithm, String)>,
+    url_hashes: Vec<(HashAlgorithm, String)>,
+    ed25519_keys: Vec<String>,
+}
+
+impl ParsedDirective {
+    #[inline]
+    fn has(&self, flag: u16) -> bool {
+        (self.flags & flag) != 0
+    }
+
+    fn parse(list: &[String]) -> Self {
+        let mut p = ParsedDirective::default();
+        if list.is_empty() || (list.len() == 1 && list[0].eq_ignore_ascii_case("'none'")) {
+            p.is_none = true;
+            return p;
+        }
+        for expr in list {
+            if expr == "*" {
+                p.url_sources.push(ParsedSource::Wildcard);
+                continue;
+            }
+            if expr.starts_with('\'') {
+                if expr.eq_ignore_ascii_case("'self'") {
+                    p.url_sources.push(ParsedSource::SelfKw);
+                } else if expr.eq_ignore_ascii_case("'unsafe-inline'") {
+                    p.flags |= KW_UNSAFE_INLINE;
+                } else if expr.eq_ignore_ascii_case("'unsafe-eval'") {
+                    p.flags |= KW_UNSAFE_EVAL;
+                } else if expr.eq_ignore_ascii_case("'wasm-unsafe-eval'") {
+                    p.flags |= KW_WASM_UNSAFE_EVAL;
+                } else if expr.eq_ignore_ascii_case("'trusted-types-eval'") {
+                    p.flags |= KW_TRUSTED_TYPES_EVAL;
+                } else if expr.eq_ignore_ascii_case("'strict-dynamic'") {
+                    p.flags |= KW_STRICT_DYNAMIC;
+                } else if expr.eq_ignore_ascii_case("'strict-dynamic-url'") {
+                    p.flags |= KW_STRICT_DYNAMIC_URL;
+                } else if expr.eq_ignore_ascii_case("'unsafe-hashes'") {
+                    p.flags |= KW_UNSAFE_HASHES;
+                } else if expr.eq_ignore_ascii_case("'report-sample'") {
+                    p.flags |= KW_REPORT_SAMPLE;
+                } else if expr.eq_ignore_ascii_case("'inline-speculation-rules'") {
+                    p.flags |= KW_INLINE_SPECULATION_RULES;
+                } else if expr.eq_ignore_ascii_case("'unsafe-webtransport-hashes'") {
+                    p.flags |= KW_UNSAFE_WEBTRANSPORT_HASHES;
+                } else if expr.eq_ignore_ascii_case("'report-sha256'") {
+                    p.flags |= KW_REPORT_SHA256;
+                } else if expr.eq_ignore_ascii_case("'report-sha384'") {
+                    p.flags |= KW_REPORT_SHA384;
+                } else if expr.eq_ignore_ascii_case("'report-sha512'") {
+                    p.flags |= KW_REPORT_SHA512;
+                } else if let Some(n) = nonce_value(expr) {
+                    p.nonces.push(n.to_owned());
+                } else if let Some((alg, val)) = hash_source(expr) {
+                    p.hashes.push((alg, normalize_base64(val)));
+                } else if let Some((alg, val)) = eval_hash_source(expr) {
+                    p.eval_hashes.push((alg, normalize_base64(val)));
+                } else if let Some((alg, val)) = url_hash_source(expr) {
+                    p.url_hashes.push((alg, normalize_base64(val)));
+                } else if let Some(inner) = expr.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+                    if let Some((alg, key)) = inner.split_once('-') {
+                        if alg.eq_ignore_ascii_case("ed25519") {
+                            p.ed25519_keys.push(normalize_base64(key));
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some(name) = expr.strip_suffix(':') {
+                if is_scheme(name) {
+                    p.url_sources.push(ParsedSource::Scheme(name.to_ascii_lowercase()));
+                }
+                continue;
+            }
+            let (scheme, rest) = match expr.find("://") {
+                Some(i) if is_scheme(&expr[..i]) => (Some(expr[..i].to_ascii_lowercase()), &expr[i + 3..]),
+                Some(_) => continue,
+                None => (None, expr.as_str()),
+            };
+            let host_end = rest.find([':', '/']).unwrap_or(rest.len());
+            let host_pattern = &rest[..host_end];
+            if host_pattern.is_empty()
+                || !host_pattern.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'*'))
+            {
+                continue;
+            }
+            let host = if host_pattern == "*" {
+                ParsedHost::Any
+            } else if let Some(sub) = host_pattern.strip_prefix("*.") {
+                ParsedHost::WildcardSub(sub.to_owned())
+            } else {
+                ParsedHost::Exact(host_pattern.to_owned())
+            };
+            let mut tail = &rest[host_end..];
+            let port = match tail.strip_prefix(':') {
+                Some(after) => {
+                    let end = after.find('/').unwrap_or(after.len());
+                    let port_str = &after[..end];
+                    tail = &after[end..];
+                    if port_str == "*" {
+                        ParsedPort::Any
+                    } else if let Ok(n) = port_str.parse::<u16>() {
+                        ParsedPort::Exact(n)
+                    } else {
+                        continue;
+                    }
+                }
+                None => ParsedPort::None,
+            };
+            let path = if tail.is_empty() {
+                ParsedPath::Empty
+            } else {
+                let decoded = if tail.as_bytes().contains(&b'%') {
+                    percent_encoding::percent_decode_str(tail).decode_utf8_lossy().into_owned()
+                } else {
+                    tail.to_owned()
+                };
+                if decoded.ends_with('/') {
+                    ParsedPath::Prefix(decoded)
+                } else {
+                    ParsedPath::Exact(decoded)
+                }
+            };
+            p.url_sources.push(ParsedSource::Host { scheme, host, port, path });
+        }
+        p
+    }
+}
+
 /// One directive: its lowercased name and its value tokens, as written.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Directive {
     pub name: String,
     pub value: Vec<String>,
+    parsed: ParsedDirective,
 }
+
+impl PartialEq for Directive {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.value == other.value
+    }
+}
+
+impl Eq for Directive {}
 
 /// One parsed policy (CSP3 §2.2.1 "parse a serialized CSP").
 #[derive(Clone, Debug)]
@@ -62,6 +255,7 @@ pub struct Policy {
     /// The serialization as delivered (stripped of surrounding whitespace): the violation's
     /// `originalPolicy`.
     pub text: String,
+    has_block_all_mixed_content: bool,
 }
 
 fn is_ascii_ws(c: char) -> bool {
@@ -100,10 +294,12 @@ impl Policy {
             if source == PolicySource::Meta && matches!(name.as_str(), "report-uri" | "frame-ancestors" | "sandbox") {
                 continue;
             }
-            let value = rest.split(is_ascii_ws).filter(|v| !v.is_empty()).map(str::to_owned).collect();
-            directives.push(Directive { name, value });
+            let value: Vec<String> = rest.split(is_ascii_ws).filter(|v| !v.is_empty()).map(str::to_owned).collect();
+            let parsed = ParsedDirective::parse(&value);
+            directives.push(Directive { name, value, parsed });
         }
-        Policy { directives, disposition, source, text: text.trim_matches(is_ascii_ws).to_owned() }
+        let has_block_all_mixed_content = directives.iter().any(|d| d.name == "block-all-mixed-content");
+        Policy { directives, disposition, source, text: text.trim_matches(is_ascii_ws).to_owned(), has_block_all_mixed_content }
     }
 
     /// The directive named `name` (lowercase).
@@ -521,10 +717,15 @@ impl PolicyList {
         for policy in &self.policies {
             let Some(directive) = policy.directive_for("script-src-elem") else { continue };
             // CSP Integrity: report only the strongest algorithm requested by the policy.
-            let strongest = [("'report-sha512'", "sha512"), ("'report-sha384'", "sha384"), ("'report-sha256'", "sha256")]
-                .into_iter()
-                .find(|(keyword, _)| has_keyword(&directive.value, keyword))
-                .map(|(_, algorithm)| algorithm);
+            let strongest = if directive.parsed.has(KW_REPORT_SHA512) {
+                Some("sha512")
+            } else if directive.parsed.has(KW_REPORT_SHA384) {
+                Some("sha384")
+            } else if directive.parsed.has(KW_REPORT_SHA256) {
+                Some("sha256")
+            } else {
+                None
+            };
             if let Some(algorithm) = strongest {
                 out.push((policy.report_to(), vec![algorithm]));
             }
@@ -574,7 +775,7 @@ impl PolicyList {
             let autoupgrades = url.scheme() == "http"
                 && ((request.dest == RequestDest::Image && !request.is_imageset)
                     || (request.dest == RequestDest::Media && !request.is_track));
-            if policy.directive("block-all-mixed-content").is_some()
+            if policy.has_block_all_mixed_content
                 && self.self_origin.as_ref().is_some_and(|o| o.scheme == "https")
                 && !crate::secure_context::is_potentially_trustworthy_url(url)
                 && !autoupgrades
@@ -638,33 +839,36 @@ impl PolicyList {
     /// for another. A nonce matches only the request's attributed one
     /// ([`ScriptInitiator::nonce`]).
     fn request_allowed_by(&self, directive: &Directive, request: &CspRequest, url: &Url) -> bool {
-        let list = &directive.value;
+        let parsed = &directive.parsed;
         // A `<link rel=prefetch>` matches its own nonce too (Chrome).
         let nonce_applies =
             request.dest.is_script_like() || matches!(request.dest, RequestDest::Style | RequestDest::Prefetch);
-        if nonce_applies && request.initiator.nonce().is_some_and(|nonce| nonce_matches(list, nonce)) {
+        if nonce_applies && !parsed.nonces.is_empty() && request.initiator.nonce().is_some_and(|nonce| parsed.nonces.iter().any(|n| n == nonce)) {
             return true;
         }
         if request.dest.is_script_like() {
-            if integrity_matches(list, &request.integrity) || ed25519_matches(list, &request.integrity) {
+            if !request.integrity.is_empty()
+                && ((!parsed.hashes.is_empty() && integrity_matches_parsed(&parsed.hashes, &request.integrity))
+                    || (!parsed.ed25519_keys.is_empty() && ed25519_matches_parsed(&parsed.ed25519_keys, &request.integrity)))
+            {
                 return true;
             }
-            let strict_dynamic = has_keyword(list, "'strict-dynamic'");
-            let strict_dynamic_url = has_keyword(list, "'strict-dynamic-url'");
+            let strict_dynamic = parsed.has(KW_STRICT_DYNAMIC);
+            let strict_dynamic_url = parsed.has(KW_STRICT_DYNAMIC_URL);
             if (strict_dynamic || strict_dynamic_url) && !request.initiator.parser_inserted() {
                 return true;
             }
-            if url_hash_matches(list, request, url) {
+            if !parsed.url_hashes.is_empty() && url_hash_matches_parsed(&parsed.url_hashes, request, url) {
                 return true;
             }
-            if strict_dynamic || strict_dynamic_url || has_url_hash(list) {
+            if strict_dynamic || strict_dynamic_url || !parsed.url_hashes.is_empty() {
                 return false;
             }
         }
         if request.webtransport_hashes {
-            return has_keyword(list, "'unsafe-webtransport-hashes'");
+            return parsed.has(KW_UNSAFE_WEBTRANSPORT_HASHES);
         }
-        url_matches_source_list(list, url, self.self_origin.as_ref(), request.redirected)
+        url_matches_parsed(parsed, url, self.self_origin.as_ref(), request.redirected)
     }
 
     /// A `<link rel=prefetch>` that the policy's `default-src` does not allow: Chrome allows it
@@ -674,8 +878,9 @@ impl PolicyList {
     /// nonce-source matches the link's nonce.
     fn prefetch_allowed_by_any(&self, policy: &Policy, request: &CspRequest, url: &Url) -> bool {
         PREFETCH_DIRECTIVES.iter().filter_map(|name| policy.directive(name)).any(|directive| {
-            request.initiator.nonce().is_some_and(|nonce| nonce_matches(&directive.value, nonce))
-                || url_matches_source_list(&directive.value, url, self.self_origin.as_ref(), request.redirected)
+            let parsed = &directive.parsed;
+            (!parsed.nonces.is_empty() && request.initiator.nonce().is_some_and(|nonce| parsed.nonces.iter().any(|n| n == nonce)))
+                || url_matches_parsed(parsed, url, self.self_origin.as_ref(), request.redirected)
         })
     }
 
@@ -702,12 +907,13 @@ impl PolicyList {
     fn inline_check_with(&self, kind: InlineKind, nonce: &str, source: &str, script_inserted: bool) -> CheckOutcome {
         let mut outcome = CheckOutcome::default();
         let effective = kind.effective_directive();
+        let mut cache = DigestCache::new(source.as_bytes());
         for policy in &self.policies {
             let Some(directive) = policy.directive_for(effective) else { continue };
-            if script_inserted && has_keyword(&directive.value, "'strict-dynamic'") {
+            if script_inserted && directive.parsed.has(KW_STRICT_DYNAMIC) {
                 continue;
             }
-            if element_matches_source_list(&directive.value, kind, nonce, source) {
+            if element_matches_parsed(&directive.parsed, kind, nonce, &mut cache) {
                 continue;
             }
             let sample = sample_of(directive, source);
@@ -728,26 +934,27 @@ impl PolicyList {
     /// [`Self::eval_check`], allowing `'trusted-types-eval'` per policy when `trusted_types_enforced` is true.
     pub fn eval_check_with_trusted_types(&self, source: &str, trusted_types_enforced: bool) -> CheckOutcome {
         if trusted_types_enforced {
-            self.compile_check(source, "eval", &["'unsafe-eval'", "'trusted-types-eval'"])
+            self.compile_check(source, "eval", KW_UNSAFE_EVAL | KW_TRUSTED_TYPES_EVAL)
         } else {
-            self.compile_check(source, "eval", &["'unsafe-eval'"])
+            self.compile_check(source, "eval", KW_UNSAFE_EVAL)
         }
     }
 
     /// CSP3 §4.5 "EnsureCSPDoesNotBlockWasmByteCompilation".
     pub fn wasm_eval_check(&self) -> CheckOutcome {
-        self.compile_check("", "wasm-eval", &["'unsafe-eval'", "'wasm-unsafe-eval'"])
+        self.compile_check("", "wasm-eval", KW_UNSAFE_EVAL | KW_WASM_UNSAFE_EVAL)
     }
 
-    fn compile_check(&self, source: &str, blocked: &str, allow: &[&str]) -> CheckOutcome {
+    fn compile_check(&self, source: &str, blocked: &str, allow_flags: u16) -> CheckOutcome {
         let mut outcome = CheckOutcome::default();
+        let mut cache = DigestCache::new(source.as_bytes());
         for policy in &self.policies {
             let Some(directive) = policy.directive_for("script-src") else { continue };
-            if blocked == "eval" && has_eval_hash(&directive.value) {
-                if eval_hash_matches(&directive.value, source.as_bytes()) {
+            if blocked == "eval" && !directive.parsed.eval_hashes.is_empty() {
+                if eval_hash_matches_parsed(&directive.parsed.eval_hashes, &mut cache) {
                     continue;
                 }
-            } else if allow.iter().any(|k| has_keyword(&directive.value, k)) {
+            } else if (directive.parsed.flags & allow_flags) != 0 {
                 continue;
             }
             let sample = sample_of(directive, source);
@@ -784,7 +991,7 @@ impl PolicyList {
         for policy in &self.policies {
             let Some(directive) = policy.directive("frame-ancestors") else { continue };
             let refused = ancestors.iter().find(|ancestor| match ancestor {
-                Some(url) => !url_matches_source_list(&directive.value, url, self.self_origin.as_ref(), false),
+                Some(url) => !url_matches_parsed(&directive.parsed, url, self.self_origin.as_ref(), false),
                 None => true,
             });
             let Some(ancestor) = refused else { continue };
@@ -801,7 +1008,7 @@ impl PolicyList {
         let mut outcome = CheckOutcome::default();
         for policy in &self.policies {
             let Some(directive) = policy.directive(name) else { continue };
-            if url_matches_source_list(&directive.value, url, self.self_origin.as_ref(), redirected) {
+            if url_matches_parsed(&directive.parsed, url, self.self_origin.as_ref(), redirected) {
                 continue;
             }
             outcome.violations.push(self.violation(policy, directive, name, url.as_str(), url.as_str(), ""));
@@ -862,15 +1069,122 @@ impl PolicyList {
 
 /// The 40-character sample of `source` a directive with `'report-sample'` reports.
 fn sample_of(directive: &Directive, source: &str) -> String {
-    if has_keyword(&directive.value, "'report-sample'") {
+    if directive.parsed.has(KW_REPORT_SAMPLE) {
         source.chars().take(40).collect()
     } else {
         String::new()
     }
 }
 
-fn has_keyword(list: &[String], keyword: &str) -> bool {
-    list.iter().any(|e| e.eq_ignore_ascii_case(keyword))
+fn url_matches_parsed(parsed: &ParsedDirective, url: &Url, self_origin: Option<&SelfOrigin>, redirected: bool) -> bool {
+    if parsed.is_none || parsed.url_sources.is_empty() {
+        return false;
+    }
+    let scheme = url.scheme();
+    let host = url.host_str();
+    let url_port = url.port();
+    let url_port_or_default = url.port_or_known_default();
+    let url_path = url.path();
+    let mut decoded_path: Option<std::borrow::Cow<'_, str>> = None;
+    for src in &parsed.url_sources {
+        let matched = match src {
+            ParsedSource::Wildcard => {
+                matches!(scheme, "http" | "https" | "ws" | "wss") || self_origin.is_some_and(|o| o.scheme == scheme)
+            }
+            ParsedSource::SelfKw => {
+                let (Some(origin), Some(host)) = (self_origin, host) else { continue };
+                if !origin.host.eq_ignore_ascii_case(host) {
+                    false
+                } else if origin.scheme == scheme && origin.port == url_port_or_default {
+                    true
+                } else {
+                    let ports = origin.port == url_port_or_default
+                        || (origin.port == default_port(&origin.scheme) && url_port.is_none());
+                    let upgrade = matches!(scheme, "https" | "wss") || (origin.scheme == "http" && matches!(scheme, "http" | "ws"));
+                    ports && upgrade
+                }
+            }
+            ParsedSource::Scheme(name) => scheme_part_matches(name, scheme),
+            ParsedSource::Host { scheme: expr_scheme, host: host_pat, port, path } => {
+                let Some(host) = host else { continue };
+                let scheme_ok = match (expr_scheme.as_deref(), self_origin) {
+                    (Some(s), _) => scheme_part_matches(s, scheme),
+                    (None, Some(origin)) => scheme_part_matches(&origin.scheme, scheme),
+                    (None, None) => matches!(scheme, "http" | "https"),
+                };
+                if !scheme_ok {
+                    continue;
+                }
+                let host_ok = match host_pat {
+                    ParsedHost::Any => true,
+                    ParsedHost::WildcardSub(rest) => {
+                        host.len() > rest.len() + 1
+                            && host[host.len() - rest.len()..].eq_ignore_ascii_case(rest)
+                            && host.as_bytes()[host.len() - rest.len() - 1] == b'.'
+                    }
+                    ParsedHost::Exact(pat) => pat.eq_ignore_ascii_case(host),
+                };
+                if !host_ok {
+                    continue;
+                }
+                let port_ok = match *port {
+                    ParsedPort::None => url_port.is_none(),
+                    ParsedPort::Any => true,
+                    ParsedPort::Exact(n) => {
+                        if url_port == Some(n) {
+                            true
+                        } else {
+                            let effective = url_port.or_else(|| default_port(scheme));
+                            (url_port.is_none() && effective == Some(n))
+                                || (n == 80 && matches!(scheme, "https" | "wss") && effective == Some(443))
+                        }
+                    }
+                };
+                if !port_ok {
+                    continue;
+                }
+                if redirected {
+                    true
+                } else {
+                    match path {
+                        ParsedPath::Empty => true,
+                        ParsedPath::Prefix(prefix) => {
+                            if url_path.is_empty() {
+                                prefix == "/"
+                            } else {
+                                let target = decoded_path.get_or_insert_with(|| {
+                                    if url_path.as_bytes().contains(&b'%') {
+                                        percent_encoding::percent_decode_str(url_path).decode_utf8_lossy()
+                                    } else {
+                                        std::borrow::Cow::Borrowed(url_path)
+                                    }
+                                });
+                                target.starts_with(prefix.as_str())
+                            }
+                        }
+                        ParsedPath::Exact(exact) => {
+                            if url_path.is_empty() {
+                                exact == "/"
+                            } else {
+                                let target = decoded_path.get_or_insert_with(|| {
+                                    if url_path.as_bytes().contains(&b'%') {
+                                        percent_encoding::percent_decode_str(url_path).decode_utf8_lossy()
+                                    } else {
+                                        std::borrow::Cow::Borrowed(url_path)
+                                    }
+                                });
+                                target.as_ref() == exact.as_str()
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
 }
 
 /// CSP3 §6.7.2.5 "Does url match source list in origin with redirect count?".
@@ -1040,11 +1354,6 @@ pub fn url_matches_expression(expression: &str, url: &Url, self_origin: Option<&
     redirected || path_part_matches(path, url)
 }
 
-/// A nonce-source of `list` is `'nonce-<nonce>'` (the value compared case-sensitively).
-fn nonce_matches(list: &[String], nonce: &str) -> bool {
-    list.iter().any(|e| nonce_value(e) == Some(nonce))
-}
-
 /// The value of a nonce-source (`'nonce-<value>'`).
 fn nonce_value(expression: &str) -> Option<&str> {
     let prefix = expression.get(..7)?;
@@ -1064,23 +1373,76 @@ enum HashAlgorithm {
 
 impl HashAlgorithm {
     fn parse(name: &str) -> Option<HashAlgorithm> {
-        match name.to_ascii_lowercase().as_str() {
-            "sha256" => Some(HashAlgorithm::Sha256),
-            "sha384" => Some(HashAlgorithm::Sha384),
-            "sha512" => Some(HashAlgorithm::Sha512),
-            _ => None,
+        if name.eq_ignore_ascii_case("sha256") {
+            Some(HashAlgorithm::Sha256)
+        } else if name.eq_ignore_ascii_case("sha384") {
+            Some(HashAlgorithm::Sha384)
+        } else if name.eq_ignore_ascii_case("sha512") {
+            Some(HashAlgorithm::Sha512)
+        } else {
+            None
         }
     }
 
     fn digest(self, data: &[u8]) -> String {
         use base64::Engine as _;
         use sha2::Digest as _;
-        let bytes: Vec<u8> = match self {
-            HashAlgorithm::Sha256 => sha2::Sha256::digest(data).to_vec(),
-            HashAlgorithm::Sha384 => sha2::Sha384::digest(data).to_vec(),
-            HashAlgorithm::Sha512 => sha2::Sha512::digest(data).to_vec(),
+        match self {
+            HashAlgorithm::Sha256 => {
+                let d = sha2::Sha256::digest(data);
+                base64::engine::general_purpose::STANDARD.encode(d)
+            }
+            HashAlgorithm::Sha384 => {
+                let d = sha2::Sha384::digest(data);
+                base64::engine::general_purpose::STANDARD.encode(d)
+            }
+            HashAlgorithm::Sha512 => {
+                let d = sha2::Sha512::digest(data);
+                base64::engine::general_purpose::STANDARD.encode(d)
+            }
+        }
+    }
+
+    fn digest_normalized(self, data: &[u8]) -> String {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        match self {
+            HashAlgorithm::Sha256 => {
+                let d = sha2::Sha256::digest(data);
+                base64::engine::general_purpose::STANDARD_NO_PAD.encode(d)
+            }
+            HashAlgorithm::Sha384 => {
+                let d = sha2::Sha384::digest(data);
+                base64::engine::general_purpose::STANDARD_NO_PAD.encode(d)
+            }
+            HashAlgorithm::Sha512 => {
+                let d = sha2::Sha512::digest(data);
+                base64::engine::general_purpose::STANDARD_NO_PAD.encode(d)
+            }
+        }
+    }
+}
+
+/// Lazily computes each requested hash digest of `data` at most once per check.
+struct DigestCache<'a> {
+    data: &'a [u8],
+    sha256: Option<String>,
+    sha384: Option<String>,
+    sha512: Option<String>,
+}
+
+impl<'a> DigestCache<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, sha256: None, sha384: None, sha512: None }
+    }
+
+    fn get(&mut self, alg: HashAlgorithm) -> &str {
+        let slot = match alg {
+            HashAlgorithm::Sha256 => &mut self.sha256,
+            HashAlgorithm::Sha384 => &mut self.sha384,
+            HashAlgorithm::Sha512 => &mut self.sha512,
         };
-        base64::engine::general_purpose::STANDARD.encode(bytes)
+        slot.get_or_insert_with(|| alg.digest_normalized(self.data)).as_str()
     }
 }
 
@@ -1111,10 +1473,8 @@ pub fn has_eval_hash(list: &[String]) -> bool {
     list.iter().any(|e| eval_hash_source(e).is_some())
 }
 
-fn eval_hash_matches(list: &[String], data: &[u8]) -> bool {
-    list.iter()
-        .filter_map(|e| eval_hash_source(e))
-        .any(|(algorithm, expected)| normalize_base64(&algorithm.digest(data)) == normalize_base64(expected))
+fn eval_hash_matches_parsed(hashes: &[(HashAlgorithm, String)], cache: &mut DigestCache<'_>) -> bool {
+    hashes.iter().any(|(alg, expected)| cache.get(*alg) == expected.as_str())
 }
 
 /// A url-hash-source (`'url-sha256-<base64>'`): its algorithm and value.
@@ -1125,22 +1485,14 @@ fn url_hash_source(expression: &str) -> Option<(HashAlgorithm, &str)> {
     Some((HashAlgorithm::parse(algorithm)?, value))
 }
 
-fn has_url_hash(list: &[String]) -> bool {
-    list.iter().any(|e| url_hash_source(e).is_some())
-}
-
-fn url_hash_matches(list: &[String], request: &CspRequest, url: &Url) -> bool {
-    let candidates = [
-        Some(url.as_str()),
-        request.redirected.then_some(request.original_url.as_str()),
-        request.raw_url.as_deref(),
+fn url_hash_matches_parsed(hashes: &[(HashAlgorithm, String)], request: &CspRequest, url: &Url) -> bool {
+    let mut caches: [Option<DigestCache<'_>>; 3] = [
+        Some(DigestCache::new(url.as_str().as_bytes())),
+        request.redirected.then(|| DigestCache::new(request.original_url.as_str().as_bytes())),
+        request.raw_url.as_deref().map(|s| DigestCache::new(s.as_bytes())),
     ];
-    list.iter().filter_map(|e| url_hash_source(e)).any(|(algorithm, expected)| {
-        let expected = normalize_base64(expected);
-        candidates
-            .into_iter()
-            .flatten()
-            .any(|candidate| normalize_base64(&algorithm.digest(candidate.as_bytes())) == expected)
+    hashes.iter().any(|(alg, expected)| {
+        caches.iter_mut().flatten().any(|cache| cache.get(*alg) == expected.as_str())
     })
 }
 
@@ -1149,19 +1501,6 @@ fn hash_source(expression: &str) -> Option<(HashAlgorithm, &str)> {
     let inner = expression.strip_prefix('\'')?.strip_suffix('\'')?;
     let (algorithm, value) = inner.split_once('-')?;
     Some((HashAlgorithm::parse(algorithm)?, value))
-}
-
-/// The hash-sources of `list`.
-fn hash_sources(list: &[String]) -> impl Iterator<Item = (HashAlgorithm, &str)> + '_ {
-    list.iter().filter_map(|e| hash_source(e))
-}
-
-fn is_hash_source(expression: &str) -> bool {
-    hash_source(expression).is_some()
-}
-
-fn is_nonce_source(expression: &str) -> bool {
-    nonce_value(expression).is_some()
 }
 
 /// Base64 and base64url spell the same digest (Chrome compares them as one), padding aside.
@@ -1174,10 +1513,8 @@ fn normalize_base64(value: &str) -> String {
 }
 
 /// CSP3 §6.7.2.3 "Does integrity metadata match source list?": every hash of `integrity` is in
-/// `list` (and there is at least one).
-fn integrity_matches(list: &[String], integrity: &str) -> bool {
-    let sources: Vec<(HashAlgorithm, String)> =
-        hash_sources(list).map(|(a, v)| (a, normalize_base64(v))).collect();
+/// `sources` (and there is at least one).
+fn integrity_matches_parsed(sources: &[(HashAlgorithm, String)], integrity: &str) -> bool {
     if sources.is_empty() {
         return false;
     }
@@ -1198,6 +1535,12 @@ fn integrity_matches(list: &[String], integrity: &str) -> bool {
     any
 }
 
+#[cfg(test)]
+fn integrity_matches(list: &[String], integrity: &str) -> bool {
+    let parsed = ParsedDirective::parse(list);
+    integrity_matches_parsed(&parsed.hashes, integrity)
+}
+
 /// The unpadded standard-base64 form of the Ed25519 public keys (32 bytes) of `integrity`
 /// metadata (`ed25519-<base64>` tokens; others and malformed keys are not keys).
 fn ed25519_keys(integrity: &str) -> Vec<String> {
@@ -1213,55 +1556,44 @@ fn ed25519_keys(integrity: &str) -> Vec<String> {
 }
 
 /// Signature-based SRI's `'ed25519-<key>'` source expressions: the request's integrity metadata has
-/// at least one Ed25519 key, and every one of them is in `list`.
-fn ed25519_matches(list: &[String], integrity: &str) -> bool {
+/// at least one Ed25519 key, and every one of them is in `sources`.
+fn ed25519_matches_parsed(sources: &[String], integrity: &str) -> bool {
+    if sources.is_empty() {
+        return false;
+    }
     let keys = ed25519_keys(integrity);
     if keys.is_empty() {
         return false;
     }
-    let sources: Vec<String> = list
-        .iter()
-        .filter_map(|e| {
-            let value = e.strip_prefix('\'')?.strip_suffix('\'')?;
-            let (algorithm, key) = value.split_once('-')?;
-            algorithm.eq_ignore_ascii_case("ed25519").then(|| normalize_base64(key))
-        })
-        .collect();
     keys.iter().all(|key| sources.contains(key))
 }
 
 /// CSP3 §6.7.3.2 "Does a source list allow all inline behavior for type?".
-fn allows_all_inline(list: &[String], kind: InlineKind) -> bool {
-    let mut allow = false;
-    for expression in list {
-        if is_nonce_source(expression) || is_hash_source(expression) {
-            return false;
-        }
-        if kind.is_script() && expression.eq_ignore_ascii_case("'strict-dynamic'") {
-            return false;
-        }
-        if expression.eq_ignore_ascii_case("'unsafe-inline'") {
-            allow = true;
-        }
+fn allows_all_inline_parsed(parsed: &ParsedDirective, kind: InlineKind) -> bool {
+    if !parsed.nonces.is_empty() || !parsed.hashes.is_empty() {
+        return false;
     }
-    allow
+    if kind.is_script() && parsed.has(KW_STRICT_DYNAMIC) {
+        return false;
+    }
+    parsed.has(KW_UNSAFE_INLINE)
 }
 
 /// CSP3 §6.7.3.3 "Does element match source list for type and source?".
-fn element_matches_source_list(list: &[String], kind: InlineKind, nonce: &str, source: &str) -> bool {
-    if allows_all_inline(list, kind) {
+fn element_matches_parsed(parsed: &ParsedDirective, kind: InlineKind, nonce: &str, cache: &mut DigestCache<'_>) -> bool {
+    if allows_all_inline_parsed(parsed, kind) {
         return true;
     }
-    if kind == InlineKind::SpeculationRules && has_keyword(list, "'inline-speculation-rules'") {
+    if kind == InlineKind::SpeculationRules && parsed.has(KW_INLINE_SPECULATION_RULES) {
         return true;
     }
     let element = matches!(kind, InlineKind::Script | InlineKind::SpeculationRules | InlineKind::Style);
-    if element && !nonce.is_empty() && nonce_matches(list, nonce) {
+    if element && !nonce.is_empty() && parsed.nonces.iter().any(|n| n == nonce) {
         return true;
     }
-    if element || has_keyword(list, "'unsafe-hashes'") {
-        for (algorithm, value) in hash_sources(list) {
-            if normalize_base64(&algorithm.digest(source.as_bytes())) == normalize_base64(value) {
+    if !parsed.hashes.is_empty() && (element || parsed.has(KW_UNSAFE_HASHES)) {
+        for (algorithm, value) in &parsed.hashes {
+            if cache.get(*algorithm) == value.as_str() {
                 return true;
             }
         }

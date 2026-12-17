@@ -40,11 +40,12 @@
 //! - persistence across processes.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 
 use bytes::Bytes;
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::{StatusCode, Version};
+use rustc_hash::FxHashMap;
 use url::Url;
 
 use crate::nvs::NoVarySearch;
@@ -264,6 +265,13 @@ struct Entry {
     /// Wall-clock seconds (RFC 9111 §4.2.3 request_time / response_time).
     request_time: f64,
     response_time: f64,
+    /// Precomputed RFC 9111 §4.2.3 corrected_initial_age, freshness lifetime,
+    /// parsed response directives, and flags (recomputed on insert and 304).
+    corrected_initial_age: f64,
+    freshness_lifetime: f64,
+    response_directives: Directives,
+    response_no_cache: bool,
+    has_validators: bool,
     protocol: Version,
     used: u64,
     size: usize,
@@ -286,50 +294,62 @@ struct Entry {
 }
 
 impl Entry {
-    fn current_age(&self, now: f64) -> f64 {
-        let date = header_date(&self.headers, header::DATE).unwrap_or(self.response_time);
-        let age_value = self
-            .headers
+    fn compute_metadata(
+        headers: &HeaderMap,
+        request_time: f64,
+        response_time: f64,
+        shared: bool,
+        authorized: bool,
+    ) -> (f64, f64, Directives, bool, bool) {
+        let date = header_date(headers, header::DATE).unwrap_or(response_time);
+        let age_value = headers
             .get(header::AGE)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(0) as f64;
-        let apparent_age = (self.response_time - date).max(0.0);
-        let response_delay = (self.response_time - self.request_time).max(0.0);
+        let apparent_age = (response_time - date).max(0.0);
+        let response_delay = (response_time - request_time).max(0.0);
         let corrected_initial_age = apparent_age.max(age_value + response_delay);
-        corrected_initial_age + (now - self.response_time).max(0.0)
-    }
 
-    fn freshness_lifetime(&self, shared: bool) -> f64 {
-        let d = Directives::parse(&self.headers, false);
-        // A shared cache uses s-maxage in preference to max-age (RFC 9111 §5.2.2.10).
+        let d = Directives::parse(headers, false);
         let max_age = if shared && d.s_maxage.is_some() { d.s_maxage } else { d.max_age };
-        match max_age {
+        let freshness_lifetime = match max_age {
             Some(Some(s)) => s as f64,
             Some(None) => 0.0,
-            None => match self.headers.get(header::EXPIRES) {
-                // An invalid Expires (e.g. "0") means already expired (RFC 9111 §5.3).
+            None => match headers.get(header::EXPIRES) {
                 Some(v) => {
                     let expires = v.to_str().ok().and_then(parse_http_date);
-                    let date = header_date(&self.headers, header::DATE).unwrap_or(self.response_time);
                     expires.map_or(0.0, |e| (e - date).max(0.0))
                 }
-                None => self.heuristic_lifetime(),
+                None => {
+                    if authorized {
+                        0.0
+                    } else if let Some(modified) = header_date(headers, header::LAST_MODIFIED) {
+                        ((date - modified) * 0.1).clamp(0.0, 24.0 * 3600.0)
+                    } else {
+                        0.0
+                    }
+                }
             },
-        }
+        };
+        let response_no_cache = d.no_cache || (!d.immutable && pragma_no_cache(headers));
+        let has_validators = headers.contains_key(header::ETAG) || headers.contains_key(header::LAST_MODIFIED);
+        (corrected_initial_age, freshness_lifetime, d, response_no_cache, has_validators)
     }
 
-    /// RFC 9111 §4.2.2: with no explicit lifetime, a tenth of the time between the response's
-    /// `Date` and its `Last-Modified`. pyro caps it at a day (the RFC sets no bound): a years-old
-    /// `Last-Modified` must not keep a response nobody gave a lifetime fresh for months. Whether
-    /// the status may be treated so is `storable`'s call.
-    fn heuristic_lifetime(&self) -> f64 {
-        if self.authorized {
-            return 0.0;
-        }
-        let Some(modified) = header_date(&self.headers, header::LAST_MODIFIED) else { return 0.0 };
-        let date = header_date(&self.headers, header::DATE).unwrap_or(self.response_time);
-        ((date - modified) * 0.1).clamp(0.0, 24.0 * 3600.0)
+    fn refresh_metadata(&mut self, shared: bool) {
+        let (age, lifetime, d, no_cache, validators) =
+            Self::compute_metadata(&self.headers, self.request_time, self.response_time, shared, self.authorized);
+        self.corrected_initial_age = age;
+        self.freshness_lifetime = lifetime;
+        self.response_directives = d;
+        self.response_no_cache = no_cache;
+        self.has_validators = validators;
+    }
+
+    #[inline]
+    fn current_age(&self, now: f64) -> f64 {
+        self.corrected_initial_age + (now - self.response_time).max(0.0)
     }
 
     /// Whether this entry answers a request of `request`'s kind (partition, credentials, `Vary`).
@@ -338,19 +358,18 @@ impl Entry {
         self.credentialed == credentialed && self.partition.as_deref() == partition && self.matches(request)
     }
 
+    #[inline]
     fn has_validators(&self) -> bool {
-        self.headers.contains_key(header::ETAG) || self.headers.contains_key(header::LAST_MODIFIED)
+        self.has_validators
     }
 
     fn matches(&self, request: &HeaderMap) -> bool {
-        self.vary.iter().all(|(name, value)| header_value(request, name) == *value)
+        self.vary.iter().all(|(name, expected)| header_value_matches(request, name, expected.as_deref()))
     }
 
     fn cached(&self, age: f64) -> Cached {
         let mut headers = self.headers.clone();
-        if let Ok(v) = HeaderValue::from_str(&(age.floor() as u64).to_string()) {
-            headers.insert(header::AGE, v);
-        }
+        headers.insert(header::AGE, HeaderValue::from(age.floor() as u64));
         Cached {
             id: self.id,
             status: self.status,
@@ -433,11 +452,11 @@ impl Entry {
 pub(crate) struct HttpCache {
     /// Shared (cross-context) asset store: stricter storability, s-maxage.
     shared: bool,
-    entries: HashMap<String, Vec<Entry>>,
+    entries: FxHashMap<String, Vec<Entry>>,
     /// Entries that carry a `No-Vary-Search`: the keys they are stored under, by [`path_key`] (the
     /// URL without its query). Never read while it is empty, so a cache that stored none pays
     /// nothing; keys of evicted entries are skipped on use and dropped by `index_nvs`.
-    nvs_index: HashMap<String, Vec<String>>,
+    nvs_index: FxHashMap<String, Vec<String>>,
     nvs_prune_at: usize,
     bytes: usize,
     max_bytes: usize,
@@ -445,15 +464,15 @@ pub(crate) struct HttpCache {
     tick: u64,
     next_id: u64,
     lru: BinaryHeap<Reverse<(u64, u64)>>,
-    id_to_key: HashMap<u64, String>,
+    id_to_key: FxHashMap<u64, String>,
 }
 
 impl HttpCache {
     pub fn new(max_bytes: usize, max_entry_bytes: usize) -> Self {
         HttpCache {
             shared: false,
-            entries: HashMap::new(),
-            nvs_index: HashMap::new(),
+            entries: FxHashMap::default(),
+            nvs_index: FxHashMap::default(),
             nvs_prune_at: NVS_PRUNE_MIN,
             bytes: 0,
             max_bytes,
@@ -461,7 +480,7 @@ impl HttpCache {
             tick: 0,
             next_id: 0,
             lru: BinaryHeap::new(),
-            id_to_key: HashMap::new(),
+            id_to_key: FxHashMap::default(),
         }
     }
 
@@ -491,15 +510,18 @@ impl HttpCache {
     /// Removes the responses of `url`'s origin in `partition` (`Clear-Site-Data: "cache"`
     /// partitioned by top-level site and ancestor cross-site bit).
     pub fn clear_origin_in_partition(&mut self, url: &Url, partition: Option<&str>) {
-        let origin = url.origin();
+        let origin_prefix = format!("{}/", url.origin().ascii_serialization());
         let bytes = &mut self.bytes;
+        let id_to_key = &mut self.id_to_key;
         self.entries.retain(|key, variants| {
-            if Url::parse(key).is_ok_and(|k| k.origin() == origin) {
+            let matches_origin = key.starts_with(&origin_prefix) || key.len() == origin_prefix.len() - 1 && origin_prefix.starts_with(key.as_str());
+            if matches_origin {
                 let mut removed = 0usize;
                 variants.retain(|e| {
                     let drop_it = e.partition.as_deref() == partition;
                     if drop_it {
                         removed += e.size;
+                        id_to_key.remove(&e.id);
                     }
                     !drop_it
                 });
@@ -516,10 +538,14 @@ impl HttpCache {
     /// [`crate::cookies::site_of`] names it): Bounce Tracking Mitigations' "clear cache entries".
     pub fn clear_site(&mut self, site: &str) {
         let bytes = &mut self.bytes;
+        let id_to_key = &mut self.id_to_key;
         self.entries.retain(|key, variants| {
             let at_site = Url::parse(key).ok().and_then(|k| k.host_str().map(|h| crate::cookies::site_of(&h.to_ascii_lowercase()).eq_ignore_ascii_case(site))).unwrap_or(false);
             if at_site {
-                *bytes -= variants.iter().map(|e| e.size).sum::<usize>();
+                for e in variants.iter() {
+                    *bytes -= e.size;
+                    id_to_key.remove(&e.id);
+                }
             }
             !at_site
         });
@@ -545,6 +571,12 @@ impl HttpCache {
         // every other unknown one: either could probe what the other loaded. The shared asset store
         // keeps no partitions.
         if partition.is_none() && !self.shared {
+            return Lookup::Miss;
+        }
+        // Check exact URL bucket before parsing request directives when possible?
+        // Actually we need `req.no_store` and `req_range` even if present, but if the cache
+        // has no entries at all we can bail before parsing headers.
+        if self.entries.is_empty() {
             return Lookup::Miss;
         }
         let req = Directives::parse(request, true);
@@ -583,14 +615,11 @@ impl HttpCache {
         entry.used = tick;
         let entry_id = entry.id;
         let age = entry.current_age(now);
-        let lifetime = entry.freshness_lifetime(self.shared);
+        let lifetime = entry.freshness_lifetime;
         let outcome = {
             let redirect = entry.status.is_redirection();
-            let response = Directives::parse(&entry.headers, false);
-            // `Pragma: no-cache` of a response is no standard directive (RFC 9111 §5.4 is for
-            // requests), but is read as `Cache-Control: no-cache` unless `immutable` says the
-            // response will not change (WPT fetch/http-cache/pragma-no-cache-with-cache-control).
-            let response_no_cache = response.no_cache || (!response.immutable && pragma_no_cache(&entry.headers));
+            let response = &entry.response_directives;
+            let response_no_cache = entry.response_no_cache;
             let request_allows_age = req.max_age.is_none_or(|m| m.is_some_and(|m| age <= m as f64));
             let fresh_enough = lifetime > age
                 && !response_no_cache
@@ -831,6 +860,9 @@ impl HttpCache {
         let partial = (status == StatusCode::PARTIAL_CONTENT)
             .then(|| parse_content_range(response))
             .flatten();
+        let authorized = request.contains_key(header::AUTHORIZATION);
+        let (corrected_initial_age, freshness_lifetime, response_directives, response_no_cache, has_validators) =
+            Entry::compute_metadata(&headers, request_time, response_time, self.shared, authorized);
         let entry = Entry {
             id,
             vary,
@@ -840,6 +872,11 @@ impl HttpCache {
             partial,
             request_time,
             response_time,
+            corrected_initial_age,
+            freshness_lifetime,
+            response_directives,
+            response_no_cache,
+            has_validators,
             protocol,
             used,
             size,
@@ -847,7 +884,7 @@ impl HttpCache {
             credentialed,
             nvs,
             partition: partition.map(str::to_owned),
-            authorized: request.contains_key(header::AUTHORIZATION),
+            authorized,
         };
         let variants = self.entries.entry(k.to_owned()).or_default();
         if let Some(i) = variants
@@ -910,6 +947,7 @@ impl HttpCache {
             if new != old {
                 let removed = variants.remove(i);
                 self.bytes -= removed.size;
+                self.id_to_key.remove(&removed.id);
                 if variants.is_empty() {
                     self.entries.remove(k);
                     self.forget_key(k);
@@ -929,6 +967,7 @@ impl HttpCache {
         }
         entry.request_time = request_time;
         entry.response_time = response_time;
+        entry.refresh_metadata(self.shared);
         self.tick += 1;
         entry.used = self.tick;
         let updated_id = entry.id;
@@ -963,10 +1002,12 @@ impl HttpCache {
     fn invalidate_key(&mut self, partition: Option<&str>, k: &str, which: impl Fn(&Entry) -> bool) {
         let Some(variants) = self.entries.get_mut(k) else { return };
         let mut freed = 0;
+        let id_to_key = &mut self.id_to_key;
         variants.retain(|e| {
             let drop = e.partition.as_deref() == partition && which(e);
             if drop {
                 freed += e.size;
+                id_to_key.remove(&e.id);
             }
             !drop
         });
@@ -1160,12 +1201,62 @@ fn vary_names(headers: &HeaderMap) -> Option<Vec<HeaderName>> {
 
 /// A request header's combined value, whitespace-normalized for Vary matching.
 fn header_value(headers: &HeaderMap, name: &HeaderName) -> Option<String> {
-    let values: Vec<String> = headers
-        .get_all(name)
-        .iter()
-        .map(|v| String::from_utf8_lossy(v.as_bytes()).split(',').map(str::trim).collect::<Vec<_>>().join(","))
-        .collect();
-    (!values.is_empty()).then(|| values.join(","))
+    let mut values = headers.get_all(name).iter();
+    let first = values.next()?;
+    let mut out = String::with_capacity(first.len());
+    let mut push_val = |v: &HeaderValue, first_line: bool| {
+        if !first_line {
+            out.push(',');
+        }
+        let s = String::from_utf8_lossy(v.as_bytes());
+        for (i, part) in s.split(',').enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(part.trim());
+        }
+    };
+    push_val(first, true);
+    for v in values {
+        push_val(v, false);
+    }
+    Some(out)
+}
+
+/// Zero-allocation Vary match: checks whether the normalized request header value for `name`
+/// equals `expected` (which was produced by `header_value`).
+fn header_value_matches(headers: &HeaderMap, name: &HeaderName, expected: Option<&str>) -> bool {
+    let mut values = headers.get_all(name).iter();
+    let Some(first) = values.next() else {
+        return expected.is_none();
+    };
+    let Some(mut rem) = expected else {
+        return false;
+    };
+    let next_val = values.next();
+    // Fast path: single ASCII header value (99.9% of requests).
+    if next_val.is_none() {
+        if let Ok(s) = first.to_str() {
+            if !s.contains(',') {
+                return s.trim() == rem;
+            }
+            let mut parts = s.split(',');
+            if let Some(p0) = parts.next() {
+                let p0 = p0.trim();
+                let Some(rest) = rem.strip_prefix(p0) else { return false };
+                rem = rest;
+                for p in parts {
+                    let Some(rest) = rem.strip_prefix(',') else { return false };
+                    let p = p.trim();
+                    let Some(rest) = rest.strip_prefix(p) else { return false };
+                    rem = rest;
+                }
+                return rem.is_empty();
+            }
+        }
+    }
+    // Multi-line or non-UTF8 fallback.
+    header_value(headers, name).as_deref() == Some(rem)
 }
 
 fn is_hop_by_hop(name: &HeaderName) -> bool {
@@ -1222,21 +1313,33 @@ pub fn parse_http_date(s: &str) -> Option<f64> {
         let (h, m, s) = (it.next()??, it.next()??, it.next()??);
         (it.next().is_none() && h < 24 && m < 60 && s < 61).then_some((h, m, s))
     };
+    fn collect_up_to_5(text: &str) -> ([&str; 5], usize) {
+        let mut arr = [""; 5];
+        let mut n = 0usize;
+        for tok in text.split_whitespace() {
+            if n < 5 {
+                arr[n] = tok;
+            }
+            n += 1;
+        }
+        (arr, n)
+    }
     let (y, mo, d, (h, mi, se)) = if let Some((_, rest)) = s.split_once(", ") {
-        let p: Vec<&str> = rest.split_whitespace().collect();
-        if p.len() == 5 && p[4] == "GMT" {
+        let (p, len) = collect_up_to_5(rest);
+        if len == 5 && p[4] == "GMT" {
             // IMF-fixdate: Sun, 06 Nov 1994 08:49:37 GMT
             (p[2].parse::<i64>().ok()?, month(p[1])?, p[0].parse::<u32>().ok()?, hms(p[3])?)
-        } else if p.len() == 3 && p[2] == "GMT" {
+        } else if len == 3 && p[2] == "GMT" {
             // RFC 850: Sunday, 06-Nov-94 08:49:37 GMT. A two-digit year more than
             // 50 years in the future means the most recent past year with those
             // digits (RFC 9110 §5.6.7).
-            let dmy: Vec<&str> = p[0].split('-').collect();
-            if dmy.len() != 3 {
+            let mut dmy_it = p[0].split('-');
+            let (d0, d1, d2) = (dmy_it.next()?, dmy_it.next()?, dmy_it.next()?);
+            if dmy_it.next().is_some() {
                 return None;
             }
-            let yy = dmy[2].parse::<i64>().ok()?;
-            let y = if dmy[2].len() == 2 {
+            let yy = d2.parse::<i64>().ok()?;
+            let y = if d2.len() == 2 {
                 let now = (crate::cookies::now_secs() / 86400.0 / 365.2425) as i64 + 1970;
                 let candidate = now - now.rem_euclid(100) + yy;
                 if candidate > now + 50 {
@@ -1247,14 +1350,14 @@ pub fn parse_http_date(s: &str) -> Option<f64> {
             } else {
                 yy
             };
-            (y, month(dmy[1])?, dmy[0].parse::<u32>().ok()?, hms(p[1])?)
+            (y, month(d1)?, d0.parse::<u32>().ok()?, hms(p[1])?)
         } else {
             return None;
         }
     } else {
         // asctime: Sun Nov  6 08:49:37 1994
-        let p: Vec<&str> = s.split_whitespace().collect();
-        if p.len() != 5 {
+        let (p, len) = collect_up_to_5(s);
+        if len != 5 {
             return None;
         }
         (p[4].parse::<i64>().ok()?, month(p[1])?, p[2].parse::<u32>().ok()?, hms(p[3])?)

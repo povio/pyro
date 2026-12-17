@@ -326,6 +326,10 @@ pub(crate) struct Dictionaries {
 }
 
 impl Dictionaries {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// Registers `body`, the decoded response to `url`, replacing a
     /// dictionary with the same `match` and `match-dest` there.
     pub fn register(&mut self, top: Option<String>, url: &Url, reg: Registration, body: Vec<u8>, until: f64) {

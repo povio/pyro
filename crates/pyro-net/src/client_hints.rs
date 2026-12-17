@@ -231,14 +231,23 @@ pub(crate) struct Store {
 }
 
 impl Store {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_origin.is_empty()
+    }
+
     /// A response from `url`; `top_level` for a top-level document's, `same_origin` for one a
     /// same-origin context fetched.
     pub(crate) fn response(&mut self, url: &Url, headers: &HeaderMap, top_level: bool, same_origin: bool) {
         if !crate::cookies::is_trustworthy(url) {
             return;
         }
+        let has_accept = top_level && headers.contains_key(ACCEPT_CH);
+        let has_clear = (top_level || same_origin) && headers.contains_key(crate::dictionary::CLEAR_SITE_DATA);
+        if !has_accept && (!has_clear || self.by_origin.is_empty()) {
+            return;
+        }
         let origin = url.origin().ascii_serialization();
-        if top_level {
+        if has_accept {
             if let Some(hints) = parse_accept_ch(headers) {
                 if hints.is_empty() {
                     self.by_origin.remove(&origin);
@@ -247,7 +256,7 @@ impl Store {
                 }
             }
         }
-        if (top_level || same_origin) && clears_hints(headers) {
+        if has_clear && clears_hints(headers) {
             self.by_origin.remove(&origin);
         }
     }

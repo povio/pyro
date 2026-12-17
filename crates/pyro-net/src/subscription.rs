@@ -97,11 +97,14 @@ struct Observer {
     wake: Option<NetWake>,
     /// A deferred wake of this observer is queued on an I/O thread.
     wake_due: AtomicBool,
+    /// Cleared on overflow or close so registry checks do not lock `state`.
+    open: AtomicBool,
 }
 
 impl Observer {
+    #[inline]
     fn open(&self) -> bool {
-        self.state.lock().unwrap().terminal.is_none()
+        self.open.load(Ordering::Acquire)
     }
 
     /// Wakes the consumer now, or at the end of this thread's turn under
@@ -135,6 +138,7 @@ impl Observer {
                 state.queue.clear();
                 state.bytes = 0;
                 state.terminal = Some(SubscriptionError::Overflow);
+                self.open.store(false, Ordering::Release);
                 (true, false)
             } else {
                 let was_empty = state.queue.is_empty();
@@ -171,6 +175,7 @@ impl Observer {
                 false
             } else {
                 state.terminal = Some(SubscriptionError::Closed);
+                self.open.store(false, Ordering::Release);
                 true
             }
         };
@@ -221,6 +226,12 @@ pub(crate) struct Subscriptions {
     has_observers: AtomicBool,
 }
 
+enum ActiveObservers {
+    None,
+    One(Arc<Observer>),
+    Many(Vec<Arc<Observer>>),
+}
+
 impl Subscriptions {
     pub(crate) fn subscribe(&self, limits: SubscriptionLimits, wake: Option<NetWake>) -> NetSubscription {
         let observer = Arc::new(Observer {
@@ -228,6 +239,7 @@ impl Subscriptions {
             limits,
             wake,
             wake_due: AtomicBool::new(false),
+            open: AtomicBool::new(true),
         });
         let closed = {
             let mut registry = self.registry.lock().unwrap();
@@ -244,11 +256,19 @@ impl Subscriptions {
         NetSubscription { observer }
     }
 
-    fn active(&self) -> Vec<Arc<Observer>> {
+    fn active(&self) -> ActiveObservers {
         if !self.has_observers.load(Ordering::Acquire) {
-            return Vec::new();
+            return ActiveObservers::None;
         }
         let mut registry = self.registry.lock().unwrap();
+        if registry.observers.len() == 1 {
+            if let Some(observer) = registry.observers[0].upgrade().filter(|o| o.open()) {
+                return ActiveObservers::One(observer);
+            }
+            registry.observers.clear();
+            self.has_observers.store(false, Ordering::Release);
+            return ActiveObservers::None;
+        }
         let mut active = Vec::with_capacity(registry.observers.len());
         registry.observers.retain(|weak| {
             let Some(observer) = weak.upgrade().filter(|o| o.open()) else { return false };
@@ -256,7 +276,11 @@ impl Subscriptions {
             true
         });
         self.has_observers.store(!active.is_empty(), Ordering::Release);
-        active
+        match active.len() {
+            0 => ActiveObservers::None,
+            1 => ActiveObservers::One(active.pop().unwrap()),
+            _ => ActiveObservers::Many(active),
+        }
     }
 
     pub(crate) fn observed(&self) -> bool {
@@ -271,20 +295,21 @@ impl Subscriptions {
     }
 
     pub(crate) fn emit(&self, event: NetEvent) {
-        let mut active = self.active();
-        if active.is_empty() {
-            return;
+        match self.active() {
+            ActiveObservers::None => {}
+            ActiveObservers::One(observer) => {
+                let bytes = event_bytes(&event);
+                observer.send(event, bytes);
+            }
+            ActiveObservers::Many(mut active) => {
+                let bytes = event_bytes(&event);
+                let last = active.pop().unwrap();
+                for observer in active {
+                    observer.send(event.clone(), bytes);
+                }
+                last.send(event, bytes);
+            }
         }
-        let bytes = event_bytes(&event);
-        if active.len() == 1 {
-            active.pop().unwrap().send(event, bytes);
-            return;
-        }
-        let last = active.pop().unwrap();
-        for observer in active {
-            observer.send(event.clone(), bytes);
-        }
-        last.send(event, bytes);
     }
 
     pub(crate) fn close(&self) {

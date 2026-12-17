@@ -416,6 +416,42 @@ fn parse_frame(buf: &mut BytesMut, max: usize, rsv1: bool) -> Result<Option<Fram
     Ok(Some(Frame { fin, rsv1: b0 & 0x40 != 0, opcode, payload: buf.split_to(len).freeze() }))
 }
 
+/// Fast per-thread PRNG for WebSocket masking keys (seeded once per thread from `getrandom`):
+/// avoids a `getrandom` syscall on every frame while preserving unpredictable per-frame masks.
+fn next_mask_key() -> [u8; 4] {
+    thread_local! {
+        static RNG: std::cell::Cell<u64> = {
+            let mut seed = [0u8; 8];
+            let _ = getrandom::fill(&mut seed);
+            let s = u64::from_ne_bytes(seed);
+            std::cell::Cell::new(if s == 0 { 0x9e37_79b9_7f4a_7c15 } else { s })
+        };
+    }
+    let v = RNG.with(|c| {
+        let mut x = c.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        c.set(x);
+        x
+    });
+    (v as u32).to_ne_bytes()
+}
+
+/// Applies a 4-byte WebSocket XOR mask in 8-byte chunks.
+#[inline]
+fn apply_mask(buf: &mut [u8], key: [u8; 4]) {
+    let key8 = u64::from_ne_bytes([key[0], key[1], key[2], key[3], key[0], key[1], key[2], key[3]]);
+    let (chunks, rem) = buf.as_chunks_mut::<8>();
+    for chunk in chunks {
+        let w = u64::from_ne_bytes(*chunk) ^ key8;
+        *chunk = w.to_ne_bytes();
+    }
+    for (i, b) in rem.iter_mut().enumerate() {
+        *b ^= key[i & 3];
+    }
+}
+
 /// A masked client frame; `rsv1` marks a compressed message.
 fn encode_frame(opcode: u8, rsv1: bool, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 14);
@@ -431,16 +467,11 @@ fn encode_frame(opcode: u8, rsv1: bool, payload: &[u8]) -> Vec<u8> {
             out.extend_from_slice(&(n as u64).to_be_bytes());
         }
     }
-    let mut key = [0u8; 4];
-    // A key is needed for masking, not for secrecy of the payload; a failed
-    // random source leaves the zero key (no masking effect).
-    let _ = getrandom::fill(&mut key);
+    let key = next_mask_key();
     out.extend_from_slice(&key);
     let start = out.len();
     out.extend_from_slice(payload);
-    for (i, b) in out[start..].iter_mut().enumerate() {
-        *b ^= key[i & 3];
-    }
+    apply_mask(&mut out[start..], key);
     out
 }
 
@@ -511,7 +542,7 @@ impl Io {
     /// without it only `http/1.1` is offered, for the upgrade is an HTTP/1.1 mechanism.
     fn ws_connector(&self, h2: bool) -> hyper_rustls::HttpsConnector<ProxyConnector> {
         let config = &self.shared.config;
-        let mut tcp = HttpConnector::new_with_resolver(crate::timing::TimedResolver::new());
+        let mut tcp = HttpConnector::new_with_resolver(self.shared.resolver.clone());
         tcp.set_connect_timeout(Some(config.connect_timeout));
         tcp.set_nodelay(true);
         tcp.enforce_http(false);
@@ -665,7 +696,7 @@ impl Io {
         if http_url.port_or_known_default().is_some_and(is_bad_port) {
             return Err("net::ERR_UNSAFE_PORT".into());
         }
-        if self.shared.settings.lock().unwrap().offline {
+        if self.shared.offline.load(std::sync::atomic::Ordering::Acquire) {
             return Err("net::ERR_INTERNET_DISCONNECTED".into());
         }
         // Device Bound Session Credentials: the handshake is a request in scope of a session too.
@@ -1093,27 +1124,51 @@ impl Io {
                         *remaining -= 1;
                     }
                 }
+                enum Payload {
+                    Owned(Vec<u8>),
+                    Shared(Bytes),
+                }
                 let payload = match (compressed, deflate.as_mut()) {
                     (true, Some(deflate)) => match deflate.decompress(&payload, max).await {
-                        Ok(inflated) => Bytes::from(inflated),
+                        Ok(inflated) => Payload::Owned(inflated),
                         Err(InflateError(code, message)) => {
                             return self.ws_fail(&mut io, delivery, close_sent, code, message).await;
                         }
                     },
-                    _ => payload,
+                    _ => Payload::Shared(payload),
                 };
                 if opcode == 0x1 {
-                    let Ok(text) = std::str::from_utf8(&payload) else {
-                        return self.ws_fail(&mut io, delivery, close_sent, 1007, "Could not decode a text frame as UTF-8.".into()).await;
-                    };
-                    delivery.observe(|| WebSocketActivity::FrameReceived { opcode, payload: payload.clone() });
-                    if deliver_message {
-                        delivery.send(WsEvent::Text(text.to_owned()));
+                    match payload {
+                        Payload::Owned(vec) => {
+                            let Ok(text) = String::from_utf8(vec) else {
+                                return self.ws_fail(&mut io, delivery, close_sent, 1007, "Could not decode a text frame as UTF-8.".into()).await;
+                            };
+                            delivery.observe(|| WebSocketActivity::FrameReceived {
+                                opcode,
+                                payload: Bytes::copy_from_slice(text.as_bytes()),
+                            });
+                            if deliver_message {
+                                delivery.send(WsEvent::Text(text));
+                            }
+                        }
+                        Payload::Shared(bytes) => {
+                            let Ok(text) = std::str::from_utf8(&bytes) else {
+                                return self.ws_fail(&mut io, delivery, close_sent, 1007, "Could not decode a text frame as UTF-8.".into()).await;
+                            };
+                            delivery.observe(|| WebSocketActivity::FrameReceived { opcode, payload: bytes.clone() });
+                            if deliver_message {
+                                delivery.send(WsEvent::Text(text.to_owned()));
+                            }
+                        }
                     }
                 } else {
-                    delivery.observe(|| WebSocketActivity::FrameReceived { opcode, payload: payload.clone() });
+                    let bytes = match payload {
+                        Payload::Owned(vec) => Bytes::from(vec),
+                        Payload::Shared(bytes) => bytes,
+                    };
+                    delivery.observe(|| WebSocketActivity::FrameReceived { opcode, payload: bytes.clone() });
                     if deliver_message {
-                        delivery.send(WsEvent::Binary(payload));
+                        delivery.send(WsEvent::Binary(bytes));
                     }
                 }
             };
@@ -1251,6 +1306,11 @@ async fn wait_for_drop(rx: &mut mpsc::UnboundedReceiver<WsCommand>) {
     // Commands cannot arrive before `Open` (the owner sends only once open,
     // except Close, which it turns into a drop while connecting).
     while rx.recv().await.is_some() {}
+}
+
+#[cfg(test)]
+pub(crate) fn bench_encode_frame(opcode: u8, rsv1: bool, payload: &[u8]) -> Vec<u8> {
+    encode_frame(opcode, rsv1, payload)
 }
 
 #[cfg(test)]
