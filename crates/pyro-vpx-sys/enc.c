@@ -4,6 +4,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
 #include "vpx/vp8cx.h"
 #include "vpx/vpx_encoder.h"
 #include "vpx/vpx_image.h"
@@ -23,6 +29,37 @@ typedef struct PyroVpxEncoder {
     uint8_t *out_buf;
     size_t out_cap;
 } PyroVpxEncoder;
+
+static unsigned int online_cpus(void) {
+#if defined(_WIN32)
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    return info.dwNumberOfProcessors > 0 ? (unsigned int)info.dwNumberOfProcessors : 1;
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (unsigned int)n : 1;
+#endif
+}
+
+/* Encoder threads for a frame `width` wide (one below 640), never more than the machine has.
+   VP9 splits the work by superblock rows (`VP9E_SET_ROW_MT`), and its real-time row-MT output is bit-exact whatever the
+   thread count (`row_mt_bit_exact`), so it gets more: measured on an M5 Max (crates/pyro-vpx-sys/examples/vpx_bench.rs),
+   1080p went 63 -> 190 / 255 / 294 fps at 4 / 6 / 8 threads, 720p 126 -> 365 / 492 fps at 4 / 6.
+   VP8 splits by macroblock rows and its mode decisions drift with the thread count (luma PSNR on noisy 1080p: -0.3 dB at
+   2 threads, -0.7 dB at 4, -1 dB at 6 or more), so it keeps the browsers' real-time choice: 2 from 640, 4 from 1280. */
+static unsigned int encoder_threads(int is_vp9, unsigned int width) {
+    unsigned int want = 1;
+    if (is_vp9) {
+        if (width >= 1920) want = 8;
+        else if (width >= 1280) want = 6;
+        else if (width >= 640) want = 4;
+    } else {
+        if (width >= 1280) want = 4;
+        else if (width >= 640) want = 2;
+    }
+    unsigned int cpus = online_cpus();
+    return want < cpus ? want : cpus;
+}
 
 PyroVpxEncoder *pyro_vpx_enc_open(
     int is_vp9,
@@ -62,7 +99,7 @@ PyroVpxEncoder *pyro_vpx_enc_open(
     enc->cfg.g_h = height;
     enc->cfg.g_timebase.num = 1;
     enc->cfg.g_timebase.den = 1000000;
-    enc->cfg.g_threads = 1;
+    enc->cfg.g_threads = encoder_threads(is_vp9, width);
     enc->cfg.g_lag_in_frames = 0;
     enc->cfg.g_pass = VPX_RC_ONE_PASS;
     enc->cfg.rc_dropframe_thresh = 0;
@@ -147,6 +184,9 @@ PyroVpxEncoder *pyro_vpx_enc_open(
     if (is_vp9) {
         vpx_codec_control(&enc->ctx, VP9E_SET_COLOR_SPACE, VPX_CS_BT_709);
         vpx_codec_control(&enc->ctx, VP9E_SET_COLOR_RANGE, VPX_CR_STUDIO_RANGE);
+        if (enc->cfg.g_threads > 1) {
+            vpx_codec_control(&enc->ctx, VP9E_SET_ROW_MT, 1);
+        }
         if (temporal_layers > 1) {
             vpx_codec_control(&enc->ctx, VP9E_SET_SVC, 1);
         }

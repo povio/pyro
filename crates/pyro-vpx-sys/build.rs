@@ -18,11 +18,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Decoder only (the encoders and everything that is not the library are off), with the checks an untrusted stream
-/// needs: `--size-limit` makes libvpx itself refuse a frame wider or taller than this (our own area check comes first,
-/// in pyro-media), and the options that add code the decoder does not need are off: threads (single-threaded decode;
-/// libvpx's row-multithreading was the site of a 2026 out-of-bounds write), post-processing (two heap overflows fixed in
-/// 1.17.0) and the example/tool/test programs. `--enable-vp9-highbitdepth` and `--enable-runtime-cpu-detect` as chosen.
+/// Both codecs (the decoders, and the encoders `enc.c` wraps for WebCodecs), with the checks an untrusted stream needs:
+/// `--size-limit` makes libvpx itself refuse a frame wider or taller than this (our own area check comes first, in
+/// pyro-media), and the options that add code nothing needs are off: post-processing (two heap overflows fixed in 1.17.0)
+/// and the example/tool/test programs. Threads are compiled in for the encoder (`enc.c` picks a count by frame size: 2x
+/// to 4.7x faster real-time encoding at 720p/1080p); the decoder stays single-threaded because pyro-media opens it with
+/// `threads: 1` and never enables row-MT (libvpx's decoder row-multithreading was the site of a 2026 out-of-bounds
+/// write), so its code paths are the same as before. `--enable-vp9-highbitdepth` and `--enable-runtime-cpu-detect` as
+/// chosen.
 const FLAGS: &[&str] = &[
     "--disable-examples",
     "--disable-tools",
@@ -32,7 +35,6 @@ const FLAGS: &[&str] = &[
     "--enable-vp9-highbitdepth",
     "--enable-runtime-cpu-detect",
     "--size-limit=8192x8192",
-    "--disable-multithread",
     "--disable-postproc",
     "--disable-vp9-postproc",
     "--disable-libyuv",
@@ -177,6 +179,8 @@ fn main() {
     }
     if os != "macos" && os != "windows" {
         println!("cargo:rustc-link-lib=m");
+        // The encoder's worker threads (CONFIG_MULTITHREAD).
+        println!("cargo:rustc-link-lib=pthread");
     }
 
     // The struct layouts the Rust declarations assume, as the C compiler sees them (checked by this crate's tests).
