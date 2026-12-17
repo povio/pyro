@@ -6,33 +6,41 @@
 //! Only a file a PDF reader shows as the decoder did is kept ([`embeddable`]); every other
 //! image prints its pixels, as before.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use rustc_hash::FxHashMap;
 
 use crate::Reservation;
 
-type Sources = Mutex<Option<FxHashMap<u64, (Arc<Vec<u8>>, Reservation)>>>;
+const SHARDS: usize = 16;
+type Shard = Mutex<FxHashMap<u64, (Arc<Vec<u8>>, Reservation)>>;
 
 /// Sources by the id of the blob of pixels decoded from them, each held while its pixels are.
-static SOURCES: Sources = Mutex::new(None);
+/// Sharded to avoid cross-thread contention during parallel `Admitted::decode` and drops.
+static SOURCES: LazyLock<[Shard; SHARDS]> =
+    LazyLock::new(|| std::array::from_fn(|_| Mutex::new(FxHashMap::default())));
+
+#[inline(always)]
+fn shard(id: u64) -> &'static Shard {
+    &SOURCES[(id as usize) & (SHARDS - 1)]
+}
 
 /// The JPEG file the pixels in the blob `id` were decoded from, without its metadata, when a
 /// PDF reader shows that file as these pixels: see [`embeddable`].
 pub fn jpeg_source(id: u64) -> Option<Arc<Vec<u8>>> {
-    let sources = SOURCES.lock().unwrap_or_else(|err| err.into_inner());
-    Some(sources.as_ref()?.get(&id)?.0.clone())
+    let sources = shard(id).lock().unwrap_or_else(|err| err.into_inner());
+    Some(sources.get(&id)?.0.clone())
 }
 
 pub(crate) fn keep(id: u64, source: Vec<u8>, charge: Reservation) {
-    let mut sources = SOURCES.lock().unwrap_or_else(|err| err.into_inner());
-    sources.get_or_insert_with(FxHashMap::default).insert(id, (Arc::new(source), charge));
+    let mut sources = shard(id).lock().unwrap_or_else(|err| err.into_inner());
+    sources.insert(id, (Arc::new(source), charge));
 }
 
 pub(crate) fn forget(id: u64) {
     let removed = {
-        let mut sources = SOURCES.lock().unwrap_or_else(|err| err.into_inner());
-        sources.as_mut().and_then(|sources| sources.remove(&id))
+        let mut sources = shard(id).lock().unwrap_or_else(|err| err.into_inner());
+        sources.remove(&id)
     };
     drop(removed);
 }

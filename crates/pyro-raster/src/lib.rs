@@ -439,20 +439,20 @@ fn find_jpeg_exif_tiff(bytes: &[u8]) -> Option<&[u8]> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-struct CacheKey {
+pub(crate) struct CacheKey {
     hash: u64,
     len: usize,
 }
 
 impl CacheKey {
     #[inline]
-    fn of(bytes: &[u8]) -> Self {
+    pub(crate) fn of(bytes: &[u8]) -> Self {
         Self { hash: xxhash_rust::xxh3::xxh3_64(bytes), len: bytes.len() }
     }
 }
 
 const LRU_NONE: usize = usize::MAX;
-const MAX_CACHE_ENTRIES: usize = 64;
+const MAX_CACHE_ENTRIES: usize = 4096;
 
 #[derive(Debug)]
 struct LruNode {
@@ -470,6 +470,7 @@ struct RasterCache {
     head: usize,
     /// Most recently used (back).
     tail: usize,
+    max_entries: usize,
 }
 
 impl Default for RasterCache {
@@ -480,6 +481,7 @@ impl Default for RasterCache {
             free: Vec::new(),
             head: LRU_NONE,
             tail: LRU_NONE,
+            max_entries: MAX_CACHE_ENTRIES,
         }
     }
 }
@@ -646,11 +648,16 @@ pub struct SourceLease {
     bytes: Arc<Vec<u8>>,
     registry: Weak<SourceRegistry>,
     reservation: Reservation,
+    digest: std::sync::OnceLock<CacheKey>,
 }
 
 impl SourceLease {
     pub fn belongs_to(&self, page: &PageRasters) -> bool { self.reservation.belongs_to(page) }
     pub fn bytes(&self) -> &Arc<Vec<u8>> { &self.bytes }
+    #[inline]
+    fn digest(&self) -> CacheKey {
+        *self.digest.get_or_init(|| CacheKey::of(&self.bytes))
+    }
 }
 
 impl PartialEq for SourceLease {
@@ -721,7 +728,12 @@ impl PageRasters {
         let key = Arc::as_ptr(&bytes) as usize;
         if let Some(lease) = registry.get(&key).and_then(Weak::upgrade) { return Ok(lease); }
         let reservation = self.reserve(bytes.capacity().checked_add(std::mem::size_of::<SourceLease>()).ok_or_else(limit)?)?;
-        let lease = Arc::new(SourceLease { bytes, reservation, registry: Arc::downgrade(&self.sources) });
+        let lease = Arc::new(SourceLease {
+            bytes,
+            reservation,
+            registry: Arc::downgrade(&self.sources),
+            digest: std::sync::OnceLock::new(),
+        });
         registry.insert(key, Arc::downgrade(&lease));
         Ok(lease)
     }
@@ -740,6 +752,23 @@ impl PageRasters {
 
     pub fn decode(&self, bytes: &[u8]) -> ImageResult<Raster> {
         self.decode_prepared(bytes, None)
+    }
+
+    /// Decodes a retained [`SourceLease`], reusing its cached `xxh3_64` digest to avoid
+    /// re-hashing the compressed file on every cache hit.
+    pub fn decode_lease(&self, lease: &SourceLease) -> ImageResult<Raster> {
+        let bytes = lease.bytes();
+        if !capture::charge(bytes.len().div_ceil(64).saturating_mul(64)) {
+            return Err(limit());
+        }
+        let digest = lease.digest();
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(result) = cache.get(&digest) {
+                return Ok(result);
+            }
+        }
+        self.decode_with_digest(bytes, digest, None)
     }
 
     /// Reserves what decoding `bytes` takes, for a decode ahead of the file's turn on another
@@ -778,7 +807,6 @@ impl PageRasters {
         // (A capture budget charges the decode it sees: one made ahead is made again.)
         let prepared = prepared.filter(|_| !capture::active());
         if !capture::charge(bytes.len().div_ceil(64).saturating_mul(64)) { return Err(limit()); }
-        let format = guess_raster_format(bytes)?;
         let digest = match &prepared {
             Some(prepared) => prepared.ahead.1,
             None => CacheKey::of(bytes),
@@ -789,11 +817,16 @@ impl PageRasters {
                 return Ok(result);
             }
         }
+        self.decode_with_digest(bytes, digest, prepared)
+    }
+
+    fn decode_with_digest(&self, bytes: &[u8], digest: CacheKey, prepared: Option<Prepared>) -> ImageResult<Raster> {
+        let format = guess_raster_format(bytes)?;
         if let Some(prepared) = prepared {
             let raster = prepared.result?;
             let mut cache = self.cache.lock().unwrap_or_else(|err| err.into_inner());
             if !cache.contains(&digest) {
-                while cache.len() >= MAX_CACHE_ENTRIES { cache.pop_front(); }
+                while cache.len() >= cache.max_entries { cache.pop_front(); }
                 if let Ok(key) = self.reserve(std::mem::size_of::<Entry>()) {
                     cache.insert(digest, key, raster.clone());
                 }
@@ -820,7 +853,7 @@ impl PageRasters {
         drop(scratch);
         let mut cache = self.cache.lock().unwrap_or_else(|err| err.into_inner());
         if !cache.contains(&digest) {
-            while cache.len() >= MAX_CACHE_ENTRIES { cache.pop_front(); }
+            while cache.len() >= cache.max_entries { cache.pop_front(); }
             if let Ok(key) = self.reserve(std::mem::size_of::<Entry>()) {
                 cache.insert(digest, key, raster.clone());
             }
@@ -943,6 +976,35 @@ fn decode_reserved(
             source = jpeg_source::embeddable(bytes, image.width(), image.height());
         }
         (image, None, orientation)
+    } else if format == RasterFormat::Image(image::ImageFormat::WebP) {
+        let available = charge_slot.as_ref().ok_or_else(limit)?.1;
+        if let Some((w, h, exif_o, rgba)) = jxl::decode_webp_imageio(bytes, available) {
+            #[cfg(any(test, feature = "test-budgets"))]
+            PIXEL_DECODES.update(|count| count + 1);
+            if rgba_bytes(w.into(), h.into())? != available {
+                return Err(limit());
+            }
+            let pixels = image::RgbaImage::from_raw(w, h, rgba).ok_or_else(limit)?;
+            let orientation = Orientation::from_exif(exif_o).unwrap_or(Orientation::NoTransforms);
+            (image::DynamicImage::ImageRgba8(pixels), None, orientation)
+        } else {
+            let mut reader = image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::WebP);
+            let mut limits = Limits::default();
+            limits.max_alloc = Some(scratch.1 as u64);
+            reader.limits(limits);
+            let mut decoder = reader.into_decoder()?;
+            let (width, height) = decoder.dimensions();
+            if decoder.total_bytes() > scratch.1 as u64 || rgba_bytes(width.into(), height.into())? != available {
+                return Err(limit());
+            }
+            Limits::default().reserve(decoder.total_bytes())?;
+            let profile = decoder.icc_profile().ok().flatten().map(ColorProfileInput::Icc);
+            let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+            #[cfg(any(test, feature = "test-budgets"))]
+            PIXEL_DECODES.update(|count| count + 1);
+            let decoded = contained(image::ImageFormat::WebP, || image::DynamicImage::from_decoder(decoder))?;
+            (decoded, profile, orientation)
+        }
     } else if format == RasterFormat::Image(image::ImageFormat::Png) {
         let available = charge_slot.as_ref().ok_or_else(limit)?.1;
         let (decoded, profile, orientation) = decode_png_direct(bytes, available, scratch.1)?;
@@ -963,7 +1025,7 @@ fn decode_reserved(
             return Err(limit());
         }
         Limits::default().reserve(decoder.total_bytes())?;
-        let profile = decoder.icc_profile().ok().flatten();
+        let profile = decoder.icc_profile().ok().flatten().map(ColorProfileInput::Icc);
         let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
         #[cfg(any(test, feature = "test-budgets"))]
         PIXEL_DECODES.update(|count| count + 1);
@@ -977,7 +1039,7 @@ fn decode_reserved(
     } else {
         (1.0, 1.0)
     };
-    let (width, height, pixels) = if let Some(profile) = profile.as_deref() {
+    let (width, height, pixels) = if let Some(profile) = profile.as_ref() {
         let converted16 = matches!(
             image,
             image::DynamicImage::ImageRgb16(_) | image::DynamicImage::ImageRgba16(_)
@@ -988,7 +1050,11 @@ fn decode_reserved(
             }
             let (w, h) = (image.width(), image.height());
             let rgba16 = image.to_rgba16();
-            icc::to_srgb_16(profile, rgba16.as_raw()).map(|px| (w, h, px))
+            match profile {
+                ColorProfileInput::Cicp(space) => icc::cicp_to_srgb_16(*space, rgba16.as_raw()),
+                ColorProfileInput::Icc(icc) => icc::to_srgb_16(icc, rgba16.as_raw()),
+            }
+            .map(|px| (w, h, px))
         })
         .flatten();
         match converted16 {
@@ -1000,7 +1066,16 @@ fn decode_reserved(
                 } else {
                     orient_rgba8(pixels, w, h, orientation)
                 };
-                icc::to_srgb(profile, &mut pixels);
+                match profile {
+                    ColorProfileInput::Cicp(space) => {
+                        if let Some(xform) = icc::cicp_transform_to_srgb(*space) {
+                            icc::apply_srgb_transform(&xform, &mut pixels);
+                        }
+                    }
+                    ColorProfileInput::Icc(icc) => {
+                        icc::to_srgb(icc, &mut pixels);
+                    }
+                }
                 (w, h, pixels)
             }
         }
@@ -1029,14 +1104,19 @@ fn decode_reserved(
     Ok(Raster { width, height, blob, orientation: orientation.to_exif(), animation: None, density })
 }
 
+enum ColorProfileInput {
+    Cicp(icc::CicpSpace),
+    Icc(Vec<u8>),
+}
+
 /// Decodes a still PNG directly via `png::Decoder`, emitting `Rgba8` in a single allocation for
 /// 8-bit / sub-8-bit / indexed / 16-bit-without-ICC images, while keeping 16-bit RGB/RGBA intact
-/// when a non-sRGB ICC/cICP profile is present (for `icc::to_srgb_16`).
+/// when a non-sRGB ICC/cICP profile is present (for `icc::to_srgb_16` / `icc::cicp_to_srgb_16`).
 fn decode_png_direct(
     bytes: &[u8],
     available: usize,
     max_alloc: usize,
-) -> ImageResult<(image::DynamicImage, Option<Vec<u8>>, Orientation)> {
+) -> ImageResult<(image::DynamicImage, Option<ColorProfileInput>, Orientation)> {
     let png_err = |e: png::DecodingError| -> ImageError {
         match e {
             png::DecodingError::LimitsExceeded => limit(),
@@ -1052,10 +1132,15 @@ fn decode_png_direct(
     let mut dec = png::Decoder::new_with_limits(Cursor::new(bytes), png::Limits { bytes: max_alloc });
     dec.set_transformations(png::Transformations::EXPAND);
     let mut reader = dec.read_info().map_err(png_err)?;
-    let (width, height, bit_depth, raw_color_type, has_trns, cicp_profile, icc_profile, raw_exif, has_ztxt) = {
+    let (width, height, bit_depth, raw_color_type, has_trns, cicp_space, icc_profile, raw_exif, has_ztxt) = {
         let info = reader.info();
         let cicp = info.coding_independent_code_points.and_then(|c| {
-            icc::cicp_profile(c.color_primaries, c.transfer_function, c.matrix_coefficients, c.is_video_full_range_image)
+            icc::parse_cicp_chunk(&[
+                c.color_primaries,
+                c.transfer_function,
+                c.matrix_coefficients,
+                u8::from(c.is_video_full_range_image),
+            ])
         });
         let icc = if cicp.is_none() {
             info.icc_profile.as_deref().map(|b| b.to_vec())
@@ -1071,7 +1156,9 @@ fn decode_png_direct(
         return Err(limit());
     }
 
-    let profile = cicp_profile.or(icc_profile);
+    let profile = cicp_space
+        .map(ColorProfileInput::Cicp)
+        .or_else(|| icc_profile.map(ColorProfileInput::Icc));
 
     // For Indexed without tRNS, enable ALPHA so `png`'s palette lookup writes RGBA8 directly in one pass.
     // Note: we do NOT use `STRIP_16` because `png::STRIP_16` truncates (`v >> 8`) whereas
@@ -1079,6 +1166,7 @@ fn decode_png_direct(
     // to rounded 8-bit in one pass below when no non-sRGB ICC profile is present.
     if raw_color_type == png::ColorType::Indexed && !has_trns {
         let mut dec2 = png::Decoder::new_with_limits(Cursor::new(bytes), png::Limits { bytes: max_alloc });
+        dec2.set_ignore_text_chunk(true);
         dec2.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
         reader = dec2.read_info().map_err(png_err)?;
     }
@@ -1105,7 +1193,11 @@ fn decode_png_direct(
 
     let keep_16 = bit_depth == png::BitDepth::Sixteen
         && matches!(raw_color_type, png::ColorType::Rgb | png::ColorType::Rgba)
-        && profile.as_deref().is_some_and(icc::is_non_srgb_rgb);
+        && match profile.as_ref() {
+            Some(ColorProfileInput::Cicp(_)) => true,
+            Some(ColorProfileInput::Icc(icc)) => icc::is_non_srgb_rgb(icc),
+            None => false,
+        };
 
     #[cfg(any(test, feature = "test-budgets"))]
     PIXEL_DECODES.update(|count| count + 1);
@@ -2338,6 +2430,7 @@ mod tests {
     #[test]
     fn lru_cache_evicts_least_recently_used_and_handles_parallel_decodes() {
         let page = PageRasters::default();
+        page.cache.lock().unwrap().max_entries = 64;
         let files: Vec<Vec<u8>> = (0..66).map(photo).collect();
         // Decode 0..64, then touch 0 so 1 becomes the LRU entry.
         let r0 = page.decode(&files[0]).unwrap();
@@ -2347,7 +2440,7 @@ mod tests {
         assert_eq!(page.decode(&files[0]).unwrap().blob.id(), r0.blob.id());
         // Inserting #64 evicts #1 (not #0).
         page.decode(&files[64]).unwrap();
-        assert_eq!(page.cache.lock().unwrap().len(), MAX_CACHE_ENTRIES);
+        assert_eq!(page.cache.lock().unwrap().len(), 64);
         assert!(page.cache.lock().unwrap().contains(&CacheKey::of(&files[0])));
         assert!(!page.cache.lock().unwrap().contains(&CacheKey::of(&files[1])));
 
@@ -2365,6 +2458,18 @@ mod tests {
         });
         assert_eq!(results.len(), 8);
         assert_eq!(parallel_page.cache.lock().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn decode_lease_reuses_cached_digest_and_matches_decode() {
+        let page = PageRasters::default();
+        let file = Arc::new(photo(7));
+        let lease = page.retain_source(file.clone()).unwrap();
+        let r1 = page.decode_lease(&lease).unwrap();
+        let r2 = page.decode_lease(&lease).unwrap();
+        let r3 = page.decode(&file).unwrap();
+        assert_eq!(r1.blob.id(), r2.blob.id());
+        assert_eq!(r1.blob.id(), r3.blob.id());
     }
 
     #[test]
