@@ -2204,13 +2204,43 @@ impl<'d> Eval<'d> {
                 }
                 let walk = dom.walk_slice();
                 let mut cur = walk[i as usize].first_child;
-                if matches!(test, NodeTest::Name { .. }) {
-                    while cur != NIL {
-                        let w = walk[cur as usize];
-                        if w.sum != 0 && self.matches(cur, test) {
-                            out.push(XN::N(cur));
+                if let NodeTest::Name { local, .. } = test {
+                    if let Some(local) = local.as_deref() {
+                        let lower_owned;
+                        let lower = if !local.bytes().any(|b| b.is_ascii_uppercase()) {
+                            local
+                        } else {
+                            lower_owned = local.to_ascii_lowercase();
+                            &lower_owned
+                        };
+                        if dom
+                            .with_selector_index(i, |idx| {
+                                for &cur in idx.by_tag_lower(lower) {
+                                    if self.matches(cur, test) {
+                                        out.push(XN::N(cur));
+                                    }
+                                }
+                            })
+                            .is_some()
+                        {
+                            return;
                         }
-                        cur = next_in_walk(walk, cur, w, i);
+                        let target_hash = crate::dom::name_hash(&markup5ever::LocalName::from(lower));
+                        while cur != NIL {
+                            let w = walk[cur as usize];
+                            if (w.sum & crate::dom::SUM_NAME) == target_hash && self.matches(cur, test) {
+                                out.push(XN::N(cur));
+                            }
+                            cur = next_in_walk(walk, cur, w, i);
+                        }
+                    } else {
+                        while cur != NIL {
+                            let w = walk[cur as usize];
+                            if w.sum != 0 && self.matches(cur, test) {
+                                out.push(XN::N(cur));
+                            }
+                            cur = next_in_walk(walk, cur, w, i);
+                        }
                     }
                 } else {
                     while cur != NIL {

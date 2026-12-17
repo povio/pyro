@@ -840,7 +840,13 @@ pub struct StyleEngine {
     /// for the [`StyleEngine::author_sheets_key`] (and the unregistered
     /// `<style>` elements, with their text revisions) they were read at.
     timing_rules: RefCell<Option<(AuthorSheetsKey, Vec<(NodeId, u64)>, Rc<crate::timing::TimingRules>)>>,
-    timing_sheet_cache: RefCell<Option<(Viewport, rustc_hash::FxHashMap<(NodeId, u64), Rc<crate::timing::ParsedSheetRules>>)>>,
+    timing_sheet_cache: RefCell<
+        Option<(
+            Viewport,
+            rustc_hash::FxHashMap<(NodeId, u64), Rc<crate::timing::ParsedSheetRules>>,
+            rustc_hash::FxHashMap<(NodeId, NodeId, u64), Rc<crate::timing::ParsedSheetRules>>,
+        )>,
+    >,
     /// [`StyleEngine::unregistered_style_elements`] as of a DOM version and sheet generation.
     unregistered: RefCell<Option<(u64, (u64, usize), Vec<NodeId>)>>,
     /// Sheet revisions handed out so far.
@@ -2961,35 +2967,77 @@ impl StyleEngine {
             }
         }
         // Each sheet's rules match the elements of its own tree (a shadow root's, or the document's).
-        let mut parsed_sheets: Vec<Rc<crate::timing::ParsedSheetRules>> = Vec::new();
+        let mut parsed_sheets: Vec<Rc<crate::timing::ParsedSheetRules>> =
+            Vec::with_capacity(self.sheets.len() + unregistered.len() + 2);
         {
             use std::hash::Hasher;
             let mut cache_guard = self.timing_sheet_cache.borrow_mut();
-            if cache_guard.as_ref().is_none_or(|(vp, _)| *vp != self.viewport) {
-                *cache_guard = Some((self.viewport.clone(), rustc_hash::FxHashMap::default()));
+            if cache_guard.as_ref().is_none_or(|(vp, _, _)| *vp != self.viewport) {
+                *cache_guard = Some((
+                    self.viewport.clone(),
+                    rustc_hash::FxHashMap::default(),
+                    rustc_hash::FxHashMap::default(),
+                ));
             }
-            let (_, map) = cache_guard.as_mut().expect("timing_sheet_cache");
-            if map.len() > 256 {
-                map.clear();
+            let (_, by_hash, by_owner) = cache_guard.as_mut().expect("timing_sheet_cache");
+            if by_hash.len() > 256 {
+                by_hash.clear();
+            }
+            if by_owner.len() > 256 {
+                by_owner.clear();
             }
             let viewport = &self.viewport;
-            let mut push_sheet = |scope: NodeId, text: &str| {
+            let mut get_text = |scope: NodeId, text: &str| -> Rc<crate::timing::ParsedSheetRules> {
                 let mut h = rustc_hash::FxHasher::default();
                 h.write_usize(text.len());
                 h.write(text.as_bytes());
                 let key_hash = h.finish();
-                let entry = map
+                by_hash
                     .entry((scope, key_hash))
-                    .or_insert_with(|| Rc::new(crate::timing::TimingRules::parse_sheet_scoped(scope, text, viewport)));
-                parsed_sheets.push(entry.clone());
+                    .or_insert_with(|| Rc::new(crate::timing::TimingRules::parse_sheet_scoped(scope, text, viewport)))
+                    .clone()
             };
-            self.for_each_scoped_author_sheet(dom, &mut |scope, text| push_sheet(scope, text));
-            for (n, _) in &unregistered {
-                if let Ok(idx) = dom.check(*n) {
-                    let scope = dom.id_of(dom.root_idx(idx));
-                    let text = dom.child_text_content(*n);
-                    push_sheet(scope, &text);
+            for sheet in &self.sheets {
+                if !dom.is_connected(sheet.owner).unwrap_or(false) || Self::inactive(sheet, dom) {
+                    continue;
                 }
+                let Ok(owner_idx) = dom.check(sheet.owner) else { continue };
+                let scope = dom.id_of(dom.root_idx(owner_idx));
+                match sheet.supplied_text(dom) {
+                    Some(text) => parsed_sheets.push(get_text(scope, text)),
+                    None => {
+                        if let Some(rev) = dom.style_element_text_revision(sheet.owner) {
+                            let entry = by_owner.entry((scope, sheet.owner, rev)).or_insert_with(|| {
+                                let text = dom.child_text_content(sheet.owner);
+                                Rc::new(crate::timing::TimingRules::parse_sheet_scoped(scope, &text, viewport))
+                            });
+                            parsed_sheets.push(entry.clone());
+                        } else {
+                            let text = dom.child_text_content(sheet.owner);
+                            parsed_sheets.push(get_text(scope, &text));
+                        }
+                    }
+                }
+            }
+            if let Some(text) = &self.script_fonts {
+                parsed_sheets.push(get_text(self.doc, text));
+            }
+            for (scope, ids) in &self.adopted {
+                if !dom.is_alive(*scope) || !dom.is_connected(*scope).unwrap_or(false) {
+                    continue;
+                }
+                for text in ids.iter().filter_map(|id| self.constructed.get(id)) {
+                    parsed_sheets.push(get_text(*scope, text));
+                }
+            }
+            for &(n, rev) in &unregistered {
+                let Ok(idx) = dom.check(n) else { continue };
+                let scope = dom.id_of(dom.root_idx(idx));
+                let entry = by_owner.entry((scope, n, rev)).or_insert_with(|| {
+                    let text = dom.child_text_content(n);
+                    Rc::new(crate::timing::TimingRules::parse_sheet_scoped(scope, &text, viewport))
+                });
+                parsed_sheets.push(entry.clone());
             }
         }
         let mut rules = crate::timing::TimingRules::from_rc_sheets(parsed_sheets);
