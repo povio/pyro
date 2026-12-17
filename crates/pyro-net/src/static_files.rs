@@ -19,11 +19,11 @@
 //! system call; a path that was not read then (a file added later, one past
 //! the budget, or none at all) is looked up on disk.
 
-use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
+use rustc_hash::FxHashMap;
 use url::Url;
 
 /// Total bytes of files held in memory per process; larger builds fall back
@@ -38,7 +38,7 @@ pub struct StaticFile {
     pub content_type: &'static str,
 }
 
-type FileMap = HashMap<String, Arc<StaticFile>>;
+type FileMap = FxHashMap<String, Arc<StaticFile>>;
 
 #[derive(Debug)]
 struct StaticRoot {
@@ -53,17 +53,24 @@ struct StaticRoot {
 
 #[derive(Debug, Default)]
 struct Preloaded {
+    fast: OnceLock<Arc<FileMap>>,
     files: std::sync::Mutex<Option<Arc<FileMap>>>,
     ready: std::sync::Condvar,
 }
 
 impl Preloaded {
     fn set(&self, files: FileMap) {
-        *self.files.lock().unwrap() = Some(Arc::new(files));
+        let arc = Arc::new(files);
+        let _ = self.fast.set(arc.clone());
+        *self.files.lock().unwrap() = Some(arc);
         self.ready.notify_all();
     }
 
+    #[inline]
     fn get(&self) -> Arc<FileMap> {
+        if let Some(map) = self.fast.get() {
+            return map.clone();
+        }
         let mut guard = self.files.lock().unwrap();
         while guard.is_none() {
             guard = self.ready.wait(guard).unwrap();
@@ -72,8 +79,9 @@ impl Preloaded {
     }
 
     /// The files once read, without waiting.
+    #[inline]
     fn ready(&self) -> Option<Arc<FileMap>> {
-        self.files.lock().unwrap().clone()
+        self.fast.get().cloned()
     }
 }
 
@@ -291,8 +299,8 @@ impl StaticFiles {
 
 /// Reads every regular file under `dir` (symlinks followed) into memory, up
 /// to `budget` bytes; files that do not fit are left to disk.
-fn preload(dir: &Path, budget: usize) -> HashMap<String, Arc<StaticFile>> {
-    let mut files = HashMap::new();
+fn preload(dir: &Path, budget: usize) -> FileMap {
+    let mut files = FileMap::default();
     let mut used = 0usize;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {

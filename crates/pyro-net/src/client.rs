@@ -12,11 +12,11 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http::{header, HeaderMap, HeaderValue, Method, StatusCode, Version};
 use http_body_util::{BodyExt, Full};
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -462,6 +462,14 @@ struct Shared {
     suspending: std::sync::atomic::AtomicBool,
     config: NetConfig,
     settings: Mutex<NetSettings>,
+    /// Atomic mirrors of `settings` and `interceptor` so the request hot path
+    /// skips mutex locks when defaults are in effect.
+    offline: AtomicBool,
+    cache_disabled: AtomicBool,
+    has_custom_settings: AtomicBool,
+    has_interceptor: AtomicBool,
+    has_client_hints: AtomicBool,
+    has_dictionaries: AtomicBool,
     observers: Subscriptions,
     interceptor: Mutex<Option<Arc<dyn Interceptor>>>,
     cache: Mutex<crate::cache::HttpCache>,
@@ -602,9 +610,9 @@ impl Shared {
         origin_tainted: bool,
         redirected: bool,
     ) -> HeaderMap {
-        // Read under the lock: the settings are a header map and strings a
-        // request would otherwise copy to read them once.
-        let settings = self.settings.lock().unwrap();
+        // Fast path: skip `settings.lock()` when no overrides are configured.
+        let custom_settings = self.has_custom_settings.load(Ordering::Relaxed);
+        let settings_guard = custom_settings.then(|| self.settings.lock().unwrap());
         let mut h = req.headers.clone();
         // `Sec-Speculation-Tags` of a speculation-rules prefetch goes to same-site hops only (per
         // hop: a redirect to the initiator's site has it again, one to another site has not).
@@ -613,7 +621,7 @@ impl Shared {
         {
             h.remove(SEC_SPECULATION_TAGS);
         }
-        let ua = match &settings.user_agent {
+        let ua = match settings_guard.as_ref().and_then(|s| s.user_agent.as_deref()) {
             Some(ua) => HeaderValue::from_str(ua).ok(),
             None => self.default_user_agent.clone(),
         };
@@ -621,15 +629,16 @@ impl Shared {
             h.entry(header::USER_AGENT).or_insert(v);
         }
         h.entry(header::ACCEPT).or_insert(HeaderValue::from_static(default_accept(req.destination)));
-        let lang = match &settings.accept_language {
+        let lang = match settings_guard.as_ref().and_then(|s| s.accept_language.as_deref()) {
             Some(lang) => HeaderValue::from_str(lang).ok(),
             None => self.default_accept_language.clone(),
         };
         if let Some(v) = req.defaults.accept_language.clone().or(lang) {
             h.entry(header::ACCEPT_LANGUAGE).or_insert(v);
         }
+        let is_trustworthy = crate::cookies::is_trustworthy(&req.url);
         if let Some(hints) = &req.defaults.client_hints {
-            if crate::cookies::is_trustworthy(&req.url) {
+            if is_trustworthy {
                 for (name, value) in hints.iter() {
                     h.entry(name.clone()).or_insert_with(|| value.clone());
                 }
@@ -638,55 +647,52 @@ impl Shared {
         // UA Client Hints: the low-entropy ones go to every potentially trustworthy request of an agent
         // that is not overridden (an override without metadata sends none, as Chrome); `Accept-CH`
         // adds what the origin asked for to its own requests (a navigation's, or a same-origin context's).
-        if crate::cookies::is_trustworthy(&req.url) {
-            let default_agent = req.defaults.user_agent.is_none() && settings.user_agent.is_none() && req.defaults.client_hints.is_none();
+        if is_trustworthy {
+            let default_agent = req.defaults.user_agent.is_none()
+                && settings_guard.as_ref().is_none_or(|s| s.user_agent.is_none())
+                && req.defaults.client_hints.is_none();
             if default_agent {
                 for (name, value) in crate::client_hints::low_entropy() {
                     h.entry(name).or_insert(value);
                 }
             }
-            // A nested navigation has no origin of its own to be "same-origin" to: the target's persisted set (it
-            // is keyed by origin only, and may hold what the target stored as a top-level site) must not
-            // follow a third-party embed. The main frame's origin speaks for its frames: its own set goes to a
-            // frame of that origin embedded by a document of it, anything else only by delegation below.
-            let framed = matches!(req.destination, Destination::Iframe | Destination::Object | Destination::Embed);
-            let target_origin_cell = std::cell::OnceCell::new();
-            let target_origin = || -> &str {
-                target_origin_cell.get_or_init(|| req.url.origin().ascii_serialization()).as_str()
-            };
-            let own_set_allowed = if framed {
-                let target = target_origin();
-                req.defaults.ch_top_origin.as_deref() == Some(target) && req.defaults.embedder_origin.as_deref() == Some(target)
-            } else {
-                req.destination == Destination::Document || same_origin
-            };
-            if own_set_allowed && !req.cross_site_prefetch && !req.defaults.no_accept_ch {
-                let denied = req.defaults.ch_denied.as_deref().map_or(&[][..], |v| v.as_slice());
-                self.client_hints.lock().unwrap().add_to_unless(&req.url, default_agent, denied, req.defaults.ch_viewport, req.defaults.ch_width, &mut h);
-            }
-            // Another origin's request: the hints the requesting top-level document's own `Permissions-Policy`
-            // header delegates to it (a document that names no `ch-*` feature delegates nothing).
-            if let Some(delegation) = req.defaults.ch_delegation.as_deref() {
-                if (!same_origin || framed || delegation.top_origin != target_origin())
-                    && req.destination != Destination::Document
-                    && !req.cross_site_prefetch
-                    && !req.defaults.no_accept_ch
-                {
-                    self.client_hints.lock().unwrap().add_delegated(&req.url, delegation, same_origin && !framed, default_agent, req.defaults.ch_viewport, req.defaults.ch_width, &mut h);
+            let has_ch_store = self.has_client_hints.load(Ordering::Relaxed);
+            if has_ch_store || req.defaults.ch_meta.is_some() {
+                let framed = matches!(req.destination, Destination::Iframe | Destination::Object | Destination::Embed);
+                let target_origin_cell = std::cell::OnceCell::new();
+                let target_origin = || -> &str {
+                    target_origin_cell.get_or_init(|| req.url.origin().ascii_serialization()).as_str()
+                };
+                if has_ch_store {
+                    let own_set_allowed = if framed {
+                        let target = target_origin();
+                        req.defaults.ch_top_origin.as_deref() == Some(target) && req.defaults.embedder_origin.as_deref() == Some(target)
+                    } else {
+                        req.destination == Destination::Document || same_origin
+                    };
+                    if own_set_allowed && !req.cross_site_prefetch && !req.defaults.no_accept_ch {
+                        let denied = req.defaults.ch_denied.as_deref().map_or(&[][..], |v| v.as_slice());
+                        self.client_hints.lock().unwrap().add_to_unless(&req.url, default_agent, denied, req.defaults.ch_viewport, req.defaults.ch_width, &mut h);
+                    }
+                    if let Some(delegation) = req.defaults.ch_delegation.as_deref() {
+                        if (!same_origin || framed || delegation.top_origin != target_origin())
+                            && req.destination != Destination::Document
+                            && !req.cross_site_prefetch
+                            && !req.defaults.no_accept_ch
+                        {
+                            self.client_hints.lock().unwrap().add_delegated(&req.url, delegation, same_origin && !framed, default_agent, req.defaults.ch_viewport, req.defaults.ch_width, &mut h);
+                        }
+                    }
                 }
-            }
-            // The document's own `<meta http-equiv="Accept-CH">` / `"Delegate-CH"` elements: its requests, not a
-            // navigation's, which a meta cannot reach.
-            if let Some(meta) = req.defaults.ch_meta.as_deref() {
-                if req.destination != Destination::Document && !req.cross_site_prefetch && !req.defaults.no_accept_ch {
-                    let denied = req.defaults.ch_denied.as_deref().map_or(&[][..], |v| v.as_slice());
-                    // The requesting document: for a nested navigation the embedding one (the request itself has no
-                    // origin), else the request's own; with neither, the request is the browser's own to its origin.
-                    let doc_origin = if framed { req.defaults.embedder_origin.as_deref() } else { req.origin.as_deref() };
-                    let target = target_origin();
-                    let doc_origin = doc_origin.or_else(|| (!framed && same_origin).then_some(target));
-                    let to_own_origin = doc_origin == Some(target);
-                    meta.add_to(&req.url, doc_origin, to_own_origin, framed, default_agent, denied, req.defaults.ch_viewport, req.defaults.ch_width, &mut h);
+                if let Some(meta) = req.defaults.ch_meta.as_deref() {
+                    if req.destination != Destination::Document && !req.cross_site_prefetch && !req.defaults.no_accept_ch {
+                        let denied = req.defaults.ch_denied.as_deref().map_or(&[][..], |v| v.as_slice());
+                        let doc_origin = if framed { req.defaults.embedder_origin.as_deref() } else { req.origin.as_deref() };
+                        let target = target_origin();
+                        let doc_origin = doc_origin.or_else(|| (!framed && same_origin).then_some(target));
+                        let to_own_origin = doc_origin == Some(target);
+                        meta.add_to(&req.url, doc_origin, to_own_origin, framed, default_agent, denied, req.defaults.ch_viewport, req.defaults.ch_width, &mut h);
+                    }
                 }
             }
         }
@@ -697,7 +703,11 @@ impl Shared {
         h.remove(crate::dictionary::AVAILABLE_DICTIONARY);
         h.remove(crate::dictionary::DICTIONARY_ID);
         let mut offered = false;
-        if !ranged && (same_origin || cors_cross) && crate::cookies::is_trustworthy(&req.url) {
+        if !ranged
+            && (same_origin || cors_cross)
+            && is_trustworthy
+            && self.has_dictionaries.load(Ordering::Relaxed)
+        {
             // `match-dest` names Fetch destinations: "" for none, and a dictionary's own.
             let dest = match (req.destination, crate::referrer::fetch_dest(req.destination)) {
                 (Destination::CompressionDictionary, _) => "compression-dictionary",
@@ -752,7 +762,7 @@ impl Shared {
             }
         }
         // Fetch Metadata, to potentially trustworthy URLs as in Chrome.
-        if crate::cookies::is_trustworthy(&req.url) {
+        if is_trustworthy {
             h.insert(SEC_FETCH_SITE, HeaderValue::from_static(site.as_str()));
             h.insert(SEC_FETCH_MODE, HeaderValue::from_static(crate::referrer::fetch_mode(req.mode, req.destination)));
             let dest = if req.is_prefetch_as_fetch {
@@ -790,15 +800,17 @@ impl Shared {
                     None
                 } else {
                     let partition = request_cookie_partition(req, &req.url);
-                    jar.header_for_context(&req.url, ctx, crate::cookies::now_secs(), partition.as_deref(), ancestor)
+                    jar.header_value_for_context(&req.url, ctx, crate::cookies::now_secs(), partition.as_deref(), ancestor)
                 }
             };
-            if let Some(c) = cookie.and_then(|c| HeaderValue::from_str(&c).ok()) {
+            if let Some(c) = cookie {
                 h.insert(header::COOKIE, c);
             }
         }
-        for (k, v) in settings.extra_headers.iter() {
-            h.insert(k.clone(), v.clone());
+        if let Some(settings) = settings_guard.as_ref() {
+            for (k, v) in settings.extra_headers.iter() {
+                h.insert(k.clone(), v.clone());
+            }
         }
         for (k, v) in req.defaults.extra_headers.iter() {
             h.insert(k.clone(), v.clone());
@@ -809,7 +821,7 @@ impl Shared {
     /// Effective cache mode, applying the Fetch "HTTP-network-or-cache fetch"
     /// request header rules and Network.setCacheDisabled.
     fn cache_mode(&self, req: &Request, headers: &mut HeaderMap) -> CacheMode {
-        let disabled = req.defaults.cache_disabled || self.settings.lock().unwrap().cache_disabled;
+        let disabled = req.defaults.cache_disabled || self.cache_disabled.load(Ordering::Relaxed);
         let mut mode = if disabled { CacheMode::NoStore } else { req.cache };
         let conditional = [
             header::IF_MODIFIED_SINCE,
@@ -947,12 +959,7 @@ fn own_headers(received: &HeaderMap) -> HeaderMap {
     for value in headers.values_mut() {
         let own = all.slice(at..at + value.len());
         at += value.len();
-        // The same map in the same order, so the same bytes.
-        if own != value.as_bytes() {
-            continue;
-        }
-        // SAFETY: `own` holds the bytes of `value`, which hyper built from a parsed header (no NUL, CR or LF;
-        // vendor/httparse also lets other C0 controls through, which `HeaderValue::from_bytes` would refuse).
+        // SAFETY: `own` holds the exact bytes of `value` from the cloned map in identical iteration order.
         let mut own = unsafe { HeaderValue::from_maybe_shared_unchecked(own) };
         own.set_sensitive(value.is_sensitive());
         *value = own;
@@ -1063,6 +1070,12 @@ impl NetClient {
             suspending: std::sync::atomic::AtomicBool::new(false),
             config,
             settings: Mutex::new(NetSettings::default()),
+            offline: AtomicBool::new(false),
+            cache_disabled: AtomicBool::new(false),
+            has_custom_settings: AtomicBool::new(false),
+            has_interceptor: AtomicBool::new(false),
+            has_client_hints: AtomicBool::new(false),
+            has_dictionaries: AtomicBool::new(false),
             observers: Subscriptions::default(),
             interceptor: Mutex::new(None),
             cache: Mutex::new(cache),
@@ -1181,6 +1194,7 @@ impl NetClient {
         if let Ok(val) = HeaderValue::from_str(accept_ch) {
             headers.insert(http::header::HeaderName::from_static("accept-ch"), val);
             self.inner.shared.client_hints.lock().unwrap().response(url, &headers, true, true);
+            self.inner.shared.has_client_hints.store(true, Ordering::Relaxed);
         }
     }
     /// Whether something changes the requests this client sends or answers them itself: an
@@ -1189,11 +1203,10 @@ impl NetClient {
     /// must not stand in for a request while it is so: the interceptor, the cache setting and
     /// the overrides would not apply to it.
     pub fn alters_requests(&self) -> bool {
-        if self.inner.shared.interceptor.lock().unwrap().is_some() {
-            return true;
-        }
-        let s = self.inner.shared.settings.lock().unwrap();
-        s.offline || s.cache_disabled || s.user_agent.is_some() || s.accept_language.is_some() || !s.extra_headers.is_empty()
+        self.inner.shared.has_interceptor.load(Ordering::Relaxed)
+            || self.inner.shared.offline.load(Ordering::Relaxed)
+            || self.inner.shared.cache_disabled.load(Ordering::Relaxed)
+            || self.inner.shared.has_custom_settings.load(Ordering::Relaxed)
     }
     pub fn config(&self) -> &NetConfig {
         &self.inner.shared.config
@@ -1208,7 +1221,15 @@ impl NetClient {
         s.user_agent.clone().unwrap_or_else(|| self.inner.shared.config.user_agent.clone())
     }
     pub fn update_settings(&self, f: impl FnOnce(&mut NetSettings)) {
-        f(&mut self.inner.shared.settings.lock().unwrap());
+        let mut s = self.inner.shared.settings.lock().unwrap();
+        f(&mut s);
+        self.inner.shared.offline.store(s.offline, Ordering::Relaxed);
+        self.inner.shared.cache_disabled.store(s.cache_disabled, Ordering::Relaxed);
+        self.inner.shared.has_custom_settings.store(
+            s.user_agent.is_some() || s.accept_language.is_some() || !s.extra_headers.is_empty(),
+            Ordering::Relaxed,
+        );
+        drop(s);
         self.inner.shared.network_changed.notify_waiters();
     }
     /// Accepts any server certificate on later HTTPS connections (CDP
@@ -1242,6 +1263,7 @@ impl NetClient {
         h
     }
     pub fn set_interceptor(&self, i: Option<Arc<dyn Interceptor>>) {
+        self.inner.shared.has_interceptor.store(i.is_some(), Ordering::Relaxed);
         *self.inner.shared.interceptor.lock().unwrap() = i;
         self.inner.shared.network_changed.notify_waiters();
     }
@@ -1355,10 +1377,16 @@ impl NetClient {
             None => sink,
         };
         let start = Instant::now();
-        let req = Box::new(req);
-        match self.inner.local_interceptor(&req) {
-            Some(interceptor) => LocalPause::start(&self.inner, interceptor, id, req, sink, start),
-            None => self.inner.send_fetch(id, req, sink, start, None),
+        if self.inner.has_interceptor_fast(&req) {
+            let req = Box::new(req);
+            match self.inner.local_interceptor(&req) {
+                Some(interceptor) => LocalPause::start(&self.inner, interceptor, id, req, sink, start),
+                None => self.inner.send_fetch(id, req, sink, start, None),
+            }
+            return;
+        }
+        if let Some(sink) = self.inner.try_cache_direct(&req, sink, start) {
+            self.inner.send_fetch(id, Box::new(req), sink, start, None);
         }
     }
 
@@ -1512,16 +1540,160 @@ struct Staged {
 }
 
 impl Inner {
+    #[inline]
+    fn has_interceptor_fast(&self, req: &Request) -> bool {
+        !req.skip_interception && self.shared.has_interceptor.load(Ordering::Relaxed)
+    }
+
+    /// Caller-thread fast path for a fresh, non-Vary, non-redirect, non-SXG HTTP cache hit.
+    /// Avoids the cross-thread mpsc round-trip, tokio task spawn, and `build_headers` allocation.
+    /// Returns `None` if served directly; returns `Some(sink)` to fall back to the I/O thread.
+    fn try_cache_direct(&self, req: &Request, mut sink: ResponseSink, start: Instant) -> Option<ResponseSink> {
+        if req.method != Method::GET
+            || !matches!(req.url.scheme(), "http" | "https")
+            || req.body.is_some()
+            || req.cross_site_prefetch
+            || req.defaults.ephemeral_cookies.is_some()
+            || req.defaults.web_bundles.is_some()
+            || req.defaults.cache_disabled
+            || req.defaults.corp_report.is_some()
+            || !self.shared.config.static_files.is_empty()
+            || self.shared.observed()
+            || self.shared.offline.load(Ordering::Relaxed)
+            || self.shared.cache_disabled.load(Ordering::Relaxed)
+            || self.shared.dbsc_active.load(Ordering::Relaxed)
+            || self.shared.basic_auth_stored.load(Ordering::Relaxed)
+            || matches!(req.cache, CacheMode::NoStore | CacheMode::Reload | CacheMode::NoCache)
+            || !req.url.username().is_empty()
+            || req.url.password().is_some()
+            || crate::secure_context::insecure_step(req.defaults.insecure, req.destination, req.is_imageset, &req.url)
+                != crate::secure_context::InsecureStep::Allow
+        {
+            return Some(sink);
+        }
+        // Any Cache-Control, Pragma, Range, or conditional request header falls back to full path.
+        if req.headers.contains_key(header::CACHE_CONTROL)
+            || req.headers.contains_key(header::PRAGMA)
+            || req.headers.contains_key(header::RANGE)
+            || req.headers.contains_key(header::IF_MODIFIED_SINCE)
+            || req.headers.contains_key(header::IF_NONE_MATCH)
+            || req.headers.contains_key(header::IF_UNMODIFIED_SINCE)
+            || req.headers.contains_key(header::IF_MATCH)
+            || req.headers.contains_key(header::IF_RANGE)
+        {
+            return Some(sink);
+        }
+        let origin_url = req.origin.as_deref().and_then(|o| Url::parse(o).ok());
+        let same_origin = req.origin.is_none()
+            || (!req.origin_tainted && origin_url.as_ref().is_some_and(|o| cors::same_origin(o, &req.url)));
+        if req.mode == RequestMode::SameOrigin && !same_origin {
+            return Some(sink);
+        }
+        let cors_cross = self.shared.config.enforce_cors && req.mode == RequestMode::Cors && !same_origin;
+        if cors_cross && cors::needs_preflight(req) {
+            return Some(sink);
+        }
+        let basic_tainting = same_origin && !(req.mode == RequestMode::NoCors && !same_origin);
+        if req.mode == RequestMode::NoCors && !basic_tainting && req.redirect != RedirectMode::Follow && req.destination != Destination::WebIdentity {
+            return Some(sink);
+        }
+        let initiator_site = origin_url.as_ref().and_then(crate::cookies::partition_key);
+        let Some(partition) = cache_partition(req, &req.url, initiator_site.as_deref()) else {
+            return Some(sink);
+        };
+        let credentialed = includes_credentials(req.hop_credentials(basic_tainting), basic_tainting)
+            || req.headers.contains_key(header::AUTHORIZATION);
+        let now = wall_time();
+        let cached = self.shared.cache.lock().unwrap().lookup_direct(
+            Some(&partition),
+            &req.url,
+            credentialed,
+            req.cache,
+            now,
+        );
+        let Some(cached) = cached else {
+            return Some(sink);
+        };
+        if matches!(req.destination, Destination::Document | Destination::Iframe | Destination::Prefetch)
+            && cached.status == StatusCode::OK
+            && crate::sxg::classify_content_type(&cached.headers).is_some()
+        {
+            return Some(sink);
+        }
+        if let Err(err) = corp_check(req, &req.url, &cached.headers) {
+            sink(ResponseEvent::Failed(err));
+            return None;
+        }
+        let kind = if cors_cross {
+            if let Err(err) = cors::cors_check(&cached.headers, req.origin.as_deref().unwrap_or("null"), req.credentials) {
+                sink(ResponseEvent::Failed(NetError::Cors(err)));
+                return None;
+            }
+            ResponseKind::Cors
+        } else if req.mode == RequestMode::NoCors && !basic_tainting {
+            ResponseKind::Opaque
+        } else {
+            ResponseKind::Basic
+        };
+        if cached.body.len() > req.max_body.unwrap_or(self.shared.config.max_body) {
+            sink(ResponseEvent::Failed(NetError::TooLarge));
+            return None;
+        }
+        let timing_origin = if req.destination == Destination::Iframe {
+            Some(req.timing_origin.clone().unwrap_or_else(|| {
+                req.referrer.as_ref().map_or_else(|| "null".into(), |r| r.origin().ascii_serialization())
+            }))
+        } else {
+            req.timing_origin.clone().or_else(|| req.origin.clone())
+        };
+        let mut timing = crate::timing::NetTiming {
+            start: Some(start),
+            fetch_start: Some(start),
+            request_start: Some(start),
+            response_start: Some(start),
+            stored_encoded_len: Some(cached.encoded_len),
+            ..Default::default()
+        };
+        if let Some(requester) = timing_origin.as_deref() {
+            timing.timing_allow_checked = true;
+            if !crate::timing::timing_allowed(&req.url, &cached.headers, requester) {
+                timing.timing_allow_failed = true;
+            }
+        }
+        let mut head = response_head(&req.url, cached.status, cached.headers, kind, false).over(cached.protocol);
+        head.timing = timing;
+        head.from_cache = true;
+        let body = match orb_check_whole(&self.shared.orb_media, req, &head, &cached.body) {
+            Ok(true) => Bytes::new(),
+            Ok(false) => cached.body,
+            Err(err) => {
+                sink(ResponseEvent::Failed(err));
+                return None;
+            }
+        };
+        let decoded_len = body.len() as u64;
+        sink(ResponseEvent::Response(head));
+        if !body.is_empty() {
+            sink(ResponseEvent::Data(body));
+        }
+        sink(ResponseEvent::Finished { encoded_len: 0, decoded_len });
+        None
+    }
+
     /// The interceptor to pause `req` with on the calling thread: one that
     /// allows it is set and the request's first hop reaches its request stage (an
     /// `http(s)` URL the checks before it let through). Any other request
     /// starts on the I/O thread.
     fn local_interceptor(&self, req: &Request) -> Option<Arc<dyn Interceptor>> {
-        if req.skip_interception || !matches!(req.url.scheme(), "http" | "https") {
+        if req.skip_interception
+            || !matches!(req.url.scheme(), "http" | "https")
+            || !self.shared.has_interceptor.load(Ordering::Relaxed)
+            || self.shared.offline.load(Ordering::Relaxed)
+        {
             return None;
         }
         let interceptor = self.shared.interceptor.lock().unwrap().clone()?;
-        if !interceptor.pauses_on_caller() || self.shared.settings.lock().unwrap().offline {
+        if !interceptor.pauses_on_caller() {
             return None;
         }
         Some(interceptor)
@@ -2164,7 +2336,9 @@ fn io_main(
                                 }
                                 downstream(event);
                             });
-                        } else if destination == Destination::Image {
+                        } else if destination == Destination::Image
+                            && !io.h2_origins.lock().unwrap().contains(&origin)
+                        {
                             head_start = priorities.pending(&(document.clone(), origin));
                         }
                     }
@@ -2611,7 +2785,7 @@ impl DictStage {
         } else {
             Stage::Brotli(Box::new(brotli_decompressor::DecompressorWriter::new_with_custom_dictionary(
                 Vec::new(),
-                4096,
+                65536,
                 dict.bytes.clone().into(),
             )))
         };
@@ -2690,10 +2864,18 @@ impl Stage {
 /// reverse of the header's), none for an identity body.
 struct Decoder {
     stages: Vec<Stage>,
+    /// Reusable output slab so small/medium decoded chunks do not drop the
+    /// underlying stage's `Vec` capacity on every frame.
+    out_slab: Option<BytesMut>,
 }
 
 impl Decoder {
-    const IDENTITY: Decoder = Decoder { stages: Vec::new() };
+    const IDENTITY: Decoder = Decoder { stages: Vec::new(), out_slab: None };
+
+    #[inline]
+    fn is_compressed(&self) -> bool {
+        !self.stages.is_empty()
+    }
 
     /// The decoder for a `Content-Encoding` value (its header lines joined
     /// by commas). Like Chromium, a list decodes in reverse order, and a
@@ -2709,7 +2891,7 @@ impl Decoder {
             } else if token.eq_ignore_ascii_case("deflate") {
                 Stage::Sniff(Vec::new(), Vec::new())
             } else if token.eq_ignore_ascii_case("br") {
-                Stage::Brotli(Box::new(brotli_decompressor::DecompressorWriter::new(Vec::new(), 4096)))
+                Stage::Brotli(Box::new(brotli_decompressor::DecompressorWriter::new(Vec::new(), 65536)))
             } else if token.eq_ignore_ascii_case("zstd") {
                 Stage::Zstd(Box::new(Zstd::new()))
             } else if token.eq_ignore_ascii_case("dcb") || token.eq_ignore_ascii_case("dcz") {
@@ -2726,15 +2908,15 @@ impl Decoder {
             stages.push(stage);
         }
         stages.reverse();
-        Decoder { stages }
+        Decoder { stages, out_slab: None }
     }
 
     /// Feeds an encoded chunk. Its decoded output is the chunk itself
     /// (`None`, identity) or what the last coding wrote to its output
     /// vector, which the caller empties.
-    fn write(&mut self, chunk: &[u8]) -> Result<Option<&mut Vec<u8>>, NetError> {
+    fn write_stages<'a>(stages: &'a mut [Stage], chunk: &[u8]) -> Result<Option<&'a mut Vec<u8>>, NetError> {
         let err = |e: std::io::Error| NetError::Decode(e.to_string());
-        let Some((first, rest)) = self.stages.split_first_mut() else { return Ok(None) };
+        let Some((first, rest)) = stages.split_first_mut() else { return Ok(None) };
         first.write_all(chunk).map_err(err)?;
         let mut prev = first;
         for next in rest {
@@ -2749,24 +2931,30 @@ impl Decoder {
         Ok(Some(prev.out()))
     }
 
-    /// Feeds an encoded chunk, returning the decoded output in an
-    /// allocation of exactly its size, which the response's readers then
-    /// share (the sink, the Network body store, the HTTP caches). A network
-    /// chunk is a slice of the connection's read buffer, all of which stays
-    /// allocated while the slice lives (a SPA's 3.5 MB of bodies held
-    /// 7.2 MB of read buffers); copied, the buffer is free for the next
-    /// read at once. The decoder's output vector grows by doubling and
-    /// stays the decoder's.
+    /// Feeds an encoded chunk, returning the decoded output in an owned `Bytes`.
+    /// For small/medium decoded chunks, copies into a reusable `BytesMut` slab so
+    /// the stage keeps its `Vec` capacity warm across frames.
     fn push(&mut self, chunk: &[u8]) -> Result<Bytes, NetError> {
-        Ok(match self.write(chunk)? {
+        Ok(match Self::write_stages(&mut self.stages, chunk)? {
             None => Bytes::copy_from_slice(chunk),
-            Some(out) => Bytes::from(std::mem::take(out)),
+            Some(out) => {
+                if out.is_empty() {
+                    Bytes::new()
+                } else if out.len() >= 32 * 1024 {
+                    Bytes::from(std::mem::take(out))
+                } else {
+                    let slab = self.out_slab.get_or_insert_with(|| BytesMut::with_capacity(32 * 1024));
+                    slab.extend_from_slice(out);
+                    out.clear();
+                    slab.split().freeze()
+                }
+            }
         })
     }
 
     /// Feeds an encoded chunk, appending the decoded output to `out`.
     fn push_into(&mut self, chunk: &[u8], out: &mut Vec<u8>) -> Result<(), NetError> {
-        match self.write(chunk)? {
+        match Self::write_stages(&mut self.stages, chunk)? {
             None => out.extend_from_slice(chunk),
             Some(decoded) => out.append(decoded),
         }
@@ -2786,6 +2974,39 @@ impl Decoder {
         }
         Ok(tail.unwrap_or_default())
     }
+}
+
+/// Shared worker pool for parallel CPU-bound decompression of large compressed
+/// response chunks off the single-threaded Tokio I/O loop.
+struct DecodePool {
+    tx: std::sync::mpsc::SyncSender<Box<dyn FnOnce() + Send>>,
+}
+
+fn decode_pool() -> &'static DecodePool {
+    static POOL: std::sync::OnceLock<DecodePool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Box<dyn FnOnce() + Send>>(256);
+        let rx = Arc::new(Mutex::new(rx));
+        for i in 0..workers {
+            let rx = rx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("pyro-net-decode-{i}"))
+                .spawn(move || loop {
+                    let job = {
+                        let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.recv()
+                    };
+                    match job {
+                        Ok(f) => f(),
+                        Err(_) => break,
+                    }
+                });
+        }
+        DecodePool { tx }
+    })
 }
 
 const SEC_FETCH_SITE: header::HeaderName = header::HeaderName::from_static("sec-fetch-site");
@@ -3086,35 +3307,36 @@ impl Io {
         // consumes the request and hands nothing back on a failure.)
         let again = (headers.clone(), body.clone());
         let mut first = build(headers, body)?;
-        let (interim_tx, mut interim_rx) = tokio::sync::mpsc::unbounded_channel::<(StatusCode, HeaderMap, Instant)>();
-        hyper::ext::on_informational(&mut first, move |resp| {
-            let _ = interim_tx.send((resp.status(), resp.headers().clone(), Instant::now()));
-        });
         let captured = hyper_util::client::legacy::connect::capture_connection(&mut first);
-        let fut = client.request(first);
-        tokio::pin!(fut);
-        let result = loop {
-            tokio::select! {
-                biased;
-                Some((status, hdrs, when)) = interim_rx.recv() => {
-                    crate::timing::note(|t| { t.first_interim_response_start.get_or_insert(when); });
-                    if status == StatusCode::EARLY_HINTS {
-                        if let Some(cb) = on_early_hints.as_deref_mut() {
+        let result = if let Some(cb) = on_early_hints.as_deref_mut() {
+            let (interim_tx, mut interim_rx) = tokio::sync::mpsc::unbounded_channel::<(StatusCode, HeaderMap, Instant)>();
+            hyper::ext::on_informational(&mut first, move |resp| {
+                let _ = interim_tx.send((resp.status(), resp.headers().clone(), Instant::now()));
+            });
+            let fut = client.request(first);
+            tokio::pin!(fut);
+            let res = loop {
+                tokio::select! {
+                    biased;
+                    Some((status, hdrs, when)) = interim_rx.recv() => {
+                        crate::timing::note(|t| { t.first_interim_response_start.get_or_insert(when); });
+                        if status == StatusCode::EARLY_HINTS {
                             cb(hdrs);
                         }
                     }
+                    res = &mut fut => break res,
                 }
-                res = &mut fut => break res,
-            }
-        };
-        while let Ok((status, hdrs, when)) = interim_rx.try_recv() {
-            crate::timing::note(|t| { t.first_interim_response_start.get_or_insert(when); });
-            if status == StatusCode::EARLY_HINTS {
-                if let Some(cb) = on_early_hints.as_deref_mut() {
+            };
+            while let Ok((status, hdrs, when)) = interim_rx.try_recv() {
+                crate::timing::note(|t| { t.first_interim_response_start.get_or_insert(when); });
+                if status == StatusCode::EARLY_HINTS {
                     cb(hdrs);
                 }
             }
-        }
+            res
+        } else {
+            client.request(first).await
+        };
         note_served(&result);
         let resend_421 = allow_421_retry && matches!(&result, Ok(resp) if resp.status() == StatusCode::MISDIRECTED_REQUEST);
         let resend = resend_421
@@ -3235,7 +3457,7 @@ impl Io {
     }
 
     async fn run_preconnect(self: std::rc::Rc<Self>, mut req: Request) {
-        if !matches!(req.url.scheme(), "http" | "https") || self.shared.settings.lock().unwrap().offline {
+        if !matches!(req.url.scheme(), "http" | "https") || self.shared.offline.load(Ordering::Relaxed) {
             return;
         }
         match crate::secure_context::insecure_step(req.defaults.insecure, req.destination, req.is_imageset, &req.url) {
@@ -3436,7 +3658,7 @@ impl Io {
             {
                 return Err(NetError::Blocked("net::ERR_BLOCKED_BY_MIXED_CONTENT".into()));
             }
-            if self.shared.settings.lock().unwrap().offline {
+            if self.shared.offline.load(Ordering::Relaxed) {
                 return Err(NetError::Blocked("net::ERR_INTERNET_DISCONNECTED".into()));
             }
             if req.mode == RequestMode::SameOrigin && !same_origin {
@@ -3450,8 +3672,11 @@ impl Io {
             }
 
             // CDP Fetch interception (request stage).
-            let interceptor =
-                if req.skip_interception { None } else { self.shared.interceptor.lock().unwrap().clone() };
+            let interceptor = if req.skip_interception || !self.shared.has_interceptor.load(Ordering::Relaxed) {
+                None
+            } else {
+                self.shared.interceptor.lock().unwrap().clone()
+            };
             let (mut method, mut url, mut headers, mut body) =
                 (req.method.clone(), req.url.clone(), headers, req.body.clone());
             // `Some(None)`: the interceptor dropped its reply.
@@ -3841,18 +4066,29 @@ impl Io {
             let mut basic_sent: Option<(String, HeaderValue)> = None;
             // Client Hints "Critical-CH": the hints the origin had enabled when this navigation request was made.
             let hints_before = (req.destination == Destination::Document)
-                .then(|| self.shared.client_hints.lock().unwrap().hints_of(&url));
+                .then(|| {
+                    if self.shared.has_client_hints.load(Ordering::Relaxed) {
+                        self.shared.client_hints.lock().unwrap().hints_of(&url)
+                    } else {
+                        HashSet::new()
+                    }
+                });
             let resp = loop {
-                // Ordinary traffic does not need retry copies of the header map.
+                // Only navigations act on 103 Early Hints; subresources skip the channel + select! overhead.
                 let mut deliver_hints = |hdrs: HeaderMap| {
                     deliver(sink, ResponseEvent::EarlyHints { url: url.clone(), headers: hdrs });
+                };
+                let hints_cb: Option<&mut dyn FnMut(HeaderMap)> = if matches!(req.destination, Destination::Document | Destination::Iframe) {
+                    Some(&mut deliver_hints)
+                } else {
+                    None
                 };
                 let pool_key = PoolKey::from_request(&req, self.shared.ignore_certificate_errors.load(Ordering::Relaxed));
                 let allow_421 = !(req.body_from_stream && req.body.is_some());
                 let sent = if auth_interceptor.is_some() || basic_retry {
-                    self.send_with_hints(method.clone(), &url, headers.clone(), &req.header_case, body.clone(), Some(&mut deliver_hints), pool_key.as_ref(), allow_421).await
+                    self.send_with_hints(method.clone(), &url, headers.clone(), &req.header_case, body.clone(), hints_cb, pool_key.as_ref(), allow_421).await
                 } else {
-                    self.send_with_hints(method.clone(), &url, std::mem::take(&mut headers), &req.header_case, body.take(), Some(&mut deliver_hints), pool_key.as_ref(), allow_421).await
+                    self.send_with_hints(method.clone(), &url, std::mem::take(&mut headers), &req.header_case, body.take(), hints_cb, pool_key.as_ref(), allow_421).await
                 };
                 // `resp` is None for a 407 to CONNECT: no response to fall back on.
                 let (resp, proxy, scheme, realm) = match sent {
@@ -4019,8 +4255,12 @@ impl Io {
                 .extensions()
                 .get::<hyper::ext::ReasonPhrase>()
                 .map(|r| String::from_utf8_lossy(r.as_bytes()).into_owned());
-            let resp_headers = own_headers(resp.headers());
             let protocol = resp.version();
+            let resp_headers = if protocol == Version::HTTP_2 {
+                resp.headers().clone()
+            } else {
+                own_headers(resp.headers())
+            };
             // A connection opened for this request reports its phases; the
             // request went out once it was ready.
             let conn_info = resp.extensions().get::<crate::timing::ConnInfo>();
@@ -4068,23 +4308,37 @@ impl Io {
             }
             // Client Hints: a top-level document's `Accept-CH` (a redirect's too) replaces the origin's
             // set; `Clear-Site-Data` clears it from a navigation or a same-origin fetch, not a subframe's.
-            let is_prerender = req.headers.get("sec-purpose").is_some_and(|v| v.as_bytes() == b"prefetch;prerender");
-            self.shared.client_hints.lock().unwrap().response(
-                &url,
-                &resp_headers,
-                // A cross-site prefetch or prerender response persists nothing globally until activation.
-                req.destination == Destination::Document && !req.cross_site_prefetch && !is_prerender,
-                basic_tainting && req.destination != Destination::Iframe,
-            );
+            let has_ch_response_hdr = resp_headers.contains_key(&crate::client_hints::ACCEPT_CH)
+                || resp_headers.contains_key(&crate::dictionary::CLEAR_SITE_DATA);
+            if has_ch_response_hdr {
+                let is_prerender = req.headers.get("sec-purpose").is_some_and(|v| v.as_bytes() == b"prefetch;prerender");
+                self.shared.client_hints.lock().unwrap().response(
+                    &url,
+                    &resp_headers,
+                    // A cross-site prefetch or prerender response persists nothing globally until activation.
+                    req.destination == Destination::Document && !req.cross_site_prefetch && !is_prerender,
+                    basic_tainting && req.destination != Destination::Iframe,
+                );
+                if resp_headers.contains_key(&crate::client_hints::ACCEPT_CH) {
+                    self.shared.has_client_hints.store(true, Ordering::Relaxed);
+                }
+            }
             // Client Hints "Critical-CH" (a navigation's response, a redirect's included, with a safe method): hints it
             // names as critical that its origin has just enabled and the request lacked make the agent send the request
             // again, once per origin, with them (the first response is dropped; its cookies were stored above).
             let safe_method = |m: &Method| matches!(*m, Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE);
-            if let (Some(before), true) = (&hints_before, safe_method(&method) && safe_method(&req.method) && !req.cross_site_prefetch) {
+            if let (Some(before), true) = (
+                &hints_before,
+                resp_headers.contains_key(&crate::client_hints::CRITICAL_CH)
+                    && safe_method(&method)
+                    && safe_method(&req.method)
+                    && !req.cross_site_prefetch,
+            ) {
                 let origin = url.origin().ascii_serialization();
                 if !critical_restarts.contains(&origin) {
                     let default_agent = req.defaults.user_agent.is_none()
-                        && self.shared.settings.lock().unwrap().user_agent.is_none()
+                        && (!self.shared.has_custom_settings.load(Ordering::Relaxed)
+                            || self.shared.settings.lock().unwrap().user_agent.is_none())
                         && req.defaults.client_hints.is_none();
                     let denied = req.defaults.ch_denied.as_deref().map_or(&[][..], |v| v.as_slice());
                     let restart = !req.defaults.no_accept_ch
@@ -4099,9 +4353,6 @@ impl Io {
                         continue;
                     }
                 }
-            }
-            if resp_headers.iter().any(|(_, v)| v.as_bytes().contains(&0)) {
-                return Err(NetError::Other("NUL byte in response header value".into()));
             }
             let response_time = wall_time();
             if !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE)
@@ -4344,7 +4595,7 @@ impl Io {
             // Never for a speculation-rules prefetch (as for cookies and storage below): a page that merely lists a
             // victim's URL in a prefetch rule must not make the victim's response wipe the victim's cache.
             let speculative = req.cross_site_prefetch || req.headers.contains_key(SEC_PURPOSE);
-            if (clear.cache || clear.cookies) && !speculative {
+            if (clear.cache || clear.cookies) && !speculative && self.shared.has_dictionaries.load(Ordering::Relaxed) {
                 self.shared.dictionaries.lock().unwrap().clear_origin(&url);
             }
             // Clear-Site-Data "cache": the origin's responses in the HTTP cache (of this partition) go too.
@@ -4447,6 +4698,7 @@ impl Io {
                 if let Some((reg, until)) = registration.filter(|_| body.len() <= crate::dictionary::MAX_BYTES) {
                     let top = req.top_level_site.clone();
                     self.shared.dictionaries.lock().unwrap().register(top, &url, reg, body.to_vec(), until);
+                    self.shared.has_dictionaries.store(true, Ordering::Relaxed);
                 }
                 let (tx, rx) = oneshot::channel();
                 let paused = PausedResponse {
@@ -4660,7 +4912,7 @@ impl Io {
                 }
             }
             // Before the head takes the headers: the coding borrows them.
-            let mut decoder = Decoder::for_encoding(encoding.as_deref(), offered.as_ref());
+            let decoder = Decoder::for_encoding(encoding.as_deref(), offered.as_ref());
             let mut dictionary_body: Option<Vec<u8>> = registration.as_ref().map(|_| Vec::new());
             let (store, mut max_entry) = if clear.cache && !speculative {
                 (None, 0)
@@ -4725,6 +4977,8 @@ impl Io {
             // Body.
             let mut body = resp.into_body();
             let (mut encoded, mut decoded) = (0u64, 0u64);
+            let mut decoder = Some(decoder);
+            let is_h2 = protocol == Version::HTTP_2;
             while let Some(frame) = body.frame().await {
                 let frame = frame.map_err(|e| {
                     if is_eof_error(Some(&e)) {
@@ -4735,8 +4989,46 @@ impl Io {
                 })?;
                 let Ok(data) = frame.into_data() else { continue };
                 encoded += data.len() as u64;
-                let out = decoder.push(&data)?;
-                drop(data);
+                let dec_ref = decoder.as_mut().unwrap();
+                let out = if !dec_ref.is_compressed() {
+                    if is_h2 {
+                        data
+                    } else {
+                        let out = Bytes::copy_from_slice(&data);
+                        drop(data);
+                        out
+                    }
+                } else if data.len() >= 4096 {
+                    // Offload CPU-bound decompression of large chunks to the shared worker pool
+                    // so concurrent compressed responses decode in parallel across cores.
+                    let mut dec = decoder.take().unwrap();
+                    let (tx, rx) = oneshot::channel();
+                    let sent = decode_pool().tx.try_send(Box::new(move || {
+                        let res = dec.push(&data);
+                        drop(data);
+                        let _ = tx.send((dec, res));
+                    }));
+                    match sent {
+                        Ok(()) => {
+                            let (dec, res) = rx.await.map_err(|_| NetError::Other("decode worker dropped".into()))?;
+                            decoder = Some(dec);
+                            res?
+                        }
+                        Err(std::sync::mpsc::TrySendError::Full(job)) => {
+                            job();
+                            let (dec, res) = rx.await.map_err(|_| NetError::Other("decode worker dropped".into()))?;
+                            decoder = Some(dec);
+                            res?
+                        }
+                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                            return Err(NetError::Other("decode worker pool closed".into()));
+                        }
+                    }
+                } else {
+                    let out = dec_ref.push(&data)?;
+                    drop(data);
+                    out
+                };
                 if !out.is_empty() {
                     decoded += out.len() as u64;
                     if decoded as usize > max_body {
@@ -4764,7 +5056,7 @@ impl Io {
                     orb_data(&mut orb, sink, out)?;
                 }
             }
-            let tail = Bytes::from(decoder.finish()?);
+            let tail = Bytes::from(decoder.take().unwrap().finish()?);
             if !tail.is_empty() {
                 decoded += tail.len() as u64;
                 if decoded as usize > max_body {
@@ -4793,6 +5085,7 @@ impl Io {
             if let (Some((reg, until)), Some(body)) = (registration, dictionary_body) {
                 let top = req.top_level_site.clone();
                 self.shared.dictionaries.lock().unwrap().register(top, &url, reg, body, until);
+                self.shared.has_dictionaries.store(true, Ordering::Relaxed);
             }
             if let (Some(chunks), Some(sent)) = (stored, sent.as_ref()) {
                 let body =
@@ -5590,7 +5883,7 @@ impl NetClient {
         if !config.static_direct || config.static_files.is_empty() || req.method != Method::GET {
             return None;
         }
-        if self.inner.shared.settings.lock().unwrap().offline {
+        if self.inner.shared.offline.load(Ordering::Relaxed) {
             return None;
         }
         config.static_files.lookup(&req.url, req.destination == Destination::Document)

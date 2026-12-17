@@ -39,12 +39,10 @@
 //! - responses carrying `Set-Cookie`;
 //! - persistence across processes.
 
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
-
 use bytes::Bytes;
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::{StatusCode, Version};
+use rustc_hash::FxHashMap;
 use url::Url;
 
 use crate::nvs::NoVarySearch;
@@ -254,8 +252,72 @@ fn parse_request_range(headers: &HeaderMap) -> Option<ByteRange> {
     }
 }
 
+/// Precomputed immutable response metadata for O(1) freshness checks on lookup.
+#[derive(Clone, Copy, Debug)]
+struct EntryMeta {
+    corrected_initial_age: f64,
+    freshness_lifetime: f64,
+    response_no_cache: bool,
+    must_revalidate: bool,
+    stale_while_revalidate: Option<u64>,
+    has_validators: bool,
+}
+
+impl EntryMeta {
+    fn compute(
+        headers: &HeaderMap,
+        request_time: f64,
+        response_time: f64,
+        shared: bool,
+        authorized: bool,
+    ) -> Self {
+        let date = header_date(headers, header::DATE).unwrap_or(response_time);
+        let age_value = headers
+            .get(header::AGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0) as f64;
+        let apparent_age = (response_time - date).max(0.0);
+        let response_delay = (response_time - request_time).max(0.0);
+        let corrected_initial_age = apparent_age.max(age_value + response_delay);
+
+        let d = Directives::parse(headers, false);
+        let max_age = if shared && d.s_maxage.is_some() { d.s_maxage } else { d.max_age };
+        let freshness_lifetime = match max_age {
+            Some(Some(s)) => s as f64,
+            Some(None) => 0.0,
+            None => match headers.get(header::EXPIRES) {
+                Some(v) => {
+                    let expires = v.to_str().ok().and_then(parse_http_date);
+                    expires.map_or(0.0, |e| (e - date).max(0.0))
+                }
+                None => {
+                    if authorized {
+                        0.0
+                    } else if let Some(modified) = header_date(headers, header::LAST_MODIFIED) {
+                        ((date - modified) * 0.1).clamp(0.0, 24.0 * 3600.0)
+                    } else {
+                        0.0
+                    }
+                }
+            },
+        };
+        let response_no_cache = d.no_cache || (!d.immutable && pragma_no_cache(headers));
+        let has_validators = headers.contains_key(header::ETAG) || headers.contains_key(header::LAST_MODIFIED);
+        EntryMeta {
+            corrected_initial_age,
+            freshness_lifetime,
+            response_no_cache,
+            must_revalidate: d.must_revalidate,
+            stale_while_revalidate: d.stale_while_revalidate,
+            has_validators,
+        }
+    }
+}
+
 struct Entry {
     id: u64,
+    lru_slot: u32,
     vary: Vec<(HeaderName, Option<String>)>,
     status: StatusCode,
     headers: HeaderMap,
@@ -283,72 +345,30 @@ struct Entry {
     /// The request carried `Authorization`: no heuristic lifetime (RFC 9111 §3.5 asks a shared
     /// cache for an explicit one; a private cache keeps to the same caution for credentialed content).
     authorized: bool,
+    meta: EntryMeta,
 }
 
 impl Entry {
+    #[inline]
     fn current_age(&self, now: f64) -> f64 {
-        let date = header_date(&self.headers, header::DATE).unwrap_or(self.response_time);
-        let age_value = self
-            .headers
-            .get(header::AGE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(0) as f64;
-        let apparent_age = (self.response_time - date).max(0.0);
-        let response_delay = (self.response_time - self.request_time).max(0.0);
-        let corrected_initial_age = apparent_age.max(age_value + response_delay);
-        corrected_initial_age + (now - self.response_time).max(0.0)
-    }
-
-    fn freshness_lifetime(&self, shared: bool) -> f64 {
-        let d = Directives::parse(&self.headers, false);
-        // A shared cache uses s-maxage in preference to max-age (RFC 9111 §5.2.2.10).
-        let max_age = if shared && d.s_maxage.is_some() { d.s_maxage } else { d.max_age };
-        match max_age {
-            Some(Some(s)) => s as f64,
-            Some(None) => 0.0,
-            None => match self.headers.get(header::EXPIRES) {
-                // An invalid Expires (e.g. "0") means already expired (RFC 9111 §5.3).
-                Some(v) => {
-                    let expires = v.to_str().ok().and_then(parse_http_date);
-                    let date = header_date(&self.headers, header::DATE).unwrap_or(self.response_time);
-                    expires.map_or(0.0, |e| (e - date).max(0.0))
-                }
-                None => self.heuristic_lifetime(),
-            },
-        }
-    }
-
-    /// RFC 9111 §4.2.2: with no explicit lifetime, a tenth of the time between the response's
-    /// `Date` and its `Last-Modified`. pyro caps it at a day (the RFC sets no bound): a years-old
-    /// `Last-Modified` must not keep a response nobody gave a lifetime fresh for months. Whether
-    /// the status may be treated so is `storable`'s call.
-    fn heuristic_lifetime(&self) -> f64 {
-        if self.authorized {
-            return 0.0;
-        }
-        let Some(modified) = header_date(&self.headers, header::LAST_MODIFIED) else { return 0.0 };
-        let date = header_date(&self.headers, header::DATE).unwrap_or(self.response_time);
-        ((date - modified) * 0.1).clamp(0.0, 24.0 * 3600.0)
+        self.meta.corrected_initial_age + (now - self.response_time).max(0.0)
     }
 
     /// Whether this entry answers a request of `request`'s kind (partition, credentials, `Vary`).
     /// (A private cache never has `None` here: [`HttpCache::lookup`] and `insert` refuse it.)
+    #[inline]
     fn serves(&self, partition: Option<&str>, request: &HeaderMap, credentialed: bool) -> bool {
         self.credentialed == credentialed && self.partition.as_deref() == partition && self.matches(request)
     }
 
-    fn has_validators(&self) -> bool {
-        self.headers.contains_key(header::ETAG) || self.headers.contains_key(header::LAST_MODIFIED)
-    }
-
+    #[inline]
     fn matches(&self, request: &HeaderMap) -> bool {
-        self.vary.iter().all(|(name, value)| header_value(request, name) == *value)
+        self.vary.is_empty() || self.vary.iter().all(|(name, value)| header_value(request, name) == *value)
     }
 
     fn cached(&self, age: f64) -> Cached {
         let mut headers = self.headers.clone();
-        if let Ok(v) = HeaderValue::from_str(&(age.floor() as u64).to_string()) {
+        if let Some(v) = u64_header_value(age.floor() as u64) {
             headers.insert(header::AGE, v);
         }
         Cached {
@@ -430,38 +450,163 @@ impl Entry {
     }
 }
 
+const LRU_NONE: u32 = u32::MAX;
+
+struct LruNode {
+    key: String,
+    id: u64,
+    prev: u32,
+    next: u32,
+}
+
+#[derive(Default)]
+struct LruList {
+    nodes: Vec<LruNode>,
+    free: Vec<u32>,
+    head: u32, // MRU
+    tail: u32, // LRU
+}
+
+impl LruList {
+    fn new() -> Self {
+        Self { nodes: Vec::new(), free: Vec::new(), head: LRU_NONE, tail: LRU_NONE }
+    }
+
+    fn clear(&mut self) {
+        self.nodes.clear();
+        self.free.clear();
+        self.head = LRU_NONE;
+        self.tail = LRU_NONE;
+    }
+
+    fn push_front(&mut self, key: String, id: u64) -> u32 {
+        let slot = if let Some(s) = self.free.pop() {
+            let n = &mut self.nodes[s as usize];
+            n.key = key;
+            n.id = id;
+            n.prev = LRU_NONE;
+            n.next = self.head;
+            s
+        } else {
+            let s = self.nodes.len() as u32;
+            self.nodes.push(LruNode { key, id, prev: LRU_NONE, next: self.head });
+            s
+        };
+        if self.head != LRU_NONE {
+            self.nodes[self.head as usize].prev = slot;
+        } else {
+            self.tail = slot;
+        }
+        self.head = slot;
+        slot
+    }
+
+    #[inline]
+    fn touch(&mut self, slot: u32) {
+        if self.head == slot || slot == LRU_NONE {
+            return;
+        }
+        let (prev, next) = {
+            let n = &self.nodes[slot as usize];
+            (n.prev, n.next)
+        };
+        if prev != LRU_NONE {
+            self.nodes[prev as usize].next = next;
+        }
+        if next != LRU_NONE {
+            self.nodes[next as usize].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        let old_head = self.head;
+        self.nodes[slot as usize].prev = LRU_NONE;
+        self.nodes[slot as usize].next = old_head;
+        if old_head != LRU_NONE {
+            self.nodes[old_head as usize].prev = slot;
+        } else {
+            self.tail = slot;
+        }
+        self.head = slot;
+    }
+
+    fn remove(&mut self, slot: u32) {
+        if slot == LRU_NONE {
+            return;
+        }
+        let (prev, next) = {
+            let n = &mut self.nodes[slot as usize];
+            n.key.clear();
+            let p = n.prev;
+            let nx = n.next;
+            n.prev = LRU_NONE;
+            n.next = LRU_NONE;
+            (p, nx)
+        };
+        if prev != LRU_NONE {
+            self.nodes[prev as usize].next = next;
+        } else {
+            self.head = next;
+        }
+        if next != LRU_NONE {
+            self.nodes[next as usize].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.free.push(slot);
+    }
+
+    fn pop_back(&mut self) -> Option<(String, u64)> {
+        let slot = self.tail;
+        if slot == LRU_NONE {
+            return None;
+        }
+        let prev = self.nodes[slot as usize].prev;
+        let key = std::mem::take(&mut self.nodes[slot as usize].key);
+        let id = self.nodes[slot as usize].id;
+        self.nodes[slot as usize].prev = LRU_NONE;
+        self.nodes[slot as usize].next = LRU_NONE;
+        if prev != LRU_NONE {
+            self.nodes[prev as usize].next = LRU_NONE;
+            self.tail = prev;
+        } else {
+            self.head = LRU_NONE;
+            self.tail = LRU_NONE;
+        }
+        self.free.push(slot);
+        Some((key, id))
+    }
+}
+
 pub(crate) struct HttpCache {
     /// Shared (cross-context) asset store: stricter storability, s-maxage.
     shared: bool,
-    entries: HashMap<String, Vec<Entry>>,
+    entries: FxHashMap<String, Vec<Entry>>,
     /// Entries that carry a `No-Vary-Search`: the keys they are stored under, by [`path_key`] (the
     /// URL without its query). Never read while it is empty, so a cache that stored none pays
     /// nothing; keys of evicted entries are skipped on use and dropped by `index_nvs`.
-    nvs_index: HashMap<String, Vec<String>>,
+    nvs_index: FxHashMap<String, Vec<String>>,
     nvs_prune_at: usize,
     bytes: usize,
     max_bytes: usize,
     max_entry_bytes: usize,
     tick: u64,
     next_id: u64,
-    lru: BinaryHeap<Reverse<(u64, u64)>>,
-    id_to_key: HashMap<u64, String>,
+    lru: LruList,
 }
 
 impl HttpCache {
     pub fn new(max_bytes: usize, max_entry_bytes: usize) -> Self {
         HttpCache {
             shared: false,
-            entries: HashMap::new(),
-            nvs_index: HashMap::new(),
+            entries: FxHashMap::default(),
+            nvs_index: FxHashMap::default(),
             nvs_prune_at: NVS_PRUNE_MIN,
             bytes: 0,
             max_bytes,
             max_entry_bytes: max_entry_bytes.min(max_bytes),
             tick: 0,
             next_id: 0,
-            lru: BinaryHeap::new(),
-            id_to_key: HashMap::new(),
+            lru: LruList::new(),
         }
     }
 
@@ -483,7 +628,6 @@ impl HttpCache {
         self.entries.clear();
         self.nvs_index.clear();
         self.lru.clear();
-        self.id_to_key.clear();
         self.bytes = 0;
     }
 
@@ -493,6 +637,7 @@ impl HttpCache {
     pub fn clear_origin_in_partition(&mut self, url: &Url, partition: Option<&str>) {
         let origin = url.origin();
         let bytes = &mut self.bytes;
+        let lru = &mut self.lru;
         self.entries.retain(|key, variants| {
             if Url::parse(key).is_ok_and(|k| k.origin() == origin) {
                 let mut removed = 0usize;
@@ -500,6 +645,7 @@ impl HttpCache {
                     let drop_it = e.partition.as_deref() == partition;
                     if drop_it {
                         removed += e.size;
+                        lru.remove(e.lru_slot);
                     }
                     !drop_it
                 });
@@ -516,14 +662,60 @@ impl HttpCache {
     /// [`crate::cookies::site_of`] names it): Bounce Tracking Mitigations' "clear cache entries".
     pub fn clear_site(&mut self, site: &str) {
         let bytes = &mut self.bytes;
+        let lru = &mut self.lru;
         self.entries.retain(|key, variants| {
             let at_site = Url::parse(key).ok().and_then(|k| k.host_str().map(|h| crate::cookies::site_of(&h.to_ascii_lowercase()).eq_ignore_ascii_case(site))).unwrap_or(false);
             if at_site {
-                *bytes -= variants.iter().map(|e| e.size).sum::<usize>();
+                for e in variants.iter() {
+                    *bytes -= e.size;
+                    lru.remove(e.lru_slot);
+                }
             }
             !at_site
         });
         self.prune_nvs();
+    }
+
+    /// Fast caller-thread lookup for a fresh, non-redirect, non-partial, non-Vary hit
+    /// when `request` carries no `Cache-Control`, `Pragma`, or `Range` headers.
+    /// Returns `None` for any miss, stale/revalidation, Vary, partial, or redirect case
+    /// so the caller can fall back to the full I/O path.
+    pub fn lookup_direct(
+        &mut self,
+        partition: Option<&str>,
+        url: &Url,
+        credentialed: bool,
+        mode: CacheMode,
+        now: f64,
+    ) -> Option<Cached> {
+        if matches!(mode, CacheMode::NoStore | CacheMode::Reload | CacheMode::NoCache) || !self.enabled() {
+            return None;
+        }
+        if partition.is_none() && !self.shared {
+            return None;
+        }
+        let exact = key(url);
+        let variants = self.entries.get_mut(exact)?;
+        let entry = variants.iter_mut().find(|e| {
+            e.credentialed == credentialed
+                && e.partition.as_deref() == partition
+                && e.vary.is_empty()
+                && e.partial.is_none()
+                && !e.status.is_redirection()
+        })?;
+        let age = entry.current_age(now);
+        let meta = entry.meta;
+        let fresh_enough = (meta.freshness_lifetime > age && !meta.response_no_cache)
+            || matches!(mode, CacheMode::ForceCache | CacheMode::OnlyIfCached);
+        if !fresh_enough {
+            return None;
+        }
+        self.tick += 1;
+        entry.used = self.tick;
+        let slot = entry.lru_slot;
+        let cached = entry.cached(age);
+        self.lru.touch(slot);
+        Some(cached)
     }
 
     /// `partition`: the top-level site of the request ([`Entry::partition`]). `credentialed`: the
@@ -547,11 +739,15 @@ impl HttpCache {
         if partition.is_none() && !self.shared {
             return Lookup::Miss;
         }
-        let req = Directives::parse(request, true);
+        let req = if request.contains_key(header::CACHE_CONTROL) || request.contains_key(header::PRAGMA) {
+            Directives::parse(request, true)
+        } else {
+            Directives::default()
+        };
         if req.no_store {
             return Lookup::Miss;
         }
-        let req_range = parse_request_range(request);
+        let req_range = if request.contains_key(header::RANGE) { parse_request_range(request) } else { None };
         if matches!(req_range, Some(ByteRange::Unsupported)) {
             return Lookup::Miss;
         }
@@ -581,16 +777,13 @@ impl HttpCache {
             }
         };
         entry.used = tick;
-        let entry_id = entry.id;
+        let lru_slot = entry.lru_slot;
         let age = entry.current_age(now);
-        let lifetime = entry.freshness_lifetime(self.shared);
+        let meta = entry.meta;
+        let lifetime = meta.freshness_lifetime;
         let outcome = {
             let redirect = entry.status.is_redirection();
-            let response = Directives::parse(&entry.headers, false);
-            // `Pragma: no-cache` of a response is no standard directive (RFC 9111 §5.4 is for
-            // requests), but is read as `Cache-Control: no-cache` unless `immutable` says the
-            // response will not change (WPT fetch/http-cache/pragma-no-cache-with-cache-control).
-            let response_no_cache = response.no_cache || (!response.immutable && pragma_no_cache(&entry.headers));
+            let response_no_cache = meta.response_no_cache;
             let request_allows_age = req.max_age.is_none_or(|m| m.is_some_and(|m| age <= m as f64));
             let fresh_enough = lifetime > age
                 && !response_no_cache
@@ -603,7 +796,7 @@ impl HttpCache {
             let stale_accepted = !self.shared
                 && lifetime <= age
                 && !response_no_cache
-                && !response.must_revalidate
+                && !meta.must_revalidate
                 && !req.no_cache
                 && mode != CacheMode::NoCache
                 && request_allows_age
@@ -616,8 +809,8 @@ impl HttpCache {
                 && !req.no_cache
                 && req.max_age.is_none()
                 && req.min_fresh.is_none()
-                && !response.must_revalidate
-                && response.stale_while_revalidate.is_some_and(|window| age < lifetime + window as f64);
+                && !meta.must_revalidate
+                && meta.stale_while_revalidate.is_some_and(|window| age < lifetime + window as f64);
             if fresh_enough || stale_accepted || matches!(mode, CacheMode::ForceCache | CacheMode::OnlyIfCached) {
                 match (&req_range, entry.partial) {
                     (None, None) => Lookup::Hit(entry.cached(age)),
@@ -641,7 +834,7 @@ impl HttpCache {
                 Lookup::Miss
             } else if stale_while_revalidate {
                 Lookup::StaleWhileRevalidate(entry.cached(age))
-            } else if entry.has_validators() {
+            } else if meta.has_validators {
                 Lookup::Revalidate(entry.cached(age))
             } else {
                 Lookup::Miss
@@ -650,7 +843,7 @@ impl HttpCache {
         if by_nvs && !matches!(outcome, Lookup::Hit(_)) {
             return Lookup::Miss;
         }
-        self.lru.push(Reverse((tick, entry_id)));
+        self.lru.touch(lru_slot);
         outcome
     }
 
@@ -831,8 +1024,12 @@ impl HttpCache {
         let partial = (status == StatusCode::PARTIAL_CONTENT)
             .then(|| parse_content_range(response))
             .flatten();
+        let authorized = request.contains_key(header::AUTHORIZATION);
+        let meta = EntryMeta::compute(&headers, request_time, response_time, self.shared, authorized);
+        let lru_slot = self.lru.push_front(k.to_owned(), id);
         let entry = Entry {
             id,
+            lru_slot,
             vary,
             status,
             headers,
@@ -847,7 +1044,8 @@ impl HttpCache {
             credentialed,
             nvs,
             partition: partition.map(str::to_owned),
-            authorized: request.contains_key(header::AUTHORIZATION),
+            authorized,
+            meta,
         };
         let variants = self.entries.entry(k.to_owned()).or_default();
         if let Some(i) = variants
@@ -861,27 +1059,25 @@ impl HttpCache {
         {
             let removed = variants.remove(i);
             self.bytes -= removed.size;
-            self.id_to_key.remove(&removed.id);
+            self.lru.remove(removed.lru_slot);
         }
         // The variants one partition keeps are capped, not the ones the URL has in all: another
         // site's inserts must not evict this one's (a side channel, and a way to flush them).
         if variants.iter().filter(|e| e.partition == entry.partition).count() >= MAX_VARIANTS {
-            let lru = variants
+            let lru_idx = variants
                 .iter()
                 .enumerate()
                 .filter(|(_, e)| e.partition == entry.partition)
                 .min_by_key(|(_, e)| e.used)
                 .map(|(i, _)| i)
                 .unwrap();
-            let removed = variants.remove(lru);
+            let removed = variants.remove(lru_idx);
             self.bytes -= removed.size;
-            self.id_to_key.remove(&removed.id);
+            self.lru.remove(removed.lru_slot);
         }
         self.bytes += entry.size;
         let indexed = entry.nvs.is_some();
         variants.push(entry);
-        self.id_to_key.insert(id, k.to_owned());
-        self.lru.push(Reverse((used, id)));
         if indexed {
             self.index_nvs(url, k);
         }
@@ -910,6 +1106,7 @@ impl HttpCache {
             if new != old {
                 let removed = variants.remove(i);
                 self.bytes -= removed.size;
+                self.lru.remove(removed.lru_slot);
                 if variants.is_empty() {
                     self.entries.remove(k);
                     self.forget_key(k);
@@ -917,6 +1114,7 @@ impl HttpCache {
                 return None;
             }
         }
+        let shared = self.shared;
         let entry = &mut variants[i];
         for name in not_modified.keys() {
             if is_hop_by_hop(name) || name == header::CONTENT_LENGTH || name == header::CONTENT_ENCODING {
@@ -929,16 +1127,16 @@ impl HttpCache {
         }
         entry.request_time = request_time;
         entry.response_time = response_time;
+        entry.meta = EntryMeta::compute(&entry.headers, request_time, response_time, shared, entry.authorized);
         self.tick += 1;
         entry.used = self.tick;
-        let updated_id = entry.id;
-        let updated_used = entry.used;
+        let lru_slot = entry.lru_slot;
         let old = entry.size;
         entry.size = entry.body.len() + header_bytes(&entry.headers) + k.len() + ENTRY_OVERHEAD;
         let age = entry.current_age(response_time);
         let cached = entry.cached(age);
         self.bytes = self.bytes - old + entry.size;
-        self.lru.push(Reverse((updated_used, updated_id)));
+        self.lru.touch(lru_slot);
         self.evict();
         Some(cached)
     }
@@ -963,10 +1161,12 @@ impl HttpCache {
     fn invalidate_key(&mut self, partition: Option<&str>, k: &str, which: impl Fn(&Entry) -> bool) {
         let Some(variants) = self.entries.get_mut(k) else { return };
         let mut freed = 0;
+        let lru = &mut self.lru;
         variants.retain(|e| {
             let drop = e.partition.as_deref() == partition && which(e);
             if drop {
                 freed += e.size;
+                lru.remove(e.lru_slot);
             }
             !drop
         });
@@ -979,32 +1179,13 @@ impl HttpCache {
 
     fn evict(&mut self) {
         while self.bytes > self.max_bytes {
-            let Some(Reverse((used, id))) = self.lru.pop() else { break };
-            let Some(k) = self.id_to_key.get(&id).cloned() else { continue };
-            let Some(variants) = self.entries.get_mut(&k) else {
-                self.id_to_key.remove(&id);
-                continue;
-            };
-            let Some(i) = variants.iter().position(|e| e.id == id) else {
-                self.id_to_key.remove(&id);
-                continue;
-            };
-            if variants[i].used != used {
-                continue;
-            }
+            let Some((k, id)) = self.lru.pop_back() else { break };
+            let Some(variants) = self.entries.get_mut(&k) else { continue };
+            let Some(i) = variants.iter().position(|e| e.id == id) else { continue };
             self.bytes -= variants.remove(i).size;
-            self.id_to_key.remove(&id);
             if variants.is_empty() {
                 self.entries.remove(&k);
                 self.forget_key(&k);
-            }
-        }
-        if self.lru.len() > self.id_to_key.len().saturating_mul(4).max(1024) {
-            self.lru.clear();
-            for variants in self.entries.values() {
-                for e in variants {
-                    self.lru.push(Reverse((e.used, e.id)));
-                }
             }
         }
     }
@@ -1207,36 +1388,69 @@ fn header_date(headers: &HeaderMap, name: HeaderName) -> Option<f64> {
     headers.get(name).and_then(|v| v.to_str().ok()).and_then(parse_http_date)
 }
 
+/// Format a `u64` into a `HeaderValue` on the stack (zero heap allocation).
+#[inline]
+fn u64_header_value(mut n: u64) -> Option<HeaderValue> {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    HeaderValue::from_bytes(&buf[i..]).ok()
+}
+
 /// HTTP-date (RFC 9110 §5.6.7): IMF-fixdate, plus the obsolete RFC 850 and
 /// asctime forms recipients must accept. Returns Unix seconds.
 pub fn parse_http_date(s: &str) -> Option<f64> {
     let s = s.trim();
     let month = |m: &str| {
+        if m.len() != 3 {
+            return None;
+        }
         ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
             .iter()
             .position(|x| x.eq_ignore_ascii_case(m))
             .map(|i| i as u32 + 1)
     };
     let hms = |t: &str| -> Option<(u32, u32, u32)> {
-        let mut it = t.split(':').map(|x| x.parse::<u32>().ok());
-        let (h, m, s) = (it.next()??, it.next()??, it.next()??);
-        (it.next().is_none() && h < 24 && m < 60 && s < 61).then_some((h, m, s))
+        let mut it = t.split(':');
+        let h = it.next()?.parse::<u32>().ok()?;
+        let m = it.next()?.parse::<u32>().ok()?;
+        let se = it.next()?.parse::<u32>().ok()?;
+        (it.next().is_none() && h < 24 && m < 60 && se < 61).then_some((h, m, se))
     };
+    fn split_ws(input: &str) -> ([&str; 6], usize) {
+        let mut out = [""; 6];
+        let mut n = 0;
+        for part in input.split_whitespace() {
+            if n < out.len() {
+                out[n] = part;
+            }
+            n += 1;
+        }
+        (out, n)
+    }
     let (y, mo, d, (h, mi, se)) = if let Some((_, rest)) = s.split_once(", ") {
-        let p: Vec<&str> = rest.split_whitespace().collect();
-        if p.len() == 5 && p[4] == "GMT" {
+        let (p, n) = split_ws(rest);
+        if n == 5 && p[4] == "GMT" {
             // IMF-fixdate: Sun, 06 Nov 1994 08:49:37 GMT
             (p[2].parse::<i64>().ok()?, month(p[1])?, p[0].parse::<u32>().ok()?, hms(p[3])?)
-        } else if p.len() == 3 && p[2] == "GMT" {
-            // RFC 850: Sunday, 06-Nov-94 08:49:37 GMT. A two-digit year more than
-            // 50 years in the future means the most recent past year with those
-            // digits (RFC 9110 §5.6.7).
-            let dmy: Vec<&str> = p[0].split('-').collect();
-            if dmy.len() != 3 {
+        } else if n == 3 && p[2] == "GMT" {
+            // RFC 850: Sunday, 06-Nov-94 08:49:37 GMT.
+            let mut dmy_it = p[0].split('-');
+            let d0 = dmy_it.next()?;
+            let d1 = dmy_it.next()?;
+            let d2 = dmy_it.next()?;
+            if dmy_it.next().is_some() {
                 return None;
             }
-            let yy = dmy[2].parse::<i64>().ok()?;
-            let y = if dmy[2].len() == 2 {
+            let yy = d2.parse::<i64>().ok()?;
+            let y = if d2.len() == 2 {
                 let now = (crate::cookies::now_secs() / 86400.0 / 365.2425) as i64 + 1970;
                 let candidate = now - now.rem_euclid(100) + yy;
                 if candidate > now + 50 {
@@ -1247,14 +1461,14 @@ pub fn parse_http_date(s: &str) -> Option<f64> {
             } else {
                 yy
             };
-            (y, month(dmy[1])?, dmy[0].parse::<u32>().ok()?, hms(p[1])?)
+            (y, month(d1)?, d0.parse::<u32>().ok()?, hms(p[1])?)
         } else {
             return None;
         }
     } else {
         // asctime: Sun Nov  6 08:49:37 1994
-        let p: Vec<&str> = s.split_whitespace().collect();
-        if p.len() != 5 {
+        let (p, n) = split_ws(s);
+        if n != 5 {
             return None;
         }
         (p[4].parse::<i64>().ok()?, month(p[1])?, p[2].parse::<u32>().ok()?, hms(p[3])?)

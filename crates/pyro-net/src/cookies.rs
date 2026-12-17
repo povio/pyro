@@ -12,6 +12,8 @@ use std::collections::BinaryHeap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use bytes::{BufMut, BytesMut};
+use http::HeaderValue;
 use rustc_hash::FxHashMap;
 use url::{Host, Url};
 
@@ -120,9 +122,43 @@ pub enum CookieChange {
     Deleted(Cookie),
 }
 
+struct DomainBucket {
+    cookies: Vec<Cookie>,
+    /// Earliest expiry among cookies in this bucket (`f64::INFINITY` if none expire).
+    min_expires: f64,
+}
+
+impl Default for DomainBucket {
+    fn default() -> Self {
+        Self { cookies: Vec::new(), min_expires: f64::INFINITY }
+    }
+}
+
+impl DomainBucket {
+    fn recompute_min_expires(&mut self) {
+        self.min_expires = self
+            .cookies
+            .iter()
+            .filter_map(|c| c.expires)
+            .fold(f64::INFINITY, f64::min);
+    }
+
+    #[inline]
+    fn note_added(&mut self, expires: Option<f64>) {
+        if let Some(e) = expires {
+            if e < self.min_expires {
+                self.min_expires = e;
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct CookieJar {
-    by_domain: FxHashMap<String, Vec<Cookie>>,
+    by_domain: FxHashMap<String, DomainBucket>,
+    /// Count of live `Secure` cookies per cookie name, so insecure writes skip
+    /// scanning the jar when no Secure cookie of that name exists.
+    secure_by_name: FxHashMap<String, usize>,
     creation_heap: BinaryHeap<Reverse<(u64, String)>>,
     count: usize,
     seq: u64,
@@ -752,7 +788,8 @@ impl CookieJar {
         // including a narrower path or a domain/host-only variant.
         if !secure
             && !is_trustworthy(url)
-            && self.by_domain.values().flatten().any(|old| {
+            && self.secure_by_name.get(name).copied().unwrap_or(0) > 0
+            && self.by_domain.values().flat_map(|b| &b.cookies).any(|old| {
                 old.secure
                     && old.partition_key == partition_key
                     && old.partition_has_cross_site_ancestor == (parsed.partitioned && site == SiteContext::CrossSite)
@@ -782,30 +819,62 @@ impl CookieJar {
         self.store(c, access, now)
     }
 
+    #[inline]
+    fn dec_secure(&mut self, cookie: &Cookie) {
+        if cookie.secure {
+            if let Some(n) = self.secure_by_name.get_mut(&cookie.name) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    self.secure_by_name.remove(&cookie.name);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn inc_secure(&mut self, cookie: &Cookie) {
+        if cookie.secure {
+            if let Some(n) = self.secure_by_name.get_mut(&cookie.name) {
+                *n += 1;
+            } else {
+                self.secure_by_name.insert(cookie.name.clone(), 1);
+            }
+        }
+    }
+
     fn store(&mut self, mut c: Cookie, access: Access, now: f64) -> bool {
-        let list = self.by_domain.entry(c.domain.clone()).or_default();
-        let index = list.iter().position(|old| {
-            old.name == c.name
-                && old.host_only == c.host_only
-                && old.path == c.path
-                && old.partition_key == c.partition_key
-                && old.partition_has_cross_site_ancestor == c.partition_has_cross_site_ancestor
-        });
         let mut previous = None;
-        if let Some(index) = index {
-            let old = &list[index];
-            if old.http_only && old.expires.is_none_or(|t| t > now) && access == Access::Script {
-                return false;
+        if let Some(bucket) = self.by_domain.get_mut(&c.domain) {
+            let list = &mut bucket.cookies;
+            if let Some(index) = list.iter().position(|old| {
+                old.name == c.name
+                    && old.host_only == c.host_only
+                    && old.path == c.path
+                    && old.partition_key == c.partition_key
+                    && old.partition_has_cross_site_ancestor == c.partition_has_cross_site_ancestor
+            }) {
+                let old = &list[index];
+                if old.http_only && old.expires.is_none_or(|t| t > now) && access == Access::Script {
+                    return false;
+                }
+                c.creation = old.creation;
+                if *old == c && c.expires.is_none_or(|e| e > now) {
+                    return true;
+                }
+                let removed = list.remove(index);
+                let had_min = removed.expires == Some(bucket.min_expires);
+                if had_min {
+                    bucket.recompute_min_expires();
+                }
+                previous = Some(removed);
+                self.count -= 1;
             }
-            c.creation = old.creation;
-            if *old == c && c.expires.is_none_or(|e| e > now) {
-                return true;
-            }
-            previous = Some(list.remove(index));
-            self.count -= 1;
+        }
+        if let Some(old) = &previous {
+            self.dec_secure(old);
         }
         if c.expires.is_some_and(|e| e <= now) {
-            if list.is_empty() {
+            if self.by_domain.get(&c.domain).is_some_and(|b| b.cookies.is_empty()) {
                 self.by_domain.remove(&c.domain);
             }
             if let Some(old) = previous {
@@ -817,14 +886,35 @@ impl CookieJar {
         if previous.is_none() {
             self.creation_heap.push(Reverse((c.creation, c.domain.clone())));
         }
-        list.push(c);
-        self.count += 1;
-        if list.len() > MAX_PER_DOMAIN {
-            if let Some((i, _)) = list.iter().enumerate().min_by_key(|(_, c)| c.creation) {
-                let evicted = list.remove(i);
-                self.count -= 1;
-                self.notify(CookieChange::Deleted(evicted));
+        self.inc_secure(&c);
+        let expires = c.expires;
+        let evicted_domain = {
+            let bucket = if let Some(b) = self.by_domain.get_mut(&c.domain) {
+                b
+            } else {
+                self.by_domain.entry(c.domain.clone()).or_default()
+            };
+            bucket.cookies.push(c);
+            bucket.note_added(expires);
+            self.count += 1;
+            if bucket.cookies.len() > MAX_PER_DOMAIN {
+                if let Some((i, _)) = bucket.cookies.iter().enumerate().min_by_key(|(_, c)| c.creation) {
+                    let evicted = bucket.cookies.remove(i);
+                    if evicted.expires == Some(bucket.min_expires) {
+                        bucket.recompute_min_expires();
+                    }
+                    self.count -= 1;
+                    Some(evicted)
+                } else {
+                    None
+                }
+            } else {
+                None
             }
+        };
+        if let Some(evicted) = evicted_domain {
+            self.dec_secure(&evicted);
+            self.notify(CookieChange::Deleted(evicted));
         }
         if self.count > MAX_TOTAL {
             self.evict_oldest();
@@ -837,20 +927,26 @@ impl CookieJar {
 
     fn evict_oldest(&mut self) {
         while let Some(Reverse((creation, d))) = self.creation_heap.pop() {
-            let Some(list) = self.by_domain.get_mut(&d) else { continue };
-            let Some(index) = list.iter().position(|c| c.creation == creation) else { continue };
-            let evicted = list.remove(index);
-            if list.is_empty() {
-                self.by_domain.remove(&d);
-            }
+            let evicted = {
+                let Some(bucket) = self.by_domain.get_mut(&d) else { continue };
+                let Some(index) = bucket.cookies.iter().position(|c| c.creation == creation) else { continue };
+                let evicted = bucket.cookies.remove(index);
+                if bucket.cookies.is_empty() {
+                    self.by_domain.remove(&d);
+                } else if evicted.expires == Some(bucket.min_expires) {
+                    bucket.recompute_min_expires();
+                }
+                evicted
+            };
             self.count -= 1;
+            self.dec_secure(&evicted);
             self.notify(CookieChange::Deleted(evicted));
             break;
         }
         if self.creation_heap.len() > self.count.saturating_mul(4).max(1024) {
             self.creation_heap.clear();
-            for (d, list) in &self.by_domain {
-                for c in list {
+            for (d, bucket) in &self.by_domain {
+                for c in &bucket.cookies {
                     self.creation_heap.push(Reverse((c.creation, d.clone())));
                 }
             }
@@ -874,6 +970,56 @@ impl CookieJar {
         self.matching_partition(url, access, site, now, partition, site == SiteContext::CrossSite)
     }
 
+    fn purge_expired_domains(&mut self, host: &str, ip: bool, now: f64) {
+        let has_observers = !self.observers.is_empty();
+        let mut expired_notify: Vec<Cookie> = Vec::new();
+        let mut expired_secure: Vec<String> = Vec::new();
+        let mut purge_domain = |d: &str| {
+            if let Some(bucket) = self.by_domain.get_mut(d) {
+                if bucket.min_expires <= now {
+                    let before = bucket.cookies.len();
+                    bucket.cookies.retain(|c| {
+                        let live = c.expires.is_none_or(|e| e > now);
+                        if !live {
+                            if c.secure {
+                                expired_secure.push(c.name.clone());
+                            }
+                            if has_observers && !c.http_only {
+                                expired_notify.push(c.clone());
+                            }
+                        }
+                        live
+                    });
+                    self.count -= before - bucket.cookies.len();
+                    if bucket.cookies.is_empty() {
+                        self.by_domain.remove(d);
+                    } else {
+                        bucket.recompute_min_expires();
+                    }
+                }
+            }
+        };
+        purge_domain(host);
+        if !ip {
+            let mut rest: &str = host;
+            while let Some(i) = rest.find('.') {
+                rest = &rest[i + 1..];
+                purge_domain(rest);
+            }
+        }
+        for name in expired_secure {
+            if let Some(n) = self.secure_by_name.get_mut(&name) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    self.secure_by_name.remove(&name);
+                }
+            }
+        }
+        for c in expired_notify {
+            self.notify(CookieChange::Deleted(c));
+        }
+    }
+
     pub fn matching_partition(
         &mut self,
         url: &Url,
@@ -890,45 +1036,28 @@ impl CookieJar {
         let Some(host) = host_str(url) else { return Vec::new() };
         let secure_ok = is_trustworthy(url);
         let path = url.path();
-        // Purge expired cookies in the candidate domains first without allocating unless needed.
         let ip = is_ip(&host);
-        let has_observers = !self.observers.is_empty();
-        let mut expired: Vec<Cookie> = Vec::new();
-        let mut purge_domain = |d: &str| {
-            if let Some(l) = self.by_domain.get_mut(d) {
-                if l.iter().any(|c| c.expires.is_some_and(|e| e <= now)) {
-                    let before = l.len();
-                    l.retain(|c| {
-                        let live = c.expires.is_none_or(|e| e > now);
-                        if !live && has_observers && !c.http_only {
-                            expired.push(c.clone());
-                        }
-                        live
-                    });
-                    self.count -= before - l.len();
-                    if l.is_empty() {
-                        self.by_domain.remove(d);
-                    }
-                }
-            }
-        };
-        purge_domain(&host);
-        if !ip {
+        // Fast check: only purge if any candidate bucket actually has an expired cookie.
+        let mut needs_purge = self.by_domain.get(host.as_ref()).is_some_and(|b| b.min_expires <= now);
+        if !needs_purge && !ip {
             let mut rest: &str = &host;
             while let Some(i) = rest.find('.') {
                 rest = &rest[i + 1..];
-                purge_domain(rest);
+                if self.by_domain.get(rest).is_some_and(|b| b.min_expires <= now) {
+                    needs_purge = true;
+                    break;
+                }
             }
         }
-        for c in expired {
-            self.notify(CookieChange::Deleted(c));
+        if needs_purge {
+            self.purge_expired_domains(&host, ip, now);
         }
         let mut out: Vec<&Cookie> = Vec::new();
-        let mut collect_domain = |d: &str| {
-            if let Some(l) = self.by_domain.get(d) {
-                for c in l {
-                    if c.in_partition(partition, ancestor)
-                        && domain_match(&host, c)
+        let mut collect_domain = |d: &str, exact_host: bool| {
+            if let Some(bucket) = self.by_domain.get(d) {
+                for c in &bucket.cookies {
+                    if (exact_host || !c.host_only)
+                        && c.in_partition(partition, ancestor)
                         && path_match(path, &c.path)
                         && (!c.secure || secure_ok)
                         && !(c.http_only && access == Access::Script)
@@ -939,18 +1068,46 @@ impl CookieJar {
                 }
             }
         };
-        collect_domain(&host);
+        collect_domain(&host, true);
         if !ip {
             let mut rest: &str = &host;
             while let Some(i) = rest.find('.') {
                 rest = &rest[i + 1..];
-                collect_domain(rest);
+                collect_domain(rest, false);
             }
         }
         if out.len() > 1 {
             out.sort_by(|a, b| b.path.len().cmp(&a.path.len()).then(a.creation.cmp(&b.creation)));
         }
         out
+    }
+
+    /// Zero-copy `Cookie` `HeaderValue` directly into `BytesMut` for the HTTP client.
+    pub(crate) fn header_value_for_context(
+        &mut self,
+        url: &Url,
+        site: SiteContext,
+        now: f64,
+        partition: Option<&str>,
+        ancestor: bool,
+    ) -> Option<HeaderValue> {
+        let list = self.matching_partition(url, Access::Http, site, now, partition, ancestor);
+        if list.is_empty() {
+            return None;
+        }
+        let cap: usize = list.iter().map(|c| c.size() + 3).sum();
+        let mut buf = BytesMut::with_capacity(cap);
+        for (i, c) in list.iter().enumerate() {
+            if i > 0 {
+                buf.put_slice(b"; ");
+            }
+            if !c.name.is_empty() {
+                buf.put_slice(c.name.as_bytes());
+                buf.put_u8(b'=');
+            }
+            buf.put_slice(c.value.as_bytes());
+        }
+        HeaderValue::from_maybe_shared(buf.freeze()).ok()
     }
 
     /// `Cookie` request header value, or None if no cookie applies.
@@ -1047,7 +1204,7 @@ impl CookieJar {
     pub fn all(&self) -> Vec<Cookie> {
         let now = now_secs();
         let mut v: Vec<Cookie> =
-            self.by_domain.values().flatten().filter(|c| c.expires.is_none_or(|e| e > now)).cloned().collect();
+            self.by_domain.values().flat_map(|b| &b.cookies).filter(|c| c.expires.is_none_or(|e| e > now)).cloned().collect();
         v.sort_by_key(|c| c.creation);
         v
     }
@@ -1135,9 +1292,11 @@ impl CookieJar {
     ) -> usize {
         let mut removed = 0;
         let mut changes = Vec::new();
+        let mut removed_secure = Vec::new();
         let observing = !self.observers.is_empty();
-        self.by_domain.retain(|d, l| {
-            l.retain(|c| {
+        let mut filter_bucket = |bucket: &mut DomainBucket| {
+            let before = bucket.cookies.len();
+            bucket.cookies.retain(|c| {
                 let in_partition = match partition_key {
                     None => c.partition_key.is_none(),
                     Some(key) => {
@@ -1145,21 +1304,45 @@ impl CookieJar {
                             && c.partition_has_cross_site_ancestor == has_cross_site_ancestor
                     }
                 };
-                let matches = in_partition
-                    && c.name == name
-                    && domain.is_none_or(|x| x.trim_start_matches('.').eq_ignore_ascii_case(d))
-                    && path.is_none_or(|p| c.path == p);
+                let matches = in_partition && c.name == name && path.is_none_or(|p| c.path == p);
                 if matches {
                     removed += 1;
+                    if c.secure {
+                        removed_secure.push(c.name.clone());
+                    }
                     if observing && !c.http_only {
                         changes.push(c.clone());
                     }
                 }
                 !matches
             });
-            !l.is_empty()
-        });
+            if bucket.cookies.len() != before && !bucket.cookies.is_empty() {
+                bucket.recompute_min_expires();
+            }
+            !bucket.cookies.is_empty()
+        };
+        if let Some(dom) = domain {
+            let dom_norm = dom.trim_start_matches('.').to_ascii_lowercase();
+            let remove_key = if let Some(bucket) = self.by_domain.get_mut(&dom_norm) {
+                !filter_bucket(bucket)
+            } else {
+                false
+            };
+            if remove_key {
+                self.by_domain.remove(&dom_norm);
+            }
+        } else {
+            self.by_domain.retain(|_, bucket| filter_bucket(bucket));
+        }
         self.count -= removed;
+        for name in removed_secure {
+            if let Some(n) = self.secure_by_name.get_mut(&name) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    self.secure_by_name.remove(&name);
+                }
+            }
+        }
         for cookie in changes {
             self.notify(CookieChange::Deleted(cookie));
         }
@@ -1168,9 +1351,11 @@ impl CookieJar {
 
     pub fn clear(&mut self) {
         let old = std::mem::take(&mut self.by_domain);
+        self.creation_heap.clear();
+        self.secure_by_name.clear();
         self.count = 0;
         if !self.observers.is_empty() {
-            for cookie in old.into_values().flatten() {
+            for cookie in old.into_values().flat_map(|b| b.cookies) {
                 self.notify(CookieChange::Deleted(cookie));
             }
         }
@@ -1185,7 +1370,7 @@ impl CookieJar {
     /// [`CookieJar::sequence`] was `since`: unpartitioned cookies by their domain, partitioned ones by the
     /// site of their partition key's top-level site.
     pub fn site_written_since(&self, since: u64, site: &str) -> bool {
-        self.by_domain.values().flatten().any(|c| c.creation > since && Self::cookie_of_site(c, site))
+        self.by_domain.values().flat_map(|b| &b.cookies).any(|c| c.creation > since && Self::cookie_of_site(c, site))
     }
 
     /// Whether `c` belongs to `site` for state clearing: its domain is at the site, or it is partitioned
@@ -1200,21 +1385,37 @@ impl CookieJar {
     pub fn delete_site(&mut self, site: &str) -> usize {
         let mut removed = 0;
         let mut changes = Vec::new();
+        let mut removed_secure = Vec::new();
         let observing = !self.observers.is_empty();
-        self.by_domain.retain(|_, list| {
-            list.retain(|c| {
+        self.by_domain.retain(|_, bucket| {
+            let before = bucket.cookies.len();
+            bucket.cookies.retain(|c| {
                 let doomed = Self::cookie_of_site(c, site);
                 if doomed {
                     removed += 1;
+                    if c.secure {
+                        removed_secure.push(c.name.clone());
+                    }
                     if observing {
                         changes.push(c.clone());
                     }
                 }
                 !doomed
             });
-            !list.is_empty()
+            if bucket.cookies.len() != before && !bucket.cookies.is_empty() {
+                bucket.recompute_min_expires();
+            }
+            !bucket.cookies.is_empty()
         });
         self.count -= removed;
+        for name in removed_secure {
+            if let Some(n) = self.secure_by_name.get_mut(&name) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    self.secure_by_name.remove(&name);
+                }
+            }
+        }
         for cookie in changes {
             self.notify(CookieChange::Deleted(cookie));
         }
@@ -1229,25 +1430,60 @@ impl CookieJar {
     /// `only_partition`: remove only the cookies partitioned under that key (a cross-site request's own
     /// partition; the empty key matches none), never the unpartitioned ones.
     pub fn delete_for_host(&mut self, url: &Url, only_partition: Option<&str>) -> usize {
+        if self.by_domain.is_empty() {
+            return 0;
+        }
         let Some(host) = host_str(url).map(Cow::into_owned) else { return 0 };
+        let ip = is_ip(&host);
         let mut removed = 0;
         let mut changes = Vec::new();
+        let mut removed_secure = Vec::new();
         let observing = !self.observers.is_empty();
-        self.by_domain.retain(|_, list| {
-            list.retain(|c| {
-                let doomed = domain_match(&host, c)
-                    && only_partition.is_none_or(|key| c.partition_key.as_deref() == Some(key));
-                if doomed {
-                    removed += 1;
-                    if observing && !c.http_only {
-                        changes.push(c.clone());
+        let mut prune_domain = |d: &str, exact_host: bool| {
+            let remove_key = if let Some(bucket) = self.by_domain.get_mut(d) {
+                let before = bucket.cookies.len();
+                bucket.cookies.retain(|c| {
+                    let doomed = (exact_host || !c.host_only)
+                        && only_partition.is_none_or(|key| c.partition_key.as_deref() == Some(key));
+                    if doomed {
+                        removed += 1;
+                        if c.secure {
+                            removed_secure.push(c.name.clone());
+                        }
+                        if observing && !c.http_only {
+                            changes.push(c.clone());
+                        }
                     }
+                    !doomed
+                });
+                if bucket.cookies.len() != before && !bucket.cookies.is_empty() {
+                    bucket.recompute_min_expires();
                 }
-                !doomed
-            });
-            !list.is_empty()
-        });
+                bucket.cookies.is_empty()
+            } else {
+                false
+            };
+            if remove_key {
+                self.by_domain.remove(d);
+            }
+        };
+        prune_domain(&host, true);
+        if !ip {
+            let mut rest: &str = &host;
+            while let Some(i) = rest.find('.') {
+                rest = &rest[i + 1..];
+                prune_domain(rest, false);
+            }
+        }
         self.count -= removed;
+        for name in removed_secure {
+            if let Some(n) = self.secure_by_name.get_mut(&name) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    self.secure_by_name.remove(&name);
+                }
+            }
+        }
         for cookie in changes {
             self.notify(CookieChange::Deleted(cookie));
         }
@@ -1662,7 +1898,7 @@ mod tests {
         let url = Url::parse("https://example.com/").unwrap();
         assert!(jar.set_from_header(&url, "far=1; Expires=Fri, 01 Jan 9999 00:00:00 GMT", Access::Http, 100.0));
         assert!(jar.set_from_header(&url, "age=1; Max-Age=999999999999999999999", Access::Http, 100.0));
-        for c in jar.by_domain.values().flatten() {
+        for c in jar.by_domain.values().flat_map(|b| &b.cookies) {
             assert_eq!(c.expires, Some(100.0 + MAX_COOKIE_AGE_SECS), "{}", c.name);
         }
     }

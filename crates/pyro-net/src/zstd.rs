@@ -42,6 +42,7 @@ pub(crate) struct Zstd {
     state: State,
     /// Received input not decoded yet: less than one header or block.
     pending: Vec<u8>,
+    pending_pos: usize,
     out: Vec<u8>,
     /// The id of the dictionary every frame uses (`dcz`).
     dict: Option<u32>,
@@ -58,7 +59,7 @@ impl Zstd {
     pub(crate) fn new() -> Self {
         let mut dec = FrameDecoder::new();
         dec.set_max_window_size(MAX_WINDOW);
-        Zstd { dec, state: State::Header, pending: Vec::new(), out: Vec::new(), dict: None }
+        Zstd { dec, state: State::Header, pending: Vec::new(), pending_pos: 0, out: Vec::new(), dict: None }
     }
 
     /// A decoder whose frames use `content` as a raw-content dictionary
@@ -89,12 +90,12 @@ impl Zstd {
         if input.is_empty() {
             return Ok(());
         }
-        let was_empty = self.pending.is_empty();
+        let was_empty = self.pending_pos == self.pending.len();
         let buf: &[u8] = if was_empty {
             input
         } else {
             self.pending.extend_from_slice(input);
-            &self.pending
+            &self.pending[self.pending_pos..]
         };
         let mut pos = 0;
         loop {
@@ -177,10 +178,21 @@ impl Zstd {
         }
         if was_empty {
             if pos < input.len() {
+                self.pending.clear();
+                self.pending_pos = 0;
                 self.pending.extend_from_slice(&input[pos..]);
             }
         } else {
-            self.pending.drain(..pos);
+            self.pending_pos += pos;
+            if self.pending_pos == self.pending.len() {
+                self.pending.clear();
+                self.pending_pos = 0;
+            } else if self.pending_pos >= 64 * 1024 && self.pending_pos * 2 >= self.pending.len() {
+                let rem = self.pending.len() - self.pending_pos;
+                self.pending.copy_within(self.pending_pos.., 0);
+                self.pending.truncate(rem);
+                self.pending_pos = 0;
+            }
         }
         Ok(())
     }
@@ -188,7 +200,7 @@ impl Zstd {
     /// The decoded output, once the body ended: an error if it ended inside
     /// a frame.
     pub(crate) fn finish(self) -> io::Result<Vec<u8>> {
-        if self.state != State::Header || !self.pending.is_empty() {
+        if self.state != State::Header || self.pending_pos < self.pending.len() {
             return Err(corrupt("truncated zstd stream"));
         }
         Ok(self.out)
