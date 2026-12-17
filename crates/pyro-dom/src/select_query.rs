@@ -1447,6 +1447,12 @@ pub(crate) struct Cx<'a> {
     euler: Option<&'a EulerWalk>,
     /// O(1) amortized `:nth-child` cursor: `(parent_slot, last_child_slot, last_1based_pos)`.
     nth_cache: Cell<(u32, u32, i32)>,
+    /// O(1) amortized `:nth-last-child` total element children cache: `(parent_slot, total_children)`.
+    nth_last_cache: Cell<(u32, i32)>,
+    /// O(1) amortized `:nth-of-type` cursor: `(parent_slot, last_slot, last_1based_pos)`.
+    nth_type_cache: Cell<(u32, u32, i32)>,
+    /// O(1) amortized `:nth-last-of-type` total cache: `(parent_slot, sample_slot_of_type, total_of_type)`.
+    nth_last_type_cache: Cell<(u32, u32, i32)>,
 }
 
 /// How a compound failed to match from an element (`selectors`'
@@ -1465,8 +1471,11 @@ impl<'a> Cx<'a> {
     #[inline]
     pub(crate) fn new(dom: &'a Dom, list: &FastList, doc: u32, scope: u32) -> Cx<'a> {
         let nth_cache = Cell::new((NIL, NIL, 0));
+        let nth_last_cache = Cell::new((NIL, 0));
+        let nth_type_cache = Cell::new((NIL, NIL, 0));
+        let nth_last_type_cache = Cell::new((NIL, NIL, 0));
         if !list.needs_doc {
-            return Cx { dom, quirks: false, html_doc: false, scope, euler: None, nth_cache };
+            return Cx { dom, quirks: false, html_doc: false, scope, euler: None, nth_cache, nth_last_cache, nth_type_cache, nth_last_type_cache };
         }
         match &dom.n(doc).kind {
             NodeKind::Document(d) => Cx {
@@ -1476,8 +1485,11 @@ impl<'a> Cx<'a> {
                 scope,
                 euler: None,
                 nth_cache,
+                nth_last_cache,
+                nth_type_cache,
+                nth_last_type_cache,
             },
-            _ => Cx { dom, quirks: false, html_doc: false, scope, euler: None, nth_cache },
+            _ => Cx { dom, quirks: false, html_doc: false, scope, euler: None, nth_cache, nth_last_cache, nth_type_cache, nth_last_type_cache },
         }
     }
 
@@ -1490,6 +1502,9 @@ impl<'a> Cx<'a> {
             scope: self.scope,
             euler: Some(euler),
             nth_cache: Cell::new((NIL, NIL, 0)),
+            nth_last_cache: Cell::new((NIL, 0)),
+            nth_type_cache: Cell::new((NIL, NIL, 0)),
+            nth_last_type_cache: Cell::new((NIL, NIL, 0)),
         }
     }
 
@@ -1664,15 +1679,27 @@ impl<'a> Cx<'a> {
     #[inline]
     fn nth_last_child_index(&self, idx: u32) -> i32 {
         let walk = self.dom.walk_slice();
-        let mut pos = 1i32;
-        let mut cur = walk[idx as usize].next;
-        while cur != NIL {
-            if walk[cur as usize].sum != 0 {
-                pos += 1;
+        let parent = walk[idx as usize].parent;
+        let pos = self.nth_child_index(idx);
+        let (cached_parent, cached_total) = self.nth_last_cache.get();
+        let total = if parent != NIL && parent == cached_parent {
+            cached_total
+        } else {
+            let mut rem = 0i32;
+            let mut cur = walk[idx as usize].next;
+            while cur != NIL {
+                if walk[cur as usize].sum != 0 {
+                    rem += 1;
+                }
+                cur = walk[cur as usize].next;
             }
-            cur = walk[cur as usize].next;
-        }
-        pos
+            let total = pos + rem;
+            if parent != NIL {
+                self.nth_last_cache.set((parent, total));
+            }
+            total
+        };
+        total - pos + 1
     }
 
     #[inline]
@@ -1788,9 +1815,26 @@ impl<'a> Cx<'a> {
     #[inline]
     fn nth_of_type_index(&self, idx: u32, e: &ElementData) -> i32 {
         let walk = self.dom.walk_slice();
+        let parent = walk[idx as usize].parent;
+        let (cached_parent, cached_slot, cached_pos) = self.nth_type_cache.get();
+        let cache_same_type = parent != NIL
+            && parent == cached_parent
+            && cached_slot != NIL
+            && self
+                .dom
+                .n(cached_slot)
+                .element()
+                .is_some_and(|ce| ce.name.local == e.name.local && ce.name.ns == e.name.ns);
+        if cache_same_type && idx == cached_slot {
+            return cached_pos;
+        }
         let mut pos = 1i32;
         let mut cur = self.dom.n(idx).prev;
         while cur != NIL {
+            if cache_same_type && cur == cached_slot {
+                pos += cached_pos;
+                break;
+            }
             if walk[cur as usize].sum != 0 {
                 if let Some(ce) = self.dom.n(cur).element() {
                     if ce.name.local == e.name.local && ce.name.ns == e.name.ns {
@@ -1800,25 +1844,48 @@ impl<'a> Cx<'a> {
             }
             cur = self.dom.n(cur).prev;
         }
+        if parent != NIL {
+            self.nth_type_cache.set((parent, idx, pos));
+        }
         pos
     }
 
     #[inline]
     fn nth_last_of_type_index(&self, idx: u32, e: &ElementData) -> i32 {
         let walk = self.dom.walk_slice();
-        let mut pos = 1i32;
-        let mut cur = walk[idx as usize].next;
-        while cur != NIL {
-            if walk[cur as usize].sum != 0 {
-                if let Some(ce) = self.dom.n(cur).element() {
-                    if ce.name.local == e.name.local && ce.name.ns == e.name.ns {
-                        pos += 1;
+        let parent = walk[idx as usize].parent;
+        let pos = self.nth_of_type_index(idx, e);
+        let (cached_parent, cached_sample, cached_total) = self.nth_last_type_cache.get();
+        let total = if parent != NIL
+            && parent == cached_parent
+            && cached_sample != NIL
+            && self
+                .dom
+                .n(cached_sample)
+                .element()
+                .is_some_and(|ce| ce.name.local == e.name.local && ce.name.ns == e.name.ns)
+        {
+            cached_total
+        } else {
+            let mut rem = 0i32;
+            let mut cur = walk[idx as usize].next;
+            while cur != NIL {
+                if walk[cur as usize].sum != 0 {
+                    if let Some(ce) = self.dom.n(cur).element() {
+                        if ce.name.local == e.name.local && ce.name.ns == e.name.ns {
+                            rem += 1;
+                        }
                     }
                 }
+                cur = walk[cur as usize].next;
             }
-            cur = walk[cur as usize].next;
-        }
-        pos
+            let total = pos + rem;
+            if parent != NIL {
+                self.nth_last_type_cache.set((parent, idx, total));
+            }
+            total
+        };
+        total - pos + 1
     }
 
     #[inline]
@@ -2105,6 +2172,105 @@ impl Dom {
                         return;
                     }
                 }
+            }
+        }
+        // Lazy scope-level class/tag index for repeated queries on a tree scope root (`doc` or
+        // shadow root) in non-quirks mode: O(hits) instead of O(N).
+        if !cx.quirks {
+            match &list.single_fast {
+                SingleFast::ClassOnly { class, .. } => {
+                    let cls: &str = class;
+                    if self
+                        .with_selector_index(start, |idx| {
+                            for &cur in idx.by_class(cls) {
+                                if !found(cur) {
+                                    break;
+                                }
+                            }
+                        })
+                        .is_some()
+                    {
+                        return;
+                    }
+                }
+                SingleFast::TagOnly { local, .. } => {
+                    let local_str: &str = local;
+                    let lower_owned;
+                    let lower = if !local_str.bytes().any(|b| b.is_ascii_uppercase()) {
+                        local_str
+                    } else {
+                        lower_owned = local_str.to_ascii_lowercase();
+                        &lower_owned
+                    };
+                    if self
+                        .with_selector_index(start, |idx| {
+                            for &cur in idx.by_tag_lower(lower) {
+                                if let NodeKind::Element(e) = &self.n(cur).kind {
+                                    if (e.name.local == *local
+                                        || (cx.html_doc
+                                            && e.name.ns == ns!(svg)
+                                            && e.name.local.eq_ignore_ascii_case(local)))
+                                        && !found(cur)
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        })
+                        .is_some()
+                    {
+                        return;
+                    }
+                }
+                SingleFast::TagAndClass { local, class, .. } => {
+                    let cls: &str = class;
+                    let local_str: &str = local;
+                    let lower_owned;
+                    let lower = if !local_str.bytes().any(|b| b.is_ascii_uppercase()) {
+                        local_str
+                    } else {
+                        lower_owned = local_str.to_ascii_lowercase();
+                        &lower_owned
+                    };
+                    if self
+                        .with_selector_index(start, |idx| {
+                            let by_cls = idx.by_class(cls);
+                            let by_tag = idx.by_tag_lower(lower);
+                            if by_cls.len() <= by_tag.len() {
+                                for &cur in by_cls {
+                                    if let NodeKind::Element(e) = &self.n(cur).kind {
+                                        if (e.name.local == *local
+                                            || (cx.html_doc
+                                                && e.name.ns == ns!(svg)
+                                                && e.name.local.eq_ignore_ascii_case(local)))
+                                            && !found(cur)
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                            } else {
+                                for &cur in by_tag {
+                                    if let NodeKind::Element(e) = &self.n(cur).kind {
+                                        if (e.name.local == *local
+                                            || (cx.html_doc
+                                                && e.name.ns == ns!(svg)
+                                                && e.name.local.eq_ignore_ascii_case(local)))
+                                            && e.classes().contains(class)
+                                            && !found(cur)
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                        .is_some()
+                    {
+                        return;
+                    }
+                }
+                _ => {}
             }
         }
         // If an `EulerWalk` is already warm for `start` at the current `tree_version` and

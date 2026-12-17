@@ -67,6 +67,8 @@ struct HitTestGeometry {
     fragments: FxHashMap<NodeId, Option<Rc<[Rect]>>>,
     /// When true, `pointer-events: none` elements are still hit (for visual occlusion checks).
     ignore_pointer_events: bool,
+    /// `window_scroll` at which `rects` were cached.
+    rects_window_scroll: (i32, i32),
 }
 
 /// pyro: one box of a list hit test (`Layout::hits_from_point`): its paint order key, its
@@ -364,6 +366,9 @@ pub struct Layout {
     /// `vertical-rl`) scrolls from 0 at its start to negative offsets (CSSOM View 1 § 4).
     window_scroll: (i32, i32),
     scroll_generation: u64,
+    /// Bumped only when `element_scroll` changes (not on window scroll), so scroll-invariant
+    /// [`HitIndex`]es survive window scrolling without rebuilding.
+    element_scroll_gen: u64,
     /// The `scroll_generation` last told to the geometry source for scroll timelines, and when
     /// (page clock, ms) ([`Self::push_scroll`]).
     scroll_pushed: std::cell::Cell<Option<u64>>,
@@ -516,6 +521,46 @@ struct HitIndex {
     els: Vec<NodeId>,
     rects: Vec<Rect>,
     grid: HitGrid,
+    /// `window_scroll` when `rects` and `grid` were built.
+    built_window_scroll: (i32, i32),
+    /// True when no box is `position: fixed`, sticky, or anchor-positioned, so window scroll
+    /// translates every box uniformly and this index can be reused across window scrolls.
+    scroll_invariant: bool,
+}
+
+/// Ascending merge of two sorted `u32` slices without heap allocation.
+struct MergedU32<'a> {
+    a: &'a [u32],
+    b: &'a [u32],
+    ia: usize,
+    ib: usize,
+}
+
+impl<'a> Iterator for MergedU32<'a> {
+    type Item = u32;
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        match (self.a.get(self.ia), self.b.get(self.ib)) {
+            (Some(&va), Some(&vb)) => {
+                if va <= vb {
+                    self.ia += 1;
+                    Some(va)
+                } else {
+                    self.ib += 1;
+                    Some(vb)
+                }
+            }
+            (Some(&va), None) => {
+                self.ia += 1;
+                Some(va)
+            }
+            (None, Some(&vb)) => {
+                self.ib += 1;
+                Some(vb)
+            }
+            (None, None) => None,
+        }
+    }
 }
 
 impl HitIndex {
@@ -543,14 +588,16 @@ struct HitGrid {
     ny: usize,
     starts: Vec<u32>,
     items: Vec<u32>,
-    /// Rects with an edge at infinity, in every cell's list by hand.
+    /// Rects with an edge at infinity, plus viewport/document-spanning rects (`html`/`body`)
+    /// kept out of per-cell lists so they don't bloat or coarsen the grid, in ascending order.
+    large: Vec<u32>,
+    /// Rects with an edge at infinity (subset of `large`), returned for points outside bounds.
     unbounded: Vec<u32>,
 }
 
 impl HitGrid {
     /// At most this many list entries per rect on average: a coarser grid
-    /// is taken when large boxes (a page's wrappers span every cell) would
-    /// need more.
+    /// is taken when large boxes would need more.
     const FILL: usize = 12;
 
     fn new(rects: &[Rect]) -> HitGrid {
@@ -577,6 +624,7 @@ impl HitGrid {
         if bounded == 0 {
             // No cell: `cell` answers `unbounded` for every point.
             (g.x0, g.y0, g.x1, g.y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            g.large = g.unbounded.clone();
             return g;
         }
         // About one cell per rect, in the bounds' proportions.
@@ -584,18 +632,34 @@ impl HitGrid {
         let cells = bounded.min(1 << 16) as f64;
         let mut nx = ((cells * w / h).sqrt().round() as usize).clamp(1, 1 << 10);
         let mut ny = ((cells / nx as f64).round() as usize).clamp(1, 1 << 12);
+        let mut large_flags = vec![false; rects.len()];
         loop {
             g.nx = nx;
             g.ny = ny;
             g.sx = if g.x1 > g.x0 { nx as f64 / (g.x1 - g.x0) } else { 0.0 };
             g.sy = if g.y1 > g.y0 { ny as f64 / (g.y1 - g.y0) } else { 0.0 };
-            let limit = Self::FILL * bounded + nx * ny;
-            let mut counts = vec![0u32; nx * ny + 1];
+            let total_cells = nx * ny;
+            let large_thresh = if total_cells > 16 { total_cells / 4 } else { usize::MAX };
+            let limit = Self::FILL * bounded + total_cells;
+            let mut counts = vec![0u32; total_cells + 1];
             let mut total = 0usize;
-            for r in rects.iter().filter(|r| finite(r)) {
+            g.large.clear();
+            large_flags.fill(false);
+            for (i, r) in rects.iter().enumerate() {
+                if !finite(r) {
+                    g.large.push(i as u32);
+                    large_flags[i] = true;
+                    continue;
+                }
                 let (cx0, cx1, cy0, cy1) = g.span(r);
-                total += (cx1 - cx0 + 1) * (cy1 - cy0 + 1);
-                if total > limit && nx * ny > 1 {
+                let span_cells = (cx1 - cx0 + 1) * (cy1 - cy0 + 1);
+                if span_cells > large_thresh {
+                    g.large.push(i as u32);
+                    large_flags[i] = true;
+                    continue;
+                }
+                total += span_cells;
+                if total > limit && total_cells > 1 {
                     break;
                 }
                 for cy in cy0..=cy1 {
@@ -604,7 +668,7 @@ impl HitGrid {
                     }
                 }
             }
-            if total > limit && nx * ny > 1 {
+            if total > limit && total_cells > 1 {
                 nx = nx.div_ceil(2);
                 ny = ny.div_ceil(2);
                 continue;
@@ -618,7 +682,10 @@ impl HitGrid {
             }
             let mut next = counts.clone();
             let mut items = vec![0u32; sum as usize];
-            for (i, r) in rects.iter().enumerate().filter(|(_, r)| finite(r)) {
+            for (i, r) in rects.iter().enumerate() {
+                if large_flags[i] {
+                    continue;
+                }
                 let (cx0, cx1, cy0, cy1) = g.span(r);
                 for cy in cy0..=cy1 {
                     for cx in cx0..=cx1 {
@@ -627,20 +694,6 @@ impl HitGrid {
                         *at += 1;
                     }
                 }
-            }
-            if !g.unbounded.is_empty() {
-                // Rare (a box at infinity): merged into every list.
-                let mut merged = Vec::with_capacity(items.len() + g.unbounded.len() * nx * ny);
-                let mut starts = Vec::with_capacity(counts.len());
-                for c in 0..nx * ny {
-                    starts.push(merged.len() as u32);
-                    let mut list: Vec<u32> = items[counts[c] as usize..counts[c + 1] as usize].to_vec();
-                    list.extend_from_slice(&g.unbounded);
-                    list.sort_unstable();
-                    merged.extend(list);
-                }
-                starts.push(merged.len() as u32);
-                (counts, items) = (starts, merged);
             }
             g.starts = counts;
             g.items = items;
@@ -661,17 +714,17 @@ impl HitGrid {
         (self.col(r.x), self.col(r.x + r.width), self.row(r.y), self.row(r.y + r.height))
     }
 
-    /// The rects that may hold the point, ascending.
-    fn cell(&self, x: f64, y: f64) -> &[u32] {
+    /// The rects that may hold the point, ascending (cell items merged with large/unbounded).
+    fn candidates(&self, x: f64, y: f64) -> MergedU32<'_> {
         if x.is_nan() || y.is_nan() {
-            return &[];
+            return MergedU32 { a: &[], b: &[], ia: 0, ib: 0 };
         }
         if !(x >= self.x0 && x <= self.x1 && y >= self.y0 && y <= self.y1) {
-            // Outside every bounded rect.
-            return &self.unbounded;
+            return MergedU32 { a: &self.unbounded, b: &[], ia: 0, ib: 0 };
         }
         let c = self.row(y) * self.nx + self.col(x);
-        &self.items[self.starts[c] as usize..self.starts[c + 1] as usize]
+        let cell = &self.items[self.starts[c] as usize..self.starts[c + 1] as usize];
+        MergedU32 { a: cell, b: &self.large, ia: 0, ib: 0 }
     }
 }
 
@@ -681,6 +734,9 @@ impl HitGrid {
 struct HitIndexState {
     /// The sync count and scroll generation the rest is of.
     epoch: Option<(u64, u64)>,
+    /// The `(syncs, element_scroll_gen)` at which `index` was built (reusable across window
+    /// scrolls when `index.scroll_invariant` is true).
+    sync_and_el_scroll: Option<(u64, u64)>,
     index: Option<Rc<HitIndex>>,
     /// Tests of this epoch answered without an index, and what they took.
     tests: u32,
@@ -786,6 +842,7 @@ impl Layout {
             contents_width: std::cell::Cell::new(None),
             window_scroll: (0, 0),
             scroll_generation: 0,
+            element_scroll_gen: 0,
             scroll_pushed: std::cell::Cell::new(None),
             snapped_pushed: Default::default(),
             scroll_pushed_at: std::cell::Cell::new(f64::NEG_INFINITY),
@@ -4811,11 +4868,26 @@ impl Layout {
 
     fn hit_index_for(&self, dom: &Dom, force: bool) -> Option<Rc<HitIndex>> {
         self.synced_geometry_source(dom)?;
-        let epoch = (self.syncs.get(), self.scroll_generation);
+        let syncs = self.syncs.get();
+        let epoch = (syncs, self.scroll_generation);
+        let sync_el = (syncs, self.element_scroll_gen);
         {
             let mut state = self.hit_index.borrow_mut();
+            // Scroll-invariant indexes survive window scrolling without rebuilding.
+            if state.sync_and_el_scroll == Some(sync_el) {
+                let reusable = state
+                    .index
+                    .as_ref()
+                    .filter(|index| index.scroll_invariant || state.epoch == Some(epoch))
+                    .cloned();
+                if let Some(index) = reusable {
+                    state.epoch = Some(epoch);
+                    return Some(index);
+                }
+            }
             if state.epoch != Some(epoch) {
                 state.epoch = Some(epoch);
+                state.sync_and_el_scroll = None;
                 state.index = None;
                 state.tests = 0;
                 state.rented = std::time::Duration::ZERO;
@@ -4842,6 +4914,7 @@ impl Layout {
         state.build_cost.record(started.elapsed());
         state.rented_since_build = std::time::Duration::ZERO;
         state.builds += 1;
+        state.sync_and_el_scroll = Some(sync_el);
         state.index = Some(index.clone());
         Some(index)
     }
@@ -4855,23 +4928,42 @@ impl Layout {
             has_sticky: self.external.as_ref().is_some_and(|source| source.has_sticky()),
             has_anchor_sources: self.external.as_ref().is_some_and(|source| source.has_anchor_sources()),
             has_fragments: self.external.as_ref().is_some_and(|source| source.has_fragmented_boxes()),
+            rects_window_scroll: self.window_scroll,
             ..Default::default()
         };
         let may_pseudo = self.style.may_have_generated_before_after(dom);
         let has_open_picker = !dom.open_select_pickers_empty();
-        let mut order: Vec<(u32, NodeId)> = result
-            .boxes
-            .iter()
-            .map(|(&el, b)| (b.order, el))
-            .collect();
-        order.sort_unstable_by_key(|&(order, _)| order);
-        let mut els = Vec::with_capacity(order.len());
-        let mut rects = Vec::with_capacity(order.len());
+        let sorted_fallback: Vec<NodeId>;
+        let ordered_els: &[NodeId] = if result.order_sorted && result.order.len() == result.boxes.len() {
+            &result.order
+        } else {
+            let mut order: Vec<(u32, NodeId)> = result.boxes.iter().map(|(&el, b)| (b.order, el)).collect();
+            order.sort_unstable_by_key(|&(order, _)| order);
+            sorted_fallback = order.into_iter().map(|(_, el)| el).collect();
+            &sorted_fallback
+        };
+        let mut els = Vec::with_capacity(ordered_els.len());
+        let mut rects = Vec::with_capacity(ordered_els.len());
         let source = self.external.as_ref();
-        for (_, el) in order {
-            let b_rect = result.boxes[&el].rect;
+        let (wsx, wsy) = (self.window_scroll.0 as f64, self.window_scroll.1 as f64);
+        let simple_rects = !geometry.has_element_scroll
+            && !geometry.has_sticky
+            && !geometry.has_anchor_sources
+            && !self.nested_frame;
+        let mut has_fixed = false;
+        for &el in ordered_els {
+            let b = &result.boxes[&el];
+            has_fixed |= b.fixed;
+            let b_rect = b.rect;
             if !(b_rect.width <= 0.0 && b_rect.height <= 0.0) {
-                let r = self.hit_test_client_rect(dom, &result, el, &mut geometry);
+                let r = if simple_rects
+                    && !b.fixed
+                    && dom.n(el.idx).element().is_some_and(|e| e.name.ns != markup5ever::ns!(svg))
+                {
+                    Rect { x: b_rect.x - wsx, y: b_rect.y - wsy, width: b_rect.width, height: b_rect.height }
+                } else {
+                    self.hit_test_client_rect(dom, &result, el, &mut geometry)
+                };
                 // A rect no point is inside of (see `HitIndex::holds`).
                 if !(r.x.is_nan()
                     || r.y.is_nan()
@@ -4939,8 +5031,17 @@ impl Layout {
                 }
             }
         }
+        let scroll_invariant = !geometry.has_sticky && !has_fixed && !geometry.has_anchor_sources;
         let grid = HitGrid::new(&rects);
-        HitIndex { result, geometry: RefCell::new(geometry), els, rects, grid }
+        HitIndex {
+            result,
+            geometry: RefCell::new(geometry),
+            els,
+            rects,
+            grid,
+            built_window_scroll: self.window_scroll,
+            scroll_invariant,
+        }
     }
 
     /// [`Layout::element_from_point_impl`] from `index`: the boxes of the
@@ -4955,13 +5056,18 @@ impl Layout {
         ignore_pointer_events: bool,
         all: Option<&mut Vec<ListHit>>,
     ) -> Option<NodeId> {
+        let qx = x + (self.window_scroll.0 - index.built_window_scroll.0) as f64;
+        let qy = y + (self.window_scroll.1 - index.built_window_scroll.1) as f64;
         let candidates = index
             .grid
-            .cell(x, y)
-            .iter()
-            .filter(|&&i| HitIndex::holds(&index.rects[i as usize], x, y))
-            .map(|&i| index.els[i as usize]);
+            .candidates(qx, qy)
+            .filter(|&i| HitIndex::holds(&index.rects[i as usize], qx, qy))
+            .map(|i| index.els[i as usize]);
         let mut geom = index.geometry.borrow_mut();
+        if geom.rects_window_scroll != self.window_scroll {
+            geom.rects.clear();
+            geom.rects_window_scroll = self.window_scroll;
+        }
         geom.ignore_pointer_events = ignore_pointer_events;
         self.hit_select(dom, &index.result, candidates, x, y, false, &mut geom, all)
     }
@@ -4987,7 +5093,10 @@ impl Layout {
     pub fn hit_index_stats(&self, dom: &Dom) -> (u64, bool) {
         self.synced_geometry_source(dom);
         let state = self.hit_index.borrow();
-        let current = state.epoch == Some((self.syncs.get(), self.scroll_generation)) && state.index.is_some();
+        let current = state.index.as_ref().is_some_and(|idx| {
+            state.epoch == Some((self.syncs.get(), self.scroll_generation))
+                || (idx.scroll_invariant && state.sync_and_el_scroll == Some((self.syncs.get(), self.element_scroll_gen)))
+        });
         (state.builds, current)
     }
 
@@ -5081,9 +5190,13 @@ impl Layout {
             ignore_pointer_events,
             ..Default::default()
         };
-        let mut boxes: Vec<NodeId> = result.boxes.keys().copied().collect();
-        boxes.sort_by_key(|el| result.boxes[el].order);
-        self.hit_select(dom, &result, boxes.into_iter(), x, y, ignore_x, &mut geometry, all)
+        if result.order_sorted && result.order.len() == result.boxes.len() {
+            self.hit_select(dom, &result, result.order.iter().copied(), x, y, ignore_x, &mut geometry, all)
+        } else {
+            let mut boxes: Vec<NodeId> = result.boxes.keys().copied().collect();
+            boxes.sort_by_key(|el| result.boxes[el].order);
+            self.hit_select(dom, &result, boxes.into_iter(), x, y, ignore_x, &mut geometry, all)
+        }
     }
 
     fn overflowing_text_hits(&self, el: NodeId, border: Rect, client: Rect, geometry: &mut HitTestGeometry) -> Rc<[Rect]> {
@@ -6037,6 +6150,7 @@ impl Layout {
                     return false;
                 }
                 self.element_scroll.insert(el, pos);
+                self.element_scroll_gen = self.element_scroll_gen.wrapping_add(1);
             }
             None => self.window_scroll = pos,
         }
@@ -6088,6 +6202,7 @@ impl Layout {
             return false;
         }
         self.element_scroll.insert(el, (x, y));
+        self.element_scroll_gen = self.element_scroll_gen.wrapping_add(1);
         self.saved_element_scroll.remove(&el);
         // (As the viewport's: a relative scroll's direction only.)
         if matches!(write, ScrollWrite::By { .. }) {
@@ -6920,6 +7035,7 @@ impl Layout {
                     let next = (self.clamp_scroll(dom, el, Axis::Width, x), self.clamp_scroll(dom, el, Axis::Height, y));
                     if next != current {
                         self.element_scroll.insert(el, next);
+                        self.element_scroll_gen = self.element_scroll_gen.wrapping_add(1);
                         self.scroll_generation = self.scroll_generation.wrapping_add(1);
                         if !moved.contains(&ScrollTarget::Container(el)) {
                             moved.push(ScrollTarget::Container(el));
@@ -7025,6 +7141,7 @@ impl Layout {
             let y = ty.map_or(current.1, |t| self.clamp_scroll(dom, el, Axis::Height, t));
             if (x, y) != current {
                 self.element_scroll.insert(el, (x, y));
+        self.element_scroll_gen = self.element_scroll_gen.wrapping_add(1);
         self.saved_element_scroll.remove(&el);
                 self.scroll_generation = self.scroll_generation.wrapping_add(1);
                 if !moved.contains(&ScrollTarget::Container(el)) {
@@ -7719,6 +7836,7 @@ impl Layout {
                 match el {
                     Some(el) => {
                         self.element_scroll.insert(el, (nx, ny));
+                        self.element_scroll_gen = self.element_scroll_gen.wrapping_add(1);
                         moved.push(ScrollTarget::Container(el));
                     }
                     None => {
@@ -7829,6 +7947,7 @@ impl Layout {
             let y = ty.map_or(0, |t| self.clamp_scroll(dom, el, Axis::Height, t));
             if (x, y) != (0, 0) {
                 self.element_scroll.insert(el, (x, y));
+        self.element_scroll_gen = self.element_scroll_gen.wrapping_add(1);
         self.saved_element_scroll.remove(&el);
                 self.scroll_generation = self.scroll_generation.wrapping_add(1);
                 if !self.initial_target_moves.contains(&ScrollTarget::Container(el)) {
@@ -8027,6 +8146,7 @@ impl Layout {
                     }
                     if (nx, ny) != cur {
                         self.element_scroll.insert(el, (nx, ny));
+                        self.element_scroll_gen = self.element_scroll_gen.wrapping_add(1);
                         self.scroll_generation = self.scroll_generation.wrapping_add(1);
                         if !moved.contains(&ScrollTarget::Container(el)) {
                             moved.push(ScrollTarget::Container(el));
@@ -8057,6 +8177,7 @@ impl Layout {
             let (nx, ny) = (limit(self, Axis::Width, x), limit(self, Axis::Height, y));
             if (nx, ny) != (x, y) {
                 self.element_scroll.insert(el, (nx, ny));
+                self.element_scroll_gen = self.element_scroll_gen.wrapping_add(1);
                 self.scroll_generation = self.scroll_generation.wrapping_add(1);
                 if !moved.contains(&ScrollTarget::Container(el)) {
                     moved.push(ScrollTarget::Container(el));

@@ -51,6 +51,10 @@ harness = false
 name = "perf_hotpaths_bench"
 harness = false
 
+[[bench]]
+name = "phase2_arch_bench"
+harness = false
+
 [lints]
 workspace = true
 

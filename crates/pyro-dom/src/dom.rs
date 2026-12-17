@@ -3159,38 +3159,26 @@ impl Dom {
             });
         }
         let name = self.n(i).element().and_then(|e| e.attr_local(&local_name!("slot"))).unwrap_or("");
-        let mut cur = self.n(sr).first_child;
-        while cur != NIL {
-            if self.is_slot(cur)
-                && self.n(cur).element().and_then(|e| e.attr_local(&local_name!("name"))).unwrap_or("") == name
-            {
-                return Some(cur);
-            }
-            cur = self.following_in(cur, sr);
-        }
-        None
+        self.find_named_slot_cached(sr, name)
     }
 
     /// Those of `kids` (children of the shadow host `host`) no slot of its shadow tree takes, as
-    /// [`Self::find_slot`] finds them, with one walk of the shadow tree for all of them.
+    /// [`Self::find_slot`] finds them, using the cached shadow slot map.
     pub(crate) fn unassigned_children(&self, host: u32, kids: Vec<u32>) -> Vec<u32> {
         let sr = self.n(host).element().map_or(NIL, |e| e.shadow_root);
         let NodeKind::Fragment(f) = (if sr == NIL { return kids } else { &self.n(sr).kind }) else { return kids };
         if f.flags & shadow_flags::MANUAL_SLOTS != 0 {
             return kids.into_iter().filter(|&k| self.find_slot(k, false).is_none()).collect();
         }
-        let mut names: rustc_hash::FxHashSet<&str> = rustc_hash::FxHashSet::default();
-        let mut cur = self.n(sr).first_child;
-        while cur != NIL {
-            if self.is_slot(cur) {
-                names.insert(self.n(cur).element().and_then(|e| e.attr_local(&local_name!("name"))).unwrap_or(""));
-            }
-            cur = self.following_in(cur, sr);
-        }
         kids.into_iter()
             .filter(|&k| {
                 !matches!(self.n(k).kind, NodeKind::Element(_) | NodeKind::Text(_))
-                    || !names.contains(self.n(k).element().and_then(|e| e.attr_local(&local_name!("slot"))).unwrap_or(""))
+                    || self
+                        .find_named_slot_cached(
+                            sr,
+                            self.n(k).element().and_then(|e| e.attr_local(&local_name!("slot"))).unwrap_or(""),
+                        )
+                        .is_none()
             })
             .collect()
     }
@@ -3244,38 +3232,19 @@ impl Dom {
     }
 
     pub(crate) fn has_slot_assigned(&self, slot: u32) -> bool {
-        let host = match &self.n(self.root_idx(slot)).kind {
-            NodeKind::Fragment(f) if f.shadow.is_some() && f.flags & shadow_flags::MANUAL_SLOTS != 0 => {
-                let Some(list) = self.slot_state.manual.get(&self.id_of(slot)) else { return false };
-                return list
-                    .iter()
-                    .filter_map(|&n| self.check(n).ok())
-                    .any(|n| self.n(n).parent == f.host && matches!(self.n(n).kind, NodeKind::Element(_) | NodeKind::Text(_)));
-            }
-            NodeKind::Fragment(f) if f.shadow.is_some() => f.host,
-            _ => return false,
-        };
-        self.child_idx_iter(host).any(|c| self.find_slot(c, false) == Some(slot))
+        let root = self.root_idx(slot);
+        match &self.n(root).kind {
+            NodeKind::Fragment(f) if f.shadow.is_some() => self.has_slot_assigned_cached(root, slot),
+            _ => false,
+        }
     }
 
     pub(crate) fn slot_assigned(&self, slot: u32) -> Vec<u32> {
-        let host = match &self.n(self.root_idx(slot)).kind {
-            NodeKind::Fragment(f) if f.shadow.is_some() && f.flags & shadow_flags::MANUAL_SLOTS != 0 => {
-                // DOM "find slottables" of a manually assigning root: the slot's manually
-                // assigned nodes that are children of the host, in the order they were given.
-                let Some(list) = self.slot_state.manual.get(&self.id_of(slot)) else { return Vec::new() };
-                return list
-                    .iter()
-                    .filter_map(|&n| self.check(n).ok())
-                    .filter(|&n| {
-                        self.n(n).parent == f.host && matches!(self.n(n).kind, NodeKind::Element(_) | NodeKind::Text(_))
-                    })
-                    .collect();
-            }
-            NodeKind::Fragment(f) if f.shadow.is_some() => f.host,
-            _ => return Vec::new(),
-        };
-        self.child_idx_iter(host).filter(|&c| self.find_slot(c, false) == Some(slot)).collect()
+        let root = self.root_idx(slot);
+        match &self.n(root).kind {
+            NodeKind::Fragment(f) if f.shadow.is_some() => self.slot_assigned_cached(root, slot),
+            _ => Vec::new(),
+        }
     }
 
     /// DOM "find flattened slottables".
@@ -4227,7 +4196,6 @@ impl Dom {
             && !self.selectedcontent_seen
             && self.internals.faces == 0
             && self.nonces.csp_documents.is_empty()
-            && (!self.n(parent).is_connected() || !self.has_any_listeners())
             && !self.reactions.any_custom
             && !self.upgrades.enabled
         {
@@ -4303,6 +4271,9 @@ impl Dom {
                         && matches!(self.n(k_node.first_child).kind, NodeKind::Text(_))))
             {
                 self.link(k, parent, NIL);
+                if self.n(parent).is_connected() && self.has_any_listeners() {
+                    self.note_connected_listeners(k);
+                }
                 self.bump_tree();
                 if self.journal_mode.get() == JournalMode::Active {
                     self.note(Change::Inserted(parent, k));
@@ -5479,6 +5450,16 @@ impl Dom {
     }
 
     pub(crate) fn edit_attrs<R>(&mut self, i: u32, name: &QualName, f: impl FnOnce(&mut ElementData) -> R) -> R {
+        self.edit_attrs_with(i, name, true, f)
+    }
+
+    pub(crate) fn edit_attrs_with<R>(
+        &mut self,
+        i: u32,
+        name: &QualName,
+        needs_resummarize: bool,
+        f: impl FnOnce(&mut ElementData) -> R,
+    ) -> R {
         let plain = name.ns == ns!();
         if plain && matches!(&*name.local, "elementtiming" | "containertiming") {
             self.timing_attr_seen = true;
@@ -5560,7 +5541,7 @@ impl Dom {
                 lists.attribute_changed(self.n(i).element().unwrap().attr_local(&name.local).unwrap_or_default());
             }
         }
-        if plain {
+        if plain && needs_resummarize {
             self.resummarize(i);
         }
         if let Some(old) = old_id {
@@ -5699,11 +5680,43 @@ impl Dom {
             }
             return;
         }
+        // Fast path for plain `data-*` attribute value updates when no observers/custom/semantic
+        // hooks are active: skips `QualName` clone, `edit_attrs`, `resummarize`, and rare-map probes.
+        {
+            let el = self.n(i).element().unwrap();
+            let a_name = &el.attrs[k].name;
+            if a_name.ns == ns!()
+                && a_name.local.starts_with("data-")
+                && !self.has_semantic_index.get()
+                && self.attr_wtf16.is_empty()
+                && self.svg_numbers.is_empty()
+                && self.svg_lengths.is_empty()
+                && self.svg_transforms.is_empty()
+                && !self.mutation.any_registration()
+                && !self.touch_watch_on()
+                && !self.reactions.any_custom
+                && self.internals.faces == 0
+            {
+                let hash = if self.journal_mode.get() == JournalMode::Active {
+                    attr_name_hash(&a_name.local)
+                } else {
+                    0
+                };
+                self.n_mut(i).element_mut().unwrap().attrs[k].value = value.into();
+                self.euler_after_attr(i);
+                self.bump_tree();
+                if self.journal_mode.get() == JournalMode::Active {
+                    self.note(Change::Attr(i, hash, false));
+                }
+                return;
+            }
+        }
         let name = self.n(i).element().unwrap().attrs[k].name.clone();
         if !self.attr_wtf16.is_empty() {
             self.attr_wtf16.remove(&(i, name.local.to_string()));
         }
-        let old = self.edit_attrs(i, &name, |el| el.replace_attr_value(k, value.into()));
+        let needs_resummarize = name.ns == ns!() && name.local == local_name!("class");
+        let old = self.edit_attrs_with(i, &name, needs_resummarize, |el| el.replace_attr_value(k, value.into()));
         if name.ns == ns!() && name.local == local_name!("style") {
             let el = self.n_mut(i).element_mut().unwrap();
             el.set_semantic_style(None);

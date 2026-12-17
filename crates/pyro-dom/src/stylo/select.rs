@@ -161,6 +161,7 @@ pub(crate) fn query(dom: &Dom, root: u32, list: &List, first: bool) -> Vec<u32> 
 
 /// Visits elements under `root` in tree order that satisfy `extra(idx)` or match at least one
 /// `(list, filter)` pair, in a single `walk_slice` pass with one `Cx` and `SelectorCaches`.
+#[allow(dead_code)]
 pub(crate) fn query_any_filtered(
     dom: &Dom,
     root: u32,
@@ -227,6 +228,116 @@ pub(crate) fn query_any_filtered(
 /// `Element.matches`.
 pub(crate) fn matches(dom: &Dom, el: u32, list: &List) -> bool {
     with_cx(dom, el, |cx| dom_apis::element_matches(&SNode::with_cx(cx, el), list, cx.quirks))
+}
+
+/// Runs `f` with a single shared `Cx`, `SelectorCaches`, and `MatchingContext` configured for
+/// matching selectors against element `el` (equivalent to `matches`, without per-selector setup).
+pub(crate) fn with_element_matcher<R>(
+    dom: &Dom,
+    el: u32,
+    f: impl FnOnce(
+        &mut dyn FnMut(&selectors::parser::Selector<SelectorImpl>) -> bool,
+    ) -> R,
+) -> R {
+    use selectors::matching::{
+        MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags, SelectorCaches,
+    };
+    with_cx(dom, el, |cx| {
+        let node = SNode::with_cx(cx, el);
+        let mut caches = SelectorCaches::default();
+        let mut ctx = MatchingContext::new(
+            MatchingMode::Normal,
+            None,
+            &mut caches,
+            cx.quirks,
+            NeedsSelectorFlags::No,
+            MatchingForInvalidation::No,
+        );
+        ctx.scope_element = Some(selectors::Element::opaque(&node));
+        ctx.current_host =
+            selectors::Element::containing_shadow_host(&node).map(|h| selectors::Element::opaque(&h));
+        let mut test = |sel: &selectors::parser::Selector<SelectorImpl>| -> bool {
+            selectors::matching::matches_selector(sel, 0, None, node, &mut ctx)
+        };
+        f(&mut test)
+    })
+}
+
+/// Runs `f` with a single shared `Cx`, `SelectorCaches`, and `MatchingContext` configured for
+/// matching selectors against elements in the tree rooted at `root`.
+pub(crate) fn with_tree_matcher<R>(
+    dom: &Dom,
+    root: u32,
+    f: impl FnOnce(
+        &mut dyn FnMut(u32, &selectors::parser::Selector<SelectorImpl>) -> bool,
+    ) -> R,
+) -> R {
+    use selectors::matching::{
+        MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags, SelectorCaches,
+    };
+    with_cx(dom, root, |cx| {
+        let mut caches = SelectorCaches::default();
+        let mut ctx = MatchingContext::new(
+            MatchingMode::Normal,
+            None,
+            &mut caches,
+            cx.quirks,
+            NeedsSelectorFlags::No,
+            MatchingForInvalidation::No,
+        );
+        let root_node = SNode::with_cx(cx, root);
+        let root_element = root_node.as_element();
+        ctx.scope_element = root_element.map(|e| selectors::Element::opaque(&e));
+        ctx.current_host = match root_element {
+            Some(el) => selectors::Element::containing_shadow_host(&el).map(|h| selectors::Element::opaque(&h)),
+            None => root_node
+                .as_shadow_root()
+                .map(|sr| selectors::Element::opaque(&style::dom::TShadowRoot::host(&sr))),
+        };
+        let mut test = |cur: u32, sel: &selectors::parser::Selector<SelectorImpl>| -> bool {
+            selectors::matching::matches_selector(sel, 0, None, SNode::with_cx(cx, cur), &mut ctx)
+        };
+        f(&mut test)
+    })
+}
+
+/// Matches a single selector in `list` against `el` as a rule of the shadow tree whose host is
+/// `host`, returning the highest specificity of any matching selector without cloning selectors.
+pub(crate) fn max_matching_specificity_in_host(dom: &Dom, el: u32, list: &List, host: u32) -> Option<u32> {
+    use selectors::matching::{
+        self, MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags, SelectorCaches,
+    };
+    with_cx(dom, el, |cx| {
+        let node = SNode::with_cx(cx, el);
+        let mut caches = SelectorCaches::default();
+        let mut context = MatchingContext::new(
+            MatchingMode::Normal,
+            None,
+            &mut caches,
+            cx.quirks,
+            NeedsSelectorFlags::No,
+            MatchingForInvalidation::No,
+        );
+        context.scope_element = Some(selectors::Element::opaque(&node));
+        context.current_host = Some(selectors::Element::opaque(&SNode::with_cx(cx, host)));
+        context.featureless = el == host;
+        list.slice()
+            .iter()
+            .filter(|s| matching::matches_selector(s, 0, None, node, &mut context))
+            .map(|s| s.specificity())
+            .max()
+    })
+}
+
+/// Returns the highest specificity of any selector in `list` that matches `el`, without cloning.
+pub(crate) fn max_matching_specificity(dom: &Dom, el: u32, list: &List) -> Option<u32> {
+    with_element_matcher(dom, el, |matches_sel| {
+        list.slice()
+            .iter()
+            .filter(|s| matches_sel(s))
+            .map(|s| s.specificity())
+            .max()
+    })
 }
 
 /// Whether `el` matches `list` as a rule of the shadow tree whose host is `host` does: `:host`

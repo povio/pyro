@@ -1619,6 +1619,15 @@ impl TextRun {
 #[derive(Clone, Debug, Default)]
 pub struct LayoutResult {
     pub boxes: FxHashMap<NodeId, LayoutBox>,
+    /// Elements in insertion (`order`) sequence, avoiding O(N log N) re-sort in hit-index builds.
+    pub(crate) order: Vec<NodeId>,
+    /// True while `order` is strictly ascending by `LayoutBox::order`.
+    pub(crate) order_sorted: bool,
+    /// Last inserted `LayoutBox::order` (for maintaining `order_sorted`).
+    pub(crate) last_order: u32,
+    /// True once any inserted box has `in_positioned == true`; while false, static boxes skip
+    /// ancestor hash lookups in `insert_box`.
+    pub(crate) any_positioned: bool,
     /// Document scroll size (at least the viewport).
     pub document_width: f64,
     pub document_height: f64,
@@ -1750,6 +1759,8 @@ impl LayoutResult {
             ..LayoutResult::default()
         };
         out.boxes.reserve(g.boxes.len());
+        out.order.reserve(g.boxes.len());
+        out.order_sorted = true;
         out.sticky.reserve(g.sticky.len());
         // Tree order: an element's ancestors are in before it.
         for (i, (key, b)) in g.boxes.iter().enumerate() {
@@ -1766,7 +1777,7 @@ impl LayoutResult {
     }
 
     pub fn from_source(dom: &Dom, source: &dyn GeometrySource) -> Option<LayoutResult> {
-        let mut out = LayoutResult::default();
+        let mut out = LayoutResult { order_sorted: true, ..LayoutResult::default() };
         let mut sticky = FxHashMap::default();
         let mut i = 0u32;
         let (document_width, document_height) = source.visit_geometry(
@@ -1792,15 +1803,31 @@ impl LayoutResult {
     /// ancestor with a box (the ancestors are added before their
     /// descendants).
     pub(crate) fn insert_box(&mut self, dom: &Dom, el: NodeId, mut b: LayoutBox) {
-        let mut cur = dom.parent_element(el).ok().flatten();
-        while let Some(p) = cur {
-            if let Some(pb) = self.boxes.get(&p) {
-                b.in_positioned |= pb.in_positioned;
-                break;
+        if !b.in_positioned && self.any_positioned {
+            let mut cur = dom.parent_element(el).ok().flatten();
+            while let Some(p) = cur {
+                if let Some(pb) = self.boxes.get(&p) {
+                    b.in_positioned |= pb.in_positioned;
+                    break;
+                }
+                cur = dom.parent_element(p).ok().flatten();
             }
-            cur = dom.parent_element(p).ok().flatten();
         }
-        self.boxes.insert(el, b);
+        if b.in_positioned {
+            self.any_positioned = true;
+        }
+        let ord = b.order;
+        if self.boxes.insert(el, b).is_none() {
+            if self.order.is_empty() {
+                self.order_sorted = true;
+            } else if ord < self.last_order {
+                self.order_sorted = false;
+            }
+            self.last_order = ord;
+            self.order.push(el);
+        } else {
+            self.order_sorted = false;
+        }
     }
 }
 
