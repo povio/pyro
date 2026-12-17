@@ -485,6 +485,29 @@ impl PacketDecoder {
         packet_frames(self.config.limited_bt709() || backend.native_i420(), decoded)
     }
 
+    /// Decodes `data` into the codec state, converting and returning only pictures whose tag
+    /// satisfies `want_tag`. Intermediate reference pictures skip YUV->RGBA conversion completely.
+    pub fn decode_matching(
+        &mut self,
+        data: &[u8],
+        tag: u64,
+        mut want_tag: impl FnMut(u64) -> bool,
+    ) -> Result<Vec<PacketFrame>, String> {
+        self.config.inspect(data).ok_or("Unsupported video access unit framing")?;
+        if self.backend.is_none() {
+            self.backend = self.config.backend();
+        }
+        let backend = self.backend.as_mut().ok_or("Could not start video decoder")?;
+        let decoded = collect_matching(|want, out| backend.feed(data, tag, want, out), &mut want_tag)?;
+        packet_frames_filtered(self.config.limited_bt709() || backend.native_i420(), decoded)
+    }
+
+    /// Decodes `data` to advance reference-frame state without converting any output picture.
+    pub fn decode_discard(&mut self, data: &[u8], tag: u64) -> Result<(), String> {
+        let _ = self.decode_matching(data, tag, |_| false)?;
+        Ok(())
+    }
+
     /// What the decoder did so far (VP8/VP9 only), for tests: packets that reached libvpx and packets refused before it.
     pub fn counters(&self) -> Option<super::DecodeCounters> {
         self.backend.as_ref()?.counters()
@@ -496,6 +519,13 @@ impl PacketDecoder {
         let Some(mut backend) = self.backend.take() else { return Ok(Vec::new()) };
         let decoded = collect(|want, out| backend.finish(want, out))?;
         packet_frames(self.config.limited_bt709() || backend.native_i420(), decoded)
+    }
+
+    /// Drains delayed pictures, converting and returning only those matching `want_tag`.
+    pub fn flush_matching(&mut self, mut want_tag: impl FnMut(u64) -> bool) -> Result<Vec<PacketFrame>, String> {
+        let Some(mut backend) = self.backend.take() else { return Ok(Vec::new()) };
+        let decoded = collect_matching(|want, out| backend.finish(want, out), &mut want_tag)?;
+        packet_frames_filtered(self.config.limited_bt709() || backend.native_i420(), decoded)
     }
 }
 
@@ -515,6 +545,44 @@ fn collect(
         },
         &mut out,
     )?;
+    Ok(out)
+}
+
+fn collect_matching(
+    run: impl FnOnce(&mut dyn FnMut(u64, u32, u32) -> bool, &mut Vec<Decoded>) -> Result<(), String>,
+    want_tag: &mut dyn FnMut(u64) -> bool,
+) -> Result<Vec<Decoded>, String> {
+    let mut remaining = MAX_OUTPUT_PIXELS;
+    let mut out = Vec::new();
+    run(
+        &mut |tag, width, height| {
+            if !want_tag(tag) {
+                return false;
+            }
+            let pixels = u64::from(width) * u64::from(height);
+            if pixels == 0 || pixels > u64::from(MAX_PICTURE_PIXELS) || pixels > remaining {
+                return false;
+            }
+            remaining -= pixels;
+            true
+        },
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+fn packet_frames_filtered(native: bool, decoded: Vec<Decoded>) -> Result<Vec<PacketFrame>, String> {
+    let mut out = Vec::new();
+    for frame in decoded {
+        let Some((width, height, bytes)) = frame.image else { continue };
+        let pixels = match frame.native_yuv {
+            Some("I420") => PacketPixels::I420LimitedBt709(bytes),
+            Some(format) => PacketPixels::YuvLimitedBt709 { format, data: bytes },
+            None if native => PacketPixels::I420LimitedBt709(bytes),
+            None => PacketPixels::Rgba(bytes),
+        };
+        out.push(PacketFrame { tag: frame.tag, width, height, pixels });
+    }
     Ok(out)
 }
 

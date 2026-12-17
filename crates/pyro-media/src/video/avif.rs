@@ -367,7 +367,7 @@ pub fn decode_avif_yuv(bytes: &[u8]) -> Option<AvifYuvFrame> {
             unsafe {
                 dav1d_default_settings(NonNull::new(settings.as_mut_ptr())?);
                 let mut settings = settings.assume_init();
-                settings.n_threads = 1;
+                settings.n_threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4) as i32);
                 settings.max_frame_delay = 1;
                 if dav1d_open(NonNull::new(&mut ctx), NonNull::new(&mut settings)).0 != 0 {
                     return None;
@@ -513,13 +513,29 @@ pub fn decode_webp_vp8_yuv(bytes: &[u8]) -> Option<AvifYuvFrame> {
         pos = payload_end + (size & 1);
     }
     let vp8 = vp8?;
-    let cfg = super::packet::PacketConfig::parse("vp8", None)?.with_limited_bt709()?.for_webcodecs(false);
-    let mut dec = cfg.decoder()?;
-    let mut frames = dec.decode(vp8, 0).ok()?;
-    if frames.is_empty() {
-        frames = dec.flush().ok()?;
+    thread_local! {
+        static WEBP_VP8_DEC: std::cell::RefCell<Option<super::packet::PacketDecoder>> =
+            const { std::cell::RefCell::new(None) };
     }
-    let frame = frames.into_iter().next()?;
+    let frame = WEBP_VP8_DEC.with(|cell| -> Option<super::packet::PacketFrame> {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            let cfg = super::packet::PacketConfig::parse("vp8", None)?.with_limited_bt709()?.for_webcodecs(false);
+            *slot = cfg.decoder();
+        }
+        let dec = slot.as_mut()?;
+        let mut frames = match dec.decode(vp8, 0) {
+            Ok(f) => f,
+            Err(_) => {
+                *slot = None;
+                return None;
+            }
+        };
+        if frames.is_empty() {
+            frames = dec.flush().ok()?;
+        }
+        frames.into_iter().next()
+    })?;
     let super::packet::PacketPixels::I420LimitedBt709(data) = frame.pixels else {
         return None;
     };
