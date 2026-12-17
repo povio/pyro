@@ -9,17 +9,25 @@ pub(crate) fn install(s: &Scope<'_>, _page: &crate::page::PageDom, setup: pyro_j
     let pair = setup.as_object().ok_or(JsError::ContextDestroyed)?;
     let make_stub = pair.get_index(0)?.as_object().ok_or(JsError::ContextDestroyed)?;
     let tracker = pair.get_index(1)?;
+    let helpers = pair.get_index(2)?;
     s.keep_value("structured clone tracker", tracker);
+    s.keep_value("structured clone helpers", helpers);
     if s.global_data::<crate::worker_scope::DedicatedWorkerGlobalScope>().is_some()
         || s.global_data::<crate::worker_scope::SharedWorkerGlobalScope>().is_some()
         || s.global_data::<crate::worker_scope::ServiceWorkerGlobalScope>().is_some()
     {
         return Ok(());
     }
-    let invoke = s.function("structuredCloneInvoke", |s, this, args| {
-        invoke_public_with_this(s, this, &args)
+    let init = s.function("structuredCloneInit", |s, _, _| {
+        let page = crate::target::page_of(s)?;
+        if let Some(f) = s.kept_value("structured clone public") {
+            return Ok(f);
+        }
+        ensure_installed(s, &page, true)?;
+        s.kept_value("structured clone public")
+            .ok_or_else(|| JsError::dom("NotSupportedError", "structuredClone is unavailable in this realm"))
     })?;
-    let stub = make_stub.call(None, &[invoke.value()])?;
+    let stub = make_stub.call(None, &[init.value()])?;
     s.global().set_atom("structuredClone", stub)
 }
 
@@ -284,10 +292,11 @@ fn install_with_global<'s>(
     })?;
     let fail_root = Persistent::new(s, fail.value());
     let dom_exception = s.dom_exception().ok_or(JsError::ContextDestroyed)?;
+    let clone_helpers = s.kept_value("structured clone helpers").unwrap_or_else(|| s.undefined());
     let pair = factory
         .as_object()
         .expect("clone factory")
-        .call(None, &[guard_root.get(s), fail_root.get(s), dom_exception.value(), tracker])?;
+        .call(None, &[guard_root.get(s), fail_root.get(s), dom_exception.value(), tracker, clone_helpers])?;
     let pair = pair.as_object().expect("clone pair");
     let (public, internal) = (pair.get_index(0)?, pair.get_index(1)?);
     // Native users (MessagePort, postMessage) keep the original, unaffected

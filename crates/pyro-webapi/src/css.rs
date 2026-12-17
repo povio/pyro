@@ -224,15 +224,108 @@ pub struct StyleData {
     source: StyleSource,
     // Owned by a live CSSOM wrapper, never by ordinary DOM elements.
     edits: RefCell<Option<Box<DeclarationEdits>>>,
-    /// Cached `(source_text, quirks, parsed_block)` for fast repeated
-    /// `getPropertyValue` / `getPropertyPriority` reads without re-parsing.
-    read_cache: RefCell<Option<(String, bool, DeclarationBlock)>>,
+    /// Cached `(dom_version, source_text, quirks, parsed_block)` for fast repeated
+    /// `getPropertyValue` / `getPropertyPriority` / shorthand writes / `names` without re-parsing.
+    read_cache: RefCell<Option<CachedBlock>>,
+    /// Cached `(dom_version, source_text, quirks, property_names)` for fast
+    /// `length` / `item(i)` / `[i]` iteration without re-parsing.
+    names_cache: RefCell<Option<(u64, String, bool, Vec<String>)>>,
+}
+
+struct CachedBlock {
+    dom_version: u64,
+    text: String,
+    quirks: bool,
+    block: Block,
 }
 
 struct DeclarationEdits {
+    dom_version: u64,
     canonical: String,
     semantic: Option<String>,
     slots: Vec<(String, std::ops::Range<usize>, Option<std::ops::Range<usize>>)>,
+}
+
+/// Fast-path CSS declaration serializer for common simple independent longhand values.
+/// Returns `Some(true)` if the formatted declaration equals `existing`, `Some(false)` if it
+/// differs and was written to `out`, or `None` to fall back to Stylo's full parser/serializer.
+fn fast_declaration_compare_or_format(
+    name: &str,
+    value: &str,
+    important: bool,
+    existing: Option<&str>,
+    out: &mut String,
+) -> Option<bool> {
+    let valid = match name {
+        "left" | "top" | "right" | "bottom" | "width" | "height" | "min-width" | "min-height"
+        | "max-width" | "max-height" | "margin-top" | "margin-right" | "margin-bottom" | "margin-left"
+        | "padding-top" | "padding-right" | "padding-bottom" | "padding-left" | "font-size"
+        | "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width"
+        | "gap" | "row-gap" | "column-gap" | "inset-block-start" | "inset-block-end"
+        | "inset-inline-start" | "inset-inline-end" => {
+            if let Some(num) = value.strip_suffix("px") {
+                !num.is_empty()
+                    && num.len() <= 6
+                    && num.bytes().all(|b| b.is_ascii_digit())
+                    && (num.len() == 1 || !num.starts_with('0'))
+            } else {
+                false
+            }
+        }
+        "opacity" => {
+            if value == "0" || value == "1" {
+                true
+            } else if let Some(frac) = value.strip_prefix("0.") {
+                !frac.is_empty()
+                    && frac.len() <= 6
+                    && frac.bytes().all(|b| b.is_ascii_digit())
+                    && !frac.ends_with('0')
+            } else {
+                false
+            }
+        }
+        "color" | "background-color" | "border-top-color" | "border-right-color"
+        | "border-bottom-color" | "border-left-color" => {
+            matches!(
+                value,
+                "red" | "blue" | "green" | "black" | "white" | "transparent" | "currentcolor"
+                    | "yellow" | "cyan" | "magenta" | "gray" | "grey" | "orange" | "purple" | "pink"
+            )
+        }
+        "display" => matches!(
+            value,
+            "none" | "block" | "inline" | "inline-block" | "flex" | "inline-flex" | "grid" | "inline-grid" | "contents"
+        ),
+        "position" => matches!(value, "static" | "relative" | "absolute" | "fixed" | "sticky"),
+        "visibility" => matches!(value, "visible" | "hidden" | "collapse"),
+        "pointer-events" => matches!(value, "auto" | "none"),
+        "box-sizing" => matches!(value, "content-box" | "border-box"),
+        "overflow-x" | "overflow-y" => matches!(value, "visible" | "hidden" | "scroll" | "auto" | "clip"),
+        _ => false,
+    };
+    if !valid {
+        return None;
+    }
+    let suffix = if important { " !important;" } else { ";" };
+    let expected_len = name.len() + 2 + value.len() + suffix.len();
+    if let Some(ex) = existing {
+        if ex.len() == expected_len
+            && ex.starts_with(name)
+            && ex.as_bytes()[name.len()] == b':'
+            && ex.as_bytes()[name.len() + 1] == b' '
+            && ex[name.len() + 2..].starts_with(value)
+            && ex.ends_with(suffix)
+        {
+            return Some(true);
+        }
+    }
+    out.clear();
+    out.reserve(expected_len);
+    out.push_str(name);
+    out.push_str(": ");
+    out.push_str(value);
+    out.push_str(suffix);
+    Some(false)
 }
 
 impl DeclarationEdits {
@@ -360,7 +453,20 @@ enum StyleSource {
 }
 
 impl StyleData {
-    fn new(source: StyleSource) -> Self { Self { source, edits: RefCell::default(), read_cache: RefCell::default() } }
+    fn new(source: StyleSource) -> Self {
+        Self {
+            source,
+            edits: RefCell::default(),
+            read_cache: RefCell::default(),
+            names_cache: RefCell::default(),
+        }
+    }
+    fn inline_dom_version(&self) -> u64 {
+        match &self.source {
+            StyleSource::Inline(el) => el.page.dom.borrow().version(),
+            _ => 0,
+        }
+    }
     pub(crate) fn new_computed(computed: crate::layout_api::ComputedData) -> Self {
         Self::new(StyleSource::Computed(computed))
     }
@@ -413,13 +519,85 @@ impl StyleData {
         Some(owner.font_descriptors(text))
     }
 
-    fn names(&self) -> Vec<String> {
-        if matches!(self.source, StyleSource::Computed(_)) { return Vec::new(); }
+    fn names_len(&self) -> usize {
+        self.with_names(|names| names.len())
+    }
+
+    fn with_names<R>(&self, f: impl FnOnce(&[String]) -> R) -> R {
+        if matches!(self.source, StyleSource::Computed(_)) {
+            return f(&[]);
+        }
+        if let StyleSource::Inline(el) = &self.source {
+            crate::csp::resolve_inline_styles(&el.page);
+            let dom = el.page.dom.borrow();
+            let ver = dom.version();
+            if let Some((cached_ver, _, _, ref names)) = *self.names_cache.borrow() {
+                if cached_ver == ver && ver != 0 {
+                    return f(names);
+                }
+            }
+            if dom.style_attribute_blocked(el.id) {
+                return f(&[]);
+            }
+            let Ok(e) = dom.element(el.id) else { return f(&[]) };
+            let text = e.semantic_inline_style()
+                .or_else(|| e.attr_local(&markup5ever::local_name!("style")))
+                .unwrap_or("");
+            if text.is_empty() {
+                return f(&[]);
+            }
+            let doc = dom.node_document(el.id).unwrap_or_else(|_| el.page.document());
+            let quirks = dom.is_quirks_mode(doc);
+            let names = {
+                let cache = self.read_cache.borrow();
+                if let Some(c) = cache.as_ref().filter(|c| c.quirks == quirks && ((c.dom_version == ver && ver != 0) || c.text == text)) {
+                    c.block.names()
+                } else {
+                    drop(cache);
+                    let block = Block::parse_with_quirks(text, quirks);
+                    let names = block.names();
+                    *self.read_cache.borrow_mut() = Some(CachedBlock {
+                        dom_version: ver,
+                        text: text.to_owned(),
+                        quirks,
+                        block,
+                    });
+                    names
+                }
+            };
+            let res = f(&names);
+            *self.names_cache.borrow_mut() = Some((ver, text.to_owned(), quirks, names));
+            return res;
+        }
         let text = self.text();
-        if self.is_function_descriptors() { return FunctionDescriptorBlock::parse(&text).names(); }
-        if self.is_private_block() { return PrivateBlock::parse(&text).names(); }
-        if let Some(rule) = self.declaration_rule() { return DeclarationBlock::parse_in_rule(&text, rule).names(); }
-        self.font_block(&text).map_or_else(|| Block::parse_with_quirks(&text, self.quirks()).names(), |block| block.names())
+        if text.is_empty() {
+            return f(&[]);
+        }
+        if self.is_function_descriptors() {
+            return f(&FunctionDescriptorBlock::parse(&text).names());
+        }
+        if self.is_private_block() {
+            return f(&PrivateBlock::parse(&text).names());
+        }
+        if let Some(rule) = self.declaration_rule() {
+            return f(&DeclarationBlock::parse_in_rule(&text, rule).names());
+        }
+        if let Some(block) = self.font_block(&text) {
+            return f(&block.names());
+        }
+        let quirks = self.quirks();
+        {
+            let cache = self.names_cache.borrow();
+            if let Some((_, cached_text, cached_quirks, names)) = &*cache {
+                if *cached_quirks == quirks && *cached_text == text {
+                    return f(names);
+                }
+            }
+        }
+        let names = Block::parse_with_quirks(&text, quirks).names();
+        let res = f(&names);
+        *self.names_cache.borrow_mut() = Some((0, text, quirks, names));
+        res
     }
 
     fn css_text(&self) -> String {
@@ -498,32 +676,70 @@ impl StyleData {
 
     /// An independently serialized longhand can be replaced in both strings directly.
     /// Keying by the actual source also checks edits through other wrappers and DOM APIs.
-    fn replace_independent(&self, text: &str, signed: bool, name: &str, value: &str, important: bool) -> JsResult<bool> {
+    fn replace_independent(
+        &self,
+        dom_version: u64,
+        text: &str,
+        signed: bool,
+        name: &str,
+        value: &str,
+        important: bool,
+        quirks: bool,
+    ) -> JsResult<bool> {
         let mut cache = self.edits.borrow_mut();
-        if cache.as_ref().is_none_or(|c| c.source() != text || c.semantic.is_some() != signed) {
+        let cache_hit = cache.as_ref().is_some_and(|c| {
+            c.semantic.is_some() == signed
+                && ((dom_version != 0 && c.dom_version == dom_version) || c.source() == text)
+        });
+        if !cache_hit {
             if !text.contains(name) { return Ok(false) }
             let canonical = if signed {
                 match &self.source {
                     StyleSource::Inline(el) => el.page.dom.borrow().get_attribute(el.id, "style").ok().flatten().unwrap_or("").to_owned(),
-                    StyleSource::Rule { .. } => Block::parse_with_quirks(text, self.quirks()).css_text(),
+                    StyleSource::Rule { .. } => Block::parse_with_quirks(text, quirks).css_text(),
                     StyleSource::Computed(_) => return Ok(false),
                 }
             } else { text.to_owned() };
-            *cache = Some(Box::new(DeclarationEdits { canonical, semantic: signed.then(|| text.to_owned()), slots: Vec::new() }));
+            *cache = Some(Box::new(DeclarationEdits {
+                dom_version,
+                canonical,
+                semantic: signed.then(|| text.to_owned()),
+                slots: Vec::new(),
+            }));
         }
         let edit = cache.as_mut().unwrap();
         let Some(slot) = edit.slot(name) else { return Ok(false) };
-        let Some(css) = declarations::declaration_text_with_quirks(name, value, important, self.quirks()) else { return Ok(true) };
-        if !css.strip_prefix(name).is_some_and(|tail| tail.starts_with(':')) { return Ok(false) }
-        if edit.canonical[edit.slots[slot].1.clone()] == css {
+        let existing = &edit.canonical[edit.slots[slot].1.clone()];
+        let mut css_buf = String::new();
+        let unchanged = match fast_declaration_compare_or_format(name, value, important, Some(existing), &mut css_buf) {
+            Some(same) => same,
+            None => {
+                let Some(css) = declarations::declaration_text_with_quirks(name, value, important, quirks) else {
+                    return Ok(true);
+                };
+                if !css.strip_prefix(name).is_some_and(|tail| tail.starts_with(':')) {
+                    return Ok(false);
+                }
+                let same = existing == css;
+                css_buf = css;
+                same
+            }
+        };
+        if unchanged {
             // An unchanged public string may hide a typed-value change. Let the signed
             // path compare the parsed declaration as it does for uncached writes.
             return Ok(!signed);
         }
-        edit.replace(slot, &css);
+        edit.replace(slot, &css_buf);
         let (canonical, semantic) = (edit.canonical.clone(), edit.semantic.clone());
         drop(cache);
         self.write_semantic(canonical, semantic)?;
+        if dom_version != 0 {
+            let new_ver = self.inline_dom_version();
+            if let Some(edit) = self.edits.borrow_mut().as_mut() {
+                edit.dom_version = new_ver;
+            }
+        }
         Ok(true)
     }
 
@@ -533,6 +749,15 @@ impl StyleData {
         let StyleSource::Inline(el) = &self.source else {
             return None;
         };
+        {
+            let dom = el.page.dom.borrow();
+            let elem = dom.element(el.id).ok()?;
+            if elem.cascade_inline_style().is_none()
+                && elem.inline_style_base_url().is_none()
+            {
+                return None;
+            }
+        }
         let (source, cascade, old_base, cur_base) = el.page.dom.borrow().inline_style_url_state(el.id).ok()?;
         let base_differs = old_base.as_deref().is_some_and(|b| b != cur_base);
         if cascade.is_none() && !base_differs {
@@ -736,21 +961,26 @@ impl StyleData {
         }
     }
 
-    fn with_cached_block<R>(&self, text: &str, quirks: bool, f: impl FnOnce(&DeclarationBlock) -> R) -> Option<R> {
+    fn with_cached_block<R>(&self, dom_version: u64, text: &str, quirks: bool, f: impl FnOnce(&DeclarationBlock) -> R) -> Option<R> {
         if text.bytes().any(|b| matches!(b, b'(' | b'"' | b'\'' | b'\\')) {
             return None;
         }
         {
             let cache = self.read_cache.borrow();
-            if let Some((cached_text, cached_quirks, block)) = &*cache {
-                if *cached_quirks == quirks && cached_text == text {
-                    return Some(f(block));
+            if let Some(c) = &*cache {
+                if c.quirks == quirks && ((dom_version != 0 && c.dom_version == dom_version) || c.text == text) {
+                    return Some(f(&c.block.parsed));
                 }
             }
         }
-        let block = DeclarationBlock::parse_with_quirks(text, quirks);
-        let res = f(&block);
-        *self.read_cache.borrow_mut() = Some((text.to_owned(), quirks, block));
+        let block = Block::parse_with_quirks(text, quirks);
+        let res = f(&block.parsed);
+        *self.read_cache.borrow_mut() = Some(CachedBlock {
+            dom_version,
+            text: text.to_owned(),
+            quirks,
+            block,
+        });
         Some(res)
     }
 
@@ -760,6 +990,33 @@ impl StyleData {
         let rest = decl.strip_prefix(name)?.trim_start().strip_prefix(':')?.trim();
         let val = rest.strip_suffix(';').unwrap_or(rest).trim_end();
         (!val.contains('!')).then_some(val)
+    }
+
+    /// Fast `getPropertyValue(name)` directly into a JS string when possible.
+    fn get_js<'s>(&self, s: &Scope<'s>, name: &str) -> Value<'s> {
+        if let StyleSource::Inline(el) = &self.source {
+            if !unparsed(name) {
+                crate::csp::resolve_inline_styles(&el.page);
+                let dom = el.page.dom.borrow();
+                let ver = dom.version();
+                if !dom.style_attribute_blocked(el.id) {
+                    if let Ok(e) = dom.element(el.id) {
+                        if e.typed_style_values().is_none() {
+                            if let Some(edit) = self.edits.borrow().as_ref() {
+                                if ver != 0 && edit.dom_version == ver {
+                                    if let Some((_, range, _)) = edit.slots.iter().find(|(n, ..)| n == name) {
+                                        if let Some(val) = Self::extract_independent_value(&edit.canonical[range.clone()], name) {
+                                            return s.string(val);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        s.string(&self.get(name))
     }
 
     /// `getPropertyValue(name)`. Only the declarations that can change the
@@ -773,6 +1030,7 @@ impl StyleData {
         }
         let decl_rule = self.declaration_rule();
         let is_font = self.is_font_face();
+        let dom_version = self.inline_dom_version();
         self.with_read_source(|text, typed| {
             if let Some((_, value)) = typed.and_then(|v| v.iter().find(|(n, _)| n == name)) {
                 return value.clone();
@@ -792,7 +1050,7 @@ impl StyleData {
                 return parse_declarations(text).into_iter().find(|d| d.name == name).map(|d| d.value).unwrap_or_default();
             }
             if let Some(edit) = self.edits.borrow().as_ref() {
-                if edit.source() == text {
+                if (dom_version != 0 && edit.dom_version == dom_version) || edit.source() == text {
                     if let Some((_, range, _)) = edit.slots.iter().find(|(n, ..)| n == name) {
                         if let Some(val) = Self::extract_independent_value(&edit.canonical[range.clone()], name) {
                             return val.to_owned();
@@ -801,7 +1059,7 @@ impl StyleData {
                 }
             }
             let quirks = self.quirks();
-            if let Some(val) = self.with_cached_block(text, quirks, |b| b.value(name)) {
+            if let Some(val) = self.with_cached_block(dom_version, text, quirks, |b| b.value(name)) {
                 return val;
             }
             Self::relevant(text, name).map(|t| DeclarationBlock::parse_with_quirks(&t, quirks).value(name)).unwrap_or_default()
@@ -813,6 +1071,7 @@ impl StyleData {
             return false;
         }
         let decl_rule = self.declaration_rule();
+        let dom_version = self.inline_dom_version();
         self.with_read_source(|text, _| {
             if text.is_empty() {
                 return false;
@@ -824,7 +1083,7 @@ impl StyleData {
                 return parse_declarations(text).iter().any(|d| d.name == name && d.important);
             }
             let quirks = self.quirks();
-            if let Some(imp) = self.with_cached_block(text, quirks, |b| b.important(name)) {
+            if let Some(imp) = self.with_cached_block(dom_version, text, quirks, |b| b.important(name)) {
                 return imp;
             }
             Self::relevant(text, name).is_some_and(|t| DeclarationBlock::parse_with_quirks(&t, quirks).important(name))
@@ -976,22 +1235,135 @@ impl StyleData {
             }
         }
         let inline_cascade = self.compute_inline_url_cascade(name, value, important);
-        let (text, known, typed) = self.text_and_backing();
-        if typed.is_some() { self.edit_typed(&text, name, value, important, typed, false)?; return Ok(()) }
         let may_need_backing = declarations::may_need_signed_zero_backing(value)
             || ((name.eq_ignore_ascii_case("page-break-before")
                 || name.eq_ignore_ascii_case("page-break-after")
                 || name.eq_ignore_ascii_case("page-break-inside"))
                 && value.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"var(")));
-        if inline_cascade.is_none() {
-            if let Some(signed) = known {
-                if !may_need_backing && text.len() <= 8192 && !unparsed(name)
-                    && self.replace_independent(&text, signed, name, value, important)? {
+        // Zero-clone fast path for inline styles with an independent longhand slot.
+        if inline_cascade.is_none() && !may_need_backing && !unparsed(name) {
+            if let StyleSource::Inline(el) = &self.source {
+                crate::csp::resolve_inline_styles(&el.page);
+                let fast_hit = {
+                    let dom = el.page.dom.borrow();
+                    let ver = dom.version();
+                    if !dom.style_attribute_blocked(el.id) {
+                        if let Ok(e) = dom.element(el.id) {
+                            if e.typed_style_values().is_none() {
+                                if let Some(signed) = e.checked_inline_style_backing() {
+                                    let text = e.semantic_inline_style()
+                                        .or_else(|| e.attr_local(&markup5ever::local_name!("style")))
+                                        .unwrap_or("");
+                                    if text.len() <= 8192 {
+                                        let doc = dom.node_document(el.id).unwrap_or_else(|_| el.page.document());
+                                        let quirks = dom.is_quirks_mode(doc);
+                                        // Check edits while borrowing `dom` (no `text` clone); drop `dom` before writing.
+                                        let mut cache = self.edits.borrow_mut();
+                                        let cache_hit = cache.as_ref().is_some_and(|c| {
+                                            c.semantic.is_some() == signed
+                                                && ((ver != 0 && c.dom_version == ver) || c.source() == text)
+                                        });
+                                        if !cache_hit && text.contains(name) {
+                                            let canonical = if signed {
+                                                e.attr_local(&markup5ever::local_name!("style")).unwrap_or("").to_owned()
+                                            } else {
+                                                text.to_owned()
+                                            };
+                                            *cache = Some(Box::new(DeclarationEdits {
+                                                dom_version: ver,
+                                                canonical,
+                                                semantic: signed.then(|| text.to_owned()),
+                                                slots: Vec::new(),
+                                            }));
+                                        }
+                                        if let Some(edit) = cache.as_mut().filter(|c| {
+                                            c.semantic.is_some() == signed
+                                                && ((ver != 0 && c.dom_version == ver) || c.source() == text)
+                                        }) {
+                                            if let Some(slot) = edit.slot(name) {
+                                                let existing = &edit.canonical[edit.slots[slot].1.clone()];
+                                                let mut css_buf = String::new();
+                                                let parsed = match fast_declaration_compare_or_format(
+                                                    name,
+                                                    value,
+                                                    important,
+                                                    Some(existing),
+                                                    &mut css_buf,
+                                                ) {
+                                                    Some(same) => Some((same, true)),
+                                                    None => match declarations::declaration_text_with_quirks(name, value, important, quirks) {
+                                                        None => Some((true, true)),
+                                                        Some(css) => {
+                                                            if css.strip_prefix(name).is_some_and(|tail| tail.starts_with(':')) {
+                                                                let same = existing == css;
+                                                                css_buf = css;
+                                                                Some((same, true))
+                                                            } else {
+                                                                None
+                                                            }
+                                                        }
+                                                    },
+                                                };
+                                                match parsed {
+                                                    Some((true, _)) => {
+                                                        if !signed {
+                                                            Some(None)
+                                                        } else {
+                                                            None
+                                                        }
+                                                    }
+                                                    Some((false, _)) => {
+                                                        edit.replace(slot, &css_buf);
+                                                        Some(Some((edit.canonical.clone(), edit.semantic.clone())))
+                                                    }
+                                                    None => None,
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(to_write) = fast_hit {
+                    if let Some((canonical, semantic)) = to_write {
+                        self.write_semantic(canonical, semantic)?;
+                        let new_ver = self.inline_dom_version();
+                        if let Some(edit) = self.edits.borrow_mut().as_mut() {
+                            edit.dom_version = new_ver;
+                        }
+                    }
                     return Ok(());
                 }
             }
         }
+        let dom_version = self.inline_dom_version();
+        let (text, known, typed) = self.text_and_backing();
+        if typed.is_some() { self.edit_typed(&text, name, value, important, typed, false)?; return Ok(()) }
         let quirks = self.quirks();
+        if inline_cascade.is_none() {
+            if let Some(signed) = known {
+                if !may_need_backing && text.len() <= 8192 && !unparsed(name)
+                    && self.replace_independent(dom_version, &text, signed, name, value, important, quirks)? {
+                    return Ok(());
+                }
+            }
+        }
         let mut incoming = None;
         let mut signed = Self::signed_block(&text, known, quirks);
         if signed.is_none() && !unparsed(name) && may_need_backing {
@@ -1031,14 +1403,52 @@ impl StyleData {
             }
             return self.write_text(&text, serialize_declarations(&decls), inline_cascade);
         }
+        let mut cached_block = self.read_cache.borrow_mut().take().filter(|c| {
+            c.quirks == quirks && ((dom_version != 0 && c.dom_version == dom_version) || c.text == text)
+        });
+        if let Some(ref mut cached) = cached_block {
+            match cached.block.parsed.set_with_quirks(name, value, important, quirks) {
+                Some(true) => {
+                    let canonical = cached.block.css_text();
+                    let semantic = cached.block.parsed.css_for_reparse().map(|css| cached.block.with_kept(css)).filter(|css| *css != canonical);
+                    let cached_text = semantic.as_deref().unwrap_or(&canonical).to_owned();
+                    self.write_origins_with_url(canonical, semantic, None, inline_cascade)?;
+                    cached.dom_version = self.inline_dom_version();
+                    cached.text = cached_text;
+                }
+                Some(false) if inline_cascade.is_some() => {
+                    let canonical = cached.block.css_text();
+                    let semantic = cached.block.parsed.css_for_reparse().map(|css| cached.block.with_kept(css)).filter(|css| *css != canonical);
+                    let cached_text = semantic.as_deref().unwrap_or(&canonical).to_owned();
+                    self.write_origins_with_url(canonical, semantic, None, inline_cascade)?;
+                    cached.dom_version = self.inline_dom_version();
+                    cached.text = cached_text;
+                }
+                _ => {}
+            }
+            *self.read_cache.borrow_mut() = cached_block;
+            return Ok(());
+        }
         let decls = Self::written(&text);
         if decls.iter().any(|d| d.name != name && !unparsed(&d.name) && declarations::overlaps(&d.name, name)) {
             let mut block = Block::parse_with_quirks(&text, quirks);
-            return match block.parsed.set_with_quirks(name, value, important, quirks) {
+            let res = block.parsed.set_with_quirks(name, value, important, quirks);
+            let write_res = match res {
                 Some(true) => self.write_with_url(&block, inline_cascade),
                 Some(false) if inline_cascade.is_some() => self.write_with_url(&block, inline_cascade),
                 _ => Ok(()),
             };
+            if write_res.is_ok() && res.is_some() {
+                let new_ver = self.inline_dom_version();
+                let new_text = self.text();
+                *self.read_cache.borrow_mut() = Some(CachedBlock {
+                    dom_version: new_ver,
+                    text: new_text,
+                    quirks,
+                    block,
+                });
+            }
+            return write_res;
         }
         let declaration = match incoming {
             Some(block) => block.css_text(),
@@ -1164,7 +1574,7 @@ fn style_property_getter<'s, const I: usize>(s: &Scope<'s>, st: &StyleData) -> J
     if !st.allows(property) || !st.exposes(property) {
         return Ok(s.string(""));
     }
-    Ok(s.string(&st.get(property)))
+    Ok(st.get_js(s, property))
 }
 
 fn style_property_setter<'s, const I: usize>(_s: &Scope<'s>, st: &StyleData, v: Value<'s>) -> JsResult<()> {
@@ -1263,7 +1673,7 @@ impl JsClass for CssStyleDeclaration {
         );
         def.getter("length", |s, st| match st.as_computed() {
             Some(c) => Ok(s.number(crate::layout_api::computed_length(c) as f64)),
-            None => Ok(s.number(st.names().len() as f64)),
+            None => Ok(s.number(st.names_len() as f64)),
         });
         def.getter("parentRule", |s, st| match &st.source {
             StyleSource::Inline(_) | StyleSource::Computed(_) => Ok(s.null()),
@@ -1274,12 +1684,12 @@ impl JsClass for CssStyleDeclaration {
             let i = to_u32(a.get(0))? as usize;
             match st.as_computed() {
                 Some(c) => Ok(crate::layout_api::computed_item(s, c, i).unwrap_or_else(|| s.string(""))),
-                None => Ok(s.string(st.names().get(i).map(String::as_str).unwrap_or(""))),
+                None => Ok(st.with_names(|names| s.string(names.get(i).map(String::as_str).unwrap_or("")))),
             }
         });
         def.indexed(|s, st, i| match st.as_computed() {
             Some(c) => Ok(crate::layout_api::computed_item(s, c, i as usize)),
-            None => Ok(st.names().get(i as usize).map(|name| s.string(name))),
+            None => Ok(st.with_names(|names| names.get(i as usize).map(|name| s.string(name)))),
         });
         def.pure_method("getPropertyValue", 1, |s, st, a| {
             let raw = arg_string(&a, 0, "CSSStyleDeclaration.getPropertyValue")?;
@@ -1378,12 +1788,70 @@ struct RuleList {
     rules: RefCell<Vec<Rc<RuleNode>>>,
     /// Bumped on every change; the JS array is rebuilt when it differs.
     generation: Cell<u32>,
+    /// Number of `@import` rules in `rules`, maintained incrementally for O(1) prologue checks.
+    import_count: Cell<usize>,
+    /// Number of `@namespace` rules in `rules`, maintained incrementally for O(1) prologue checks.
+    namespace_count: Cell<usize>,
 }
 
 impl RuleList {
     fn replace(&self, rules: Vec<Rc<RuleNode>>) {
+        let mut imports = 0usize;
+        let mut namespaces = 0usize;
+        for r in &rules {
+            match r.kind {
+                RuleKind::Other { rule_type: IMPORT_RULE, .. } => imports += 1,
+                RuleKind::Other { rule_type: 10, .. } => namespaces += 1,
+                _ => {}
+            }
+        }
         *self.rules.borrow_mut() = rules;
+        self.import_count.set(imports);
+        self.namespace_count.set(namespaces);
         self.generation.set(self.generation.get().wrapping_add(1));
+    }
+
+    fn insert(&self, index: usize, node: Rc<RuleNode>) {
+        match node.kind {
+            RuleKind::Other { rule_type: IMPORT_RULE, .. } => {
+                self.import_count.set(self.import_count.get() + 1);
+            }
+            RuleKind::Other { rule_type: 10, .. } => {
+                self.namespace_count.set(self.namespace_count.get() + 1);
+            }
+            _ => {}
+        }
+        self.rules.borrow_mut().insert(index, node);
+        self.generation.set(self.generation.get().wrapping_add(1));
+    }
+
+    fn push(&self, node: Rc<RuleNode>) {
+        match node.kind {
+            RuleKind::Other { rule_type: IMPORT_RULE, .. } => {
+                self.import_count.set(self.import_count.get() + 1);
+            }
+            RuleKind::Other { rule_type: 10, .. } => {
+                self.namespace_count.set(self.namespace_count.get() + 1);
+            }
+            _ => {}
+        }
+        self.rules.borrow_mut().push(node);
+        self.generation.set(self.generation.get().wrapping_add(1));
+    }
+
+    fn remove(&self, index: usize) -> Rc<RuleNode> {
+        let removed = self.rules.borrow_mut().remove(index);
+        match removed.kind {
+            RuleKind::Other { rule_type: IMPORT_RULE, .. } => {
+                self.import_count.set(self.import_count.get().saturating_sub(1));
+            }
+            RuleKind::Other { rule_type: 10, .. } => {
+                self.namespace_count.set(self.namespace_count.get().saturating_sub(1));
+            }
+            _ => {}
+        }
+        self.generation.set(self.generation.get().wrapping_add(1));
+        removed
     }
 }
 
@@ -1949,38 +2417,43 @@ fn insert_into(
     // At the top of a sheet, @import (and @namespace) come before every other
     // rule but @layer statements: CSSOM "insert a CSS rule" step 5.
     if parent.upgrade().is_none() {
-        let prologue = |kind: &RuleKind| match kind {
-            RuleKind::Other { rule_type: IMPORT_RULE | 10, .. } => true,
-            RuleKind::Other { rule_type: 0, text } => {
-                let t = text.borrow();
-                t.starts_with("@layer") && t.trim_end().ends_with(';')
-            }
-            _ => false,
-        };
         let new_is_import = matches!(parsed[0], ParsedRule::Other { rule_type: IMPORT_RULE | 10, .. });
-        let new_is_statement = matches!(&parsed[0], ParsedRule::Other { rule_type: 0, text } if text.starts_with("@layer") && text.trim_end().ends_with(';'));
-        let rules = list.rules.borrow();
-        let before_ok = rules[..index].iter().all(|r| prologue(&r.kind));
-        let import_after = rules[index..].iter().any(|r| matches!(r.kind, RuleKind::Other { rule_type: IMPORT_RULE | 10, .. }));
-        if (new_is_import && !before_ok) || (!new_is_import && !new_is_statement && import_after) {
-            return Err(JsError::dom("HierarchyRequestError", format!("'{rule}' may not be inserted at index {index}.")));
+        let has_imports = list.import_count.get() > 0;
+        let has_namespaces = list.namespace_count.get() > 0;
+        // Fast path: non-import/non-namespace rule inserted into a sheet with no @import/@namespace
+        // rules passes all prologue ordering checks in O(1) without scanning `list.rules`.
+        if new_is_import || has_imports || has_namespaces {
+            let prologue = |kind: &RuleKind| match kind {
+                RuleKind::Other { rule_type: IMPORT_RULE | 10, .. } => true,
+                RuleKind::Other { rule_type: 0, text } => {
+                    let t = text.borrow();
+                    t.starts_with("@layer") && t.trim_end().ends_with(';')
+                }
+                _ => false,
+            };
+            let new_is_statement = matches!(&parsed[0], ParsedRule::Other { rule_type: 0, text } if text.starts_with("@layer") && text.trim_end().ends_with(';'));
+            let rules = list.rules.borrow();
+            let before_ok = !new_is_import || rules[..index].iter().all(|r| prologue(&r.kind));
+            let import_after = (has_imports || has_namespaces)
+                && rules[index..].iter().any(|r| matches!(r.kind, RuleKind::Other { rule_type: IMPORT_RULE | 10, .. }));
+            if (new_is_import && !before_ok) || (!new_is_import && !new_is_statement && import_after) {
+                return Err(JsError::dom("HierarchyRequestError", format!("'{rule}' may not be inserted at index {index}.")));
+            }
+            let namespace = matches!(parsed[0], ParsedRule::Other { rule_type: 10, .. });
+            let import = matches!(parsed[0], ParsedRule::Other { rule_type: IMPORT_RULE, .. });
+            if (namespace && has_imports && rules[index..].iter().any(|rule| matches!(rule.kind, RuleKind::Other { rule_type: IMPORT_RULE, .. })))
+                || (import && has_namespaces && rules[..index].iter().any(|rule| matches!(rule.kind, RuleKind::Other { rule_type: 10, .. }))) {
+                return Err(JsError::dom("HierarchyRequestError", "Imports must come before namespaces."));
+            }
+            if namespace { check_namespace_edit(&rules)?; }
         }
-        let namespace = matches!(parsed[0], ParsedRule::Other { rule_type: 10, .. });
-        let import = matches!(parsed[0], ParsedRule::Other { rule_type: IMPORT_RULE, .. });
-        if (namespace && rules[index..].iter().any(|rule| matches!(rule.kind, RuleKind::Other { rule_type: IMPORT_RULE, .. })))
-            || (import && rules[..index].iter().any(|rule| matches!(rule.kind, RuleKind::Other { rule_type: 10, .. }))) {
-            return Err(JsError::dom("HierarchyRequestError", "Imports must come before namespaces."));
-        }
-        if namespace { check_namespace_edit(&rules)?; }
     }
     // Constructed sheets take no `@import` (CSSOM's insert a CSS rule).
     if constructed && matches!(parsed[0], ParsedRule::Other { rule_type: IMPORT_RULE, .. }) {
         return Err(invalid());
     }
     let node = RuleNode::new(parsed.pop().ok_or_else(invalid)?, parent);
-    let mut rules = list.rules.borrow().clone();
-    rules.insert(index, node);
-    list.replace(rules);
+    list.insert(index, node);
     Ok(())
 }
 
@@ -1990,13 +2463,17 @@ fn check_namespace_edit(rules: &[Rc<RuleNode>]) -> JsResult<()> {
 }
 
 fn delete_from(list: &RuleList, index: usize) -> JsResult<()> {
-    let mut rules = list.rules.borrow().clone();
-    if index >= rules.len() {
-        return Err(JsError::dom("IndexSizeError", "The index provided is outside the rule list."));
+    {
+        let rules = list.rules.borrow();
+        if index >= rules.len() {
+            return Err(JsError::dom("IndexSizeError", "The index provided is outside the rule list."));
+        }
+        if matches!(rules[index].kind, RuleKind::Other { rule_type: 10, .. }) {
+            check_namespace_edit(&rules)?;
+        }
     }
-    if matches!(rules[index].kind, RuleKind::Other { rule_type: 10, .. }) { check_namespace_edit(&rules)?; }
-    *rules.remove(index).parent.borrow_mut() = Weak::new();
-    list.replace(rules);
+    let removed = list.remove(index);
+    *removed.parent.borrow_mut() = Weak::new();
     Ok(())
 }
 
@@ -2018,17 +2495,33 @@ pub struct RuleListData {
 impl RuleListData {
     /// pyro: through the sheet's one accessor (`SheetOwner::rules`), a grouping rule's too: a
     /// retained list of a sheet object that is detached, or not origin-clean, gives nothing.
-    fn rules(&self) -> JsResult<Vec<Rc<RuleNode>>> {
+    fn len(&self) -> JsResult<usize> {
         let model = self.owner.rules()?;
         Ok(match &self.group {
             Some(node) => match &node.kind {
                 _ if is_attached(&model, node) && node.kind.child_list().is_some() => {
-                    node.kind.child_list().unwrap().rules.borrow().clone()
+                    node.kind.child_list().unwrap().rules.borrow().len()
                 }
-                _ if is_page(node) && is_attached(&model, node) => page_margins(&model, node),
-                _ => Vec::new(),
+                _ if is_page(node) && is_attached(&model, node) => page_margins(&model, node).len(),
+                _ => 0,
             },
-            None => model.list.rules.borrow().clone(),
+            None => model.list.rules.borrow().len(),
+        })
+    }
+
+    fn get(&self, index: usize) -> JsResult<Option<Rc<RuleNode>>> {
+        let model = self.owner.rules()?;
+        Ok(match &self.group {
+            Some(node) => match &node.kind {
+                _ if is_attached(&model, node) && node.kind.child_list().is_some() => {
+                    node.kind.child_list().unwrap().rules.borrow().get(index).cloned()
+                }
+                _ if is_page(node) && is_attached(&model, node) => {
+                    page_margins(&model, node).into_iter().nth(index)
+                }
+                _ => None,
+            },
+            None => model.list.rules.borrow().get(index).cloned(),
         })
     }
 }
@@ -2040,16 +2533,17 @@ impl JsClass for CssRuleList {
     type Data = RuleListData;
     type Parent = NoParent;
     fn define(def: &mut ClassDef<Self>) {
-        def.getter("length", |s, l| Ok(s.number(l.rules()?.len() as f64)));
-        def.pure_method("item", 1, |s, l, a| match l.rules()?.get({
+        def.getter("length", |s, l| Ok(s.number(l.len()? as f64)));
+        def.pure_method("item", 1, |s, l, a| {
             a.require(1, "CSSRuleList.item")?;
-            to_u32(a.get(0))? as usize
-        }) {
-            Some(rule) => Ok(rule_wrapper(s, rule, &l.owner)?.value()),
-            None => Ok(s.null()),
+            let idx = to_u32(a.get(0))? as usize;
+            match l.get(idx)? {
+                Some(rule) => Ok(rule_wrapper(s, &rule, &l.owner)?.value()),
+                None => Ok(s.null()),
+            }
         });
-        def.indexed(|s, l, i| match l.rules()?.get(i as usize) {
-            Some(rule) => rule_wrapper(s, rule, &l.owner).map(|o| Some(o.value())),
+        def.indexed(|s, l, i| match l.get(i as usize)? {
+            Some(rule) => rule_wrapper(s, &rule, &l.owner).map(|o| Some(o.value())),
             None => Ok(None),
         });
         def.indexed_iterator();
@@ -2906,9 +3400,7 @@ rule_class!(CssKeyframesRule, "CSSKeyframesRule", CssRule, |def| {
     def.method("appendRule", 1, |s, r, args| {
         if let Some(parsed) = pyro_dom::cssom::parse_one_keyframe(&arg_string(&args, 0, "CSSKeyframesRule.appendRule")?) {
             let list = group(r)?.1;
-            let mut children = list.rules.borrow().clone();
-            children.push(RuleNode::new(parsed, Rc::downgrade(r.node()?)));
-            list.replace(children);
+            list.push(RuleNode::new(parsed, Rc::downgrade(r.node()?)));
             r.owner.commit(&*r.owner.rules()?);
         }
         Ok(s.undefined())

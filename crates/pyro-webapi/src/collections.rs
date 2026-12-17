@@ -1423,21 +1423,85 @@ impl JsClass for DomTokenList {
         def.method("toggle", 1, |s, t, a| {
             a.require(1, "DOMTokenList.toggle")?;
             let v = a.get(0);
-            let tok = str_of(&v)?;
-            check_token(&tok)?;
             let force = a.opt(1).filter(|v| !v.is_undefined()).map(|v| v.to_bool());
-            let present = t.contains(&tok);
-            let result = match (present, force) {
-                (true, None | Some(false)) => {
-                    update_tokens!(t, |toks| toks.retain(|x| *x != tok))?;
-                    false
+            let result = with_str(v, |tok| {
+                check_token(tok)?;
+                // Single-borrow fast path for `element.classList.toggle(tok)`.
+                if t.attr == "class" {
+                    let mut dom = t.el.page.dom.borrow_mut();
+                    let (present, action) = match dom.element(t.el.id) {
+                        Ok(e) => {
+                            let classes = e.classes();
+                            let present = classes.iter().any(|c| &**c == tok);
+                            match (present, force) {
+                                (true, None | Some(false)) => {
+                                    // Fast-path removing the sole class token with zero allocations.
+                                    if classes.len() == 1 {
+                                        (false, Some(String::new()))
+                                    } else {
+                                        let mut out = String::new();
+                                        let mut seen: Vec<&str> = Vec::with_capacity(classes.len());
+                                        for c in classes {
+                                            let cs: &str = c;
+                                            if cs != tok && !seen.contains(&cs) {
+                                                if !out.is_empty() {
+                                                    out.push(' ');
+                                                }
+                                                out.push_str(cs);
+                                                seen.push(cs);
+                                            }
+                                        }
+                                        (false, Some(out))
+                                    }
+                                }
+                                (false, None | Some(true)) => {
+                                    if classes.is_empty() {
+                                        (true, None) // write `tok` directly below
+                                    } else {
+                                        let mut out = String::new();
+                                        let mut seen: Vec<&str> = Vec::with_capacity(classes.len() + 1);
+                                        for c in classes {
+                                            let cs: &str = c;
+                                            if !seen.contains(&cs) {
+                                                if !out.is_empty() {
+                                                    out.push(' ');
+                                                }
+                                                out.push_str(cs);
+                                                seen.push(cs);
+                                            }
+                                        }
+                                        if !out.is_empty() {
+                                            out.push(' ');
+                                        }
+                                        out.push_str(tok);
+                                        (true, Some(out))
+                                    }
+                                }
+                                (p, _) => return Ok(p),
+                            }
+                        }
+                        Err(_) => return Ok(false),
+                    };
+                    match action {
+                        Some(ref val) => dom.set_attribute_ns(t.el.id, None, "class", val).js()?,
+                        None => dom.set_attribute_ns(t.el.id, None, "class", tok).js()?,
+                    }
+                    return Ok(present);
                 }
-                (false, None | Some(true)) => {
-                    update_tokens!(t, |toks| toks.push(&tok))?;
-                    true
-                }
-                (p, _) => p,
-            };
+                let present = t.contains(tok);
+                let res = match (present, force) {
+                    (true, None | Some(false)) => {
+                        update_tokens!(t, |toks| toks.retain(|x| *x != tok))?;
+                        false
+                    }
+                    (false, None | Some(true)) => {
+                        update_tokens!(t, |toks| toks.push(tok))?;
+                        true
+                    }
+                    (p, _) => p,
+                };
+                Ok(res)
+            })?;
             Ok(s.boolean(result))
         });
         def.method("replace", 2, |s, t, a| {

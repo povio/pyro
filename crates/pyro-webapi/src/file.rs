@@ -22,9 +22,14 @@ pub struct BlobData {
     pub file: Option<(String, f64)>,
 }
 
-/// Keeps install.js's `blobParts` helper for the Blob and File constructors.
+/// Keeps install.js's `blobParts` helper for the Blob and File constructors,
+/// and hooks `Blob` population so `Blob.prototype` is not materialized eagerly.
 pub(crate) fn install(s: &Scope<'_>, helper: Value<'_>) -> JsResult<()> {
-    crate::target::page_of(s)?.blob_parts.borrow_mut().insert(s.realm_id(), pyro_js::Persistent::new(s, helper));
+    let pair = helper.as_object().ok_or_else(|| JsError::Type("install.js blobParts".into()))?;
+    let convert = pair.get_index(0)?;
+    let hook = pair.get_index(1)?.as_object().ok_or_else(|| JsError::Type("install.js blobPopulated".into()))?;
+    s.after_populate::<Blob>(hook)?;
+    crate::target::page_of(s)?.blob_parts.borrow_mut().insert(s.realm_id(), pyro_js::Persistent::new(s, convert));
     Ok(())
 }
 

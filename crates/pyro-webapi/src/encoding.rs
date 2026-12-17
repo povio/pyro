@@ -143,11 +143,32 @@ pub fn buffer_source_bytes(s: &Scope<'_>, v: Value<'_>) -> JsResult<Option<Vec<u
 
 /// Buffer conversions use the realm's original typed-array and DataView intrinsics.
 pub(crate) fn install(s: &Scope<'_>, helpers: Value<'_>) -> JsResult<()> {
+    s.keep_value("encoding_helpers", helpers);
+    if let Some(obj) = helpers.as_object() {
+        if let Ok(v) = obj.get_atom("decodeFastCheck") {
+            s.keep_value("enc_decodeFastCheck", v);
+        }
+        if let Ok(v) = obj.get_atom("encodeIntoCapacity") {
+            s.keep_value("enc_encodeIntoCapacity", v);
+        }
+    }
     crate::target::page_of(s)?.encoding_helpers.borrow_mut().insert(s.realm_id(), pyro_js::Persistent::new(s, helpers));
     Ok(())
 }
 
 pub(crate) fn encoding_helper<'s>(s: &Scope<'s>, name: &'static str) -> JsResult<pyro_js::Object<'s>> {
+    if name == "decodeFastCheck" {
+        if let Some(f) = s.kept_value("enc_decodeFastCheck").and_then(|v| v.as_object()) {
+            return Ok(f);
+        }
+    } else if name == "encodeIntoCapacity" {
+        if let Some(f) = s.kept_value("enc_encodeIntoCapacity").and_then(|v| v.as_object()) {
+            return Ok(f);
+        }
+    }
+    if let Some(helpers) = s.kept_value("encoding_helpers").and_then(|v| v.as_object()) {
+        return Ok(helpers.get_atom(name)?.as_object().expect("encoding function"));
+    }
     let page = crate::target::page_of(s)?;
     let map = page.encoding_helpers.borrow();
     let helpers = map.get(&s.realm_id())
@@ -223,61 +244,70 @@ impl JsClass for TextEncoder {
         def.method("encodeInto", 2, |s, _d, a| {
             a.require(2, "TextEncoder.encodeInto")?;
             let arg0 = a.get(0);
-            let text = str_of(&arg0)?;
             let value = a.get(1);
-            let cap = encoding_helper(s, "encodeIntoCapacity")?.call(None, &[value])?.to_number()? as usize;
-            let dest = value.as_object().expect("validated Uint8Array");
-            // Largest prefix of whole code points that fits.
-            let (end, read16) = if text.is_ascii() {
-                let n = text.len().min(cap);
-                (n, n)
-            } else {
-                let mut end = 0;
-                let mut read16 = 0;
-                for (i, c) in text.char_indices() {
-                    if i + c.len_utf8() > cap {
-                        break;
+            let write_text = |text: &str, cap: usize| -> JsResult<Value<'_>> {
+                let dest = value.as_object().expect("validated Uint8Array");
+                // Largest prefix of whole code points that fits.
+                let (end, read16) = if text.is_ascii() {
+                    let n = text.len().min(cap);
+                    (n, n)
+                } else {
+                    let mut end = 0;
+                    let mut read16 = 0;
+                    for (i, c) in text.char_indices() {
+                        if i + c.len_utf8() > cap {
+                            break;
+                        }
+                        end = i + c.len_utf8();
+                        read16 += c.len_utf16();
                     }
-                    end = i + c.len_utf8();
-                    read16 += c.len_utf16();
-                }
-                (end, read16)
-            };
-            if end > 0 {
-                let ctx = s.ctx();
-                let mut exc = std::ptr::null();
-                // SAFETY: `dest` was validated as a fixed-length Uint8Array above; we copy
-                // immediately before any further JS execution or allocation.
-                let written_direct = unsafe {
-                    let ty = sys::JSValueGetTypedArrayType(ctx, dest.as_raw() as sys::JSValueRef, &mut exc);
-                    check_exc(s, exc)?;
-                    if ty == sys::kJSTypedArrayTypeUint8Array {
-                        let len = sys::JSObjectGetTypedArrayByteLength(ctx, dest.as_raw(), &mut exc);
+                    (end, read16)
+                };
+                if end > 0 {
+                    let ctx = s.ctx();
+                    let mut exc = std::ptr::null();
+                    // SAFETY: `dest` was validated as a fixed-length Uint8Array above; we copy
+                    // immediately before any further JS execution or allocation.
+                    let written_direct = unsafe {
+                        let ty = sys::JSValueGetTypedArrayType(ctx, dest.as_raw() as sys::JSValueRef, &mut exc);
                         check_exc(s, exc)?;
-                        let offset = sys::JSObjectGetTypedArrayByteOffset(ctx, dest.as_raw(), &mut exc);
-                        check_exc(s, exc)?;
-                        let ptr = sys::JSObjectGetTypedArrayBytesPtr(ctx, dest.as_raw(), &mut exc) as *mut u8;
-                        check_exc(s, exc)?;
-                        if !ptr.is_null() && end <= len {
-                            std::ptr::copy_nonoverlapping(text.as_bytes().as_ptr(), ptr.add(offset), end);
-                            true
+                        if ty == sys::kJSTypedArrayTypeUint8Array {
+                            let len = sys::JSObjectGetTypedArrayByteLength(ctx, dest.as_raw(), &mut exc);
+                            check_exc(s, exc)?;
+                            let offset = sys::JSObjectGetTypedArrayByteOffset(ctx, dest.as_raw(), &mut exc);
+                            check_exc(s, exc)?;
+                            let ptr = sys::JSObjectGetTypedArrayBytesPtr(ctx, dest.as_raw(), &mut exc) as *mut u8;
+                            check_exc(s, exc)?;
+                            if !ptr.is_null() && end <= len {
+                                std::ptr::copy_nonoverlapping(text.as_bytes().as_ptr(), ptr.add(offset), end);
+                                true
+                            } else {
+                                false
+                            }
                         } else {
                             false
                         }
-                    } else {
-                        false
-                    }
-                };
-                if !written_direct {
-                    for (i, b) in text.as_bytes()[..end].iter().enumerate() {
-                        dest.set_index(i as u32, s.number(*b as f64))?;
+                    };
+                    if !written_direct {
+                        for (i, b) in text.as_bytes()[..end].iter().enumerate() {
+                            dest.set_index(i as u32, s.number(*b as f64))?;
+                        }
                     }
                 }
+                let r = s.object();
+                r.set_atom("read", s.number(read16 as f64))?;
+                r.set_atom("written", s.number(end as f64))?;
+                Ok(r.value())
+            };
+            // Fast path: arg0 is already a JS string (no toString() side effect possible),
+            // so validate destination first then borrow the string zero-copy via `with_str`.
+            if arg0.is_string() {
+                let cap = encoding_helper(s, "encodeIntoCapacity")?.call(None, &[value])?.to_number()? as usize;
+                return with_str(arg0, |text| write_text(text, cap));
             }
-            let r = s.object();
-            r.set_atom("read", s.number(read16 as f64))?;
-            r.set_atom("written", s.number(end as f64))?;
-            Ok(r.value())
+            let text = str_of(&arg0)?;
+            let cap = encoding_helper(s, "encodeIntoCapacity")?.call(None, &[value])?.to_number()? as usize;
+            write_text(&text, cap)
         });
     }
 }
@@ -352,6 +382,32 @@ impl JsClass for TextDecoder {
                 };
                 (last, None, private)
             };
+            // Zero-alloc fast path for non-streaming pure-ASCII UTF-8 buffers up to 256 bytes.
+            if last && d.encoding == encoding_rs::UTF_8 {
+                if let Some(src) = direct_input {
+                    let idle = {
+                        let st = d.state.borrow();
+                        st.decoder.is_none() && st.pending.is_empty()
+                    };
+                    if idle {
+                        let mut stack = [0u8; 256];
+                        let mut stack_len: Option<usize> = None;
+                        let matched = with_buffer_source_bytes(s, src, |bytes| {
+                            if bytes.len() <= stack.len() && bytes.is_ascii() {
+                                stack[..bytes.len()].copy_from_slice(bytes);
+                                stack_len = Some(bytes.len());
+                            }
+                        })?;
+                        if matched.is_none() {
+                            return Err(JsError::Type("Expected a BufferSource".into()));
+                        }
+                        if let Some(len) = stack_len {
+                            // SAFETY: `bytes.is_ascii()` guarantees valid UTF-8.
+                            return Ok(s.string(unsafe { std::str::from_utf8_unchecked(&stack[..len]) }));
+                        }
+                    }
+                }
+            }
             let decode_slice = |bytes: &[u8]| -> JsResult<String> {
                 let mut state = d.state.borrow_mut();
                 let mut combined;
@@ -409,6 +465,92 @@ impl JsClass for TextDecoder {
     }
 }
 
+const ATOB_ENGINE: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    base64::engine::GeneralPurposeConfig::new()
+        .with_decode_allow_trailing_bits(true)
+        .with_decode_padding_mode(base64::engine::DecodePaddingMode::RequireNone),
+);
+
+std::thread_local! {
+    static B64_STR_SCRATCH: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    static B64_BYTES_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Zero-alloc JS `btoa(arg)` using `with_str` + thread-local scratch buffer.
+pub(crate) fn btoa_js<'s>(s: &Scope<'s>, arg: Value<'s>) -> JsResult<Value<'s>> {
+    with_str(arg, |input| {
+        B64_STR_SCRATCH.with(|cell| {
+            let mut out = cell.borrow_mut();
+            out.clear();
+            if input.is_ascii() {
+                base64::engine::general_purpose::STANDARD.encode_string(input.as_bytes(), &mut out);
+                return Ok(s.string(&out));
+            }
+            B64_BYTES_SCRATCH.with(|bcell| {
+                let mut bytes = bcell.borrow_mut();
+                bytes.clear();
+                bytes.reserve(input.len());
+                for c in input.chars() {
+                    let cp = c as u32;
+                    if cp > 0xFF {
+                        return Err(JsError::dom(
+                            "InvalidCharacterError",
+                            "The string to be encoded contains characters outside of the Latin1 range.",
+                        ));
+                    }
+                    bytes.push(cp as u8);
+                }
+                base64::engine::general_purpose::STANDARD.encode_string(&*bytes, &mut out);
+                Ok(s.string(&out))
+            })
+        })
+    })
+}
+
+/// Zero-alloc JS `atob(arg)` using `with_str` + thread-local scratch buffers.
+pub(crate) fn atob_js<'s>(s: &Scope<'s>, arg: Value<'s>) -> JsResult<Value<'s>> {
+    with_str(arg, |input| {
+        B64_BYTES_SCRATCH.with(|bcell| {
+            let mut decoded = bcell.borrow_mut();
+            decoded.clear();
+            let owned_cleaned;
+            let mut cleaned: &[u8] = if input.as_bytes().iter().any(u8::is_ascii_whitespace) {
+                owned_cleaned = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect::<Vec<u8>>();
+                &owned_cleaned
+            } else {
+                input.as_bytes()
+            };
+            if cleaned.len().is_multiple_of(4) {
+                if cleaned.ends_with(b"==") {
+                    cleaned = &cleaned[..cleaned.len() - 2];
+                } else if cleaned.ends_with(b"=") {
+                    cleaned = &cleaned[..cleaned.len() - 1];
+                }
+            }
+            if cleaned.len() % 4 == 1 {
+                return Err(JsError::dom("InvalidCharacterError", "The string to be decoded is not correctly encoded."));
+            }
+            ATOB_ENGINE
+                .decode_vec(cleaned, &mut decoded)
+                .map_err(|_| JsError::dom("InvalidCharacterError", "The string to be decoded is not correctly encoded."))?;
+            if decoded.is_ascii() {
+                // SAFETY: ASCII bytes are valid UTF-8.
+                return Ok(s.string(unsafe { std::str::from_utf8_unchecked(&decoded) }));
+            }
+            B64_STR_SCRATCH.with(|scell| {
+                let mut out = scell.borrow_mut();
+                out.clear();
+                out.reserve(decoded.len());
+                for &b in decoded.iter() {
+                    out.push(b as char);
+                }
+                Ok(s.string(&out))
+            })
+        })
+    })
+}
+
 /// `btoa(data)`: Latin-1 string -> base64.
 pub fn btoa(input: &str) -> JsResult<String> {
     if input.is_ascii() {
@@ -445,17 +587,11 @@ pub fn atob(input: &str) -> JsResult<String> {
             cleaned = &cleaned[..cleaned.len() - 1];
         }
     }
-    if cleaned.len() % 4 == 1 || cleaned.iter().any(|b| !(b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')) {
+    if cleaned.len() % 4 == 1 {
         return Err(JsError::dom("InvalidCharacterError", "The string to be decoded is not correctly encoded."));
     }
     // Leftover bits of the last character are discarded, not an error.
-    let engine = base64::engine::GeneralPurpose::new(
-        &base64::alphabet::STANDARD,
-        base64::engine::GeneralPurposeConfig::new()
-            .with_decode_allow_trailing_bits(true)
-            .with_decode_padding_mode(base64::engine::DecodePaddingMode::RequireNone),
-    );
-    let bytes = engine
+    let bytes = ATOB_ENGINE
         .decode(cleaned)
         .map_err(|_| JsError::dom("InvalidCharacterError", "The string to be decoded is not correctly encoded."))?;
     if bytes.is_ascii() {
