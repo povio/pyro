@@ -1,0 +1,297 @@
+Pyro patch 0059: API lock sessions, explicit microtask drain, value layout, and bulk SPIs.
+
+diff --git a/Source/JavaScriptCore/API/JSForkPrivate.h b/Source/JavaScriptCore/API/JSForkPrivate.h
+--- a/Source/JavaScriptCore/API/JSForkPrivate.h
++++ b/Source/JavaScriptCore/API/JSForkPrivate.h
+@@ -385,7 +385,40 @@
+ typedef JSObjectRef (*JSCrossOriginGlobalProxyDelegateCallback)(JSContextRef callerCtx, JSObjectRef proxy, JSContextRef targetGlobal, void* info);
+ JS_EXPORT void JSContextGroupSetCrossOriginGlobalProxyDelegateCallback(JSContextGroupRef group, JSCrossOriginGlobalProxyDelegateCallback callback, void* info);
+ JS_EXPORT void JSGlobalContextSetMayBeCrossOrigin(JSContextRef ctx, bool mayBeCrossOrigin);
++
++
++/* Pyro patch 0059: API lock sessions, explicit microtask drain, value layout, and bulk SPIs. */
++JS_EXPORT void JSLockSessionBegin(JSContextRef ctx);
++JS_EXPORT void JSLockSessionEnd(JSContextRef ctx);
++JS_EXPORT void JSLockSessionBeginGroup(JSContextGroupRef group);
++JS_EXPORT void JSLockSessionEndGroup(JSContextGroupRef group);
++JS_EXPORT void JSContextGroupDrainMicrotasks(JSContextGroupRef group);
+ 
++typedef struct JSValueLayout {
++    uint8_t cellTypeOffset;
++    uint8_t stringType;
++    uint8_t symbolType;
++    uint8_t heapBigIntType;
++    uint8_t firstObjectType;
++    uint8_t lastObjectType;
++} JSValueLayout;
++JS_EXPORT void JSGetValueLayout(JSValueLayout* out);
++
++/* Bulk copy of `count` indexed values starting at `start` into `outValues`.
++   Returns the number of values written, or (size_t)-1 if an exception was thrown. */
++JS_EXPORT size_t JSObjectCopyIndexedValues(JSContextRef ctx, JSObjectRef object, unsigned start, size_t count, JSValueRef* outValues, JSValueRef* exception);
++
++/* Bulk copy of own enumerable string-keyed entries into caller buffers.
++   If `outKeys` or `outValues` is NULL or `capacity` is smaller than the entry count,
++   returns the total entry count without writing past `capacity`.
++   Keys returned in `outKeys` are +1 retained JSStringRefs (caller must release each).
++   Returns (size_t)-1 if an exception was thrown. */
++JS_EXPORT size_t JSObjectCopyOwnEnumerableEntries(JSContextRef ctx, JSObjectRef object, JSStringRef* outKeys, JSValueRef* outValues, size_t capacity, JSValueRef* exception);
++
++/* Bulk GC protect/unprotect under a single API lock. */
++JS_EXPORT void JSValueProtectMany(JSContextRef ctx, const JSValueRef* values, size_t count);
++JS_EXPORT void JSValueUnprotectMany(JSContextRef ctx, const JSValueRef* values, size_t count);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/Source/JavaScriptCore/API/JSFork.cpp b/Source/JavaScriptCore/API/JSFork.cpp
+--- a/Source/JavaScriptCore/API/JSFork.cpp
++++ b/Source/JavaScriptCore/API/JSFork.cpp
+@@ -35,6 +35,8 @@
+ #include "JSGlobalObject.h"
+ #include "JSGlobalProxy.h"
+ #include "JSLock.h"
++#include "JSLockIfNeeded.h"
++#include "Protect.h"
+ #include "OpaqueJSString.h"
+ #include "ProxyObject.h"
+ #include "VM.h"
+@@ -1079,4 +1081,238 @@
+     JSLockHolder locker(vm);
+     if (auto* proxy = dynamicDowncast<JSGlobalProxy>(globalObject->globalThis()))
+         proxy->setRefusesPreventExtensions();
++}
++
++// Pyro patch 0059: API lock sessions, explicit microtask drain, value layout, and bulk SPIs.
++
++void JSLockSessionBegin(JSContextRef ctx)
++{
++    if (!ctx)
++        return;
++    JSGlobalObject* globalObject = toJS(ctx);
++    globalObject->vm().apiLock().lock();
++}
++
++void JSLockSessionEnd(JSContextRef ctx)
++{
++    if (!ctx)
++        return;
++    JSGlobalObject* globalObject = toJS(ctx);
++    globalObject->vm().apiLock().unlock();
++}
++
++void JSLockSessionBeginGroup(JSContextGroupRef group)
++{
++    if (!group)
++        return;
++    toJS(group)->apiLock().lock();
++}
++
++void JSLockSessionEndGroup(JSContextGroupRef group)
++{
++    if (!group)
++        return;
++    toJS(group)->apiLock().unlock();
++}
++
++void JSContextGroupDrainMicrotasks(JSContextGroupRef group)
++{
++    if (!group)
++        return;
++    VM* vm = toJS(group);
++    JSLockIfNeeded locker(*vm);
++    vm->drainMicrotasks();
++}
++
++void JSGetValueLayout(JSValueLayout* out)
++{
++    if (!out)
++        return;
++    out->cellTypeOffset = static_cast<uint8_t>(JSCell::typeInfoTypeOffset());
++    out->stringType = static_cast<uint8_t>(StringType);
++    out->symbolType = static_cast<uint8_t>(SymbolType);
++    out->heapBigIntType = static_cast<uint8_t>(HeapBigIntType);
++    out->firstObjectType = static_cast<uint8_t>(FirstObjectType);
++    out->lastObjectType = static_cast<uint8_t>(LastObjectType);
++}
++
++size_t JSObjectCopyIndexedValues(JSContextRef ctx, JSObjectRef object, unsigned start, size_t count, JSValueRef* outValues, JSValueRef* exception)
++{
++    if (!ctx || !object || (!outValues && count > 0))
++        return 0;
++    if (count == 0)
++        return 0;
++
++    JSGlobalObject* globalObject = toJS(ctx);
++    VM& vm = globalObject->vm();
++    JSLockIfNeeded locker(vm);
++    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
++
++    JSObject* jsObject = toJS(object);
++    IndexingType indexingType = jsObject->indexingType();
++    const Butterfly* butterfly = jsObject->butterfly();
++
++    // Fast path for contiguous/int32/double dense butterflies without holes or getters.
++    if (butterfly && !jsObject->mayInterceptIndexedAccesses()) {
++        unsigned vectorLength = butterfly->vectorLength();
++        if (start <= vectorLength && count <= static_cast<size_t>(vectorLength - start)) {
++            if (indexingType == ArrayWithInt32 || indexingType == ArrayWithContiguous) {
++                const auto& contiguous = butterfly->contiguous();
++                bool allPresent = true;
++                for (size_t i = 0; i < count; ++i) {
++                    JSValue v = contiguous.at(jsObject, start + static_cast<unsigned>(i)).get();
++                    if (!v) [[unlikely]] {
++                        allPresent = false;
++                        break;
++                    }
++                    outValues[i] = toRef(globalObject, v);
++                }
++                if (allPresent) [[likely]]
++                    return count;
++            } else if (indexingType == ArrayWithDouble) {
++                const auto& doubles = butterfly->contiguousDouble();
++                bool allPresent = true;
++                for (size_t i = 0; i < count; ++i) {
++                    double d = doubles.at(jsObject, start + static_cast<unsigned>(i));
++                    if (d != d) [[unlikely]] {
++                        allPresent = false;
++                        break;
++                    }
++                    outValues[i] = toRef(globalObject, JSValue(JSValue::EncodeAsDouble, d));
++                }
++                if (allPresent) [[likely]]
++                    return count;
++            }
++        }
++    }
++
++    // Generic fallback under the same single API lock & exception scope.
++    for (size_t i = 0; i < count; ++i) {
++        JSValue v = jsObject->get(globalObject, start + static_cast<unsigned>(i));
++        if (scope.exception()) [[unlikely]] {
++            if (exception)
++                *exception = toRef(globalObject, scope.exception()->value());
++            scope.clearException();
++            return static_cast<size_t>(-1);
++        }
++        outValues[i] = toRef(globalObject, v);
++    }
++    return count;
+ }
++
++size_t JSObjectCopyOwnEnumerableEntries(JSContextRef ctx, JSObjectRef object, JSStringRef* outKeys, JSValueRef* outValues, size_t capacity, JSValueRef* exception)
++{
++    if (!ctx || !object)
++        return 0;
++
++    JSGlobalObject* globalObject = toJS(ctx);
++    VM& vm = globalObject->vm();
++    JSLockIfNeeded locker(vm);
++    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
++
++    JSObject* jsObject = toJS(object);
++    if (!jsObject->staticPropertiesReified()) {
++        jsObject->reifyAllStaticProperties(globalObject);
++        if (scope.exception()) [[unlikely]] {
++            if (exception)
++                *exception = toRef(globalObject, scope.exception()->value());
++            scope.clearException();
++            return static_cast<size_t>(-1);
++        }
++    }
++
++    // Fast path: plain object with fast enumeration and no indexed getters.
++    if (!jsObject->canHaveExistingOwnIndexedGetterSetterProperties()
++        && !jsObject->hasNonReifiedStaticProperties()
++        && !jsObject->canHaveExistingOwnIndexedProperties()) {
++        Structure* structure = jsObject->structure();
++        if (structure->canPerformFastPropertyEnumerationCommon()) {
++            size_t total = 0;
++            structure->forEachProperty(vm, [&](const PropertyTableEntry& entry) -> bool {
++                if ((entry.attributes() & PropertyAttribute::DontEnum) || entry.key()->isSymbol())
++                    return true;
++                if (outKeys && outValues && total < capacity) {
++                    outKeys[total] = OpaqueJSString::tryCreate(String(entry.key())).leakRef();
++                    outValues[total] = toRef(globalObject, jsObject->getDirect(entry.offset()));
++                }
++                ++total;
++                return true;
++            });
++            return total;
++        }
++    }
++
++    // Generic fallback under one lock.
++    PropertyNameArrayBuilder properties(vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude);
++    jsObject->methodTable()->getOwnPropertyNames(jsObject, globalObject, properties, DontEnumPropertiesMode::Include);
++    if (scope.exception()) [[unlikely]] {
++        if (exception)
++            *exception = toRef(globalObject, scope.exception()->value());
++        scope.clearException();
++        return static_cast<size_t>(-1);
++    }
++
++    size_t total = 0;
++    unsigned numProperties = properties.size();
++    for (unsigned j = 0; j < numProperties; ++j) {
++        const auto& propertyName = properties[j];
++        PropertySlot slot(jsObject, PropertySlot::InternalMethodType::GetOwnProperty);
++        bool hasProperty = jsObject->methodTable()->getOwnPropertySlot(jsObject, globalObject, propertyName, slot);
++        if (scope.exception()) [[unlikely]] {
++            if (exception)
++                *exception = toRef(globalObject, scope.exception()->value());
++            scope.clearException();
++            if (outKeys) {
++                size_t written = total < capacity ? total : capacity;
++                for (size_t k = 0; k < written; ++k)
++                    JSStringRelease(outKeys[k]);
++            }
++            return static_cast<size_t>(-1);
++        }
++        if (!hasProperty || (slot.attributes() & PropertyAttribute::DontEnum))
++            continue;
++        if (outKeys && outValues && total < capacity) {
++            JSValue val = !slot.isTaintedByOpaqueObject()
++                ? slot.getValue(globalObject, propertyName)
++                : jsObject->get(globalObject, propertyName);
++            if (scope.exception()) [[unlikely]] {
++                if (exception)
++                    *exception = toRef(globalObject, scope.exception()->value());
++                scope.clearException();
++                for (size_t k = 0; k < total; ++k)
++                    JSStringRelease(outKeys[k]);
++                return static_cast<size_t>(-1);
++            }
++            outKeys[total] = OpaqueJSString::tryCreate(propertyName.string()).leakRef();
++            outValues[total] = toRef(globalObject, val);
++        }
++        ++total;
++    }
++    return total;
++}
++
++void JSValueProtectMany(JSContextRef ctx, const JSValueRef* values, size_t count)
++{
++    if (!ctx || !values || count == 0)
++        return;
++    JSGlobalObject* globalObject = toJS(ctx);
++    VM& vm = globalObject->vm();
++    JSLockIfNeeded locker(vm);
++    for (size_t i = 0; i < count; ++i) {
++        JSValue jsValue = toJSForGC(globalObject, values[i]);
++        gcProtect(jsValue);
++    }
++}
++
++void JSValueUnprotectMany(JSContextRef ctx, const JSValueRef* values, size_t count)
++{
++    if (!ctx || !values || count == 0)
++        return;
++    JSGlobalObject* globalObject = toJS(ctx);
++    VM& vm = globalObject->vm();
++    JSLockIfNeeded locker(vm);
++    for (size_t i = 0; i < count; ++i) {
++        JSValue jsValue = toJSForGC(globalObject, values[i]);
++        gcUnprotect(jsValue);
++    }
++}
