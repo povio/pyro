@@ -27,10 +27,96 @@ pub use web_scheduling::{WebPrioritySource, WebTaskPriority};
 use remote::Stamped;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::marker::PhantomData;
+use std::mem::{ManuallyDrop, MaybeUninit};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use timer_heap::TimerHeap;
+
+/// Inline small-buffer storage capacity for tasks (fits most closures without heap allocation).
+const INLINE_TASK_CAP: usize = 32;
+
+#[repr(C, align(8))]
+struct InlineBuf([MaybeUninit<u8>; INLINE_TASK_CAP]);
+
+struct TaskVTable {
+    call: unsafe fn(*mut u8, *mut ()),
+    drop_fn: Option<unsafe fn(*mut u8)>,
+}
+
+/// Type-erased `FnOnce(&mut S)` with 32-byte inline storage (falls back to `Box` for larger closures).
+/// Total size is 40 bytes (32B payload + 8B static vtable pointer).
+struct InlineTask<S> {
+    buf: InlineBuf,
+    vtable: &'static TaskVTable,
+    _marker: PhantomData<*mut S>,
+}
+
+impl<S> InlineTask<S> {
+    #[inline]
+    fn new<F: FnOnce(&mut S) + 'static>(f: F) -> Self {
+        let mut buf = InlineBuf([MaybeUninit::uninit(); INLINE_TASK_CAP]);
+        if std::mem::size_of::<F>() <= INLINE_TASK_CAP && std::mem::align_of::<F>() <= std::mem::align_of::<InlineBuf>()
+        {
+            unsafe fn call_inline<S, F: FnOnce(&mut S)>(ptr: *mut u8, state: *mut ()) {
+                let f = unsafe { std::ptr::read(ptr.cast::<F>()) };
+                f(unsafe { &mut *state.cast::<S>() });
+            }
+            unsafe fn drop_inline<F>(ptr: *mut u8) {
+                unsafe { std::ptr::drop_in_place(ptr.cast::<F>()) };
+            }
+            struct VTableHolder<S, F>(PhantomData<(S, F)>);
+            impl<S, F: FnOnce(&mut S) + 'static> VTableHolder<S, F> {
+                const VTABLE: TaskVTable = TaskVTable {
+                    call: call_inline::<S, F>,
+                    drop_fn: if std::mem::needs_drop::<F>() {
+                        Some(drop_inline::<F> as unsafe fn(*mut u8))
+                    } else {
+                        None
+                    },
+                };
+            }
+            // SAFETY: size and alignment of `F` fit inside `InlineBuf`.
+            unsafe { std::ptr::write(buf.0.as_mut_ptr().cast::<F>(), f) };
+            Self { buf, vtable: &VTableHolder::<S, F>::VTABLE, _marker: PhantomData }
+        } else {
+            unsafe fn call_boxed<S, F: FnOnce(&mut S)>(ptr: *mut u8, state: *mut ()) {
+                let raw = unsafe { std::ptr::read(ptr.cast::<*mut F>()) };
+                let f = unsafe { Box::from_raw(raw) };
+                f(unsafe { &mut *state.cast::<S>() });
+            }
+            unsafe fn drop_boxed<F>(ptr: *mut u8) {
+                let raw = unsafe { std::ptr::read(ptr.cast::<*mut F>()) };
+                drop(unsafe { Box::from_raw(raw) });
+            }
+            struct VTableHolder<S, F>(PhantomData<(S, F)>);
+            impl<S, F: FnOnce(&mut S) + 'static> VTableHolder<S, F> {
+                const VTABLE: TaskVTable = TaskVTable { call: call_boxed::<S, F>, drop_fn: Some(drop_boxed::<F>) };
+            }
+            let raw = Box::into_raw(Box::new(f));
+            // SAFETY: `*mut F` is 8 bytes aligned to 8, fits inside `InlineBuf`.
+            unsafe { std::ptr::write(buf.0.as_mut_ptr().cast::<*mut F>(), raw) };
+            Self { buf, vtable: &VTableHolder::<S, F>::VTABLE, _marker: PhantomData }
+        }
+    }
+
+    #[inline]
+    fn run(self, state: &mut S) {
+        let mut this = ManuallyDrop::new(self);
+        // SAFETY: `this.buf` holds the initialized closure (or box ptr); `ManuallyDrop` prevents double-drop.
+        unsafe { (this.vtable.call)(this.buf.0.as_mut_ptr().cast::<u8>(), (state as *mut S).cast::<()>()) };
+    }
+}
+
+impl<S> Drop for InlineTask<S> {
+    fn drop(&mut self) {
+        if let Some(drop_fn) = self.vtable.drop_fn {
+            // SAFETY: task was never executed; `drop_fn` matches the stored representation.
+            unsafe { drop_fn(self.buf.0.as_mut_ptr().cast::<u8>()) };
+        }
+    }
+}
 
 /// Timed waits of the loop (see the module docs).
 #[cfg(unix)]
@@ -130,6 +216,14 @@ pub trait LoopState {
     /// it started and ended at: long task timing.
     fn task_finished(&mut self, _start: Instant, _end: Instant) {}
 
+    /// Whether [`LoopState::task_finished`] needs a wall-clock `end` instant.
+    /// Defaults to `true` for compatibility; embedders whose `task_finished` is
+    /// a no-op (or currently disabled) can return `false` to skip the post-task
+    /// clock read.
+    fn wants_task_timing(&self) -> bool {
+        true
+    }
+
     /// Called exactly once after every native run-loop pass (macOS, opted-in
     /// loops only): callbacks of that loop may have finalized objects or run
     /// host JavaScript, so this is the same safe point as
@@ -143,7 +237,7 @@ pub trait LoopState {
 pub struct TimerId(pub u32);
 
 enum TimerTask<S> {
-    OneShot(Box<dyn FnOnce(&mut S)>),
+    OneShot(InlineTask<S>),
     Repeating(Rc<dyn Fn(&mut S)>),
 }
 
@@ -163,7 +257,7 @@ struct TimerSlot<S> {
 }
 
 enum FiredTimer<S> {
-    OneShot { task: Box<dyn FnOnce(&mut S)>, ambient: u64, is_frame: bool },
+    OneShot { task: InlineTask<S>, ambient: u64, is_frame: bool },
     Repeating { task: Rc<dyn Fn(&mut S)>, ambient: u64, interval: Duration },
 }
 
@@ -255,7 +349,7 @@ impl<S> TimerSlab<S> {
             self.free.push(idx as u32);
             self.live_len -= 1;
             let keeps_alive = timer.keeps_alive;
-            let TimerTask::OneShot(task) = timer.task else { unreachable!("one-shot timer holds Box") };
+            let TimerTask::OneShot(task) = timer.task else { unreachable!("one-shot timer holds InlineTask") };
             Some((FiredTimer::OneShot { task, ambient: timer.ambient, is_frame: timer.is_frame }, keeps_alive))
         }
     }
@@ -266,28 +360,118 @@ impl<S> TimerSlab<S> {
     }
 }
 
-type LocalTask<S> = (u64, Instant, TaskSource, Task<S>);
+type LocalTask<S> = (u64, Instant, TaskSource, InlineTask<S>);
+
+struct Queues<S> {
+    /// Local tasks with their ambient attribution and readiness time.
+    tasks: VecDeque<LocalTask<S>>,
+    web: web_scheduling::WebQueues<S>,
+    /// O(1) FIFO queue for zero-delay one-shot non-frame timers: `(stored_ns, seq, id)`.
+    zero_timers: VecDeque<(i64, u64, TimerId)>,
+    heap: TimerHeap,
+    timers: TimerSlab<S>,
+    /// Idle timers ([`Scheduler::set_idle_timer`]) in the order they were
+    /// set; cleared ones stay until they reach the front.
+    idle: VecDeque<TimerId>,
+    /// Frame timers ([`Scheduler::set_frame_timer`]) not run yet: shifted
+    /// deadline, timer and the time the loop leaves to other work after a frame.
+    frames: Vec<(i64, TimerId, Duration)>,
+}
+
+impl<S> Default for Queues<S> {
+    fn default() -> Self {
+        Self {
+            tasks: VecDeque::new(),
+            web: web_scheduling::WebQueues::default(),
+            zero_timers: VecDeque::new(),
+            heap: TimerHeap::default(),
+            timers: TimerSlab::default(),
+            idle: VecDeque::new(),
+            frames: Vec::new(),
+        }
+    }
+}
+
+impl<S> Queues<S> {
+    #[inline]
+    fn trim_zero_front(&mut self) {
+        while let Some(&(_, _, id)) = self.zero_timers.front() {
+            if self.timers.is_live(id) {
+                break;
+            }
+            self.zero_timers.pop_front();
+        }
+    }
+
+    #[inline]
+    fn clean_heap_top(&mut self) {
+        while let Some(&(_, _, id)) = self.heap.peek() {
+            if self.timers.is_live(id) {
+                break;
+            }
+            self.heap.pop();
+        }
+    }
+
+    /// Conservative lower bound on the earliest stored_ns across `zero_timers` and `heap`.
+    #[inline]
+    fn peek_raw_min_stored_ns(&self) -> i64 {
+        let z = self.zero_timers.front().map_or(i64::MAX, |e| e.0);
+        let h = self.heap.peek().map_or(i64::MAX, |e| e.0);
+        z.min(h)
+    }
+
+    /// Returns `(stored_ns, seq, id, from_zero)` of the earliest live timer.
+    #[inline]
+    fn peek_next_timer(&mut self) -> Option<(i64, u64, TimerId, bool)> {
+        if !self.zero_timers.is_empty() {
+            self.trim_zero_front();
+        }
+        if !self.heap.is_empty() {
+            self.clean_heap_top();
+        }
+        let z = self.zero_timers.front().copied();
+        let h = self.heap.peek().copied();
+        match (z, h) {
+            (Some((z_ns, z_seq, z_id)), Some((h_ns, h_seq, h_id))) => {
+                if (z_ns, z_seq) <= (h_ns, h_seq) {
+                    Some((z_ns, z_seq, z_id, true))
+                } else {
+                    Some((h_ns, h_seq, h_id, false))
+                }
+            }
+            (Some((z_ns, z_seq, z_id)), None) => Some((z_ns, z_seq, z_id, true)),
+            (None, Some((h_ns, h_seq, h_id))) => Some((h_ns, h_seq, h_id, false)),
+            (None, None) => None,
+        }
+    }
+
+    #[inline]
+    fn min_frame_stored_ns(&self) -> i64 {
+        self.frames.iter().map(|(ns, _, _)| *ns).min().unwrap_or(i64::MAX)
+    }
+
+    fn remove_frame(&mut self, id: TimerId) -> i64 {
+        if let Some(pos) = self.frames.iter().position(|(_, f, _)| *f == id) {
+            self.frames.swap_remove(pos);
+        }
+        self.min_frame_stored_ns()
+    }
+}
 
 struct Inner<S> {
-    /// Local tasks with their ambient attribution and readiness time.
-    tasks: RefCell<VecDeque<LocalTask<S>>>,
-    web: RefCell<web_scheduling::WebQueues<S>>,
+    queues: RefCell<Queues<S>>,
     web_len: Cell<usize>,
-    heap: RefCell<TimerHeap>,
-    /// Conservative lower bound on the earliest deadline in `heap` (`None`
-    /// when `heap` is empty): skips borrowing `heap`/`timers` in `run_one_at`
-    /// while no timer is due.
-    heap_top_at: Cell<Option<Instant>>,
-    timers: RefCell<TimerSlab<S>>,
+    /// Conservative lower bound on the earliest `stored_ns` across `zero_timers`
+    /// and `heap` (`i64::MAX` when both are empty): skips borrowing `queues`
+    /// for timer checks in `run_one_at` while no timer is due.
+    next_timer_stored_ns: Cell<i64>,
     seq: Cell<u64>,
     /// Tasks posted from this thread and timers set, ever ([`Scheduler::scheduled`]).
     scheduled: Cell<u64>,
     stop: Cell<bool>,
     /// Live timers with `keeps_alive` (kept in sync with `timers`).
     keepalive: Cell<usize>,
-    /// Idle timers ([`Scheduler::set_idle_timer`]) in the order they were
-    /// set; cleared ones stay until they reach the front.
-    idle: RefCell<VecDeque<TimerId>>,
     /// The cross-thread inbox, shared with the handles.
     remote: Arc<remote::Shared<S>>,
     /// Remote tasks started, ever (wrapping): pending ones are the ones
@@ -296,12 +480,13 @@ struct Inner<S> {
     /// Virtual time ([`Scheduler::set_virtual_now`]): the instant delayed
     /// timers count from instead of the real time.
     virtual_now: Cell<Option<Instant>>,
-    /// Frame timers ([`Scheduler::set_frame_timer`]) not run yet: deadline,
-    /// timer and the time the loop leaves to other work after a frame. Each
-    /// also has its heap entry; entries of timers that ran or were cleared
-    /// are dropped when the list is next looked at.
-    frames: RefCell<Vec<(Instant, TimerId, Duration)>>,
-    frames_len: Cell<usize>,
+    /// Loop creation instant used as epoch for compact signed `i64` ns deadlines.
+    origin: Instant,
+    /// O(1) virtual-time shift for `advance_timers` (+) / `delay_timers` (-).
+    /// Effective deadline of a stored deadline `s` is `s - clock_shift_ns`.
+    clock_shift_ns: Cell<i64>,
+    /// Minimum shifted deadline of any pending frame timer (`i64::MAX` if none).
+    next_frame_at_ns: Cell<i64>,
     /// When the last frame timer finished and how long it ran.
     frame_ran: Cell<Option<(Instant, Duration)>>,
     /// The latest instant this loop read from the clock: the start of the
@@ -313,6 +498,34 @@ struct Inner<S> {
 }
 
 impl<S> Inner<S> {
+    #[inline]
+    fn instant_to_raw_ns(&self, t: Instant) -> i64 {
+        if t >= self.origin {
+            i64::try_from(t.duration_since(self.origin).as_nanos()).unwrap_or(i64::MAX)
+        } else {
+            -(i64::try_from(self.origin.duration_since(t).as_nanos()).unwrap_or(i64::MAX))
+        }
+    }
+
+    #[inline]
+    fn raw_ns_to_instant(&self, ns: i64) -> Instant {
+        if ns >= 0 {
+            self.origin.checked_add(Duration::from_nanos(ns as u64)).unwrap_or(self.origin)
+        } else {
+            self.origin.checked_sub(Duration::from_nanos(ns.unsigned_abs())).unwrap_or(self.origin)
+        }
+    }
+
+    #[inline]
+    fn instant_to_stored_ns(&self, t: Instant) -> i64 {
+        self.instant_to_raw_ns(t).saturating_add(self.clock_shift_ns.get())
+    }
+
+    #[inline]
+    fn stored_ns_to_instant(&self, stored_ns: i64) -> Instant {
+        self.raw_ns_to_instant(stored_ns.saturating_sub(self.clock_shift_ns.get()))
+    }
+
     /// The readiness time of work posted now (a task, a ready web task).
     ///
     /// Inside a task of this loop, while no remote task is pending, that is
@@ -336,79 +549,33 @@ impl<S> Inner<S> {
         now
     }
 
-    /// The earliest frame timer that is due at `now` and may run ahead of
-    /// everything else that is ready: the time the last frame left to other
-    /// work has passed. None under virtual time, where timers run in
-    /// deadline order only.
-    fn due_frame(&self, now: Instant) -> Option<TimerId> {
-        let mut frames = self.frames.borrow_mut();
-        if frames.is_empty() {
-            return None;
-        }
-        {
-            let timers = self.timers.borrow();
-            frames.retain(|(_, id, _)| timers.is_live(*id));
-            self.frames_len.set(frames.len());
-        }
-        if self.virtual_now.get().is_some() {
-            return None;
-        }
-        let last = self.frame_ran.get();
-        let (i, _) = frames
-            .iter()
-            .enumerate()
-            .filter(|(_, (at, _, gap))| *at <= now && last.is_none_or(|(end, ran)| now >= end + ran.max(*gap)))
-            .min_by_key(|(_, (at, _, _))| *at)?;
-        let id = frames.swap_remove(i).1;
-        self.frames_len.set(frames.len());
-        Some(id)
-    }
-
-    fn insert_timer(&self, timer: Timer<S>) -> TimerId {
-        if timer.keeps_alive {
-            self.keepalive.set(self.keepalive.get() + 1);
-        }
-        self.timers.borrow_mut().insert(timer)
-    }
-
+    /// Removes a timer by `id` from the slab (O(1) lazy tombstone in heap,
+    /// compacted in bulk when tombstones dominate) and frame list.
+    /// Drops the removed timer outside the `queues` borrow so a closure's
+    /// destructor may safely post or clear timers.
+    #[inline]
     fn remove_timer(&self, id: TimerId) -> bool {
-        match self.timers.borrow_mut().remove(id) {
-            Some(t) => {
-                if t.keeps_alive {
-                    self.keepalive.set(self.keepalive.get() - 1);
-                }
-                true
+        let removed = {
+            let mut q = self.queues.borrow_mut();
+            let q = &mut *q;
+            let Some(t) = q.timers.remove(id) else {
+                return false;
+            };
+            if t.keeps_alive {
+                self.keepalive.set(self.keepalive.get() - 1);
             }
-            None => false,
-        }
-    }
-
-    /// Drops heap heads whose timer was cleared; returns the deadline of
-    /// the earliest live timer.
-    fn clean_heap_top(&self) -> Option<Instant> {
-        let timers = self.timers.borrow();
-        let mut heap = self.heap.borrow_mut();
-        while let Some(&(at, _, id)) = heap.peek() {
-            if timers.is_live(id) {
-                self.heap_top_at.set(Some(at));
-                return Some(at);
+            if t.is_frame {
+                let next_ns = q.remove_frame(id);
+                self.next_frame_at_ns.set(next_ns);
             }
-            heap.pop();
-        }
-        self.heap_top_at.set(None);
-        None
-    }
-
-    /// Rebuilds the heap when cleared timers dominate it (bounded memory for
-    /// pages that create and clear many long timers).
-    fn maybe_compact(&self) {
-        let live = self.timers.borrow().len();
-        if self.heap.borrow().len() > 2 * live + 64 {
-            let timers = self.timers.borrow();
-            let mut heap = self.heap.borrow_mut();
-            heap.retain(|&(_, _, id)| timers.is_live(id));
-            self.heap_top_at.set(heap.peek().map(|d| d.0));
-        }
+            if q.heap.len() > 2 * q.timers.len() + 64 {
+                q.heap.retain(|&(_, _, hid)| q.timers.is_live(hid));
+                self.next_timer_stored_ns.set(q.peek_raw_min_stored_ns());
+            }
+            t
+        };
+        drop(removed);
+        true
     }
 }
 
@@ -424,10 +591,11 @@ impl<S> Clone for Scheduler<S> {
 }
 
 impl<S: 'static> Scheduler<S> {
+    #[inline]
     pub fn post(&self, source: TaskSource, task: impl FnOnce(&mut S) + 'static) {
         self.inner.scheduled.set(self.inner.scheduled.get() + 1);
         let at = self.inner.stamp();
-        self.inner.tasks.borrow_mut().push_back((ambient(), at, source, Box::new(task)));
+        self.inner.queues.borrow_mut().tasks.push_back((ambient(), at, source, InlineTask::new(task)));
     }
 
     /// How many tasks this thread has posted and timers (idle ones included)
@@ -464,10 +632,37 @@ impl<S: 'static> Scheduler<S> {
     pub fn set_frame_timer(&self, delay: Duration, keeps_alive: bool, task: impl Fn(&mut S) + 'static) -> TimerId {
         // (A frame timer is no task of whoever asked for the frame: the callbacks it runs carry their own
         // attribution, see `ambient`.)
-        let (id, at) = self.set_timer_at(delay, false, keeps_alive, false, true, task);
-        let mut frames = self.inner.frames.borrow_mut();
-        frames.push((at, id, delay));
-        self.inner.frames_len.set(frames.len());
+        self.inner.scheduled.set(self.inner.scheduled.get() + 1);
+        let base = match self.inner.virtual_now.get() {
+            Some(now) if !delay.is_zero() => now,
+            _ => {
+                let now = clock::now();
+                self.inner.last_now.set(now);
+                now
+            }
+        };
+        let stored_ns = self.inner.instant_to_stored_ns(base + delay);
+        let seq = self.inner.seq.get();
+        self.inner.seq.set(seq + 1);
+        if keeps_alive {
+            self.inner.keepalive.set(self.inner.keepalive.get() + 1);
+        }
+        let mut q = self.inner.queues.borrow_mut();
+        let id = q.timers.insert(Timer {
+            task: TimerTask::OneShot(InlineTask::new(task)),
+            interval: None,
+            ambient: 0,
+            keeps_alive,
+            is_frame: true,
+        });
+        q.heap.push((stored_ns, seq, id));
+        if stored_ns < self.inner.next_timer_stored_ns.get() {
+            self.inner.next_timer_stored_ns.set(stored_ns);
+        }
+        q.frames.push((stored_ns, id, delay));
+        if stored_ns < self.inner.next_frame_at_ns.get() {
+            self.inner.next_frame_at_ns.set(stored_ns);
+        }
         id
     }
 
@@ -482,14 +677,6 @@ impl<S: 'static> Scheduler<S> {
     ) -> (TimerId, Instant) {
         self.inner.scheduled.set(self.inner.scheduled.get() + 1);
         let ambient = if attributed { ambient() } else { 0 };
-        let timer_task = if repeat { TimerTask::Repeating(Rc::new(task)) } else { TimerTask::OneShot(Box::new(task)) };
-        let id = self.inner.insert_timer(Timer {
-            task: timer_task,
-            interval: repeat.then_some(delay),
-            ambient,
-            keeps_alive,
-            is_frame,
-        });
         let base = match self.inner.virtual_now.get() {
             Some(now) if repeat || !delay.is_zero() => now,
             _ => {
@@ -499,7 +686,30 @@ impl<S: 'static> Scheduler<S> {
             }
         };
         let at = base + delay;
-        self.push_deadline(at, id);
+        let stored_ns = self.inner.instant_to_stored_ns(at);
+        let seq = self.inner.seq.get();
+        self.inner.seq.set(seq + 1);
+        if keeps_alive {
+            self.inner.keepalive.set(self.inner.keepalive.get() + 1);
+        }
+        let timer_task =
+            if repeat { TimerTask::Repeating(Rc::new(task)) } else { TimerTask::OneShot(InlineTask::new(task)) };
+        let mut q = self.inner.queues.borrow_mut();
+        let id = q.timers.insert(Timer {
+            task: timer_task,
+            interval: repeat.then_some(delay),
+            ambient,
+            keeps_alive,
+            is_frame,
+        });
+        if !repeat && delay.is_zero() && !is_frame {
+            q.zero_timers.push_back((stored_ns, seq, id));
+        } else {
+            q.heap.push((stored_ns, seq, id));
+        }
+        if stored_ns < self.inner.next_timer_stored_ns.get() {
+            self.inner.next_timer_stored_ns.set(stored_ns);
+        }
         (id, at)
     }
 
@@ -509,61 +719,61 @@ impl<S: 'static> Scheduler<S> {
     /// cancels one like any timer.
     pub fn set_idle_timer(&self, keeps_alive: bool, task: impl Fn(&mut S) + 'static) -> TimerId {
         self.inner.scheduled.set(self.inner.scheduled.get() + 1);
-        let id = self.inner.insert_timer(Timer {
-            task: TimerTask::OneShot(Box::new(task)),
+        if keeps_alive {
+            self.inner.keepalive.set(self.inner.keepalive.get() + 1);
+        }
+        let mut q = self.inner.queues.borrow_mut();
+        let id = q.timers.insert(Timer {
+            task: TimerTask::OneShot(InlineTask::new(task)),
             interval: None,
             ambient: 0,
             keeps_alive,
             is_frame: false,
         });
-        self.inner.idle.borrow_mut().push_back(id);
+        q.idle.push_back(id);
         id
     }
 
+    #[inline]
     pub fn clear_timer(&self, id: TimerId) -> bool {
         // The heap entry becomes stale: skipped at the top, compacted in bulk.
-        let removed = self.inner.remove_timer(id);
-        if removed {
-            self.inner.maybe_compact();
-        }
-        removed
-    }
-
-    fn push_deadline(&self, at: Instant, id: TimerId) {
-        let seq = self.inner.seq.get();
-        self.inner.seq.set(seq + 1);
-        self.inner.heap.borrow_mut().push((at, seq, id));
-        if self.inner.heap_top_at.get().is_none_or(|cur| at < cur) {
-            self.inner.heap_top_at.set(Some(at));
-        }
+        self.inner.remove_timer(id)
     }
 
     /// Deadline of the earliest live timer, due or not.
     pub fn next_timer_deadline(&self) -> Option<Instant> {
-        self.inner.clean_heap_top()
+        let stored_ns = {
+            let mut q = self.inner.queues.borrow_mut();
+            let next = q.peek_next_timer();
+            self.inner.next_timer_stored_ns.set(next.map_or(i64::MAX, |t| t.0));
+            next?.0
+        };
+        Some(self.inner.stored_ns_to_instant(stored_ns))
     }
 
     /// Makes every pending timer due `by` sooner, as if that much time had
     /// passed; their order is kept. For virtual time (pyro-browser's `clock`).
+    #[inline]
     pub fn advance_timers(&self, by: Duration) {
-        let mut heap = self.inner.heap.borrow_mut();
-        heap.advance(by);
-        self.inner.heap_top_at.set(heap.peek().map(|d| d.0));
-        drop(heap);
-        for frame in self.inner.frames.borrow_mut().iter_mut() {
-            frame.0 = frame.0.checked_sub(by).unwrap_or(frame.0);
-        }
+        let by_ns = i64::try_from(by.as_nanos()).unwrap_or(i64::MAX);
+        self.inner.clock_shift_ns.set(self.inner.clock_shift_ns.get().saturating_add(by_ns));
     }
 
     /// Makes every pending timer due `by` later; their order is kept.
     pub fn delay_timers(&self, by: Duration) {
-        let mut heap = self.inner.heap.borrow_mut();
-        heap.delay(by);
-        self.inner.heap_top_at.set(heap.peek().map(|d| d.0));
-        drop(heap);
-        for frame in self.inner.frames.borrow_mut().iter_mut() {
-            frame.0 += by;
+        // Move any zero-delay timers into the heap before decreasing `clock_shift_ns`,
+        // so `zero_timers` remains monotonically non-decreasing in shifted time.
+        {
+            let mut q = self.inner.queues.borrow_mut();
+            let q = &mut *q;
+            while let Some((stored_ns, seq, id)) = q.zero_timers.pop_front() {
+                if q.timers.is_live(id) {
+                    q.heap.push((stored_ns, seq, id));
+                }
+            }
         }
+        let by_ns = i64::try_from(by.as_nanos()).unwrap_or(i64::MAX);
+        self.inner.clock_shift_ns.set(self.inner.clock_shift_ns.get().saturating_sub(by_ns));
     }
 
     /// Virtual time: delayed timers set from now on count from `now`
@@ -585,7 +795,7 @@ impl<S: 'static> Scheduler<S> {
     }
 
     pub fn pending_tasks(&self) -> usize {
-        self.inner.tasks.borrow().len() + self.inner.web_len.get()
+        self.inner.queues.borrow().tasks.len() + self.inner.web_len.get()
     }
 
     /// Remote tasks posted (from any thread) that have not started yet, e.g.
@@ -743,6 +953,13 @@ impl<S: LoopState + 'static> Default for EventLoop<S> {
     }
 }
 
+enum NextWork<S> {
+    Local { ambient: u64, task: InlineTask<S> },
+    Web { ambient: u64, task: Task<S> },
+    Remote { task: RemoteTask<S> },
+    Timer { fired: FiredTimer<S>, is_due_frame: bool },
+}
+
 impl<S: LoopState + 'static> EventLoop<S> {
     /// Give a forked child its own wake pipe before restarting any threads.
     /// The inherited pipe is shared with the parent and siblings, while their
@@ -765,6 +982,7 @@ impl<S: LoopState + 'static> EventLoop<S> {
     pub fn new() -> Self {
         #[cfg(unix)]
         let (sleeper, wake_tx) = wake::pair().expect("event loop wake pipe");
+        let origin = clock::now();
         EventLoop {
             #[cfg(unix)]
             wake_tx: Some(wake_tx),
@@ -772,24 +990,21 @@ impl<S: LoopState + 'static> EventLoop<S> {
             sleeper,
             sched: Scheduler {
                 inner: Rc::new(Inner {
-                    tasks: RefCell::new(VecDeque::new()),
-                    web: RefCell::default(),
+                    queues: RefCell::new(Queues::default()),
                     web_len: Cell::new(0),
-                    heap: RefCell::default(),
-                    heap_top_at: Cell::new(None),
-                    timers: RefCell::new(TimerSlab::default()),
+                    next_timer_stored_ns: Cell::new(i64::MAX),
                     seq: Cell::new(0),
                     scheduled: Cell::new(0),
                     stop: Cell::new(false),
                     keepalive: Cell::new(0),
-                    idle: RefCell::new(VecDeque::new()),
                     remote: Arc::new(remote::Shared::new()),
                     remote_started: Cell::new(0),
                     virtual_now: Cell::new(None),
-                    frames: RefCell::new(Vec::new()),
-                    frames_len: Cell::new(0),
+                    origin,
+                    clock_shift_ns: Cell::new(0),
+                    next_frame_at_ns: Cell::new(i64::MAX),
                     frame_ran: Cell::new(None),
-                    last_now: Cell::new(clock::now()),
+                    last_now: Cell::new(origin),
                     in_task: Cell::new(0),
                 }),
             },
@@ -875,14 +1090,26 @@ impl<S: LoopState + 'static> EventLoop<S> {
     }
 
     #[inline]
-    fn execute_task(&self, state: &mut S, task_start: Instant, ambient: u64, task: impl FnOnce(&mut S)) -> Instant {
+    fn execute_task(
+        &self,
+        state: &mut S,
+        task_start: Instant,
+        ambient: u64,
+        need_end: bool,
+        task: impl FnOnce(&mut S),
+    ) -> Instant {
         let inner = &*self.sched.inner;
         inner.in_task.set(inner.in_task.get() + 1);
         begin_task(ambient);
         task(state);
-        let task_end = clock::now();
-        inner.last_now.set(task_end);
-        state.task_finished(task_start, task_end);
+        let task_end = if need_end || state.wants_task_timing() {
+            let end = clock::now();
+            inner.last_now.set(end);
+            state.task_finished(task_start, end);
+            end
+        } else {
+            task_start
+        };
         next_task();
         state.after_task();
         end_task();
@@ -902,99 +1129,209 @@ impl<S: LoopState + 'static> EventLoop<S> {
         if self.remote.is_empty() {
             self.pull_remote();
         }
-        self.sched.inner.last_now.set(now);
-        // A due frame timer first (see `Scheduler::set_frame_timer`). Its heap
-        // entry goes stale and is skipped like a cleared timer's.
-        if self.sched.inner.frames_len.get() != 0 {
-            if let Some(id) = self.sched.inner.due_frame(now) {
-                let timer = self.sched.inner.timers.borrow_mut().remove(id);
-                if let Some(t) = timer {
-                    if t.keeps_alive {
-                        self.sched.inner.keepalive.set(self.sched.inner.keepalive.get() - 1);
+        let inner = &self.sched.inner;
+        inner.last_now.set(now);
+
+        #[cfg(target_os = "macos")]
+        let need_service_end = self.service.is_some();
+        #[cfg(not(target_os = "macos"))]
+        let need_service_end = false;
+
+        let next_frame_ns = inner.next_frame_at_ns.get();
+        let next_timer_ns = inner.next_timer_stored_ns.get();
+        let has_frame_or_timer = next_frame_ns != i64::MAX || next_timer_ns != i64::MAX;
+        let now_shifted = if has_frame_or_timer { inner.instant_to_stored_ns(now) } else { 0 };
+
+        // Fast path: no remote tasks, no web-scheduled tasks, no due frame, and
+        // no timer due at `now` (covers empty heap and far polling timers in Cell reads).
+        if self.remote.is_empty()
+            && inner.web_len.get() == 0
+            && (next_frame_ns == i64::MAX || now_shifted < next_frame_ns)
+            && (next_timer_ns == i64::MAX || now_shifted < next_timer_ns)
+        {
+            let next: Option<(u64, InlineTask<S>)> = {
+                let mut q = inner.queues.borrow_mut();
+                let q = &mut *q;
+                if let Some((ambient, _, _, task)) = q.tasks.pop_front() {
+                    Some((ambient, task))
+                } else {
+                    let mut idle_task = None;
+                    while let Some(id) = q.idle.pop_front() {
+                        if let Some(t) = q.timers.remove(id) {
+                            if t.keeps_alive {
+                                inner.keepalive.set(inner.keepalive.get() - 1);
+                            }
+                            let TimerTask::OneShot(task) = t.task else { unreachable!("idle timer is one-shot") };
+                            idle_task = Some((t.ambient, task));
+                            break;
+                        }
                     }
-                    let TimerTask::OneShot(task) = t.task else { unreachable!("frame timer is one-shot") };
-                    let end = self.execute_task(state, now, t.ambient, task);
-                    self.sched.inner.frame_ran.set(Some((end, end.saturating_duration_since(now))));
-                    return Some(end);
+                    idle_task
+                }
+            };
+            let (ambient, task) = next?;
+            return Some(self.execute_task(state, now, ambient, need_service_end, |s| task.run(s)));
+        }
+
+        let remote_at = self.remote.front().map(|(at, _)| *at);
+
+        // Single RefCell borrow for all queue selection and dequeueing.
+        let next: Option<NextWork<S>> = {
+            let mut q = inner.queues.borrow_mut();
+            let q = &mut *q;
+
+            // 1. Due frame timer first (see `Scheduler::set_frame_timer`).
+            let mut picked: Option<NextWork<S>> = None;
+            if next_frame_ns != i64::MAX && now_shifted >= next_frame_ns && inner.virtual_now.get().is_none() {
+                let last = inner.frame_ran.get();
+                let mut best_i: Option<usize> = None;
+                let mut best_ns = i64::MAX;
+                for (i, &(at_ns, _, gap)) in q.frames.iter().enumerate() {
+                    if at_ns <= now_shifted
+                        && at_ns < best_ns
+                        && last.is_none_or(|(end, ran)| now >= end + ran.max(gap))
+                    {
+                        best_ns = at_ns;
+                        best_i = Some(i);
+                    }
+                }
+                if let Some(i) = best_i {
+                    let id = q.frames.swap_remove(i).1;
+                    inner.next_frame_at_ns.set(q.min_frame_stored_ns());
+                    if let Some(t) = q.timers.remove(id) {
+                        if t.keeps_alive {
+                            inner.keepalive.set(inner.keepalive.get() - 1);
+                        }
+                        let TimerTask::OneShot(task) = t.task else { unreachable!("frame timer is one-shot") };
+                        picked = Some(NextWork::Timer {
+                            fired: FiredTimer::OneShot { task, ambient: t.ambient, is_frame: true },
+                            is_due_frame: true,
+                        });
+                    }
                 }
             }
-        }
-        // Fast path: no remote tasks, no web-scheduled tasks, and no timer due
-        // at `now` (covers empty heap and far polling timers in one Cell read).
-        if self.remote.is_empty()
-            && self.sched.inner.web_len.get() == 0
-            && self.sched.inner.heap_top_at.get().is_none_or(|at| at > now)
-        {
-            let next = self.sched.inner.tasks.borrow_mut().pop_front();
-            if let Some((ambient, _, _, task)) = next {
-                return Some(self.execute_task(state, now, ambient, task));
-            }
-            return self.run_idle_timer_at(state, now);
-        }
-        // Remote tasks (posted from other threads: network completions, CDP
-        // deliveries), local tasks and due timers run in readiness order:
-        // remote post time, local queue time, timer due time. Each source
-        // stays FIFO. On equal instants: timer, then local, then remote.
-        // Page work that became ready before a remote message was posted runs
-        // first; anything posted after it runs after it, so no source can
-        // starve another.
-        let remote = self.remote.front().map(|(at, _)| *at);
-        let local = self.sched.inner.tasks.borrow().front().map(|(_, at, _, _)| *at);
-        let timer = self.next_due_timer_at(now);
-        let earliest_page = match (local, timer) {
-            (Some(l), Some(t)) => Some(l.min(t)),
-            (l, t) => l.or(t),
-        };
-        if self.sched.inner.web_len.get() > 0 {
-            let ordinary = [local, timer, remote].into_iter().flatten().min();
-            let taken = {
-                let mut web = self.sched.inner.web.borrow_mut();
-                let res = web.take_ready(ordinary);
-                self.sched.inner.web_len.set(web.len());
-                res
-            };
-            if let Some((ambient, task)) = taken {
-                return Some(self.execute_task(state, now, ambient, task));
-            }
-        }
-        if let Some(r) = remote {
-            if earliest_page.is_none_or(|p| r < p) {
-                let (_, task) = self.remote.pop_front().expect("remote front");
-                let started = &self.sched.inner.remote_started;
-                started.set(started.get().wrapping_add(1));
-                return Some(self.execute_task(state, now, 0, task));
-            }
-        }
-        if let (Some(l), Some(t)) = (local, timer) {
-            if t <= l {
-                return self.run_due_timer_at(state, now);
-            }
-        }
-        if local.is_some() {
-            let next = self.sched.inner.tasks.borrow_mut().pop_front();
-            if let Some((ambient, _, _, task)) = next {
-                return Some(self.execute_task(state, now, ambient, task));
-            }
-        }
-        if timer.is_some() {
-            if let Some(end) = self.run_due_timer_at(state, now) {
-                return Some(end);
-            }
-        }
-        self.run_idle_timer_at(state, now)
-    }
 
-    /// Runs the oldest live idle timer; called only when nothing else is ready.
-    fn run_idle_timer_at(&mut self, state: &mut S, now: Instant) -> Option<Instant> {
-        loop {
-            let id = self.sched.inner.idle.borrow_mut().pop_front()?;
-            let timer = self.sched.inner.timers.borrow_mut().remove(id);
-            let Some(t) = timer else { continue }; // cleared
-            if t.keeps_alive {
-                self.sched.inner.keepalive.set(self.sched.inner.keepalive.get() - 1);
+            if picked.is_none() {
+                // Remote tasks (posted from other threads: network completions, CDP
+                // deliveries), local tasks and due timers run in readiness order:
+                // remote post time, local queue time, timer due time. Each source
+                // stays FIFO. On equal instants: timer, then local, then remote.
+                let local_at = q.tasks.front().map(|(_, at, _, _)| *at);
+                let timer_due = if next_timer_ns != i64::MAX && now_shifted >= next_timer_ns {
+                    let peeked = q.peek_next_timer();
+                    inner.next_timer_stored_ns.set(peeked.map_or(i64::MAX, |t| t.0));
+                    peeked.and_then(|(stored_ns, _, id, from_zero)| {
+                        (stored_ns <= now_shifted).then(|| (inner.stored_ns_to_instant(stored_ns), id, from_zero))
+                    })
+                } else {
+                    None
+                };
+                let timer_at = timer_due.map(|(at, _, _)| at);
+                let earliest_page = match (local_at, timer_at) {
+                    (Some(l), Some(t)) => Some(l.min(t)),
+                    (l, t) => l.or(t),
+                };
+
+                // 2. Web prioritized tasks / continuations.
+                if inner.web_len.get() > 0 {
+                    let ordinary = match (earliest_page, remote_at) {
+                        (Some(p), Some(r)) => Some(p.min(r)),
+                        (p, r) => p.or(r),
+                    };
+                    if let Some((ambient, task)) = q.web.take_ready(ordinary) {
+                        inner.web_len.set(q.web.len());
+                        picked = Some(NextWork::Web { ambient, task });
+                    }
+                }
+
+                // 3. Remote task if strictly earlier than earliest page work.
+                if picked.is_none() {
+                    if let Some(r) = remote_at {
+                        if earliest_page.is_none_or(|p| r < p) {
+                            let (_, task) = self.remote.pop_front().expect("remote front");
+                            inner.remote_started.set(inner.remote_started.get().wrapping_add(1));
+                            picked = Some(NextWork::Remote { task });
+                        }
+                    }
+                }
+
+                // 4. Local task vs due timer (ties favor timer).
+                if picked.is_none() {
+                    let run_timer = match (local_at, timer_at) {
+                        (Some(l), Some(t)) => t <= l,
+                        (None, Some(_)) => true,
+                        _ => false,
+                    };
+                    if run_timer {
+                        let (_, id, from_zero) = timer_due.unwrap();
+                        if from_zero {
+                            q.zero_timers.pop_front();
+                        } else {
+                            q.heap.pop();
+                        }
+                        if let Some((fired, dec_keepalive)) = q.timers.take_for_fire(id) {
+                            if dec_keepalive {
+                                inner.keepalive.set(inner.keepalive.get() - 1);
+                            }
+                            if let FiredTimer::Repeating { interval, .. } = &fired {
+                                let next_stored_ns =
+                                    inner.instant_to_stored_ns(now + (*interval).max(Duration::from_millis(1)));
+                                let seq = inner.seq.get();
+                                inner.seq.set(seq + 1);
+                                q.heap.push((next_stored_ns, seq, id));
+                            } else if matches!(fired, FiredTimer::OneShot { is_frame: true, .. }) {
+                                let next_ns = q.remove_frame(id);
+                                inner.next_frame_at_ns.set(next_ns);
+                            }
+                            picked = Some(NextWork::Timer { fired, is_due_frame: false });
+                        }
+                        inner.next_timer_stored_ns.set(q.peek_raw_min_stored_ns());
+                    } else if let Some((ambient, _, _, task)) = q.tasks.pop_front() {
+                        picked = Some(NextWork::Local { ambient, task });
+                    }
+                }
+
+                // 5. Idle timers when nothing else is ready.
+                if picked.is_none() && !q.idle.is_empty() {
+                    while let Some(id) = q.idle.pop_front() {
+                        if let Some(t) = q.timers.remove(id) {
+                            if t.keeps_alive {
+                                inner.keepalive.set(inner.keepalive.get() - 1);
+                            }
+                            let TimerTask::OneShot(task) = t.task else { unreachable!("idle timer is one-shot") };
+                            picked = Some(NextWork::Local { ambient: t.ambient, task });
+                            break;
+                        }
+                    }
+                }
             }
-            let TimerTask::OneShot(task) = t.task else { unreachable!("idle timer is one-shot") };
-            return Some(self.execute_task(state, now, t.ambient, task));
+
+            picked
+        };
+
+        match next? {
+            NextWork::Local { ambient, task } => {
+                Some(self.execute_task(state, now, ambient, need_service_end, |s| task.run(s)))
+            }
+            NextWork::Web { ambient, task } => Some(self.execute_task(state, now, ambient, need_service_end, task)),
+            NextWork::Remote { task } => Some(self.execute_task(state, now, 0, need_service_end, task)),
+            NextWork::Timer { fired, is_due_frame } => {
+                let (is_frame, end) = match fired {
+                    FiredTimer::OneShot { task, ambient, is_frame } => {
+                        let need_end = need_service_end || is_frame || is_due_frame;
+                        let end = self.execute_task(state, now, ambient, need_end, |s| task.run(s));
+                        (is_frame || is_due_frame, end)
+                    }
+                    FiredTimer::Repeating { task, ambient, .. } => {
+                        let end = self.execute_task(state, now, ambient, need_service_end, move |s| task(s));
+                        (false, end)
+                    }
+                };
+                if is_frame {
+                    inner.frame_ran.set(Some((end, end.saturating_duration_since(now))));
+                }
+                Some(end)
+            }
         }
     }
 
@@ -1008,16 +1345,6 @@ impl<S: LoopState + 'static> EventLoop<S> {
         }
     }
 
-    /// Deadline of the earliest live timer if it is already due at `now`.
-    #[inline]
-    fn next_due_timer_at(&self, now: Instant) -> Option<Instant> {
-        if self.sched.inner.heap_top_at.get().is_none_or(|at| at > now) {
-            return None;
-        }
-        let at = self.sched.inner.clean_heap_top()?;
-        (at <= now).then_some(at)
-    }
-
     /// Virtual time: runs the earliest timer if it is due by `at` (an
     /// interval is rescheduled from `at`), then the embedder's checkpoint.
     pub fn run_timer_due_by(&mut self, state: &mut S, at: Instant) -> bool {
@@ -1025,39 +1352,52 @@ impl<S: LoopState + 'static> EventLoop<S> {
     }
 
     fn run_due_timer_at(&mut self, state: &mut S, now: Instant) -> Option<Instant> {
-        loop {
-            // A cleared timer's entry at the top is popped and skipped below
-            // (`take_for_fire`); live entries are never earlier than it.
-            let (_, _, id) = {
-                let mut heap = self.sched.inner.heap.borrow_mut();
-                let top = *heap.peek()?;
-                if top.0 > now {
-                    self.sched.inner.heap_top_at.set(Some(top.0));
-                    return None;
-                }
-                heap.pop();
-                self.sched.inner.heap_top_at.set(heap.peek().map(|d| d.0));
-                top
-            };
-            let taken = self.sched.inner.timers.borrow_mut().take_for_fire(id);
-            let Some((fired, dec_keepalive)) = taken else { continue }; // cleared
+        let inner = &self.sched.inner;
+        let now_shifted = inner.instant_to_stored_ns(now);
+        let fired = {
+            let mut q = inner.queues.borrow_mut();
+            let q = &mut *q;
+            let peeked = q.peek_next_timer();
+            inner.next_timer_stored_ns.set(peeked.map_or(i64::MAX, |t| t.0));
+            let (stored_ns, _, id, from_zero) = peeked?;
+            if stored_ns > now_shifted {
+                return None;
+            }
+            if from_zero {
+                q.zero_timers.pop_front();
+            } else {
+                q.heap.pop();
+            }
+            let (fired, dec_keepalive) = q.timers.take_for_fire(id)?;
             if dec_keepalive {
-                self.sched.inner.keepalive.set(self.sched.inner.keepalive.get() - 1);
+                inner.keepalive.set(inner.keepalive.get() - 1);
             }
-            let (end, frame) = match fired {
-                FiredTimer::OneShot { task, ambient, is_frame } => {
-                    (self.execute_task(state, now, ambient, task), is_frame)
-                }
-                FiredTimer::Repeating { task, ambient, interval } => {
-                    self.sched.push_deadline(now + interval.max(Duration::from_millis(1)), id);
-                    (self.execute_task(state, now, ambient, move |s| task(s)), false)
-                }
-            };
-            if frame {
-                self.sched.inner.frame_ran.set(Some((end, end.saturating_duration_since(now))));
+            if let FiredTimer::Repeating { interval, .. } = &fired {
+                let next_stored_ns = inner.instant_to_stored_ns(now + (*interval).max(Duration::from_millis(1)));
+                let seq = inner.seq.get();
+                inner.seq.set(seq + 1);
+                q.heap.push((next_stored_ns, seq, id));
+            } else if matches!(fired, FiredTimer::OneShot { is_frame: true, .. }) {
+                let next_ns = q.remove_frame(id);
+                inner.next_frame_at_ns.set(next_ns);
             }
-            return Some(end);
+            inner.next_timer_stored_ns.set(q.peek_raw_min_stored_ns());
+            fired
+        };
+        let (is_frame, end) = match fired {
+            FiredTimer::OneShot { task, ambient, is_frame } => {
+                let end = self.execute_task(state, now, ambient, is_frame, |s| task.run(s));
+                (is_frame, end)
+            }
+            FiredTimer::Repeating { task, ambient, .. } => {
+                let end = self.execute_task(state, now, ambient, false, move |s| task(s));
+                (false, end)
+            }
+        };
+        if is_frame {
+            inner.frame_ran.set(Some((end, end.saturating_duration_since(now))));
         }
+        Some(end)
     }
 
     /// Blocks until `wait` elapses, a remote task is posted, or every remote
@@ -1082,14 +1422,14 @@ impl<S: LoopState + 'static> EventLoop<S> {
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        self.sched.inner.clean_heap_top()
+        self.sched.next_timer_deadline()
     }
 
     fn has_keepalive_work(&self) -> bool {
         !self.remote.is_empty()
-            || !self.sched.inner.tasks.borrow().is_empty()
             || self.sched.inner.web_len.get() > 0
             || self.sched.active_timers() > 0
+            || !self.sched.inner.queues.borrow().tasks.is_empty()
     }
 
     /// Runs until `done(state)` is true, the deadline passes, the loop is
@@ -1879,9 +2219,97 @@ mod tests {
             let id = s.set_timer(Duration::from_secs(3600), false, true, |_| {});
             s.clear_timer(id);
         }
-        assert!(lp.sched.inner.heap.borrow().len() <= 65, "heap {}", lp.sched.inner.heap.borrow().len());
+        assert!(lp.sched.inner.queues.borrow().heap.len() <= 65, "heap {}", lp.sched.inner.queues.borrow().heap.len());
         assert_eq!(s.active_timers(), 0);
         assert_eq!(lp.next_deadline(), None);
+    }
+
+    #[test]
+    fn web_signal_priority_changes_and_cancellations_are_respected() {
+        let mut lp = EventLoop::<St>::new();
+        let s = lp.scheduler();
+        let mut state = St::default();
+        let sig_a = Rc::new(Cell::new(WebTaskPriority::Background));
+        let sig_b = Rc::new(Cell::new(WebTaskPriority::UserVisible));
+        let _c1 = s.post_web_task(
+            WebPrioritySource::Signal(sig_a.clone()),
+            Duration::ZERO,
+            Box::new(|s| s.log.push("a1".into())),
+        );
+        let c2 = s.post_web_task(
+            WebPrioritySource::Signal(sig_a.clone()),
+            Duration::ZERO,
+            Box::new(|s| s.log.push("a2-canceled".into())),
+        );
+        let _c3 = s.post_web_task(
+            WebPrioritySource::Signal(sig_b.clone()),
+            Duration::ZERO,
+            Box::new(|s| s.log.push("b1".into())),
+        );
+        // Raise sig_a above sig_b after enqueuing, and cancel a2.
+        sig_a.set(WebTaskPriority::UserBlocking);
+        c2();
+        while lp.run_one(&mut state) {}
+        assert_eq!(state.log, ["a1", "b1"]);
+        assert_eq!(s.pending_tasks(), 0);
+    }
+
+    #[test]
+    fn advance_and_delay_timers_preserve_order_with_zero_delay_timers() {
+        let mut lp = EventLoop::<St>::new();
+        let s = lp.scheduler();
+        let mut state = St::default();
+        s.set_timer(Duration::from_secs(10), false, true, |s| s.log.push("t10".into()));
+        s.set_timer(Duration::from_secs(20), false, true, |s| s.log.push("t20".into()));
+        s.set_timer(Duration::ZERO, false, true, |s| s.log.push("t0".into()));
+        // Delaying pushes t0 into the future too; advancing brings them due in order.
+        s.delay_timers(Duration::from_secs(5));
+        assert!(!lp.run_one(&mut state));
+        s.advance_timers(Duration::from_secs(6));
+        assert!(lp.run_one(&mut state));
+        assert_eq!(state.log, ["t0"]);
+        assert!(!lp.run_one(&mut state));
+        s.advance_timers(Duration::from_secs(10));
+        assert!(lp.run_one(&mut state));
+        assert_eq!(state.log, ["t0", "t10"]);
+        s.advance_timers(Duration::from_secs(10));
+        assert!(lp.run_one(&mut state));
+        assert_eq!(state.log, ["t0", "t10", "t20"]);
+    }
+
+    #[test]
+    fn inline_and_boxed_tasks_run_and_drop_cleanly() {
+        let mut lp = EventLoop::<St>::new();
+        let s = lp.scheduler();
+        let h = lp.handle();
+        let mut state = St::default();
+        let dropped = Rc::new(Cell::new(0u32));
+        struct TrackDrop(Rc<Cell<u32>>, [u64; 8]);
+        impl Drop for TrackDrop {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        // Oversized (>32B) local task executed.
+        let t1 = TrackDrop(dropped.clone(), [1; 8]);
+        s.post(TaskSource::Internal, move |st| {
+            let _ = &t1;
+            st.log.push(format!("big-{}", t1.1[0]));
+        });
+        // Oversized (>32B) timer cleared before firing (tests Drop path).
+        let t2 = TrackDrop(dropped.clone(), [2; 8]);
+        let id = s.set_timer(Duration::from_secs(60), false, true, move |_| {
+            let _ = (&t2, t2.1[0]);
+        });
+        assert!(s.clear_timer(id));
+        assert_eq!(dropped.get(), 1);
+        // Oversized (>32B) remote task executed.
+        let big_send = [7u64; 8];
+        h.post(move |st| st.log.push(format!("rem-{}", big_send[0]))).unwrap();
+        while lp.run_one(&mut state) {}
+        assert_eq!(dropped.get(), 2);
+        assert!(state.log.contains(&"big-1".to_string()));
+        assert!(state.log.contains(&"rem-7".to_string()));
     }
 
     /// Posts a task that logs `name{n}` and re-posts itself until `n == last`
