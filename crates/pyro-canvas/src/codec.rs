@@ -594,11 +594,12 @@ pub fn encode_rgba16_png_with_cicp(
     height: u32,
     cicp: Option<[u8; 4]>,
 ) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
+    let cap = ((width as usize).saturating_mul(height as usize)).min(4 << 20);
+    let mut out = Vec::with_capacity(cap);
     let mut enc = png::Encoder::new(&mut out, width, height);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Sixteen);
-    enc.set_compression(png::Compression::Fast);
+    enc.set_compression(png::Compression::Fastest);
     let mut w = enc.write_header().ok()?;
     if let Some(cicp) = cicp {
         w.write_chunk(png::chunk::ChunkType(*b"cICP"), &cicp).ok()?;
@@ -707,10 +708,11 @@ pub fn encode_with_cicp(
     let mut out = Vec::new();
     match encoding {
         Encoding::Png => {
+            out.reserve(((width as usize).saturating_mul(height as usize)).min(4 << 20));
             let mut enc = png::Encoder::new(&mut out, width, height);
             enc.set_color(png::ColorType::Rgba);
             enc.set_depth(png::BitDepth::Eight);
-            enc.set_compression(png::Compression::Fast);
+            enc.set_compression(png::Compression::Fastest);
             let mut w = enc.write_header().ok()?;
             if let Some(cicp) = cicp {
                 w.write_chunk(png::chunk::ChunkType(*b"cICP"), &cicp).ok()?;
