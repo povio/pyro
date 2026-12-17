@@ -16,8 +16,8 @@ use rav1d::include::dav1d::headers::{
 use rav1d::include::dav1d::picture::Dav1dPicture;
 #[cfg(feature = "av1")]
 use rav1d::src::lib::{
-    dav1d_close, dav1d_data_create, dav1d_data_unref, dav1d_default_settings, dav1d_get_picture, dav1d_open,
-    dav1d_picture_unref, dav1d_send_data,
+    dav1d_close, dav1d_data_create, dav1d_data_unref, dav1d_default_settings, dav1d_flush, dav1d_get_picture,
+    dav1d_open, dav1d_picture_unref, dav1d_send_data,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -347,6 +347,11 @@ pub fn decode_avif_yuv(_bytes: &[u8]) -> Option<AvifYuvFrame> {
     None
 }
 
+#[cfg(feature = "av1")]
+std::thread_local! {
+    static AVIF_CTX: std::cell::RefCell<Rav1dGuard> = const { std::cell::RefCell::new(Rav1dGuard(None)) };
+}
+
 /// Decodes a single-frame AVIF image to tightly packed planar YUV (8/10/12-bit, 4:2:0/4:2:2/4:4:4).
 /// Returns `None` for animated AVIF, grid/alpha/rotated items, or unsupported formats so callers can fall back to RGBA.
 #[cfg(feature = "av1")]
@@ -354,49 +359,60 @@ pub fn decode_avif_yuv(bytes: &[u8]) -> Option<AvifYuvFrame> {
     let item = parse_primary_item(bytes)?;
     let total_len: usize = item.obus.iter().map(|s| s.len()).sum();
 
-    let mut settings = MaybeUninit::<Dav1dSettings>::uninit();
-    let mut ctx: Option<Dav1dContext> = None;
-    unsafe {
-        dav1d_default_settings(NonNull::new(settings.as_mut_ptr())?);
-        let mut settings = settings.assume_init();
-        settings.n_threads = 1;
-        settings.max_frame_delay = 1;
-        if dav1d_open(NonNull::new(&mut ctx), NonNull::new(&mut settings)).0 != 0 {
+    AVIF_CTX.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.0.is_none() {
+            let mut settings = MaybeUninit::<Dav1dSettings>::uninit();
+            let mut ctx: Option<Dav1dContext> = None;
+            unsafe {
+                dav1d_default_settings(NonNull::new(settings.as_mut_ptr())?);
+                let mut settings = settings.assume_init();
+                settings.n_threads = 1;
+                settings.max_frame_delay = 1;
+                if dav1d_open(NonNull::new(&mut ctx), NonNull::new(&mut settings)).0 != 0 {
+                    return None;
+                }
+            }
+            guard.0 = ctx;
+        }
+        let ctx = guard.0?;
+
+        let mut data = MaybeUninit::<Dav1dData>::zeroed();
+        unsafe {
+            let ptr = dav1d_data_create(NonNull::new(data.as_mut_ptr()), total_len);
+            if ptr.is_null() {
+                return None;
+            }
+            let mut off = 0usize;
+            for s in item.obus {
+                std::ptr::copy_nonoverlapping(s.as_ptr(), ptr.add(off), s.len());
+                off += s.len();
+            }
+        }
+        let mut data = unsafe { data.assume_init() };
+        let r = unsafe { dav1d_send_data(Some(ctx), NonNull::new(&mut data)) }.0;
+        if data.sz != 0 {
+            unsafe { dav1d_data_unref(NonNull::new(&mut data)) };
+        }
+        if r < 0 {
+            unsafe { dav1d_flush(ctx) };
             return None;
         }
-    }
-    let guard = Rav1dGuard(ctx);
 
-    let mut data = MaybeUninit::<Dav1dData>::zeroed();
-    unsafe {
-        let ptr = dav1d_data_create(NonNull::new(data.as_mut_ptr()), total_len);
-        if ptr.is_null() {
+        let mut pic = MaybeUninit::<Dav1dPicture>::zeroed();
+        let r = unsafe { dav1d_get_picture(Some(ctx), NonNull::new(pic.as_mut_ptr())) }.0;
+        if r < 0 {
+            unsafe { dav1d_flush(ctx) };
             return None;
         }
-        let mut off = 0usize;
-        for s in item.obus {
-            std::ptr::copy_nonoverlapping(s.as_ptr(), ptr.add(off), s.len());
-            off += s.len();
+        let mut pic = unsafe { pic.assume_init() };
+        let result = extract_picture(&pic, item.nclx);
+        unsafe {
+            dav1d_picture_unref(NonNull::new(&mut pic));
+            dav1d_flush(ctx);
         }
-    }
-    let mut data = unsafe { data.assume_init() };
-    let r = unsafe { dav1d_send_data(guard.0, NonNull::new(&mut data)) }.0;
-    if data.sz != 0 {
-        unsafe { dav1d_data_unref(NonNull::new(&mut data)) };
-    }
-    if r < 0 {
-        return None;
-    }
-
-    let mut pic = MaybeUninit::<Dav1dPicture>::zeroed();
-    let r = unsafe { dav1d_get_picture(guard.0, NonNull::new(pic.as_mut_ptr())) }.0;
-    if r < 0 {
-        return None;
-    }
-    let mut pic = unsafe { pic.assume_init() };
-    let result = extract_picture(&pic, item.nclx);
-    unsafe { dav1d_picture_unref(NonNull::new(&mut pic)) };
-    result
+        result
+    })
 }
 
 #[cfg(feature = "av1")]

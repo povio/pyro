@@ -3,7 +3,7 @@
 //! headers that a container demuxer would otherwise have extracted.
 
 use bytes::Bytes;
-use symphonia::core::audio::Channels as ChannelLayout;
+use symphonia::core::audio::{Audio, Channels as ChannelLayout, GenericAudioBufferRef};
 use symphonia::core::codecs::audio::{well_known::*, AudioCodecId, AudioCodecParameters, AudioDecoder};
 use symphonia::core::packet::PacketRef;
 use symphonia::core::units::{Duration, Timestamp};
@@ -278,8 +278,34 @@ fn linear_pcm(
         }
         Bytes::from(widened)
     } else if format == PcmFormat::F32Planar && channels > 1 {
-        let mut planes = Vec::new();
+        let mut planes: Vec<u8> = Vec::new();
         planes.try_reserve_exact(data.len()).map_err(|_| "decoded PCM is too large")?;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if channels == 2 && frames > 0 {
+            use std::arch::aarch64::*;
+            let plane_bytes = frames * 4;
+            // SAFETY: `planes` has exact capacity `data.len() == 2 * plane_bytes`, and every byte is written below.
+            unsafe {
+                let dst = planes.as_mut_ptr();
+                let dst0 = dst as *mut f32;
+                let dst1 = dst.add(plane_bytes) as *mut f32;
+                let src = data.as_ptr() as *const f32;
+                let mut i = 0usize;
+                while i + 4 <= frames {
+                    let lr = vld2q_f32(src.add(i * 2));
+                    vst1q_f32(dst0.add(i), lr.0);
+                    vst1q_f32(dst1.add(i), lr.1);
+                    i += 4;
+                }
+                while i < frames {
+                    *dst0.add(i) = *src.add(i * 2);
+                    *dst1.add(i) = *src.add(i * 2 + 1);
+                    i += 1;
+                }
+                planes.set_len(data.len());
+            }
+            return Ok(PacketAudio::Pcm { format, sample_rate, channels, frames: frames as u32, data: Bytes::from(planes) });
+        }
         for channel in 0..channels as usize {
             for frame in data.chunks_exact(frame_bytes) {
                 let offset = channel * 4;
@@ -317,8 +343,21 @@ fn decode_symphonia(decoder: &mut dyn AudioDecoder, data: &[u8]) -> Result<Decod
     let packet = PacketRef::new(0, Timestamp::ZERO, Duration::ZERO, data);
     let buffer = decoder.decode_ref(&packet).map_err(|e| e.to_string())?;
     let rate = buffer.spec().rate();
-    let mut channels = Vec::new();
-    buffer.copy_to_vecs_planar::<f32>(&mut channels);
+    let channels = match buffer {
+        GenericAudioBufferRef::F32(buf) => {
+            let n = buf.num_planes();
+            let mut ch = Vec::with_capacity(n);
+            for i in 0..n {
+                ch.push(buf.plane(i).map_or_else(Vec::new, |p| p.to_vec()));
+            }
+            ch
+        }
+        other => {
+            let mut ch = Vec::new();
+            other.copy_to_vecs_planar::<f32>(&mut ch);
+            ch
+        }
+    };
     Ok(Decoded { sample_rate: rate, channels })
 }
 
