@@ -2882,14 +2882,12 @@ impl<'s> Scope<'s> {
     }
 
     /// Borrows the payload of a `C` (or subclass) wrapper. The returned guard
-    /// keeps the wrapper (and so the payload) alive while it exists.
+    /// keeps the wrapper (and so the payload) alive on the native stack while
+    /// it exists (conservative stack scanning in JSC), avoiding locked
+    /// `JSValueProtect`/`JSValueUnprotect` hash operations.
     pub fn unwrap<C: JsClass>(&self, value: Value<'_>) -> Option<Unwrapped<'s, C::Data>> {
         let (data, obj) = self.unwrap_raw::<C>(value)?;
-        if !obj.is_null() {
-            // SAFETY: live object; balanced by Unwrapped::drop.
-            unsafe { sys::JSValueProtect(self.realm.engine.root_ctx(), obj as sys::JSValueRef) };
-        }
-        Some(Unwrapped { data, obj, root: self.realm.engine.root_ctx() })
+        Some(Unwrapped { data, obj })
     }
 
     /// Borrows the payload of argument `i` of a native callback. Arguments are
@@ -3590,11 +3588,14 @@ impl<'s> Scope<'s> {
     }
 }
 
-/// Borrow of a wrapper payload that keeps the wrapper GC-protected.
+/// Stack-rooted borrow of a wrapper payload.
+///
+/// Keeps `obj` live in a stack slot until `Drop` via `black_box` so JSC's
+/// conservative stack/register scanner marks the wrapper across any GC during
+/// the borrow, without taking JSC's API lock for `JSValueProtect`/`Unprotect`.
 pub struct Unwrapped<'s, T> {
     data: &'s T,
     obj: sys::JSObjectRef,
-    root: sys::JSContextRef,
 }
 
 impl<T> std::ops::Deref for Unwrapped<'_, T> {
@@ -3605,11 +3606,11 @@ impl<T> std::ops::Deref for Unwrapped<'_, T> {
 }
 
 impl<T> Drop for Unwrapped<'_, T> {
+    #[inline]
     fn drop(&mut self) {
-        if !self.obj.is_null() {
-            // SAFETY: protected in Scope::unwrap; the engine outlives 's.
-            unsafe { sys::JSValueUnprotect(self.root, self.obj as sys::JSValueRef) };
-        }
+        // Keep `self.obj` live on the native stack/registers until the borrow
+        // ends so JSC's conservative scanner marks the wrapper object.
+        std::hint::black_box(self.obj);
     }
 }
 

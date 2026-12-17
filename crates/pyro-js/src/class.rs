@@ -61,11 +61,13 @@ impl JsClass for NoParent {
 
 /// Raw `JSObjectCallAsFunctionCallback`.
 type IndexedFn = unsafe fn(&Scope<'_>, *mut Header, u32) -> JsResult<Option<sys::JSValueRef>>;
-/// Named hooks get the property name as JavaScript has it (UTF-16, lone
-/// surrogates intact); the `&str` registration variants convert lossily.
-type NamedFn = unsafe fn(&Scope<'_>, *mut Header, &[u16]) -> JsResult<Option<sys::JSValueRef>>;
-type NamedSetFn = unsafe fn(&Scope<'_>, *mut Header, &[u16], sys::JSValueRef) -> JsResult<bool>;
-type NamedDeleteFn = unsafe fn(&Scope<'_>, *mut Header, &[u16]) -> JsResult<bool>;
+/// Named hooks get the property name as JavaScript stores it (Latin-1 or UTF-16,
+/// avoiding per-call UTF-16 widening on 8-bit names); the `&str` registration
+/// variants borrow ASCII slices directly with zero copies.
+type NamedFn = unsafe fn(&Scope<'_>, *mut Header, crate::StringUnits<'_>) -> JsResult<Option<sys::JSValueRef>>;
+type NamedSetFn = unsafe fn(&Scope<'_>, *mut Header, crate::StringUnits<'_>, sys::JSValueRef) -> JsResult<bool>;
+type NamedDeleteFn = unsafe fn(&Scope<'_>, *mut Header, crate::StringUnits<'_>) -> JsResult<bool>;
+type NamedFilterFn = unsafe fn(*mut Header, crate::realm::NameUnits<'_>) -> bool;
 type NamesFn = unsafe fn(&Scope<'_>, *mut Header) -> JsResult<Vec<JsString>>;
 
 pub(crate) struct MethodSpec {
@@ -171,6 +173,9 @@ pub(crate) type CallObjectFn = unsafe fn(&Scope<'_>, *mut Header, Args<'_>, *con
 pub(crate) struct PropertyHooks {
     pub indexed: Option<IndexedFn>,
     pub named: Option<NamedFn>,
+    /// Optional cheap pre-filter run before `guard_in` and prototype checks:
+    /// returning `false` means the named getter cannot answer this name.
+    pub named_filter: Option<NamedFilterFn>,
     /// `[LegacyOverrideBuiltIns]`: named properties shadow prototype members.
     pub override_builtins: bool,
     pub named_set: Option<NamedSetFn>,
@@ -198,6 +203,7 @@ impl PropertyHooks {
         PropertyHooks {
             indexed: self.indexed.or(parent.indexed),
             named: self.named.or(parent.named),
+            named_filter: if named_own { self.named_filter } else { self.named_filter.or(parent.named_filter) },
             override_builtins: if named_own { self.override_builtins } else { parent.override_builtins },
             named_set: self.named_set.or(parent.named_set),
             set_all_names: if self.named_set.is_some() { self.set_all_names } else { parent.set_all_names },
@@ -952,6 +958,19 @@ impl<C: JsClass> ClassDef<C> {
         self
     }
 
+    /// Cheap pre-filter for [`ClassDef::named`] / [`ClassDef::named_utf16`]:
+    /// runs before entering the full callback guard and before the prototype
+    /// chain check. Returning `false` skips `guard_in`, `on_prototype_chain`,
+    /// and the named getter. Must be cheap and must not call into JavaScriptCore.
+    pub fn named_filter<F>(&mut self, _f: F) -> &mut Self
+    where
+        F: Fn(&C::Data, crate::realm::NameUnits<'_>) -> bool + Copy + 'static,
+    {
+        assert_zst::<F>();
+        self.hooks.named_filter = Some(named_filter_erased::<C, F>);
+        self
+    }
+
     /// Named property setter; return `false` to fall back to an ordinary own
     /// property. Per WebIDL `[[Set]]` it runs for every string name on the
     /// receiver itself, prototype members included (`storage.length = 1`
@@ -1444,8 +1463,13 @@ fn shared_class<C: JsClass>(parent: Option<&'static ClassDefErased>) -> &'static
     jsdef.className = cname.as_ptr();
     jsdef.attributes = sys::kJSClassAttributeNoAutomaticPrototype | sys::kJSClassAttributeImmortal;
     if def.announced_names && sys::spi::get().add_impure_property.is_some() {
-        debug_assert!(!def.hooks.override_builtins && def.hooks.indexed.is_none(), "announced names need named(false)");
-        jsdef.attributes |= sys::kJSClassAttributeImpureNamedProperties;
+        debug_assert!(
+            !def.hooks.override_builtins && (def.hooks.indexed.is_none() || indexed_callbacks.is_some()),
+            "announced names need named(false) and either no indexed hook or patched indexed callbacks"
+        );
+        if !def.hooks.override_builtins && (def.hooks.indexed.is_none() || indexed_callbacks.is_some()) {
+            jsdef.attributes |= sys::kJSClassAttributeImpureNamedProperties;
+        }
     }
     if def.immutable_prototype {
         jsdef.attributes |= sys::kJSClassAttributeImmutablePrototype;
@@ -1857,23 +1881,21 @@ pub(crate) fn drain_tracked(engine: &EngineInner, all: bool) -> usize {
 // ---------------------------------------------------------------------------
 // Trampolines
 
-/// Result shapes used by JSC native callbacks. A raw value needs an explicit
-/// temporary root before the scheduling hook can allocate or collect garbage.
+/// Result shapes used by JSC native callbacks. A raw value is kept live on the
+/// native stack across the post-callback scheduling hook (which may GC), using
+/// JSC's conservative stack scanner instead of `JSValueProtect`/`Unprotect`.
 pub(crate) trait CallbackResult {
-    fn root(&self, _scope: &Scope<'_>) -> Option<crate::Persistent> {
-        None
+    #[inline]
+    fn stack_root(&self) -> sys::JSValueRef {
+        ptr::null()
     }
 }
 impl CallbackResult for bool {}
 impl CallbackResult for () {}
 impl CallbackResult for sys::JSValueRef {
-    fn root(&self, scope: &Scope<'_>) -> Option<crate::Persistent> {
-        if self.is_null() {
-            None
-        } else {
-            // SAFETY: this is the value just returned by the native callback.
-            Some(crate::Persistent::new(scope, unsafe { Value::from_raw(scope.ctx, *self) }))
-        }
+    #[inline]
+    fn stack_root(&self) -> sys::JSValueRef {
+        *self
     }
 }
 
@@ -1924,25 +1946,16 @@ pub(crate) unsafe fn guard_resolved<R: CallbackResult>(
 ) -> R {
     let mut body = Some(body);
     let mut out = None;
-    let mut step = |scope: &Scope<'_>, step: Step| match step {
-        Step::Run => {
-            out = Some(body.take().expect("callback body runs once")(scope)?);
-            Ok(None)
-        }
-        Step::Root => Ok(out.as_ref().and_then(|v| v.root(scope))),
+    let mut run = |scope: &Scope<'_>| -> JsResult<sys::JSValueRef> {
+        let v = body.take().expect("callback body runs once")(scope)?;
+        let root = v.stack_root();
+        out = Some(v);
+        Ok(root)
     };
-    match unsafe { guard_erased(ctx, realm, exc, &mut step) } {
+    match unsafe { guard_erased(ctx, realm, exc, &mut run) } {
         true => out.expect("successful callback result"),
         false => fallback,
     }
-}
-
-/// What [`guard_erased`] asks of the typed callback.
-enum Step {
-    /// Run the body, keeping its result.
-    Run,
-    /// Root the kept result (see [`CallbackResult::root`]).
-    Root,
 }
 
 /// The body of [`guard`]; returns whether the callback's result stands.
@@ -1953,7 +1966,7 @@ unsafe fn guard_erased(
     ctx: sys::JSContextRef,
     candidate: Option<Rc<crate::realm::RealmInner>>,
     exc: *mut sys::JSValueRef,
-    step: &mut dyn FnMut(&Scope<'_>, Step) -> JsResult<Option<crate::Persistent>>,
+    run: &mut dyn FnMut(&Scope<'_>) -> JsResult<sys::JSValueRef>,
 ) -> bool {
     // The realm handle is released inside the unwind boundary (its drop may
     // dispose the realm and call hooks).
@@ -1975,20 +1988,18 @@ unsafe fn guard_erased(
             return false;
         };
         let scope = Scope::new(ctx, &realm);
-        let result = step(&scope, Step::Run);
+        let result = run(&scope);
         let hook = if matches!(result, Err(JsError::Terminated)) || terminating.get() {
             None
         } else {
             realm.native_callback_hook()
         };
-        // Error::Thrown already owns a Persistent. Other errors materialize only
-        // after the hook. Keep successful JS results protected until returning.
-        let _return_root = match (&hook, &result) {
-            (Some(_), Ok(_)) => step(&scope, Step::Root).ok().flatten(),
-            _ => None,
-        };
         if let Some(hook) = hook {
+            // Keep any returned JSValueRef live on the native stack across the
+            // hook (which may trigger GC) via JSC's conservative stack scan.
+            let return_root = result.as_ref().ok().copied().unwrap_or(ptr::null());
             realm.run_native_callback_hook(&scope, hook);
+            std::hint::black_box(return_root);
         }
         // Native code that ignored an inner termination must not let the
         // calling JS continue: treat the callback as terminated as well.
@@ -2130,12 +2141,10 @@ fn in_receiver_realm<R: CallbackResult>(
     let receiver = Scope::new(ctx, &inner);
     let result = body(&receiver);
     let hook = if crate::engine::callback_tls().terminating.get() { None } else { inner.native_callback_hook() };
-    let _return_root = match (&hook, &result) {
-        (Some(_), Ok(v)) => v.root(&receiver),
-        _ => None,
-    };
     if let Some(hook) = hook {
+        let return_root = result.as_ref().ok().map(CallbackResult::stack_root).unwrap_or(ptr::null());
         inner.run_native_callback_hook(&receiver, hook);
+        std::hint::black_box(return_root);
     }
     result.map_err(|e| match e {
         JsError::Thrown(_) | JsError::Terminated | JsError::ContextDestroyed => e,
@@ -2814,59 +2823,134 @@ where
     Ok(f(scope, data, index)?.map(|v| v.raw))
 }
 
-unsafe fn named_erased<C, F>(scope: &Scope<'_>, h: *mut Header, name: &[u16]) -> JsResult<Option<sys::JSValueRef>>
+/// Reads a borrowed `JSStringRef`'s characters without widening 8-bit strings
+/// when the patched `stored_characters` SPI is available.
+#[inline]
+unsafe fn hook_name_units<'a>(name: sys::JSStringRef) -> crate::StringUnits<'a> {
+    if let Some(units) = unsafe { crate::string::stored_units(name) } {
+        return units;
+    }
+    crate::StringUnits::Utf16(unsafe { utf16_of(name) })
+}
+
+/// Calls `f` with `units` as a `&str` without heap allocation when `units` is
+/// ASCII (zero-copy for Latin-1 ASCII; stack buffer for short UTF-16 ASCII).
+#[inline]
+fn with_units_str<R>(units: crate::StringUnits<'_>, f: impl FnOnce(&str) -> R) -> R {
+    match units {
+        crate::StringUnits::Latin1(bytes) => {
+            if bytes.is_ascii() {
+                // SAFETY: ASCII bytes are valid UTF-8.
+                return f(unsafe { std::str::from_utf8_unchecked(bytes) });
+            }
+            let owned = crate::string::latin1_to_string(bytes);
+            f(&owned)
+        }
+        crate::StringUnits::Utf16(name) => {
+            const STACK: usize = 128;
+            if name.len() <= STACK {
+                let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); STACK];
+                let mut all_ascii = true;
+                for (i, &u) in name.iter().enumerate() {
+                    if u >= 0x80 {
+                        all_ascii = false;
+                        break;
+                    }
+                    buf[i].write(u as u8);
+                }
+                if all_ascii {
+                    // SAFETY: `buf[..name.len()]` was initialized with ASCII bytes (< 0x80).
+                    let s = unsafe {
+                        std::str::from_utf8_unchecked(std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), name.len()))
+                    };
+                    return f(s);
+                }
+            }
+            let owned = crate::string::utf16_to_string(name);
+            f(&owned)
+        }
+    }
+}
+
+/// Calls `f` with `units` as `&[u16]`, widening Latin-1 on the stack when short.
+#[inline]
+fn with_units_utf16<R>(units: crate::StringUnits<'_>, f: impl FnOnce(&[u16]) -> R) -> R {
+    match units {
+        crate::StringUnits::Utf16(u) => f(u),
+        crate::StringUnits::Latin1(b) => {
+            const STACK: usize = 128;
+            if b.len() <= STACK {
+                let mut buf = [std::mem::MaybeUninit::<u16>::uninit(); STACK];
+                for (i, &c) in b.iter().enumerate() {
+                    buf[i].write(u16::from(c));
+                }
+                // SAFETY: `buf[..b.len()]` was initialized.
+                return f(unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u16>(), b.len()) });
+            }
+            let owned: Vec<u16> = b.iter().map(|&c| u16::from(c)).collect();
+            f(&owned)
+        }
+    }
+}
+
+unsafe fn named_filter_erased<C, F>(h: *mut Header, name: crate::realm::NameUnits<'_>) -> bool
+where
+    C: JsClass,
+    F: Fn(&C::Data, crate::realm::NameUnits<'_>) -> bool + Copy + 'static,
+{
+    let Some(data) = (unsafe { data_of_header::<C>(h) }) else { return true };
+    let f = unsafe { conjure::<F>() };
+    f(data, name)
+}
+
+unsafe fn named_erased<C, F>(
+    scope: &Scope<'_>,
+    h: *mut Header,
+    name: crate::StringUnits<'_>,
+) -> JsResult<Option<sys::JSValueRef>>
 where
     C: JsClass,
     F: for<'s> Fn(&Scope<'s>, &C::Data, &str) -> JsResult<Option<Value<'s>>> + Copy + 'static,
 {
     let data = unsafe { hook_data::<C>(scope, h) }?;
     let f = unsafe { conjure::<F>() };
-    const STACK: usize = 128;
-    if name.len() <= STACK {
-        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); STACK];
-        let mut all_ascii = true;
-        for (i, &u) in name.iter().enumerate() {
-            if u >= 0x80 {
-                all_ascii = false;
-                break;
-            }
-            buf[i].write(u as u8);
-        }
-        if all_ascii {
-            // SAFETY: `buf[..name.len()]` was initialized with ASCII bytes (< 0x80).
-            let s = unsafe {
-                std::str::from_utf8_unchecked(std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), name.len()))
-            };
-            return Ok(f(scope, data, s)?.map(|v| v.raw));
-        }
-    }
-    let owned = crate::string::utf16_to_string(name);
-    Ok(f(scope, data, &owned)?.map(|v| v.raw))
+    with_units_str(name, |s| Ok(f(scope, data, s)?.map(|v| v.raw)))
 }
 
-unsafe fn named_utf16_erased<C, F>(scope: &Scope<'_>, h: *mut Header, name: &[u16]) -> JsResult<Option<sys::JSValueRef>>
+unsafe fn named_utf16_erased<C, F>(
+    scope: &Scope<'_>,
+    h: *mut Header,
+    name: crate::StringUnits<'_>,
+) -> JsResult<Option<sys::JSValueRef>>
 where
     C: JsClass,
     F: for<'s> Fn(&Scope<'s>, &C::Data, &[u16]) -> JsResult<Option<Value<'s>>> + Copy + 'static,
 {
     let data = unsafe { hook_data::<C>(scope, h) }?;
     let f = unsafe { conjure::<F>() };
-    Ok(f(scope, data, name)?.map(|v| v.raw))
+    with_units_utf16(name, |u| Ok(f(scope, data, u)?.map(|v| v.raw)))
 }
 
-unsafe fn named_set_erased<C, F>(scope: &Scope<'_>, h: *mut Header, name: &[u16], v: sys::JSValueRef) -> JsResult<bool>
+unsafe fn named_set_erased<C, F>(
+    scope: &Scope<'_>,
+    h: *mut Header,
+    name: crate::StringUnits<'_>,
+    v: sys::JSValueRef,
+) -> JsResult<bool>
 where
     C: JsClass,
     F: for<'s> Fn(&Scope<'s>, &C::Data, &str, Value<'s>) -> JsResult<bool> + Copy + 'static,
 {
     let data = unsafe { hook_data::<C>(scope, h) }?;
-    unsafe { conjure::<F>()(scope, data, &String::from_utf16_lossy(name), Value::from_raw(scope.ctx, v)) }
+    let f = unsafe { conjure::<F>() };
+    let val = unsafe { Value::from_raw(scope.ctx, v) };
+    with_units_str(name, |s| f(scope, data, s, val))
 }
 
 unsafe fn named_set_utf16_erased<C, F>(
     scope: &Scope<'_>,
     h: *mut Header,
-    name: &[u16],
+    name: crate::StringUnits<'_>,
     v: sys::JSValueRef,
 ) -> JsResult<bool>
 where
@@ -2874,27 +2958,37 @@ where
     F: for<'s> Fn(&Scope<'s>, &C::Data, &[u16], Value<'s>) -> JsResult<bool> + Copy + 'static,
 {
     let data = unsafe { hook_data::<C>(scope, h) }?;
-    unsafe { conjure::<F>()(scope, data, name, Value::from_raw(scope.ctx, v)) }
+    let f = unsafe { conjure::<F>() };
+    let val = unsafe { Value::from_raw(scope.ctx, v) };
+    with_units_utf16(name, |u| f(scope, data, u, val))
 }
 
-unsafe fn named_delete_erased<C, F>(scope: &Scope<'_>, h: *mut Header, name: &[u16]) -> JsResult<bool>
+unsafe fn named_delete_erased<C, F>(
+    scope: &Scope<'_>,
+    h: *mut Header,
+    name: crate::StringUnits<'_>,
+) -> JsResult<bool>
 where
     C: JsClass,
     F: for<'s> Fn(&Scope<'s>, &C::Data, &str) -> JsResult<bool> + Copy + 'static,
 {
     let data = unsafe { hook_data::<C>(scope, h) }?;
     let f = unsafe { conjure::<F>() };
-    f(scope, data, &String::from_utf16_lossy(name))
+    with_units_str(name, |s| f(scope, data, s))
 }
 
-unsafe fn named_delete_utf16_erased<C, F>(scope: &Scope<'_>, h: *mut Header, name: &[u16]) -> JsResult<bool>
+unsafe fn named_delete_utf16_erased<C, F>(
+    scope: &Scope<'_>,
+    h: *mut Header,
+    name: crate::StringUnits<'_>,
+) -> JsResult<bool>
 where
     C: JsClass,
     F: for<'s> Fn(&Scope<'s>, &C::Data, &[u16]) -> JsResult<bool> + Copy + 'static,
 {
     let data = unsafe { hook_data::<C>(scope, h) }?;
     let f = unsafe { conjure::<F>() };
-    f(scope, data, name)
+    with_units_utf16(name, |u| f(scope, data, u))
 }
 
 unsafe fn names_erased<C, F>(scope: &Scope<'_>, h: *mut Header) -> JsResult<Vec<JsString>>
@@ -2938,6 +3032,26 @@ fn array_index(name: &[u16]) -> Option<u32> {
         n = n * 10 + (c - b'0' as u16) as u64;
     }
     (n < u32::MAX as u64).then_some(n as u32)
+}
+
+#[inline]
+fn array_index_units(name: crate::StringUnits<'_>) -> Option<u32> {
+    match name {
+        crate::StringUnits::Latin1(bytes) => {
+            if bytes.is_empty() || bytes.len() > 10 || (bytes.len() > 1 && bytes[0] == b'0') {
+                return None;
+            }
+            let mut n: u64 = 0;
+            for &c in bytes {
+                if !c.is_ascii_digit() {
+                    return None;
+                }
+                n = n * 10 + (c - b'0') as u64;
+            }
+            (n < u32::MAX as u64).then_some(n as u32)
+        }
+        crate::StringUnits::Utf16(u) => array_index(u),
+    }
 }
 
 /// Shared prologue of the property hooks: realm scope, payload header and the
@@ -3188,15 +3302,34 @@ unsafe extern "C" fn get_property_hook(
     name: sys::JSStringRef,
     exc: *mut sys::JSValueRef,
 ) -> sys::JSValueRef {
-    if unsafe { ordinary_only_on(object) } {
-        return ptr::null();
+    let h = unsafe { sys::JSObjectGetPrivate(object) } as *mut Header;
+    if let Some(state) = unsafe { hook_state_of(h) } {
+        if state.ordinary_only.get() {
+            return ptr::null();
+        }
+        if state.placeholders.get() == 0 {
+            let hooks = unsafe { &(*(*h).info).def.hooks };
+            if let Some(filter) = hooks.named_filter {
+                let units = unsafe { hook_name_units(name) };
+                if hooks.indexed.is_none() || array_index_units(units).is_none() {
+                    let nu = match units {
+                        crate::StringUnits::Latin1(b) => crate::realm::NameUnits::Latin1(b),
+                        crate::StringUnits::Utf16(u) => crate::realm::NameUnits::Utf16(u),
+                    };
+                    if !unsafe { filter(h, nu) } {
+                        return ptr::null();
+                    }
+                }
+            }
+        }
     }
     unsafe {
-        guard_in(ctx, wrapper_realm(object), exc, ptr::null(), |scope| {
+        let candidate = (!h.is_null() && (*h).tag == PayloadTag::Wrapper).then(|| &(*h).realm_ref);
+        guard_in(ctx, candidate, exc, ptr::null(), |scope| {
             let Some(hc) = hook_ctx(scope, object) else { return Ok(ptr::null()) };
-            let units = utf16_of(name);
+            let units = hook_name_units(name);
             let get = |scope: &Scope<'_>| -> JsResult<sys::JSValueRef> {
-                if let Some(idx) = array_index(units) {
+                if let Some(idx) = array_index_units(units) {
                     if let Some(f) = hc.indexed {
                         return Ok(f(scope, hc.header, idx)?.unwrap_or(ptr::null()));
                     }
@@ -3249,7 +3382,7 @@ unsafe extern "C" fn own_value_hook(
                 return Ok(ptr::null());
             }
             let Some(f) = (*info).def.own_value else { return Ok(ptr::null()) };
-            let units = utf16_of(name);
+            let units = hook_name_units(name);
             let get = |scope: &Scope<'_>| -> JsResult<sys::JSValueRef> { Ok(f(scope, h, units)?.unwrap_or(ptr::null())) };
             if !crate::realm::is_scope_realm(realm, scope) {
                 return match in_receiver_realm(realm, get) {
@@ -3361,7 +3494,7 @@ unsafe extern "C" fn set_by_index_hook(
                 }
                 return Ok(true);
             };
-            let set = |scope: &Scope<'_>| f(scope, hc.header, name, value);
+            let set = |scope: &Scope<'_>| f(scope, hc.header, crate::StringUnits::Utf16(name), value);
             if let Some(realm) = hc.foreign_realm(scope) {
                 return in_receiver_realm(realm, set);
             }
@@ -3517,7 +3650,7 @@ pub(crate) unsafe extern "C" fn named_properties_get(
             if on_prototype_chain(ctx, object, name) {
                 return Ok(ptr::null());
             }
-            let value = named.resolve(scope, &String::from_utf16_lossy(utf16_of(name)))?;
+            let value = with_units_str(hook_name_units(name), |s| named.resolve(scope, s))?;
             Ok(value.map_or(ptr::null(), |v| v.raw))
         })
     }
@@ -3538,8 +3671,8 @@ unsafe extern "C" fn define_own_property_hook(
     unsafe {
         guard_in(ctx, wrapper_realm(object), exc, false, |scope| {
             let Some(hc) = hook_ctx(scope, object) else { return Ok(false) };
-            let units = utf16_of(name);
-            if hc.indexed.is_some() && array_index(units).is_some() {
+            let units = hook_name_units(name);
+            if hc.indexed.is_some() && array_index_units(units).is_some() {
                 if hc.named_set.is_none() || is_accessor {
                     // WebIDL LegacyPlatformObject [[DefineOwnProperty]]: an array index without an
                     // indexed setter cannot be defined, and with a setter an accessor descriptor
@@ -3589,8 +3722,8 @@ unsafe extern "C" fn set_property_hook(
     unsafe {
         guard_in(ctx, wrapper_realm(object), exc, false, |scope| {
             let Some(hc) = hook_ctx(scope, object) else { return Ok(false) };
-            let units = utf16_of(name);
-            if hc.indexed.is_some() && array_index(units).is_some() && hc.named_set.is_none() {
+            let units = hook_name_units(name);
+            if hc.indexed.is_some() && array_index_units(units).is_some() && hc.named_set.is_none() {
                 // Indexed properties without a setter are read-only, and no
                 // index past the end can be defined either.
                 if hc.legacy && !has_ordinary_property(scope, object, name) {
@@ -3650,11 +3783,11 @@ unsafe fn refused_delete(
     hc: &HookCtx,
     object: sys::JSObjectRef,
     name: sys::JSStringRef,
-    units: &[u16],
+    units: crate::StringUnits<'_>,
 ) -> JsResult<bool> {
     unsafe {
         let supported = |scope: &Scope<'_>| -> JsResult<bool> {
-            if let (Some(idx), Some(f)) = (array_index(units), hc.indexed) {
+            if let (Some(idx), Some(f)) = (array_index_units(units), hc.indexed) {
                 return Ok(f(scope, hc.header, idx)?.is_some());
             }
             let Some(f) = hc.named else { return Ok(false) };
@@ -3674,7 +3807,7 @@ unsafe fn refused_delete(
         };
         // An own property (an expando set before the name became supported)
         // shadows a named property: the ordinary [[Delete]] decides.
-        let index = array_index(units).is_some() && hc.indexed.is_some();
+        let index = array_index_units(units).is_some() && hc.indexed.is_some();
         Ok(supported && (index || !has_ordinary_property(scope, object, name)))
     }
 }
@@ -3691,7 +3824,7 @@ unsafe extern "C" fn delete_property_hook(
     unsafe {
         guard_in(ctx, wrapper_realm(object), exc, false, |scope| {
             let Some(hc) = hook_ctx(scope, object) else { return Ok(false) };
-            let units = utf16_of(name);
+            let units = hook_name_units(name);
 
             // WebIDL [[Delete]] of a legacy platform object: false for a
             // supported index, and for a visible named property when there is
@@ -3704,7 +3837,7 @@ unsafe extern "C" fn delete_property_hook(
                         refuse(ctx);
                         return Ok(false);
                     }
-                    if hc.indexed.is_some() && array_index(units).is_some() {
+                    if hc.indexed.is_some() && array_index_units(units).is_some() {
                         return Ok(false);
                     }
                 }

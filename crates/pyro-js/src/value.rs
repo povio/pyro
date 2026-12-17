@@ -346,7 +346,7 @@ impl<'s> Object<'s> {
     }
 
     pub fn get(&self, name: &str) -> JsResult<Value<'s>> {
-        self.get_js(&JsString::new(name))
+        crate::string::with_prop_key(name, |raw| self.get_raw_name(raw))
     }
 
     pub fn get_js(&self, name: &JsString) -> JsResult<Value<'s>> {
@@ -385,7 +385,7 @@ impl<'s> Object<'s> {
     }
 
     pub fn set(&self, name: &str, value: Value<'_>) -> JsResult<()> {
-        self.set_with(&JsString::new(name), value, sys::kJSPropertyAttributeNone)
+        crate::string::with_prop_key(name, |raw| self.set_raw_name(raw, value, sys::kJSPropertyAttributeNone))
     }
 
     pub fn set_with(&self, name: &JsString, value: Value<'_>, attrs: sys::JSPropertyAttributes) -> JsResult<()> {
@@ -423,7 +423,7 @@ impl<'s> Object<'s> {
 
     pub fn has(&self, name: &str) -> bool {
         let _pool = crate::autorelease::Pool::new();
-        unsafe { sys::JSObjectHasProperty(self.ctx, self.raw, JsString::new(name).as_raw()) }
+        crate::string::with_prop_key(name, |raw| unsafe { sys::JSObjectHasProperty(self.ctx, self.raw, raw) })
     }
 
     /// [`Object::has`] for a constant name (see [`Object::get_atom`]).
@@ -435,7 +435,9 @@ impl<'s> Object<'s> {
     pub fn delete(&self, name: &str) -> JsResult<bool> {
         let _pool = crate::autorelease::Pool::new();
         let mut exc = ptr::null();
-        let r = unsafe { sys::JSObjectDeleteProperty(self.ctx, self.raw, JsString::new(name).as_raw(), &mut exc) };
+        let r = crate::string::with_prop_key(name, |raw| unsafe {
+            sys::JSObjectDeleteProperty(self.ctx, self.raw, raw, &mut exc)
+        });
         check(self.ctx, exc).map(|_| r)
     }
 
