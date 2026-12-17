@@ -21,16 +21,17 @@
 //! Not done: delegation to other origins through Permissions-Policy, `Sec-CH-Width`, and the real
 //! viewport/DPR values.
 
-use std::collections::{HashMap, HashSet};
-
 use http::{HeaderMap, HeaderName, HeaderValue};
+use rustc_hash::FxHashMap;
 use url::Url;
+
+use crate::client::{origin_key_ref, url_origin_eq_str, OriginKey, OriginKeyLike, OriginKeyRef};
 
 pub(crate) const ACCEPT_CH: HeaderName = HeaderName::from_static("accept-ch");
 pub(crate) const CRITICAL_CH: HeaderName = HeaderName::from_static("critical-ch");
 
 /// The hint headers a page can ask for, in the lowercase names `Accept-CH` lists them by.
-const KNOWN: &[&str] = &[
+const KNOWN: [&str; 25] = [
     "device-memory",
     "sec-ch-device-memory",
     "dpr",
@@ -57,6 +58,118 @@ const KNOWN: &[&str] = &[
     "sec-ch-ua-bitness",
     "sec-ch-ua-wow64",
 ];
+
+/// Parallel to [`KNOWN`]: precomputed Permissions Policy feature names (zero allocation).
+const KNOWN_FEATURES: [&str; 25] = [
+    "ch-device-memory",
+    "ch-device-memory",
+    "ch-dpr",
+    "ch-dpr",
+    "ch-viewport-width",
+    "ch-viewport-width",
+    "ch-viewport-height",
+    "ch-width",
+    "ch-width",
+    "ch-rtt",
+    "ch-downlink",
+    "ch-ect",
+    "ch-prefers-color-scheme",
+    "ch-prefers-reduced-motion",
+    "ch-prefers-reduced-transparency",
+    "ch-ua",
+    "ch-ua-arch",
+    "ch-ua-platform",
+    "ch-ua-model",
+    "ch-ua-mobile",
+    "ch-ua-full-version",
+    "ch-ua-full-version-list",
+    "ch-ua-platform-version",
+    "ch-ua-bitness",
+    "ch-ua-wow64",
+];
+
+/// Parallel to [`KNOWN`]: pre-validated static `HeaderName`s.
+const KNOWN_HEADERS: [HeaderName; 25] = [
+    HeaderName::from_static("device-memory"),
+    HeaderName::from_static("sec-ch-device-memory"),
+    HeaderName::from_static("dpr"),
+    HeaderName::from_static("sec-ch-dpr"),
+    HeaderName::from_static("viewport-width"),
+    HeaderName::from_static("sec-ch-viewport-width"),
+    HeaderName::from_static("sec-ch-viewport-height"),
+    HeaderName::from_static("width"),
+    HeaderName::from_static("sec-ch-width"),
+    HeaderName::from_static("rtt"),
+    HeaderName::from_static("downlink"),
+    HeaderName::from_static("ect"),
+    HeaderName::from_static("sec-ch-prefers-color-scheme"),
+    HeaderName::from_static("sec-ch-prefers-reduced-motion"),
+    HeaderName::from_static("sec-ch-prefers-reduced-transparency"),
+    HeaderName::from_static("sec-ch-ua"),
+    HeaderName::from_static("sec-ch-ua-arch"),
+    HeaderName::from_static("sec-ch-ua-platform"),
+    HeaderName::from_static("sec-ch-ua-model"),
+    HeaderName::from_static("sec-ch-ua-mobile"),
+    HeaderName::from_static("sec-ch-ua-full-version"),
+    HeaderName::from_static("sec-ch-ua-full-version-list"),
+    HeaderName::from_static("sec-ch-ua-platform-version"),
+    HeaderName::from_static("sec-ch-ua-bitness"),
+    HeaderName::from_static("sec-ch-ua-wow64"),
+];
+
+#[inline]
+fn known_index(name: &str) -> Option<usize> {
+    KNOWN.iter().position(|k| k.eq_ignore_ascii_case(name))
+}
+
+#[inline]
+fn policy_feature_static(name: &str) -> Option<&'static str> {
+    KNOWN.iter().position(|&k| k == name).map(|i| KNOWN_FEATURES[i])
+}
+
+/// Compact `Copy` bitmask over [`KNOWN`] (25 hints fit in `u32`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HintSet(u32);
+
+impl HintSet {
+    pub(crate) const EMPTY: Self = Self(0);
+
+    #[inline]
+    fn from_names(names: &[&'static str]) -> Self {
+        let mut bits = 0u32;
+        for &name in names {
+            if let Some(i) = KNOWN.iter().position(|&k| k == name) {
+                bits |= 1u32 << i;
+            }
+        }
+        Self(bits)
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    fn contains_idx(self, idx: usize) -> bool {
+        (self.0 & (1u32 << idx)) != 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains(self, name: &str) -> bool {
+        known_index(name).is_some_and(|i| self.contains_idx(i))
+    }
+
+    #[inline]
+    fn for_each(self, mut f: impl FnMut(usize)) {
+        let mut bits = self.0;
+        while bits != 0 {
+            let idx = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            f(idx);
+        }
+    }
+}
 
 /// Brand lists of the default (not overridden) agent: Chromium's GREASE brand and Chromium.
 const BRANDS: &str = "\"Not.A/Brand\";v=\"99\", \"Chromium\";v=\"141\"";
@@ -224,10 +337,10 @@ pub(crate) fn parse_delegate_ch(content: &str) -> Vec<(&'static str, Vec<String>
     out
 }
 
-/// The hints each origin (serialized) asked for through `Accept-CH`.
+/// The hints each origin asked for through `Accept-CH`, stored as a compact `u32` bitmask.
 #[derive(Default)]
 pub(crate) struct Store {
-    by_origin: HashMap<String, HashSet<&'static str>>,
+    by_origin: FxHashMap<OriginKey, HintSet>,
 }
 
 impl Store {
@@ -246,24 +359,31 @@ impl Store {
         if !has_accept && (!has_clear || self.by_origin.is_empty()) {
             return;
         }
-        let origin = url.origin().ascii_serialization();
+        let key_ref = origin_key_ref(url);
         if has_accept {
             if let Some(hints) = parse_accept_ch(headers) {
-                if hints.is_empty() {
-                    self.by_origin.remove(&origin);
+                let set = HintSet::from_names(&hints);
+                if set.is_empty() {
+                    self.by_origin.remove(&key_ref as &dyn OriginKeyLike);
+                } else if let Some(slot) = self.by_origin.get_mut(&key_ref as &dyn OriginKeyLike) {
+                    *slot = set;
                 } else {
-                    self.by_origin.insert(origin.clone(), hints.into_iter().collect());
+                    self.by_origin.insert(OriginKey::from_url(url), set);
                 }
             }
         }
         if has_clear && clears_hints(headers) {
-            self.by_origin.remove(&origin);
+            self.by_origin.remove(&key_ref as &dyn OriginKeyLike);
         }
     }
 
     /// The hints `url`'s origin has asked for (a navigation to it carries them).
-    pub(crate) fn hints_of(&self, url: &Url) -> HashSet<&'static str> {
-        self.by_origin.get(&url.origin().ascii_serialization()).cloned().unwrap_or_default()
+    pub(crate) fn hints_of(&self, url: &Url) -> HintSet {
+        if self.by_origin.is_empty() {
+            return HintSet::EMPTY;
+        }
+        let key_ref = origin_key_ref(url);
+        self.by_origin.get(&key_ref as &dyn OriginKeyLike).copied().unwrap_or(HintSet::EMPTY)
     }
 
     /// Client Hints Infrastructure, "Critical-CH": whether the navigation response (`headers`, of
@@ -277,16 +397,21 @@ impl Store {
         &self,
         url: &Url,
         headers: &HeaderMap,
-        before: &HashSet<&'static str>,
+        before: &HintSet,
         ua: bool,
         denied: &[String],
     ) -> bool {
-        let Some(now) = self.by_origin.get(&url.origin().ascii_serialization()) else { return false };
+        let key_ref = origin_key_ref(url);
+        let Some(&now) = self.by_origin.get(&key_ref as &dyn OriginKeyLike) else { return false };
+        let added = HintSet(now.0 & !before.0);
+        if added.is_empty() {
+            return false;
+        }
         parse_critical_ch(headers).into_iter().any(|name| {
-            now.contains(name)
-                && !before.contains(name)
+            let Some(idx) = known_index(name) else { return false };
+            added.contains_idx(idx)
                 && !(ua && matches!(name, "sec-ch-ua" | "sec-ch-ua-mobile" | "sec-ch-ua-platform"))
-                && !denied.iter().any(|f| *f == policy_feature(name))
+                && !denied.iter().any(|f| f == KNOWN_FEATURES[idx])
                 && value(name, ua, None, None).is_some()
         })
     }
@@ -304,18 +429,19 @@ impl Store {
         width_hint: Option<u32>,
         h: &mut HeaderMap,
     ) {
-        let target = url.origin().ascii_serialization();
-        if same_origin_top && target == delegation.top_origin {
+        if same_origin_top && url_origin_eq_str(url, &delegation.top_origin) {
             return;
         }
-        let Some(hints) = self.by_origin.get(&delegation.top_origin) else { return };
-        for &name in hints {
-            if delegation.allows(&policy_feature(name), &target) {
-                if let Some(v) = value(name, ua, viewport, width_hint) {
-                    h.entry(HeaderName::from_static(name)).or_insert(v);
+        let Some(top_ref) = OriginKeyRef::from_serialized(&delegation.top_origin) else { return };
+        let Some(&hints) = self.by_origin.get(&top_ref as &dyn OriginKeyLike) else { return };
+        let target = url.origin().ascii_serialization();
+        hints.for_each(|idx| {
+            if delegation.allows(KNOWN_FEATURES[idx], &target) {
+                if let Some(v) = value(KNOWN[idx], ua, viewport, width_hint) {
+                    h.entry(KNOWN_HEADERS[idx].clone()).or_insert(v);
                 }
             }
-        }
+        });
     }
 
     /// Adds the hints `url`'s origin asked for to `h` (a header the request has keeps its value).
@@ -336,15 +462,16 @@ impl Store {
         width_hint: Option<u32>,
         h: &mut HeaderMap,
     ) {
-        let Some(hints) = self.by_origin.get(&url.origin().ascii_serialization()) else { return };
-        for &name in hints {
-            if denied.iter().any(|f| *f == policy_feature(name)) {
-                continue;
+        let key_ref = origin_key_ref(url);
+        let Some(&hints) = self.by_origin.get(&key_ref as &dyn OriginKeyLike) else { return };
+        hints.for_each(|idx| {
+            if !denied.is_empty() && denied.iter().any(|f| f == KNOWN_FEATURES[idx]) {
+                return;
             }
-            if let Some(v) = value(name, ua, viewport, width_hint) {
-                h.entry(HeaderName::from_static(name)).or_insert(v);
+            if let Some(v) = value(KNOWN[idx], ua, viewport, width_hint) {
+                h.entry(KNOWN_HEADERS[idx].clone()).or_insert(v);
             }
-        }
+        });
     }
 }
 
@@ -415,8 +542,14 @@ impl ClientHintsMeta {
         let target = url.origin().ascii_serialization();
         let own = doc_origin == Some(target.as_str());
         let mut put = |name: &'static str| {
-            if denied.iter().any(|f| *f == policy_feature(name)) {
-                return;
+            if !denied.is_empty() {
+                if let Some(feat) = policy_feature_static(name) {
+                    if denied.iter().any(|f| f == feat) {
+                        return;
+                    }
+                } else if denied.iter().any(|f| *f == policy_feature(name)) {
+                    return;
+                }
             }
             if let Some(v) = value(name, ua, viewport, width_hint) {
                 h.entry(HeaderName::from_static(name)).or_insert(v);
@@ -480,22 +613,22 @@ mod tests {
         let mut other = Store::default();
         let m = response_headers("sec-ch-device-memory", "sec-ch-viewport-width");
         other.response(&url, &m, true, true);
-        assert!(!other.critical_restart(&url, &m, &HashSet::new(), true, &[]));
+        assert!(!other.critical_restart(&url, &m, &HintSet::EMPTY, true, &[]));
         // Neither does a hint the document's policy refuses, nor an overridden agent's UA hint.
         let mut policy = Store::default();
         let p = response_headers("sec-ch-device-memory", "sec-ch-device-memory");
         policy.response(&url, &p, true, true);
-        assert!(!policy.critical_restart(&url, &p, &HashSet::new(), true, &["ch-device-memory".to_owned()]));
+        assert!(!policy.critical_restart(&url, &p, &HintSet::EMPTY, true, &["ch-device-memory".to_owned()]));
         let mut ua = Store::default();
         let u = response_headers("sec-ch-ua-arch", "sec-ch-ua-arch");
         ua.response(&url, &u, true, true);
-        assert!(!ua.critical_restart(&url, &u, &HashSet::new(), false, &[]));
+        assert!(!ua.critical_restart(&url, &u, &HintSet::EMPTY, false, &[]));
         // A response that clears what it sets leaves nothing to restart for.
         let mut cleared = Store::default();
         let mut c = response_headers("sec-ch-device-memory", "sec-ch-device-memory");
         c.insert(crate::dictionary::CLEAR_SITE_DATA, HeaderValue::from_static("\"cache\""));
         cleared.response(&url, &c, true, true);
-        assert!(!cleared.critical_restart(&url, &c, &HashSet::new(), true, &[]));
+        assert!(!cleared.critical_restart(&url, &c, &HintSet::EMPTY, true, &[]));
     }
 
     #[test]

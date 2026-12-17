@@ -16,6 +16,7 @@
 //! violation of a redirected request reports the URL before its redirects, and IP-address hosts
 //! match literally.
 
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
 use url::Url;
@@ -81,13 +82,36 @@ enum ParsedPath {
     Exact(String),
 }
 
+#[inline]
+fn intern_scheme(s: &str) -> Cow<'static, str> {
+    if s.eq_ignore_ascii_case("https") {
+        Cow::Borrowed("https")
+    } else if s.eq_ignore_ascii_case("http") {
+        Cow::Borrowed("http")
+    } else if s.eq_ignore_ascii_case("data") {
+        Cow::Borrowed("data")
+    } else if s.eq_ignore_ascii_case("blob") {
+        Cow::Borrowed("blob")
+    } else if s.eq_ignore_ascii_case("wss") {
+        Cow::Borrowed("wss")
+    } else if s.eq_ignore_ascii_case("ws") {
+        Cow::Borrowed("ws")
+    } else if s.eq_ignore_ascii_case("mediastream") {
+        Cow::Borrowed("mediastream")
+    } else if s.eq_ignore_ascii_case("filesystem") {
+        Cow::Borrowed("filesystem")
+    } else {
+        Cow::Owned(s.to_ascii_lowercase())
+    }
+}
+
 #[derive(Clone, Debug)]
 enum ParsedSource {
     Wildcard,
     SelfKw,
-    Scheme(String),
+    Scheme(Cow<'static, str>),
     Host {
-        scheme: Option<String>,
+        scheme: Option<Cow<'static, str>>,
         host: ParsedHost,
         port: ParsedPort,
         path: ParsedPath,
@@ -124,35 +148,71 @@ impl ParsedDirective {
                 continue;
             }
             if expr.starts_with('\'') {
-                if expr.eq_ignore_ascii_case("'self'") {
-                    p.url_sources.push(ParsedSource::SelfKw);
-                } else if expr.eq_ignore_ascii_case("'unsafe-inline'") {
-                    p.flags |= KW_UNSAFE_INLINE;
-                } else if expr.eq_ignore_ascii_case("'unsafe-eval'") {
-                    p.flags |= KW_UNSAFE_EVAL;
-                } else if expr.eq_ignore_ascii_case("'wasm-unsafe-eval'") {
-                    p.flags |= KW_WASM_UNSAFE_EVAL;
-                } else if expr.eq_ignore_ascii_case("'trusted-types-eval'") {
-                    p.flags |= KW_TRUSTED_TYPES_EVAL;
-                } else if expr.eq_ignore_ascii_case("'strict-dynamic'") {
-                    p.flags |= KW_STRICT_DYNAMIC;
-                } else if expr.eq_ignore_ascii_case("'strict-dynamic-url'") {
-                    p.flags |= KW_STRICT_DYNAMIC_URL;
-                } else if expr.eq_ignore_ascii_case("'unsafe-hashes'") {
-                    p.flags |= KW_UNSAFE_HASHES;
-                } else if expr.eq_ignore_ascii_case("'report-sample'") {
-                    p.flags |= KW_REPORT_SAMPLE;
-                } else if expr.eq_ignore_ascii_case("'inline-speculation-rules'") {
-                    p.flags |= KW_INLINE_SPECULATION_RULES;
-                } else if expr.eq_ignore_ascii_case("'unsafe-webtransport-hashes'") {
-                    p.flags |= KW_UNSAFE_WEBTRANSPORT_HASHES;
-                } else if expr.eq_ignore_ascii_case("'report-sha256'") {
-                    p.flags |= KW_REPORT_SHA256;
-                } else if expr.eq_ignore_ascii_case("'report-sha384'") {
-                    p.flags |= KW_REPORT_SHA384;
-                } else if expr.eq_ignore_ascii_case("'report-sha512'") {
-                    p.flags |= KW_REPORT_SHA512;
-                } else if let Some(n) = nonce_value(expr) {
+                let matched_kw = match expr.len() {
+                    6 if expr.eq_ignore_ascii_case("'self'") => {
+                        p.url_sources.push(ParsedSource::SelfKw);
+                        true
+                    }
+                    13 if expr.eq_ignore_ascii_case("'unsafe-eval'") => {
+                        p.flags |= KW_UNSAFE_EVAL;
+                        true
+                    }
+                    15 => {
+                        if expr.eq_ignore_ascii_case("'unsafe-inline'") {
+                            p.flags |= KW_UNSAFE_INLINE;
+                            true
+                        } else if expr.eq_ignore_ascii_case("'unsafe-hashes'") {
+                            p.flags |= KW_UNSAFE_HASHES;
+                            true
+                        } else if expr.eq_ignore_ascii_case("'report-sample'") {
+                            p.flags |= KW_REPORT_SAMPLE;
+                            true
+                        } else if expr.eq_ignore_ascii_case("'report-sha256'") {
+                            p.flags |= KW_REPORT_SHA256;
+                            true
+                        } else if expr.eq_ignore_ascii_case("'report-sha384'") {
+                            p.flags |= KW_REPORT_SHA384;
+                            true
+                        } else if expr.eq_ignore_ascii_case("'report-sha512'") {
+                            p.flags |= KW_REPORT_SHA512;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    16 if expr.eq_ignore_ascii_case("'strict-dynamic'") => {
+                        p.flags |= KW_STRICT_DYNAMIC;
+                        true
+                    }
+                    18 if expr.eq_ignore_ascii_case("'wasm-unsafe-eval'") => {
+                        p.flags |= KW_WASM_UNSAFE_EVAL;
+                        true
+                    }
+                    20 => {
+                        if expr.eq_ignore_ascii_case("'trusted-types-eval'") {
+                            p.flags |= KW_TRUSTED_TYPES_EVAL;
+                            true
+                        } else if expr.eq_ignore_ascii_case("'strict-dynamic-url'") {
+                            p.flags |= KW_STRICT_DYNAMIC_URL;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    26 if expr.eq_ignore_ascii_case("'inline-speculation-rules'") => {
+                        p.flags |= KW_INLINE_SPECULATION_RULES;
+                        true
+                    }
+                    28 if expr.eq_ignore_ascii_case("'unsafe-webtransport-hashes'") => {
+                        p.flags |= KW_UNSAFE_WEBTRANSPORT_HASHES;
+                        true
+                    }
+                    _ => false,
+                };
+                if matched_kw {
+                    continue;
+                }
+                if let Some(n) = nonce_value(expr) {
                     p.nonces.push(n.to_owned());
                 } else if let Some((alg, val)) = hash_source(expr) {
                     p.hashes.push((alg, normalize_base64(val)));
@@ -171,12 +231,12 @@ impl ParsedDirective {
             }
             if let Some(name) = expr.strip_suffix(':') {
                 if is_scheme(name) {
-                    p.url_sources.push(ParsedSource::Scheme(name.to_ascii_lowercase()));
+                    p.url_sources.push(ParsedSource::Scheme(intern_scheme(name)));
                 }
                 continue;
             }
             let (scheme, rest) = match expr.find("://") {
-                Some(i) if is_scheme(&expr[..i]) => (Some(expr[..i].to_ascii_lowercase()), &expr[i + 3..]),
+                Some(i) if is_scheme(&expr[..i]) => (Some(intern_scheme(&expr[..i])), &expr[i + 3..]),
                 Some(_) => continue,
                 None => (None, expr.as_str()),
             };
@@ -266,39 +326,50 @@ fn is_ascii_ws(c: char) -> bool {
 /// grammar allows: ASCII whitespace and `%x21-7E`. One with another code point (a control
 /// byte, DEL, a non-ASCII character such as a curly quote) is ignored whole, as Chrome and
 /// Firefox do, and so are its `report-uri` / `report-to`.
+#[inline]
 pub fn is_valid_directive_text(directive: &str) -> bool {
-    directive.chars().all(|c| is_ascii_ws(c) || ('\u{21}'..='\u{7e}').contains(&c))
+    directive
+        .as_bytes()
+        .iter()
+        .all(|&b| matches!(b, b'\t' | b'\n' | 0x0c | b'\r' | 0x20..=0x7e))
 }
 
 impl Policy {
     /// Parses one serialized policy (no commas: a header value is a list, see
     /// [`PolicyList::add_header`]). The first directive of a name wins; names are lowercased.
     pub fn parse(text: &str, source: PolicySource, disposition: Disposition) -> Policy {
-        let mut directives: Vec<Directive> = Vec::new();
+        let mut directives: Vec<Directive> = Vec::with_capacity(8);
+        let mut has_block_all_mixed_content = false;
         for token in text.split(';') {
             let token = token.trim_matches(is_ascii_ws);
             if token.is_empty() || !is_valid_directive_text(token) {
                 continue;
             }
-            let (name, rest) = match token.find(is_ascii_ws) {
+            let (raw_name, rest) = match token.as_bytes().iter().position(|&b| matches!(b, b'\t' | b'\n' | 0x0c | b'\r' | b' ')) {
                 Some(i) => (&token[..i], &token[i..]),
                 None => (token, ""),
             };
-            let name = name.to_ascii_lowercase();
-            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            if raw_name.is_empty() || !raw_name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
                 continue;
             }
-            if directives.iter().any(|d| d.name == name) {
+            if directives.iter().any(|d| d.name.eq_ignore_ascii_case(raw_name)) {
                 continue;
             }
-            if source == PolicySource::Meta && matches!(name.as_str(), "report-uri" | "frame-ancestors" | "sandbox") {
+            if source == PolicySource::Meta
+                && (raw_name.eq_ignore_ascii_case("report-uri")
+                    || raw_name.eq_ignore_ascii_case("frame-ancestors")
+                    || raw_name.eq_ignore_ascii_case("sandbox"))
+            {
                 continue;
             }
-            let value: Vec<String> = rest.split(is_ascii_ws).filter(|v| !v.is_empty()).map(str::to_owned).collect();
+            let name = raw_name.to_ascii_lowercase();
+            if name == "block-all-mixed-content" {
+                has_block_all_mixed_content = true;
+            }
+            let value: Vec<String> = rest.split_ascii_whitespace().map(str::to_owned).collect();
             let parsed = ParsedDirective::parse(&value);
             directives.push(Directive { name, value, parsed });
         }
-        let has_block_all_mixed_content = directives.iter().any(|d| d.name == "block-all-mixed-content");
         Policy { directives, disposition, source, text: text.trim_matches(is_ascii_ws).to_owned(), has_block_all_mixed_content }
     }
 

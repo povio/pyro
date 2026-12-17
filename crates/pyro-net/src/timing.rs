@@ -401,18 +401,22 @@ pub(crate) fn note_timing_allow(url: &url::Url, headers: &http::HeaderMap, origi
     }
 }
 
+const TIMING_ALLOW_ORIGIN: http::HeaderName = http::HeaderName::from_static("timing-allow-origin");
+
 /// Fetch "TAO check" of one hop: `url`'s response passes for `origin` (the
 /// requesting document's serialized origin) when it is same-origin or its
 /// `Timing-Allow-Origin` lists `*` or that origin.
 pub fn timing_allowed(url: &url::Url, headers: &http::HeaderMap, origin: &str) -> bool {
-    let listed = headers
-        .get_all("timing-allow-origin")
+    if crate::client::url_origin_eq_str(url, origin) {
+        return true;
+    }
+    headers
+        .get_all(&TIMING_ALLOW_ORIGIN)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
         .map(str::trim)
-        .any(|v| v == "*" || v == origin);
-    listed || url.origin().ascii_serialization() == origin
+        .any(|v| v == "*" || v == origin)
 }
 
 #[cfg(test)]

@@ -438,17 +438,60 @@ fn next_mask_key() -> [u8; 4] {
     (v as u32).to_ne_bytes()
 }
 
-/// Applies a 4-byte WebSocket XOR mask in 8-byte chunks.
+/// Copies `payload` into `out`'s spare capacity while applying a 4-byte WebSocket XOR mask
+/// in a single pass (64-byte unrolled NEON on aarch64, 8-byte SWAR elsewhere).
 #[inline]
-fn apply_mask(buf: &mut [u8], key: [u8; 4]) {
-    let key8 = u64::from_ne_bytes([key[0], key[1], key[2], key[3], key[0], key[1], key[2], key[3]]);
-    let (chunks, rem) = buf.as_chunks_mut::<8>();
-    for chunk in chunks {
-        let w = u64::from_ne_bytes(*chunk) ^ key8;
-        *chunk = w.to_ne_bytes();
+fn copy_masked_into(out: &mut Vec<u8>, payload: &[u8], key: [u8; 4]) {
+    let len = payload.len();
+    if len == 0 {
+        return;
     }
-    for (i, b) in rem.iter_mut().enumerate() {
-        *b ^= key[i & 3];
+    out.reserve(len);
+    let start = out.len();
+    let src = payload.as_ptr();
+    let dst = out.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+    let mut i = 0usize;
+
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: aarch64 always supports NEON; `src` is valid for `len` bytes, `dst` is uniquely
+    // owned spare capacity of at least `len` bytes, and `src`/`dst` do not overlap.
+    unsafe {
+        use std::arch::aarch64::*;
+        let key16 = [
+            key[0], key[1], key[2], key[3], key[0], key[1], key[2], key[3],
+            key[0], key[1], key[2], key[3], key[0], key[1], key[2], key[3],
+        ];
+        let k = vld1q_u8(key16.as_ptr());
+        while i + 64 <= len {
+            let v0 = veorq_u8(vld1q_u8(src.add(i)), k);
+            let v1 = veorq_u8(vld1q_u8(src.add(i + 16)), k);
+            let v2 = veorq_u8(vld1q_u8(src.add(i + 32)), k);
+            let v3 = veorq_u8(vld1q_u8(src.add(i + 48)), k);
+            vst1q_u8(dst.add(i), v0);
+            vst1q_u8(dst.add(i + 16), v1);
+            vst1q_u8(dst.add(i + 32), v2);
+            vst1q_u8(dst.add(i + 48), v3);
+            i += 64;
+        }
+        while i + 16 <= len {
+            vst1q_u8(dst.add(i), veorq_u8(vld1q_u8(src.add(i)), k));
+            i += 16;
+        }
+    }
+
+    // SAFETY: `i <= len`, `src` and `dst` are valid for `len` bytes and non-overlapping.
+    unsafe {
+        let key8 = u64::from_ne_bytes([key[0], key[1], key[2], key[3], key[0], key[1], key[2], key[3]]);
+        while i + 8 <= len {
+            let w = src.add(i).cast::<u64>().read_unaligned() ^ key8;
+            dst.add(i).cast::<u64>().write_unaligned(w);
+            i += 8;
+        }
+        while i < len {
+            dst.add(i).write(*src.add(i) ^ key[i & 3]);
+            i += 1;
+        }
+        out.set_len(start + len);
     }
 }
 
@@ -469,9 +512,7 @@ fn encode_frame(opcode: u8, rsv1: bool, payload: &[u8]) -> Vec<u8> {
     }
     let key = next_mask_key();
     out.extend_from_slice(&key);
-    let start = out.len();
-    out.extend_from_slice(payload);
-    apply_mask(&mut out[start..], key);
+    copy_masked_into(&mut out, payload, key);
     out
 }
 

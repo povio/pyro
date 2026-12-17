@@ -10,7 +10,7 @@
 //! responses).
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -731,12 +731,10 @@ impl Shared {
             };
             let dictionaries = self.dictionaries.lock().unwrap();
             if let Some((dict, id)) = dictionaries.best(req.top_level_site.as_deref(), &req.url, dest, wall_time()) {
-                if let Ok(v) = HeaderValue::from_str(&crate::dictionary::hash_header(&dict.hash)) {
-                    h.insert(crate::dictionary::AVAILABLE_DICTIONARY, v);
-                    offered = true;
-                    if let Some(v) = id.and_then(crate::dictionary::id_header) {
-                        h.insert(crate::dictionary::DICTIONARY_ID, v);
-                    }
+                h.insert(crate::dictionary::AVAILABLE_DICTIONARY, dict.hash_header.clone());
+                offered = true;
+                if let Some(v) = id.and_then(crate::dictionary::id_header) {
+                    h.insert(crate::dictionary::DICTIONARY_ID, v);
                 }
             }
         }
@@ -870,6 +868,28 @@ fn request_cookie_partition<'a>(request: &'a Request, url: &Url) -> Option<Cow<'
     }
 }
 
+/// Stack-backed cache partition key (`"{top}\n{frame}[\nx]"`): avoids a heap `String`
+/// allocation on every fetch/cache lookup while falling back to `Heap` for >256-byte keys.
+enum CachePartition {
+    Stack { buf: [u8; 256], len: usize },
+    Heap(String),
+}
+
+impl std::ops::Deref for CachePartition {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        match self {
+            CachePartition::Stack { buf, len } => {
+                // SAFETY: `buf[..*len]` is assembled exclusively from valid UTF-8 `&str` slices.
+                unsafe { std::str::from_utf8_unchecked(&buf[..*len]) }
+            }
+            CachePartition::Heap(s) => s.as_str(),
+        }
+    }
+}
+
 /// Fetch "HTTP cache partitions" key of a hop to `url`: the top-level site and the site of the frame
 /// that makes the request (Chrome's network isolation key), so that a cross-site iframe's loads of
 /// its own URLs are not the embedder's (an embedder could probe what its frame loaded). A
@@ -878,7 +898,7 @@ fn request_cookie_partition<'a>(request: &'a Request, url: &Url) -> Option<Cow<'
 ///
 /// `initiator_site`: the site of the request's origin as it was handed in (a CORS redirect to another
 /// origin taints `request.origin` to "null" for the later hops, which are still the same frame's).
-fn cache_partition(request: &Request, url: &Url, initiator_site: Option<&str>) -> Option<String> {
+fn cache_partition(request: &Request, url: &Url, initiator_site: Option<&str>) -> Option<CachePartition> {
     let top = request_cookie_partition(request, url)?;
     let is_nav = request.mode == RequestMode::Navigate;
     let frame: Cow<'_, str> = match request.destination {
@@ -887,14 +907,32 @@ fn cache_partition(request: &Request, url: &Url, initiator_site: Option<&str>) -
     };
     let top_nav = request.destination == Destination::Document && is_nav;
     let cross_ancestor = request.cross_site_ancestor || (!top_nav && top.as_ref() != frame.as_ref());
-    let mut out = String::with_capacity(top.len() + frame.len() + if cross_ancestor { 3 } else { 1 });
-    out.push_str(&top);
-    out.push('\n');
-    out.push_str(&frame);
-    if cross_ancestor {
-        out.push_str("\nx");
+    let extra = if cross_ancestor { 3 } else { 1 };
+    let total = top.len() + frame.len() + extra;
+    if total <= 256 {
+        let mut buf = [0u8; 256];
+        let mut pos = 0;
+        buf[pos..pos + top.len()].copy_from_slice(top.as_bytes());
+        pos += top.len();
+        buf[pos] = b'\n';
+        pos += 1;
+        buf[pos..pos + frame.len()].copy_from_slice(frame.as_bytes());
+        pos += frame.len();
+        if cross_ancestor {
+            buf[pos..pos + 2].copy_from_slice(b"\nx");
+            pos += 2;
+        }
+        Some(CachePartition::Stack { buf, len: pos })
+    } else {
+        let mut out = String::with_capacity(total);
+        out.push_str(&top);
+        out.push('\n');
+        out.push_str(&frame);
+        if cross_ancestor {
+            out.push_str("\nx");
+        }
+        Some(CachePartition::Heap(out))
     }
-    Some(out)
 }
 
 /// The jar a request reads its cookies from and stores them in: the ephemeral one of a credentialless
@@ -2211,18 +2249,64 @@ impl<'a> PoolKeyRef<'a> {
     }
 }
 
-/// Zero-allocation borrowed lookup key for per-origin semaphore and H2 origin tracking on `Io`.
+/// Zero-allocation borrowed lookup key for per-origin tables across `pyro-net`.
 #[derive(Clone, Debug, Eq)]
-struct OriginKey {
-    scheme: String,
-    host: String,
-    port: u16,
+pub(crate) struct OriginKey {
+    pub(crate) scheme: String,
+    pub(crate) host: String,
+    pub(crate) port: u16,
+}
+
+impl OriginKey {
+    #[inline]
+    pub(crate) fn from_url(url: &Url) -> Self {
+        let r = origin_key_ref(url);
+        OriginKey { scheme: r.0.to_owned(), host: r.1.to_owned(), port: r.2 }
+    }
+
+    #[inline]
+    pub(crate) fn matches_url(&self, url: &Url) -> bool {
+        self.parts() == origin_key_ref(url).parts()
+    }
 }
 
 #[derive(Copy, Clone)]
-struct OriginKeyRef<'a>(&'a str, &'a str, u16);
+pub(crate) struct OriginKeyRef<'a>(pub(crate) &'a str, pub(crate) &'a str, pub(crate) u16);
 
-trait OriginKeyLike {
+impl<'a> OriginKeyRef<'a> {
+    /// Parses a serialized tuple origin (`scheme://host[:port]`) without allocating.
+    #[inline]
+    pub(crate) fn from_serialized(origin: &'a str) -> Option<Self> {
+        let (scheme, rest) = origin.split_once("://")?;
+        let default_port = match scheme {
+            "http" | "ws" => 80,
+            "https" | "wss" => 443,
+            "ftp" => 21,
+            _ => return None,
+        };
+        let (host, port_opt) = if rest.starts_with('[') {
+            let end = rest.find(']')?;
+            let host = &rest[..=end];
+            let tail = &rest[end + 1..];
+            if tail.is_empty() {
+                (host, None)
+            } else {
+                (host, Some(tail.strip_prefix(':')?))
+            }
+        } else if let Some((h, p)) = rest.split_once(':') {
+            (h, Some(p))
+        } else {
+            (rest, None)
+        };
+        let port = match port_opt {
+            Some(p) => p.parse::<u16>().ok()?,
+            None => default_port,
+        };
+        Some(OriginKeyRef(scheme, host, port))
+    }
+}
+
+pub(crate) trait OriginKeyLike {
     fn parts(&self) -> (&str, &str, u16);
 }
 
@@ -2278,8 +2362,44 @@ impl std::hash::Hash for dyn OriginKeyLike + '_ {
 }
 
 #[inline]
-fn origin_key_ref(url: &Url) -> OriginKeyRef<'_> {
+pub(crate) fn origin_key_ref(url: &Url) -> OriginKeyRef<'_> {
     OriginKeyRef(url.scheme(), url.host_str().unwrap_or(""), url.port_or_known_default().unwrap_or(0))
+}
+
+/// Zero-allocation check equivalent to `url.origin().ascii_serialization() == origin`.
+#[inline]
+pub(crate) fn url_origin_eq_str(url: &Url, origin: &str) -> bool {
+    let scheme = url.scheme();
+    if !matches!(scheme, "http" | "https" | "ws" | "wss" | "ftp") {
+        return url.origin().ascii_serialization() == origin;
+    }
+    let Some(host) = url.host_str() else {
+        return origin == "null";
+    };
+    let Some(rest) = origin.strip_prefix(scheme).and_then(|s| s.strip_prefix("://")) else {
+        return false;
+    };
+    let Some(tail) = rest.strip_prefix(host) else {
+        return false;
+    };
+    match url.port() {
+        None => tail.is_empty(),
+        Some(port) => {
+            let Some(p) = tail.strip_prefix(':') else { return false };
+            let mut buf = [0u8; 5];
+            let mut n = port;
+            let mut i = 5;
+            loop {
+                i -= 1;
+                buf[i] = b'0' + (n % 10) as u8;
+                n /= 10;
+                if n == 0 {
+                    break;
+                }
+            }
+            p.as_bytes() == &buf[i..]
+        }
+    }
 }
 
 struct Io {
@@ -3060,7 +3180,7 @@ fn login_status_allowed(req: &Request, url: &Url) -> bool {
         Destination::Document => true,
         // A nested navigation (frame, fenced frame, object, embed) is not the top-level one.
         Destination::Iframe | Destination::Object | Destination::Embed => false,
-        _ => req.top_level_site.is_some() && req.top_level_site == crate::cookies::partition_key(url),
+        _ => req.top_level_site.as_deref().is_some_and(|top| crate::cookies::partition_key_matches(url, top)),
     }
 }
 
@@ -3524,7 +3644,12 @@ impl Io {
     ) -> Result<(), NetError> {
         let origin_url = req.origin.as_deref().and_then(|o| Url::parse(o).ok());
         // The requesting frame's site, before a cross-origin redirect taints `req.origin`.
-        let initiator_site = origin_url.as_ref().and_then(crate::cookies::partition_key);
+        // When it already matches `req.top_level_site` (same-site fetches), borrow it without allocating.
+        let (initiator_site_owned, initiator_same_as_top) = match (&origin_url, req.top_level_site.as_deref()) {
+            (Some(o), Some(top)) if crate::cookies::partition_key_matches(o, top) => (None, true),
+            (Some(o), _) => (crate::cookies::partition_key(o), false),
+            (None, _) => (None, false),
+        };
         let max_body = req.max_body.unwrap_or(self.shared.config.max_body);
         if let Some(report) = req.defaults.corp_report.as_mut() {
             report.first_url.get_or_insert_with(|| req.url.clone());
@@ -3838,7 +3963,12 @@ impl Io {
             // Fetch "HTTP cache partitions": the top-level site and the requesting frame's site this
             // hop was made under (`cache_partition`). Without both the request neither reads nor
             // fills the cache: an unknown site must not be one bucket for every document that has none.
-            let partition = cache_partition(&req, &url, initiator_site.as_deref());
+            let initiator_site = if initiator_same_as_top {
+                req.top_level_site.as_deref()
+            } else {
+                initiator_site_owned.as_deref()
+            };
+            let partition = cache_partition(&req, &url, initiator_site);
             let cacheable = method == Method::GET
                 && partition.is_some()
                 && !req.cross_site_prefetch
@@ -4046,7 +4176,7 @@ impl Io {
                 deliver(sink, ResponseEvent::Redirect { from: url.clone(), to: target.clone(), status, headers: resp_headers });
                 // Only GET requests are cached: no method or body change applies.
                 if cross_origin {
-                    if timing_origin.as_ref().is_some_and(|origin| *origin != url.origin().ascii_serialization()) {
+                    if timing_origin.as_ref().is_some_and(|origin| !url_origin_eq_str(&url, origin)) {
                         timing_origin = Some("null".into());
                     }
                     req.headers.remove(header::AUTHORIZATION);
@@ -4128,7 +4258,7 @@ impl Io {
                 if self.shared.has_client_hints.load(Ordering::Acquire) {
                     self.shared.client_hints.lock().unwrap().hints_of(&url)
                 } else {
-                    HashSet::new()
+                    crate::client_hints::HintSet::EMPTY
                 }
             });
             let mut resp = loop {
@@ -4601,7 +4731,7 @@ impl Io {
                     if !cors::same_origin(&url, &target) {
                         // Fetch serializes a redirect-tainted request origin
                         // as "null" for subsequent Timing-Allow-Origin checks.
-                        if timing_origin.as_ref().is_some_and(|origin| *origin != url.origin().ascii_serialization()) {
+                        if timing_origin.as_ref().is_some_and(|origin| !url_origin_eq_str(&url, origin)) {
                             timing_origin = Some("null".into());
                         }
                         req.headers.remove(header::AUTHORIZATION);
@@ -5848,7 +5978,11 @@ pub fn corp_check(req: &Request, url: &Url, headers: &HeaderMap) -> Result<(), N
             }
         }
     }
-    let primary_blocked = cors::corp_blocks(req, url, headers);
+    let primary_blocked = if req.defaults.embedder_policy == EmbedderPolicy::UnsafeNone {
+        blocked_without_coep
+    } else {
+        cors::corp_blocks_under(req, url, headers, req.defaults.embedder_policy)
+    };
     let secondary_blocked = report.and_then(|r| r.secondary_dip).is_some_and(|(dip_enforced, _)| {
         dip_enforced != EmbedderPolicy::UnsafeNone && cors::corp_blocks_under(req, url, headers, dip_enforced)
     });
@@ -6281,7 +6415,9 @@ mod decoder_tests {
     fn dictionary_codings_decode_with_the_offered_dictionary() {
         use sha2::Digest;
         let dict = |bytes: &[u8]| {
-            Arc::new(crate::dictionary::Dictionary { hash: sha2::Sha256::digest(bytes).into(), bytes: bytes.to_vec() })
+            let hash: [u8; 32] = sha2::Sha256::digest(bytes).into();
+            let hash_header = HeaderValue::from_str(&crate::dictionary::hash_header(&hash)).unwrap();
+            Arc::new(crate::dictionary::Dictionary { hash, hash_header, bytes: bytes.to_vec() })
         };
         let good = dict(b"This is a test dictionary.\n");
         let other = dict(b"other");

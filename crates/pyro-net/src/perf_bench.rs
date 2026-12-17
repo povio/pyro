@@ -529,3 +529,107 @@ fn perf_bench_round2() {
         });
     }
 }
+
+#[test]
+#[ignore]
+fn perf_bench_round3() {
+    use base64::Engine as _;
+
+    // R3-1: data_url::parse_str (256 KiB & 256 B base64)
+    {
+        let raw_big: Vec<u8> = (0..(256 * 1024)).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        let b64_big = base64::engine::general_purpose::STANDARD.encode(&raw_big);
+        let url_big = format!("data:image/png;base64,{b64_big}");
+        bench_ns("r3_data_url_parse_256k_b64", 1_000, || {
+            let out = crate::data_url::parse_str(&url_big).unwrap();
+            black_box(out.1.len());
+        });
+
+        let raw_small: Vec<u8> = (0..256).map(|i| (i & 0xff) as u8).collect();
+        let b64_small = base64::engine::general_purpose::STANDARD.encode(&raw_small);
+        let url_small = format!("data:image/png;base64,{b64_small}");
+        bench_ns("r3_data_url_parse_small_b64", 100_000, || {
+            let out = crate::data_url::parse_str(&url_small).unwrap();
+            black_box(out.1.len());
+        });
+    }
+
+    // R3-3: client_hints::Store, dictionary::Dictionaries, auth::BasicSessions
+    {
+        let url = Url::parse("https://app.example.com/static/bundle.js").unwrap();
+        let mut resp_h = HeaderMap::new();
+        resp_h.insert(
+            crate::client_hints::ACCEPT_CH,
+            HeaderValue::from_static("Sec-CH-UA-Arch, Sec-CH-UA-Bitness, Sec-CH-UA-Model, Sec-CH-UA-Platform-Version, Sec-CH-DPR, Device-Memory"),
+        );
+        let mut store = crate::client_hints::Store::default();
+        store.response(&url, &resp_h, true, true);
+        let denied = vec!["ch-ua-model".to_owned(), "ch-viewport-width".to_owned()];
+        bench_ns("r3_client_hints_add_to_unless", 50_000, || {
+            let mut h = HeaderMap::with_capacity(8);
+            store.add_to_unless(&url, true, &denied, Some((1440, 900)), None, &mut h);
+            black_box(h.len());
+        });
+        bench_ns("r3_client_hints_hints_of", 100_000, || {
+            let s = store.hints_of(&url);
+            black_box(s);
+        });
+
+        let mut dicts = crate::dictionary::Dictionaries::default();
+        let mut target_hdr = HeaderValue::from_static("");
+        for i in 0..32 {
+            let u = Url::parse(&format!("https://cdn.example.com/v{i}/dict.bin")).unwrap();
+            let mut dh = HeaderMap::new();
+            dh.insert(
+                crate::dictionary::USE_AS_DICTIONARY,
+                HeaderValue::from_str(&format!("match=\"/v{i}/*\"")).unwrap(),
+            );
+            let reg = crate::dictionary::parse_use_as_dictionary(&dh, &u).unwrap();
+            let body = vec![(i as u8).wrapping_mul(17); 64];
+            dicts.register(Some("https://example.com".into()), &u, reg, body, 1e12);
+            if i == 0 {
+                let (d, _) = dicts.best(Some("https://example.com"), &Url::parse("https://cdn.example.com/v0/app.js").unwrap(), "", 0.0).unwrap();
+                target_hdr = HeaderValue::from_str(&crate::dictionary::hash_header(&d.hash)).unwrap();
+            }
+        }
+        bench_ns("r3_dictionary_by_header", 50_000, || {
+            let found = dicts.by_header(&target_hdr);
+            black_box(found.is_some());
+        });
+
+        let mut auth = crate::auth::BasicSessions::default();
+        auth.store(&Url::parse("https://app.example.com/api/v1/items").unwrap(), "api", HeaderValue::from_static("Basic dXNlcjpwYXNz"));
+        let api_url = Url::parse("https://app.example.com/api/v1/users/42").unwrap();
+        bench_ns("r3_basic_auth_preemptive", 100_000, || {
+            let v = auth.preemptive(&api_url);
+            black_box(v.is_some());
+        });
+    }
+
+    // R3-4: timing_allowed (same-origin) & corp_check (UnsafeNone)
+    {
+        let url = Url::parse("https://app.example.com/assets/app.js").unwrap();
+        let headers = HeaderMap::new();
+        bench_ns("r3_timing_allowed_same_origin", 200_000, || {
+            black_box(crate::timing::timing_allowed(&url, &headers, "https://app.example.com"));
+        });
+
+        let mut req = crate::Request::get(url.clone(), crate::Destination::Script);
+        req.origin = Some("https://app.example.com".into());
+        req.mode = crate::RequestMode::NoCors;
+        let mut corp_headers = HeaderMap::new();
+        corp_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/javascript"));
+        bench_ns("r3_corp_check_unsafe_none", 200_000, || {
+            black_box(crate::client::corp_check(&req, &url, &corp_headers).is_ok());
+        });
+    }
+
+    // R3-6: csp::Policy::parse (realistic multi-directive CSP header)
+    {
+        let header = "default-src 'self'; script-src 'self' 'unsafe-inline' 'nonce-abc123XYZ' 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=' https://cdn.example.com https://*.analytics.example.net/v2/; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob: https:; font-src 'self' https://fonts.gstatic.com; connect-src 'self' https://api.example.com wss://ws.example.com; frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
+        bench_ns("r3_csp_policy_parse", 50_000, || {
+            let p = crate::csp::Policy::parse(header, crate::csp::PolicySource::Header, crate::csp::Disposition::Enforce);
+            black_box(p.directives.len());
+        });
+    }
+}
