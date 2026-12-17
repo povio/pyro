@@ -20,7 +20,7 @@ use core::convert::Infallible;
 use crypto_bigint::modular::{BoxedMontyForm, BoxedMontyParams, FixedMontyForm, FixedMontyParams};
 use crypto_bigint::rand_core::{TryCryptoRng, TryRng};
 use crypto_bigint::zeroize::Zeroize;
-use crypto_bigint::{BoxedUint, Choice, ConcatenatingMul, CtEq, Lcm, Limb, NonZero, Odd, RandomMod, Resize, U1024, U2048};
+use crypto_bigint::{BoxedUint, Choice, ConcatenatingMul, CtEq, Lcm, Limb, NonZero, Odd, RandomMod, Resize, U1024, U2048, U4096};
 use crypto_primes::hazmat::{SetBits, SmallFactorsSieveFactory};
 use crypto_primes::{is_prime, sieve_and_find, Flavor};
 use pyro_js::JsResult;
@@ -170,6 +170,7 @@ pub(super) struct PublicKey {
     e: BoxedUint,
     params: OnceLock<BoxedMontyParams>,
     fixed2048: OnceLock<Option<FixedMontyParams<{ U2048::LIMBS }>>>,
+    fixed4096: OnceLock<Option<Box<FixedMontyParams<{ U4096::LIMBS }>>>>,
     ring_components: OnceLock<(Vec<u8>, Vec<u8>)>,
 }
 
@@ -201,6 +202,7 @@ impl PublicKey {
             e: e_uint,
             params: OnceLock::new(),
             fixed2048: OnceLock::new(),
+            fixed4096: OnceLock::new(),
             ring_components: OnceLock::new(),
         })
     }
@@ -232,6 +234,27 @@ impl PublicKey {
                 Some(FixedMontyParams::new_vartime(n_odd))
             })
             .as_ref()
+    }
+
+    fn fixed4096_params(&self) -> Option<&FixedMontyParams<{ U4096::LIMBS }>> {
+        self.fixed4096
+            .get_or_init(|| {
+                let bits = self.bits();
+                if bits <= 2048 || bits > 4096 {
+                    return None;
+                }
+                let mut be = [0u8; 512];
+                let raw = self.n.as_ref().to_be_bytes();
+                let trimmed = trim(&raw);
+                if trimmed.len() > 512 {
+                    return None;
+                }
+                be[512 - trimmed.len()..].copy_from_slice(trimmed);
+                let n_u = U4096::from_be_slice(&be);
+                let n_odd = Odd::new(n_u).into_option()?;
+                Some(Box::new(FixedMontyParams::new_vartime(n_odd)))
+            })
+            .as_deref()
     }
 
     /// A SubjectPublicKeyInfo with the rsaEncryption OID and NULL parameters.
@@ -305,6 +328,16 @@ impl PublicKey {
             let res_be = res.to_be_bytes();
             return uint(&res_be, self.n.bits_precision()).expect("below n");
         }
+        if let Some(fp) = self.fixed4096_params() {
+            let mut be = [0u8; 512];
+            let raw = x.to_be_bytes();
+            let trimmed = trim(&raw);
+            be[512 - trimmed.len()..].copy_from_slice(trimmed);
+            let xv = U4096::from_be_slice(&be);
+            let res = fixed_pow_u64(FixedMontyForm::new(&xv, fp), self.e_u64).retrieve();
+            let res_be = res.to_be_bytes();
+            return uint(&res_be, self.n.bits_precision()).expect("below n");
+        }
         let base = BoxedMontyForm::new(x.clone(), self.params());
         boxed_pow_u64(base, self.e_u64).retrieve()
     }
@@ -325,6 +358,17 @@ impl PublicKey {
             let res = fixed_pow_u64(FixedMontyForm::new(&xv, fp), self.e_u64).retrieve();
             let res_be = res.to_be_bytes();
             return Some(res_be[256 - k..].to_vec());
+        }
+        if let Some(fp) = self.fixed4096_params() {
+            let mut be = [0u8; 512];
+            be[512 - k..].copy_from_slice(bytes);
+            let xv = U4096::from_be_slice(&be);
+            if xv >= *fp.modulus().as_ref() {
+                return None;
+            }
+            let res = fixed_pow_u64(FixedMontyForm::new(&xv, fp), self.e_u64).retrieve();
+            let res_be = res.to_be_bytes();
+            return Some(res_be[512 - k..].to_vec());
         }
         let x = self.representative(bytes)?;
         Some(i2osp(&self.public_op(&x), k))
@@ -419,6 +463,49 @@ fn u2048_rem_u1024(x: &U2048, m: &Odd<U1024>) -> U1024 {
     x.rem(&m2048).resize::<{ U1024::LIMBS }>()
 }
 
+/// Precomputed stack-allocated fixed-width CRT state for 2049..=4096-bit moduli (primes <= 2048 bits).
+struct FixedCrt4096 {
+    p: Odd<U2048>,
+    q: Odd<U2048>,
+    p_params: FixedMontyParams<{ U2048::LIMBS }>,
+    q_params: FixedMontyParams<{ U2048::LIMBS }>,
+    dp: U2048,
+    dq: U2048,
+    qinv_mont: FixedMontyForm<{ U2048::LIMBS }>,
+    blinding: std::sync::Mutex<Option<(FixedMontyForm<{ U4096::LIMBS }>, FixedMontyForm<{ U4096::LIMBS }>)>>,
+}
+
+impl Drop for FixedCrt4096 {
+    fn drop(&mut self) {
+        self.p.zeroize();
+        self.q.zeroize();
+        self.dp.zeroize();
+        self.dq.zeroize();
+        if let Ok(mut g) = self.blinding.lock() {
+            if let Some((mut re, mut rinv)) = g.take() {
+                re.as_montgomery_mut().zeroize();
+                rinv.as_montgomery_mut().zeroize();
+            }
+        }
+    }
+}
+
+fn boxed_to_u2048(x: &BoxedUint) -> Option<U2048> {
+    let raw = x.to_be_bytes();
+    let trimmed = trim(&raw);
+    if trimmed.len() > 256 {
+        return None;
+    }
+    let mut be = [0u8; 256];
+    be[256 - trimmed.len()..].copy_from_slice(trimmed);
+    Some(U2048::from_be_slice(&be))
+}
+
+fn u4096_rem_u2048(x: &U4096, m: &Odd<U2048>) -> U2048 {
+    let m4096 = NonZero::new(m.as_ref().resize::<{ U4096::LIMBS }>()).expect("odd is nonzero");
+    x.rem(&m4096).resize::<{ U2048::LIMBS }>()
+}
+
 pub(super) struct PrivateKey {
     public: PublicKey,
     /// At the modulus's precision.
@@ -433,6 +520,7 @@ pub(super) struct PrivateKey {
     dq: BoxedUint,
     qinv: BoxedUint,
     fixed_crt: OnceLock<Option<Box<FixedCrt2048>>>,
+    fixed_crt4096: OnceLock<Option<Box<FixedCrt4096>>>,
     blinding: std::sync::Mutex<Option<(BoxedMontyForm, BoxedMontyForm)>>,
     ring_key: OnceLock<Option<ring::rsa::KeyPair>>,
 }
@@ -532,6 +620,7 @@ impl PrivateKey {
             dq,
             qinv,
             fixed_crt: OnceLock::new(),
+            fixed_crt4096: OnceLock::new(),
             blinding: std::sync::Mutex::new(None),
             ring_key: OnceLock::new(),
         })
@@ -562,6 +651,32 @@ impl PrivateKey {
                 let q_params = FixedMontyParams::new(q);
                 let qinv_mont = FixedMontyForm::new(&qinv, &p_params);
                 Some(Box::new(FixedCrt2048 {
+                    p,
+                    q,
+                    p_params,
+                    q_params,
+                    dp,
+                    dq,
+                    qinv_mont,
+                    blinding: std::sync::Mutex::new(None),
+                }))
+            })
+            .as_deref()
+    }
+
+    fn fixed_crt4096(&self) -> Option<&FixedCrt4096> {
+        self.fixed_crt4096
+            .get_or_init(|| {
+                let _ = self.public.fixed4096_params()?;
+                let p = Odd::new(boxed_to_u2048(self.p.as_ref())?).into_option()?;
+                let q = Odd::new(boxed_to_u2048(self.q.as_ref())?).into_option()?;
+                let dp = boxed_to_u2048(&self.dp)?;
+                let dq = boxed_to_u2048(&self.dq)?;
+                let qinv = boxed_to_u2048(&self.qinv)?;
+                let p_params = FixedMontyParams::new(p);
+                let q_params = FixedMontyParams::new(q);
+                let qinv_mont = FixedMontyForm::new(&qinv, &p_params);
+                Some(Box::new(FixedCrt4096 {
                     p,
                     q,
                     p_params,
@@ -712,6 +827,7 @@ impl PrivateKey {
             e: BoxedUint::from(e),
             params: OnceLock::new(),
             fixed2048: OnceLock::new(),
+            fixed4096: OnceLock::new(),
             ring_components: OnceLock::new(),
         };
         Ok(PrivateKey {
@@ -726,6 +842,7 @@ impl PrivateKey {
             dq,
             qinv,
             fixed_crt: OnceLock::new(),
+            fixed_crt4096: OnceLock::new(),
             blinding: std::sync::Mutex::new(None),
             ring_key: OnceLock::new(),
         })
@@ -743,6 +860,16 @@ impl PrivateKey {
             be[256 - trimmed.len()..].copy_from_slice(trimmed);
             let c_u = U2048::from_be_slice(&be);
             let m_u = self.private_op_fixed2048(n_params, crt, &c_u)?;
+            let m_be = m_u.to_be_bytes();
+            return Ok(uint(&m_be, n.bits_precision()).expect("below n"));
+        }
+        if let (Some(n_params), Some(crt)) = (public.fixed4096_params(), self.fixed_crt4096()) {
+            let mut be = [0u8; 512];
+            let raw = c.to_be_bytes();
+            let trimmed = trim(&raw);
+            be[512 - trimmed.len()..].copy_from_slice(trimmed);
+            let c_u = U4096::from_be_slice(&be);
+            let m_u = self.private_op_fixed4096(n_params, crt, &c_u)?;
             let m_be = m_u.to_be_bytes();
             return Ok(uint(&m_be, n.bits_precision()).expect("below n"));
         }
@@ -866,6 +993,60 @@ impl PrivateKey {
         Ok(m)
     }
 
+    fn private_op_fixed4096(
+        &self,
+        n_params: &FixedMontyParams<{ U4096::LIMBS }>,
+        crt: &FixedCrt4096,
+        c: &U4096,
+    ) -> JsResult<U4096> {
+        let (r_e, r_inv) = {
+            let mut guard = crt.blinding.lock().expect("blinding mutex");
+            match guard.take() {
+                Some((re, rinv)) => {
+                    let next_re = re.square();
+                    let next_rinv = rinv.square();
+                    *guard = Some((next_re, next_rinv));
+                    (next_re, next_rinv)
+                }
+                None => {
+                    let mut rng = OsRng::new();
+                    let n_odd = n_params.modulus();
+                    let n_nz = n_odd.as_nz_ref();
+                    let (r, r_inv) = loop {
+                        let r = U4096::random_mod_vartime(&mut rng, n_nz);
+                        if let Some(r_inv) = r.invert_odd_mod(n_odd).into_option() {
+                            break (r, r_inv);
+                        }
+                    };
+                    let r_e = fixed_pow_u64(FixedMontyForm::new(&r, n_params), self.public.e_u64);
+                    let r_inv_mont = FixedMontyForm::new(&r_inv, n_params);
+                    *guard = Some((r_e, r_inv_mont));
+                    (r_e, r_inv_mont)
+                }
+            }
+        };
+        let blinded = FixedMontyForm::new(c, n_params).mul(&r_e).retrieve();
+        let b1 = u4096_rem_u2048(&blinded, &crt.p);
+        let b2 = u4096_rem_u2048(&blinded, &crt.q);
+        let (m1, m2) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| FixedMontyForm::new(&b1, &crt.p_params).pow(&crt.dp).retrieve());
+            let m2 = FixedMontyForm::new(&b2, &crt.q_params).pow(&crt.dq).retrieve();
+            (h1.join().expect("m1"), m2)
+        });
+        let m2_mod_p = m2.rem(crt.p.as_nz_ref());
+        let difference = m1.sub_mod(&m2_mod_p, crt.p.as_nz_ref());
+        let h = FixedMontyForm::new(&difference, &crt.p_params).mul(&crt.qinv_mont).retrieve();
+        let (lo, hi) = h.widening_mul(crt.q.as_ref());
+        let hq: U4096 = lo.concat_mixed(&hi);
+        let m_blinded = hq.wrapping_add(&m2.resize::<{ U4096::LIMBS }>());
+        let m = FixedMontyForm::new(&m_blinded, n_params).mul(&r_inv).retrieve();
+        let check = fixed_pow_u64(FixedMontyForm::new(&m, n_params), self.public.e_u64).retrieve();
+        if !check.ct_eq(c).to_bool() {
+            return Err(operation_error("The RSA private key is inconsistent"));
+        }
+        Ok(m)
+    }
+
     fn private_op_bytes(&self, ciphertext: &[u8]) -> JsResult<Vec<u8>> {
         let public = &self.public;
         let k = public.size();
@@ -882,6 +1063,17 @@ impl PrivateKey {
             let m_u = self.private_op_fixed2048(n_params, crt, &c_u)?;
             let m_be = m_u.to_be_bytes();
             return Ok(m_be[256 - k..].to_vec());
+        }
+        if let (Some(n_params), Some(crt)) = (public.fixed4096_params(), self.fixed_crt4096()) {
+            let mut be = [0u8; 512];
+            be[512 - k..].copy_from_slice(ciphertext);
+            let c_u = U4096::from_be_slice(&be);
+            if c_u >= *n_params.modulus().as_ref() {
+                return Err(operation_error("RSA decryption failed"));
+            }
+            let m_u = self.private_op_fixed4096(n_params, crt, &c_u)?;
+            let m_be = m_u.to_be_bytes();
+            return Ok(m_be[512 - k..].to_vec());
         }
         let c = public.representative(ciphertext).ok_or_else(|| operation_error("RSA decryption failed"))?;
         Ok(i2osp(&self.private_op(&c)?, k))
@@ -1109,6 +1301,13 @@ impl Hash {
     }
 
     fn digest_parts_into(self, parts: &[&[u8]], out: &mut [u8]) {
+        #[cfg(target_arch = "aarch64")]
+        if self == Hash::Sha1 {
+            if let Some(d) = super::aes_armv8::sha1_digest_parts(parts) {
+                out[..20].copy_from_slice(&d);
+                return;
+            }
+        }
         let mut ctx = ring::digest::Context::new(self.ring_digest_alg());
         for p in parts {
             ctx.update(p);
@@ -1124,13 +1323,26 @@ impl Hash {
     }
 }
 
-/// MGF1 (RFC 8017 B.2.1): `len` bytes from `seed`.
+/// MGF1 (RFC 8017 B.2.1): `len` bytes from `seed`, cloning pre-absorbed `seed` context across blocks.
 fn mgf1(hash: Hash, seed: &[u8], len: usize) -> Vec<u8> {
     let h_len = hash.size();
     let mut out = vec![0u8; len.div_ceil(h_len) * h_len];
     let mut counter = 0u32;
+    #[cfg(target_arch = "aarch64")]
+    if hash == Hash::Sha1 {
+        for chunk in out.chunks_exact_mut(h_len) {
+            hash.digest_parts_into(&[seed, &counter.to_be_bytes()], chunk);
+            counter += 1;
+        }
+        out.truncate(len);
+        return out;
+    }
+    let mut base = ring::digest::Context::new(hash.ring_digest_alg());
+    base.update(seed);
     for chunk in out.chunks_exact_mut(h_len) {
-        hash.digest_parts_into(&[seed, &counter.to_be_bytes()], chunk);
+        let mut ctx = base.clone();
+        ctx.update(&counter.to_be_bytes());
+        chunk.copy_from_slice(ctx.finish().as_ref());
         counter += 1;
     }
     out.truncate(len);

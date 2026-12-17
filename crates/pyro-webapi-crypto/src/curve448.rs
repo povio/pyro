@@ -530,10 +530,10 @@ impl Point {
         }
     }
 
-    /// Mixed addition: `self` (projective) + `other` (affine, `z = 1`).
-    /// Saves 1 full field multiplication (`a = self.z` directly instead of `self.z * other.z`).
+    /// Mixed addition: `self` (projective) + `other` (affine, `z = 1`) with precomputed `ox + oy`.
+    /// Saves 1 field multiplication and 1 field addition per step.
     #[inline(always)]
-    fn add_affine(&self, ox: &Fe, oy: &Fe) -> Point {
+    fn add_affine_precomp(&self, ox: &Fe, oy: &Fe, ox_plus_oy: &Fe) -> Point {
         let a = self.z;
         let b = a.sq();
         let c = self.x.mul(ox);
@@ -542,7 +542,7 @@ impl Point {
         let e = c.mul(&d).mul_small(39081).neg();
         let f = b.sub(&e);
         let g = b.add(&e);
-        let h = self.x.add(&self.y).mul(&ox.add(oy));
+        let h = self.x.add(&self.y).mul(ox_plus_oy);
         Point {
             x: a.mul(&f).mul(&h.sub(&c).sub(&d)),
             y: a.mul(&g).mul(&d.sub(&c)),
@@ -550,87 +550,122 @@ impl Point {
         }
     }
 
-    /// Build precomputed 5-bit wNAF odd-multiples table `[P, 3P, ..., 15P]` normalized to affine `(x, y)`.
-    fn build_wnaf_table(&self) -> [(Fe, Fe); 8] {
-        let p2 = self.double();
-        let mut pts = [Point::IDENTITY; 8];
-        pts[0] = *self;
-        for i in 1..8 {
-            pts[i] = pts[i - 1].add(&p2);
-        }
-        batch_to_affine_8(&pts)
+    #[inline(always)]
+    fn add_affine(&self, ox: &Fe, oy: &Fe) -> Point {
+        self.add_affine_precomp(ox, oy, &ox.add(oy))
     }
 
-    /// Public-scalar multiplication using a precomputed affine wNAF table.
-    fn scalar_mul_with_table(table: &[(Fe, Fe); 8], scalar_le: &[u8; 57]) -> Point {
-        // Convert 57-byte little-endian scalar to 5-bit wNAF digits in [-15, 15].
-        let mut naf = [0i8; 457];
-        let mut window = (scalar_le[0] as u32)
-            | ((scalar_le[1] as u32) << 8)
-            | ((scalar_le[2] as u32) << 16)
-            | ((scalar_le[3] as u32) << 24);
-        let mut next_bit = 32usize;
-        let mut i = 0usize;
-        while i < 457 {
-            if (window & 1) != 0 {
-                let mut d = (window & 31) as i32;
-                if d >= 16 {
-                    d -= 32;
-                    window = (window as i32 - d) as u32;
-                } else {
-                    window -= d as u32;
-                }
-                naf[i] = d as i8;
+    /// Build 8-chunk (56-bit each) 4-bit wNAF affine table `[Q_q, 3 Q_q, 5 Q_q, 7 Q_q]`
+    /// for `Q_q = 2^(56*q) * self` (`q = 0..8`), using a single Montgomery batch inversion (32 points).
+    /// Cuts `scalar_mul_with_table` from 446 doublings down to 56 doublings!
+    fn build_wnaf_comb_table(&self) -> [[(Fe, Fe, Fe, Fe); 4]; 8] {
+        let mut proj = [Point::IDENTITY; 32];
+        let mut q = *self;
+        for chunk in 0..8 {
+            let q2 = q.double();
+            proj[chunk * 4] = q;
+            for j in 1..4 {
+                proj[chunk * 4 + j] = proj[chunk * 4 + j - 1].add(&q2);
             }
-            window >>= 1;
-            let bit = if next_bit < 456 {
-                ((scalar_le[next_bit / 8] >> (next_bit % 8)) & 1) as u32
-            } else {
-                0
-            };
-            window |= bit << 31;
-            next_bit += 1;
-            i += 1;
+            if chunk < 7 {
+                // Advance q by 2^56 (note q2 is already 2*q, so 55 more doublings).
+                let mut next = q2;
+                for _ in 0..55 {
+                    next = next.double();
+                }
+                q = next;
+            }
+        }
+        let aff = batch_to_affine_32(&proj);
+        let mut out = [[(Fe::ZERO, Fe::ONE, Fe::ONE, Fe::ONE); 4]; 8];
+        for chunk in 0..8 {
+            for j in 0..4 {
+                let (x, y) = aff[chunk * 4 + j];
+                out[chunk][j] = (x, y, x.add(&y), y.sub(&x));
+            }
+        }
+        out
+    }
+
+    /// Public-scalar multiplication using precomputed 8-chunk (56-bit) 4-bit wNAF affine comb table.
+    /// Requires `scalar_le[56] == 0` (always true for `k < L < 2^446`), doing at most 56 doublings!
+    fn scalar_mul_with_comb_table(table: &[[(Fe, Fe, Fe, Fe); 4]; 8], scalar_le: &[u8; 57]) -> Point {
+        // Convert each 7-byte (56-bit) chunk to 4-bit wNAF of length 57 (digits in [-7, 7]).
+        let mut nafs = [[0i8; 57]; 8];
+        let mut top = 0usize;
+        for chunk in 0..8 {
+            let base = chunk * 7;
+            let mut val: u64 = 0;
+            for b in 0..7 {
+                val |= (scalar_le[base + b] as u64) << (b * 8);
+            }
+            let mut i = 0usize;
+            while val > 0 {
+                if (val & 1) != 0 {
+                    let mut d = (val & 15) as i32;
+                    if d >= 8 {
+                        d -= 16;
+                        val = (val as i64 - d as i64) as u64;
+                    } else {
+                        val -= d as u64;
+                    }
+                    nafs[chunk][i] = d as i8;
+                    if i > top {
+                        top = i;
+                    }
+                }
+                val >>= 1;
+                i += 1;
+            }
         }
 
-        let Some(top) = naf.iter().rposition(|&d| d != 0) else {
-            return Point::IDENTITY;
-        };
-        let d_top = naf[top];
-        let (tx, ty) = table[(d_top.unsigned_abs() as usize - 1) / 2];
-        let mut acc = Point { x: if d_top > 0 { tx } else { tx.neg() }, y: ty, z: Fe::ONE };
-        for &d in naf[..top].iter().rev() {
-            acc = acc.double();
-            if d > 0 {
-                let (px, py) = table[(d as usize - 1) / 2];
-                acc = acc.add_affine(&px, &py);
-            } else if d < 0 {
-                let (px, py) = table[((-d) as usize - 1) / 2];
-                acc = acc.add_affine(&px.neg(), &py);
+        let mut acc = Point::IDENTITY;
+        let mut started = false;
+        for bit in (0..=top).rev() {
+            if started {
+                acc = acc.double();
+            }
+            for chunk in 0..8 {
+                let d = nafs[chunk][bit];
+                if d != 0 {
+                    let (px, py, pxy, pyx) = table[chunk][(d.unsigned_abs() as usize - 1) / 2];
+                    if !started {
+                        acc = Point { x: if d > 0 { px } else { px.neg() }, y: py, z: Fe::ONE };
+                        started = true;
+                    } else if d > 0 {
+                        acc = acc.add_affine_precomp(&px, &py, &pxy);
+                    } else {
+                        acc = acc.add_affine_precomp(&px.neg(), &py, &pyx);
+                    }
+                }
             }
         }
         acc
     }
 
+    /// Fixed-base scalar multiplication using signed 8-bit (radix-256) precomputed affine table:
+    /// at most 57 affine additions and 0 doublings (2× fewer additions than 4-bit unsigned).
     fn base_scalar_mul(scalar_le: &[u8; 57]) -> Point {
-        static BASE_TABLE: OnceLock<Box<[[(Fe, Fe); 15]; 114]>> = OnceLock::new();
+        static BASE_TABLE: OnceLock<Box<[[(Fe, Fe, Fe, Fe); 128]; 57]>> = OnceLock::new();
+        static TOP_CARRY: OnceLock<(Fe, Fe, Fe)> = OnceLock::new();
         let table = BASE_TABLE.get_or_init(|| {
-            let mut proj = Vec::with_capacity(114 * 15);
+            let mut proj = Vec::with_capacity(57 * 128 + 1);
             let mut base = Point::BASE;
-            for _ in 0..114 {
-                let mut row = [Point::IDENTITY; 15];
+            for _ in 0..57 {
+                let mut row = [Point::IDENTITY; 128];
                 row[0] = base;
-                for j in 1..15 {
+                for j in 1..128 {
                     row[j] = if (j + 1) % 2 == 0 {
                         row[(j + 1) / 2 - 1].double()
                     } else {
                         row[j - 1].add(&base)
                     };
                 }
-                base = row[7].double(); // 16 * base
+                base = row[127].double(); // 256 * base
                 proj.extend_from_slice(&row);
             }
-            // Montgomery batch inversion: 1 field inversion for all 1710 points!
+            proj.push(base); // 2^456 * B for potential final signed carry
+            // Montgomery batch inversion: 1 field inversion for all 7,297 points.
             let n = proj.len();
             let mut prefix = Vec::with_capacity(n);
             let mut acc = Fe::ONE;
@@ -639,26 +674,54 @@ impl Point {
                 prefix.push(acc);
             }
             let mut inv = acc.inv();
-            let mut tbl = Box::new([[(Fe::ZERO, Fe::ONE); 15]; 114]);
+            let mut aff = vec![(Fe::ZERO, Fe::ONE); n];
             for idx in (0..n).rev() {
                 let z_inv = if idx == 0 { inv } else { inv.mul(&prefix[idx - 1]) };
                 inv = inv.mul(&proj[idx].z);
-                tbl[idx / 15][idx % 15] = (proj[idx].x.mul(&z_inv), proj[idx].y.mul(&z_inv));
+                aff[idx] = (proj[idx].x.mul(&z_inv), proj[idx].y.mul(&z_inv));
+            }
+            let (tx, ty) = aff[n - 1];
+            let _ = TOP_CARRY.set((tx, ty, tx.add(&ty)));
+            let mut tbl = Box::new([[(Fe::ZERO, Fe::ONE, Fe::ONE, Fe::ONE); 128]; 57]);
+            for w in 0..57 {
+                for j in 0..128 {
+                    let (x, y) = aff[w * 128 + j];
+                    tbl[w][j] = (x, y, x.add(&y), y.sub(&x));
+                }
             }
             tbl
         });
         let mut acc = Point::IDENTITY;
+        let mut started = false;
+        let mut carry = 0i32;
         for (i, &byte) in scalar_le.iter().enumerate() {
-            let lo = (byte & 0x0f) as usize;
-            if lo != 0 {
-                let (px, py) = table[i * 2][lo - 1];
-                acc = acc.add_affine(&px, &py);
+            let mut v = byte as i32 + carry;
+            if v > 128 {
+                v -= 256;
+                carry = 1;
+            } else {
+                carry = 0;
             }
-            let hi = (byte >> 4) as usize;
-            if hi != 0 {
-                let (px, py) = table[i * 2 + 1][hi - 1];
-                acc = acc.add_affine(&px, &py);
+            if v != 0 {
+                let idx = (v.unsigned_abs() as usize) - 1;
+                let (px, py, pxy, pyx) = table[i][idx];
+                if !started {
+                    acc = Point { x: if v > 0 { px } else { px.neg() }, y: py, z: Fe::ONE };
+                    started = true;
+                } else if v > 0 {
+                    acc = acc.add_affine_precomp(&px, &py, &pxy);
+                } else {
+                    acc = acc.add_affine_precomp(&px.neg(), &py, &pyx);
+                }
             }
+        }
+        if carry != 0 {
+            let (tx, ty, txy) = TOP_CARRY.get().expect("initialized");
+            acc = if started {
+                acc.add_affine_precomp(tx, ty, txy)
+            } else {
+                Point { x: *tx, y: *ty, z: Fe::ONE }
+            };
         }
         acc
     }
@@ -937,19 +1000,19 @@ pub(super) fn ed448_sign(seed: &[u8], data: &[u8], context: &[u8]) -> JsResult<V
 
 pub(super) struct Ed448VerifyingKey {
     public: [u8; 57],
-    wnaf_table: Option<[(Fe, Fe); 8]>,
+    comb_table: Option<Box<[[(Fe, Fe, Fe, Fe); 4]; 8]>>,
 }
 
-fn batch_to_affine_8(pts: &[Point; 8]) -> [(Fe, Fe); 8] {
-    let mut prefix = [Fe::ONE; 8];
+fn batch_to_affine_32(pts: &[Point; 32]) -> [(Fe, Fe); 32] {
+    let mut prefix = [Fe::ONE; 32];
     let mut acc = Fe::ONE;
-    for i in 0..8 {
+    for i in 0..32 {
         acc = acc.mul(&pts[i].z);
         prefix[i] = acc;
     }
     let mut inv = acc.inv();
-    let mut out = [(Fe::ZERO, Fe::ONE); 8];
-    for i in (0..8).rev() {
+    let mut out = [(Fe::ZERO, Fe::ONE); 32];
+    for i in (0..32).rev() {
         let z_inv = if i == 0 { inv } else { inv.mul(&prefix[i - 1]) };
         inv = inv.mul(&pts[i].z);
         out[i] = (pts[i].x.mul(&z_inv), pts[i].y.mul(&z_inv));
@@ -960,10 +1023,10 @@ fn batch_to_affine_8(pts: &[Point; 8]) -> [(Fe, Fe); 8] {
 pub(super) fn ed448_parse_verifying(public: &[u8]) -> JsResult<Ed448VerifyingKey> {
     let public: [u8; 57] = public.try_into().map_err(|_| data_error("Invalid Ed448 public key"))?;
     // Reject small-order public key (cofactor h = 4).
-    let wnaf_table = Point::decode(&public)
+    let comb_table = Point::decode(&public)
         .filter(|p| !p.double().double().is_identity())
-        .map(|p| p.build_wnaf_table());
-    Ok(Ed448VerifyingKey { public, wnaf_table })
+        .map(|p| Box::new(p.build_wnaf_comb_table()));
+    Ok(Ed448VerifyingKey { public, comb_table })
 }
 
 pub(super) fn ed448_verify_cached(
@@ -975,7 +1038,7 @@ pub(super) fn ed448_verify_cached(
     if context.len() > 255 {
         return Err(operation_error("The Ed448 context must be at most 255 bytes"));
     }
-    let Some(a_table) = key.wnaf_table.as_ref() else {
+    let Some(a_table) = key.comb_table.as_deref() else {
         return Ok(false);
     };
     if signature.len() != 114 {
@@ -999,7 +1062,7 @@ pub(super) fn ed448_verify_cached(
     let k_bytes = le_to_scalar_mod_l(&k_hash);
 
     let lhs = Point::base_scalar_mul(s_bytes);
-    let rhs = Point::scalar_mul_with_table(a_table, &k_bytes).add_affine(&r_point.x, &r_point.y);
+    let rhs = Point::scalar_mul_with_comb_table(a_table, &k_bytes).add_affine(&r_point.x, &r_point.y);
     Ok(lhs.eq(&rhs))
 }
 

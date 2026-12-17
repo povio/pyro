@@ -148,6 +148,7 @@ fn add_mod(a: i32, b: i32) -> i32 {
     if s >= Q { s - Q } else { s }
 }
 
+#[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline(always)]
 fn sub_mod(a: i32, b: i32) -> i32 {
     let d = a - b;
@@ -437,6 +438,189 @@ mod neon {
             }
         }
     }
+
+    #[inline(always)]
+    unsafe fn decompose_x4(r: int32x4_t, gamma2: i32) -> (int32x4_t, int32x4_t) {
+        unsafe {
+            let r1_init = vshrq_n_s32::<7>(vaddq_s32(r, vdupq_n_s32(127)));
+            let r1 = if gamma2 == (Q - 1) / 32 {
+                let t = vshrq_n_s32::<22>(vmlaq_n_s32(vdupq_n_s32(1 << 21), r1_init, 1025));
+                vandq_s32(t, vdupq_n_s32(15))
+            } else {
+                let t = vshrq_n_s32::<24>(vmlaq_n_s32(vdupq_n_s32(1 << 23), r1_init, 11275));
+                let gt43 = vreinterpretq_s32_u32(vcgtq_s32(t, vdupq_n_s32(43)));
+                vbicq_s32(t, gt43)
+            };
+            let r0_raw = vmlsq_n_s32(r, r1, 2 * gamma2);
+            let gt_half = vreinterpretq_s32_u32(vcgtq_s32(r0_raw, vdupq_n_s32((Q - 1) / 2)));
+            let r0 = vsubq_s32(r0_raw, vandq_s32(gt_half, vdupq_n_s32(Q)));
+            (r1, r0)
+        }
+    }
+
+    /// Vectorized `w1[i] = high_bits(w[i], gamma2)` for `w[i] in [0, Q)`.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn poly_high_bits(w: &[i32; N], gamma2: i32, out: &mut [i32; N]) {
+        unsafe {
+            let mut i = 0usize;
+            if gamma2 == (Q - 1) / 32 {
+                let c127 = vdupq_n_s32(127);
+                let c21 = vdupq_n_s32(1 << 21);
+                let c15 = vdupq_n_s32(15);
+                while i < N {
+                    let r = vld1q_s32(w.as_ptr().add(i));
+                    let r1 = vshrq_n_s32::<7>(vaddq_s32(r, c127));
+                    let t = vshrq_n_s32::<22>(vmlaq_n_s32(c21, r1, 1025));
+                    vst1q_s32(out.as_mut_ptr().add(i), vandq_s32(t, c15));
+                    i += 4;
+                }
+            } else {
+                let c127 = vdupq_n_s32(127);
+                let c23 = vdupq_n_s32(1 << 23);
+                let c43 = vdupq_n_s32(43);
+                while i < N {
+                    let r = vld1q_s32(w.as_ptr().add(i));
+                    let r1 = vshrq_n_s32::<7>(vaddq_s32(r, c127));
+                    let t = vshrq_n_s32::<24>(vmlaq_n_s32(c23, r1, 11275));
+                    let gt43 = vreinterpretq_s32_u32(vcgtq_s32(t, c43));
+                    vst1q_s32(out.as_mut_ptr().add(i), vbicq_s32(t, gt43));
+                    i += 4;
+                }
+            }
+        }
+    }
+
+    /// Vectorized `z[i] = y[i] + mod_pm_q(cs1[i])`, returning `true` if `||z||_inf >= z_bound`.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn poly_add_check_z(y: &[i32; N], cs1: &[i32; N], z: &mut [i32; N], z_bound: i32) -> bool {
+        unsafe {
+            let half_q = vdupq_n_s32(Q / 2);
+            let q_vec = vdupq_n_s32(Q);
+            let mut max_abs = vdupq_n_s32(0);
+            let mut i = 0usize;
+            while i < N {
+                let vy = vld1q_s32(y.as_ptr().add(i));
+                let vc = vld1q_s32(cs1.as_ptr().add(i));
+                let gt = vreinterpretq_s32_u32(vcgtq_s32(vc, half_q));
+                let vc_pm = vsubq_s32(vc, vandq_s32(gt, q_vec));
+                let vz = vaddq_s32(vy, vc_pm);
+                vst1q_s32(z.as_mut_ptr().add(i), vz);
+                max_abs = vmaxq_s32(max_abs, vabsq_s32(vz));
+                i += 4;
+            }
+            vmaxvq_s32(max_abs) >= z_bound
+        }
+    }
+
+    /// Vectorized `diff = sub_mod(w, cs2)`, `(hi, lo) = decompose(diff, gamma2)`, returning `true` if `||lo||_inf >= r0_bound`.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn poly_sub_decompose_check(
+        w: &[i32; N],
+        cs2: &[i32; N],
+        gamma2: i32,
+        r0_bound: i32,
+        diff_out: &mut [i32; N],
+        hi_out: &mut [i32; N],
+    ) -> bool {
+        unsafe {
+            let q_vec = vdupq_n_s32(Q);
+            let mut max_abs = vdupq_n_s32(0);
+            let mut i = 0usize;
+            while i < N {
+                let vw = vld1q_s32(w.as_ptr().add(i));
+                let vc = vld1q_s32(cs2.as_ptr().add(i));
+                let d = vsubq_s32(vw, vc);
+                let lt = vreinterpretq_s32_u32(vcltzq_s32(d));
+                let diff = vaddq_s32(d, vandq_s32(lt, q_vec));
+                vst1q_s32(diff_out.as_mut_ptr().add(i), diff);
+                let (r1, r0) = decompose_x4(diff, gamma2);
+                vst1q_s32(hi_out.as_mut_ptr().add(i), r1);
+                max_abs = vmaxq_s32(max_abs, vabsq_s32(r0));
+                i += 4;
+            }
+            vmaxvq_s32(max_abs) >= r0_bound
+        }
+    }
+
+    /// Vectorized `ct0 = mod_pm_q(raw)`, checking `||ct0||_inf >= gamma2`; if ok, computes hints `high_bits(w_minus_cs2 + ct0) != w_minus_cs2_hi`.
+    /// Returns `None` if `||ct0||_inf >= gamma2`, else `Some(row_hint_weight)`.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn poly_ct0_and_hints(
+        raw: &[i32; N],
+        w_minus_cs2: &[i32; N],
+        w_minus_cs2_hi: &[i32; N],
+        gamma2: i32,
+        h_out: &mut [bool; N],
+    ) -> Option<usize> {
+        unsafe {
+            let half_q = vdupq_n_s32(Q / 2);
+            let q_vec = vdupq_n_s32(Q);
+            let mut max_abs = vdupq_n_s32(0);
+            let mut ct0 = [0i32; N];
+            let mut i = 0usize;
+            while i < N {
+                let vr = vld1q_s32(raw.as_ptr().add(i));
+                let gt = vreinterpretq_s32_u32(vcgtq_s32(vr, half_q));
+                let v = vsubq_s32(vr, vandq_s32(gt, q_vec));
+                vst1q_s32(ct0.as_mut_ptr().add(i), v);
+                max_abs = vmaxq_s32(max_abs, vabsq_s32(v));
+                i += 4;
+            }
+            if vmaxvq_s32(max_abs) >= gamma2 {
+                return None;
+            }
+            let mut weight = 0usize;
+            i = 0;
+            while i < N {
+                let s = vaddq_s32(vld1q_s32(w_minus_cs2.as_ptr().add(i)), vld1q_s32(ct0.as_ptr().add(i)));
+                let lt = vreinterpretq_s32_u32(vcltzq_s32(s));
+                let s = vaddq_s32(s, vandq_s32(lt, q_vec));
+                let ge = vreinterpretq_s32_u32(vcgeq_s32(s, q_vec));
+                let r_arg = vsubq_s32(s, vandq_s32(ge, q_vec));
+                let (hi_new, _) = decompose_x4(r_arg, gamma2);
+                let hi_old = vld1q_s32(w_minus_cs2_hi.as_ptr().add(i));
+                let eq = vceqq_s32(hi_new, hi_old);
+                let neq_mask = vmvnq_u32(eq);
+                if vmaxvq_u32(neq_mask) == 0 {
+                    h_out[i] = false;
+                    h_out[i + 1] = false;
+                    h_out[i + 2] = false;
+                    h_out[i + 3] = false;
+                } else {
+                    let mut tmp = [0u32; 4];
+                    vst1q_u32(tmp.as_mut_ptr(), neq_mask);
+                    for k in 0..4 {
+                        let flag = tmp[k] != 0;
+                        h_out[i + k] = flag;
+                        weight += usize::from(flag);
+                    }
+                }
+                i += 4;
+            }
+            Some(weight)
+        }
+    }
+
+    /// Fused `out[i] = sub_mod(az[i], mul_mod_mont(c[i], t1_mont[i]))` for ML-DSA verification.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn poly_sub_mul_ntt_mont(az: &[i32; N], c: &[i32; N], t1_mont: &[i32; N]) -> [i32; N] {
+        unsafe {
+            let q_vec = vdupq_n_s32(Q);
+            let mut out = [0i32; N];
+            let mut i = 0usize;
+            while i < N {
+                let vaz = vld1q_s32(az.as_ptr().add(i));
+                let vc = vld1q_s32(c.as_ptr().add(i));
+                let vt = vld1q_s32(t1_mont.as_ptr().add(i));
+                let prod = mul_mod_mont_x4(vc, vt);
+                let d = vsubq_s32(vaz, prod);
+                let lt = vreinterpretq_s32_u32(vcltzq_s32(d));
+                vst1q_s32(out.as_mut_ptr().add(i), vaddq_s32(d, vandq_s32(lt, q_vec)));
+                i += 4;
+            }
+            out
+        }
+    }
 }
 
 /// Forward NTT (FIPS 204 Algorithm 41). Expects inputs in `[0, Q)`.
@@ -550,6 +734,20 @@ fn poly_add_mod(a: &Poly, b: &Poly) -> Poly {
     out
 }
 
+/// Forward NTT accepting signed coefficients in `[-Q, Q]` directly on aarch64 (no `poly_from_signed` copy).
+#[inline]
+fn ntt_signed(f: &Poly) -> Poly {
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { neon::ntt(f) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        ntt(&poly_from_signed(f))
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
 fn poly_sub_mod(a: &Poly, b: &Poly) -> Poly {
     let mut out = [0i32; N];
     for i in 0..N {
@@ -631,11 +829,13 @@ fn decompose(r: i32, gamma2: i32) -> (i32, i32) {
     (r1, r0)
 }
 
+#[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 fn mod_pm_q(r: i32) -> i32 {
     if r > Q / 2 { r - Q } else { r }
 }
 
+#[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 fn high_bits(r: i32, gamma2: i32) -> i32 {
     decompose(r, gamma2).0
@@ -1251,7 +1451,6 @@ fn sign_internal(p: &Params, key: &ExpandedKey, message: &[u8], context: &[u8], 
     let mut c_tilde = [0u8; 64];
     let mut z = [[0i32; N]; 8];
     let mut w_minus_cs2 = [[0i32; N]; 8];
-    let mut ct0 = [[0i32; N]; 8];
     let mut h = [[false; N]; 8];
 
     let z_bound = p.gamma1 - p.beta;
@@ -1263,11 +1462,16 @@ fn sign_internal(p: &Params, key: &ExpandedKey, message: &[u8], context: &[u8], 
         kappa = kappa.wrapping_add(p.l as u16);
 
         for r in 0..p.l {
-            y_hat[r] = ntt(&poly_from_signed(&y[r]));
+            y_hat[r] = ntt_signed(&y[r]);
         }
         mat_vec_mul_ntt_into(a_hat, &y_hat[..p.l], &mut w_hat[..p.k]);
         for r in 0..p.k {
             w[r] = inv_ntt(&w_hat[r]);
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                neon::poly_high_bits(&w[r], p.gamma2, &mut w1[r]);
+            }
+            #[cfg(not(target_arch = "aarch64"))]
             for i in 0..N {
                 w1[r][i] = high_bits(w[r][i], p.gamma2);
             }
@@ -1281,19 +1485,25 @@ fn sign_internal(p: &Params, key: &ExpandedKey, message: &[u8], context: &[u8], 
             s.squeeze(&mut c_tilde[..p.c_tilde_len]);
         }
         let c = sample_in_ball(&c_tilde[..p.c_tilde_len], p.tau);
-        let c_hat = ntt(&poly_from_signed(&c));
+        let c_hat = ntt_signed(&c);
 
         // Early-exit per row on ||z||_inf >= gamma1 - beta
         for r in 0..p.l {
             let cs1 = inv_ntt(&poly_mul_ntt_mont(&c_hat, &s1_hat[r]));
-            let mut bad = false;
-            for i in 0..N {
-                let v = y[r][i] + mod_pm_q(cs1[i]);
-                z[r][i] = v;
-                if v.abs() >= z_bound {
-                    bad = true;
+            #[cfg(target_arch = "aarch64")]
+            let bad = unsafe { neon::poly_add_check_z(&y[r], &cs1, &mut z[r], z_bound) };
+            #[cfg(not(target_arch = "aarch64"))]
+            let bad = {
+                let mut b = false;
+                for i in 0..N {
+                    let v = y[r][i] + mod_pm_q(cs1[i]);
+                    z[r][i] = v;
+                    if v.abs() >= z_bound {
+                        b = true;
+                    }
                 }
-            }
+                b
+            };
             if bad {
                 continue 'outer;
             }
@@ -1303,16 +1513,24 @@ fn sign_internal(p: &Params, key: &ExpandedKey, message: &[u8], context: &[u8], 
         let mut w_minus_cs2_hi = [[0i32; N]; 8];
         for r in 0..p.k {
             let cs2 = inv_ntt(&poly_mul_ntt_mont(&c_hat, &s2_hat[r]));
-            let mut bad = false;
-            for i in 0..N {
-                let diff = sub_mod(w[r][i], cs2[i]);
-                w_minus_cs2[r][i] = diff;
-                let (hi, lo) = decompose(diff, p.gamma2);
-                w_minus_cs2_hi[r][i] = hi;
-                if lo.abs() >= r0_bound {
-                    bad = true;
+            #[cfg(target_arch = "aarch64")]
+            let bad = unsafe {
+                neon::poly_sub_decompose_check(&w[r], &cs2, p.gamma2, r0_bound, &mut w_minus_cs2[r], &mut w_minus_cs2_hi[r])
+            };
+            #[cfg(not(target_arch = "aarch64"))]
+            let bad = {
+                let mut b = false;
+                for i in 0..N {
+                    let diff = sub_mod(w[r][i], cs2[i]);
+                    w_minus_cs2[r][i] = diff;
+                    let (hi, lo) = decompose(diff, p.gamma2);
+                    w_minus_cs2_hi[r][i] = hi;
+                    if lo.abs() >= r0_bound {
+                        b = true;
+                    }
                 }
-            }
+                b
+            };
             if bad {
                 continue 'outer;
             }
@@ -1321,23 +1539,36 @@ fn sign_internal(p: &Params, key: &ExpandedKey, message: &[u8], context: &[u8], 
         let mut weight = 0usize;
         for r in 0..p.k {
             let raw = inv_ntt(&poly_mul_ntt_mont(&c_hat, &t0_hat[r]));
-            let mut bad = false;
-            for i in 0..N {
-                let v = mod_pm_q(raw[i]);
-                ct0[r][i] = v;
-                if v.abs() >= p.gamma2 {
-                    bad = true;
+            #[cfg(target_arch = "aarch64")]
+            {
+                let Some(row_w) = (unsafe {
+                    neon::poly_ct0_and_hints(&raw, &w_minus_cs2[r], &w_minus_cs2_hi[r], p.gamma2, &mut h[r])
+                }) else {
+                    continue 'outer;
+                };
+                weight += row_w;
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let mut ct0 = [0i32; N];
+                let mut bad = false;
+                for i in 0..N {
+                    let v = mod_pm_q(raw[i]);
+                    ct0[i] = v;
+                    if v.abs() >= p.gamma2 {
+                        bad = true;
+                    }
                 }
-            }
-            if bad {
-                continue 'outer;
-            }
-            h[r] = [false; N];
-            for i in 0..N {
-                let r_arg = reduce_q(w_minus_cs2[r][i] + ct0[r][i]);
-                if high_bits(r_arg, p.gamma2) != w_minus_cs2_hi[r][i] {
-                    h[r][i] = true;
-                    weight += 1;
+                if bad {
+                    continue 'outer;
+                }
+                h[r] = [false; N];
+                for i in 0..N {
+                    let r_arg = reduce_q(w_minus_cs2[r][i] + ct0[i]);
+                    if high_bits(r_arg, p.gamma2) != w_minus_cs2_hi[r][i] {
+                        h[r][i] = true;
+                        weight += 1;
+                    }
                 }
             }
             if weight > p.omega {
@@ -1370,18 +1601,36 @@ fn verify_internal_expanded(
     let prefix = [0u8, context.len() as u8];
     let mu = shake256_parts(&[&key.tr, &prefix, context, message], 64);
     let c = sample_in_ball(c_tilde, p.tau);
-    let c_hat = ntt(&poly_from_signed(&c));
+    let c_hat = ntt_signed(&c);
     let mut z_hat = [[0i32; N]; 8];
     for r in 0..p.l {
-        z_hat[r] = ntt(&poly_from_signed(&z[r]));
+        z_hat[r] = ntt_signed(&z[r]);
     }
     let mut az_hat = [[0i32; N]; 8];
     mat_vec_mul_ntt_into(&key.a_hat, &z_hat[..p.l], &mut az_hat[..p.k]);
 
     let mut w1_prime = [[0i32; N]; 8];
     for r in 0..p.k {
-        let ct1_hat = poly_mul_ntt_mont(&c_hat, &key.t1_shifted_hat[r]);
-        let w_approx = inv_ntt(&poly_sub_mod(&az_hat[r], &ct1_hat));
+        #[cfg(target_arch = "aarch64")]
+        let w_approx = {
+            let diff = unsafe { neon::poly_sub_mul_ntt_mont(&az_hat[r], &c_hat, &key.t1_shifted_hat[r]) };
+            inv_ntt(&diff)
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let w_approx = {
+            let ct1_hat = poly_mul_ntt_mont(&c_hat, &key.t1_shifted_hat[r]);
+            inv_ntt(&poly_sub_mod(&az_hat[r], &ct1_hat))
+        };
+        #[cfg(target_arch = "aarch64")]
+        {
+            unsafe { neon::poly_high_bits(&w_approx, p.gamma2, &mut w1_prime[r]) };
+            for i in 0..N {
+                if h[r][i] {
+                    w1_prime[r][i] = use_hint(true, w_approx[i], p.gamma2);
+                }
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         for i in 0..N {
             w1_prime[r][i] = use_hint(h[r][i], w_approx[i], p.gamma2);
         }

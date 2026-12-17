@@ -19,7 +19,7 @@ use base64::Engine as _;
 use ghash::universal_hash::UniversalHash;
 use pyro_js::{JsError, JsResult, Object, Scope, Value};
 use rsa::{PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
-use crypto_bigint::zeroize::Zeroizing;
+use crypto_bigint::zeroize::{Zeroize, Zeroizing};
 use std::rc::Rc;
 
 pub mod dbsc;
@@ -105,7 +105,7 @@ enum CachedKey {
     Hybrid(hybrid::CachedDecapsKey),
     HybridEncaps(Box<hybrid::CachedEncapsKey>),
     Kmac(Box<keccak::CachedKmac>),
-    Ed25519Sign(ed25519_dalek::SigningKey),
+    Ed25519Sign(ring::signature::Ed25519KeyPair),
     Ed25519Verify(Option<ed25519_dalek::VerifyingKey>),
     Ed448Sign(Box<curve448::Ed448SigningKey>),
     Ed448Verify(Box<curve448::Ed448VerifyingKey>),
@@ -113,7 +113,7 @@ enum CachedKey {
     AesOcb(Box<ocb::CachedOcbKey>),
     AesGcm { ring: Option<ring::aead::LessSafeKey>, fallback: std::cell::OnceCell<GcmFallbackKey> },
     RingAead(ring::aead::LessSafeKey),
-    Hmac { hash: Hash, key: ring::hmac::Key },
+    Hmac { hash: Hash, key: HmacKey },
     P256Sign {
         ring: Option<ring::signature::EcdsaKeyPair>,
         fallback: std::cell::OnceCell<p256::ecdsa::SigningKey>,
@@ -746,19 +746,24 @@ fn aes_gcm_fallback(key: &GcmFallbackKey, encrypt: bool, iv: &[u8], data: &[u8],
     key.aes.encrypt(&mut tag_mask);
     if encrypt {
         let mut out = vec![0u8; data.len() + tag_bytes];
+        let mut tag;
         #[cfg(target_arch = "aarch64")]
-        if let Aes::Armv8(hw) = &key.aes {
+        if let (Aes::Armv8(hw), Some(pmull)) = (&key.aes, &key.pmull) {
+            tag = unsafe { hw.gcm_crypt_and_ghash(pmull, true, j0, aad, data, &mut out[..data.len()]) };
+        } else if let Aes::Armv8(hw) = &key.aes {
             unsafe { hw.gcm_ctr_xor(j0, data, &mut out[..data.len()]) };
+            tag = key.ghash(aad, &out[..data.len()]);
         } else {
             out[..data.len()].copy_from_slice(data);
             gcm_ctr(&key.aes, j0, &mut out[..data.len()]);
+            tag = key.ghash(aad, &out[..data.len()]);
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
             out[..data.len()].copy_from_slice(data);
             gcm_ctr(&key.aes, j0, &mut out[..data.len()]);
+            tag = key.ghash(aad, &out[..data.len()]);
         }
-        let mut tag = key.ghash(aad, &out[..data.len()]);
         xor_into(&mut tag, &tag_mask);
         out[data.len()..].copy_from_slice(&tag[..tag_bytes]);
         Ok(out)
@@ -767,6 +772,18 @@ fn aes_gcm_fallback(key: &GcmFallbackKey, encrypt: bool, iv: &[u8], data: &[u8],
             return Err(operation_error("The AES-GCM ciphertext is shorter than its tag"));
         }
         let (body, given) = data.split_at(data.len() - tag_bytes);
+        #[cfg(target_arch = "aarch64")]
+        if let (Aes::Armv8(hw), Some(pmull)) = (&key.aes, &key.pmull) {
+            let mut out = vec![0u8; body.len()];
+            let mut tag = unsafe { hw.gcm_crypt_and_ghash(pmull, false, j0, aad, body, &mut out) };
+            xor_into(&mut tag, &tag_mask);
+            let diff = tag[..tag_bytes].iter().zip(given).fold(0u8, |acc, (a, b)| acc | (a ^ b));
+            if diff != 0 {
+                out.zeroize();
+                return Err(operation_error("The AES-GCM authentication tag does not match"));
+            }
+            return Ok(out);
+        }
         let mut tag = key.ghash(aad, body);
         xor_into(&mut tag, &tag_mask);
         let diff = tag[..tag_bytes].iter().zip(given).fold(0u8, |acc, (a, b)| acc | (a ^ b));
@@ -857,12 +874,38 @@ fn aes_kw_with(cipher: &Aes, wrap: bool, data: &[u8]) -> JsResult<Vec<u8>> {
 
 // ----- HMAC and key derivation ---------------------------------------------
 
-fn hmac_sign_cached(key: &ring::hmac::Key, data: &[u8]) -> Vec<u8> {
-    ring::hmac::sign(key, data).as_ref().to_vec()
+enum HmacKey {
+    #[cfg(target_arch = "aarch64")]
+    Sha1Hw(aes_armv8::HmacSha1Key),
+    Ring(ring::hmac::Key),
 }
 
-fn hmac_verify_cached(key: &ring::hmac::Key, data: &[u8], signature: &[u8]) -> bool {
-    ring::hmac::verify(key, data, signature).is_ok()
+impl HmacKey {
+    fn new(hash: Hash, key: &[u8]) -> Self {
+        #[cfg(target_arch = "aarch64")]
+        if hash == Hash::Sha1 {
+            if let Some(hw) = aes_armv8::HmacSha1Key::new(key) {
+                return Self::Sha1Hw(hw);
+            }
+        }
+        Self::Ring(ring::hmac::Key::new(hash.ring_hmac_alg(), key))
+    }
+}
+
+fn hmac_sign_cached(key: &HmacKey, data: &[u8]) -> Vec<u8> {
+    match key {
+        #[cfg(target_arch = "aarch64")]
+        HmacKey::Sha1Hw(k) => k.sign(data).to_vec(),
+        HmacKey::Ring(k) => ring::hmac::sign(k, data).as_ref().to_vec(),
+    }
+}
+
+fn hmac_verify_cached(key: &HmacKey, data: &[u8], signature: &[u8]) -> bool {
+    match key {
+        #[cfg(target_arch = "aarch64")]
+        HmacKey::Sha1Hw(k) => k.verify(data, signature),
+        HmacKey::Ring(k) => ring::hmac::verify(k, data, signature).is_ok(),
+    }
 }
 
 fn pbkdf2(hash: Hash, password: &[u8], salt: &[u8], iterations: u32, bytes: usize) -> JsResult<Vec<u8>> {
@@ -871,6 +914,10 @@ fn pbkdf2(hash: Hash, password: &[u8], salt: &[u8], iterations: u32, bytes: usiz
     };
     let mut out = vec![0u8; bytes];
     if bytes > 0 {
+        #[cfg(target_arch = "aarch64")]
+        if hash == Hash::Sha1 && aes_armv8::pbkdf2_hmac_sha1(password, salt, iterations, &mut out) {
+            return Ok(out);
+        }
         let alg = match hash {
             Hash::Sha1 => ring::pbkdf2::PBKDF2_HMAC_SHA1,
             Hash::Sha256 => ring::pbkdf2::PBKDF2_HMAC_SHA256,
@@ -982,6 +1029,35 @@ macro_rules! nist_curve {
                 spki(&secret(der)?.public_key())
             }
             pub(super) fn generate() -> JsResult<(Vec<u8>, Vec<u8>)> {
+                if FIELD == 32 || FIELD == 48 {
+                    let alg = if FIELD == 32 {
+                        &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING
+                    } else {
+                        &ring::signature::ECDSA_P384_SHA384_FIXED_SIGNING
+                    };
+                    let rng = ring::rand::SystemRandom::new();
+                    if let Ok(doc) = ring::signature::EcdsaKeyPair::generate_pkcs8(alg, &rng) {
+                        if let Ok(kp) = ring::signature::EcdsaKeyPair::from_pkcs8(alg, doc.as_ref(), &rng) {
+                            use ring::signature::KeyPair as _;
+                            let pub_uncompressed = kp.public_key().as_ref();
+                            let spki_hdr: &[u8] = if FIELD == 32 {
+                                &[
+                                    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+                                    0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+                                ]
+                            } else {
+                                &[
+                                    0x30, 0x76, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+                                    0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22, 0x03, 0x62, 0x00,
+                                ]
+                            };
+                            let mut spki_der = Vec::with_capacity(spki_hdr.len() + pub_uncompressed.len());
+                            spki_der.extend_from_slice(spki_hdr);
+                            spki_der.extend_from_slice(pub_uncompressed);
+                            return Ok((doc.as_ref().to_vec(), spki_der));
+                        }
+                    }
+                }
                 let key = SecretKey::random(&mut rand_core::OsRng);
                 Ok((pkcs8(&key)?, spki(&key.public_key())?))
             }
@@ -1167,8 +1243,11 @@ fn okp_check_public(kind: &str, key: &[u8]) -> JsResult<()> {
 fn okp_public_of(kind: &str, private: &[u8]) -> JsResult<Vec<u8>> {
     match kind {
         "Ed25519" => {
+            use ring::signature::KeyPair as _;
             let bytes: [u8; 32] = private.try_into().map_err(|_| data_error("Invalid private key length"))?;
-            Ok(ed25519_dalek::SigningKey::from_bytes(&bytes).verifying_key().to_bytes().to_vec())
+            let kp = ring::signature::Ed25519KeyPair::from_seed_unchecked(&bytes)
+                .map_err(|_| data_error("Invalid Ed25519 private key"))?;
+            Ok(kp.public_key().as_ref().to_vec())
         }
         "X25519" => {
             let bytes: [u8; 32] = private.try_into().map_err(|_| data_error("Invalid private key length"))?;
@@ -1664,12 +1743,12 @@ pub fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     native!("hmac", |s, a| {
         let hash = Hash::parse(a.get(0))?;
         let key_mat = s.unwrap::<KeyHandle>(a.get(1)).ok_or_else(|| JsError::Type("expected key material".into()))?;
-        let cached = key_mat.get_or_init(|b| Ok(CachedKey::Hmac { hash, key: ring::hmac::Key::new(hash.ring_hmac_alg(), b) }))?;
+        let cached = key_mat.get_or_init(|b| Ok(CachedKey::Hmac { hash, key: HmacKey::new(hash, b) }))?;
         let fallback_key;
         let hmac_key = match cached {
             CachedKey::Hmac { hash: h, key } if *h == hash => key,
             _ => {
-                fallback_key = ring::hmac::Key::new(hash.ring_hmac_alg(), &key_mat.bytes);
+                fallback_key = HmacKey::new(hash, &key_mat.bytes);
                 &fallback_key
             }
         };
@@ -1963,15 +2042,16 @@ pub fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
                     mldsa::sign_expanded(&curve, key, data, &context)?
                 }
                 "Ed25519" => {
-                    use ed25519_dalek::Signer;
                     let cached = key_mat.get_or_init(|b| {
                         let seed: [u8; 32] = b.try_into().map_err(|_| data_error("Invalid Ed25519 private key"))?;
-                        Ok(CachedKey::Ed25519Sign(ed25519_dalek::SigningKey::from_bytes(&seed)))
+                        let kp = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed)
+                            .map_err(|_| data_error("Invalid Ed25519 private key"))?;
+                        Ok(CachedKey::Ed25519Sign(kp))
                     })?;
                     let CachedKey::Ed25519Sign(key) = cached else {
                         return Err(data_error("Invalid Ed25519 private key"));
                     };
-                    key.sign(data).to_bytes().to_vec()
+                    key.sign(data).as_ref().to_vec()
                 }
                 "Ed448" => {
                     let cached = key_mat.get_or_init(|b| Ok(CachedKey::Ed448Sign(Box::new(curve448::ed448_expand_signing(b)?))))?;
@@ -2327,11 +2407,51 @@ mod tests {
         let aes = Aes::new(&kek).unwrap();
         assert_eq!(aes_kw_with(&aes, true, &kd).unwrap(), expected);
         assert_eq!(aes_kw_with(&aes, false, &expected).unwrap(), kd);
-        // Hardware SHA-1 matches sha1 crate across block boundaries
+        // Hardware SHA-1, HMAC-SHA1, and PBKDF2-HMAC-SHA1 match reference implementations across boundaries
         for len in [0usize, 1, 55, 56, 63, 64, 65, 127, 128, 1000] {
             let msg: Vec<u8> = (0..len).map(|i| (i * 29 + 11) as u8).collect();
             use sha1::Digest as _;
             assert_eq!(Hash::Sha1.digest(&msg), sha1::Sha1::digest(&msg).as_slice(), "SHA-1 mismatch len={len}");
+            for key_len in [1usize, 20, 64, 65, 100] {
+                let k: Vec<u8> = (0..key_len).map(|i| (i * 17 + 3) as u8).collect();
+                let hw_hmac = HmacKey::new(Hash::Sha1, &k);
+                let ref_hmac = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &k);
+                let tag = hmac_sign_cached(&hw_hmac, &msg);
+                assert_eq!(tag, ring::hmac::sign(&ref_hmac, &msg).as_ref(), "HMAC-SHA1 mismatch k={key_len} len={len}");
+                assert!(hmac_verify_cached(&hw_hmac, &msg, &tag));
+            }
+        }
+        for (iters, out_len) in [(1u32, 20usize), (2, 32), (100, 64)] {
+            let hw = pbkdf2(Hash::Sha1, b"passphrase-long-test", b"salt-value-0123456789", iters, out_len).unwrap();
+            let mut ref_out = vec![0u8; out_len];
+            ring::pbkdf2::derive(
+                ring::pbkdf2::PBKDF2_HMAC_SHA1,
+                std::num::NonZeroU32::new(iters).unwrap(),
+                b"salt-value-0123456789",
+                b"passphrase-long-test",
+                &mut ref_out,
+            );
+            assert_eq!(hw, ref_out, "PBKDF2-SHA1 mismatch iters={iters} len={out_len}");
+        }
+        // Stitched 8-block ARMv8 AES-GCM fallback matches software across 128B/256B/tail sizes & rejects tampered tags
+        let gcm192 = GcmFallbackKey::new(&[0x55u8; 24]).unwrap();
+        let gcm192_sw = GcmFallbackKey {
+            aes: Aes::A192(aes::Aes192::new_from_slice(&[0x55u8; 24]).unwrap()),
+            h: gcm192.h,
+            #[cfg(target_arch = "aarch64")]
+            pmull: None,
+        };
+        for len in [0usize, 15, 16, 127, 128, 129, 256, 300] {
+            let msg: Vec<u8> = (0..len).map(|i| (i * 41 + 9) as u8).collect();
+            let iv = [0x33u8; 12];
+            let aad = &msg[..len.min(35)];
+            let ct_hw = aes_gcm_fallback(&gcm192, true, &iv, &msg, aad, 16).unwrap();
+            let ct_sw = aes_gcm_fallback(&gcm192_sw, true, &iv, &msg, aad, 16).unwrap();
+            assert_eq!(ct_hw, ct_sw, "stitched GCM enc mismatch len={len}");
+            assert_eq!(aes_gcm_fallback(&gcm192, false, &iv, &ct_hw, aad, 16).unwrap(), msg);
+            let mut bad = ct_hw.clone();
+            bad[0] ^= 1;
+            assert!(aes_gcm_fallback(&gcm192, false, &iv, &bad, aad, 16).is_err());
         }
         // Fused ARMv8 AES-OCB matches generic OCB across sizes and tag lengths
         let ocb_key = ocb::CachedOcbKey::new(&kek).unwrap();

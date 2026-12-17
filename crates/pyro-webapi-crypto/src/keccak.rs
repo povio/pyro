@@ -452,6 +452,14 @@ impl Sponge {
         Sponge::new(136, 24)
     }
 
+    pub(super) fn sha3_256() -> Sponge {
+        Sponge::new(136, 24)
+    }
+
+    pub(super) fn sha3_512() -> Sponge {
+        Sponge::new(72, 24)
+    }
+
     pub(super) fn absorb(&mut self, mut data: &[u8]) {
         if self.pos == 0 {
             let rate = self.rate;
@@ -491,6 +499,10 @@ impl Sponge {
 
     pub(super) fn finish_shake(&mut self) {
         self.finish(0x1f);
+    }
+
+    pub(super) fn finish_sha3(&mut self) {
+        self.finish(0x06);
     }
 
     pub(super) fn squeeze(&mut self, mut out: &mut [u8]) {

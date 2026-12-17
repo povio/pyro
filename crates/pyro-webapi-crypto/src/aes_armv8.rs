@@ -756,9 +756,207 @@ impl Armv8Aes {
             (out_off, out_chk)
         }
     }
+
+    /// Single-pass stitched 8-block AES-CTR + 8-block PMULL GHASH for AES-GCM fallback
+    /// (AES-192-GCM, non-96-bit IV, and non-128-bit tags). Eliminates the second pass over `src`/`dst`.
+    /// `j0` is the initial counter block; counter starts at `inc32(j0)`. Returns final GHASH tag input.
+    #[target_feature(enable = "neon,aes")]
+    pub(super) unsafe fn gcm_crypt_and_ghash(
+        &self,
+        ghash_key: &PmullGhashKey,
+        encrypt: bool,
+        j0: [u8; 16],
+        aad: &[u8],
+        src: &[u8],
+        dst: &mut [u8],
+    ) -> [u8; 16] {
+        unsafe {
+            let rounds = self.rounds;
+            let mut y = ghash_key.update_blocks(vdupq_n_u8(0), aad);
+            let mut ctr = u32::from_be_bytes([j0[12], j0[13], j0[14], j0[15]]);
+            let mut block_tpl = j0;
+            let mut sp = src.as_ptr();
+            let mut dp = dst.as_mut_ptr();
+            let mut rem = src.len();
+
+            while rem >= 128 {
+                let mut mk = || {
+                    ctr = ctr.wrapping_add(1);
+                    block_tpl[12..16].copy_from_slice(&ctr.to_be_bytes());
+                    vld1q_u8(block_tpl.as_ptr())
+                };
+                let mut s0 = mk();
+                let mut s1 = mk();
+                let mut s2 = mk();
+                let mut s3 = mk();
+                let mut s4 = mk();
+                let mut s5 = mk();
+                let mut s6 = mk();
+                let mut s7 = mk();
+
+                let p0 = vld1q_u8(sp);
+                let p1 = vld1q_u8(sp.add(16));
+                let p2 = vld1q_u8(sp.add(32));
+                let p3 = vld1q_u8(sp.add(48));
+                let p4 = vld1q_u8(sp.add(64));
+                let p5 = vld1q_u8(sp.add(80));
+                let p6 = vld1q_u8(sp.add(96));
+                let p7 = vld1q_u8(sp.add(112));
+
+                if !encrypt {
+                    // Decrypt: GHASH consumes ciphertext `p0..p7` immediately; interleave PMULL with AES rounds!
+                    let x0 = veorq_u8(y, bswap128(p0));
+                    let x1 = bswap128(p1);
+                    let x2 = bswap128(p2);
+                    let x3 = bswap128(p3);
+                    let x4 = bswap128(p4);
+                    let x5 = bswap128(p5);
+                    let x6 = bswap128(p6);
+                    let x7 = bswap128(p7);
+
+                    let mut gh = pmull_hi(x0, ghash_key.h_pow[7]);
+                    let mut gl = pmull_lo(x0, ghash_key.h_pow[7]);
+                    let mut gm = pmull_lo(veorq_u8(x0, vextq_u8::<8>(x0, x0)), ghash_key.h_mid[7]);
+
+                    for r in 0..(rounds - 1) {
+                        let k = *self.enc.get_unchecked(r);
+                        s0 = aese_mc(s0, k);
+                        s1 = aese_mc(s1, k);
+                        s2 = aese_mc(s2, k);
+                        s3 = aese_mc(s3, k);
+                        s4 = aese_mc(s4, k);
+                        s5 = aese_mc(s5, k);
+                        s6 = aese_mc(s6, k);
+                        s7 = aese_mc(s7, k);
+                        match r {
+                            0 => {
+                                gh = veorq_u8(gh, pmull_hi(x1, ghash_key.h_pow[6]));
+                                gl = veorq_u8(gl, pmull_lo(x1, ghash_key.h_pow[6]));
+                                gm = veorq_u8(gm, pmull_lo(veorq_u8(x1, vextq_u8::<8>(x1, x1)), ghash_key.h_mid[6]));
+                            }
+                            1 => {
+                                gh = veorq_u8(gh, pmull_hi(x2, ghash_key.h_pow[5]));
+                                gl = veorq_u8(gl, pmull_lo(x2, ghash_key.h_pow[5]));
+                                gm = veorq_u8(gm, pmull_lo(veorq_u8(x2, vextq_u8::<8>(x2, x2)), ghash_key.h_mid[5]));
+                            }
+                            2 => {
+                                gh = veorq_u8(gh, pmull_hi(x3, ghash_key.h_pow[4]));
+                                gl = veorq_u8(gl, pmull_lo(x3, ghash_key.h_pow[4]));
+                                gm = veorq_u8(gm, pmull_lo(veorq_u8(x3, vextq_u8::<8>(x3, x3)), ghash_key.h_mid[4]));
+                            }
+                            3 => {
+                                gh = veorq_u8(gh, pmull_hi(x4, ghash_key.h_pow[3]));
+                                gl = veorq_u8(gl, pmull_lo(x4, ghash_key.h_pow[3]));
+                                gm = veorq_u8(gm, pmull_lo(veorq_u8(x4, vextq_u8::<8>(x4, x4)), ghash_key.h_mid[3]));
+                            }
+                            4 => {
+                                gh = veorq_u8(gh, pmull_hi(x5, ghash_key.h_pow[2]));
+                                gl = veorq_u8(gl, pmull_lo(x5, ghash_key.h_pow[2]));
+                                gm = veorq_u8(gm, pmull_lo(veorq_u8(x5, vextq_u8::<8>(x5, x5)), ghash_key.h_mid[2]));
+                            }
+                            5 => {
+                                gh = veorq_u8(gh, pmull_hi(x6, ghash_key.h_pow[1]));
+                                gl = veorq_u8(gl, pmull_lo(x6, ghash_key.h_pow[1]));
+                                gm = veorq_u8(gm, pmull_lo(veorq_u8(x6, vextq_u8::<8>(x6, x6)), ghash_key.h_mid[1]));
+                            }
+                            6 => {
+                                gh = veorq_u8(gh, pmull_hi(x7, ghash_key.h_pow[0]));
+                                gl = veorq_u8(gl, pmull_lo(x7, ghash_key.h_pow[0]));
+                                gm = veorq_u8(gm, pmull_lo(veorq_u8(x7, vextq_u8::<8>(x7, x7)), ghash_key.h_mid[0]));
+                            }
+                            7 => {
+                                y = karatsuba_finish(gh, gm, gl);
+                            }
+                            _ => {}
+                        }
+                    }
+                    let kl1 = *self.enc.get_unchecked(rounds - 1);
+                    let kl2 = *self.enc.get_unchecked(rounds);
+                    vst1q_u8(dp, veorq_u8(veorq_u8(aese(s0, kl1), kl2), p0));
+                    vst1q_u8(dp.add(16), veorq_u8(veorq_u8(aese(s1, kl1), kl2), p1));
+                    vst1q_u8(dp.add(32), veorq_u8(veorq_u8(aese(s2, kl1), kl2), p2));
+                    vst1q_u8(dp.add(48), veorq_u8(veorq_u8(aese(s3, kl1), kl2), p3));
+                    vst1q_u8(dp.add(64), veorq_u8(veorq_u8(aese(s4, kl1), kl2), p4));
+                    vst1q_u8(dp.add(80), veorq_u8(veorq_u8(aese(s5, kl1), kl2), p5));
+                    vst1q_u8(dp.add(96), veorq_u8(veorq_u8(aese(s6, kl1), kl2), p6));
+                    vst1q_u8(dp.add(112), veorq_u8(veorq_u8(aese(s7, kl1), kl2), p7));
+                } else {
+                    for r in 0..(rounds - 1) {
+                        let k = *self.enc.get_unchecked(r);
+                        s0 = aese_mc(s0, k);
+                        s1 = aese_mc(s1, k);
+                        s2 = aese_mc(s2, k);
+                        s3 = aese_mc(s3, k);
+                        s4 = aese_mc(s4, k);
+                        s5 = aese_mc(s5, k);
+                        s6 = aese_mc(s6, k);
+                        s7 = aese_mc(s7, k);
+                    }
+                    let kl1 = *self.enc.get_unchecked(rounds - 1);
+                    let kl2 = *self.enc.get_unchecked(rounds);
+                    let c0 = veorq_u8(veorq_u8(aese(s0, kl1), kl2), p0);
+                    let c1 = veorq_u8(veorq_u8(aese(s1, kl1), kl2), p1);
+                    let c2 = veorq_u8(veorq_u8(aese(s2, kl1), kl2), p2);
+                    let c3 = veorq_u8(veorq_u8(aese(s3, kl1), kl2), p3);
+                    let c4 = veorq_u8(veorq_u8(aese(s4, kl1), kl2), p4);
+                    let c5 = veorq_u8(veorq_u8(aese(s5, kl1), kl2), p5);
+                    let c6 = veorq_u8(veorq_u8(aese(s6, kl1), kl2), p6);
+                    let c7 = veorq_u8(veorq_u8(aese(s7, kl1), kl2), p7);
+                    vst1q_u8(dp, c0);
+                    vst1q_u8(dp.add(16), c1);
+                    vst1q_u8(dp.add(32), c2);
+                    vst1q_u8(dp.add(48), c3);
+                    vst1q_u8(dp.add(64), c4);
+                    vst1q_u8(dp.add(80), c5);
+                    vst1q_u8(dp.add(96), c6);
+                    vst1q_u8(dp.add(112), c7);
+                    y = ghash_key.update_8_vecs(y, [c0, c1, c2, c3, c4, c5, c6, c7]);
+                }
+
+                sp = sp.add(128);
+                dp = dp.add(128);
+                rem -= 128;
+            }
+
+            // Remaining < 128 bytes
+            let tail_start = src.len() - rem;
+            while rem >= 16 {
+                ctr = ctr.wrapping_add(1);
+                block_tpl[12..16].copy_from_slice(&ctr.to_be_bytes());
+                let ks = self.enc1_vec(vld1q_u8(block_tpl.as_ptr()));
+                let pt = vld1q_u8(sp);
+                vst1q_u8(dp, veorq_u8(ks, pt));
+                sp = sp.add(16);
+                dp = dp.add(16);
+                rem -= 16;
+            }
+            if rem > 0 {
+                ctr = ctr.wrapping_add(1);
+                block_tpl[12..16].copy_from_slice(&ctr.to_be_bytes());
+                let ks = self.enc1_vec(vld1q_u8(block_tpl.as_ptr()));
+                let mut ks_bytes = [0u8; 16];
+                vst1q_u8(ks_bytes.as_mut_ptr(), ks);
+                for i in 0..rem {
+                    *dp.add(i) = *sp.add(i) ^ ks_bytes[i];
+                }
+            }
+            if tail_start < src.len() {
+                let tail = if encrypt { &dst[tail_start..] } else { &src[tail_start..] };
+                y = ghash_key.update_blocks(y, tail);
+            }
+
+            let mut lengths = [0u8; 16];
+            lengths[..8].copy_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
+            lengths[8..].copy_from_slice(&((src.len() as u64) * 8).to_be_bytes());
+            y = ghash_key.update_blocks(y, &lengths);
+            let mut out = [0u8; 16];
+            vst1q_u8(out.as_mut_ptr(), bswap128(y));
+            out
+        }
+    }
 }
 
-// ----- ARMv8 PMULL GHASH (4-block Karatsuba aggregated over POLYVAL) ---------
+// ----- ARMv8 PMULL GHASH (8-block Karatsuba aggregated over POLYVAL) ---------
 
 #[inline]
 #[target_feature(enable = "neon,aes")]
@@ -838,12 +1036,12 @@ fn polyval_mulx(h: [u8; 16]) -> [u8; 16] {
     v.to_le_bytes()
 }
 
-/// Cached GHASH key powers `H^1 .. H^4` in POLYVAL representation for 4-block aggregated PMULL GHASH.
+/// Cached GHASH key powers `H^1 .. H^8` in POLYVAL representation for 8-block aggregated PMULL GHASH.
 pub(super) struct PmullGhashKey {
-    /// `[H^1, H^2, H^3, H^4]` in POLYVAL domain.
-    h_pow: [uint8x16_t; 4],
+    /// `[H^1, H^2, ..., H^8]` in POLYVAL domain.
+    h_pow: [uint8x16_t; 8],
     /// Pre-XORed `(hi ^ lo)` halves for Karatsuba middle product.
-    h_mid: [uint8x16_t; 4],
+    h_mid: [uint8x16_t; 8],
 }
 
 impl PmullGhashKey {
@@ -863,14 +1061,41 @@ impl PmullGhashKey {
             let h2 = polyval_mul(h1, h1);
             let h3 = polyval_mul(h2, h1);
             let h4 = polyval_mul(h2, h2);
-            let h_pow = [h1, h2, h3, h4];
-            let h_mid = [
-                veorq_u8(h1, vextq_u8::<8>(h1, h1)),
-                veorq_u8(h2, vextq_u8::<8>(h2, h2)),
-                veorq_u8(h3, vextq_u8::<8>(h3, h3)),
-                veorq_u8(h4, vextq_u8::<8>(h4, h4)),
-            ];
+            let h5 = polyval_mul(h4, h1);
+            let h6 = polyval_mul(h4, h2);
+            let h7 = polyval_mul(h4, h3);
+            let h8 = polyval_mul(h4, h4);
+            let h_pow = [h1, h2, h3, h4, h5, h6, h7, h8];
+            let mid = |v| veorq_u8(v, vextq_u8::<8>(v, v));
+            let h_mid = [mid(h1), mid(h2), mid(h3), mid(h4), mid(h5), mid(h6), mid(h7), mid(h8)];
             Self { h_pow, h_mid }
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon,aes")]
+    unsafe fn update_8_vecs(&self, y: uint8x16_t, c: [uint8x16_t; 8]) -> uint8x16_t {
+        unsafe {
+            let x0 = veorq_u8(y, bswap128(c[0]));
+            let x1 = bswap128(c[1]);
+            let x2 = bswap128(c[2]);
+            let x3 = bswap128(c[3]);
+            let x4 = bswap128(c[4]);
+            let x5 = bswap128(c[5]);
+            let x6 = bswap128(c[6]);
+            let x7 = bswap128(c[7]);
+            let mut h = pmull_hi(x0, self.h_pow[7]);
+            let mut l = pmull_lo(x0, self.h_pow[7]);
+            let mut m = pmull_lo(veorq_u8(x0, vextq_u8::<8>(x0, x0)), self.h_mid[7]);
+
+            let xs = [x1, x2, x3, x4, x5, x6, x7];
+            for (idx, &x) in xs.iter().enumerate() {
+                let p = 6 - idx;
+                h = veorq_u8(h, pmull_hi(x, self.h_pow[p]));
+                l = veorq_u8(l, pmull_lo(x, self.h_pow[p]));
+                m = veorq_u8(m, pmull_lo(veorq_u8(x, vextq_u8::<8>(x, x)), self.h_mid[p]));
+            }
+            karatsuba_finish(h, m, l)
         }
     }
 
@@ -879,6 +1104,21 @@ impl PmullGhashKey {
         unsafe {
             let mut ptr = data.as_ptr();
             let mut rem = data.len();
+            while rem >= 128 {
+                let c = [
+                    vld1q_u8(ptr),
+                    vld1q_u8(ptr.add(16)),
+                    vld1q_u8(ptr.add(32)),
+                    vld1q_u8(ptr.add(48)),
+                    vld1q_u8(ptr.add(64)),
+                    vld1q_u8(ptr.add(80)),
+                    vld1q_u8(ptr.add(96)),
+                    vld1q_u8(ptr.add(112)),
+                ];
+                y = self.update_8_vecs(y, c);
+                ptr = ptr.add(128);
+                rem -= 128;
+            }
             while rem >= 64 {
                 let x0 = veorq_u8(y, bswap128(vld1q_u8(ptr)));
                 let x1 = bswap128(vld1q_u8(ptr.add(16)));
@@ -1134,5 +1374,301 @@ unsafe fn sha1_digest_hw(data: &[u8]) -> [u8; 20] {
             out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
         }
         out
+    }
+}
+
+/// Compute SHA-1 over multiple slices using ARMv8 hardware SHA-1 instructions.
+pub(super) fn sha1_digest_parts(parts: &[&[u8]]) -> Option<[u8; 20]> {
+    if !std::arch::is_aarch64_feature_detected!("sha2") {
+        return None;
+    }
+    Some(unsafe { sha1_digest_parts_hw(SHA1_IV, 0, parts) })
+}
+
+const SHA1_IV: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+
+#[target_feature(enable = "sha2")]
+unsafe fn sha1_digest_parts_hw(mut state: [u32; 5], prefix_bytes: u64, parts: &[&[u8]]) -> [u8; 20] {
+    unsafe {
+        let mut buf = [0u8; 64];
+        let mut fill = 0usize;
+        let mut total_bytes = prefix_bytes;
+        for &part in parts {
+            total_bytes = total_bytes.wrapping_add(part.len() as u64);
+            let mut slice = part;
+            if fill > 0 {
+                let take = (64 - fill).min(slice.len());
+                buf[fill..fill + take].copy_from_slice(&slice[..take]);
+                fill += take;
+                slice = &slice[take..];
+                if fill == 64 {
+                    sha1_compress_block(&mut state, &buf);
+                    fill = 0;
+                }
+            }
+            let mut chunks = slice.chunks_exact(64);
+            for chunk in chunks.by_ref() {
+                let block: &[u8; 64] = chunk.try_into().expect("64 bytes");
+                sha1_compress_block(&mut state, block);
+            }
+            let rem = chunks.remainder();
+            if !rem.is_empty() {
+                buf[..rem.len()].copy_from_slice(rem);
+                fill = rem.len();
+            }
+        }
+        buf[fill] = 0x80;
+        buf[fill + 1..].fill(0);
+        if fill >= 56 {
+            sha1_compress_block(&mut state, &buf);
+            buf = [0u8; 64];
+        }
+        buf[56..64].copy_from_slice(&total_bytes.wrapping_mul(8).to_be_bytes());
+        sha1_compress_block(&mut state, &buf);
+        let mut out = [0u8; 20];
+        for (i, &w) in state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        out
+    }
+}
+
+/// Register-to-register single-block ARMv8 SHA-1 compression for a 20-byte message `(m_abcd, m_e)`
+/// padded to total length 84 bytes (672 bits = 64B HMAC ipad/opad + 20B inner/outer digest).
+#[inline]
+#[target_feature(enable = "sha2")]
+unsafe fn sha1_compress_hmac20_regs(
+    init_abcd: uint32x4_t,
+    init_e: u32,
+    m_abcd: uint32x4_t,
+    m_e: u32,
+    k0: uint32x4_t,
+    k1: uint32x4_t,
+    k2: uint32x4_t,
+    k3: uint32x4_t,
+    msg2_init: uint32x4_t,
+    msg3_init: uint32x4_t,
+) -> (uint32x4_t, u32) {
+    let mut abcd = init_abcd;
+        let mut e0 = init_e;
+
+        let mut msg0 = m_abcd;
+        let mut msg1 = vsetq_lane_u32::<1>(0x8000_0000, vsetq_lane_u32::<0>(m_e, msg2_init));
+        let mut msg2 = msg2_init;
+        let mut msg3 = msg3_init;
+
+        let mut tmp0 = vaddq_u32(msg0, k0);
+        let mut tmp1 = vaddq_u32(msg1, k0);
+
+        // Rounds 0..3
+        let mut e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1cq_u32(abcd, e0, tmp0);
+        msg0 = vsha1su1q_u32(vsha1su0q_u32(msg0, msg1, msg2), msg3);
+        // Rounds 4..7
+        e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1cq_u32(abcd, e1, tmp1);
+        tmp0 = vaddq_u32(msg2, k0);
+        msg1 = vsha1su1q_u32(vsha1su0q_u32(msg1, msg2, msg3), msg0);
+        // Rounds 8..11
+        e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1cq_u32(abcd, e0, tmp0);
+        tmp1 = vaddq_u32(msg3, k0);
+        msg2 = vsha1su1q_u32(vsha1su0q_u32(msg2, msg3, msg0), msg1);
+        // Rounds 12..15
+        e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1cq_u32(abcd, e1, tmp1);
+        tmp0 = vaddq_u32(msg0, k0);
+        msg3 = vsha1su1q_u32(vsha1su0q_u32(msg3, msg0, msg1), msg2);
+        // Rounds 16..19
+        e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1cq_u32(abcd, e0, tmp0);
+        tmp1 = vaddq_u32(msg1, k1);
+        msg0 = vsha1su1q_u32(vsha1su0q_u32(msg0, msg1, msg2), msg3);
+        // Rounds 20..23
+        e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1pq_u32(abcd, e1, tmp1);
+        tmp0 = vaddq_u32(msg2, k1);
+        msg1 = vsha1su1q_u32(vsha1su0q_u32(msg1, msg2, msg3), msg0);
+        // Rounds 24..27
+        e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1pq_u32(abcd, e0, tmp0);
+        tmp1 = vaddq_u32(msg3, k1);
+        msg2 = vsha1su1q_u32(vsha1su0q_u32(msg2, msg3, msg0), msg1);
+        // Rounds 28..31
+        e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1pq_u32(abcd, e1, tmp1);
+        tmp0 = vaddq_u32(msg0, k1);
+        msg3 = vsha1su1q_u32(vsha1su0q_u32(msg3, msg0, msg1), msg2);
+        // Rounds 32..35
+        e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1pq_u32(abcd, e0, tmp0);
+        tmp1 = vaddq_u32(msg1, k1);
+        msg0 = vsha1su1q_u32(vsha1su0q_u32(msg0, msg1, msg2), msg3);
+        // Rounds 36..39
+        e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1pq_u32(abcd, e1, tmp1);
+        tmp0 = vaddq_u32(msg2, k2);
+        msg1 = vsha1su1q_u32(vsha1su0q_u32(msg1, msg2, msg3), msg0);
+        // Rounds 40..43
+        e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1mq_u32(abcd, e0, tmp0);
+        tmp1 = vaddq_u32(msg3, k2);
+        msg2 = vsha1su1q_u32(vsha1su0q_u32(msg2, msg3, msg0), msg1);
+        // Rounds 44..47
+        e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1mq_u32(abcd, e1, tmp1);
+        tmp0 = vaddq_u32(msg0, k2);
+        msg3 = vsha1su1q_u32(vsha1su0q_u32(msg3, msg0, msg1), msg2);
+        // Rounds 48..51
+        e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1mq_u32(abcd, e0, tmp0);
+        tmp1 = vaddq_u32(msg1, k2);
+        msg0 = vsha1su1q_u32(vsha1su0q_u32(msg0, msg1, msg2), msg3);
+        // Rounds 52..55
+        e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1mq_u32(abcd, e1, tmp1);
+        tmp0 = vaddq_u32(msg2, k2);
+        msg1 = vsha1su1q_u32(vsha1su0q_u32(msg1, msg2, msg3), msg0);
+        // Rounds 56..59
+        e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1mq_u32(abcd, e0, tmp0);
+        tmp1 = vaddq_u32(msg3, k3);
+        msg2 = vsha1su1q_u32(vsha1su0q_u32(msg2, msg3, msg0), msg1);
+        // Rounds 60..63
+        e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1pq_u32(abcd, e1, tmp1);
+        tmp0 = vaddq_u32(msg0, k3);
+        msg3 = vsha1su1q_u32(vsha1su0q_u32(msg3, msg0, msg1), msg2);
+        // Rounds 64..67
+        e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1pq_u32(abcd, e0, tmp0);
+        tmp1 = vaddq_u32(msg1, k3);
+        // Rounds 68..71
+        e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1pq_u32(abcd, e1, tmp1);
+        tmp0 = vaddq_u32(msg2, k3);
+        // Rounds 72..75
+        e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1pq_u32(abcd, e0, tmp0);
+        tmp1 = vaddq_u32(msg3, k3);
+        // Rounds 76..79
+        e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1pq_u32(abcd, e1, tmp1);
+
+        (vaddq_u32(abcd, init_abcd), e0.wrapping_add(init_e))
+}
+
+/// Precomputed ARMv8 hardware HMAC-SHA1 key (ipad & opad SHA-1 midstates).
+pub(super) struct HmacSha1Key {
+    ipad_state: [u32; 5],
+    opad_state: [u32; 5],
+}
+
+impl HmacSha1Key {
+    pub(super) fn new(key: &[u8]) -> Option<Self> {
+        if !std::arch::is_aarch64_feature_detected!("sha2") {
+            return None;
+        }
+        Some(unsafe { Self::new_hw(key) })
+    }
+
+    #[target_feature(enable = "sha2")]
+    unsafe fn new_hw(key: &[u8]) -> Self {
+        unsafe {
+            let mut key_block = [0u8; 64];
+            if key.len() > 64 {
+                let h = sha1_digest_hw(key);
+                key_block[..20].copy_from_slice(&h);
+            } else {
+                key_block[..key.len()].copy_from_slice(key);
+            }
+            let mut ipad = [0u8; 64];
+            let mut opad = [0u8; 64];
+            for i in 0..64 {
+                ipad[i] = key_block[i] ^ 0x36;
+                opad[i] = key_block[i] ^ 0x5c;
+            }
+            let mut ipad_state = SHA1_IV;
+            let mut opad_state = SHA1_IV;
+            sha1_compress_block(&mut ipad_state, &ipad);
+            sha1_compress_block(&mut opad_state, &opad);
+            Self { ipad_state, opad_state }
+        }
+    }
+
+    pub(super) fn sign(&self, data: &[u8]) -> [u8; 20] {
+        // SAFETY: `HmacSha1Key` is only constructed when `sha2` feature is detected.
+        unsafe { self.sign_parts_hw(&[data]) }
+    }
+
+    pub(super) fn verify(&self, data: &[u8], sig: &[u8]) -> bool {
+        if sig.len() != 20 {
+            return false;
+        }
+        let expected = self.sign(data);
+        let mut diff = 0u8;
+        for i in 0..20 {
+            diff |= expected[i] ^ sig[i];
+        }
+        diff == 0
+    }
+
+    #[target_feature(enable = "sha2")]
+    unsafe fn sign_parts_hw(&self, parts: &[&[u8]]) -> [u8; 20] {
+        let inner = unsafe { sha1_digest_parts_hw(self.ipad_state, 64, parts) };
+        unsafe { sha1_digest_parts_hw(self.opad_state, 64, &[&inner]) }
+    }
+}
+
+/// ARMv8 hardware PBKDF2-HMAC-SHA1 keeping the entire inner/outer SHA-1 iteration loop in NEON registers.
+/// Returns `true` if hardware SHA-1 ran, `false` if CPU lacks `sha2`.
+pub(super) fn pbkdf2_hmac_sha1(password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) -> bool {
+    let Some(key) = HmacSha1Key::new(password) else {
+        return false;
+    };
+    unsafe { pbkdf2_hmac_sha1_hw(&key, salt, iterations, out) };
+    true
+}
+
+#[target_feature(enable = "sha2")]
+unsafe fn pbkdf2_hmac_sha1_hw(key: &HmacSha1Key, salt: &[u8], iterations: u32, out: &mut [u8]) {
+    unsafe {
+        let ipad_abcd = vld1q_u32(key.ipad_state.as_ptr());
+        let ipad_e = key.ipad_state[4];
+        let opad_abcd = vld1q_u32(key.opad_state.as_ptr());
+        let opad_e = key.opad_state[4];
+        let k0 = vdupq_n_u32(0x5a827999);
+        let k1 = vdupq_n_u32(0x6ed9eba1);
+        let k2 = vdupq_n_u32(0x8f1bbcdc);
+        let k3 = vdupq_n_u32(0xca62c1d6);
+        let msg2_init = vdupq_n_u32(0);
+        let msg3_init = vsetq_lane_u32::<3>(672, msg2_init);
+
+        for (i, chunk) in out.chunks_mut(20).enumerate() {
+            let block_idx = ((i + 1) as u32).to_be_bytes();
+            let u1 = key.sign_parts_hw(&[salt, &block_idx]);
+            let mut u_abcd = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(u1.as_ptr())));
+            let mut u_e = u32::from_be_bytes([u1[16], u1[17], u1[18], u1[19]]);
+            let mut acc_abcd = u_abcd;
+            let mut acc_e = u_e;
+
+            for _ in 1..iterations {
+                let (in_abcd, in_e) = sha1_compress_hmac20_regs(
+                    ipad_abcd, ipad_e, u_abcd, u_e, k0, k1, k2, k3, msg2_init, msg3_init,
+                );
+                let (out_abcd, out_e) = sha1_compress_hmac20_regs(
+                    opad_abcd, opad_e, in_abcd, in_e, k0, k1, k2, k3, msg2_init, msg3_init,
+                );
+                u_abcd = out_abcd;
+                u_e = out_e;
+                acc_abcd = veorq_u32(acc_abcd, u_abcd);
+                acc_e ^= u_e;
+            }
+
+            let mut block_out = [0u8; 20];
+            vst1q_u8(block_out.as_mut_ptr(), vrev32q_u8(vreinterpretq_u8_u32(acc_abcd)));
+            block_out[16..20].copy_from_slice(&acc_e.to_be_bytes());
+            chunk.copy_from_slice(&block_out[..chunk.len()]);
+        }
     }
 }
