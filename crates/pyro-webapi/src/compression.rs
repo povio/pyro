@@ -390,11 +390,13 @@ pub(crate) fn zlib_function<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         let handle = s.object();
         let pushing = codec.clone();
         let push = s.function("push", move |s, _this, a| {
-            let chunk = crate::encoding::buffer_source_bytes(s, a.get(0))?.ok_or_else(|| {
-                JsError::Type("The provided chunk is not of type '(ArrayBuffer or ArrayBufferView)'".into())
-            })?;
             let mut out = Vec::new();
-            let status = pushing.borrow_mut().push_into(&chunk, &mut out)?;
+            let status = crate::encoding::with_buffer_source_bytes(s, a.get(0), |chunk| {
+                pushing.borrow_mut().push_into(chunk, &mut out)
+            })?
+            .ok_or_else(|| {
+                JsError::Type("The provided chunk is not of type '(ArrayBuffer or ArrayBufferView)'".into())
+            })??;
             // A pending read can receive decoded bytes before an error from
             // trailing input in this same write.
             if !out.is_empty() {

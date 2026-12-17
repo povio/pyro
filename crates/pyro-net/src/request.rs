@@ -830,6 +830,50 @@ pub fn extract_mime_boundary(headers: &http::HeaderMap) -> Option<String> {
         .last()
 }
 
+/// Extracts `(essence, charset, boundary)` from `Content-Type` headers in a single pass.
+pub fn extract_mime_info(headers: &http::HeaderMap) -> (String, Option<String>, Option<String>) {
+    let mut lines = headers.get_all(http::header::CONTENT_TYPE).iter();
+    let Some(first) = lines.next() else {
+        return (String::new(), None, None);
+    };
+    let second = lines.next();
+    // Fast path: single ASCII Content-Type header with no comma (nearly every HTTP response).
+    if second.is_none() {
+        if let Ok(s) = first.to_str() {
+            if !s.contains(',') {
+                let boundary = if s.contains(';') { parse_content_type_boundary(s) } else { None };
+                let (mime, charset) = match parse_mime_type(s) {
+                    Some((e, c)) if e != "*/*" => (e, c),
+                    _ => (String::new(), None),
+                };
+                return (mime, charset, boundary);
+            }
+        }
+    }
+    let mut combined = String::with_capacity(first.len());
+    let mut boundary: Option<String> = None;
+    for line in std::iter::once(first).chain(second).chain(lines) {
+        if !combined.is_empty() {
+            combined.push_str(", ");
+        }
+        if let Ok(s) = line.to_str() {
+            combined.push_str(s);
+            if let Some(b) = parse_content_type_boundary(s) {
+                boundary = Some(b);
+            }
+        } else {
+            for &b in line.as_bytes() {
+                combined.push(b as char);
+            }
+        }
+    }
+    if combined.is_empty() {
+        return (String::new(), None, None);
+    }
+    let (mime, charset) = extract_mime_type_from_combined(&combined);
+    (mime, charset, boundary)
+}
+
 /// Fetch "extract a MIME type" from a response's header list, as (essence, charset): every
 /// `Content-Type` value split at commas outside quoted strings, the last one that parses
 /// winning, with a charset kept from an earlier value of the same essence; ("", None) when none
@@ -849,10 +893,14 @@ pub fn extract_mime_type(headers: &http::HeaderMap) -> (String, Option<String>) 
     if combined.is_empty() {
         return Default::default();
     }
+    extract_mime_type_from_combined(&combined)
+}
+
+fn extract_mime_type_from_combined(combined: &str) -> (String, Option<String>) {
     let mut essence: Option<String> = None;
     let mut charset: Option<String> = None;
     let mut found: Option<(String, Option<String>)> = None;
-    for value in split_header_value(&combined) {
+    for value in split_header_value(combined) {
         let Some((value_essence, value_charset)) = parse_mime_type(value) else { continue };
         if value_essence == "*/*" {
             continue;
@@ -906,7 +954,19 @@ pub(crate) fn parse_mime_type(input: &str) -> Option<(String, Option<String>)> {
     if !token(ty) || !token(subtype) {
         return None;
     }
-    let essence = format!("{}/{}", ty.to_ascii_lowercase(), subtype.to_ascii_lowercase());
+    let essence = if ty.bytes().any(|b| b.is_ascii_uppercase()) || subtype.bytes().any(|b| b.is_ascii_uppercase()) {
+        let mut s = String::with_capacity(ty.len() + 1 + subtype.len());
+        s.push_str(&ty.to_ascii_lowercase());
+        s.push('/');
+        s.push_str(&subtype.to_ascii_lowercase());
+        s
+    } else {
+        let mut s = String::with_capacity(ty.len() + 1 + subtype.len());
+        s.push_str(ty);
+        s.push('/');
+        s.push_str(subtype);
+        s
+    };
     let mut charset = None;
     loop {
         params = params.trim_start_matches(ws);
@@ -914,7 +974,7 @@ pub(crate) fn parse_mime_type(input: &str) -> Option<(String, Option<String>)> {
             break;
         }
         let end = params.find([';', '=']).unwrap_or(params.len());
-        let name = params[..end].to_ascii_lowercase();
+        let name = &params[..end];
         params = &params[end..];
         if let Some(rest) = params.strip_prefix(';') {
             params = rest;
@@ -922,42 +982,53 @@ pub(crate) fn parse_mime_type(input: &str) -> Option<(String, Option<String>)> {
         }
         let Some(rest) = params.strip_prefix('=') else { break };
         params = rest;
-        let value = if let Some(rest) = params.strip_prefix('"') {
+        let is_charset = charset.is_none() && name.eq_ignore_ascii_case("charset");
+        if let Some(rest) = params.strip_prefix('"') {
             // A quoted string: backslash escapes, up to the closing quote, then to the next `;`.
-            let mut value = String::new();
+            let mut value = if is_charset { String::new() } else { String::new() };
             let mut chars = rest.char_indices();
             let mut close = rest.len();
             while let Some((i, c)) = chars.next() {
                 match c {
                     '\\' => match chars.next() {
-                        Some((_, e)) => value.push(e),
-                        None => value.push('\\'),
+                        Some((_, e)) => {
+                            if is_charset {
+                                value.push(e);
+                            }
+                        }
+                        None => {
+                            if is_charset {
+                                value.push('\\');
+                            }
+                        }
                     },
                     '"' => {
                         close = i + 1;
                         break;
                     }
-                    _ => value.push(c),
+                    _ => {
+                        if is_charset {
+                            value.push(c);
+                        }
+                    }
                 }
             }
             let after = &rest[close.min(rest.len())..];
             params = after.find(';').map_or("", |i| &after[i + 1..]);
-            value
+            if is_charset && value.chars().all(|c| matches!(c, '\t' | ' '..='~' | '\u{80}'..='\u{ff}')) {
+                charset = Some(value.to_ascii_lowercase());
+            }
         } else {
             let end = params.find(';').unwrap_or(params.len());
-            let value = params[..end].trim_end_matches(ws).to_owned();
+            let value = params[..end].trim_end_matches(ws);
             params = params.get(end + 1..).unwrap_or("");
-            if value.is_empty() {
-                continue;
+            if !value.is_empty()
+                && is_charset
+                && value.chars().all(|c| matches!(c, '\t' | ' '..='~' | '\u{80}'..='\u{ff}'))
+            {
+                charset = Some(value.to_ascii_lowercase());
             }
-            value
         };
-        let quoted_token = |s: &str| {
-            s.chars().all(|c| matches!(c, '\t' | ' '..='~' | '\u{80}'..='\u{ff}'))
-        };
-        if name == "charset" && charset.is_none() && token(&name) && quoted_token(&value) {
-            charset = Some(value.to_ascii_lowercase());
-        }
     }
     Some((essence, charset))
 }

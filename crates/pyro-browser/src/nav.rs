@@ -281,6 +281,8 @@ pub struct HistoryEntry {
 
 struct NavState {
     url: String,
+    parsed_url: Option<Url>,
+    origin_ascii: String,
     entries: Vec<Entry>,
     index: usize,
     doc_seq: u64,
@@ -326,6 +328,16 @@ struct Activation {
 }
 
 impl NavState {
+    fn set_url(&mut self, url: String) {
+        let parsed = Url::parse(&url).ok();
+        self.origin_ascii = match parsed.as_ref().map(|u| u.origin()) {
+            Some(o @ url::Origin::Tuple(..)) => o.ascii_serialization(),
+            Some(url::Origin::Opaque(_)) => "null".into(),
+            None => String::new(),
+        };
+        self.parsed_url = parsed;
+        self.url = url;
+    }
     fn next_entry_id(&mut self) -> u64 {
         self.entry_seq += 1;
         self.entry_seq
@@ -567,6 +579,8 @@ impl PageNav {
             sched,
             state: RefCell::new(NavState {
                 url: "about:blank".into(),
+                parsed_url: Url::parse("about:blank").ok(),
+                origin_ascii: "null".into(),
                 entries: Vec::new(),
                 index: 0,
                 doc_seq: 0,
@@ -617,6 +631,11 @@ impl PageNav {
 
     pub fn url(&self) -> String {
         self.state.borrow().url.clone()
+    }
+
+    /// Calls `f` with the borrowed current URL string without cloning it.
+    pub fn with_url<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        f(&self.state.borrow().url)
     }
 
     /// The step of the page's first (top-level) frame's entry that covers `current`: its last
@@ -934,7 +953,7 @@ impl PageNav {
         }
         st.entries = entries;
         st.index = target_index;
-        st.url = target_entry.url.clone();
+        st.set_url(target_entry.url.clone());
         st.state_version += 1;
         drop(st);
         if assign_doc {
@@ -977,7 +996,7 @@ impl PageNav {
             });
             st.index = index;
             st.doc_seq = restored.doc;
-            st.url = restored.url.clone();
+            st.set_url(restored.url.clone());
             st.state_version += 1;
             st.activation = Some(Activation {
                 ty: "traverse",
@@ -1185,7 +1204,7 @@ impl PageNav {
                 }
             }
         }
-        st.url = url.to_string();
+        st.set_url(url.to_string());
         // `from` is null across origins (and for an opaque origin such as about:blank's): the
         // Navigation API shows only the same-origin entries around the current one.
         let prerender_from = st.prerender_from.take();
@@ -1408,7 +1427,7 @@ impl PageNav {
             st.entry_seq = seq;
             st.initial = false;
             st.first_blank = false;
-            st.url = url.to_string();
+            st.set_url(url.to_string());
             let origin = |url: &str| Url::parse(url).ok().map(|u| u.origin());
             let here = origin(&entry.url);
             let from = left.as_ref().filter(|left| here.as_ref().is_some_and(|o| o.is_tuple()) && origin(&left.url) == here);
@@ -1780,14 +1799,14 @@ impl PageNav {
     }
 
     fn set_url_sync(&self, url: &str) {
-        self.state.borrow_mut().url = url.to_string();
+        self.state.borrow_mut().set_url(url.to_string());
         if let Some((dom, doc)) = self.document.borrow().as_ref() {
             let _ = dom.borrow_mut().set_document_url(*doc, url);
         }
     }
 
     fn set_url_sync_preserving_target(&self, url: &str) {
-        self.state.borrow_mut().url = url.to_string();
+        self.state.borrow_mut().set_url(url.to_string());
         if let Some((dom, doc)) = self.document.borrow().as_ref() {
             let _ = dom.borrow_mut().set_document_url_preserving_target(*doc, url);
         }
@@ -3772,18 +3791,82 @@ pub(crate) fn is_current_document(s: &Scope<'_>, nav: &PageNav) -> bool {
 
 /// The URL a Location of the realm `s` runs in reports: the frame's while this realm's document is the one it
 /// shows, else that document's own (what `document.URL` still says).
-fn location_url(s: &Scope<'_>, nav: &PageNav) -> String {
+fn with_location_url<R>(s: &Scope<'_>, nav: &PageNav, f: impl FnOnce(&str) -> R) -> R {
     if is_current_document(s, nav) {
-        return nav.url();
+        return f(&nav.state.borrow().url);
     }
-    let Some(window) = s.global_data::<crate::Window>() else { return "about:blank".into() };
+    let Some(window) = s.global_data::<crate::Window>() else { return f("about:blank") };
     let page = pyro_webapi::WindowHost::page(window);
     let dom = page.dom.borrow();
-    dom.document_data(page.document()).ok().map_or_else(|| "about:blank".into(), |d| d.url.to_string())
+    match dom.document_data(page.document()) {
+        Ok(d) => f(&d.url),
+        Err(_) => f("about:blank"),
+    }
 }
 
-fn url_part(s: &Scope<'_>, nav: &PageNav, f: impl Fn(&Url) -> String) -> String {
-    Url::parse(&location_url(s, nav)).map(|u| f(&u)).unwrap_or_default()
+/// Evaluates `f` against the parsed URL and cached serialized origin of the Location's document
+/// without cloning or re-parsing on the active-document fast path.
+fn with_location_parsed<R>(
+    s: &Scope<'_>,
+    nav: &PageNav,
+    default: R,
+    f: impl FnOnce(&Url, Option<&str>) -> R,
+) -> R {
+    if is_current_document(s, nav) {
+        let st = nav.state.borrow();
+        return match st.parsed_url.as_ref() {
+            Some(u) => f(u, Some(&st.origin_ascii)),
+            None => default,
+        };
+    }
+    let Some(window) = s.global_data::<crate::Window>() else {
+        return Url::parse("about:blank").map(|u| f(&u, None)).unwrap_or(default);
+    };
+    let page = pyro_webapi::WindowHost::page(window);
+    let dom = page.dom.borrow();
+    let url_str = dom.document_data(page.document()).ok().map_or("about:blank", |d| &d.url);
+    Url::parse(url_str).map(|u| f(&u, None)).unwrap_or(default)
+}
+
+#[inline]
+fn url_protocol_str(u: &Url) -> std::borrow::Cow<'static, str> {
+    match u.scheme() {
+        "https" => std::borrow::Cow::Borrowed("https:"),
+        "http" => std::borrow::Cow::Borrowed("http:"),
+        "about" => std::borrow::Cow::Borrowed("about:"),
+        "file" => std::borrow::Cow::Borrowed("file:"),
+        "data" => std::borrow::Cow::Borrowed("data:"),
+        "blob" => std::borrow::Cow::Borrowed("blob:"),
+        other => std::borrow::Cow::Owned(format!("{other}:")),
+    }
+}
+
+#[inline]
+fn url_host_slice(u: &Url) -> &str {
+    if u.host_str().is_none() {
+        return "";
+    }
+    if u.port().is_some() {
+        &u[url::Position::BeforeHost..url::Position::AfterPort]
+    } else {
+        u.host_str().unwrap_or("")
+    }
+}
+
+#[inline]
+fn url_search_slice(u: &Url) -> &str {
+    match u.query() {
+        Some(q) if !q.is_empty() => &u[url::Position::AfterPath..url::Position::AfterQuery],
+        _ => "",
+    }
+}
+
+#[inline]
+fn url_hash_slice(u: &Url) -> &str {
+    match u.fragment() {
+        Some(f) if !f.is_empty() => &u[url::Position::AfterQuery..url::Position::AfterFragment],
+        _ => "",
+    }
 }
 
 /// A Location setter: `change` edits a copy of the URL and says whether to
@@ -3856,8 +3939,8 @@ impl JsClass for Location {
         // HTML: Location's [[SetPrototypeOf]] is SetImmutablePrototype and its [[PreventExtensions]]
         // fails (WPT the-location-interface/location-prototype-setting-same-origin.html).
         def.immutable_prototype();
-        def.accessor("href", |s, n| Ok(s.string(&location_url(s, n))), |s, n, v| assign(s, n, v, false));
-        def.pure_method("toString", 0, |s, n, _a| Ok(s.string(&location_url(s, n))));
+        def.accessor("href", |s, n| Ok(with_location_url(s, n, |u| s.string(u))), |s, n, v| assign(s, n, v, false));
+        def.pure_method("toString", 0, |s, n, _a| Ok(with_location_url(s, n, |u| s.string(u))));
         def.method("assign", 1, |s, n, a| {
             a.require(1, "assign")?;
             assign(s, n, a.get(0), false)?;
@@ -3882,14 +3965,17 @@ impl JsClass for Location {
         });
         def.getter_this("ancestorOrigins", ancestor_origins);
         def.getter("origin", |s, n| {
-            Ok(s.string(&url_part(s, n, |u| match u.origin() {
-                o @ url::Origin::Tuple(..) => o.ascii_serialization(),
-                url::Origin::Opaque(_) => "null".into(),
-            })))
+            Ok(with_location_parsed(s, n, s.string(""), |u, cached| match cached {
+                Some(origin) => s.string(origin),
+                None => match u.origin() {
+                    o @ url::Origin::Tuple(..) => s.string(&o.ascii_serialization()),
+                    url::Origin::Opaque(_) => s.string("null"),
+                },
+            }))
         });
         def.accessor(
             "protocol",
-            |s, n| Ok(s.string(&url_part(s, n, |u| format!("{}:", u.scheme())))),
+            |s, n| Ok(with_location_parsed(s, n, s.string(""), |u, _| s.string(&url_protocol_str(u)))),
             |s, n, v| {
                 let value = v.to_string()?;
                 set_url_part(s, n, |u| {
@@ -3914,13 +4000,7 @@ impl JsClass for Location {
         );
         def.accessor(
             "host",
-            |s, n| {
-                Ok(s.string(&url_part(s, n, |u| match (u.host_str(), u.port()) {
-                    (Some(h), Some(p)) => format!("{h}:{p}"),
-                    (Some(h), None) => h.to_string(),
-                    _ => String::new(),
-                })))
-            },
+            |s, n| Ok(with_location_parsed(s, n, s.string(""), |u, _| s.string(url_host_slice(u)))),
             |s, n, v| {
                 let value = v.to_string()?;
                 set_url_part(s, n, |u| Ok(!u.cannot_be_a_base() && url::quirks::set_host(u, &value).is_ok()))
@@ -3928,7 +4008,7 @@ impl JsClass for Location {
         );
         def.accessor(
             "hostname",
-            |s, n| Ok(s.string(&url_part(s, n, |u| u.host_str().unwrap_or("").to_string()))),
+            |s, n| Ok(with_location_parsed(s, n, s.string(""), |u, _| s.string(u.host_str().unwrap_or("")))),
             |s, n, v| {
                 let value = v.to_string()?;
                 set_url_part(s, n, |u| Ok(!u.cannot_be_a_base() && url::quirks::set_hostname(u, &value).is_ok()))
@@ -3936,7 +4016,12 @@ impl JsClass for Location {
         );
         def.accessor(
             "port",
-            |s, n| Ok(s.string(&url_part(s, n, |u| u.port().map(|p| p.to_string()).unwrap_or_default()))),
+            |s, n| {
+                Ok(with_location_parsed(s, n, s.string(""), |u, _| match u.port() {
+                    Some(_) => s.string(&u[url::Position::BeforePort..url::Position::AfterPort]),
+                    None => s.string(""),
+                }))
+            },
             |s, n, v| {
                 let value = v.to_string()?;
                 set_url_part(s, n, |u| {
@@ -3950,7 +4035,7 @@ impl JsClass for Location {
         );
         def.accessor(
             "pathname",
-            |s, n| Ok(s.string(&url_part(s, n, |u| u.path().to_string()))),
+            |s, n| Ok(with_location_parsed(s, n, s.string(""), |u, _| s.string(u.path()))),
             |s, n, v| {
                 let value = v.to_string()?;
                 set_url_part(s, n, |u| {
@@ -3964,12 +4049,7 @@ impl JsClass for Location {
         );
         def.accessor(
             "search",
-            |s, n| {
-                Ok(s.string(&url_part(s, n, |u| match u.query() {
-                    Some(q) if !q.is_empty() => format!("?{q}"),
-                    _ => String::new(),
-                })))
-            },
+            |s, n| Ok(with_location_parsed(s, n, s.string(""), |u, _| s.string(url_search_slice(u)))),
             |s, n, v| {
                 let value = v.to_string()?;
                 set_url_part(s, n, |u| {
@@ -3980,12 +4060,7 @@ impl JsClass for Location {
         );
         def.accessor(
             "hash",
-            |s, n| {
-                Ok(s.string(&url_part(s, n, |u| match u.fragment() {
-                    Some(f) if !f.is_empty() => format!("#{f}"),
-                    _ => String::new(),
-                })))
-            },
+            |s, n| Ok(with_location_parsed(s, n, s.string(""), |u, _| s.string(url_hash_slice(u)))),
             |s, n, v| {
                 let h = v.to_string()?;
                 if !n.fully_active() || !is_current_document(s, n) {

@@ -675,6 +675,69 @@ struct IdEntry {
     count: u32,
 }
 
+/// Lazily-built tree-order class and tag index for a tree scope, validated against
+/// `Dom::tree_version()`. Built only after repeated selector queries at the same `tree_version`
+/// so mutation-heavy workloads pay zero memory and zero mutation overhead.
+#[derive(Debug)]
+pub(crate) struct SelectorIndex {
+    tree_version: u64,
+    by_class: FxHashMap<Box<str>, Vec<u32>>,
+    by_tag: FxHashMap<Box<str>, Vec<u32>>,
+}
+
+impl SelectorIndex {
+    fn build(dom: &Dom, scope: u32) -> Self {
+        let mut by_class: FxHashMap<Box<str>, Vec<u32>> = FxHashMap::default();
+        let mut by_tag: FxHashMap<Box<str>, Vec<u32>> = FxHashMap::default();
+        let walk = dom.walk_slice();
+        let mut cur = walk[scope as usize].first_child;
+        while cur != NIL {
+            let w = walk[cur as usize];
+            if w.sum != 0 {
+                if let NodeKind::Element(e) = &dom.n(cur).kind {
+                    let local: &str = &e.name.local;
+                    if !local.bytes().any(|b| b.is_ascii_uppercase()) {
+                        if let Some(v) = by_tag.get_mut(local) {
+                            v.push(cur);
+                        } else {
+                            by_tag.insert(local.into(), vec![cur]);
+                        }
+                    } else {
+                        let lower = local.to_ascii_lowercase();
+                        by_tag.entry(lower.into_boxed_str()).or_default().push(cur);
+                    }
+                    for cls in e.classes() {
+                        let c: &str = cls;
+                        if let Some(v) = by_class.get_mut(c) {
+                            if v.last() != Some(&cur) {
+                                v.push(cur);
+                            }
+                        } else {
+                            by_class.insert(c.into(), vec![cur]);
+                        }
+                    }
+                }
+            }
+            cur = crate::select_query::next_in_walk(walk, cur, w, scope);
+        }
+        SelectorIndex {
+            tree_version: dom.tree_version(),
+            by_class,
+            by_tag,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn by_class(&self, class: &str) -> &[u32] {
+        self.by_class.get(class).map_or(&[], Vec::as_slice)
+    }
+
+    #[inline]
+    pub(crate) fn by_tag_lower(&self, lower_tag: &str) -> &[u32] {
+        self.by_tag.get(lower_tag).map_or(&[], Vec::as_slice)
+    }
+}
+
 /// One tree scope's index: its elements by (non-empty) id, its HTML
 /// `<label>` elements by (non-empty) `for`, and its lazily-built
 /// [`SemanticIndex`] for O(1) role and test-id lookups.
@@ -689,6 +752,10 @@ pub(crate) struct ScopeIndex {
     /// Lazily built on first semantic query (`nodes_with_role`, `nodes_with_testid`,
     /// `semantic_index_candidates`); `None` until then so non-semantic pages pay 0 bytes / 0 ns.
     semantic: RefCell<Option<Box<SemanticIndex>>>,
+    /// Lazily built class/tag index for repeated selector queries at the same `tree_version`.
+    selector_index: RefCell<Option<Box<SelectorIndex>>>,
+    /// `(tree_version, query_count)` tracking repeated queries at the current version.
+    selector_queries: Cell<(u64, u32)>,
     /// Declarative `shadowrootadoptedstylesheets` attribute value stored out-of-line from `Node`.
     pub(crate) adopted_stylesheets: Option<String>,
 }
@@ -904,6 +971,31 @@ impl Dom {
             NodeKind::Fragment(f) if f.shadow.is_some() => Some(f.ids.as_deref()),
             _ => None,
         }
+    }
+
+    /// Runs `f` with the lazily-built [`SelectorIndex`] for tree scope `scope` if it is already
+    /// warm at the current `tree_version` (or builds it on the 2nd query at the same `tree_version`).
+    /// Returns `Some(r)` when answered from the index, `None` when the caller should fall back to
+    /// a direct walk.
+    pub(crate) fn with_selector_index<R>(&self, scope: u32, f: impl FnOnce(&SelectorIndex) -> R) -> Option<R> {
+        let si = self.lookup_index(scope)??;
+        let tv = self.tree_version();
+        {
+            let guard = si.selector_index.borrow();
+            if let Some(idx) = guard.as_deref().filter(|idx| idx.tree_version == tv) {
+                return Some(f(idx));
+            }
+        }
+        let (last_tv, count) = si.selector_queries.get();
+        if last_tv != tv {
+            si.selector_queries.set((tv, 1));
+            return None;
+        }
+        si.selector_queries.set((tv, count.saturating_add(1)));
+        let built = Box::new(SelectorIndex::build(self, scope));
+        let mut guard = si.selector_index.borrow_mut();
+        *guard = Some(built);
+        Some(f(guard.as_deref().unwrap()))
     }
 
     /// Element `el` with id `id` joined `scope`: as part of the subtree

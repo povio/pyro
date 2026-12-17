@@ -52,7 +52,6 @@ use crate::identity::UserAgentOverride;
 use crate::page::{NavigationRequest, PageDom, PageHooks, RemotePoster};
 use crate::structured_clone::{encode_message, WireMessage};
 use crate::target::{fire, EventTarget, EventTargetData};
-use crate::util::arg_string;
 use crate::worker::{deliver_up, fire_message, message_taken, Early, InspectTask, Shared, Up, MAX_QUEUED_BYTES};
 
 /// Largest script `new Worker` or `importScripts` loads.
@@ -2477,11 +2476,13 @@ impl JsClass for WorkerGlobalScope {
             )?;
             Ok(s.undefined())
         });
-        def.method("atob", 1, |s, _g, a| {
-            Ok(s.string(&crate::encoding::atob(&arg_string(&a, 0, "WorkerGlobalScope.atob")?)?))
+        def.pure_method("atob", 1, |s, _g, a| {
+            a.require(1, "WorkerGlobalScope.atob")?;
+            crate::encoding::atob_js(s, a.get(0))
         });
-        def.method("btoa", 1, |s, _g, a| {
-            Ok(s.string(&crate::encoding::btoa(&arg_string(&a, 0, "WorkerGlobalScope.btoa")?)?))
+        def.pure_method("btoa", 1, |s, _g, a| {
+            a.require(1, "WorkerGlobalScope.btoa")?;
+            crate::encoding::btoa_js(s, a.get(0))
         });
         // HTML: fetched in order first, then run in order, synchronously. The
         // thread blocks; the owner page keeps running.
@@ -2989,6 +2990,7 @@ fn register(engine: &Engine, service: bool, shared_worker: bool) -> pyro_js::Cla
     crate::crypto::register(engine);
     crate::form_data::register(engine);
     engine.register::<crate::headers::Headers>();
+    engine.register::<crate::headers::HeadersIterator>();
     engine.register::<crate::url::URL>();
     engine.register::<crate::origin::Origin>();
     engine.register::<crate::url_pattern::URLPattern>();

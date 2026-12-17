@@ -339,6 +339,7 @@ pub fn register(engine: &pyro_js::Engine) {
     engine.register::<cache_storage::CacheHandle>();
     engine.register::<cache_storage::PutOp>();
     engine.register::<headers::Headers>();
+    engine.register::<headers::HeadersIterator>();
     engine.register::<url::URL>();
     engine.register::<url_pattern::URLPattern>();
     engine.register::<url_search_params::URLSearchParams>();
@@ -439,11 +440,6 @@ pub fn rebind_window(scope: &Scope<'_>, page: Rc<PageDom>) -> JsResult<()> {
     }
     let realm = scope.realm();
     page.register_realm(&realm);
-    if let Some(define) =
-        scope.global().get_atom("Object")?.as_object().map(|o| o.get_atom("defineProperty")).transpose()?
-    {
-        page.define_properties.borrow_mut().insert(scope.realm_id(), pyro_js::Persistent::new(scope, define));
-    }
     let names = scope.impure_names();
     page.dom.borrow_mut().set_named_item_hook(Some(Rc::new(move |name: &str| names.announce(name))));
     install_listener_connected_hook(&page);
@@ -526,11 +522,6 @@ fn install_page<'s>(scope: &Scope<'s>, page: Rc<PageDom>) -> JsResult<Object<'s>
     }
     let realm = scope.realm();
     page.register_realm(&realm);
-    if let Some(define) =
-        scope.global().get_atom("Object")?.as_object().map(|o| o.get_atom("defineProperty")).transpose()?
-    {
-        page.define_properties.borrow_mut().insert(scope.realm_id(), pyro_js::Persistent::new(scope, define));
-    }
     // Document named properties (`document.formName`): the engine drops its
     // caches of a name when an element that may be named it appears.
     let names = scope.impure_names();
@@ -544,6 +535,8 @@ fn install_page<'s>(scope: &Scope<'s>, page: Rc<PageDom>) -> JsResult<Object<'s>
     realm.set_unhandled_rejection_handler(event::dispatch_unhandled_rejection);
     realm.set_rejection_hooks(event::REJECTION_HOOKS);
     let helpers = install_helpers(scope)?;
+    let define_prop = helpers.get_atom("defineProperty")?;
+    page.define_properties.borrow_mut().insert(scope.realm_id(), pyro_js::Persistent::new(scope, define_prop));
     // highlights.js's pristine primitives: it is made on first use, after page script ran.
     scope.keep_value("highlight primitives", helpers.get_atom("highlightPrimitives")?);
     // rtc_peer_connection.js's pristine FinalizationRegistry, for the same reason.
@@ -605,9 +598,7 @@ fn install_page<'s>(scope: &Scope<'s>, page: Rc<PageDom>) -> JsResult<Object<'s>
         desc.set_atom("get", get.value())?;
         desc.set_atom("enumerable", scope.boolean(true))?;
         desc.set_atom("configurable", scope.boolean(false))?;
-        let define =
-            scope.global().get_atom("Object")?.as_object().map(|o| o.get_atom("defineProperty")).transpose()?;
-        if let Some(define) = define.and_then(|d| d.as_object()) {
+        if let Some(define) = define_prop.as_object() {
             define.call(None, &[global.value(), scope.string("document"), desc.value()])?;
         }
         scope.define_global_constant("window", global.value());

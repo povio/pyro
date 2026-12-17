@@ -268,12 +268,70 @@ impl LayoutBox {
 struct TransformSlot {
     epoch: u32,
     id: NodeId,
-    value: (Affine, bool, bool),
+    /// `(transform, fixed, projective, has_transform)`
+    value: (Affine, bool, bool, bool),
 }
 
 impl Default for TransformSlot {
     fn default() -> Self {
-        Self { epoch: 0, id: NodeId::default(), value: (Affine::IDENTITY, false, false) }
+        Self { epoch: 0, id: NodeId::default(), value: (Affine::IDENTITY, false, false, false) }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct AncestorFlagSlot {
+    epoch: u32,
+    id: NodeId,
+    /// bit 0: canvas_fallback known, bit 1: canvas_fallback value
+    /// bit 2: clamp_hidden known, bit 3: clamp_hidden value
+    /// bit 4: transform_hides known, bit 5: transform_hides value
+    bits: u8,
+}
+
+struct AncestorFlagsCache {
+    generation: u64,
+    epoch: u32,
+    max_slot: usize,
+    slots: Vec<AncestorFlagSlot>,
+}
+
+impl Default for AncestorFlagsCache {
+    fn default() -> Self {
+        Self { generation: u64::MAX, epoch: 1, max_slot: 0, slots: Vec::new() }
+    }
+}
+
+impl AncestorFlagsCache {
+    #[inline]
+    fn reset_if_stale(&mut self, generation: u64) {
+        if self.generation != generation {
+            self.generation = generation;
+            reset_dense_slots(&mut self.slots, &mut self.epoch, &mut self.max_slot);
+        }
+    }
+
+    #[inline]
+    fn get_bits(&self, id: NodeId) -> u8 {
+        let slot = id.as_u64() as u32 as usize;
+        match self.slots.get(slot) {
+            Some(entry) if entry.epoch == self.epoch && entry.id == id => entry.bits,
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    fn set_bits(&mut self, id: NodeId, mask: u8, val: u8) {
+        let slot = id.as_u64() as u32 as usize;
+        self.max_slot = self.max_slot.max(slot);
+        if slot >= self.slots.len() {
+            self.slots.resize(slot + 1, AncestorFlagSlot::default());
+        }
+        let entry = &mut self.slots[slot];
+        if entry.epoch == self.epoch && entry.id == id {
+            entry.bits = (entry.bits & !mask) | val;
+        } else {
+            *entry = AncestorFlagSlot { epoch: self.epoch, id, bits: val };
+        }
     }
 }
 
@@ -327,14 +385,14 @@ impl TransformCache {
     }
 
     #[inline]
-    fn get(&self, id: NodeId) -> Option<(Affine, bool, bool)> {
+    fn get(&self, id: NodeId) -> Option<(Affine, bool, bool, bool)> {
         let slot = id.as_u64() as u32 as usize;
         let entry = self.slots.get(slot)?;
         (entry.epoch == self.epoch && entry.id == id).then_some(entry.value)
     }
 
     #[inline]
-    fn insert(&mut self, id: NodeId, value: (Affine, bool, bool)) {
+    fn insert(&mut self, id: NodeId, value: (Affine, bool, bool, bool)) {
         let slot = id.as_u64() as u32 as usize;
         self.max_slot = self.max_slot.max(slot);
         if slot >= self.slots.len() {
@@ -397,20 +455,52 @@ impl BoxCache {
 }
 
 #[derive(Default)]
+pub(crate) struct HitTableCache {
+    pub(crate) generation: u64,
+    pub(crate) scale_bits: u64,
+    pub(crate) entered: rustc_hash::FxHashSet<NodeId>,
+    pub(crate) rows: FxHashMap<NodeId, Rect>,
+}
+
+impl HitTableCache {
+    #[inline]
+    pub(crate) fn reset_if_stale(&mut self, generation: u64, scale_bits: u64) {
+        if self.generation != generation || self.scale_bits != scale_bits {
+            self.generation = generation;
+            self.scale_bits = scale_bits;
+            self.entered.clear();
+            self.rows.clear();
+        }
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct Geometry {
     inline_cache: std::cell::RefCell<InlineCache>,
     transform_cache: std::cell::RefCell<TransformCache>,
     box_cache: std::cell::RefCell<BoxCache>,
+    ancestor_flags: std::cell::RefCell<AncestorFlagsCache>,
     table_row_cache: std::cell::RefCell<TableRowCache>,
+    pub(crate) hit_table_cache: std::cell::RefCell<HitTableCache>,
 }
 
 #[derive(Default)]
 struct TableRowCache {
     generation: u64,
     by_table: FxHashMap<NodeId, FxHashMap<NodeId, usize>>,
+    gutters: FxHashMap<NodeId, Option<(f64, f64)>>,
 }
 
 impl TableRowCache {
+    #[inline]
+    fn reset_if_stale(&mut self, generation: u64) {
+        if self.generation != generation {
+            self.generation = generation;
+            self.by_table.clear();
+            self.gutters.clear();
+        }
+    }
+
     fn row_index(
         &mut self,
         generation: u64,
@@ -418,14 +508,21 @@ impl TableRowCache {
         row_id: NodeId,
         rows: impl Iterator<Item = NodeId>,
     ) -> Option<usize> {
-        if self.generation != generation {
-            self.generation = generation;
-            self.by_table.clear();
-        }
+        self.reset_if_stale(generation);
         let map = self.by_table.entry(table).or_insert_with(|| {
             rows.enumerate().map(|(idx, id)| (id, idx)).collect()
         });
         map.get(&row_id).copied()
+    }
+
+    fn gutter_base(
+        &mut self,
+        generation: u64,
+        doc: &BaseDocument,
+        table: NodeId,
+    ) -> Option<(f64, f64)> {
+        self.reset_if_stale(generation);
+        *self.gutters.entry(table).or_insert_with(|| table_gutter_base(doc, table))
     }
 }
 
@@ -433,7 +530,7 @@ impl TableRowCache {
 /// ([`InlineCache`]); a shorter one is walked for each element it is asked about.
 const INDEXED_INLINE_TEXT: usize = 2048;
 /// Inline roots indexed at once.
-const INLINE_ROOTS: usize = 32;
+const INLINE_ROOTS: usize = 256;
 
 /// One fragment of an inline root's layout, ready to hand out: where it is (the transform from
 /// the root's text space and the line index) and its rects (the second for the element the
@@ -465,7 +562,7 @@ struct IndexedRoot {
 #[derive(Default)]
 struct InlineCache {
     generation: u64,
-    roots: Vec<(NodeId, std::rc::Rc<IndexedRoot>)>,
+    roots: FxHashMap<NodeId, std::rc::Rc<IndexedRoot>>,
     /// Inline roots (of short text) an element was already asked about in this generation: the
     /// second ask indexes the root, so one ask costs a walk and many cost one walk and an index.
     asked: rustc_hash::FxHashSet<NodeId>,
@@ -505,6 +602,11 @@ impl Geometry {
     /// the CSS transforms on it (scroll offsets and column shifts kept), when one has a
     /// transform. `None` when none has.
     fn untransformed_origin(&self, doc: &BaseDocument, id: NodeId) -> Option<[f64; 2]> {
+        // O(1) fast path: if `TransformCache` already proved no ancestor on the containing-block
+        // chain has a transform/3D plane, skip walking and allocating `chain`.
+        if !self.has_transform_on_chain(doc, id) {
+            return None;
+        }
         let mut chain = Vec::new();
         let mut cur = Some(id);
         while let Some(i) = cur {
@@ -541,47 +643,275 @@ impl Geometry {
         Some([origin.x, origin.y])
     }
 
+    /// Cached version of [`in_canvas_fallback`] using prefix-memoized DOM parent chain.
+    fn in_canvas_fallback_cached(&self, doc: &BaseDocument, id: NodeId) -> bool {
+        const KNOWN: u8 = 1 << 0;
+        const VALUE: u8 = 1 << 1;
+        const MASK: u8 = KNOWN | VALUE;
+        let generation = doc.root_node().tree().geometry_generation();
+        let mut cache = self.ancestor_flags.borrow_mut();
+        cache.reset_if_stale(generation);
+        let bits = cache.get_bits(id);
+        if (bits & KNOWN) != 0 {
+            return (bits & VALUE) != 0;
+        }
+        let is_non_drawable_canvas = |node: &blitz_dom::Node| -> bool {
+            node.element_data()
+                .is_some_and(|e| &*e.name.local == "canvas" && !e.is_drawable_canvas())
+        };
+        let Some(p) = doc.get_node(id).and_then(|n| n.parent) else {
+            cache.set_bits(id, MASK, KNOWN);
+            return false;
+        };
+        let p_bits = cache.get_bits(p);
+        if (p_bits & KNOWN) != 0 {
+            let val = (p_bits & VALUE) != 0 || doc.get_node(p).is_some_and(is_non_drawable_canvas);
+            cache.set_bits(id, MASK, KNOWN | if val { VALUE } else { 0 });
+            return val;
+        }
+        let mut chain = Vec::new();
+        chain.push(id);
+        let mut cur = p;
+        let mut base = false;
+        loop {
+            let Some(node) = doc.get_node(cur) else {
+                break;
+            };
+            if is_non_drawable_canvas(node) {
+                base = true;
+                break;
+            }
+            let c_bits = cache.get_bits(cur);
+            if (c_bits & KNOWN) != 0 {
+                base = (c_bits & VALUE) != 0;
+                break;
+            }
+            chain.push(cur);
+            match node.parent {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+        let val_bits = KNOWN | if base { VALUE } else { 0 };
+        for nid in chain {
+            cache.set_bits(nid, MASK, val_bits);
+        }
+        base
+    }
+
+    /// Cached version of [`hidden_by_clamp`] using prefix-memoized `layout_parent` chain.
+    pub(crate) fn hidden_by_clamp_cached(&self, doc: &BaseDocument, id: NodeId) -> bool {
+        const KNOWN: u8 = 1 << 2;
+        const VALUE: u8 = 1 << 3;
+        const MASK: u8 = KNOWN | VALUE;
+        let generation = doc.root_node().tree().geometry_generation();
+        let mut cache = self.ancestor_flags.borrow_mut();
+        cache.reset_if_stale(generation);
+        let bits = cache.get_bits(id);
+        if (bits & KNOWN) != 0 {
+            return (bits & VALUE) != 0;
+        }
+        let Some(node) = doc.get_node(id) else {
+            cache.set_bits(id, MASK, KNOWN);
+            return false;
+        };
+        if node.flags.contains(blitz_dom::node::NodeFlags::HIDDEN_BY_CLAMP) {
+            cache.set_bits(id, MASK, KNOWN | VALUE);
+            return true;
+        }
+        let Some(lp) = node.layout_parent.get() else {
+            cache.set_bits(id, MASK, KNOWN);
+            return false;
+        };
+        let lp_bits = cache.get_bits(lp);
+        if (lp_bits & KNOWN) != 0 {
+            let val = (lp_bits & VALUE) != 0;
+            cache.set_bits(id, MASK, KNOWN | if val { VALUE } else { 0 });
+            return val;
+        }
+        let mut chain = Vec::new();
+        chain.push(id);
+        let mut cur = lp;
+        let mut base = false;
+        loop {
+            let c_bits = cache.get_bits(cur);
+            if (c_bits & KNOWN) != 0 {
+                base = (c_bits & VALUE) != 0;
+                break;
+            }
+            let Some(n) = doc.get_node(cur) else {
+                break;
+            };
+            if n.flags.contains(blitz_dom::node::NodeFlags::HIDDEN_BY_CLAMP) {
+                cache.set_bits(cur, MASK, KNOWN | VALUE);
+                base = true;
+                break;
+            }
+            chain.push(cur);
+            match n.layout_parent.get() {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+        let val_bits = KNOWN | if base { VALUE } else { 0 };
+        for nid in chain {
+            cache.set_bits(nid, MASK, val_bits);
+        }
+        base
+    }
+
+    /// Cached check for `NodeFlags::TRANSFORM_HIDES` along `id`'s DOM parent chain.
+    fn transform_hides_cached(&self, doc: &BaseDocument, id: NodeId) -> bool {
+        const KNOWN: u8 = 1 << 4;
+        const VALUE: u8 = 1 << 5;
+        const MASK: u8 = KNOWN | VALUE;
+        let generation = doc.root_node().tree().geometry_generation();
+        let mut cache = self.ancestor_flags.borrow_mut();
+        cache.reset_if_stale(generation);
+        let bits = cache.get_bits(id);
+        if (bits & KNOWN) != 0 {
+            return (bits & VALUE) != 0;
+        }
+        let Some(node) = doc.get_node(id) else {
+            cache.set_bits(id, MASK, KNOWN);
+            return false;
+        };
+        if node.flags.contains(blitz_dom::node::NodeFlags::TRANSFORM_HIDES) {
+            cache.set_bits(id, MASK, KNOWN | VALUE);
+            return true;
+        }
+        let Some(p) = node.parent else {
+            cache.set_bits(id, MASK, KNOWN);
+            return false;
+        };
+        let p_bits = cache.get_bits(p);
+        if (p_bits & KNOWN) != 0 {
+            let val = (p_bits & VALUE) != 0;
+            cache.set_bits(id, MASK, KNOWN | if val { VALUE } else { 0 });
+            return val;
+        }
+        let mut chain = Vec::new();
+        chain.push(id);
+        let mut cur = p;
+        let mut base = false;
+        loop {
+            let c_bits = cache.get_bits(cur);
+            if (c_bits & KNOWN) != 0 {
+                base = (c_bits & VALUE) != 0;
+                break;
+            }
+            let Some(n) = doc.get_node(cur) else {
+                break;
+            };
+            if n.flags.contains(blitz_dom::node::NodeFlags::TRANSFORM_HIDES) {
+                cache.set_bits(cur, MASK, KNOWN | VALUE);
+                base = true;
+                break;
+            }
+            chain.push(cur);
+            match n.parent {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+        let val_bits = KNOWN | if base { VALUE } else { 0 };
+        for nid in chain {
+            cache.set_bits(nid, MASK, val_bits);
+        }
+        base
+    }
+
+    #[inline]
+    pub(crate) fn table_gutter_base_cached(&self, doc: &BaseDocument, table: NodeId) -> Option<(f64, f64)> {
+        let generation = doc.root_node().tree().geometry_generation();
+        self.table_row_cache.borrow_mut().gutter_base(generation, doc, table)
+    }
+
+    /// Whether any node on `id`'s containing-block chain has a CSS transform, 3D plane, or
+    /// `TRANSFORM_HIDES` flag (O(1) via [`TransformCache`]).
+    #[inline]
+    fn has_transform_on_chain(&self, doc: &BaseDocument, id: NodeId) -> bool {
+        self.transform_and_planes_full(doc, id).is_some_and(|(_, _, _, has_tf)| has_tf)
+    }
+
     /// [`Self::transform`], and whether a plane on the chain is placed by its homography (drawn
     /// through a perspective, or in a context element placed so; then [`Self::projective`] places
     /// the box). Cached per `(geometry_generation, scale)` so repeated queries on the same layout
     /// resolve in O(1) instead of walking the containing-block chain.
-    fn transform_and_planes(&self, doc: &BaseDocument, id: NodeId) -> Option<(Affine, bool, bool)> {
+    #[inline]
+    pub(crate) fn transform_and_planes(&self, doc: &BaseDocument, id: NodeId) -> Option<(Affine, bool, bool)> {
+        self.transform_and_planes_full(doc, id).map(|(t, fixed, proj, _)| (t, fixed, proj))
+    }
+
+    fn transform_and_planes_full(&self, doc: &BaseDocument, id: NodeId) -> Option<(Affine, bool, bool, bool)> {
         let generation = doc.root_node().tree().geometry_generation();
         let scale = doc.viewport().scale_f64();
         let scale_bits = scale.to_bits();
-        {
-            let mut cache = self.transform_cache.borrow_mut();
-            if !cache.reset_if_stale(generation, scale_bits) {
-                if let Some(hit) = cache.get(id) {
-                    return Some(hit);
-                }
+        let mut cache = self.transform_cache.borrow_mut();
+        if !cache.reset_if_stale(generation, scale_bits) {
+            if let Some(hit) = cache.get(id) {
+                return Some(hit);
             }
         }
+        let node_has_tf = |node: &blitz_dom::Node| -> bool {
+            node.transform().is_some()
+                || node.plane_3d().is_some()
+                || node.flags.contains(blitz_dom::node::NodeFlags::TRANSFORM_HIDES)
+        };
         let multicol = doc.has_multicol();
         if !multicol {
+            let node = doc.get_node(id)?;
+            // Fast path: root or immediate containing block already cached (zero heap allocations).
+            match node.containing_block() {
+                None => {
+                    let fixed = node
+                        .primary_styles()
+                        .is_some_and(|s| s.clone_position() == style::computed_values::position::T::Fixed);
+                    let projective = node.plane_3d().is_some_and(is_projective_plane);
+                    let has_tf = node_has_tf(node);
+                    let t = placement(doc, node, scale);
+                    let val = (t, fixed, projective, has_tf);
+                    cache.insert(node.id, val);
+                    return Some(val);
+                }
+                Some(pid) => {
+                    if let Some((pt, pfixed, pproj, phas_tf)) = cache.get(pid) {
+                        let p = doc.get_node(pid)?;
+                        let scroll = p.scroll_offset();
+                        let base = pt * Affine::translate((-scroll.x, -scroll.y));
+                        let fixed = pfixed
+                            || node
+                                .primary_styles()
+                                .is_some_and(|s| s.clone_position() == style::computed_values::position::T::Fixed);
+                        let projective = pproj || node.plane_3d().is_some_and(is_projective_plane);
+                        let has_tf = phas_tf || node_has_tf(node);
+                        let t = base * placement(doc, node, scale);
+                        let val = (t, fixed, projective, has_tf);
+                        cache.insert(node.id, val);
+                        return Some(val);
+                    }
+                }
+            }
             // Walk up until we hit either the root or an already-cached ancestor,
             // then compose downward and cache every node along the suffix.
             let mut chain: Vec<&blitz_dom::Node> = Vec::new();
-            let mut cur = Some(id);
-            let mut base_state: Option<(NodeId, Affine, bool, bool)> = None;
-            {
-                let cache = self.transform_cache.borrow();
-                while let Some(i) = cur {
-                    if let Some((t, fixed, proj)) = cache.get(i) {
-                        base_state = Some((i, t, fixed, proj));
-                        break;
-                    }
-                    let node = doc.get_node(i)?;
-                    chain.push(node);
-                    cur = node.containing_block();
+            chain.push(node);
+            let mut cur = node.containing_block();
+            let mut base_state: Option<(NodeId, Affine, bool, bool, bool)> = None;
+            while let Some(i) = cur {
+                if let Some((t, fixed, proj, has_tf)) = cache.get(i) {
+                    base_state = Some((i, t, fixed, proj, has_tf));
+                    break;
                 }
+                let n = doc.get_node(i)?;
+                chain.push(n);
+                cur = n.containing_block();
             }
-            let (mut t, mut fixed, mut projective, mut parent) = match base_state {
-                Some((pid, t, f, p)) => (t, f, p, Some(doc.get_node(pid)?)),
-                None => (Affine::IDENTITY, false, false, None),
+            let (mut t, mut fixed, mut projective, mut has_tf, mut parent) = match base_state {
+                Some((pid, t, f, p, tf)) => (t, f, p, tf, Some(doc.get_node(pid)?)),
+                None => (Affine::IDENTITY, false, false, false, None),
             };
-            let mut cache = self.transform_cache.borrow_mut();
-            for &node in chain.iter().rev() {
+            for &n in chain.iter().rev() {
                 let base = match parent {
                     Some(p) => {
                         let scroll = p.scroll_offset();
@@ -590,22 +920,25 @@ impl Geometry {
                     None => Affine::IDENTITY,
                 };
                 fixed = fixed
-                    || node
+                    || n
                         .primary_styles()
                         .is_some_and(|s| s.clone_position() == style::computed_values::position::T::Fixed);
-                projective |= node.plane_3d().is_some_and(is_projective_plane);
-                t = base * placement(doc, node, scale);
-                cache.insert(node.id, (t, fixed, projective));
-                parent = Some(node);
+                projective |= n.plane_3d().is_some_and(is_projective_plane);
+                has_tf |= node_has_tf(n);
+                t = base * placement(doc, n, scale);
+                cache.insert(n.id, (t, fixed, projective, has_tf));
+                parent = Some(n);
             }
-            return Some((t, fixed, projective));
+            return Some((t, fixed, projective, has_tf));
         }
         let mut chain = Vec::new();
         let mut projective = false;
+        let mut has_tf = false;
         let mut cur = Some(id);
         while let Some(i) = cur {
             let node = doc.get_node(i)?;
             projective |= node.plane_3d().is_some_and(is_projective_plane);
+            has_tf |= node_has_tf(node);
             chain.push(node);
             cur = node.containing_block();
         }
@@ -631,8 +964,9 @@ impl Geometry {
             t = base * placement(doc, node, scale);
             parent = Some(node);
         }
-        self.transform_cache.borrow_mut().insert(id, (t, fixed, projective));
-        Some((t, fixed, projective))
+        let val = (t, fixed, projective, has_tf);
+        cache.insert(id, val);
+        Some(val)
     }
 
     /// pyro (lane H2): `id`'s border box to the document as a homography (CSS px), when a plane
@@ -641,6 +975,9 @@ impl Geometry {
     /// draws it: each such plane is composed by its homography (`Plane3D::local`, into its parent's
     /// coordinates as this chain places the parent). `None` otherwise (the chain's affine is exact).
     pub(crate) fn projective(&self, doc: &BaseDocument, id: NodeId) -> Option<Homography> {
+        if !self.transform_and_planes_full(doc, id).is_some_and(|(_, _, proj, _)| proj) {
+            return None;
+        }
         let mut chain = Vec::new();
         let mut projective = false;
         let mut cur = Some(id);
@@ -727,9 +1064,17 @@ impl Geometry {
     /// pyro: hit-testing `border-radius` on fragmented inline boxes (CSS Break 3 § 5.4;
     /// WPT css-break `hit-test-inline-fragmentation-with-border-radius`).
     fn inline_hit_border_radius(&self, doc: &BaseDocument, id: NodeId, x: f64, y: f64) -> bool {
+        use style::Zero;
         let Some(node) = doc.get_node(id) else { return true };
         let Some(style) = node.primary_styles() else { return true };
         let b = style.get_border();
+        if b.border_top_left_radius.is_zero()
+            && b.border_top_right_radius.is_zero()
+            && b.border_bottom_right_radius.is_zero()
+            && b.border_bottom_left_radius.is_zero()
+        {
+            return true;
+        }
         let p = style.get_padding();
         let side = |v: &style::values::computed::LengthPercentage| {
             v.resolve(style::values::computed::Length::new(0.0)).px() as f64
@@ -847,11 +1192,12 @@ impl Geometry {
         if !self.in_layout_tree(doc, id) || is_cell(doc, id) || is_table_part(doc, id) {
             return None;
         }
-        let mut hidden = false;
-        let mut up = doc.get_node(id);
-        while let Some(n) = up {
-            hidden |= n.flags.contains(blitz_dom::node::NodeFlags::TRANSFORM_HIDES);
-            up = n.parent.and_then(|p| doc.get_node(p));
+        if self.transform_hides_cached(doc, id) {
+            return Some((false, None));
+        }
+        // O(1) cached check: untransformed containing-block chains cannot have a transform or 3D plane.
+        if !self.has_transform_on_chain(doc, id) {
+            return None;
         }
         let node = doc.get_node(id)?;
         let (mut any, mut plane_node) = (false, None);
@@ -862,9 +1208,6 @@ impl Geometry {
                 plane_node = Some(n);
             }
             cur = n.containing_block().and_then(|p| doc.get_node(p));
-        }
-        if hidden {
-            return Some((false, None));
         }
         if !any {
             return None;
@@ -1145,7 +1488,7 @@ impl Geometry {
     /// formatting context) has none, whatever an earlier layout left in it.
     fn laid_out(&self, doc: &BaseDocument, id: NodeId) -> Option<LayoutBox> {
         let node = doc.get_node(id)?;
-        node.element_data()?;
+        let el = node.element_data()?;
         if !self.in_layout_tree(doc, id) {
             let (_, fixed) = self.transform(doc, id)?;
             return Some(LayoutBox { fixed, ..LayoutBox::default() });
@@ -1181,8 +1524,9 @@ impl Geometry {
         // overflow on its start side, from the padding box's end edge; one at the start, over
         // the overflow on its end side.
         let mut reversed = node.final_layout().scrollable_overflow_rect.is_reversed();
-        if node.element_data().is_some_and(|el| el.text_input_data().is_some()) {
-            if let Some(style) = node.primary_styles() {
+        let styles = node.primary_styles();
+        if el.text_input_data().is_some() {
+            if let Some(style) = styles.as_deref() {
                 let wm = style.writing_mode;
                 if !wm.is_vertical() && !wm.is_bidi_ltr() {
                     reversed.x = true;
@@ -1197,12 +1541,13 @@ impl Geometry {
             g.map_or(0.0, |g| g.top),
             g.map_or(0.0, |g| g.bottom),
         );
-        let (vis_right, vis_bottom) = node.primary_styles().map_or((false, false), |style| {
+        let (vis_right, vis_bottom, overflow_y_scrolling) = styles.as_deref().map_or((false, false, false), |style| {
             use style::logical_geometry::PhysicalSide;
             use style::values::computed::Overflow;
             let non_scrolling = |value| matches!(value, Overflow::Visible | Overflow::Clip);
-            if !non_scrolling(style.clone_overflow_x()) || !non_scrolling(style.clone_overflow_y()) {
-                return (false, false);
+            let oy_non_scroll = non_scrolling(style.clone_overflow_y());
+            if !non_scrolling(style.clone_overflow_x()) || !oy_non_scroll {
+                return (false, false, !oy_non_scroll);
             }
             let wm = style.writing_mode;
             let mut right = wm.inline_start_physical_side() == PhysicalSide::Right
@@ -1230,7 +1575,7 @@ impl Geometry {
                     }
                 }
             }
-            (right, bottom)
+            (right, bottom, false)
         });
         let measure_width_from_right = reversed.x || vis_right;
         let measure_height_from_bottom = reversed.y || vis_bottom;
@@ -1242,7 +1587,14 @@ impl Geometry {
         // pyro: HTML § 15.3.13: a scrolling `<fieldset>`'s anonymous scrollable content box
         // excludes its rendered `<legend>`, so the legend's height past the top border is not
         // part of `scrollHeight`.
-        let legend_extra = fieldset_legend_extra(doc, id);
+        let legend_extra = if overflow_y_scrolling && &*el.name.local == "fieldset" {
+            doc.fieldset_rendered_legend(id).and_then(|lid| doc.get_node(lid)).map_or(0.0, |legend| {
+                let ll = legend.unrounded_layout();
+                ((ll.size.height + ll.margin.top + ll.margin.bottom) - l.border.top).max(0.0) as f64
+            })
+        } else {
+            0.0
+        };
         let scroll_height = if measure_height_from_bottom {
             client_height.max((l.size.height - l.border.bottom - g.3) as f64 - o.y0)
         } else {
@@ -1264,7 +1616,7 @@ impl Geometry {
             border: [l.border.top + g.2, l.border.right + g.1, l.border.bottom + g.3, l.border.left + g.0].map(f64::from),
             padding: [l.padding.top, l.padding.right, l.padding.bottom, l.padding.left].map(f64::from),
             position: BoxPosition::Static,
-            hidden: hidden_by_clamp(doc, id),
+            hidden: self.hidden_by_clamp_cached(doc, id),
             layout_origin,
             items_in_phases: false,
         })
@@ -1295,16 +1647,18 @@ impl Geometry {
         // The fallback content of a canvas that is not drawable is not rendered: no box, though
         // an earlier layout (while `content` was `drawable`) may have left one on it (WPT
         // draw-element-image/layout-canvas-children).
-        if in_canvas_fallback(doc, id) {
+        if self.in_canvas_fallback_cached(doc, id) {
             return None;
         }
         let mut b = self.adjusted_box(doc, id)?;
+        let node = doc.get_node(id)?;
+        let styles = node.primary_styles();
         // CSSOM View: an inline box has no client or scroll area (atomic
         // inlines, which `display: inline` controls and replaced elements
         // are, do).
-        let atomic = matches!(
-            tag(doc, id),
-            Some(
+        let atomic = node.element_data().is_some_and(|e| {
+            matches!(
+                &*e.name.local,
                 "img"
                     | "input"
                     | "textarea"
@@ -1317,12 +1671,22 @@ impl Geometry {
                     | "embed"
                     | "svg"
             )
-        );
-        let inline = !atomic
-            && doc.get_node(id).and_then(|n| n.primary_styles()).is_some_and(|s| s.clone_display().is_inline_flow());
+        });
+        let inline = !atomic && styles.as_deref().is_some_and(|s| s.clone_display().is_inline_flow());
         if inline {
             (b.client_width, b.client_height, b.scroll_width, b.scroll_height) = (0.0, 0.0, 0.0, 0.0);
         }
+        let position = {
+            use style::computed_values::position::T;
+            match styles.as_deref().map(|s| s.clone_position()) {
+                Some(T::Relative) => BoxPosition::Relative,
+                Some(T::Absolute) => BoxPosition::Absolute,
+                Some(T::Fixed) => BoxPosition::Fixed,
+                Some(T::Sticky) => BoxPosition::Sticky,
+                _ => BoxPosition::Static,
+            }
+        };
+        drop(styles);
         let unit = |v: f64| v.signum() * ((v.abs() * 64.0 + 0.01).trunc() / 64.0);
         let x = unit(b.x);
         let y = unit(b.y);
@@ -1339,10 +1703,16 @@ impl Geometry {
             fixed: b.fixed,
             border: b.border.map(unit),
             padding: b.padding.map(unit),
-            position: box_position(doc.get_node(id)?),
+            position,
             hidden: b.hidden,
-            layout_origin: self.untransformed_origin(doc, id).or(b.layout_origin).map(|origin| origin.map(unit)),
-            items_in_phases: doc.get_node(id).is_some_and(|node| node.items_in_phases()),
+            layout_origin: if self.has_transform_on_chain(doc, id) {
+                self.untransformed_origin(doc, id)
+            } else {
+                None
+            }
+            .or(b.layout_origin)
+            .map(|origin| origin.map(unit)),
+            items_in_phases: node.items_in_phases(),
         })
     }
 
@@ -1481,14 +1851,17 @@ impl Geometry {
         // block, which Blitz does not wrap in an anonymous table) gets no
         // gutters either: grown by them, its empty box would be hit.
         if is_cell(doc, id) && self.in_layout_tree(doc, id) {
-            if let Some((gx, top, bottom)) = cell_gutters(doc, id) {
-                b.x -= gx;
-                b.y -= top;
-                b.width += 2.0 * gx;
-                b.height += top + bottom;
-                if let Some([ox, oy]) = &mut b.layout_origin {
-                    *ox -= gx;
-                    *oy -= top;
+            if let Some(table) = table_of(doc, id) {
+                if let Some(base) = self.table_gutter_base_cached(doc, table) {
+                    let (gx, top, bottom) = row_gutters(doc, doc.get_node(id).and_then(|n| n.parent), base);
+                    b.x -= gx;
+                    b.y -= top;
+                    b.width += 2.0 * gx;
+                    b.height += top + bottom;
+                    if let Some([ox, oy]) = &mut b.layout_origin {
+                        *ox -= gx;
+                        *oy -= top;
+                    }
                 }
             }
             return Some(b);
@@ -1607,7 +1980,7 @@ impl Geometry {
             info.columns.positions.first().map(|c| c.start).zip(info.columns.positions.last().map(|c| c.end)),
         )?;
         let (transform, fixed) = self.transform(doc, table)?;
-        let base = table_gutter_base(doc, table);
+        let base = self.table_gutter_base_cached(doc, table);
         // (Moved by its own relative offset and its group's, as its cells are.)
         let offset = part_offset(doc, id);
         let top = context.grid_box.borrow().map_or(0.0, |(top, _)| f64::from(top));
@@ -1658,13 +2031,25 @@ impl Geometry {
         if info.rows.positions.len() > context.rows.len() {
             return None;
         }
-        let mut tracks = context
-            .rows
-            .iter()
-            .zip(&info.rows.positions)
-            .filter_map(|(row, track)| (row.node_id == id || row.group == Some(id)).then_some(track));
-        let first = tracks.next()?;
-        let last = tracks.next_back().unwrap_or(first);
+        let row_id = (display_inside(doc, id) == Some(DisplayInside::TableRow)).then_some(id);
+        let (first, last) = if let Some(rid) = row_id {
+            let generation = doc.root_node().tree().geometry_generation();
+            let index = self
+                .table_row_cache
+                .borrow_mut()
+                .row_index(generation, table, rid, context.rows.iter().map(|r| r.node_id))?;
+            let track = info.rows.positions.get(index)?;
+            (track, track)
+        } else {
+            let mut tracks = context
+                .rows
+                .iter()
+                .zip(&info.rows.positions)
+                .filter_map(|(row, track)| (row.node_id == id || row.group == Some(id)).then_some(track));
+            let first = tracks.next()?;
+            let last = tracks.next_back().unwrap_or(first);
+            (first, last)
+        };
         let top = f64::from(context.grid_box.borrow().map_or(0.0, |(top, _)| top));
         let block_start = top + f64::from(first.start.min(last.start));
         let block_end = top + f64::from(first.end.max(last.end));
@@ -1673,8 +2058,8 @@ impl Geometry {
             table,
             info.columns.positions.first().map(|c| c.start).zip(info.columns.positions.last().map(|c| c.end)),
         )?;
-        let row_id = (display_inside(doc, id) == Some(DisplayInside::TableRow)).then_some(id);
-        let (gx, top_g, bottom_g) = table_gutter_base(doc, table)
+        let (gx, top_g, bottom_g) = self
+            .table_gutter_base_cached(doc, table)
             .map(|b| row_gutters(doc, row_id, b))
             .unwrap_or((0.0, 0.0, 0.0));
         let offset = part_offset(doc, id);
@@ -1702,7 +2087,7 @@ impl Geometry {
     /// pyro: the pieces of table row or row group `id` cut at the column breaks the table's
     /// tracks span (or repeated in columns when `for_hit`).
     pub(crate) fn row_or_group_pieces(&self, doc: &BaseDocument, id: NodeId, for_hit: bool) -> Option<Vec<Rect>> {
-        if !is_row_or_group(display_inside(doc, id)) {
+        if !doc.has_multicol() || !is_row_or_group(display_inside(doc, id)) {
             return None;
         }
         let (table, local) = self.row_or_group_local(doc, id)?;
@@ -1739,6 +2124,9 @@ impl Geometry {
     /// pyro: the pieces of table column or column group `id` cut at the column breaks the table's
     /// tracks span, one box per fragment of the table (WPT css-multicol `getclientrects-005`..`-007`).
     pub(crate) fn column_track_pieces(&self, doc: &BaseDocument, id: NodeId) -> Option<Vec<Rect>> {
+        if !doc.has_multicol() {
+            return None;
+        }
         let (table, local) = self.column_track_local(doc, id)?;
         self.column_rects_in(doc, table, false, false, Some(local))
     }
@@ -1800,7 +2188,7 @@ impl Geometry {
             info.columns.positions.first().map(|c| c.start).zip(info.columns.positions.last().map(|c| c.end)),
         )?;
         let (transform, fixed) = self.transform(doc, table)?;
-        let base = table_gutter_base(doc, table);
+        let base = self.table_gutter_base_cached(doc, table);
         let unit = |v: f64| v.signum() * ((v.abs() * 64.0 + 0.01).trunc() / 64.0);
         let group_offset = part_offset(doc, group);
         let top = context.grid_box.borrow().map_or(0.0, |(top, _)| f64::from(top));
@@ -1971,7 +2359,7 @@ impl Geometry {
     /// around blocks), if `id` is not laid out by a DOM ancestor.
     fn anonymous_inline_root(&self, doc: &BaseDocument, id: NodeId) -> Option<NodeId> {
         let (roots, is_anon) = find_inline_roots(doc, id)?;
-        is_anon.then(|| roots.into_iter().next()).flatten().filter(|&a| self.in_layout_tree(doc, a))
+        is_anon.then(|| roots.as_slice().first().copied()).flatten().filter(|&a| self.in_layout_tree(doc, a))
     }
 
     pub(crate) fn transition_inline_rect(
@@ -2021,7 +2409,8 @@ impl Geometry {
 
     fn single_inline_root(&self, doc: &BaseDocument, id: NodeId) -> Option<NodeId> {
         let (roots, _) = find_inline_roots(doc, id)?;
-        (roots.len() == 1).then(|| roots[0])
+        let slice = roots.as_slice();
+        (slice.len() == 1).then(|| slice[0])
     }
 
     pub(crate) fn inline_union(&self, doc: &BaseDocument, id: NodeId) -> Option<Rect> {
@@ -2046,7 +2435,7 @@ impl Geometry {
         let (roots, _) = find_inline_roots(doc, id)?;
         // Line indices go on from one root to the next.
         let mut lines = 0;
-        for root_id in roots {
+        for &root_id in roots.as_slice() {
             lines += self.root_inline_items(doc, id, root_id, lines, f).unwrap_or(0);
         }
         Some(())
@@ -2106,9 +2495,8 @@ impl Geometry {
                 }
                 cache
                     .roots
-                    .iter()
-                    .find(|(id, _)| *id == root_id)
-                    .and_then(|(_, r)| (r.layout == key).then(|| r.clone()))
+                    .get(&root_id)
+                    .and_then(|r| (r.layout == key).then(|| r.clone()))
             };
             let indexed = cached.unwrap_or_else(|| {
                 let mut items: Vec<IndexedItem> = Vec::new();
@@ -2169,14 +2557,10 @@ impl Geometry {
                 INLINE_INDEX_BUILDS.with(|c| c.set(c.get() + 1));
                 let built = std::rc::Rc::new(IndexedRoot { layout: key, lines: text.layout.len(), items, by_element });
                 let mut cache = self.inline_cache.borrow_mut();
-                if let Some(slot) = cache.roots.iter_mut().find(|(id, _)| *id == root_id) {
-                    slot.1 = built.clone();
-                } else {
-                    if cache.roots.len() >= INLINE_ROOTS {
-                        cache.roots.clear();
-                    }
-                    cache.roots.push((root_id, built.clone()));
+                if cache.roots.len() >= INLINE_ROOTS && !cache.roots.contains_key(&root_id) {
+                    cache.roots.clear();
                 }
+                cache.roots.insert(root_id, built.clone());
                 built
             });
             let start = indexed.by_element.partition_point(|&(n, _)| n.as_u64() < id.as_u64());
@@ -2363,7 +2747,7 @@ impl Geometry {
                 let collect_ok = if is_split {
                     if let Some((roots, _)) = find_inline_roots(doc, id) {
                         let mut line_base = 0;
-                        for root_id in roots {
+                        for &root_id in roots.as_slice() {
                             let before = lines.len();
                             let added = self
                                 .root_inline_items(doc, id, root_id, line_base, &mut |origin, line, r| {
@@ -2721,18 +3105,23 @@ impl Geometry {
     /// layout order.
     pub(crate) fn text_words(&self, doc: &BaseDocument) -> Vec<TextWord> {
         let mut out = Vec::new();
-        for (id, _) in doc.tree().iter() {
-            self.root_words(doc, id, &mut out);
+        for (id, node) in doc.tree().iter() {
+            if node.flags.is_inline_root() {
+                self.root_words_with(doc, id, &mut |w| out.push(w));
+            }
         }
         out
     }
 
-    /// The words [`Geometry::text_words`] reports for the text nodes in
-    /// `within`'s subtree, in the same order, with others: the words of the
-    /// inline formatting contexts inside it (in the flat tree pyro-dom mirrors,
-    /// where a slotted node lies below its host) and of the one it lies in.
-    /// Only those contexts are read, not the document.
-    pub(crate) fn subtree_words(&self, doc: &BaseDocument, within: NodeId) -> Vec<TextWord> {
+    pub(crate) fn visit_text_words(&self, doc: &BaseDocument, mut on_word: impl FnMut(TextWord)) {
+        for (id, node) in doc.tree().iter() {
+            if node.flags.is_inline_root() {
+                self.root_words_with(doc, id, &mut on_word);
+            }
+        }
+    }
+
+    fn subtree_word_roots(&self, doc: &BaseDocument, within: NodeId) -> Vec<NodeId> {
         let mut roots = Vec::new();
         // The context `within` lies in when it is inline content (or no box,
         // `display: contents`): the nearest ancestor that is an inline root,
@@ -2771,115 +3160,186 @@ impl Geometry {
         // `text_words`' order: the slab's.
         roots.sort_unstable_by_key(|id| id.as_u64() as u32);
         roots.dedup();
+        roots
+    }
+
+    /// The words [`Geometry::text_words`] reports for the text nodes in
+    /// `within`'s subtree, in the same order, with others: the words of the
+    /// inline formatting contexts inside it (in the flat tree pyro-dom mirrors,
+    /// where a slotted node lies below its host) and of the one it lies in.
+    /// Only those contexts are read, not the document.
+    pub(crate) fn subtree_words(&self, doc: &BaseDocument, within: NodeId) -> Vec<TextWord> {
         let mut out = Vec::new();
-        for id in roots {
-            self.root_words(doc, id, &mut out);
+        for id in self.subtree_word_roots(doc, within) {
+            self.root_words_with(doc, id, &mut |w| out.push(w));
         }
         out
+    }
+
+    pub(crate) fn visit_subtree_words(&self, doc: &BaseDocument, within: NodeId, mut on_word: impl FnMut(TextWord)) {
+        for id in self.subtree_word_roots(doc, within) {
+            self.root_words_with(doc, id, &mut on_word);
+        }
     }
 
     /// The words of inline formatting context `id` (nothing when it is not
     /// one laid out now), appended to `out`.
     fn root_words(&self, doc: &BaseDocument, id: NodeId, out: &mut Vec<TextWord>) {
+        self.root_words_with(doc, id, &mut |w| out.push(w));
+    }
+
+    fn root_words_with(&self, doc: &BaseDocument, id: NodeId, out: &mut impl FnMut(TextWord)) {
         let Some(node) = doc.get_node(id) else { return };
-        {
-            let Some(text) = node.element_data().and_then(|e| e.inline_layout_data.as_ref()) else { return };
-            if !node.flags.is_inline_root() || text.text_nodes.is_empty() || !self.in_layout_tree(doc, id) {
-                return;
+        if !node.flags.is_inline_root() {
+            return;
+        }
+        let Some(text) = node.element_data().and_then(|e| e.inline_layout_data.as_ref()) else { return };
+        if text.text_nodes.is_empty() || !self.in_layout_tree(doc, id) {
+            return;
+        }
+        let Some((t, fixed)) = self.transform(doc, id) else { return };
+        let line_origin = line_box_origin(doc, id, text);
+        let base_origin = t * line_origin;
+        let scale = text.layout.scale() as f64;
+        let inv_scale = 1.0 / scale;
+        // pyro: lines in a multi-column container's columns, as their boxes are
+        // (`Geometry::line_rects`): words are where their columns show them (Range rects,
+        // caret positions).
+        let columns = line_column_shift(doc, id);
+        // Per text node: the UTF-16 offset of each byte of its laid-out text.
+        let offsets: Vec<OffsetMap> = text
+            .text_nodes
+            .iter()
+            .map(|(n, range)| {
+                let source = doc.get_node(*n).and_then(|n| n.text_data()).map_or("", |d| d.content.as_str());
+                utf16_offsets_map(source, &text.text[range.clone()])
+            })
+            .collect();
+        let mut last_owner: Option<usize> = None;
+        for line in text.layout.lines() {
+            let m = line.metrics();
+            let mut origin = base_origin * line_slot(doc, id, m, scale);
+            if let Some(shift) = &columns {
+                let top = line_block_start(doc, id, line_origin, &m, scale);
+                origin = shift(top) * origin;
             }
-            let Some((t, fixed)) = self.transform(doc, id) else { return };
-            let line_origin = line_box_origin(doc, id, text);
-            let origin = t * line_origin;
-            let scale = text.layout.scale() as f64;
-            // pyro: lines in a multi-column container's columns, as their boxes are
-            // (`Geometry::line_rects`): words are where their columns show them (Range rects,
-            // caret positions).
-            let columns = line_column_shift(doc, id);
-            // Per text node: the UTF-16 offset of each byte of its laid-out text.
-            let offsets: Vec<Vec<u32>> = text
-                .text_nodes
-                .iter()
-                .map(|(n, range)| {
-                    let source = doc.get_node(*n).and_then(|n| n.text_data()).map_or("", |d| d.content.as_str());
-                    utf16_offsets(source, &text.text[range.clone()])
-                })
-                .collect();
-            let owner = |byte: usize| {
-                let i = text.text_nodes.partition_point(|(_, r)| r.end <= byte);
-                text.text_nodes.get(i).filter(|(_, r)| r.start <= byte).map(|_| i)
-            };
-            for line in text.layout.lines() {
-                let m = line.metrics();
-                let mut origin = origin * line_slot(doc, id, m, scale);
-                if let Some(shift) = &columns {
-                    let top = line_block_start(doc, id, line_origin, &m, scale);
-                    origin = shift(top) * origin;
-                }
-                for item in line.items() {
-                    let parley::PositionedLayoutItem::GlyphRun(run) = item else { continue };
-                    let (top, bottom) = line.span_content_area(run.style_index());
-                    let (top, bottom) = (top as f64, bottom as f64);
-                    let mut x = run.offset() as f64;
-                    let mut word: Option<(usize, Vec<(u32, f64)>)> = None;
-                    let mut flush = |word: &mut Option<(usize, Vec<(u32, f64)>)>| {
-                        let Some((i, edges)) = word.take() else { return };
-                        let (x0, x1) = (edges[0].1, edges[edges.len() - 1].1);
-                        let r =
-                            origin.transform_rect_bbox(Rect::new(x0 / scale, top / scale, x1 / scale, bottom / scale));
-                        let [inline_x, inline_y, ..] = origin.as_coeffs();
-                        let vertical_edges = inline_x.abs() < inline_y.abs();
-                        let edges = edges
-                            .into_iter()
-                            .map(|(o, ex)| {
-                                let point = origin * kurbo::Point::new(ex / scale, top / scale);
-                                (o, if vertical_edges { point.y } else { point.x })
-                            })
-                            .collect();
-                        out.push(TextWord {
-                            node: text.text_nodes[i].0,
-                            x: r.x0,
-                            y: r.y0,
-                            // Chromium rounds a text fragment's width up to its layout unit.
-                            width: (r.width() * 64.0 - 0.01).ceil() / 64.0,
-                            height: r.height(),
-                            fixed,
-                            vertical_edges,
-                            edges,
-                        });
+            let [a, b, c, d, tx, ty] = origin.as_coeffs();
+            let vertical_edges = a.abs() < b.abs();
+            let pure_translate = a == 1.0 && b == 0.0 && c == 0.0 && d == 1.0;
+            for item in line.items() {
+                let parley::PositionedLayoutItem::GlyphRun(run) = item else { continue };
+                let (top, bottom) = line.span_content_area(run.style_index());
+                let (top, bottom) = (top as f64, bottom as f64);
+                let top_s = top * inv_scale;
+                let bottom_s = bottom * inv_scale;
+                let mut x = run.offset() as f64;
+                // (text_node_index, first_x_raw, last_x_raw, doc-space edges)
+                let mut word: Option<(usize, f64, f64, Vec<(u32, f64)>)> = None;
+                let edge_coord = |ex: f64| -> f64 {
+                    let sx = ex * inv_scale;
+                    if pure_translate {
+                        sx + tx
+                    } else if vertical_edges {
+                        b * sx + d * top_s + ty
+                    } else {
+                        a * sx + c * top_s + tx
+                    }
+                };
+                let mut flush = |word: &mut Option<(usize, f64, f64, Vec<(u32, f64)>)>| {
+                    let Some((i, x0, x1, edges)) = word.take() else { return };
+                    let r = if pure_translate {
+                        let rx0 = x0 * inv_scale + tx;
+                        let rx1 = x1 * inv_scale + tx;
+                        let ry0 = top_s + ty;
+                        let ry1 = bottom_s + ty;
+                        Rect::new(rx0.min(rx1), ry0.min(ry1), rx0.max(rx1), ry0.max(ry1))
+                    } else {
+                        origin.transform_rect_bbox(Rect::new(x0 * inv_scale, top_s, x1 * inv_scale, bottom_s))
                     };
-                    for cluster in run.visual_clusters() {
-                        let advance = cluster.advance() as f64;
-                        let range = cluster.text_range();
-                        let at = owner(range.start);
-                        let blank = cluster.is_space_or_nbsp() || cluster.is_hard_line_break() || at.is_none();
-                        if blank || word.as_ref().is_some_and(|(i, _)| Some(*i) != at) {
+                    out(TextWord {
+                        node: text.text_nodes[i].0,
+                        x: r.x0,
+                        y: r.y0,
+                        // Chromium rounds a text fragment's width up to its layout unit.
+                        width: (r.width() * 64.0 - 0.01).ceil() / 64.0,
+                        height: r.height(),
+                        fixed,
+                        vertical_edges,
+                        edges,
+                    });
+                };
+                for cluster in run.visual_clusters() {
+                    let advance = cluster.advance() as f64;
+                    let range = cluster.text_range();
+                    let byte = range.start;
+                    let at = if let Some(prev) = last_owner {
+                        let r = &text.text_nodes[prev].1;
+                        if r.start <= byte && byte < r.end {
+                            Some(prev)
+                        } else {
+                            let i = text.text_nodes.partition_point(|(_, r)| r.end <= byte);
+                            let found = text.text_nodes.get(i).filter(|(_, r)| r.start <= byte).map(|_| i);
+                            last_owner = found;
+                            found
+                        }
+                    } else {
+                        let i = text.text_nodes.partition_point(|(_, r)| r.end <= byte);
+                        let found = text.text_nodes.get(i).filter(|(_, r)| r.start <= byte).map(|_| i);
+                        last_owner = found;
+                        found
+                    };
+                    let blank = cluster.is_space_or_nbsp() || cluster.is_hard_line_break() || at.is_none();
+                    if blank || word.as_ref().is_some_and(|(i, ..)| Some(*i) != at) {
+                        flush(&mut word);
+                    }
+                    if let Some(i) = at.filter(|_| !cluster.is_hard_line_break()) {
+                        let base = text.text_nodes[i].1.start;
+                        let map = &offsets[i];
+                        let (start, end) =
+                            if cluster.is_rtl() { (range.end, range.start) } else { (range.start, range.end) };
+                        let off_start = map.get(start - base);
+                        let off_end = map.get(end - base);
+                        // A collapsed space the layout keeps at the start of this node's text
+                        // (white space collapsing moved it there from the node before) is no
+                        // character of this node: no word of it, or a range over the node would
+                        // reach back to where the space is, at the end of the line before.
+                        if blank && off_start == off_end {
+                            x += advance;
+                            continue;
+                        }
+                        let next_x = x + advance;
+                        let w = word.get_or_insert_with(|| {
+                            let mut v = Vec::with_capacity(if blank { 2 } else { 8 });
+                            v.push((off_start, edge_coord(x)));
+                            (i, x, x, v)
+                        });
+                        w.2 = next_x;
+                        w.3.push((off_end, edge_coord(next_x)));
+                        if blank {
                             flush(&mut word);
                         }
-                        if let Some(i) = at.filter(|_| !cluster.is_hard_line_break()) {
-                            let base = text.text_nodes[i].1.start;
-                            let map = &offsets[i];
-                            let offset = |b: usize| map[(b - base).min(map.len() - 1)];
-                            let (start, end) =
-                                if cluster.is_rtl() { (range.end, range.start) } else { (range.start, range.end) };
-                            // A collapsed space the layout keeps at the start of this node's text
-                            // (white space collapsing moved it there from the node before) is no
-                            // character of this node: no word of it, or a range over the node would
-                            // reach back to where the space is, at the end of the line before.
-                            if blank && offset(start) == offset(end) {
-                                x += advance;
-                                continue;
-                            }
-                            let w = word.get_or_insert_with(|| (i, vec![(offset(start), x)]));
-                            w.1.push((offset(end), x + advance));
-                            if blank {
-                                flush(&mut word);
-                            }
-                        }
-                        x += advance;
                     }
-                    flush(&mut word);
+                    x += advance;
                 }
+                flush(&mut word);
             }
+        }
+    }
+}
+
+enum OffsetMap {
+    /// `source == laid` and purely ASCII: UTF-16 offset == byte offset.
+    AsciiIdentity(usize),
+    /// Explicit byte -> UTF-16 offset table.
+    Table(Vec<u32>),
+}
+
+impl OffsetMap {
+    #[inline]
+    fn get(&self, rel_byte: usize) -> u32 {
+        match self {
+            Self::AsciiIdentity(len) => rel_byte.min(*len) as u32,
+            Self::Table(map) => map[rel_byte.min(map.len() - 1)],
         }
     }
 }
@@ -2887,11 +3347,36 @@ impl Geometry {
 /// The UTF-16 offset into `source` (a text node's data) of each byte of
 /// `laid` (what it became in the layout: white space collapsed, case
 /// transformed), plus one past the end.
+fn utf16_offsets_map(source: &str, laid: &str) -> OffsetMap {
+    if source == laid {
+        if source.is_ascii() {
+            return OffsetMap::AsciiIdentity(laid.len());
+        }
+        let mut map = vec![0u32; laid.len() + 1];
+        let mut at = 0u32;
+        for (b, c) in laid.char_indices() {
+            map[b..b + c.len_utf8()].fill(at);
+            at += c.len_utf16() as u32;
+        }
+        map[laid.len()] = at;
+        return OffsetMap::Table(map);
+    }
+    OffsetMap::Table(utf16_offsets(source, laid))
+}
+
 fn utf16_offsets(source: &str, laid: &str) -> Vec<u32> {
     let mut map = vec![0u32; laid.len() + 1];
     let mut src = source.chars().peekable();
     let mut at = 0u32;
-    let same = |s: char, l: char| s == l || (s.is_whitespace() && l == ' ') || s.to_lowercase().eq(l.to_lowercase());
+    let same = |s: char, l: char| {
+        s == l
+            || (s.is_whitespace() && l == ' ')
+            || if s.is_ascii() && l.is_ascii() {
+                s.eq_ignore_ascii_case(&l)
+            } else {
+                s.to_lowercase().eq(l.to_lowercase())
+            }
+    };
     for (b, c) in laid.char_indices() {
         // Source white space the layout collapsed away.
         while let Some(&s) = src.peek() {
@@ -2990,14 +3475,33 @@ fn collect_anon_inline_roots(doc: &BaseDocument, owner: NodeId, targets: &[NodeI
     }
 }
 
+enum InlineRoots {
+    One([NodeId; 1]),
+    Many(Vec<NodeId>),
+}
+
+impl InlineRoots {
+    #[inline]
+    fn as_slice(&self) -> &[NodeId] {
+        match self {
+            Self::One(one) => one,
+            Self::Many(many) => many,
+        }
+    }
+}
+
 /// The inline root(s) laying out inline element `id`, and whether they are anonymous blocks.
 /// Searches nested anonymous boxes (e.g. an anonymous block inside an anonymous table cell) and
 /// intermediate DOM ancestors (e.g. a `display: table-row` or `display: contents` between `id` and
 /// the anonymous box owner).
-fn find_inline_roots(doc: &BaseDocument, id: NodeId) -> Option<(Vec<NodeId>, bool)> {
-    let split = doc.get_node(id)?.is_split_inline();
-    let mut targets = vec![id];
-    let mut cur = doc.get_node(id).and_then(|n| n.layout_parent.get().or(n.parent));
+fn find_inline_roots(doc: &BaseDocument, id: NodeId) -> Option<(InlineRoots, bool)> {
+    let node = doc.get_node(id)?;
+    let split = node.is_split_inline();
+    let mut stack_targets = [NodeId::default(); 8];
+    stack_targets[0] = id;
+    let mut stack_len = 1usize;
+    let mut heap_targets: Vec<NodeId> = Vec::new();
+    let mut cur = node.layout_parent.get().or(node.parent);
     loop {
         let r = cur?;
         let n = doc.get_node(r)?;
@@ -3006,14 +3510,30 @@ fn find_inline_roots(doc: &BaseDocument, id: NodeId) -> Option<(Vec<NodeId>, boo
                 cur = n.layout_parent.get().or(n.parent);
                 continue;
             }
-            return Some((vec![r], n.is_anonymous()));
+            return Some((InlineRoots::One([r]), n.is_anonymous()));
         }
-        let mut out = Vec::new();
-        collect_anon_inline_roots(doc, r, &targets, &mut out);
-        if !out.is_empty() {
-            return Some((out, true));
+        if !n.anonymous_blocks.is_empty() {
+            let targets = if heap_targets.is_empty() { &stack_targets[..stack_len] } else { &heap_targets[..] };
+            let mut out = Vec::new();
+            collect_anon_inline_roots(doc, r, targets, &mut out);
+            if !out.is_empty() {
+                return Some((
+                    if out.len() == 1 { InlineRoots::One([out[0]]) } else { InlineRoots::Many(out) },
+                    true,
+                ));
+            }
         }
-        targets.push(r);
+        if heap_targets.is_empty() {
+            if stack_len < stack_targets.len() {
+                stack_targets[stack_len] = r;
+                stack_len += 1;
+            } else {
+                heap_targets.extend_from_slice(&stack_targets);
+                heap_targets.push(r);
+            }
+        } else {
+            heap_targets.push(r);
+        }
         cur = n.layout_parent.get().or(n.parent);
     }
 }
@@ -3076,22 +3596,6 @@ pub(crate) fn describe(doc: &BaseDocument, id: NodeId) -> String {
         cur = n.parent;
     }
     out.join("\n  ")
-}
-
-/// Whether `id` is a descendant of a `<canvas>` whose content is not drawable (its fallback
-/// content, which is never laid out).
-fn in_canvas_fallback(doc: &BaseDocument, id: NodeId) -> bool {
-    let mut cur = doc.get_node(id).and_then(|n| n.parent);
-    while let Some(p) = cur {
-        let Some(node) = doc.get_node(p) else { return false };
-        if let Some(element) = node.element_data() {
-            if tag(doc, p) == Some("canvas") && !element.is_drawable_canvas() {
-                return true;
-            }
-        }
-        cur = node.parent;
-    }
-    false
 }
 
 fn tag(doc: &BaseDocument, id: NodeId) -> Option<&str> {
@@ -3408,6 +3912,9 @@ pub(crate) fn hidden_by_clamp(doc: &blitz_dom::BaseDocument, id: blitz_dom::Node
 /// by its rendered `<legend>`.
 pub(crate) fn fieldset_legend_extra(doc: &BaseDocument, id: NodeId) -> f64 {
     let Some(node) = doc.get_node(id) else { return 0.0 };
+    if !node.element_data().is_some_and(|e| &*e.name.local == "fieldset") {
+        return 0.0;
+    }
     if !node.primary_styles().is_some_and(|s| {
         !matches!(s.clone_overflow_y(), style::values::computed::Overflow::Visible | style::values::computed::Overflow::Clip)
     }) {
@@ -3418,4 +3925,26 @@ pub(crate) fn fieldset_legend_extra(doc: &BaseDocument, id: NodeId) -> f64 {
         let ll = legend.unrounded_layout();
         ((ll.size.height + ll.margin.top + ll.margin.bottom) - l.border.top).max(0.0) as f64
     })
+}
+
+#[cfg(test)]
+mod r3_geometry_tests {
+    use super::*;
+
+    #[test]
+    fn utf16_offsets_map_matches_general_utf16_offsets() {
+        for (src, laid) in [
+            ("hello world 123", "hello world 123"),
+            ("café 😀 世界", "café 😀 世界"),
+            ("  hello   world\t\n", " hello world "),
+            ("Hello Café", "HELLO CAFÉ"),
+            ("", ""),
+        ] {
+            let fast = utf16_offsets_map(src, laid);
+            let slow = utf16_offsets(src, laid);
+            for b in 0..=laid.len() {
+                assert_eq!(fast.get(b), slow[b], "mismatch at byte {b} for ({src:?}, {laid:?})");
+            }
+        }
+    }
 }

@@ -6,23 +6,52 @@
 //! page's `bezierCurveTo(1e300, ...)` finishes. Other paths are drawn as
 //! they are, at the cost of one scan of their points.
 
+use std::borrow::Cow;
+
 use kurbo::{BezPath, ParamCurve, PathEl, Point};
 
 /// Points on a curve with a control point out of range (a visible part of
 /// such a curve is then drawn as lines between them).
 const STEPS: usize = 64;
 
-pub(crate) fn guard_path(path: &BezPath, width: u32, height: u32) -> BezPath {
+pub(crate) fn guard_path<'a>(path: &'a BezPath, width: u32, height: u32) -> Cow<'a, BezPath> {
+    guard_path_info(path, width, height).0
+}
+
+/// Like [`guard_path`], also reporting whether the returned path contains any curve elements
+/// (`QuadTo`/`CurveTo`) in a single scan so callers can skip a second pass.
+pub(crate) fn guard_path_info<'a>(path: &'a BezPath, width: u32, height: u32) -> (Cow<'a, BezPath>, bool) {
     let limit = 1e6 + 64.0 * f64::from(width.max(height));
     let out_of_range = |p: &Point| !(p.x.abs() <= limit && p.y.abs() <= limit);
-    let huge = path.elements().iter().any(|el| match el {
-        PathEl::MoveTo(p) | PathEl::LineTo(p) => out_of_range(p),
-        PathEl::QuadTo(a, b) => out_of_range(a) || out_of_range(b),
-        PathEl::CurveTo(a, b, c) => out_of_range(a) || out_of_range(b) || out_of_range(c),
-        PathEl::ClosePath => false,
-    });
+    let mut huge = false;
+    let mut has_curves = false;
+    for el in path.elements() {
+        match el {
+            PathEl::MoveTo(p) | PathEl::LineTo(p) => {
+                if out_of_range(p) {
+                    huge = true;
+                    break;
+                }
+            }
+            PathEl::QuadTo(a, b) => {
+                has_curves = true;
+                if out_of_range(a) || out_of_range(b) {
+                    huge = true;
+                    break;
+                }
+            }
+            PathEl::CurveTo(a, b, c) => {
+                has_curves = true;
+                if out_of_range(a) || out_of_range(b) || out_of_range(c) {
+                    huge = true;
+                    break;
+                }
+            }
+            PathEl::ClosePath => {}
+        }
+    }
     if !huge {
-        return path.clone();
+        return (Cow::Borrowed(path), has_curves);
     }
     // Points beyond any useful range keep their direction from the origin.
     let tame = |p: Point| {
@@ -97,7 +126,8 @@ pub(crate) fn guard_path(path: &BezPath, width: u32, height: u32) -> BezPath {
             out.close_path();
         }
     }
-    out
+    // The guarded output consists purely of `MoveTo`/`LineTo`/`ClosePath` (already flattened).
+    (Cow::Owned(out), false)
 }
 
 fn flatten_into(points: &mut Vec<Point>, curve: [PathEl; 2]) {

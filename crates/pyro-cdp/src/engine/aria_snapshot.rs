@@ -21,12 +21,12 @@ use pyro_dom::layout::Layout;
 use pyro_dom::{Dom, NodeId, NodeKind};
 use pyro_webapi::PageDom;
 use serde::ser::{SerializeMap, SerializeSeq};
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
 use super::driver::{
     accessible_name_in_with_owns, attr, hidden_for_aria, js_number, local, natively_disabled, role_of_str,
-    AriaOwnsCache, FxHashMap as HashMap, FxHashSet as HashSet, PseudoContent,
+    AriaOwnsCache, FxHashMap as HashMap, FxHashSet as HashSet, NameVisited, PseudoContent,
 };
 
 /// Most nodes one snapshot holds; past it the read fails instead of
@@ -255,6 +255,104 @@ impl Serialize for AriaNode {
     }
 }
 
+#[derive(Serialize)]
+struct IframeRef<'a> {
+    #[serde(rename = "ref")]
+    ref_id: &'a str,
+    #[serde(rename = "frameId")]
+    frame_id: &'a str,
+}
+
+/// Serializes an `AriaNode` with an `"iframes"` field directly to JSON without
+/// building an intermediate `serde_json::Value` tree or `#[serde(flatten)]` buffering.
+struct AriaNodeWithIframes<'a> {
+    node: &'a AriaNode,
+    iframes: &'a [(String, String)],
+}
+
+impl Serialize for AriaNodeWithIframes<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("role", self.node.role)?;
+        map.serialize_entry("name", &self.node.name)?;
+        if self.node.active {
+            map.serialize_entry("active", &true)?;
+        }
+        if let Some(r) = &self.node.aria_ref {
+            map.serialize_entry("ref", r)?;
+            if self.node.pointer {
+                map.serialize_entry("cursor", "pointer")?;
+            }
+        }
+        if let Some(v) = self.node.checked {
+            map.serialize_entry("checked", &v)?;
+        }
+        if let Some(v) = self.node.disabled {
+            map.serialize_entry("disabled", &v)?;
+        }
+        if let Some(v) = self.node.expanded {
+            map.serialize_entry("expanded", &v)?;
+        }
+        if let Some(v) = self.node.level {
+            map.serialize_entry("level", &v)?;
+        }
+        if let Some(v) = self.node.pressed {
+            map.serialize_entry("pressed", &v)?;
+        }
+        if let Some(v) = self.node.selected {
+            map.serialize_entry("selected", &v)?;
+        }
+        map.serialize_entry(
+            "props",
+            &PropsSer { url: self.node.url.as_deref(), placeholder: self.node.placeholder.as_deref() },
+        )?;
+        map.serialize_entry("children", &ChildrenSer(&self.node.children))?;
+        struct IframesSer<'a>(&'a [(String, String)]);
+        impl Serialize for IframesSer<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+                for (r, fid) in self.0 {
+                    seq.serialize_element(&IframeRef { ref_id: r, frame_id: fid })?;
+                }
+                seq.end()
+            }
+        }
+        map.serialize_entry("iframes", &IframesSer(self.iframes))?;
+        map.end()
+    }
+}
+
+type SnapshotStamp = (u64, (u64, u64, u32, u32), u64);
+
+#[inline]
+fn snapshot_stamp(page: &PageDom, dom: &Dom, layout: &Layout) -> SnapshotStamp {
+    let (obs, scroll) = layout.observation_stamp(dom);
+    (page.id(), obs, scroll)
+}
+
+#[derive(Default)]
+struct DefaultAriaCache {
+    stamp: SnapshotStamp,
+    root: Option<NodeId>,
+    raw: Option<String>,
+}
+
+struct AiAriaCache {
+    stamp: SnapshotStamp,
+    root: NodeId,
+    prefix: String,
+    raw: String,
+    iframes: Vec<(String, NodeId)>,
+}
+
+struct AgentAriaCache {
+    stamp: SnapshotStamp,
+    root: NodeId,
+    prefix: String,
+    opts: AgentSnapshotOptions,
+    raw: String,
+}
+
 /// A document's refs: Playwright keeps one on each element (`_ariaRef`,
 /// kept while its role and name stay the same) and the last AI snapshot's
 /// ref → element map, which the `aria-ref` selector engine reads.
@@ -267,12 +365,18 @@ struct DocRefs {
 
 thread_local! {
     static REFS: RefCell<Vec<DocRefs>> = const { RefCell::new(Vec::new()) };
+    static DEFAULT_CACHE: RefCell<DefaultAriaCache> = RefCell::new(DefaultAriaCache::default());
+    static AI_CACHE: RefCell<Option<AiAriaCache>> = const { RefCell::new(None) };
+    static AGENT_CACHE: RefCell<Option<AgentAriaCache>> = const { RefCell::new(None) };
 }
 
-/// Forgets every snapshot's refs: the thread's pages are gone (a browser
-/// thread between two clients).
+/// Forgets every snapshot's refs and caches: the thread's pages are gone (a
+/// browser thread between two clients).
 pub(crate) fn forget_refs() {
     REFS.with(|refs| refs.borrow_mut().clear());
+    DEFAULT_CACHE.with(|c| *c.borrow_mut() = DefaultAriaCache::default());
+    AI_CACHE.with(|c| *c.borrow_mut() = None);
+    AGENT_CACHE.with(|c| *c.borrow_mut() = None);
 }
 
 fn is_page(w: &Weak<PageDom>, page: &PageDom) -> bool {
@@ -309,6 +413,7 @@ struct Walk<'a, 'p> {
     ai: Option<Ai<'p>>,
     pseudo_content: PseudoContent,
     aria_owns: AriaOwnsCache,
+    name_visited: NameVisited,
     option_selected: RefCell<pyro_dom::OptionSelectedCache>,
     has_shadows: bool,
     /// AI mode: whether the element being walked is shown (its text
@@ -319,6 +424,38 @@ struct Walk<'a, 'p> {
     /// Inherited `aria-disabled` state from DOM ancestors (`None` inside
     /// `aria-owns` subtrees whose DOM ancestors were not walked).
     parent_aria_disabled: Option<bool>,
+}
+
+/// Like [`squash`], but returns `s` directly with zero allocations when it is
+/// already normalized ASCII.
+fn squash_owned(s: String) -> String {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return s;
+    }
+    if b[0] != b' ' && b[b.len() - 1] != b' ' {
+        let mut prev_space = false;
+        let mut clean = true;
+        for &c in b {
+            if c >= 0x80 || (c < 0x20) {
+                clean = false;
+                break;
+            }
+            if c == b' ' {
+                if prev_space {
+                    clean = false;
+                    break;
+                }
+                prev_space = true;
+            } else {
+                prev_space = false;
+            }
+        }
+        if clean {
+            return s;
+        }
+    }
+    squash(&s)
 }
 
 /// Playwright's `normalizeWhiteSpace`, single-pass without intermediate `Vec`.
@@ -361,8 +498,8 @@ fn squash(s: &str) -> String {
 }
 
 #[inline]
-fn is_display_inline(style: &pyro_dom::style::StyleEngine, dom: &Dom, id: NodeId) -> bool {
-    style.computed(dom, id).is_some_and(|c| c.box_kind == pyro_dom::style::BoxKind::Inline && !c.atomic_inline)
+fn is_display_inline_cs(cs: Option<pyro_dom::style::ComputedStyle>) -> bool {
+    cs.is_some_and(|c| c.box_kind == pyro_dom::style::BoxKind::Inline && !c.atomic_inline)
 }
 
 /// The typed ARIA tree under `root` (directly serializable without building
@@ -378,19 +515,88 @@ pub(super) fn aria_node(dom: &Dom, layout: &Layout, doc: NodeId, root: NodeId) -
     w.finish_node(top)
 }
 
+/// The tree under `root`, serialized directly to a `RawValue` and cached per
+/// `(page, dom/style/scroll stamp, root)`.
+pub(super) fn aria_tree_raw(page: &PageDom, root: NodeId) -> Result<Box<serde_json::value::RawValue>, String> {
+    let dom = page.dom.borrow();
+    let layout = page.layout();
+    let stamp = snapshot_stamp(page, &dom, &layout);
+    if let Some(hit) = DEFAULT_CACHE.with(|c| {
+        let c = c.borrow();
+        (c.stamp == stamp && c.root == Some(root)).then(|| c.raw.clone()).flatten()
+    }) {
+        if let Ok(raw) = serde_json::value::RawValue::from_string(hit) {
+            return Ok(raw);
+        }
+    }
+    let node = aria_node(&dom, &layout, page.document(), root)?;
+    let json = serde_json::to_string(&node).unwrap_or_else(|_| "null".to_owned());
+    let post_stamp = snapshot_stamp(page, &dom, &layout);
+    DEFAULT_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        c.stamp = post_stamp;
+        c.root = Some(root);
+        c.raw = Some(json.clone());
+    });
+    Ok(serde_json::value::RawValue::from_string(json).expect("valid serialized json"))
+}
+
 /// The tree under `root`, or an error past the node budget.
 pub(super) fn aria_tree(dom: &Dom, layout: &Layout, doc: NodeId, root: NodeId) -> Result<Value, String> {
     aria_node(dom, layout, doc, root).map(|n| serde_json::to_value(&n).unwrap_or(Value::Null))
 }
 
-/// The AI-mode tree under `root` (`ariaSnapshot({ mode: "ai" })`), new refs
-/// named `{prefix}e{n}`, and the `<iframe>`s it gave a ref. It becomes the
-/// document's last snapshot for `ref_node`.
-pub(super) fn aria_tree_ai(
+/// Options for `mode: "agent"` direct `agent-browser` snapshot formatting.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct AgentSnapshotOptions {
+    #[serde(default)]
+    pub interactive: bool,
+    #[serde(default)]
+    pub compact: bool,
+    #[serde(default)]
+    pub depth: Option<usize>,
+    #[serde(default)]
+    pub max_chars: Option<usize>,
+    #[serde(default)]
+    pub include_boxes: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AgentRefInfo {
+    pub ref_id: String,
+    pub role: &'static str,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AgentBox {
+    #[serde(rename = "ref")]
+    pub ref_id: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AgentSnapshotOutput {
+    pub text: String,
+    pub refs: std::collections::HashMap<String, AgentRefInfo>,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub boxes: Vec<AgentBox>,
+}
+
+fn walk_ai_with<R>(
     page: &Rc<PageDom>,
     root: NodeId,
     prefix: &str,
-) -> Result<(Value, Vec<(String, NodeId)>), String> {
+    f: impl FnOnce(&AriaNode, &Dom, &Layout, &Ai<'_>) -> R,
+) -> Result<R, String> {
     let refs = REFS.with(|r| {
         let mut r = r.borrow_mut();
         r.retain(|d| d.page.strong_count() > 0);
@@ -412,10 +618,140 @@ pub(super) fn aria_tree_ai(
     let mut top = AriaNode::new("fragment", String::new());
     w.visit(&mut top, root);
     let ai = w.ai.take().expect("ai walk");
+    let res = match w.finish_node(top) {
+        Ok(node) => Ok(f(&node, &dom, &layout, &ai)),
+        Err(e) => Err(e),
+    };
     REFS.with(|r| r.borrow_mut().push(ai.refs));
-    let node = w.finish_node(top)?;
-    let tree = serde_json::to_value(&node).unwrap_or(Value::Null);
-    Ok((tree, ai.iframes))
+    res
+}
+
+/// The AI-mode tree under `root` (`ariaSnapshot({ mode: "ai" })`), new refs
+/// named `{prefix}e{n}`, serialized directly to a `RawValue` (with `"iframes"`
+/// populated via `resolve_frame`) and cached per `(page, stamp, root, prefix)`.
+pub(super) fn aria_tree_ai_raw(
+    page: &Rc<PageDom>,
+    root: NodeId,
+    prefix: &str,
+    mut resolve_frame: impl FnMut(NodeId) -> Option<String>,
+) -> Result<Box<serde_json::value::RawValue>, String> {
+    let pre_stamp = {
+        let dom = page.dom.borrow();
+        let layout = page.layout();
+        snapshot_stamp(page, &dom, &layout)
+    };
+    if let Some(hit) = AI_CACHE.with(|c| {
+        let c = c.borrow();
+        let entry = c.as_ref()?;
+        if entry.stamp == pre_stamp && entry.root == root && entry.prefix == prefix && entry.iframes.is_empty() {
+            Some(entry.raw.clone())
+        } else {
+            None
+        }
+    }) {
+        if let Ok(raw) = serde_json::value::RawValue::from_string(hit) {
+            return Ok(raw);
+        }
+    }
+    walk_ai_with(page, root, prefix, |node, dom, layout, ai| {
+        let frames: Vec<(String, String)> = ai
+            .iframes
+            .iter()
+            .filter_map(|(r, owner)| resolve_frame(*owner).map(|fid| (r.clone(), fid)))
+            .collect();
+        let wrapped = AriaNodeWithIframes { node, iframes: &frames };
+        let json = serde_json::to_string(&wrapped).unwrap_or_else(|_| "null".to_owned());
+        let post_stamp = snapshot_stamp(page, dom, layout);
+        AI_CACHE.with(|c| {
+            *c.borrow_mut() = Some(AiAriaCache {
+                stamp: post_stamp,
+                root,
+                prefix: prefix.to_owned(),
+                raw: json.clone(),
+                iframes: ai.iframes.clone(),
+            });
+        });
+        AGENT_CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.as_ref().is_some_and(|e| e.root != root || e.prefix != prefix) {
+                *c = None;
+            }
+        });
+        serde_json::value::RawValue::from_string(json).expect("valid serialized json")
+    })
+}
+
+/// Direct `agent-browser` snapshot rendering without building an intermediate
+/// `serde_json::Value` tree, cached per `(page, stamp, root, prefix, opts)`.
+pub(super) fn aria_tree_agent_raw(
+    page: &Rc<PageDom>,
+    root: NodeId,
+    prefix: &str,
+    opts: &AgentSnapshotOptions,
+) -> Result<Box<serde_json::value::RawValue>, String> {
+    let pre_stamp = {
+        let dom = page.dom.borrow();
+        let layout = page.layout();
+        snapshot_stamp(page, &dom, &layout)
+    };
+    if let Some(hit) = AGENT_CACHE.with(|c| {
+        let c = c.borrow();
+        let entry = c.as_ref()?;
+        if entry.stamp == pre_stamp && entry.root == root && entry.prefix == prefix && entry.opts == *opts {
+            Some(entry.raw.clone())
+        } else {
+            None
+        }
+    }) {
+        if let Ok(raw) = serde_json::value::RawValue::from_string(hit) {
+            return Ok(raw);
+        }
+    }
+    walk_ai_with(page, root, prefix, |node, dom, layout, ai| {
+        let mut out = render_agent_snapshot(node, opts);
+        if opts.include_boxes && !out.refs.is_empty() {
+            let mut keys: Vec<&String> = out.refs.keys().collect();
+            keys.sort();
+            keys.truncate(64);
+            let mut boxes = Vec::with_capacity(keys.len());
+            for r in keys {
+                if let Some(&id) = ai.refs.last.get(r) {
+                    if !layout.in_hidden_contents(dom, id) {
+                        if let Some(rect) = layout.client_rect(dom, id) {
+                            if rect.width > 0.0 && rect.height > 0.0 {
+                                boxes.push(AgentBox {
+                                    ref_id: format!("@{r}"),
+                                    x: rect.x,
+                                    y: rect.y,
+                                    width: rect.width,
+                                    height: rect.height,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            out.boxes = boxes;
+        }
+        let json = serde_json::to_string(&out).unwrap_or_else(|_| "null".to_owned());
+        let post_stamp = snapshot_stamp(page, dom, layout);
+        AGENT_CACHE.with(|c| {
+            *c.borrow_mut() = Some(AgentAriaCache {
+                stamp: post_stamp,
+                root,
+                prefix: prefix.to_owned(),
+                opts: opts.clone(),
+                raw: json.clone(),
+            });
+        });
+        AI_CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.as_ref().is_some_and(|e| e.root != root || e.prefix != prefix) {
+                *c = None;
+            }
+        });
+        serde_json::value::RawValue::from_string(json).expect("valid serialized json")
+    })
 }
 
 impl<'a, 'p> Walk<'a, 'p> {
@@ -431,6 +767,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             ai,
             pseudo_content: PseudoContent::new(),
             aria_owns: AriaOwnsCache::new(),
+            name_visited: RefCell::new(Default::default()),
             option_selected: RefCell::new(Default::default()),
             has_shadows: dom.shadow_root_count() != 0,
             parent_visible: true,
@@ -469,13 +806,19 @@ impl<'a, 'p> Walk<'a, 'p> {
         }
         // AI mode ("ariaOrVisible"): an element hidden for ARIA but shown
         // on screen stays, and a hidden one's children are still walked.
-        let (visible, aria_visible) = if self.ai.is_some() {
+        let cs = self.layout.style().computed(dom, id);
+        let (visible, aria_visible, cached_box_visible) = if self.ai.is_some() {
             let aria_visible = !hidden_for_aria(dom, self.layout, id, !self.parent_aria_visible);
-            (aria_visible || self.box_visible(id), aria_visible)
+            if aria_visible {
+                (true, true, None)
+            } else {
+                let bv = self.box_visible_cs(id, cs);
+                (bv, false, Some(bv))
+            }
         } else if hidden_for_aria(dom, self.layout, id, false) {
             return;
         } else {
-            (true, true)
+            (true, true, None)
         };
         let owned: Vec<NodeId> = attr(dom, id, "aria-owns")
             .map(|v| v.split_whitespace().filter_map(|i| dom.get_element_by_id(self.doc, i).ok().flatten()).collect())
@@ -497,26 +840,33 @@ impl<'a, 'p> Walk<'a, 'p> {
         };
         (self.parent_visible, self.parent_aria_visible, self.parent_aria_disabled) =
             (visible, aria_visible, cur_aria_disabled);
-        match if visible { self.node_for(id) } else { None } {
+        match if visible { self.node_for(id, cs, cached_box_visible) } else { None } {
             Some(mut node) => {
-                self.content(&mut node, id, &owned);
+                self.content(&mut node, id, cs, &owned);
                 parent.children.push(Child::Node(node));
             }
-            None => self.content(parent, id, &owned),
+            None => self.content(parent, id, cs, &owned),
         }
         (self.parent_visible, self.parent_aria_visible, self.parent_aria_disabled) = saved;
     }
 
-    fn box_visible(&self, id: NodeId) -> bool {
-        box_visible(self.dom, self.layout, id)
+    fn box_visible_cs(&self, id: NodeId, cs: Option<pyro_dom::style::ComputedStyle>) -> bool {
+        box_visible_with_cs(self.dom, self.layout, id, cs)
     }
 
     /// Playwright's `computeAriaRef` (refs "interactable"), `active` and
     /// the cursor, for a node of the AI tree.
-    fn ai_fields(&mut self, node: &mut AriaNode, id: NodeId, pointer_events: bool) {
+    fn ai_fields(
+        &mut self,
+        node: &mut AriaNode,
+        id: NodeId,
+        cs: Option<pyro_dom::style::ComputedStyle>,
+        pointer_events: bool,
+        cached_box_visible: Option<bool>,
+    ) {
         let Some(ai) = &self.ai else { return };
         node.active = ai.active == Some(id);
-        if !pointer_events || !self.box_visible(id) {
+        if !pointer_events || !cached_box_visible.unwrap_or_else(|| self.box_visible_cs(id, cs)) {
             return;
         }
         let pointer = self.layout.computed_style_value(self.dom, id, "cursor") == "pointer";
@@ -540,13 +890,18 @@ impl<'a, 'p> Walk<'a, 'p> {
     }
 
     /// Playwright's `toAriaNode`: `None` for elements without a role.
-    fn node_for(&mut self, id: NodeId) -> Option<AriaNode> {
+    fn node_for(
+        &mut self,
+        id: NodeId,
+        cs: Option<pyro_dom::style::ComputedStyle>,
+        cached_box_visible: Option<bool>,
+    ) -> Option<AriaNode> {
         let dom = self.dom;
         let tag = local(dom, id);
         if tag == Some("iframe") {
             let mut n = AriaNode::new("iframe", String::new());
             if self.ai.is_some() {
-                self.ai_fields(&mut n, id, true);
+                self.ai_fields(&mut n, id, cs, true, cached_box_visible);
             }
             return Some(n);
         }
@@ -559,16 +914,24 @@ impl<'a, 'p> Walk<'a, 'p> {
         if matches!(r, "presentation" | "none") {
             return None;
         }
-        let style = self.layout.style();
         // Playwright's `computeBox` calls only `display: inline` inline.
-        if r == "generic" && only_text_child(dom, id) && is_display_inline(style, dom, id) {
+        if r == "generic" && only_text_child(dom, id) && is_display_inline_cs(cs) {
             return None;
         }
-        let name = squash(&accessible_name_in_with_owns(dom, self.layout, self.doc, id, &self.pseudo_content, &self.aria_owns));
+        let name = squash_owned(accessible_name_in_with_owns(
+            dom,
+            self.layout,
+            self.doc,
+            id,
+            &self.pseudo_content,
+            &self.aria_owns,
+            &self.name_visited,
+            self.parent_aria_visible,
+        ));
         let mut n = AriaNode::new(r, name);
         if self.ai.is_some() {
-            let pointer_events = !style.has_pointer_events_none(dom, id);
-            self.ai_fields(&mut n, id, pointer_events);
+            let pointer_events = !cs.is_some_and(|c| c.pointer_events_none);
+            self.ai_fields(&mut n, id, cs, pointer_events, cached_box_visible);
         }
         if is_checked_role(r) {
             n.checked = Some(checked(dom, id, tag));
@@ -611,11 +974,11 @@ impl<'a, 'p> Walk<'a, 'p> {
     }
 
     /// Playwright's `processElement`: the element's content into `node`.
-    fn content(&mut self, node: &mut AriaNode, id: NodeId, owned: &[NodeId]) {
+    fn content(&mut self, node: &mut AriaNode, id: NodeId, cs: Option<pyro_dom::style::ComputedStyle>, owned: &[NodeId]) {
         let dom = self.dom;
         let style = self.layout.style();
         let tag = local(dom, id);
-        let block = tag == Some("br") || !is_display_inline(style, dom, id);
+        let block = tag == Some("br") || !is_display_inline_cs(cs);
         if block {
             node.children.push(Child::Space);
         }
@@ -702,10 +1065,14 @@ impl<'a, 'p> Walk<'a, 'p> {
 /// `collapse`) with an area; a `display: contents` element through its
 /// children (an element child visible, or a text child with a box).
 pub(super) fn box_visible(dom: &Dom, layout: &Layout, id: NodeId) -> bool {
-    if layout.in_hidden_contents(dom, id) {
+    box_visible_with_cs(dom, layout, id, layout.style().computed(dom, id))
+}
+
+fn box_visible_with_cs(dom: &Dom, layout: &Layout, id: NodeId, cs: Option<pyro_dom::style::ComputedStyle>) -> bool {
+    if cs.is_some_and(|c| c.in_hidden_contents) {
         return false;
     }
-    if layout.style().computed(dom, id).is_some_and(|c| c.display_contents) {
+    if cs.is_some_and(|c| c.display_contents) {
         let mut self_visible = None;
         return dom.children(id).into_iter().flatten().any(|c| match dom.node(c).map(|n| &n.kind) {
             Ok(NodeKind::Element(_)) => box_visible(dom, layout, c),
@@ -717,8 +1084,8 @@ pub(super) fn box_visible(dom: &Dom, layout: &Layout, id: NodeId) -> bool {
             _ => false,
         });
     }
-    layout.is_visible(dom, id)
-        && !layout.style().has_visibility_hidden_inherited(dom, id)
+    !cs.is_some_and(|c| c.visibility_hidden)
+        && layout.is_visible(dom, id)
         && layout.client_rect_already_visible(dom, id).is_some_and(|r| r.width > 0.0 && r.height > 0.0)
 }
 
@@ -879,4 +1246,359 @@ fn normalize_generic(node: &mut AriaNode) {
         }
     }
     node.children = out;
+}
+
+const AGENT_INTERACTIVE_ROLES: &[&str] = &[
+    "link",
+    "button",
+    "textbox",
+    "searchbox",
+    "checkbox",
+    "radio",
+    "switch",
+    "combobox",
+    "listbox",
+    "option",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "slider",
+    "spinbutton",
+    "tab",
+    "treeitem",
+    "select",
+    "input",
+];
+
+#[inline]
+fn agent_is_interactive(node: &AriaNode) -> bool {
+    AGENT_INTERACTIVE_ROLES.contains(&node.role) || (node.aria_ref.is_some() && node.pointer)
+}
+
+fn render_agent_snapshot(root: &AriaNode, opts: &AgentSnapshotOptions) -> AgentSnapshotOutput {
+    let max_chars = opts.max_chars.unwrap_or(100_000);
+    let mut text = String::with_capacity(max_chars.min(4096));
+    let mut refs = std::collections::HashMap::new();
+    let mut truncated = false;
+
+    if opts.interactive {
+        agent_collect_interactive(root, opts.depth, 0, max_chars, &mut text, &mut refs, &mut truncated);
+    } else {
+        agent_render_node(root, opts, 0, max_chars, &mut text, &mut refs, &mut truncated);
+    }
+
+    if text.len() > max_chars {
+        let mut cut = max_chars;
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+        text.push_str("\n… (snapshot truncated; use -i, -c, -d, or -s to narrow)");
+        truncated = true;
+    }
+
+    AgentSnapshotOutput {
+        text,
+        refs,
+        truncated,
+        boxes: Vec::new(),
+    }
+}
+
+fn agent_push_indent(out: &mut String, depth: usize) {
+    const SPACES: &str = "                                ";
+    let mut rem = depth * 2;
+    while rem > 0 {
+        let n = rem.min(SPACES.len());
+        out.push_str(&SPACES[..n]);
+        rem -= n;
+    }
+}
+
+fn agent_collect_interactive(
+    node: &AriaNode,
+    max_depth: Option<usize>,
+    depth: usize,
+    max_chars: usize,
+    out: &mut String,
+    refs: &mut std::collections::HashMap<String, AgentRefInfo>,
+    truncated: &mut bool,
+) {
+    if out.len() > max_chars {
+        *truncated = true;
+        return;
+    }
+    if let Some(limit) = max_depth {
+        if depth > limit {
+            return;
+        }
+    }
+    if node.role != "fragment" && agent_is_interactive(node) {
+        if let Some(ref r) = node.aria_ref {
+            refs.insert(
+                r.clone(),
+                AgentRefInfo {
+                    ref_id: r.clone(),
+                    role: node.role,
+                    name: node.name.clone(),
+                },
+            );
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        agent_write_node_line(out, node, 0, true);
+        if out.len() > max_chars {
+            *truncated = true;
+            return;
+        }
+    }
+
+    let next_depth = if node.role == "fragment" { depth } else { depth + 1 };
+    for child in &node.children {
+        if *truncated {
+            return;
+        }
+        if let Child::Node(child_node) = child {
+            agent_collect_interactive(child_node, max_depth, next_depth, max_chars, out, refs, truncated);
+        }
+    }
+}
+
+fn agent_render_node(
+    node: &AriaNode,
+    opts: &AgentSnapshotOptions,
+    depth: usize,
+    max_chars: usize,
+    out: &mut String,
+    refs: &mut std::collections::HashMap<String, AgentRefInfo>,
+    truncated: &mut bool,
+) {
+    if out.len() > max_chars {
+        *truncated = true;
+        return;
+    }
+    if let Some(limit) = opts.depth {
+        if depth > limit {
+            return;
+        }
+    }
+
+    if node.role == "fragment" {
+        for child in &node.children {
+            if *truncated {
+                return;
+            }
+            agent_render_child(child, opts, depth, max_chars, out, refs, truncated);
+        }
+        return;
+    }
+
+    if let Some(ref r) = node.aria_ref {
+        refs.insert(
+            r.clone(),
+            AgentRefInfo {
+                ref_id: r.clone(),
+                role: node.role,
+                name: node.name.clone(),
+            },
+        );
+    }
+
+    let skip_wrapper = opts.compact
+        && node.role == "generic"
+        && node.name.is_empty()
+        && !agent_is_interactive(node)
+        && !node.active;
+
+    if skip_wrapper {
+        for child in &node.children {
+            if *truncated {
+                return;
+            }
+            agent_render_child(child, opts, depth, max_chars, out, refs, truncated);
+        }
+        return;
+    }
+
+    if node.name.is_empty() {
+        let mut non_space = node.children.iter().filter(|c| !matches!(c, Child::Space));
+        if let (Some(Child::Text(text)), None) = (non_space.next(), non_space.next()) {
+            let t = text.trim();
+            if !t.is_empty() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                agent_write_node_line(out, node, depth, false);
+                out.push_str(": ");
+                agent_push_quoted(out, t);
+                return;
+            }
+        }
+    }
+
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    agent_write_node_line(out, node, depth, false);
+    if out.len() > max_chars {
+        *truncated = true;
+        return;
+    }
+    for child in &node.children {
+        if *truncated {
+            return;
+        }
+        agent_render_child(child, opts, depth + 1, max_chars, out, refs, truncated);
+    }
+}
+
+fn agent_render_child(
+    child: &Child,
+    opts: &AgentSnapshotOptions,
+    depth: usize,
+    max_chars: usize,
+    out: &mut String,
+    refs: &mut std::collections::HashMap<String, AgentRefInfo>,
+    truncated: &mut bool,
+) {
+    match child {
+        Child::Space => {}
+        Child::Text(s) => {
+            if out.len() > max_chars {
+                *truncated = true;
+                return;
+            }
+            if let Some(limit) = opts.depth {
+                if depth > limit {
+                    return;
+                }
+            }
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                agent_push_indent(out, depth);
+                out.push_str("- text: ");
+                agent_push_quoted(out, trimmed);
+            }
+        }
+        Child::Node(n) => agent_render_node(n, opts, depth, max_chars, out, refs, truncated),
+    }
+}
+
+fn agent_write_node_line(out: &mut String, node: &AriaNode, depth: usize, ref_first: bool) {
+    use std::fmt::Write as _;
+
+    if ref_first {
+        if let Some(ref r) = node.aria_ref {
+            out.push('@');
+            out.push_str(r);
+            out.push(' ');
+        }
+        out.push('[');
+        out.push_str(node.role);
+        out.push(']');
+    } else {
+        agent_push_indent(out, depth);
+        out.push_str("- ");
+        out.push_str(node.role);
+    }
+
+    if !node.name.is_empty() {
+        out.push(' ');
+        agent_push_quoted(out, &node.name);
+    }
+
+    if !ref_first {
+        if let Some(ref r) = node.aria_ref {
+            out.push_str(" [ref=@");
+            out.push_str(r);
+            out.push(']');
+        }
+    }
+
+    let mut has_attr = false;
+    let open_attr = |out: &mut String, has_attr: &mut bool| {
+        if *has_attr {
+            out.push(' ');
+        } else {
+            out.push_str(" [");
+            *has_attr = true;
+        }
+    };
+
+    if let Some(level) = node.level {
+        open_attr(out, &mut has_attr);
+        let _ = write!(out, "level={level}");
+    }
+    if let Some(checked) = node.checked {
+        match checked {
+            TriState::True => {
+                open_attr(out, &mut has_attr);
+                out.push_str("checked");
+            }
+            TriState::Mixed => {
+                open_attr(out, &mut has_attr);
+                out.push_str("checked=mixed");
+            }
+            TriState::False => {}
+        }
+    }
+    if node.disabled == Some(true) {
+        open_attr(out, &mut has_attr);
+        out.push_str("disabled");
+    }
+    if let Some(expanded) = node.expanded {
+        open_attr(out, &mut has_attr);
+        out.push_str(if expanded { "expanded" } else { "collapsed" });
+    }
+    if node.selected == Some(true) {
+        open_attr(out, &mut has_attr);
+        out.push_str("selected");
+    }
+    if matches!(node.pressed, Some(TriState::True)) {
+        open_attr(out, &mut has_attr);
+        out.push_str("pressed");
+    }
+    if node.active {
+        open_attr(out, &mut has_attr);
+        out.push_str("focused");
+    }
+    if let Some(ref ph) = node.placeholder {
+        if !ph.is_empty() {
+            open_attr(out, &mut has_attr);
+            out.push_str("placeholder=");
+            agent_push_quoted(out, ph);
+        }
+    }
+    if let Some(ref url) = node.url {
+        if !url.is_empty() {
+            open_attr(out, &mut has_attr);
+            out.push_str("url=");
+            out.push_str(url);
+        }
+    }
+    if has_attr {
+        out.push(']');
+    }
+}
+
+fn agent_push_quoted(out: &mut String, s: &str) {
+    out.push('"');
+    if !s.bytes().any(|b| matches!(b, b'\n' | b'\r' | b'\\' | b'"')) {
+        out.push_str(s);
+    } else {
+        for ch in s.chars() {
+            match ch {
+                '\n' => out.push(' '),
+                '\r' => {}
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                _ => out.push(ch),
+            }
+        }
+    }
+    out.push('"');
 }

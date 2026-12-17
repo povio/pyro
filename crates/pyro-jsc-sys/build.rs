@@ -53,6 +53,8 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(pyro_jsc_named_properties_chain)");
     println!("cargo::rustc-check-cfg=cfg(pyro_jsc_refuse_delete)");
     println!("cargo::rustc-check-cfg=cfg(pyro_jsc_immutable_prototype_wrappers)");
+    println!("cargo::rustc-check-cfg=cfg(pyro_jsc_module_phases)");
+    println!("cargo::rustc-check-cfg=cfg(pyro_jsc_lock_sessions)");
 
     if target_os == "windows" {
         let Some(dir) = source_jsc(&inputs, &["JavaScriptCore.lib"], &windows_cache, false) else {
@@ -159,6 +161,7 @@ fn source_shim(lib: &Path) {
     }
     if lib.parent().is_some_and(|dir| dir.join("inputs/patches/0037-module-graph-phases.patch").is_file()) {
         build.define("PYRO_JSC_MODULE_PHASES", None);
+        println!("cargo:rustc-cfg=pyro_jsc_module_phases");
     }
     // Patch 0038: inline module scripts' registered base URLs.
     if lib.parent().is_some_and(|dir| dir.join("inputs/patches/0038-inline-module-bases.patch").is_file()) {
@@ -215,6 +218,10 @@ fn link_static(lib: &Path, archive: &str) {
     // Patch 0043 (JSGlobalContextSetGlobalProxyRefusesPreventExtensions), the same way.
     if lib.parent().is_some_and(|dir| dir.join("inputs/patches/0043-immutable-prototype-wrappers.patch").is_file()) {
         println!("cargo:rustc-cfg=pyro_jsc_immutable_prototype_wrappers");
+    }
+    // Patch 0059 (API lock sessions, explicit microtask drain, value layout, bulk SPIs).
+    if lib.parent().is_some_and(|dir| dir.join("inputs/patches/0059-api-lock-sessions-and-bulk-spis.patch").is_file()) {
+        println!("cargo:rustc-cfg=pyro_jsc_lock_sessions");
     }
 }
 

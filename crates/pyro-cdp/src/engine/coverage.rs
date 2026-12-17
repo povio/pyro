@@ -34,12 +34,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pyro_browser::PageId;
 use pyro_js::{RealmId, ScriptCoverage};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::runtime::context_id;
-use super::EngineHost;
-use crate::msg::{CdpError, CdpResult};
+use super::{EngineHost, Queued};
+use crate::msg::{self, CdpError, CdpResult};
 use crate::target::{PageCommand, PageKey};
 
 /// The least time between two looks at a document for used CSS rules after
@@ -114,6 +114,10 @@ struct Script {
     source: String,
     /// UTF-16 length of that line and of the loader's padding of an inline module (0 for a classic script).
     prefix: u32,
+    /// Cached UTF-16 code units of `source` (computed lazily on first coverage read).
+    utf16: std::cell::OnceCell<Vec<u16>>,
+    /// Cached `fn_names::inferred_names(&source)` grouped by end offset.
+    inferred_names: std::cell::OnceCell<HashMap<u32, Vec<(u32, String, bool)>>>,
 }
 
 impl EngineHost {
@@ -167,8 +171,18 @@ impl EngineHost {
             }
             "takePreciseCoverage" => {
                 self.poll_scripts();
-                let result = self.take_precise_coverage(cmd.page);
-                Ok(Some(json!({ "result": result, "timestamp": timestamp() })))
+                #[derive(Serialize)]
+                struct PreciseCoverageOut {
+                    result: Vec<V8ScriptCoverage>,
+                    timestamp: f64,
+                }
+                let out = PreciseCoverageOut { result: self.take_precise_coverage(cmd.page), timestamp: timestamp() };
+                self.collector.push(Queued::Frame(msg::result_frame(
+                    cmd.command.id,
+                    &out,
+                    Some(cmd.session_id),
+                )));
+                Ok(None)
             }
             _ => Err(CdpError::unsupported(&cmd.command.method)),
         }
@@ -283,13 +297,12 @@ impl EngineHost {
             }
             "stopRuleUsageTracking" | "takeCoverageDelta" => {
                 self.poll_sheets(cmd.page, true);
-                let usage = self.rule_usage(cmd.page);
+                let frame = self.rule_usage_frame(cmd.page, cmd.command.id, cmd.session_id, action == "stopRuleUsageTracking");
                 if action == "stopRuleUsageTracking" {
                     self.stop_rule_usage_tracking(cmd.page, cmd.session_id);
-                    Ok(Some(json!({ "ruleUsage": usage })))
-                } else {
-                    Ok(Some(json!({ "coverage": usage, "timestamp": timestamp() })))
                 }
+                self.collector.push(Queued::Frame(frame));
+                Ok(None)
             }
             _ => Err(CdpError::unsupported(&cmd.command.method)),
         }
@@ -445,6 +458,8 @@ impl EngineHost {
                 is_module: script.is_module,
                 source,
                 prefix,
+                utf16: std::cell::OnceCell::new(),
+                inferred_names: std::cell::OnceCell::new(),
             });
         }
         let total = self.coverage.scripts.len();
@@ -480,7 +495,7 @@ impl EngineHost {
 
     /// `Profiler.takePreciseCoverage` for `page`: its scripts, V8's format,
     /// with what ran since it started coverage or since its last take.
-    fn take_precise_coverage(&mut self, page: PageKey) -> Vec<Value> {
+    fn take_precise_coverage(&mut self, page: PageKey) -> Vec<V8ScriptCoverage> {
         let Some(state) = self.coverage.pages.get(&page) else { return Vec::new() };
         if state.precise.is_empty() {
             return Vec::new();
@@ -495,17 +510,24 @@ impl EngineHost {
             }
             let known = &self.coverage.scripts[index];
             unprefix(&mut script, known.prefix);
-            let length = known.source.encode_utf16().count();
-            let functions = v8_functions(&script, length, &known.source);
+            let utf16 = known.utf16.get_or_init(|| known.source.encode_utf16().collect());
+            let by_end = known.inferred_names.get_or_init(|| {
+                let mut map: HashMap<u32, Vec<(u32, String, bool)>> = HashMap::new();
+                for ((start, end), (name, replaces)) in super::fn_names::inferred_names(&known.source) {
+                    map.entry(end).or_default().push((start, name, replaces));
+                }
+                map
+            });
+            let functions = v8_functions_with_cache(&script, utf16.len(), &known.source, Some(utf16), Some(by_end));
             // Nothing of it ran since coverage started: V8 leaves it out.
             if functions.is_empty() {
                 continue;
             }
-            result.push(json!({
-                "scriptId": script.source_id.to_string(),
-                "url": known.url,
-                "functions": functions,
-            }));
+            result.push(V8ScriptCoverage {
+                script_id: script.source_id.to_string(),
+                url: known.url.clone(),
+                functions,
+            });
         }
         if let Some(state) = self.coverage.pages.get_mut(&page) {
             state.baseline = next_baseline;
@@ -545,6 +567,8 @@ impl EngineHost {
                 }
                 style.set_recalc_hook(Some(recalc_hook(shared.clone(), doc.page_dom_id, doc.document)));
             }
+            let mut doc_tokens: Option<DocTokens<'_>> = None;
+            let mut media_cache: HashMap<String, bool> = HashMap::new();
             for owner in style.sheet_owners() {
                 if !dom.is_alive(owner) || !dom.is_connected(owner).unwrap_or(false) {
                     continue;
@@ -597,8 +621,9 @@ impl EngineHost {
                 };
                 let sheet = &mut sheets.list[index];
                 sheet.live = true;
-                if due {
-                    sheet.sample(&dom, doc.document, |query| style.match_media(query));
+                if due && sheet.has_unused() {
+                    let tokens = doc_tokens.get_or_insert_with(|| DocTokens::collect(&dom, doc.document));
+                    sheet.sample(&dom, doc.document, tokens, &mut media_cache, |query| style.match_media(query));
                 }
             }
         }
@@ -616,22 +641,50 @@ impl EngineHost {
         }
     }
 
-    /// `CSS.stopRuleUsageTracking`'s `ruleUsage`: every rule of every sheet.
-    fn rule_usage(&self, page: PageKey) -> Vec<Value> {
-        let Some(state) = self.coverage.pages.get(&page) else { return Vec::new() };
-        let mut usage = Vec::new();
-        for sheet in &state.sheets.borrow().list {
-            let units = Utf16Offsets::new(&sheet.text);
-            for (rule, used) in sheet.rules.iter().zip(&sheet.used) {
-                usage.push(json!({
-                    "styleSheetId": sheet.id,
-                    "startOffset": units.at(rule.start),
-                    "endOffset": units.at(rule.end),
-                    "used": used,
-                }));
+    /// Serializes `CSS.stopRuleUsageTracking` / `CSS.takeCoverageDelta` directly
+    /// from borrowed sheet slices without intermediate `serde_json::Value` maps.
+    fn rule_usage_frame(&self, page: PageKey, cmd_id: u64, session_id: &str, is_stop: bool) -> crate::ws::OutFrame {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RuleUsageOut<'a> {
+            style_sheet_id: &'a str,
+            start_offset: usize,
+            end_offset: usize,
+            used: bool,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct StopOut<'a> {
+            rule_usage: Vec<RuleUsageOut<'a>>,
+        }
+        #[derive(Serialize)]
+        struct DeltaOut<'a> {
+            coverage: Vec<RuleUsageOut<'a>>,
+            timestamp: f64,
+        }
+
+        let sheets_ref = self.coverage.pages.get(&page).map(|s| s.sheets.borrow());
+        let total: usize = sheets_ref.as_ref().map_or(0, |s| s.list.iter().map(|sh| sh.rules.len()).sum());
+        let mut usage = Vec::with_capacity(total);
+        if let Some(sheets) = &sheets_ref {
+            for sheet in &sheets.list {
+                let units = Utf16Offsets::new(&sheet.text);
+                let sid = sheet.id.as_str();
+                for (rule, &used) in sheet.rules.iter().zip(&sheet.used) {
+                    usage.push(RuleUsageOut {
+                        style_sheet_id: sid,
+                        start_offset: units.at(rule.start),
+                        end_offset: units.at(rule.end),
+                        used,
+                    });
+                }
             }
         }
-        usage
+        if is_stop {
+            msg::result_frame(cmd_id, &StopOut { rule_usage: usage }, Some(session_id))
+        } else {
+            msg::result_frame(cmd_id, &DeltaOut { coverage: usage, timestamp: timestamp() }, Some(session_id))
+        }
     }
 
     /// `Debugger.scriptParsed` for `script` of `page`.
@@ -651,8 +704,14 @@ fn recalc_hook(sheets: Weak<RefCell<Sheets>>, page_dom_id: u64, document: pyro_d
         if !sheets.tracking {
             return;
         }
+        let mut doc_tokens: Option<DocTokens<'_>> = None;
+        let mut media_cache: HashMap<String, bool> = HashMap::new();
         for sheet in sheets.list.iter_mut().filter(|s| s.live && s.key.0 == page_dom_id) {
-            sheet.sample(dom, document, |query| style.match_media(query));
+            if !sheet.has_unused() {
+                continue;
+            }
+            let tokens = doc_tokens.get_or_insert_with(|| DocTokens::collect(dom, document));
+            sheet.sample(dom, document, tokens, &mut media_cache, |query| style.match_media(query));
         }
     })
 }
@@ -673,12 +732,17 @@ fn since(script: &mut ScriptCoverage, before: &HashMap<(i32, i32), u64>) {
     for b in &mut script.blocks {
         b.2 = b.2.saturating_sub(before.get(&(b.0, b.1)).copied().unwrap_or(0));
     }
+    if !script.blocks.is_sorted_by_key(|b| b.0) {
+        script.blocks.sort_by_key(|b| b.0);
+    }
     for f in &mut script.functions {
         if !f.executed {
             continue;
         }
-        let entry = script.blocks.iter().filter(|b| b.0 >= f.start as i32 && b.0 <= f.end as i32).min_by_key(|b| b.0);
-        if let Some(entry) = entry {
+        let start = f.start as i32;
+        let end = f.end as i32;
+        let idx = script.blocks.partition_point(|b| b.0 < start);
+        if let Some(entry) = script.blocks.get(idx).filter(|b| b.0 <= end) {
             f.executed = entry.2 > 0;
         }
     }
@@ -714,10 +778,27 @@ fn page_url(url: &str) -> bool {
     }
 }
 
-/// `Debugger.scriptParsed` for `script`, in the frame `frame_id`.
-fn script_parsed(script: &Script, frame_id: String) -> Value {
-    let (mut end_line, mut end_column) = (0usize, 0usize);
-    for unit in script.source.encode_utf16() {
+/// Single-pass UTF-16 `(end_line, end_column, total_utf16_len)`.
+fn utf16_metrics(text: &str) -> (usize, usize, usize) {
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let mut lines = 0usize;
+        let mut last_nl = None;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'\n' {
+                lines += 1;
+                last_nl = Some(i);
+            }
+        }
+        let col = match last_nl {
+            Some(i) => bytes.len() - i - 1,
+            None => bytes.len(),
+        };
+        return (lines, col, bytes.len());
+    }
+    let (mut end_line, mut end_column, mut len) = (0usize, 0usize, 0usize);
+    for unit in text.encode_utf16() {
+        len += 1;
         if unit == u16::from(b'\n') {
             end_line += 1;
             end_column = 0;
@@ -725,6 +806,12 @@ fn script_parsed(script: &Script, frame_id: String) -> Value {
             end_column += 1;
         }
     }
+    (end_line, end_column, len)
+}
+
+/// `Debugger.scriptParsed` for `script`, in the frame `frame_id`.
+fn script_parsed(script: &Script, frame_id: String) -> Value {
+    let (end_line, end_column, length) = utf16_metrics(&script.source);
     json!({
         "scriptId": script.id.to_string(),
         "url": script.url,
@@ -739,7 +826,7 @@ fn script_parsed(script: &Script, frame_id: String) -> Value {
         "sourceMapURL": "",
         "hasSourceURL": false,
         "isModule": script.is_module,
-        "length": script.source.encode_utf16().count(),
+        "length": length,
         "scriptLanguage": "JavaScript",
         "embedderName": script.url,
     })
@@ -812,11 +899,49 @@ fn unprefix(script: &mut ScriptCoverage, prefix: u32) {
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct V8Range {
+    start_offset: u32,
+    end_offset: u32,
+    count: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct V8FunctionCoverage {
+    function_name: String,
+    is_block_coverage: bool,
+    ranges: Vec<V8Range>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct V8ScriptCoverage {
+    script_id: String,
+    url: String,
+    functions: Vec<V8FunctionCoverage>,
+}
+
 /// The `functions` of a V8 `ScriptCoverage`: the script as a whole first, then
 /// each function in source order. A function's first range is the function
 /// with how often it ran; the ranges after it are the blocks in it (not in
 /// nested functions) that never ran. Offsets are UTF-16, ends exclusive.
+#[cfg(test)]
 fn v8_functions(script: &ScriptCoverage, length: usize, source: &str) -> Vec<Value> {
+    v8_functions_with_cache(script, length, source, None, None)
+        .into_iter()
+        .map(|f| serde_json::to_value(f).expect("serialize V8FunctionCoverage"))
+        .collect()
+}
+
+fn v8_functions_with_cache(
+    script: &ScriptCoverage,
+    length: usize,
+    source: &str,
+    cached_utf16: Option<&[u16]>,
+    cached_names: Option<&HashMap<u32, Vec<(u32, String, bool)>>>,
+) -> Vec<V8FunctionCoverage> {
     struct Function {
         start: u32,
         end: u32,
@@ -911,7 +1036,14 @@ fn v8_functions(script: &ScriptCoverage, length: usize, source: &str) -> Vec<Val
 
     // Encode UTF-16 once for arrow / implicit-return / class-constructor source checks.
     if !source.is_empty() {
-        let text: Vec<u16> = source.encode_utf16().collect();
+        let owned_text;
+        let text: &[u16] = match cached_utf16 {
+            Some(t) => t,
+            None => {
+                owned_text = source.encode_utf16().collect::<Vec<u16>>();
+                &owned_text
+            }
+        };
         let is_u16_ws = |u: u16| -> bool {
             match u {
                 0x0009 | 0x000A | 0x000B | 0x000C | 0x000D | 0x0020 | 0x00A0 | 0x1680 | 0x2000..=0x200A
@@ -982,10 +1114,18 @@ fn v8_functions(script: &ScriptCoverage, length: usize, source: &str) -> Vec<Val
     // (`ns.a = function () {}` is `ns.a`); JSC has only the function's own
     // name; getters and setters are `get g` / `set g`, where JSC has `g`.
     if !source.is_empty() {
-        let mut by_end: HashMap<u32, Vec<(u32, String, bool)>> = HashMap::new();
-        for ((start, end), (name, replaces)) in super::fn_names::inferred_names(source) {
-            by_end.entry(end).or_default().push((start, name, replaces));
-        }
+        let owned_by_end;
+        let by_end = match cached_names {
+            Some(m) => m,
+            None => {
+                let mut map: HashMap<u32, Vec<(u32, String, bool)>> = HashMap::new();
+                for ((start, end), (name, replaces)) in super::fn_names::inferred_names(source) {
+                    map.entry(end).or_default().push((start, name, replaces));
+                }
+                owned_by_end = map;
+                &owned_by_end
+            }
+        };
         for f in functions.iter_mut() {
             let best = by_end.get(&f.end).and_then(|c| c.iter().min_by_key(|(s, ..)| s.abs_diff(f.start)));
             if let Some((_, name, _)) = best.filter(|(_, _, replaces)| *replaces || f.name.is_empty()) {
@@ -995,10 +1135,11 @@ fn v8_functions(script: &ScriptCoverage, length: usize, source: &str) -> Vec<Val
     }
 
     let ranges = |start: u32, end_inclusive: u32, count: u64, unexecuted: &[(u32, u32)]| {
-        let mut ranges = vec![json!({ "startOffset": start, "endOffset": end_inclusive + 1, "count": count })];
+        let mut ranges = Vec::with_capacity(1 + if count > 0 { unexecuted.len() } else { 0 });
+        ranges.push(V8Range { start_offset: start, end_offset: end_inclusive + 1, count });
         if count > 0 {
             for &(s, e) in unexecuted {
-                ranges.push(json!({ "startOffset": s, "endOffset": e + 1, "count": 0 }));
+                ranges.push(V8Range { start_offset: s, end_offset: e + 1, count: 0 });
             }
         }
         ranges
@@ -1008,7 +1149,8 @@ fn v8_functions(script: &ScriptCoverage, length: usize, source: &str) -> Vec<Val
     // as V8 resets the counts when precise coverage starts.
     let top_count = top_entry.map_or(0, |(_, count)| count);
     let top_end = length.saturating_sub(1) as u32;
-    let mut candidates = vec![(0, top_end, top_count, "", &top_unexecuted)];
+    let mut candidates = Vec::with_capacity(functions.len() + 1);
+    candidates.push((0, top_end, top_count, "", &top_unexecuted));
     for f in &functions {
         let count = match (f.executed, f.entry) {
             (false, _) => 0,
@@ -1033,11 +1175,11 @@ fn v8_functions(script: &ScriptCoverage, length: usize, source: &str) -> Vec<Val
             continue;
         }
         nesting.push((end, count));
-        out.push(json!({
-            "functionName": name,
-            "isBlockCoverage": true,
-            "ranges": ranges(start, end, count, unexecuted),
-        }));
+        out.push(V8FunctionCoverage {
+            function_name: name.to_owned(),
+            is_block_coverage: true,
+            ranges: ranges(start, end, count, unexecuted),
+        });
     }
     out
 }
@@ -1063,15 +1205,7 @@ struct Sheet {
 
 impl Sheet {
     fn header(&self) -> Value {
-        let (mut end_line, mut end_column) = (0usize, 0usize);
-        for unit in self.text.encode_utf16() {
-            if unit == u16::from(b'\n') {
-                end_line += 1;
-                end_column = 0;
-            } else {
-                end_column += 1;
-            }
-        }
+        let (end_line, end_column, length) = utf16_metrics(&self.text);
         json!({
             "styleSheetId": self.id,
             "frameId": self.frame_id,
@@ -1084,41 +1218,277 @@ impl Sheet {
             "isConstructed": false,
             "startLine": 0,
             "startColumn": 0,
-            "length": self.text.encode_utf16().count(),
+            "length": length,
             "endLine": end_line,
             "endColumn": end_column,
         })
     }
 
+    fn has_unused(&self) -> bool {
+        self.used.iter().any(|u| !*u)
+    }
+
     /// Marks the rules not used yet that match an element of `document` now.
-    fn sample(&mut self, dom: &pyro_dom::Dom, document: pyro_dom::NodeId, media: impl Fn(&str) -> bool) {
-        let mut media_cache: HashMap<&str, bool> = HashMap::new();
-        for (rule, used) in self.rules.iter().zip(self.used.iter_mut()) {
+    fn sample(
+        &mut self,
+        dom: &pyro_dom::Dom,
+        document: pyro_dom::NodeId,
+        tokens: &DocTokens<'_>,
+        media_cache: &mut HashMap<String, bool>,
+        media: impl Fn(&str) -> bool,
+    ) {
+        for (rule, used) in self.rules.iter_mut().zip(self.used.iter_mut()) {
             if *used {
                 continue;
             }
-            let applies = rule.media.iter().all(|q| *media_cache.entry(q.as_str()).or_insert_with(|| media(q)));
+            let applies = rule
+                .media
+                .iter()
+                .all(|q| media_cache.get(q.as_str()).copied().unwrap_or_else(|| {
+                    let v = media(q);
+                    media_cache.insert(q.clone(), v);
+                    v
+                }));
             if !applies {
                 continue;
             }
-            *used = rule.selectors.iter().any(|selector| {
-                pyro_dom::select::parse_query(selector)
-                    .ok()
-                    .and_then(|q| dom.query_first(document, &q).ok().flatten())
-                    .is_some()
+            let hints = rule.hints.get_or_insert_with(|| {
+                rule.selectors.iter().map(|s| SelectorHint::extract(s)).collect()
             });
+            if !hints.iter().any(|h| h.may_match(tokens)) {
+                continue;
+            }
+            let queries = rule.queries.get_or_insert_with(|| vec![None; rule.selectors.len()]);
+            for ((selector, hint), slot) in rule.selectors.iter().zip(hints.iter()).zip(queries.iter_mut()) {
+                if !hint.may_match(tokens) {
+                    continue;
+                }
+                let q = slot.get_or_insert_with(|| pyro_dom::select::parse_query(selector).ok());
+                if let Some(q) = q {
+                    if dom.query_first(document, q).ok().flatten().is_some() {
+                        *used = true;
+                        break;
+                    }
+                }
+            }
         }
     }
 }
 
+/// Lowercased ASCII/UTF-8 tags, classes, and IDs currently present in a document,
+/// used to reject impossible CSS selectors in O(1) before running `dom.query_first`.
+struct DocTokens<'a> {
+    tags: super::driver::FxHashSet<std::borrow::Cow<'a, str>>,
+    classes: super::driver::FxHashSet<std::borrow::Cow<'a, str>>,
+    ids: super::driver::FxHashSet<std::borrow::Cow<'a, str>>,
+}
+
+impl<'a> DocTokens<'a> {
+    fn collect(dom: &'a pyro_dom::Dom, document: pyro_dom::NodeId) -> Self {
+        let mut tags = super::driver::FxHashSet::default();
+        let mut classes = super::driver::FxHashSet::default();
+        let mut ids = super::driver::FxHashSet::default();
+        let insert_ci = |set: &mut super::driver::FxHashSet<std::borrow::Cow<'a, str>>, s: &'a str| {
+            if s.bytes().all(|b| !b.is_ascii_uppercase()) {
+                set.insert(std::borrow::Cow::Borrowed(s));
+            } else {
+                set.insert(std::borrow::Cow::Owned(s.to_ascii_lowercase()));
+            }
+        };
+        let mut stack = Vec::with_capacity(64);
+        stack.push(document);
+        while let Some(id) = stack.pop() {
+            if let Ok(node) = dom.node(id) {
+                if let pyro_dom::NodeKind::Element(e) = &node.kind {
+                    insert_ci(&mut tags, &e.name.local);
+                    for a in &e.attrs {
+                        match &*a.name.local {
+                            "id" if !a.value.is_empty() => insert_ci(&mut ids, &a.value),
+                            "class" => {
+                                for cls in a.value.split_ascii_whitespace() {
+                                    insert_ci(&mut classes, cls);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if let Ok(children) = dom.children(id) {
+                for c in children {
+                    stack.push(c);
+                }
+            }
+        }
+        Self { tags, classes, ids }
+    }
+}
+
+/// Necessary (sound over-approximation) top-level ASCII tag/class/id tokens
+/// required for a single CSS selector to match any element in a document.
+struct SelectorHint {
+    ids: Vec<String>,
+    classes: Vec<String>,
+    tags: Vec<String>,
+}
+
+impl SelectorHint {
+    fn extract(sel: &str) -> Self {
+        let mut ids = Vec::new();
+        let mut classes = Vec::new();
+        let mut tags = Vec::new();
+        let b = sel.as_bytes();
+        let mut i = 0usize;
+        let mut paren = 0usize;
+        let mut bracket = 0usize;
+        let mut after_colon = false;
+        let mut prev_sep = true;
+        let is_ident_char = |c: u8| c.is_ascii_alphanumeric() || c == b'-' || c == b'_';
+        while i < b.len() {
+            let c = b[i];
+            if c == b'\\' {
+                // Escaped char: skip next byte and don't extract adjacent token.
+                i = (i + 2).min(b.len());
+                prev_sep = false;
+                after_colon = false;
+                continue;
+            }
+            if c == b'"' || c == b'\'' {
+                let q = c;
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\\' {
+                        i = (i + 2).min(b.len());
+                    } else if b[i] == q {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                prev_sep = false;
+                after_colon = false;
+                continue;
+            }
+            if paren > 0 {
+                if c == b'(' {
+                    paren += 1;
+                } else if c == b')' {
+                    paren -= 1;
+                }
+                i += 1;
+                continue;
+            }
+            if bracket > 0 {
+                if c == b'[' {
+                    bracket += 1;
+                } else if c == b']' {
+                    bracket -= 1;
+                }
+                i += 1;
+                continue;
+            }
+            match c {
+                b'(' => {
+                    paren += 1;
+                    after_colon = false;
+                    prev_sep = false;
+                    i += 1;
+                }
+                b'[' => {
+                    bracket += 1;
+                    after_colon = false;
+                    prev_sep = false;
+                    i += 1;
+                }
+                b',' => {
+                    // Unexpected top-level comma: bail conservatively.
+                    return Self { ids: Vec::new(), classes: Vec::new(), tags: Vec::new() };
+                }
+                b':' => {
+                    after_colon = true;
+                    prev_sep = false;
+                    i += 1;
+                }
+                b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b'>' | b'+' | b'~' => {
+                    after_colon = false;
+                    prev_sep = true;
+                    i += 1;
+                }
+                b'.' | b'#' => {
+                    after_colon = false;
+                    prev_sep = false;
+                    let kind = c;
+                    i += 1;
+                    let start = i;
+                    let mut clean = true;
+                    while i < b.len() && (is_ident_char(b[i]) || b[i] >= 0x80 || b[i] == b'\\') {
+                        if b[i] >= 0x80 || b[i] == b'\\' {
+                            clean = false;
+                            if b[i] == b'\\' && i + 1 < b.len() {
+                                i += 2;
+                                continue;
+                            }
+                        }
+                        i += 1;
+                    }
+                    if clean && i > start {
+                        let tok = sel[start..i].to_ascii_lowercase();
+                        if kind == b'#' {
+                            ids.push(tok);
+                        } else {
+                            classes.push(tok);
+                        }
+                    }
+                }
+                _ if is_ident_char(c) && !after_colon && prev_sep => {
+                    let start = i;
+                    let mut clean = true;
+                    while i < b.len() && (is_ident_char(b[i]) || b[i] >= 0x80 || b[i] == b'\\') {
+                        if b[i] >= 0x80 || b[i] == b'\\' {
+                            clean = false;
+                            if b[i] == b'\\' && i + 1 < b.len() {
+                                i += 2;
+                                continue;
+                            }
+                        }
+                        i += 1;
+                    }
+                    // Skip namespace prefixes (`svg|a`).
+                    if clean && i > start && b.get(i) != Some(&b'|') {
+                        tags.push(sel[start..i].to_ascii_lowercase());
+                    }
+                    prev_sep = false;
+                }
+                _ => {
+                    if !is_ident_char(c) {
+                        after_colon = false;
+                    }
+                    prev_sep = false;
+                    i += 1;
+                }
+            }
+        }
+        Self { ids, classes, tags }
+    }
+
+    #[inline]
+    fn may_match(&self, tokens: &DocTokens<'_>) -> bool {
+        self.ids.iter().all(|id| tokens.ids.contains(id.as_str()))
+            && self.classes.iter().all(|c| tokens.classes.contains(c.as_str()))
+            && self.tags.iter().all(|t| tokens.tags.contains(t.as_str()))
+    }
+}
+
 /// A style rule: its byte range in the sheet (selector to closing brace),
-/// its selectors made matchable (pseudo-elements dropped) and the `@media`
-/// queries around it.
-#[derive(Debug, Clone, PartialEq)]
+/// its selectors made matchable (pseudo-elements dropped), lazily-parsed
+/// queries for repeated sampling, and the `@media` queries around it.
 struct Rule {
     start: usize,
     end: usize,
     selectors: Vec<String>,
+    hints: Option<Vec<SelectorHint>>,
+    queries: Option<Vec<Option<Option<pyro_dom::select::Query>>>>,
     media: Vec<String>,
 }
 
@@ -1176,6 +1546,8 @@ fn parse_block(b: &[u8], mut i: usize, end: usize, media: &mut Vec<String>, rule
                 start,
                 end: (close + 1).min(end),
                 selectors: split_selectors(prelude).into_iter().map(matchable).collect(),
+                hints: None,
+                queries: None,
                 media: media.clone(),
             });
         }
@@ -1386,18 +1758,27 @@ fn matchable(selector: &str) -> String {
 /// UTF-16 offsets of byte offsets of a text.
 struct Utf16Offsets<'a> {
     text: &'a str,
+    is_ascii: bool,
+    cursor: std::cell::Cell<(usize, usize)>,
 }
 
 impl<'a> Utf16Offsets<'a> {
     fn new(text: &'a str) -> Self {
-        Utf16Offsets { text }
+        Utf16Offsets { text, is_ascii: text.is_ascii(), cursor: std::cell::Cell::new((0, 0)) }
     }
     fn at(&self, byte: usize) -> usize {
         let byte = byte.min(self.text.len());
-        if self.text.is_ascii() {
+        if self.is_ascii {
             return byte;
         }
-        self.text[..byte].encode_utf16().count()
+        let (cur_b, cur_u) = self.cursor.get();
+        let u = if byte >= cur_b {
+            cur_u + self.text[cur_b..byte].encode_utf16().count()
+        } else {
+            self.text[..byte].encode_utf16().count()
+        };
+        self.cursor.set((byte, u));
+        u
     }
 }
 

@@ -209,6 +209,7 @@ enum Value {
 /// One declaration: the longhand, its value, `!important`.
 type Declared = (Longhand, Value, bool);
 
+#[derive(Clone)]
 struct Rule {
     selectors: List,
     declarations: Vec<Declared>,
@@ -226,6 +227,16 @@ struct Rule {
     shadow: Shadow,
     /// Enclosing `@container` condition preludes, outermost first.
     containers: Vec<String>,
+    /// Bitmask of `1u32 << (longhand as u8)` declared by this rule.
+    longhand_mask: u32,
+}
+
+fn compute_longhand_mask(declarations: &[Declared]) -> u32 {
+    let mut mask = 0u32;
+    for &(lh, _, _) in declarations {
+        mask |= 1u32 << (lh as u8);
+    }
+    mask
 }
 
 impl Rule {
@@ -234,16 +245,13 @@ impl Rule {
     fn shadow_specificity(&self, dom: &Dom, idx: u32) -> Option<u32> {
         let scope = self.scope?;
         let host = dom.check(dom.fragment_host(scope).ok()??).ok()?;
-        let best = |matches: &dyn Fn(&List) -> bool| {
-            self.selectors.slice().iter().filter(|s| matches(&List::from_one((*s).clone()))).map(|s| s.specificity()).max()
-        };
         match &self.shadow {
             Shadow::Own => None,
             Shadow::Host => {
                 if idx != host {
                     return None;
                 }
-                best(&|one| crate::stylo::select::matches_in_host(dom, idx, one, host))
+                crate::stylo::select::max_matching_specificity_in_host(dom, idx, &self.selectors, host)
             }
             Shadow::Slotted(slot) => {
                 // A child of the host that one of the tree's slots takes (the slot compound
@@ -257,7 +265,7 @@ impl Rule {
                         return None;
                     }
                 }
-                best(&|one| crate::stylo::select::matches(dom, idx, one))
+                crate::stylo::select::max_matching_specificity(dom, idx, &self.selectors)
             }
         }
     }
@@ -277,6 +285,7 @@ impl Rule {
 }
 
 /// What the selectors of a [`Rule`] of a shadow tree's sheet are matched against.
+#[derive(Clone)]
 enum Shadow {
     /// The elements of the rule's own tree (`selectors` as written).
     Own,
@@ -341,12 +350,22 @@ fn push_selector_rules(
     pseudo: Option<PseudoElement>,
     containers: &[String],
 ) {
+    let longhand_mask = compute_longhand_mask(declarations);
     let mut own: Vec<&str> = Vec::new();
     for &selector in selectors {
         match shadow_selector(selector) {
             Some((shadow, text)) => {
                 if let Some(list) = crate::stylo::select::parse(&text) {
-                    out.rules.push(Rule { selectors: list, declarations: declarations.to_vec(), scope: None, part: Vec::new(), pseudo, shadow, containers: containers.to_vec() });
+                    out.rules.push(Rule {
+                        selectors: list,
+                        declarations: declarations.to_vec(),
+                        scope: None,
+                        part: Vec::new(),
+                        pseudo,
+                        shadow,
+                        containers: containers.to_vec(),
+                        longhand_mask,
+                    });
                 }
             }
             None => own.push(selector),
@@ -354,7 +373,16 @@ fn push_selector_rules(
     }
     if !own.is_empty() {
         if let Some(list) = crate::stylo::select::parse(&own.join(",")) {
-            out.rules.push(Rule { selectors: list, declarations: declarations.to_vec(), scope: None, part: Vec::new(), pseudo, shadow: Shadow::Own, containers: containers.to_vec() });
+            out.rules.push(Rule {
+                selectors: list,
+                declarations: declarations.to_vec(),
+                scope: None,
+                part: Vec::new(),
+                pseudo,
+                shadow: Shadow::Own,
+                containers: containers.to_vec(),
+                longhand_mask,
+            });
         }
     }
 }
@@ -513,14 +541,121 @@ pub struct ElementTiming {
     pub transition_claims: Vec<Option<String>>,
 }
 
+#[derive(Copy, Clone)]
+struct IndexedSel {
+    order: usize,
+    sheet_idx: u32,
+    rule_idx: u32,
+    sel_idx: u16,
+    specificity: u32,
+    longhand_mask: u32,
+}
+
+/// Subject-selector inverted index for O(matching) rule lookup in [`TimingRules::lists_for_in`]
+/// and [`TimingRules::candidates_with`].
+#[derive(Default)]
+struct RuleIndex {
+    by_id: rustc_hash::FxHashMap<Box<str>, Vec<IndexedSel>>,
+    by_class: rustc_hash::FxHashMap<Box<str>, Vec<IndexedSel>>,
+    by_tag: rustc_hash::FxHashMap<Box<str>, Vec<IndexedSel>>,
+    universal: Vec<IndexedSel>,
+    /// Rules with `shadow != Shadow::Own` or `!part.is_empty()`: `(order, sheet_idx, rule_idx)`.
+    special: Vec<(usize, u32, u32)>,
+    /// Distinct non-None scopes present among `Shadow::Own && part.is_empty()` rules.
+    scopes: Vec<NodeId>,
+}
+
+#[inline]
+fn lookup_lower<'a, V>(map: &'a rustc_hash::FxHashMap<Box<str>, V>, s: &str) -> Option<&'a V> {
+    if !s.bytes().any(|b| b.is_ascii_uppercase()) {
+        map.get(s)
+    } else {
+        let lower = s.to_ascii_lowercase();
+        map.get(lower.as_str())
+    }
+}
+
+impl RuleIndex {
+    fn build(rules: &TimingRules) -> Self {
+        use selectors::parser::Component;
+        let mut idx = RuleIndex::default();
+        let mut index_rule = |order: usize, sheet_idx: u32, rule_idx: u32, rule: &Rule| {
+            if !matches!(rule.shadow, Shadow::Own) || !rule.part.is_empty() {
+                idx.special.push((order, sheet_idx, rule_idx));
+                return;
+            }
+            if let Some(scope) = rule.scope {
+                if !idx.scopes.contains(&scope) {
+                    idx.scopes.push(scope);
+                }
+            }
+            for (sel_idx, sel) in rule.selectors.slice().iter().enumerate() {
+                let mut id_key: Option<Box<str>> = None;
+                let mut class_key: Option<Box<str>> = None;
+                let mut tag_key: Option<Box<str>> = None;
+                for c in sel.iter_raw_match_order() {
+                    match c {
+                        Component::Combinator(_) => break,
+                        Component::ID(id) if id_key.is_none() => {
+                            let s: &str = id.as_ref();
+                            id_key = Some(s.to_ascii_lowercase().into_boxed_str());
+                        }
+                        Component::Class(cls) if class_key.is_none() => {
+                            let s: &str = cls.as_ref();
+                            class_key = Some(s.to_ascii_lowercase().into_boxed_str());
+                        }
+                        Component::LocalName(n) if tag_key.is_none() => {
+                            let s: &str = n.lower_name.as_ref();
+                            tag_key = Some(s.into());
+                        }
+                        _ => {}
+                    }
+                }
+                let entry = IndexedSel {
+                    order,
+                    sheet_idx,
+                    rule_idx,
+                    sel_idx: sel_idx as u16,
+                    specificity: sel.specificity(),
+                    longhand_mask: rule.longhand_mask,
+                };
+                if let Some(k) = id_key {
+                    idx.by_id.entry(k).or_default().push(entry);
+                } else if let Some(k) = class_key {
+                    idx.by_class.entry(k).or_default().push(entry);
+                } else if let Some(k) = tag_key {
+                    idx.by_tag.entry(k).or_default().push(entry);
+                } else {
+                    idx.universal.push(entry);
+                }
+            }
+        };
+        let mut order = 0usize;
+        for (ri, rule) in rules.rules.iter().enumerate() {
+            index_rule(order, u32::MAX, ri as u32, rule);
+            order += 1;
+        }
+        for (si, sheet) in rules.sheets.iter().enumerate() {
+            for (ri, rule) in sheet.rules.iter().enumerate() {
+                index_rule(order, si as u32, ri as u32, rule);
+                order += 1;
+            }
+        }
+        idx
+    }
+}
+
 /// The animation and transition rules of a document's sheets.
 #[derive(Default)]
 pub struct TimingRules {
     rules: Vec<Rule>,
+    sheets: Vec<Rc<ParsedSheetRules>>,
+    rule_index: std::cell::OnceCell<RuleIndex>,
     pub(crate) geometry: Option<std::rc::Weak<dyn crate::geometry::GeometrySource>>,
     keyframes: FxHashSet<String>,
     /// The longhands each `@keyframes` rule declares, by name.
     keyframe_longhands: rustc_hash::FxHashMap<String, FxHashSet<&'static str>>,
+    merged_keyframe_longhands: std::cell::OnceCell<rustc_hash::FxHashMap<String, FxHashSet<&'static str>>>,
     /// The trees (the document, or a shadow root) whose sheets define each `@keyframes` name
     /// (`parse_scoped`): a name is tree-scoped (css-scoping-1 § 3.3), seen by the rules of its
     /// own tree and of the trees inside it. A name of an unscoped parse has no entry.
@@ -582,7 +717,91 @@ impl TimingLists {
 /// An element's computed style, for `var()` and `inherit` (`None`: unstyled).
 pub type StyleOf<'a> = &'a dyn Fn(NodeId) -> Option<StyleSnapshot>;
 
+/// Parsed animation/transition rules and keyframes for one scoped stylesheet.
+#[derive(Default)]
+pub struct ParsedSheetRules {
+    rules: Vec<Rule>,
+    keyframes: FxHashSet<String>,
+    keyframe_longhands: rustc_hash::FxHashMap<String, FxHashSet<&'static str>>,
+    keyframe_scopes: rustc_hash::FxHashMap<String, Vec<NodeId>>,
+}
+
 impl TimingRules {
+    /// Parses one stylesheet in `scope` into a cacheable [`ParsedSheetRules`].
+    pub fn parse_sheet_scoped(scope: NodeId, text: &str, viewport: &Viewport) -> ParsedSheetRules {
+        if !(mentions(text) || contains_ignore_case(text, "keyframes")) {
+            return ParsedSheetRules::default();
+        }
+        let mut out = TimingRules::default();
+        rule_list(&mut Parser::new(text), text, viewport, &[], &mut out);
+        for rule in &mut out.rules {
+            rule.scope = Some(scope);
+        }
+        for name in out.sheet_keyframes {
+            let scopes = out.keyframe_scopes.entry(name).or_default();
+            if !scopes.contains(&scope) {
+                scopes.push(scope);
+            }
+        }
+        ParsedSheetRules {
+            rules: out.rules,
+            keyframes: out.keyframes,
+            keyframe_longhands: out.keyframe_longhands,
+            keyframe_scopes: out.keyframe_scopes,
+        }
+    }
+
+    /// Merges pre-parsed per-sheet rules in cascade order into [`TimingRules`] without cloning
+    /// unchanged sheets.
+    pub fn from_rc_sheets(sheets: Vec<Rc<ParsedSheetRules>>) -> TimingRules {
+        let mut out = TimingRules::default();
+        out.sheets = sheets
+            .into_iter()
+            .filter(|s| !s.rules.is_empty() || !s.keyframes.is_empty())
+            .collect();
+        out
+    }
+
+    fn all_rules(&self) -> impl Iterator<Item = &Rule> {
+        self.rules.iter().chain(self.sheets.iter().flat_map(|s| s.rules.iter()))
+    }
+
+    #[inline]
+    fn rule_at(&self, sheet_idx: u32, rule_idx: u32) -> &Rule {
+        if sheet_idx == u32::MAX {
+            &self.rules[rule_idx as usize]
+        } else {
+            &self.sheets[sheet_idx as usize].rules[rule_idx as usize]
+        }
+    }
+
+    /// Merges pre-parsed per-sheet rules in cascade order into [`TimingRules`].
+    pub fn from_parsed_sheets<'a>(sheets: impl Iterator<Item = &'a ParsedSheetRules>) -> TimingRules {
+        let mut out = TimingRules::default();
+        for sheet in sheets {
+            if sheet.rules.is_empty() && sheet.keyframes.is_empty() {
+                continue;
+            }
+            out.rules.extend(sheet.rules.iter().cloned());
+            out.keyframes.extend(sheet.keyframes.iter().cloned());
+            for (name, longhands) in &sheet.keyframe_longhands {
+                out.keyframe_longhands
+                    .entry(name.clone())
+                    .or_default()
+                    .extend(longhands.iter().copied());
+            }
+            for (name, scopes) in &sheet.keyframe_scopes {
+                let dst = out.keyframe_scopes.entry(name.clone()).or_default();
+                for &scope in scopes {
+                    if !dst.contains(&scope) {
+                        dst.push(scope);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Reads `sheets` (texts in cascade order).
     pub fn parse<'a>(sheets: impl Iterator<Item = &'a str>, viewport: &Viewport) -> TimingRules {
         let mut out = TimingRules::default();
@@ -620,19 +839,19 @@ impl TimingRules {
 
     /// Whether a rule declares animation or transition properties for a `::before`/`::after`.
     pub fn has_pseudo_rules(&self) -> bool {
-        self.rules.iter().any(|rule| rule.pseudo.is_some())
+        self.all_rules().any(|rule| rule.pseudo.is_some())
     }
 
     pub fn has_marker_rules(&self) -> bool {
-        self.rules.iter().any(|rule| rule.pseudo == Some(PseudoElement::Marker))
+        self.all_rules().any(|rule| rule.pseudo == Some(PseudoElement::Marker))
     }
 
     pub fn has_picker_rules(&self) -> bool {
-        self.rules.iter().any(|rule| rule.pseudo == Some(PseudoElement::PickerSelect))
+        self.all_rules().any(|rule| rule.pseudo == Some(PseudoElement::PickerSelect))
     }
 
     pub fn has_backdrop_rules(&self) -> bool {
-        self.rules.iter().any(|rule| rule.pseudo == Some(PseudoElement::Backdrop))
+        self.all_rules().any(|rule| rule.pseudo == Some(PseudoElement::Backdrop))
     }
 
     pub fn marker_candidates(&self, dom: &Dom, doc: NodeId) -> Vec<NodeId> {
@@ -647,7 +866,7 @@ impl TimingRules {
         let mut seen = FxHashSet::default();
         let mut out = Vec::new();
         let Ok(document) = dom.check(doc) else { return out };
-        for rule in &self.rules {
+        for rule in self.all_rules() {
             if rule.pseudo != Some(pseudo) {
                 continue;
             }
@@ -676,11 +895,13 @@ impl TimingRules {
     }
 
     pub fn has_keyframes(&self, name: &str) -> bool {
-        Self::is_ua_keyframes(name) || self.keyframes.contains(name)
+        Self::is_ua_keyframes(name)
+            || self.keyframes.contains(name)
+            || self.sheets.iter().any(|s| s.keyframes.contains(name))
     }
 
     pub fn has_containers(&self) -> bool {
-        self.rules.iter().any(|r| !r.containers.is_empty())
+        self.all_rules().any(|r| !r.containers.is_empty())
     }
 
     /// Whether `@keyframes` `name` is visible to `el`: defined in the tree `el` is in or in a tree
@@ -690,16 +911,24 @@ impl TimingRules {
         if Self::is_ua_keyframes(name) {
             return true;
         }
-        if !self.keyframes.contains(name) {
+        let in_own = self.keyframes.contains(name);
+        let in_sheets = self.sheets.iter().any(|s| s.keyframes.contains(name));
+        if !in_own && !in_sheets {
             return false;
         }
-        let Some(scopes) = self.keyframe_scopes.get(name) else { return true };
+        let own_scopes = self.keyframe_scopes.get(name);
+        let any_sheet_scopes = self.sheets.iter().any(|s| s.keyframe_scopes.contains_key(name));
+        if own_scopes.is_none() && !any_sheet_scopes {
+            return true;
+        }
         let Ok(idx) = dom.check(el) else { return true };
         // (`name_tree`: the name came from a `:host` / `::slotted()` rule, so it is looked up from
         // the shadow tree of that rule, not from the tree `el` itself is in.)
         let mut tree = name_tree.unwrap_or_else(|| dom.id_of(dom.root_idx(idx)));
         loop {
-            if scopes.contains(&tree) {
+            if own_scopes.is_some_and(|s| s.contains(&tree))
+                || self.sheets.iter().any(|sh| sh.keyframe_scopes.get(name).is_some_and(|s| s.contains(&tree)))
+            {
                 return true;
             }
             let Some(host) = dom.fragment_host(tree).ok().flatten() else { return false };
@@ -711,19 +940,43 @@ impl TimingRules {
     /// Whether any rule declares an animation or transition property: the
     /// page's style changes may start animations or transitions.
     pub fn animates(&self) -> bool {
-        !self.rules.is_empty()
+        !self.rules.is_empty() || self.sheets.iter().any(|s| !s.rules.is_empty())
     }
 
     /// Whether the `@keyframes` rule `name` declares `longhand` (directly or
     /// through a shorthand).
     pub fn keyframes_declare(&self, name: &str, longhand: &str) -> bool {
         self.keyframe_longhands.get(name).is_some_and(|l| l.contains(longhand))
+            || self.sheets.iter().any(|s| s.keyframe_longhands.get(name).is_some_and(|l| l.contains(longhand)))
     }
 
     /// The longhands the `@keyframes` rule `name` declares (`--*` for custom
     /// properties); `None` for a name no rule has.
     pub fn keyframes_longhands(&self, name: &str) -> Option<&FxHashSet<&'static str>> {
-        self.keyframe_longhands.get(name)
+        if self.sheets.is_empty() {
+            return self.keyframe_longhands.get(name);
+        }
+        let mut found: Option<&FxHashSet<&'static str>> = self.keyframe_longhands.get(name);
+        let mut count = usize::from(found.is_some());
+        for s in &self.sheets {
+            if let Some(set) = s.keyframe_longhands.get(name) {
+                found = Some(set);
+                count += 1;
+            }
+        }
+        if count <= 1 {
+            return found;
+        }
+        let merged = self.merged_keyframe_longhands.get_or_init(|| {
+            let mut map: rustc_hash::FxHashMap<String, FxHashSet<&'static str>> = self.keyframe_longhands.clone();
+            for s in &self.sheets {
+                for (k, v) in &s.keyframe_longhands {
+                    map.entry(k.clone()).or_default().extend(v.iter().copied());
+                }
+            }
+            map
+        });
+        merged.get(name)
     }
 
     pub fn may_sample_display(&self, effect: &crate::animation::Effect) -> bool {
@@ -749,7 +1002,7 @@ impl TimingRules {
     /// are checked again, instead of querying every rule over the document
     /// on each style flush.
     pub fn animation_candidates(&self, dom: &Dom, doc: NodeId) -> Vec<NodeId> {
-        let has_ua_rule = self.rules.iter().any(|rule| {
+        let has_ua_rule = self.all_rules().any(|rule| {
             rule.declarations.iter().any(|(l, v, _)| {
                 *l == Longhand::AnimationName
                     && match v {
@@ -758,7 +1011,8 @@ impl TimingRules {
                     }
             })
         });
-        if self.keyframes.is_empty() && !has_ua_rule {
+        let has_keyframes = !self.keyframes.is_empty() || self.sheets.iter().any(|s| !s.keyframes.is_empty());
+        if !has_keyframes && !has_ua_rule {
             return Vec::new();
         }
         let now = (dom.uid(), dom.version(), doc);
@@ -823,7 +1077,7 @@ impl TimingRules {
     fn journal_unsafe(&self) -> bool {
         *self.journal_unsafe.get_or_init(|| {
             use cssparser::ToCss;
-            self.rules.iter().any(|rule| {
+            self.all_rules().any(|rule| {
                 let text = rule.selectors.to_css_string().to_ascii_lowercase();
                 text.contains(":empty") || text.contains(":has") || text.contains("[style")
             })
@@ -923,30 +1177,50 @@ impl TimingRules {
         } else {
             Vec::new()
         };
-        for rule in &self.rules {
-            if !rule.declarations.iter().any(|d| d.0 == longhand) {
+        let longhand_bit = 1u32 << (longhand as u8);
+        let index = self.rule_index.get_or_init(|| RuleIndex::build(self));
+        let mut use_shadow_set: FxHashSet<u32> = FxHashSet::default();
+        let mut walk_roots: Vec<u32> = Vec::with_capacity(1 + use_shadows.len() + index.scopes.len());
+        walk_roots.push(document);
+        for &(sr_idx, _) in &use_shadows {
+            use_shadow_set.insert(sr_idx);
+            if !walk_roots.contains(&sr_idx) {
+                walk_roots.push(sr_idx);
+            }
+        }
+        for &scope in &index.scopes {
+            if let Ok(root_idx) = dom.check(scope) {
+                if !walk_roots.contains(&root_idx) {
+                    walk_roots.push(root_idx);
+                }
+            }
+        }
+        // Special rules (`:host`, `::slotted()`, `::part()`) match outside their own tree.
+        for &(_, sheet_idx, rule_idx) in &index.special {
+            let rule = self.rule_at(sheet_idx, rule_idx);
+            if (rule.longhand_mask & longhand_bit) == 0 {
                 continue;
             }
-            // The rule's tree: the document's, or a shadow tree of it.
             let root = match rule.scope.map(|scope| dom.check(scope)) {
                 Some(Ok(scope)) => scope,
                 Some(Err(_)) => continue,
                 None => document,
             };
-            // (`:host` and `::slotted()` rules match elements outside the tree they are in.)
             let mut matched = if matches!(rule.shadow, Shadow::Own) {
                 crate::stylo::select::query(dom, root, &rule.selectors, false)
             } else {
                 rule.shadow_targets(dom)
             };
-            if matches!(rule.shadow, Shadow::Own) && (rule.scope.is_none() || rule.scope == Some(doc)) && !use_shadows.is_empty() {
+            if matches!(rule.shadow, Shadow::Own)
+                && (rule.scope.is_none() || rule.scope == Some(doc))
+                && !use_shadows.is_empty()
+            {
                 for &(sr_idx, _) in &use_shadows {
                     matched.extend(crate::stylo::select::query(dom, sr_idx, &rule.selectors, false));
                 }
             }
             for idx in matched {
                 if !rule.part.is_empty() {
-                    // The host's shadow tree's elements with the parts.
                     let Ok(Some(shadow)) = dom.shadow_root(dom.id_of(idx)) else { continue };
                     for id in dom.descendants(shadow).into_iter().flatten() {
                         if has_parts(dom, id, &rule.part) && seen.insert(id.index()) {
@@ -960,23 +1234,84 @@ impl TimingRules {
                 }
             }
         }
-        if let Ok(descendants) = dom.descendants(doc) {
-            for id in descendants {
-                let inline = inline_declares(dom, id, inline_word);
-                if inline && seen.insert(id.index()) {
-                    out.push(id);
+        // Single walk per root using the rightmost-compound RuleIndex with one shared Cx/MatchingContext.
+        let has_any_normal_rule = !index.by_id.is_empty()
+            || !index.by_class.is_empty()
+            || !index.by_tag.is_empty()
+            || !index.universal.is_empty();
+        for root in walk_roots {
+            let root_id = dom.id_of(root);
+            let is_use_shadow = use_shadow_set.contains(&root);
+            let check_inline = root == document || is_use_shadow;
+            let scope_matches = |rule_scope: Option<NodeId>| -> bool {
+                match rule_scope {
+                    None => root == document || is_use_shadow,
+                    Some(s) => s == root_id || (is_use_shadow && s == doc),
                 }
-            }
-        }
-        for &(_, sr) in &use_shadows {
-            if let Ok(descendants) = dom.descendants(sr) {
-                for id in descendants {
-                    let inline = inline_declares(dom, id, inline_word);
-                    if inline && seen.insert(id.index()) {
-                        out.push(id);
+            };
+            crate::stylo::select::with_tree_matcher(dom, root, |matches_sel| {
+                let walk = dom.walk_slice();
+                let mut cur = walk[root as usize].first_child;
+                while cur != crate::node::NIL {
+                    let w = walk[cur as usize];
+                    if w.sum != 0 {
+                        if check_inline && inline_declares_idx(dom, cur, inline_word) {
+                            if seen.insert(cur) {
+                                out.push(dom.id_of(cur));
+                            }
+                        } else if has_any_normal_rule {
+                            if let Some(el_data) = dom.n(cur).element() {
+                                let mut matched = false;
+                                let mut try_bucket = |bucket: &[IndexedSel]| -> bool {
+                                    for &cand in bucket {
+                                        if (cand.longhand_mask & longhand_bit) == 0 {
+                                            continue;
+                                        }
+                                        let rule = self.rule_at(cand.sheet_idx, cand.rule_idx);
+                                        if !scope_matches(rule.scope) {
+                                            continue;
+                                        }
+                                        let sel = &rule.selectors.slice()[cand.sel_idx as usize];
+                                        if matches_sel(cur, sel) {
+                                            return true;
+                                        }
+                                    }
+                                    false
+                                };
+                                if !matched {
+                                    if let Some(id) = el_data.id() {
+                                        if let Some(b) = lookup_lower(&index.by_id, id) {
+                                            matched = try_bucket(b);
+                                        }
+                                    }
+                                }
+                                if !matched && !index.by_class.is_empty() {
+                                    for cls in el_data.classes() {
+                                        if let Some(b) = lookup_lower(&index.by_class, cls) {
+                                            if try_bucket(b) {
+                                                matched = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if !matched && !index.by_tag.is_empty() {
+                                    if let Some(b) = lookup_lower(&index.by_tag, &el_data.name.local) {
+                                        matched = try_bucket(b);
+                                    }
+                                }
+                                if !matched && !index.universal.is_empty() {
+                                    matched = try_bucket(&index.universal);
+                                }
+                                if matched && seen.insert(cur) {
+                                    out.push(dom.id_of(cur));
+                                }
+                            }
+                        }
                     }
+                    cur = crate::select_query::next_in_walk(walk, cur, w, root);
                 }
-            }
+            });
         }
         out
     }
@@ -1028,40 +1363,99 @@ impl TimingRules {
         }
         // A part's host: the host of the shadow tree it is in.
         let host = dom.fragment_host(tree).ok().flatten().and_then(|host| dom.check(host).ok());
-        let matching: Vec<(u32, usize, &Rule)> = self
-            .rules
-            .iter()
-            .enumerate()
-            .filter_map(|(order, rule)| {
-                if rule.pseudo != pseudo {
-                    return None;
+        let mut matching: Vec<(u32, usize, &Rule)> = Vec::new();
+        if self.animates() {
+            let index = self.rule_index.get_or_init(|| RuleIndex::build(self));
+            if let Some(el_data) = dom.n(idx).element() {
+                let mut has_candidates = !index.universal.is_empty();
+                let id_bucket = el_data.id().and_then(|id| lookup_lower(&index.by_id, id));
+                if id_bucket.is_some() {
+                    has_candidates = true;
                 }
-                // `:host` and `::slotted()` rules of a shadow tree's sheet match elements outside it.
-                if !matches!(rule.shadow, Shadow::Own) {
-                    return rule.shadow_specificity(dom, idx).map(|specificity| (specificity, order, rule));
-                }
-                let (target, target_tree) = if rule.part.is_empty() {
-                    (idx, tree)
+                let tag_bucket = if !index.by_tag.is_empty() {
+                    lookup_lower(&index.by_tag, &el_data.name.local)
                 } else {
-                    let host = host.filter(|_| has_parts(dom, el, &rule.part))?;
-                    (host, dom.id_of(dom.root_idx(host)))
+                    None
                 };
+                if tag_bucket.is_some() {
+                    has_candidates = true;
+                }
+                if !has_candidates && !index.by_class.is_empty() {
+                    has_candidates = el_data
+                        .classes()
+                        .iter()
+                        .any(|cls| lookup_lower(&index.by_class, cls).is_some());
+                }
+                if has_candidates {
+                    crate::stylo::select::with_element_matcher(dom, idx, |matches_sel| {
+                        let mut check_bucket = |bucket: &[IndexedSel]| {
+                            for &cand in bucket {
+                                let rule = self.rule_at(cand.sheet_idx, cand.rule_idx);
+                                if rule.pseudo != pseudo {
+                                    continue;
+                                }
+                                if !rule.scope.is_none_or(|scope| scope == tree) {
+                                    continue;
+                                }
+                                if !rule.containers.is_empty()
+                                    && !container_check.is_some_and(|check| rule.containers.iter().all(|c| check(el, c)))
+                                {
+                                    continue;
+                                }
+                                let sel = &rule.selectors.slice()[cand.sel_idx as usize];
+                                if matches_sel(sel) {
+                                    matching.push((cand.specificity, cand.order, rule));
+                                }
+                            }
+                        };
+                        if let Some(b) = id_bucket {
+                            check_bucket(b);
+                        }
+                        if !index.by_class.is_empty() {
+                            for cls in el_data.classes() {
+                                if let Some(b) = lookup_lower(&index.by_class, cls) {
+                                    check_bucket(b);
+                                }
+                            }
+                        }
+                        if let Some(b) = tag_bucket {
+                            check_bucket(b);
+                        }
+                        if !index.universal.is_empty() {
+                            check_bucket(&index.universal);
+                        }
+                    });
+                }
+            }
+            // Special rules (`:host`, `::slotted()`, `::part()`).
+            for &(order, sheet_idx, rule_idx) in &index.special {
+                let rule = self.rule_at(sheet_idx, rule_idx);
+                if rule.pseudo != pseudo {
+                    continue;
+                }
+                if !matches!(rule.shadow, Shadow::Own) {
+                    if let Some(specificity) = rule.shadow_specificity(dom, idx) {
+                        matching.push((specificity, order, rule));
+                    }
+                    continue;
+                }
+                let Some(host_idx) = host.filter(|_| has_parts(dom, el, &rule.part)) else {
+                    continue;
+                };
+                let target_tree = dom.id_of(dom.root_idx(host_idx));
                 if !rule.scope.is_none_or(|scope| scope == target_tree) {
-                    return None;
+                    continue;
                 }
-                if !rule.containers.is_empty() && !container_check.is_some_and(|check| rule.containers.iter().all(|c| check(el, c))) {
-                    return None;
+                if !rule.containers.is_empty()
+                    && !container_check.is_some_and(|check| rule.containers.iter().all(|c| check(el, c)))
+                {
+                    continue;
                 }
-                let specificity = rule
-                    .selectors
-                    .slice()
-                    .iter()
-                    .filter(|s| crate::stylo::select::matches(dom, target, &List::from_one((*s).clone())))
-                    .map(|s| s.specificity())
-                    .max()?;
-                Some((specificity, order, rule))
-            })
-            .collect();
+                if let Some(specificity) = crate::stylo::select::max_matching_specificity(dom, host_idx, &rule.selectors) {
+                    matching.push((specificity, order, rule));
+                }
+            }
+        }
         if inline.is_empty() && matching.is_empty() {
             return out;
         }
@@ -1938,6 +2332,7 @@ fn push_style_rule(prelude: &str, body: &str, viewport: &Viewport, containers: &
                             pseudo: None,
                             shadow: Shadow::Own,
                             containers: containers.to_vec(),
+                            longhand_mask: compute_longhand_mask(&declarations),
                         });
                     }
                 }
@@ -2452,6 +2847,14 @@ mod tests {
 fn inline_declares(dom: &Dom, id: NodeId, word: &str) -> bool {
     dom.element(id)
         .ok()
+        .and_then(|e| e.attr_local(&markup5ever::local_name!("style")))
+        .is_some_and(|s| contains_ignore_case(s, word))
+}
+
+/// Whether `idx`'s `style` attribute mentions `word` (`animation`, `transition`).
+fn inline_declares_idx(dom: &Dom, idx: u32, word: &str) -> bool {
+    dom.n(idx)
+        .element()
         .and_then(|e| e.attr_local(&markup5ever::local_name!("style")))
         .is_some_and(|s| contains_ignore_case(s, word))
 }

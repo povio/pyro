@@ -57,6 +57,9 @@ struct HitTestGeometry {
     scroll_offsets: FxHashMap<NodeId, (f64, f64)>,
     has_element_scroll: bool,
     has_sticky: bool,
+    has_anchor_sources: bool,
+    /// Elements whose entire ancestor chain has no `clip-path` or shape-clipping border-radius.
+    no_clip_path: rustc_hash::FxHashSet<NodeId>,
     /// The engine may split boxes into fragments (columns): a box is hit only in one of its
     /// fragments ([`GeometrySource::element_fragments`]), not anywhere in their union.
     has_fragments: bool,
@@ -64,6 +67,8 @@ struct HitTestGeometry {
     fragments: FxHashMap<NodeId, Option<Rc<[Rect]>>>,
     /// When true, `pointer-events: none` elements are still hit (for visual occlusion checks).
     ignore_pointer_events: bool,
+    /// `window_scroll` at which `rects` were cached.
+    rects_window_scroll: (i32, i32),
 }
 
 /// pyro: one box of a list hit test (`Layout::hits_from_point`): its paint order key, its
@@ -361,6 +366,9 @@ pub struct Layout {
     /// `vertical-rl`) scrolls from 0 at its start to negative offsets (CSSOM View 1 § 4).
     window_scroll: (i32, i32),
     scroll_generation: u64,
+    /// Bumped only when `element_scroll` changes (not on window scroll), so scroll-invariant
+    /// [`HitIndex`]es survive window scrolling without rebuilding.
+    element_scroll_gen: u64,
     /// The `scroll_generation` last told to the geometry source for scroll timelines, and when
     /// (page clock, ms) ([`Self::push_scroll`]).
     scroll_pushed: std::cell::Cell<Option<u64>>,
@@ -513,6 +521,46 @@ struct HitIndex {
     els: Vec<NodeId>,
     rects: Vec<Rect>,
     grid: HitGrid,
+    /// `window_scroll` when `rects` and `grid` were built.
+    built_window_scroll: (i32, i32),
+    /// True when no box is `position: fixed`, sticky, or anchor-positioned, so window scroll
+    /// translates every box uniformly and this index can be reused across window scrolls.
+    scroll_invariant: bool,
+}
+
+/// Ascending merge of two sorted `u32` slices without heap allocation.
+struct MergedU32<'a> {
+    a: &'a [u32],
+    b: &'a [u32],
+    ia: usize,
+    ib: usize,
+}
+
+impl<'a> Iterator for MergedU32<'a> {
+    type Item = u32;
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        match (self.a.get(self.ia), self.b.get(self.ib)) {
+            (Some(&va), Some(&vb)) => {
+                if va <= vb {
+                    self.ia += 1;
+                    Some(va)
+                } else {
+                    self.ib += 1;
+                    Some(vb)
+                }
+            }
+            (Some(&va), None) => {
+                self.ia += 1;
+                Some(va)
+            }
+            (None, Some(&vb)) => {
+                self.ib += 1;
+                Some(vb)
+            }
+            (None, None) => None,
+        }
+    }
 }
 
 impl HitIndex {
@@ -540,14 +588,16 @@ struct HitGrid {
     ny: usize,
     starts: Vec<u32>,
     items: Vec<u32>,
-    /// Rects with an edge at infinity, in every cell's list by hand.
+    /// Rects with an edge at infinity, plus viewport/document-spanning rects (`html`/`body`)
+    /// kept out of per-cell lists so they don't bloat or coarsen the grid, in ascending order.
+    large: Vec<u32>,
+    /// Rects with an edge at infinity (subset of `large`), returned for points outside bounds.
     unbounded: Vec<u32>,
 }
 
 impl HitGrid {
     /// At most this many list entries per rect on average: a coarser grid
-    /// is taken when large boxes (a page's wrappers span every cell) would
-    /// need more.
+    /// is taken when large boxes would need more.
     const FILL: usize = 12;
 
     fn new(rects: &[Rect]) -> HitGrid {
@@ -574,6 +624,7 @@ impl HitGrid {
         if bounded == 0 {
             // No cell: `cell` answers `unbounded` for every point.
             (g.x0, g.y0, g.x1, g.y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            g.large = g.unbounded.clone();
             return g;
         }
         // About one cell per rect, in the bounds' proportions.
@@ -581,18 +632,34 @@ impl HitGrid {
         let cells = bounded.min(1 << 16) as f64;
         let mut nx = ((cells * w / h).sqrt().round() as usize).clamp(1, 1 << 10);
         let mut ny = ((cells / nx as f64).round() as usize).clamp(1, 1 << 12);
+        let mut large_flags = vec![false; rects.len()];
         loop {
             g.nx = nx;
             g.ny = ny;
             g.sx = if g.x1 > g.x0 { nx as f64 / (g.x1 - g.x0) } else { 0.0 };
             g.sy = if g.y1 > g.y0 { ny as f64 / (g.y1 - g.y0) } else { 0.0 };
-            let limit = Self::FILL * bounded + nx * ny;
-            let mut counts = vec![0u32; nx * ny + 1];
+            let total_cells = nx * ny;
+            let large_thresh = if total_cells > 16 { total_cells / 4 } else { usize::MAX };
+            let limit = Self::FILL * bounded + total_cells;
+            let mut counts = vec![0u32; total_cells + 1];
             let mut total = 0usize;
-            for r in rects.iter().filter(|r| finite(r)) {
+            g.large.clear();
+            large_flags.fill(false);
+            for (i, r) in rects.iter().enumerate() {
+                if !finite(r) {
+                    g.large.push(i as u32);
+                    large_flags[i] = true;
+                    continue;
+                }
                 let (cx0, cx1, cy0, cy1) = g.span(r);
-                total += (cx1 - cx0 + 1) * (cy1 - cy0 + 1);
-                if total > limit && nx * ny > 1 {
+                let span_cells = (cx1 - cx0 + 1) * (cy1 - cy0 + 1);
+                if span_cells > large_thresh {
+                    g.large.push(i as u32);
+                    large_flags[i] = true;
+                    continue;
+                }
+                total += span_cells;
+                if total > limit && total_cells > 1 {
                     break;
                 }
                 for cy in cy0..=cy1 {
@@ -601,7 +668,7 @@ impl HitGrid {
                     }
                 }
             }
-            if total > limit && nx * ny > 1 {
+            if total > limit && total_cells > 1 {
                 nx = nx.div_ceil(2);
                 ny = ny.div_ceil(2);
                 continue;
@@ -615,7 +682,10 @@ impl HitGrid {
             }
             let mut next = counts.clone();
             let mut items = vec![0u32; sum as usize];
-            for (i, r) in rects.iter().enumerate().filter(|(_, r)| finite(r)) {
+            for (i, r) in rects.iter().enumerate() {
+                if large_flags[i] {
+                    continue;
+                }
                 let (cx0, cx1, cy0, cy1) = g.span(r);
                 for cy in cy0..=cy1 {
                     for cx in cx0..=cx1 {
@@ -624,20 +694,6 @@ impl HitGrid {
                         *at += 1;
                     }
                 }
-            }
-            if !g.unbounded.is_empty() {
-                // Rare (a box at infinity): merged into every list.
-                let mut merged = Vec::with_capacity(items.len() + g.unbounded.len() * nx * ny);
-                let mut starts = Vec::with_capacity(counts.len());
-                for c in 0..nx * ny {
-                    starts.push(merged.len() as u32);
-                    let mut list: Vec<u32> = items[counts[c] as usize..counts[c + 1] as usize].to_vec();
-                    list.extend_from_slice(&g.unbounded);
-                    list.sort_unstable();
-                    merged.extend(list);
-                }
-                starts.push(merged.len() as u32);
-                (counts, items) = (starts, merged);
             }
             g.starts = counts;
             g.items = items;
@@ -658,17 +714,17 @@ impl HitGrid {
         (self.col(r.x), self.col(r.x + r.width), self.row(r.y), self.row(r.y + r.height))
     }
 
-    /// The rects that may hold the point, ascending.
-    fn cell(&self, x: f64, y: f64) -> &[u32] {
+    /// The rects that may hold the point, ascending (cell items merged with large/unbounded).
+    fn candidates(&self, x: f64, y: f64) -> MergedU32<'_> {
         if x.is_nan() || y.is_nan() {
-            return &[];
+            return MergedU32 { a: &[], b: &[], ia: 0, ib: 0 };
         }
         if !(x >= self.x0 && x <= self.x1 && y >= self.y0 && y <= self.y1) {
-            // Outside every bounded rect.
-            return &self.unbounded;
+            return MergedU32 { a: &self.unbounded, b: &[], ia: 0, ib: 0 };
         }
         let c = self.row(y) * self.nx + self.col(x);
-        &self.items[self.starts[c] as usize..self.starts[c + 1] as usize]
+        let cell = &self.items[self.starts[c] as usize..self.starts[c + 1] as usize];
+        MergedU32 { a: cell, b: &self.large, ia: 0, ib: 0 }
     }
 }
 
@@ -678,6 +734,9 @@ impl HitGrid {
 struct HitIndexState {
     /// The sync count and scroll generation the rest is of.
     epoch: Option<(u64, u64)>,
+    /// The `(syncs, element_scroll_gen)` at which `index` was built (reusable across window
+    /// scrolls when `index.scroll_invariant` is true).
+    sync_and_el_scroll: Option<(u64, u64)>,
     index: Option<Rc<HitIndex>>,
     /// Tests of this epoch answered without an index, and what they took.
     tests: u32,
@@ -783,6 +842,7 @@ impl Layout {
             contents_width: std::cell::Cell::new(None),
             window_scroll: (0, 0),
             scroll_generation: 0,
+            element_scroll_gen: 0,
             scroll_pushed: std::cell::Cell::new(None),
             snapped_pushed: Default::default(),
             scroll_pushed_at: std::cell::Cell::new(f64::NEG_INFINITY),
@@ -1113,6 +1173,20 @@ impl Layout {
             dom.element(id).is_ok_and(|e| e.is_html() && &*e.name.local == "style")
                 && may_declare(&dom.child_text_content(id))
         };
+        if !dom.tracked_styles_overflow {
+            if dom.tracked_styles.is_empty() {
+                return false;
+            }
+            if dom.shadow_root_count() == 0 {
+                let Ok(doc_idx) = dom.check(self.style.document()) else { return false };
+                return dom.tracked_styles.iter().any(|&idx| {
+                    dom.slot_live(idx)
+                        && dom.n(idx).in_document_tree()
+                        && dom.n(idx).owner_doc == doc_idx
+                        && in_style(dom.id_of(idx))
+                });
+            }
+        }
         // pyro: a shadow tree's `<style>` inserted in this task has no registered sheet yet and
         // is not among the document's descendants; its `@font-face` is declared all the same
         // (`document.fonts.ready` waits for the face its styles ask for, WPT css-shadow font-face-*).
@@ -1240,7 +1314,7 @@ impl Layout {
             }
         }
         let started = flow_stats::enabled().then(std::time::Instant::now);
-        let result = Rc::new(source.geometry().map(|g| LayoutResult::from_external(dom, g)).unwrap_or_default());
+        let result = Rc::new(LayoutResult::from_source(dom, &**source).unwrap_or_default());
         if let Some(t) = started {
             flow_stats::record(None, self.sync_key(dom), t.elapsed());
         }
@@ -1259,7 +1333,7 @@ impl Layout {
             }
         }
         let started = flow_stats::enabled().then(std::time::Instant::now);
-        let result = Rc::new(source.text_words().map(|w| TextResult::from_words(dom, w)).unwrap_or_default());
+        let result = Rc::new(TextResult::from_source(dom, &**source, None).unwrap_or_default());
         if let Some(t) = started {
             flow_stats::record(None, self.sync_key(dom), t.elapsed());
         }
@@ -1280,8 +1354,8 @@ impl Layout {
                 return r.clone();
             }
         }
-        match source.subtree_words(crate::snapshot::render_key(within)) {
-            Some(words) => Rc::new(TextResult::from_words(dom, words)),
+        match TextResult::from_source(dom, &**source, Some(crate::snapshot::render_key(within))) {
+            Some(tr) => Rc::new(tr),
             None => self.text_result(dom),
         }
     }
@@ -2949,10 +3023,35 @@ impl Layout {
             return clips.clone();
         }
         let mut clips = Vec::new();
-        self.for_each_clip(dom, node, &mut |a, axes| {
-            clips.push((a, axes));
-            false
-        });
+        let mut escape = self.clip_escape(dom, node);
+        let mut cur = dom.parent_element(node).ok().flatten();
+        while let Some(a) = cur {
+            if self.is_root_container(dom, a) {
+                break;
+            }
+            let c = self.computed(dom, a);
+            if c.display_contents {
+                cur = dom.parent_element(a).ok().flatten();
+                continue;
+            }
+            let applies = match escape {
+                ClipEscape::None => true,
+                ClipEscape::Viewport => c.contains_fixed,
+                ClipEscape::Positioned => c.contains_absolute,
+            };
+            if applies {
+                let axis_clips = ScrollAxes { x: c.overflow_x_clips, y: c.overflow_y_clips };
+                if axis_clips.x || axis_clips.y {
+                    clips.push((a, axis_clips));
+                }
+                if let Some(cached) = result.hit.borrow().clips.get(&a) {
+                    clips.extend(cached.iter().copied());
+                    break;
+                }
+                escape = self.clip_escape(dom, a);
+            }
+            cur = dom.parent_element(a).ok().flatten();
+        }
         let clips: Rc<[(NodeId, ScrollAxes)]> = clips.into();
         result.hit.borrow_mut().clips.insert(node, clips.clone());
         clips
@@ -3444,7 +3543,7 @@ impl Layout {
                 (0.0, 0.0)
             };
             let (kx, ky) = if cache.has_sticky { self.sticky_shift(dom, result, el) } else { (0.0, 0.0) };
-            let (ax, ay) = self.anchor_shift(dom, el);
+            let (ax, ay) = if cache.has_anchor_sources { self.anchor_shift(dom, el) } else { (0.0, 0.0) };
             let (sx, sy) =
                 if b.fixed { (0.0, 0.0) } else { (self.window_scroll.0 as f64, self.window_scroll.1 as f64) };
             let (mut width, mut height) = (b.rect.width, b.rect.height);
@@ -4389,8 +4488,12 @@ impl Layout {
         x: f64,
         y: f64,
         ignore_x: bool,
+        no_clip_path: &mut rustc_hash::FxHashSet<NodeId>,
         mut client_rect: impl FnMut(NodeId) -> (Rect, (f64, f64)),
     ) -> bool {
+        if no_clip_path.contains(&el) {
+            return false;
+        }
         use style::values::computed::basic_shape::{BasicShape, ClipPath};
         use style::values::computed::CSSPixelLength;
         use style::values::generics::basic_shape::{GenericBorderShape, ShapeBox, ShapeGeometryBox};
@@ -4399,8 +4502,13 @@ impl Layout {
             let hundred = CSSPixelLength::new(100.0);
             radius.0.width.0.resolve(hundred).px() > 0.0 && radius.0.height.0.resolve(hundred).px() > 0.0
         };
+        let mut visited = Vec::new();
         let mut current = Some(el);
         while let Some(node) = current {
+            if no_clip_path.contains(&node) {
+                break;
+            }
+            visited.push(node);
             if let Some(style) = self.style.stylo_style(dom, node) {
                 let mut clip_shape = false;
                 match style.slow_clone_clip_path() {
@@ -4485,6 +4593,7 @@ impl Layout {
             }
             current = dom.parent_element(node).ok().flatten();
         }
+        no_clip_path.extend(visited);
         false
     }
 
@@ -4505,7 +4614,7 @@ impl Layout {
             if g != 0 { g } else { self.syncs.get() }
         };
         let sync_gen = hit_gen(synced);
-        if cacheable {
+        if cacheable && self.hit_index.borrow().index.is_some() {
             if let Some((sg, scg, lx, ly, cached)) = self.last_hit.get() {
                 if sg == sync_gen && scg == self.scroll_generation && lx == x.to_bits() && ly == y.to_bits() {
                     return cached;
@@ -4780,11 +4889,26 @@ impl Layout {
 
     fn hit_index_for(&self, dom: &Dom, force: bool) -> Option<Rc<HitIndex>> {
         self.synced_geometry_source(dom)?;
-        let epoch = (self.syncs.get(), self.scroll_generation);
+        let syncs = self.syncs.get();
+        let epoch = (syncs, self.scroll_generation);
+        let sync_el = (syncs, self.element_scroll_gen);
         {
             let mut state = self.hit_index.borrow_mut();
+            // Scroll-invariant indexes survive window scrolling without rebuilding.
+            if state.sync_and_el_scroll == Some(sync_el) {
+                let reusable = state
+                    .index
+                    .as_ref()
+                    .filter(|index| index.scroll_invariant || state.epoch == Some(epoch))
+                    .cloned();
+                if let Some(index) = reusable {
+                    state.epoch = Some(epoch);
+                    return Some(index);
+                }
+            }
             if state.epoch != Some(epoch) {
                 state.epoch = Some(epoch);
+                state.sync_and_el_scroll = None;
                 state.index = None;
                 state.tests = 0;
                 state.rented = std::time::Duration::ZERO;
@@ -4811,6 +4935,7 @@ impl Layout {
         state.build_cost.record(started.elapsed());
         state.rented_since_build = std::time::Duration::ZERO;
         state.builds += 1;
+        state.sync_and_el_scroll = Some(sync_el);
         state.index = Some(index.clone());
         Some(index)
     }
@@ -4822,22 +4947,44 @@ impl Layout {
         let mut geometry = HitTestGeometry {
             has_element_scroll: self.element_scroll.values().any(|&(x, y)| x != 0 || y != 0),
             has_sticky: self.external.as_ref().is_some_and(|source| source.has_sticky()),
+            has_anchor_sources: self.external.as_ref().is_some_and(|source| source.has_anchor_sources()),
             has_fragments: self.external.as_ref().is_some_and(|source| source.has_fragmented_boxes()),
+            rects_window_scroll: self.window_scroll,
             ..Default::default()
         };
-        let mut order: Vec<(u32, NodeId)> = result
-            .boxes
-            .iter()
-            .map(|(&el, b)| (b.order, el))
-            .collect();
-        order.sort_unstable_by_key(|&(order, _)| order);
-        let mut els = Vec::with_capacity(order.len());
-        let mut rects = Vec::with_capacity(order.len());
+        let may_pseudo = self.style.may_have_generated_before_after(dom);
+        let has_open_picker = !dom.open_select_pickers_empty();
+        let sorted_fallback: Vec<NodeId>;
+        let ordered_els: &[NodeId] = if result.order_sorted && result.order.len() == result.boxes.len() {
+            &result.order
+        } else {
+            let mut order: Vec<(u32, NodeId)> = result.boxes.iter().map(|(&el, b)| (b.order, el)).collect();
+            order.sort_unstable_by_key(|&(order, _)| order);
+            sorted_fallback = order.into_iter().map(|(_, el)| el).collect();
+            &sorted_fallback
+        };
+        let mut els = Vec::with_capacity(ordered_els.len());
+        let mut rects = Vec::with_capacity(ordered_els.len());
         let source = self.external.as_ref();
-        for (_, el) in order {
-            let b_rect = result.boxes[&el].rect;
+        let (wsx, wsy) = (self.window_scroll.0 as f64, self.window_scroll.1 as f64);
+        let simple_rects = !geometry.has_element_scroll
+            && !geometry.has_sticky
+            && !geometry.has_anchor_sources
+            && !self.nested_frame;
+        let mut has_fixed = false;
+        for &el in ordered_els {
+            let b = &result.boxes[&el];
+            has_fixed |= b.fixed;
+            let b_rect = b.rect;
             if !(b_rect.width <= 0.0 && b_rect.height <= 0.0) {
-                let r = self.hit_test_client_rect(dom, &result, el, &mut geometry);
+                let r = if simple_rects
+                    && !b.fixed
+                    && dom.n(el.idx).element().is_some_and(|e| e.name.ns != markup5ever::ns!(svg))
+                {
+                    Rect { x: b_rect.x - wsx, y: b_rect.y - wsy, width: b_rect.width, height: b_rect.height }
+                } else {
+                    self.hit_test_client_rect(dom, &result, el, &mut geometry)
+                };
                 // A rect no point is inside of (see `HitIndex::holds`).
                 if !(r.x.is_nan()
                     || r.y.is_nan()
@@ -4885,23 +5032,37 @@ impl Layout {
                     }
                 }
             }
-            for which in [1u8, 2u8, 3u8] {
-                if which == 3 && !dom.is_select_picker_open(el) {
-                    continue;
-                }
-                if source.is_some_and(|s| {
-                    s.element_box(crate::snapshot::pseudo_render_key(el, which))
-                        .is_some_and(|pb| pb.width > 0.0 && pb.height > 0.0)
-                }) {
-                    if let Some(prect) = self.pseudo_client_rect(dom, el, which) {
-                        els.push(el);
-                        rects.push(prect);
+            if may_pseudo || has_open_picker {
+                for which in [1u8, 2u8, 3u8] {
+                    if which < 3 && !may_pseudo {
+                        continue;
+                    }
+                    if which == 3 && (!has_open_picker || !dom.is_select_picker_open(el)) {
+                        continue;
+                    }
+                    if source.is_some_and(|s| {
+                        s.element_box(crate::snapshot::pseudo_render_key(el, which))
+                            .is_some_and(|pb| pb.width > 0.0 && pb.height > 0.0)
+                    }) {
+                        if let Some(prect) = self.pseudo_client_rect(dom, el, which) {
+                            els.push(el);
+                            rects.push(prect);
+                        }
                     }
                 }
             }
         }
+        let scroll_invariant = !geometry.has_sticky && !has_fixed && !geometry.has_anchor_sources;
         let grid = HitGrid::new(&rects);
-        HitIndex { result, geometry: RefCell::new(geometry), els, rects, grid }
+        HitIndex {
+            result,
+            geometry: RefCell::new(geometry),
+            els,
+            rects,
+            grid,
+            built_window_scroll: self.window_scroll,
+            scroll_invariant,
+        }
     }
 
     /// [`Layout::element_from_point_impl`] from `index`: the boxes of the
@@ -4916,13 +5077,18 @@ impl Layout {
         ignore_pointer_events: bool,
         all: Option<&mut Vec<ListHit>>,
     ) -> Option<NodeId> {
+        let qx = x + (self.window_scroll.0 - index.built_window_scroll.0) as f64;
+        let qy = y + (self.window_scroll.1 - index.built_window_scroll.1) as f64;
         let candidates = index
             .grid
-            .cell(x, y)
-            .iter()
-            .filter(|&&i| HitIndex::holds(&index.rects[i as usize], x, y))
-            .map(|&i| index.els[i as usize]);
+            .candidates(qx, qy)
+            .filter(|&i| HitIndex::holds(&index.rects[i as usize], qx, qy))
+            .map(|i| index.els[i as usize]);
         let mut geom = index.geometry.borrow_mut();
+        if geom.rects_window_scroll != self.window_scroll {
+            geom.rects.clear();
+            geom.rects_window_scroll = self.window_scroll;
+        }
         geom.ignore_pointer_events = ignore_pointer_events;
         self.hit_select(dom, &index.result, candidates, x, y, false, &mut geom, all)
     }
@@ -4948,7 +5114,10 @@ impl Layout {
     pub fn hit_index_stats(&self, dom: &Dom) -> (u64, bool) {
         self.synced_geometry_source(dom);
         let state = self.hit_index.borrow();
-        let current = state.epoch == Some((self.syncs.get(), self.scroll_generation)) && state.index.is_some();
+        let current = state.index.as_ref().is_some_and(|idx| {
+            state.epoch == Some((self.syncs.get(), self.scroll_generation))
+                || (idx.scroll_invariant && state.sync_and_el_scroll == Some((self.syncs.get(), self.element_scroll_gen)))
+        });
         (state.builds, current)
     }
 
@@ -4968,9 +5137,11 @@ impl Layout {
         let sticky = self.sticky_map(dom);
         let has_sticky = !sticky.is_empty();
         let has_fragments = source.has_fragmented_boxes();
+        let has_anchor_sources = source.has_anchor_sources();
         let geometry = RefCell::new(HitTestGeometry {
             has_element_scroll,
             has_sticky,
+            has_anchor_sources,
             has_fragments,
             ignore_pointer_events,
             ..Default::default()
@@ -4980,7 +5151,6 @@ impl Layout {
         // How far this document moves an element's box from where the
         // engine laid it out: its scrolled ancestors' offsets, less its
         // sticky ancestors' (the same as `hit_test_client_rect` applies).
-        let has_anchor_sources = source.has_anchor_sources();
         let offset = |key: u64| -> (f64, f64) {
             let Some(el) = node_of(dom, key) else { return (0.0, 0.0) };
             let (dx, dy) = match has_element_scroll {
@@ -5036,13 +5206,18 @@ impl Layout {
         let mut geometry = HitTestGeometry {
             has_element_scroll: self.element_scroll.values().any(|&(x, y)| x != 0 || y != 0),
             has_sticky: self.external.as_ref().is_some_and(|source| source.has_sticky()),
+            has_anchor_sources: self.external.as_ref().is_some_and(|source| source.has_anchor_sources()),
             has_fragments: self.external.as_ref().is_some_and(|source| source.has_fragmented_boxes()),
             ignore_pointer_events,
             ..Default::default()
         };
-        let mut boxes: Vec<NodeId> = result.boxes.keys().copied().collect();
-        boxes.sort_by_key(|el| result.boxes[el].order);
-        self.hit_select(dom, &result, boxes.into_iter(), x, y, ignore_x, &mut geometry, all)
+        if result.order_sorted && result.order.len() == result.boxes.len() {
+            self.hit_select(dom, &result, result.order.iter().copied(), x, y, ignore_x, &mut geometry, all)
+        } else {
+            let mut boxes: Vec<NodeId> = result.boxes.keys().copied().collect();
+            boxes.sort_by_key(|el| result.boxes[el].order);
+            self.hit_select(dom, &result, boxes.into_iter(), x, y, ignore_x, &mut geometry, all)
+        }
     }
 
     fn overflowing_text_hits(&self, el: NodeId, border: Rect, client: Rect, geometry: &mut HitTestGeometry) -> Rc<[Rect]> {
@@ -5093,6 +5268,25 @@ impl Layout {
         let inside = |r: &Rect| (ignore_x || (x >= r.x && x < r.x + r.width)) && y >= r.y && y < r.y + r.height;
         let mut best: Option<(Rc<[PaintEntry]>, NodeId)> = None;
         let mut best_depth: Option<(u64, f64)> = None;
+        let source = self.external.as_ref().filter(|s| s.active());
+        let may_pseudo = self.style.may_have_generated_before_after(dom);
+        let has_open_picker = !dom.open_select_pickers_empty();
+        let euler_guard = (dom.shadow_root_count() == 0)
+            .then(|| dom.euler_cache.try_borrow().ok())
+            .flatten();
+        let tv = dom.tree_version();
+        let doc_idx = self.document().idx;
+        let euler = euler_guard
+            .as_deref()
+            .and_then(|opt| opt.as_ref())
+            .filter(|w| w.root == doc_idx && w.tree_version == tv);
+        let contains = |a: NodeId, b: NodeId| -> bool {
+            if let Some(w) = euler {
+                w.is_inclusive_ancestor(a, b)
+            } else {
+                dom.shadow_including_contains(a, b)
+            }
+        };
         // pyro: the elements a running view transition paints as pseudo-elements instead of
         // themselves are not painted, so not hit, nor is what they contain (none: no transition).
         let unpainted: Vec<NodeId> = self
@@ -5105,10 +5299,14 @@ impl Layout {
             .collect();
         for el in candidates {
             let Some(b) = result.get(el) else { continue };
-            if !unpainted.is_empty() && unpainted.iter().any(|&hidden| dom.shadow_including_contains(hidden, el)) {
+            if !unpainted.is_empty() && unpainted.iter().any(|&hidden| contains(hidden, el)) {
                 continue;
             }
-            if b.hidden || !self.is_visible(dom, el) {
+            let visible = match source.and_then(|s| s.element_displayed(crate::snapshot::render_key(el))) {
+                Some(v) => v,
+                None => self.is_visible(dom, el),
+            };
+            if b.hidden || !visible {
                 continue;
             }
             let svg_viewport = !ignore_x && dom.element(el).is_ok_and(|e| {
@@ -5153,8 +5351,10 @@ impl Layout {
             let pseudo_hit = !hit
                 && !ignore_x
                 && !svg_viewport
+                && (may_pseudo || has_open_picker)
                 && [1u8, 2u8, 3u8].into_iter().any(|which| {
-                    (which != 3 || dom.is_select_picker_open(el))
+                    (which != 3 || (has_open_picker && dom.is_select_picker_open(el)))
+                        && (which == 3 || may_pseudo)
                         && self.pseudo_client_rect(dom, el, which).is_some_and(|pr| inside(&pr))
                 });
             if !hit && !pseudo_hit {
@@ -5176,13 +5376,14 @@ impl Layout {
                                 plane_depth = plane.depth;
                             }
                         }
-                        if plane_inside
-                            && !self.outside_inset_clip_path(dom, el, x, y, ignore_x, |node| {
-                                let rect = self.hit_test_client_rect(dom, result, node, geometry);
-                                let moved = result.get(node).map_or((0.0, 0.0), |b| (rect.x - b.rect.x, rect.y - b.rect.y));
-                                (rect, moved)
-                            })
-                        {
+                        let mut no_clip = std::mem::take(&mut geometry.no_clip_path);
+                        let outside_clip = self.outside_inset_clip_path(dom, el, x, y, ignore_x, &mut no_clip, |node| {
+                            let rect = self.hit_test_client_rect(dom, result, node, geometry);
+                            let moved = result.get(node).map_or((0.0, 0.0), |b| (rect.x - b.rect.x, rect.y - b.rect.y));
+                            (rect, moved)
+                        });
+                        geometry.no_clip_path = no_clip;
+                        if plane_inside && !outside_clip {
                             let mut key = self.paint_key(dom, result, el);
                             if self_hit && !svg_viewport {
                                 if let Some(tkey) = self.inline_text_paint_key(dom, result, el, geometry, x, y, ignore_x) {
@@ -5197,8 +5398,8 @@ impl Layout {
                                     Some(over) => over,
                                     None => {
                                         let same_layer = same_paint_layer(&key, top_key);
-                                        !(same_layer && dom.shadow_including_contains(el, *top_node))
-                                            && (*top_key <= key || (same_layer && dom.shadow_including_contains(*top_node, el)))
+                                        !(same_layer && contains(el, *top_node))
+                                            && (*top_key <= key || (same_layer && contains(*top_node, el)))
                                     }
                                 };
                             }
@@ -5970,6 +6171,7 @@ impl Layout {
                     return false;
                 }
                 self.element_scroll.insert(el, pos);
+                self.element_scroll_gen = self.element_scroll_gen.wrapping_add(1);
             }
             None => self.window_scroll = pos,
         }
@@ -6021,6 +6223,7 @@ impl Layout {
             return false;
         }
         self.element_scroll.insert(el, (x, y));
+        self.element_scroll_gen = self.element_scroll_gen.wrapping_add(1);
         self.saved_element_scroll.remove(&el);
         // (As the viewport's: a relative scroll's direction only.)
         if matches!(write, ScrollWrite::By { .. }) {
@@ -6853,6 +7056,7 @@ impl Layout {
                     let next = (self.clamp_scroll(dom, el, Axis::Width, x), self.clamp_scroll(dom, el, Axis::Height, y));
                     if next != current {
                         self.element_scroll.insert(el, next);
+                        self.element_scroll_gen = self.element_scroll_gen.wrapping_add(1);
                         self.scroll_generation = self.scroll_generation.wrapping_add(1);
                         if !moved.contains(&ScrollTarget::Container(el)) {
                             moved.push(ScrollTarget::Container(el));
@@ -6958,6 +7162,7 @@ impl Layout {
             let y = ty.map_or(current.1, |t| self.clamp_scroll(dom, el, Axis::Height, t));
             if (x, y) != current {
                 self.element_scroll.insert(el, (x, y));
+        self.element_scroll_gen = self.element_scroll_gen.wrapping_add(1);
         self.saved_element_scroll.remove(&el);
                 self.scroll_generation = self.scroll_generation.wrapping_add(1);
                 if !moved.contains(&ScrollTarget::Container(el)) {
@@ -7652,6 +7857,7 @@ impl Layout {
                 match el {
                     Some(el) => {
                         self.element_scroll.insert(el, (nx, ny));
+                        self.element_scroll_gen = self.element_scroll_gen.wrapping_add(1);
                         moved.push(ScrollTarget::Container(el));
                     }
                     None => {
@@ -7762,6 +7968,7 @@ impl Layout {
             let y = ty.map_or(0, |t| self.clamp_scroll(dom, el, Axis::Height, t));
             if (x, y) != (0, 0) {
                 self.element_scroll.insert(el, (x, y));
+        self.element_scroll_gen = self.element_scroll_gen.wrapping_add(1);
         self.saved_element_scroll.remove(&el);
                 self.scroll_generation = self.scroll_generation.wrapping_add(1);
                 if !self.initial_target_moves.contains(&ScrollTarget::Container(el)) {
@@ -7960,6 +8167,7 @@ impl Layout {
                     }
                     if (nx, ny) != cur {
                         self.element_scroll.insert(el, (nx, ny));
+                        self.element_scroll_gen = self.element_scroll_gen.wrapping_add(1);
                         self.scroll_generation = self.scroll_generation.wrapping_add(1);
                         if !moved.contains(&ScrollTarget::Container(el)) {
                             moved.push(ScrollTarget::Container(el));
@@ -7990,6 +8198,7 @@ impl Layout {
             let (nx, ny) = (limit(self, Axis::Width, x), limit(self, Axis::Height, y));
             if (nx, ny) != (x, y) {
                 self.element_scroll.insert(el, (nx, ny));
+                self.element_scroll_gen = self.element_scroll_gen.wrapping_add(1);
                 self.scroll_generation = self.scroll_generation.wrapping_add(1);
                 if !moved.contains(&ScrollTarget::Container(el)) {
                     moved.push(ScrollTarget::Container(el));
@@ -9630,26 +9839,44 @@ impl Layout {
     /// pointer-events / text-transform from the cascade, custom properties,
     /// font-size in px, other properties from the generic cascade
     /// (`StyleEngine::computed_value`), width/height from a declared absolute
+    /// Whether `el` is in a rendered document and flat tree so its computed style can be queried.
+    #[inline]
+    pub fn can_compute_style(&self, dom: &Dom, el: NodeId) -> bool {
+        self.owned(dom, el).is_some() && dom.is_connected(el).unwrap_or(false) && dom.in_flat_tree(el)
+    }
+
     /// length or the laid-out box, else the initial value.
     pub fn computed_style_value(&self, dom: &Dom, el: NodeId, name: &str) -> String {
+        self.computed_style_value_cow(dom, el, name).into_owned()
+    }
+
+    /// [`Self::computed_style_value`] returning `Cow::Borrowed` for static CSS keywords and defaults.
+    pub fn computed_style_value_cow(&self, dom: &Dom, el: NodeId, name: &str) -> std::borrow::Cow<'static, str> {
         // Chromium computes no style outside a rendered document: an element
         // that is disconnected, or in a document without a browsing context
         // (DOMParser, createHTMLDocument, template contents), reads "" for
         // every property.
-        if self.owned(dom, el).is_none() || !dom.is_connected(el).unwrap_or(false) || !dom.in_flat_tree(el) {
-            return String::new();
+        if !self.can_compute_style(dom, el) {
+            return std::borrow::Cow::Borrowed("");
         }
+        self.computed_style_value_resolved_cow(dom, el, name)
+    }
+
+    /// [`Self::computed_style_value_cow`] when the caller has already verified [`Self::can_compute_style`]
+    /// for `(dom, el)` at the current observation stamp.
+    pub fn computed_style_value_resolved_cow(&self, dom: &Dom, el: NodeId, name: &str) -> std::borrow::Cow<'static, str> {
+        use std::borrow::Cow;
         let custom = name.starts_with("--");
         let name = resolved_property_name(name);
         let name: &str = &name;
-        if matches!(name, "page-orientation" | "size") { return String::new(); }
+        if matches!(name, "page-orientation" | "size") { return Cow::Borrowed(""); }
         // pyro: a running CSS transition's value now (the layout engine samples none), serialized
         // as this function serializes the after-change style with that value in it
         if !self.style.style_overridden() {
             match self.style.transition_value(el, name) {
-                Some(crate::animation::TransitionValue::Text(v) | crate::animation::TransitionValue::TaintedText(v)) => return v,
+                Some(crate::animation::TransitionValue::Text(v) | crate::animation::TransitionValue::TaintedText(v)) => return Cow::Owned(v),
                 Some(crate::animation::TransitionValue::Style(style)) => {
-                    if let Some(v) = self.style.with_style_override(el, style, || self.computed_style_value(dom, el, name)) {
+                    if let Some(v) = self.style.with_style_override(el, style, || self.computed_style_value_resolved_cow(dom, el, name)) {
                         return v;
                     }
                 }
@@ -9662,48 +9889,51 @@ impl Layout {
             name
         };
         match name {
-            "display" if self.style.has_display_none(dom, el) => return "none".into(),
-            "display" => return self.style.computed_display(dom, el).unwrap_or_default(),
-            "color" => return self.style.computed_color(dom, el).unwrap_or_default(),
-            "visibility" => return self.style.computed_visibility(dom, el).map(str::to_owned).unwrap_or_default(),
-            "pointer-events" if self.style.has_pointer_events_none(dom, el) => return "none".into(),
+            "display" if self.style.has_display_none(dom, el) => return Cow::Borrowed("none"),
+            "display" => return Cow::Owned(self.style.computed_display(dom, el).unwrap_or_default()),
+            "color" => return Cow::Owned(self.style.computed_color(dom, el).unwrap_or_default()),
+            "visibility" => return Cow::Borrowed(self.style.computed_visibility(dom, el).unwrap_or("")),
+            "pointer-events" if self.style.has_pointer_events_none(dom, el) => return Cow::Borrowed("none"),
             "text-transform" => {
-                return self.style.computed_value(dom, el, "text-transform")
-                    .unwrap_or_else(|| self.style.text_transform(dom, el).keyword().into());
+                return Cow::Owned(
+                    self.style
+                        .computed_value(dom, el, "text-transform")
+                        .unwrap_or_else(|| self.style.text_transform(dom, el).keyword().into()),
+                );
             }
             "overflow-x" | "overflow-y" | "overflow" => {
                 let x = self.style.used_value(dom, el, "overflow-x");
                 let y = self.style.used_value(dom, el, "overflow-y");
                 let (x, y) = crate::style::computed_overflow_keywords(x.as_deref(), y.as_deref());
-                return match name {
+                return Cow::Owned(match name {
                     "overflow-x" => x,
                     "overflow-y" => y,
                     _ if x == y => x,
                     _ => format!("{x} {y}"),
-                };
+                });
             }
             _ => {}
         }
         if custom {
             if let Some(v) = self.style.custom_property_value(dom, el, name) {
-                return v;
+                return Cow::Owned(v);
             }
             // When Stylo styled this element and the property is absent, it is guaranteed-invalid
             // (e.g. syntax: '*' with an undefined var() or cycle), not unset to initial_value.
             if self.style.stylo_style(dom, el).is_some() {
-                return String::new();
+                return Cow::Borrowed("");
             }
-            return self.style.registered_property(name).and_then(|r| r.initial_value.clone()).unwrap_or_default();
+            return self.style.registered_property(name).and_then(|r| r.initial_value.clone()).map(Cow::Owned).unwrap_or(Cow::Borrowed(""));
         }
         if name == "font-size" {
             // The cascade (stylesheets, em/%/rem, keywords) when any author value applies; else the inline/attribute walk.
-            return self
+            return Cow::Owned(self
                 .style
                 .computed_value(dom, el, "font-size")
-                .unwrap_or_else(|| format!("{}px", self.style.computed_font_size(dom, Some(el))));
+                .unwrap_or_else(|| format!("{}px", self.style.computed_font_size(dom, Some(el)))));
         }
         if let Some(v) = self.style.timing_value(dom, el, name) {
-            return v;
+            return Cow::Owned(v);
         }
         let (declared, zoom) = self.style.computed_value_with_zoom(dom, el, name).unzip();
         if name == "line-height"
@@ -9715,7 +9945,7 @@ impl Layout {
                 .and_then(|source| source.resolved_style_value(crate::snapshot::render_key(el), "line-height"))
                 .filter(|value| !value.is_empty())
             {
-                return value;
+                return Cow::Owned(value);
             }
         }
         if !self.style.style_overridden()
@@ -9734,7 +9964,7 @@ impl Layout {
                 .and_then(|source| source.resolved_style_value(crate::snapshot::render_key(el), name))
                 .filter(|value| !value.is_empty())
             {
-                return value;
+                return Cow::Owned(value);
             }
         }
         // pyro: an SVG element below the outermost `<svg>` has no CSS box, so its percentage
@@ -9742,7 +9972,7 @@ impl Layout {
         // (css-transforms-1 "transform-box"; WPT css-transforms `transform-origin-014`, `transform-percent-009`)
         if matches!(name, "transform-origin" | "transform") {
             if let Some(value) = self.svg_transform_value(dom, el, name) {
-                return value;
+                return Cow::Owned(value);
             }
         }
         // Resolve percentages against the renderer's actual reference box, also
@@ -9753,14 +9983,14 @@ impl Layout {
                 let style = self.style.stylo_style(dom, el)?;
                 source.resolved_transform_value(crate::snapshot::render_key(el), name, &style)
             }) {
-                return value;
+                return Cow::Owned(value);
             }
         }
         // pyro: a list keeps no function that does nothing (`perspective(none)`, an identity matrix: what
         // composing and interpolating lists leave), as Chromium's one resolved matrix shows none of them
         if name == "transform" {
             if let Some(value) = declared.as_deref().and_then(without_identity_transforms) {
-                return value;
+                return Cow::Owned(value);
             }
         }
         // CSS Grid 3: intrinsic auto-repeat (`repeat(auto-fill|auto-fit, <intrinsic>)`) resolves to
@@ -9772,7 +10002,7 @@ impl Layout {
                 .is_some_and(|display| display.ends_with("grid-lanes"))
             && self.style.is_intrinsic_auto_repeat_template(dom, el, name)
         {
-            return "none".into();
+            return Cow::Borrowed("none");
         }
         // pyro: a grid container's template resolves to its used tracks, each listed (css-grid-1 §7.2.6), and a
         // subgrid's to `subgrid` with each of its lines' names (css-grid-2 §7.2.6.2): only its layout knows
@@ -9789,7 +10019,7 @@ impl Layout {
                 .and_then(|source| source.resolved_style_value(crate::snapshot::render_key(el), name))
                 .filter(|value| !value.is_empty())
             {
-                return value;
+                return Cow::Owned(value);
             }
         }
         // pyro: a grid container with no explicit template (`grid-template: none`) reports the shorthand from
@@ -9803,62 +10033,87 @@ impl Layout {
                 .computed_display(dom, el)
                 .is_some_and(|display| display.ends_with("grid") || display.ends_with("grid-lanes"))
         {
-            let rows = self.computed_style_value(dom, el, "grid-template-rows");
-            let columns = self.computed_style_value(dom, el, "grid-template-columns");
+            let rows = self.computed_style_value_resolved_cow(dom, el, "grid-template-rows");
+            let columns = self.computed_style_value_resolved_cow(dom, el, "grid-template-columns");
             if rows != "none" || columns != "none" {
-                return format!("{rows} / {columns}");
+                return Cow::Owned(format!("{rows} / {columns}"));
             }
         }
         if name == "width" || name == "height" {
             if !self.is_visible(dom, el) {
                 // No box (display: none, or inside one): the computed value,
                 // as Chromium reports it (`7px`, `50%`, `auto`).
-                return declared.unwrap_or_else(|| "auto".into());
+                return declared.map(Cow::Owned).unwrap_or(Cow::Borrowed("auto"));
             }
             if self.style.style_overridden() && declared.as_deref().is_some_and(|v| v.starts_with("calc-size(") || v.contains('%') || matches!(v, "auto" | "min-content" | "max-content" | "fit-content" | "stretch")) {
                 if let Some(size) = self.synced_geometry_source(dom).and_then(|source| {
                     let sampled = self.style.stylo_style(dom, el)?;
                     source.sampled_calc_size(crate::snapshot::render_key(el), name == "width", &sampled)
                 }) {
-                    return format!("{}px", crate::computed::fmt_num(f64::from(size)));
+                    return Cow::Owned(format!("{}px", crate::computed::fmt_num(f64::from(size))));
                 }
             }
             // SVG 2: elements inside non-rendered SVG containers (e.g. `<pattern>`, `<defs>`,
             // `<radialGradient>`) generate no layout boxes, so their computed value stands.
             if crate::svg_geometry::has_non_rendered_svg_ancestor(dom, el) {
-                return declared.unwrap_or_else(|| "auto".into());
+                return declared.map(Cow::Owned).unwrap_or(Cow::Borrowed("auto"));
             }
             // SVG 2 geometry: a `rect`, `image` or `foreignObject` reports its used size (a percentage
             // resolved against the viewport, `auto` as 0).
             if let Some(value) = crate::svg_geometry::resolved_geometry_value(dom, self, el, name, declared.as_deref()) {
-                return value;
+                return Cow::Owned(value);
             }
             // Inner SVG elements other than `rect`/`image`/`foreignObject` (e.g. `<g>`, `<text>`,
             // nested `<svg>`) have no CSS layout box for `width`/`height`: the computed value stands.
             if dom.element(el).ok().is_some_and(|e| e.namespace() == &markup5ever::ns!(svg))
                 && dom.parent(el).ok().flatten().and_then(|p| dom.element(p).ok()).is_some_and(|p| p.namespace() == &markup5ever::ns!(svg))
             {
-                return declared.unwrap_or_else(|| "auto".into());
+                return declared.map(Cow::Owned).unwrap_or(Cow::Borrowed("auto"));
             }
             // `display: contents` generates no box: the computed value stands (CSSOM resolved value).
             if self.computed(dom, el).display_contents {
-                return declared.unwrap_or_else(|| "auto".into());
+                return declared.map(Cow::Owned).unwrap_or(Cow::Borrowed("auto"));
             }
+            let el_style = self.style.stylo_style(dom, el);
             // Descendants of a replaced element (via CSS `content: <image>` or HTML replaced/void
             // controls/media) generate no box (css-content-3, css-pseudo `pseudo-replaced-elements`).
+            // Also check ancestor transforms in the same single ancestor walk.
+            let mut has_transform = false;
+            if let Some(s) = el_style.as_ref() {
+                use style::values::computed::{Rotate, Scale, Translate};
+                let box_style = s.get_box();
+                if !box_style.transform.0.is_empty()
+                    || !matches!(box_style.scale, Scale::None)
+                    || !matches!(box_style.rotate, Rotate::None)
+                    || !matches!(box_style.translate, Translate::None)
+                {
+                    has_transform = true;
+                }
+            }
             {
+                use style::values::computed::{Rotate, Scale, Translate};
                 use style::values::generics::counters::{Content, ContentItem};
                 let mut cur = dom.parent_element(el).ok().flatten();
                 while let Some(anc) = cur {
                     if self.is_replaced_or_control_element(dom, anc, false) {
-                        return declared.unwrap_or_else(|| "auto".into());
+                        return declared.map(Cow::Owned).unwrap_or(Cow::Borrowed("auto"));
                     }
                     if let Some(anc_style) = self.style.stylo_style(dom, anc) {
                         if matches!(
                             &anc_style.get_counters().content,
                             Content::Items(items) if matches!(&items.items[..items.alt_start.min(items.items.len())], [ContentItem::Image(_)])
                         ) {
-                            return declared.unwrap_or_else(|| "auto".into());
+                            return declared.map(Cow::Owned).unwrap_or(Cow::Borrowed("auto"));
+                        }
+                        if !has_transform {
+                            let box_style = anc_style.get_box();
+                            if !box_style.transform.0.is_empty()
+                                || !matches!(box_style.scale, Scale::None)
+                                || !matches!(box_style.rotate, Rotate::None)
+                                || !matches!(box_style.translate, Translate::None)
+                            {
+                                has_transform = true;
+                            }
                         }
                     }
                     cur = dom.parent_element(anc).ok().flatten();
@@ -9866,7 +10121,11 @@ impl Layout {
             }
             // A non-replaced inline box has no used width or height: the computed value stands (CSSOM
             // resolved value: the property does not apply; WPT cssom `getComputedStyle-resolved-min-max-clamping`).
-            if self.style.computed_display(dom, el).as_deref() == Some("inline") {
+            let is_inline = match el_style.as_ref() {
+                Some(s) => s.get_box().display == style::values::specified::box_::Display::Inline,
+                None => self.style.computed_display(dom, el).as_deref() == Some("inline"),
+            };
+            if is_inline {
                 let is_rendered_legend = || {
                     dom.parent_element(el).ok().flatten().is_some_and(|p| {
                         dom.element(p).is_ok_and(|pe| pe.is_html() && &*pe.name.local == "fieldset")
@@ -9882,7 +10141,7 @@ impl Layout {
                 });
                 if !atomic {
                     if let Some(declared) = declared.clone() {
-                        return declared;
+                        return Cow::Owned(declared);
                     }
                 }
             }
@@ -9902,10 +10161,10 @@ impl Layout {
                         .and_then(|source| source.resolved_style_value(crate::snapshot::render_key(el), name))
                         .filter(|value| value.ends_with("px"))
                     {
-                        return used;
+                        return Cow::Owned(used);
                     }
                 }
-                return px;
+                return Cow::Owned(px);
             }
             // pyro: a box a multi-column container shows in columns has the size of its one box in
             // the strip (a column wide, its whole block size tall), not the union of its fragments
@@ -9919,44 +10178,28 @@ impl Layout {
                     .and_then(|source| source.resolved_style_value(key, name))
                     .filter(|value| value.ends_with("px"))
                 {
-                    return used;
+                    return Cow::Owned(used);
                 }
             }
             // The used size: content box, or border box under `box-sizing: border-box`.
-            let Some(b) = self.layout_box(dom, el) else { return "auto".into() };
-            if !self.style.style_overridden() {
-                use style::values::computed::{Rotate, Scale, Translate};
-                let mut cur = Some(el);
-                let mut has_transform = false;
-                while let Some(node) = cur {
-                    if let Some(s) = self.style.stylo_style(dom, node) {
-                        let box_style = s.get_box();
-                        if !box_style.transform.0.is_empty()
-                            || !matches!(box_style.scale, Scale::None)
-                            || !matches!(box_style.rotate, Rotate::None)
-                            || !matches!(box_style.translate, Translate::None)
-                        {
-                            has_transform = true;
-                            break;
-                        }
-                    }
-                    cur = dom.parent_element(node).ok().flatten();
-                }
-                if has_transform {
-                    if let Some(used) = self.synced_geometry_source(dom)
-                        .and_then(|source| source.resolved_style_value(crate::snapshot::render_key(el), name))
-                        .filter(|value| value.ends_with("px"))
-                    {
-                        return used;
-                    }
+            let Some(b) = self.layout_box(dom, el) else { return Cow::Borrowed("auto") };
+            if !self.style.style_overridden() && has_transform {
+                if let Some(used) = self.synced_geometry_source(dom)
+                    .and_then(|source| source.resolved_style_value(crate::snapshot::render_key(el), name))
+                    .filter(|value| value.ends_with("px"))
+                {
+                    return Cow::Owned(used);
                 }
             }
-            let border_box = self.style.computed_value(dom, el, "box-sizing").as_deref() == Some("border-box");
+            let border_box = match el_style.as_ref() {
+                Some(s) => s.get_position().box_sizing == style::computed_values::box_sizing::T::BorderBox,
+                None => self.style.computed_value(dom, el, "box-sizing").as_deref() == Some("border-box"),
+            };
             let (size, start, end) =
                 if name == "width" { (b.rect.width, LEFT, RIGHT) } else { (b.rect.height, TOP, BOTTOM) };
             let inset =
                 if border_box { 0.0 } else { b.border[start] + b.border[end] + b.padding[start] + b.padding[end] };
-            return format!("{}px", crate::computed::fmt_num((size - inset).max(0.0)));
+            return Cow::Owned(format!("{}px", crate::computed::fmt_num((size - inset).max(0.0))));
         }
         // pyro: an `auto` or percentage margin of a rendered box resolves to its used value (Blink
         // reports the used margin then; WPT css-flexbox `auto-margins-001`)
@@ -9974,7 +10217,7 @@ impl Layout {
                         })
                         .filter(|used| !used.is_empty())
                     {
-                        return used;
+                        return Cow::Owned(used);
                     }
                 }
                 // An `auto` margin of a position-area / anchor-center box with a valid anchor is 0.
@@ -9983,24 +10226,24 @@ impl Layout {
                         .and_then(|source| source.resolved_style_value(crate::snapshot::render_key(el), name))
                         .filter(|used| used == "0px");
                     if let Some(zero) = zero {
-                        return zero;
+                        return Cow::Owned(zero);
                     }
                 }
                 if let Some(q) = self.box_quads(dom, el) {
-                    return format!("{}px", crate::computed::fmt_num(q.margin[side]));
+                    return Cow::Owned(format!("{}px", crate::computed::fmt_num(q.margin[side])));
                 }
             }
         }
         if let Some(v) = declared.as_deref().and_then(|v| self.resolved_value(dom, el, name, v, zoom.unwrap_or(1.0))) {
-            return v;
+            return Cow::Owned(v);
         }
         if let Some(v) = declared {
-            return v;
+            return Cow::Owned(v);
         }
         if let Some(v) = self.style.inline_style_value(dom, el, name) {
-            return v;
+            return Cow::Owned(v);
         }
-        default_property_value(dom, el, name).to_owned()
+        Cow::Borrowed(default_property_value(dom, el, name))
     }
 }
 

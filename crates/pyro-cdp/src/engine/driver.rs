@@ -760,6 +760,8 @@ enum Step {
         all: bool,
         /// `aria` in AI mode: frame seqs by frame id (`QueryParams`).
         ai: Option<Box<std::collections::HashMap<String, u32>>>,
+        /// `aria` in agent mode: direct `agent-browser` snapshot formatting.
+        agent: Option<Box<super::aria_snapshot::AgentSnapshotOptions>>,
     },
     /// Renders the page (or an area, or an element) and compares it with a
     /// baseline image (`screenshot.rs`).
@@ -868,9 +870,28 @@ impl Step {
     }
 }
 
+/// A step result or `Pyro.run` reply serialized directly without intermediate
+/// `serde_json::Value` tree construction when the engine already produced JSON text.
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+enum StepJson {
+    Value(Value),
+    Raw(Box<serde_json::value::RawValue>),
+    Reply(Box<RunReply>),
+}
+
+#[derive(Clone, Serialize)]
+struct RunReply {
+    results: Vec<StepJson>,
+    reads: std::collections::BTreeMap<String, StepJson>,
+    requests: Vec<Value>,
+    ms: f64,
+}
+
 /// One try of a step.
 enum Attempt {
     Done(Value),
+    DoneRaw(Box<serde_json::value::RawValue>),
     /// Not yet: the reason is reported if the deadline passes.
     Retry(String),
     /// A focus handler replaced or redirected the target; reacquire after an event-loop turn.
@@ -1061,7 +1082,7 @@ impl RunAttemptSpan<'_> {
         self.trace.attempt_ms.set(self.trace.attempt_ms.get() + ms);
         if self.number <= TRACE_ATTEMPT_LIMIT {
             let outcome = match attempt {
-                Some(Attempt::Done(_)) => "done",
+                Some(Attempt::Done(_) | Attempt::DoneRaw(_)) => "done",
                 Some(Attempt::Retry(_)) => "retry",
                 Some(Attempt::RetrySoon(_)) => "retrySoon",
                 Some(Attempt::Continue(_)) => "continue",
@@ -1082,10 +1103,10 @@ struct Job {
     session: String,
     page: PageKey,
     pid: PageId,
-    steps: Vec<(Step, Duration)>,
+    steps: Vec<(Rc<Step>, Duration)>,
     index: usize,
-    results: Vec<Value>,
-    reads: serde_json::Map<String, Value>,
+    results: Vec<StepJson>,
+    reads: std::collections::BTreeMap<String, StepJson>,
     /// `Pyro.act` / `Pyro.expect`: reply with the step's own result.
     single: bool,
     started: Instant,
@@ -1209,7 +1230,7 @@ impl Job {
         if trace.active.take() == Some(self.index) {
             self.trace_post_eval_turn_finish(event);
             if trace.attempts_started.get() > 0 {
-                let stage = if matches!(step, Step::Request(_)) { "request_attempt" } else { "check_attempt" };
+                let stage = if matches!(step.as_ref(), Step::Request(_)) { "request_attempt" } else { "check_attempt" };
                 let mut record = self.trace_stage_context().expect("trace present").record(stage, "summary");
                 record["startedAttempts"] = json!(trace.attempts_started.get());
                 record["completedAttempts"] = json!(trace.attempts_completed.get());
@@ -1229,16 +1250,16 @@ impl Job {
         }
     }
 
-    fn reply(mut self, requests: Vec<Value>) -> Value {
+    fn reply(mut self, requests: Vec<Value>) -> StepJson {
         if self.single {
-            return self.results.pop().unwrap_or_else(|| json!({}));
+            return self.results.pop().unwrap_or_else(|| StepJson::Value(json!({})));
         }
-        json!({
-            "results": self.results,
-            "reads": self.reads,
-            "requests": requests,
-            "ms": self.started.elapsed().as_secs_f64() * 1e3,
-        })
+        StepJson::Reply(Box::new(RunReply {
+            results: self.results,
+            reads: self.reads,
+            requests,
+            ms: self.started.elapsed().as_secs_f64() * 1e3,
+        }))
     }
 
     fn fail(&self, error: CdpError) -> CdpError {
@@ -1289,7 +1310,7 @@ enum Phase {
 
 /// Where a promise an `eval` step returned lands once it settles: its JSON
 /// value, or the rejection's message.
-type Settlement = Rc<RefCell<Option<Result<Value, String>>>>;
+type Settlement = Rc<RefCell<Option<Result<StepJson, String>>>>;
 
 /// Where a `matchScreenshot` step's outcome lands: its result, or the
 /// failure (a mismatch carries the images in `data`).
@@ -1297,7 +1318,7 @@ pub(super) type RenderSettlement = Rc<RefCell<Option<Result<Value, CdpError>>>>;
 
 /// What evaluating an `eval` step produced.
 enum Evaluated {
-    Value(Value),
+    Value(StepJson),
     /// A thenable: its settlement arrives later.
     Pending(Settlement),
 }
@@ -1753,7 +1774,7 @@ const ACT_POLL: Duration = Duration::from_millis(100);
 
 /// A parked run's deadline published to [`RunningCommand`] for the watchdog.
 struct PublishedDeadline {
-    session: String,
+    session: Rc<str>,
     id: u64,
     at: Instant,
     message: String,
@@ -1771,17 +1792,17 @@ struct PublishedDeadline {
 #[derive(Default)]
 pub(crate) struct RunningCommand {
     /// Session and command id running now; `None` between commands.
-    now: RefCell<Option<(String, u64)>>,
+    now: RefCell<Option<(Rc<str>, u64)>>,
     /// The command whose script a `Pyro.cancelRun` stopped, until that
     /// cancel is handled.
-    stopped: RefCell<Option<(String, u64)>>,
+    stopped: RefCell<Option<(Rc<str>, u64)>>,
     /// Parked runs: session, command id, when the current step times out,
     /// and the error it then fails with ([`EngineHost::publish_deadlines`]).
     deadlines: RefCell<Vec<PublishedDeadline>>,
     /// Runs answered with their step's timeout while page JavaScript held
     /// the thread ([`RunningCommand::expired`]): dropped, unanswered again,
     /// once the engine gets to them.
-    answered: RefCell<Vec<(String, u64)>>,
+    answered: RefCell<Vec<(Rc<str>, u64)>>,
 }
 
 /// How long past a step's deadline page JavaScript may hold the thread
@@ -1791,7 +1812,7 @@ const BUSY_DEADLINE_GRACE: Duration = Duration::from_millis(100);
 /// Restores the command that was running before ([`RunningCommand::enter`]).
 pub(super) struct RunningGuard {
     running: Rc<RunningCommand>,
-    previous: Option<(String, u64)>,
+    previous: Option<(Rc<str>, u64)>,
 }
 
 impl Drop for RunningGuard {
@@ -1803,8 +1824,8 @@ impl Drop for RunningGuard {
 impl RunningCommand {
     /// `session`'s command `id` runs until the guard drops. Nests: a run
     /// driven while a command flushes puts the command back when it is done.
-    pub(super) fn enter(self: &Rc<Self>, session: &str, id: u64) -> RunningGuard {
-        let previous = self.now.replace(Some((session.to_owned(), id)));
+    pub(super) fn enter(self: &Rc<Self>, session: Rc<str>, id: u64) -> RunningGuard {
+        let previous = self.now.replace(Some((session, id)));
         RunningGuard { running: self.clone(), previous }
     }
 
@@ -1824,7 +1845,7 @@ impl RunningCommand {
             session_id: Option<String>,
         }
         let Ok(m) = serde_json::from_str::<Message>(text) else { return false };
-        if m.method != "Pyro.cancelRun" || m.session_id.as_deref() != Some(now.0.as_str()) {
+        if m.method != "Pyro.cancelRun" || m.session_id.as_deref() != Some(&*now.0) {
             return false;
         }
         *self.stopped.borrow_mut() = Some(now);
@@ -1836,7 +1857,7 @@ impl RunningCommand {
     /// which sends these errors at once, as Playwright's client-side
     /// timeout does while the page is busy. The engine drops the runs when
     /// it next serves its waiters.
-    pub(crate) fn expired(&self, now: Instant) -> Vec<(String, u64, String)> {
+    pub(crate) fn expired(&self, now: Instant) -> Vec<(Rc<str>, u64, String)> {
         let mut deadlines = self.deadlines.borrow_mut();
         let should_expire = |d: &PublishedDeadline| {
             now >= d.at + BUSY_DEADLINE_GRACE && !d.settled.as_ref().is_some_and(|s| s.borrow().is_some())
@@ -1858,11 +1879,11 @@ impl RunningCommand {
 
     /// Whether the watchdog answered `session`'s run `id` already.
     fn was_answered(&self, session: &str, id: u64) -> bool {
-        self.answered.borrow().iter().any(|(s, i)| s == session && *i == id)
+        self.answered.borrow().iter().any(|(s, i)| &**s == session && *i == id)
     }
 
     fn forget_answered(&self, session: &str, id: u64) {
-        self.answered.borrow_mut().retain(|(s, i)| !(s == session && *i == id));
+        self.answered.borrow_mut().retain(|(s, i)| !(&**s == session && *i == id));
     }
 
     /// Whether a cancel stopped the script of the command running now.
@@ -1875,7 +1896,7 @@ impl RunningCommand {
     fn take_stopped(&self, session: &str) -> Option<u64> {
         let mut stopped = self.stopped.borrow_mut();
         match stopped.as_ref() {
-            Some((s, _)) if s == session => stopped.take().map(|(_, id)| id),
+            Some((s, _)) if &**s == session => stopped.take().map(|(_, id)| id),
             _ => None,
         }
     }
@@ -1928,10 +1949,9 @@ impl Waiter {
     /// it waits on grows.
     fn waits_on_log(&self) -> bool {
         matches!(self.phase, Phase::Try)
-            && matches!(
-                self.job.steps.get(self.job.index),
-                Some((Step::Request(_) | Step::Download { .. } | Step::Popup { .. }, _))
-            )
+            && self.job.steps.get(self.job.index).is_some_and(|(s, _)| {
+                matches!(s.as_ref(), Step::Request(_) | Step::Download { .. } | Step::Popup { .. })
+            })
     }
 
     /// `PYRO_RUN_STEP_TRACE`: the run is parked from `now` on (or still is,
@@ -1963,7 +1983,11 @@ impl Waiter {
             // An action step also goes again as soon as the DOM changes.
             Phase::Try
                 if self.poll_at.is_some()
-                    && !matches!(self.job.steps.get(self.job.index), Some((Step::Act { .. }, _))) =>
+                    && !self
+                        .job
+                        .steps
+                        .get(self.job.index)
+                        .is_some_and(|(s, _)| matches!(s.as_ref(), Step::Act { .. })) =>
             {
                 false
             }
@@ -2617,6 +2641,7 @@ impl RegexPrefilter {
 
 #[derive(Debug)]
 struct CompiledRegex {
+    flags: String,
     regex: regress::Regex,
     prefilter: Option<RegexPrefilter>,
 }
@@ -2644,7 +2669,7 @@ fn compile_regex_cached(pattern: &str, flags: &str) -> Result<std::sync::Arc<Com
         let re = regress::Regex::with_flags(pattern, flags)
             .map_err(|e| format!("invalid regex {pattern:?}: {e}"))?;
         let prefilter = extract_regex_literals(pattern, flags);
-        let compiled = std::sync::Arc::new(CompiledRegex { regex: re, prefilter });
+        let compiled = std::sync::Arc::new(CompiledRegex { flags: flags.to_owned(), regex: re, prefilter });
         if c.len() >= MAX_CACHED_REGEX {
             c.remove(0);
         }
@@ -2661,6 +2686,32 @@ pub(super) struct Pattern {
     /// ECMAScript semantics (look-around, backreferences), like a JS `RegExp`,
     /// paired with extracted required ASCII literals for O(N) pre-filtering.
     compiled: Option<std::sync::Arc<CompiledRegex>>,
+}
+
+impl PartialEq for Pattern {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+            && match (&self.compiled, &other.compiled) {
+                (None, None) => true,
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b) || a.flags == b.flags,
+                _ => false,
+            }
+    }
+}
+
+impl Eq for Pattern {}
+
+impl std::hash::Hash for Pattern {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.text.hash(state);
+        match &self.compiled {
+            None => 0u8.hash(state),
+            Some(c) => {
+                1u8.hash(state);
+                c.flags.hash(state);
+            }
+        }
+    }
 }
 
 /// Extracts guaranteed-present ASCII literal substrings of length >= 2 from an
@@ -2953,9 +3004,13 @@ pub(super) fn aria_attr<'d>(dom: &'d Dom, id: NodeId, name: &str) -> Option<&'d 
     attr(dom, id, name).or_else(|| dom.default_aria(id, name))
 }
 
-/// A JavaScript value as JSON (`null` when it has no JSON form).
-fn json_of(v: pyro_js::Value<'_>) -> Value {
-    v.to_json(0).ok().flatten().and_then(|j| serde_json::from_str(&j).ok()).unwrap_or(Value::Null)
+/// A JavaScript value as raw JSON (`null` when it has no JSON form).
+fn raw_json_of(v: pyro_js::Value<'_>) -> Box<serde_json::value::RawValue> {
+    v.to_json(0)
+        .ok()
+        .flatten()
+        .and_then(|j| serde_json::value::RawValue::from_string(j).ok())
+        .unwrap_or_else(|| serde_json::value::RawValue::from_string("null".to_owned()).unwrap())
 }
 
 pub(super) fn text_of(dom: &Dom, id: NodeId) -> String {
@@ -3750,7 +3805,7 @@ impl NameOpts {
 
 /// Fast non-cryptographic hasher for NodeId sets during locator queries.
 #[derive(Default)]
-pub(super) struct FxHasher(u64);
+pub(crate) struct FxHasher(u64);
 
 impl std::hash::Hasher for FxHasher {
     #[inline]
@@ -4293,25 +4348,46 @@ impl Names<'_> {
             out.push_str(&self.pseudo_content(id, &pyro_dom::stylo::PseudoElement::After));
             return out;
         }
-        let transform = if self.chrome { self.layout.computed_style_value(dom, id, "text-transform") } else { String::new() };
-        let kids: Vec<NodeId> = if self.chrome { self.flat_children(id) } else { dom.children(id).into_iter().flatten().collect() };
-        for c in kids {
-            match dom.node(c).map(|n| &n.kind) {
-                Ok(NodeKind::Text(t)) => out.push_str(&apply_text_transform(t, &transform)),
-                Ok(NodeKind::Element(_)) => {
-                    if !opts.allow_hidden && aria_true(dom, c, "aria-hidden") {
-                        continue;
-                    }
-                    let token = self.alternative(c, opts);
-                    if !self.layout.style().is_inline_display(dom, c) || local(dom, c) == Some("br") {
-                        out.push(' ');
-                        out.push_str(&token);
-                        out.push(' ');
-                    } else {
-                        out.push_str(&token);
-                    }
+        let style = self.layout.style();
+        let transform = if self.chrome {
+            style.text_transform(dom, id)
+        } else {
+            pyro_dom::style::TextTransform::None
+        };
+        let mut visit_child = |c: NodeId| match dom.node(c).map(|n| &n.kind) {
+            Ok(NodeKind::Text(t)) => {
+                if transform == pyro_dom::style::TextTransform::None {
+                    out.push_str(t);
+                } else {
+                    out.push_str(&apply_text_transform_enum(t, transform));
                 }
-                _ => {}
+            }
+            Ok(NodeKind::Element(_)) => {
+                if !opts.allow_hidden && aria_true(dom, c, "aria-hidden") {
+                    return;
+                }
+                let token = self.alternative(c, opts);
+                if !style.is_inline_display(dom, c) || local(dom, c) == Some("br") {
+                    out.push(' ');
+                    out.push_str(&token);
+                    out.push(' ');
+                } else {
+                    out.push_str(&token);
+                }
+            }
+            _ => {}
+        };
+        let simple_children = !self.chrome || {
+            let (owns, relocated) = self.aria_owns_map();
+            dom.shadow_root_count() == 0 && owns.is_empty() && relocated.is_empty()
+        };
+        if simple_children {
+            for c in dom.children(id).into_iter().flatten() {
+                visit_child(c);
+            }
+        } else {
+            for c in self.flat_children(id) {
+                visit_child(c);
             }
         }
         out.push_str(&self.pseudo_content(id, &pyro_dom::stylo::PseudoElement::After));
@@ -4344,11 +4420,11 @@ impl Names<'_> {
 
 /// CSS `text-transform` of the computed value `transform` applied to rendered text (Chromium names an element
 /// from the text as displayed): `uppercase`, `lowercase` or `capitalize` (the first letter of each word).
-fn apply_text_transform(text: &str, transform: &str) -> String {
+fn apply_text_transform_enum(text: &str, transform: pyro_dom::style::TextTransform) -> String {
     match transform {
-        "uppercase" => text.to_uppercase(),
-        "lowercase" => text.to_lowercase(),
-        "capitalize" => {
+        pyro_dom::style::TextTransform::Uppercase => text.to_uppercase(),
+        pyro_dom::style::TextTransform::Lowercase => text.to_lowercase(),
+        pyro_dom::style::TextTransform::Capitalize => {
             let mut out = String::with_capacity(text.len());
             let mut word_start = true;
             for ch in text.chars() {
@@ -4380,6 +4456,24 @@ pub(super) fn accessible_name(dom: &Dom, layout: &Layout, doc: NodeId, id: NodeI
     accessible_name_in(dom, layout, doc, id, &PseudoContent::new())
 }
 
+/// Reusable visited-node set for accessible name computation across a tree walk.
+pub(super) type NameVisited = RefCell<FxHashSet<NodeId>>;
+
+/// Collapses runs of ASCII whitespace into single spaces and trims edges, without
+/// allocating an intermediate `Vec`.
+fn normalize_ascii(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut first = true;
+    for word in s.split_ascii_whitespace() {
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        out.push_str(word);
+    }
+    out
+}
+
 /// [`accessible_name`] for one of many elements named in one DOM state,
 /// sharing `pseudo_content`.
 pub(super) fn accessible_name_in(
@@ -4389,10 +4483,12 @@ pub(super) fn accessible_name_in(
     id: NodeId,
     pseudo_content: &PseudoContent,
 ) -> String {
-    name_in(dom, layout, doc, id, pseudo_content, &AriaOwnsCache::new(), false)
+    let visited = RefCell::new(FxHashSet::default());
+    name_in_with(dom, layout, doc, id, pseudo_content, &AriaOwnsCache::new(), &visited, false, false)
 }
 
-/// [`accessible_name_in`] sharing a prebuilt/lazy document `AriaOwnsCache` across an ARIA tree walk.
+/// [`accessible_name_in`] sharing a prebuilt/lazy document `AriaOwnsCache` and
+/// `visited` set across an ARIA tree walk.
 pub(super) fn accessible_name_in_with_owns(
     dom: &Dom,
     layout: &Layout,
@@ -4400,13 +4496,15 @@ pub(super) fn accessible_name_in_with_owns(
     id: NodeId,
     pseudo_content: &PseudoContent,
     aria_owns: &AriaOwnsCache,
+    visited: &NameVisited,
+    known_visible: bool,
 ) -> String {
-    name_in(dom, layout, doc, id, pseudo_content, aria_owns, false)
+    name_in_with(dom, layout, doc, id, pseudo_content, aria_owns, visited, false, known_visible)
 }
 
 /// [`accessible_name_in`] as Chromium's accessibility tree names the element (`Accessibility.getPartialAXTree`,
 /// WebDriver's computed label): the name keeps no-break spaces (only ASCII white space collapses) and the
-/// native sources Chromium has beyond Playwright's apply, sharing `aria_owns` across an entire AX tree build.
+/// native sources Chromium has beyond Playwright's apply, sharing `aria_owns` and `visited` across an entire AX tree build.
 pub(super) fn ax_name_with_owns(
     dom: &Dom,
     layout: &Layout,
@@ -4414,8 +4512,10 @@ pub(super) fn ax_name_with_owns(
     id: NodeId,
     pseudo_content: &PseudoContent,
     aria_owns: &AriaOwnsCache,
+    visited: &NameVisited,
+    known_visible: bool,
 ) -> String {
-    name_in(dom, layout, doc, id, pseudo_content, aria_owns, true)
+    name_in_with(dom, layout, doc, id, pseudo_content, aria_owns, visited, true, known_visible)
 }
 
 fn name_prohibited(role: Option<&str>, chrome: bool) -> bool {
@@ -4426,16 +4526,14 @@ fn name_prohibited(role: Option<&str>, chrome: bool) -> bool {
 }
 
 impl Names<'_> {
-    /// Compute accessible name for `id`, reusing `self.visited` across calls
-    /// and fast-pathing simple leaf text elements without touching `visited`.
-    fn name_for(&self, id: NodeId, role: Option<&str>, known_visible: bool) -> String {
+    fn name_for_with(&self, id: NodeId, role: Option<&str>, known_visible: bool, visited: &NameVisited) -> String {
         if name_prohibited(role, self.chrome) {
             return String::new();
         }
-        // Fast path for simple leaf text elements (e.g. `<button>Submit</button>`,
-        // `<a>Home</a>`, `<td>42</td>`, `<h1>Title</h1>`, `<li>Item</li>`) when
-        // already known visible and no generated `::before`/`::after` exist.
-        if known_visible && !self.chrome {
+        // Fast path for simple leaf text elements (e.g. `<a>Home</a>`, `<td>42</td>`,
+        // `<h1>Title</h1>`, `<li>Item</li>`) when already known visible and no
+        // generated `::before`/`::after` exist.
+        if known_visible {
             let dom = self.dom;
             let role_s = role.unwrap_or("");
             let tag = local(dom, id).unwrap_or("");
@@ -4446,12 +4544,56 @@ impl Names<'_> {
                 && dom.shadow_root(id).ok().flatten().is_none()
                 && aria_attr(dom, id, "aria-owns").is_none()
                 && !*self.pseudo_content.get_or_init(|| self.layout.style().may_have_generated_before_after(dom))
+                && (!self.chrome || self.layout.style().text_transform(dom, id) == pyro_dom::style::TextTransform::None)
             {
                 let mut children = dom.children(id).into_iter().flatten();
                 if let (Some(c), None) = (children.next(), children.next()) {
                     if let Ok(NodeKind::Text(t)) = dom.node(c).map(|n| &n.kind) {
                         if !t.trim().is_empty() {
-                            return normalize(t);
+                            return if self.chrome { normalize_ascii(t) } else { normalize(t) };
+                        }
+                    }
+                }
+            }
+        }
+        visited.borrow_mut().clear();
+        // Temporarily swap the shared visited set into `self.visited` to reuse its capacity.
+        let mut owned = visited.take();
+        owned.clear();
+        self.visited.replace(owned);
+        let name = self.alternative(id, NameOpts { target: Target::Own, ..NameOpts::default() });
+        visited.replace(self.visited.take());
+        if self.chrome {
+            normalize_ascii(&name)
+        } else {
+            normalize(&name)
+        }
+    }
+
+    /// Compute accessible name for `id`, reusing `self.visited` across calls
+    /// and fast-pathing simple leaf text elements without touching `visited`.
+    fn name_for(&self, id: NodeId, role: Option<&str>, known_visible: bool) -> String {
+        if name_prohibited(role, self.chrome) {
+            return String::new();
+        }
+        if known_visible {
+            let dom = self.dom;
+            let role_s = role.unwrap_or("");
+            let tag = local(dom, id).unwrap_or("");
+            if allows_name_from_content(role_s, false)
+                && !matches!(tag, "input" | "textarea" | "select" | "output" | "fieldset" | "table" | "figure" | "img" | "area" | "svg" | "button")
+                && !has_aria_labelledby(dom, id)
+                && aria_attr(dom, id, "aria-label").is_none()
+                && dom.shadow_root(id).ok().flatten().is_none()
+                && aria_attr(dom, id, "aria-owns").is_none()
+                && !*self.pseudo_content.get_or_init(|| self.layout.style().may_have_generated_before_after(dom))
+                && (!self.chrome || self.layout.style().text_transform(dom, id) == pyro_dom::style::TextTransform::None)
+            {
+                let mut children = dom.children(id).into_iter().flatten();
+                if let (Some(c), None) = (children.next(), children.next()) {
+                    if let Ok(NodeKind::Text(t)) = dom.node(c).map(|n| &n.kind) {
+                        if !t.trim().is_empty() {
+                            return if self.chrome { normalize_ascii(t) } else { normalize(t) };
                         }
                     }
                 }
@@ -4460,28 +4602,30 @@ impl Names<'_> {
         self.visited.borrow_mut().clear();
         let name = self.alternative(id, NameOpts { target: Target::Own, ..NameOpts::default() });
         if self.chrome {
-            name.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+            normalize_ascii(&name)
         } else {
             normalize(&name)
         }
     }
 }
 
-fn name_in(
+fn name_in_with(
     dom: &Dom,
     layout: &Layout,
     doc: NodeId,
     id: NodeId,
     pseudo_content: &PseudoContent,
     aria_owns: &AriaOwnsCache,
+    visited: &NameVisited,
     chrome: bool,
+    known_visible: bool,
 ) -> String {
     let role = role_of_str(dom, id);
     if name_prohibited(role, chrome) {
         return String::new();
     }
     let names = Names { dom, layout, doc, visited: RefCell::new(FxHashSet::default()), pseudo_content, chrome, aria_owns };
-    names.name_for(id, role, false)
+    names.name_for_with(id, role, known_visible, visited)
 }
 
 /// Playwright's `shouldSkipForTextMatching`: script, noscript and style
@@ -4503,7 +4647,64 @@ struct ElementText {
     immediate: Vec<String>,
 }
 
-pub(super) type FxHashMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
+pub(crate) type FxHashMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
+
+const LOCATOR_CACHE_CAP: usize = 32;
+
+type LocatorStamp = (u64, (u64, u64, u32, u32), u64);
+
+struct LocatorCacheEntry {
+    hash: u64,
+    base: NodeId,
+    limit: Option<usize>,
+    locator: Locator,
+    result: Vec<NodeId>,
+}
+
+#[derive(Default)]
+struct LocatorResultCache {
+    stamp: LocatorStamp,
+    entries: Vec<LocatorCacheEntry>,
+}
+
+thread_local! {
+    static LOCATOR_RESULT_CACHE: RefCell<LocatorResultCache> = RefCell::new(LocatorResultCache::default());
+}
+
+pub(crate) fn forget_locator_cache() {
+    LOCATOR_RESULT_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        cache.stamp = (0, (0, 0, 0, 0), 0);
+        cache.entries.clear();
+    });
+}
+
+#[inline]
+fn locator_cache_stamp(page: &PageDom) -> LocatorStamp {
+    let dom = page.dom.borrow();
+    let (obs, scroll) = page.layout().observation_stamp(&dom);
+    (page.id(), obs, scroll)
+}
+
+fn hash_opt_value<H: std::hash::Hasher>(val: &Option<Value>, state: &mut H) {
+    use std::hash::Hash;
+    match val {
+        None => 0u8.hash(state),
+        Some(Value::Null) => 1u8.hash(state),
+        Some(Value::Bool(b)) => {
+            2u8.hash(state);
+            b.hash(state);
+        }
+        Some(Value::String(s)) => {
+            3u8.hash(state);
+            s.hash(state);
+        }
+        Some(other) => {
+            4u8.hash(state);
+            other.to_string().hash(state);
+        }
+    }
+}
 
 #[derive(Default)]
 struct TextCache {
@@ -5654,19 +5855,210 @@ impl Locator {
     }
 
     fn resolve(&self, page: &PageDom, selectors: &RefCell<SelectorCache>) -> CdpResult<Vec<NodeId>> {
-        self.resolve_at_limited(page, selectors, page.document(), None)
+        self.resolve_cached(page, selectors, page.document(), None)
     }
 
     /// Strict-mode resolution with `limit = Some(2)` pushdown: short-circuits
     /// once 2 matches are seen, and only re-resolves without limit on the rare
     /// strict-mode violation error path to preserve exact match counts.
     fn resolve_single(&self, page: &PageDom, selectors: &RefCell<SelectorCache>) -> CdpResult<Option<NodeId>> {
-        let found = self.resolve_at_limited(page, selectors, page.document(), Some(2))?;
+        let found = self.resolve_cached(page, selectors, page.document(), Some(2))?;
         if found.len() <= 1 {
             return Ok(found.into_iter().next());
         }
-        let all = self.resolve_at_limited(page, selectors, page.document(), None)?;
+        let all = self.resolve_cached(page, selectors, page.document(), None)?;
         single(&all, &page.dom.borrow(), self)
+    }
+
+    fn is_cacheable(&self) -> bool {
+        if self.aria_ref.is_some()
+            || self.object_id.is_some()
+            || self.backend_node_id.is_some()
+            || self.resolved_node.is_some()
+        {
+            return false;
+        }
+        if let Some(of) = &self.of {
+            if !of.is_cacheable() {
+                return false;
+            }
+        }
+        if let Some(w) = &self.within {
+            if !w.is_cacheable() {
+                return false;
+            }
+        }
+        if let Some(f) = &self.filter {
+            if f.has.as_deref().is_some_and(|h| !h.is_cacheable())
+                || f.has_not.as_deref().is_some_and(|h| !h.is_cacheable())
+            {
+                return false;
+            }
+        }
+        self.or.iter().all(Locator::is_cacheable) && self.and.iter().all(Locator::is_cacheable)
+    }
+
+    fn hash_key<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash;
+        self.css.hash(state);
+        self.xpath.hash(state);
+        self.of.as_deref().is_some().hash(state);
+        if let Some(of) = &self.of {
+            of.hash_key(state);
+        }
+        self.test_id.hash(state);
+        self.test_id_attribute.hash(state);
+        self.text.hash(state);
+        self.role.hash(state);
+        self.name.hash(state);
+        hash_opt_value(&self.checked, state);
+        hash_opt_value(&self.pressed, state);
+        self.disabled.hash(state);
+        self.expanded.hash(state);
+        self.selected.hash(state);
+        self.level.hash(state);
+        self.include_hidden.hash(state);
+        self.label.hash(state);
+        self.placeholder.hash(state);
+        self.exact.hash(state);
+        self.legacy_text.hash(state);
+        self.within.as_deref().is_some().hash(state);
+        if let Some(w) = &self.within {
+            w.hash_key(state);
+        }
+        self.filter.is_some().hash(state);
+        if let Some(f) = &self.filter {
+            f.visible.hash(state);
+            f.has_text.hash(state);
+            f.has_not_text.hash(state);
+            f.has.as_deref().is_some().hash(state);
+            if let Some(h) = &f.has {
+                h.hash_key(state);
+            }
+            f.has_not.as_deref().is_some().hash(state);
+            if let Some(h) = &f.has_not {
+                h.hash_key(state);
+            }
+        }
+        self.nth.hash(state);
+        self.or.len().hash(state);
+        for o in &self.or {
+            o.hash_key(state);
+        }
+        self.and.len().hash(state);
+        for a in &self.and {
+            a.hash_key(state);
+        }
+    }
+
+    fn eq_key(&self, other: &Self) -> bool {
+        self.css == other.css
+            && self.xpath == other.xpath
+            && self.test_id == other.test_id
+            && self.test_id_attribute == other.test_id_attribute
+            && self.text == other.text
+            && self.role == other.role
+            && self.name == other.name
+            && self.checked == other.checked
+            && self.pressed == other.pressed
+            && self.disabled == other.disabled
+            && self.expanded == other.expanded
+            && self.selected == other.selected
+            && self.level == other.level
+            && self.include_hidden == other.include_hidden
+            && self.label == other.label
+            && self.placeholder == other.placeholder
+            && self.exact == other.exact
+            && self.legacy_text == other.legacy_text
+            && self.nth == other.nth
+            && match (&self.of, &other.of) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.eq_key(b),
+                _ => false,
+            }
+            && match (&self.within, &other.within) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.eq_key(b),
+                _ => false,
+            }
+            && match (&self.filter, &other.filter) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    a.visible == b.visible
+                        && a.has_text == b.has_text
+                        && a.has_not_text == b.has_not_text
+                        && match (&a.has, &b.has) {
+                            (None, None) => true,
+                            (Some(x), Some(y)) => x.eq_key(y),
+                            _ => false,
+                        }
+                        && match (&a.has_not, &b.has_not) {
+                            (None, None) => true,
+                            (Some(x), Some(y)) => x.eq_key(y),
+                            _ => false,
+                        }
+                }
+                _ => false,
+            }
+            && self.or.len() == other.or.len()
+            && self.or.iter().zip(&other.or).all(|(a, b)| a.eq_key(b))
+            && self.and.len() == other.and.len()
+            && self.and.iter().zip(&other.and).all(|(a, b)| a.eq_key(b))
+    }
+
+    fn resolve_cached(
+        &self,
+        page: &PageDom,
+        selectors: &RefCell<SelectorCache>,
+        base: NodeId,
+        limit: Option<usize>,
+    ) -> CdpResult<Vec<NodeId>> {
+        if !self.is_cacheable() {
+            return self.resolve_at_limited(page, selectors, base, limit);
+        }
+        let stamp = locator_cache_stamp(page);
+        let key_hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = FxHasher::default();
+            base.hash(&mut h);
+            limit.hash(&mut h);
+            self.hash_key(&mut h);
+            h.finish()
+        };
+        if let Some(hit) = LOCATOR_RESULT_CACHE.with(|c| {
+            let cache = c.borrow();
+            if cache.stamp != stamp {
+                return None;
+            }
+            cache
+                .entries
+                .iter()
+                .find(|e| e.hash == key_hash && e.base == base && e.limit == limit && e.locator.eq_key(self))
+                .map(|e| e.result.clone())
+        }) {
+            return Ok(hit);
+        }
+        let result = self.resolve_at_limited(page, selectors, base, limit)?;
+        // Re-check stamp after resolution in case layout/style flushed and bumped generation.
+        let post_stamp = locator_cache_stamp(page);
+        LOCATOR_RESULT_CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            if cache.stamp != post_stamp {
+                cache.stamp = post_stamp;
+                cache.entries.clear();
+            }
+            if cache.entries.len() >= LOCATOR_CACHE_CAP {
+                cache.entries.remove(0);
+            }
+            cache.entries.push(LocatorCacheEntry {
+                hash: key_hash,
+                base,
+                limit,
+                locator: self.clone(),
+                result: result.clone(),
+            });
+        });
+        Ok(result)
     }
 
     /// Matches inside `base` (the document, or the element a `has` filter tests),
@@ -7553,11 +7945,15 @@ struct QueryParams {
     /// Read from every matching element into an array (no waiting).
     #[serde(default)]
     all: bool,
-    /// `aria`: `"ai"` for Playwright's AI snapshot (`"default"` otherwise).
+    /// `aria`: `"ai"` for Playwright's AI snapshot, `"agent"` for direct
+    /// `agent-browser` snapshot formatting (`"default"` otherwise).
     mode: Option<String>,
     /// `aria` in AI mode: each frame's Playwright `seq` by frame id; refs
     /// in a frame with seq `n > 0` are named `f{n}e…`.
     frame_seqs: Option<std::collections::HashMap<String, u32>>,
+    /// `aria` in agent mode: formatting options.
+    #[serde(default)]
+    agent: Option<super::aria_snapshot::AgentSnapshotOptions>,
     timeout: Option<u64>,
 }
 
@@ -7913,7 +8309,7 @@ struct RouteParams {
 struct EvalCall {
     locator: Option<Locator>,
     all: bool,
-    arg: Option<Value>,
+    arg: Option<Box<serde_json::value::RawValue>>,
 }
 
 #[derive(Deserialize)]
@@ -7931,7 +8327,7 @@ struct EvalParams {
     #[serde(default)]
     all: bool,
     /// Its last argument, as JSON.
-    arg: Option<Value>,
+    arg: Option<Box<serde_json::value::RawValue>>,
     /// How long to wait for a returned promise.
     timeout: Option<u64>,
 }
@@ -8169,13 +8565,20 @@ impl StepParams {
             StepParams::Check(p) => p.step(),
             StepParams::Read(p) => {
                 let read = p.read()?;
-                let ai = match p.mode.as_deref() {
-                    None | Some("default") => None,
-                    Some("ai") if read == Read::Aria => Some(Box::new(p.frame_seqs.unwrap_or_default())),
-                    Some(_) => return Err(CdpError::invalid_params("mode must be default, or ai for an aria read")),
+                let (ai, agent) = match p.mode.as_deref() {
+                    None | Some("default") => (None, None),
+                    Some("ai") if read == Read::Aria => (Some(Box::new(p.frame_seqs.unwrap_or_default())), None),
+                    Some("agent") if read == Read::Aria => {
+                        (None, Some(Box::new(p.agent.unwrap_or_default())))
+                    }
+                    Some(_) => {
+                        return Err(CdpError::invalid_params(
+                            "mode must be default, ai, or agent for an aria read",
+                        ))
+                    }
                 };
                 Ok((
-                    Step::Read { locator: p.locator, read, key: p.key, property: p.property, all: p.all, ai },
+                    Step::Read { locator: p.locator, read, key: p.key, property: p.property, all: p.all, ai, agent },
                     p.timeout,
                 ))
             }
@@ -8244,7 +8647,7 @@ fn read_value(page: &PageDom, el: NodeId, read: Read, property: Option<&str>) ->
 
 /// How driving a run ended for now.
 enum Drive {
-    Done(Value),
+    Done(StepJson),
     Park(Box<Waiter>),
 }
 
@@ -8315,6 +8718,10 @@ impl EngineHost {
             let attempt = self.read_aria_ai(pid, &page, locator, seqs)?;
             return Ok((attempt, page));
         }
+        if let Step::Read { read: Read::Aria, agent: Some(opts), .. } = step {
+            let attempt = self.read_aria_agent(&page, locator, opts)?;
+            return Ok((attempt, page));
+        }
         let attempt = self.attempt_in(pid, &page, step)?;
         Ok((attempt, page))
     }
@@ -8343,25 +8750,39 @@ impl EngineHost {
         let Some(el) = locator.resolve_single(page, &self.waiters.selectors)? else {
             return Ok(Attempt::Retry(format!("{} matched no element", locator.describe())));
         };
-        let docs = self.page_documents(pid);
-        let seq = docs.iter().find(|(_, d)| Rc::ptr_eq(d, page)).and_then(|(id, _)| seqs.get(id)).copied();
-        let prefix = match seq {
-            Some(n) if n > 0 => format!("f{n}"),
-            _ => String::new(),
+        let prefix = if seqs.is_empty() {
+            String::new()
+        } else {
+            let docs = self.page_documents(pid);
+            let seq = docs.iter().find(|(_, d)| Rc::ptr_eq(d, page)).and_then(|(id, _)| seqs.get(id)).copied();
+            match seq {
+                Some(n) if n > 0 => format!("f{n}"),
+                _ => String::new(),
+            }
         };
-        let (mut tree, iframes) = match super::aria_snapshot::aria_tree_ai(page, el, &prefix) {
-            Ok(t) => t,
+        let browser = &self.thread.browser;
+        let raw = match super::aria_snapshot::aria_tree_ai_raw(page, el, &prefix, |owner| {
+            browser.frame_of_owner(pid, owner).map(|id| id.0)
+        }) {
+            Ok(r) => r,
             Err(e) => return Ok(Attempt::Done(json!({ "error": e }))),
         };
-        let frames: Vec<Value> = iframes
-            .into_iter()
-            .filter_map(|(r, owner)| {
-                let id = self.thread.browser.frame_of_owner(pid, owner)?;
-                Some(json!({ "ref": r, "frameId": id.0 }))
-            })
-            .collect();
-        tree["iframes"] = Value::Array(frames);
-        Ok(Attempt::Done(tree))
+        Ok(Attempt::DoneRaw(raw))
+    }
+
+    fn read_aria_agent(
+        &mut self,
+        page: &Rc<PageDom>,
+        locator: &Locator,
+        opts: &super::aria_snapshot::AgentSnapshotOptions,
+    ) -> CdpResult<Attempt> {
+        let Some(el) = locator.resolve_single(page, &self.waiters.selectors)? else {
+            return Ok(Attempt::Retry(format!("{} matched no element", locator.describe())));
+        };
+        match super::aria_snapshot::aria_tree_agent_raw(page, el, "", opts) {
+            Ok(raw) => Ok(Attempt::DoneRaw(raw)),
+            Err(e) => Ok(Attempt::Done(json!({ "error": e }))),
+        }
     }
 
     fn attempt_in(&mut self, pid: PageId, page: &Rc<PageDom>, step: &Step) -> CdpResult<Attempt> {
@@ -8646,7 +9067,7 @@ impl EngineHost {
             session: cmd.session_id.to_owned(),
             page: cmd.page,
             pid,
-            steps,
+            steps: steps.into_iter().map(|(s, t)| (Rc::new(s), t)).collect(),
             index: 0,
             results: Vec::new(),
             reads: Default::default(),
@@ -8680,7 +9101,14 @@ impl EngineHost {
             poll_at: None,
         };
         match self.drive(waiter)? {
-            Drive::Done(value) => Ok(Some(value)),
+            Drive::Done(value) => {
+                self.collector.push(Queued::Frame(msg::result_frame(
+                    cmd.command.id,
+                    &value,
+                    Some(cmd.session_id),
+                )));
+                Ok(None)
+            }
             Drive::Park(w) => {
                 if self.waiters.list.len() >= MAX_WAITERS {
                     return Err(CdpError::server("too many waiting Pyro commands"));
@@ -8725,7 +9153,7 @@ impl EngineHost {
                         return Ok(Drive::Park(Box::new(w)));
                     }
                     w.job.trace_settle(since.elapsed().as_secs_f64() * 1e3, work.as_ref().filter(|_| !quiet));
-                    if let Some(Value::Object(r)) = w.job.results.last_mut() {
+                    if let Some(StepJson::Value(Value::Object(r))) = w.job.results.last_mut() {
                         r.insert("settleMs".into(), json!(since.elapsed().as_secs_f64() * 1e3));
                         if let (false, Some(work)) = (quiet, work) {
                             r.insert("settled".into(), json!(false));
@@ -8784,7 +9212,7 @@ impl EngineHost {
                     match outcome {
                         Some(Ok(value)) => {
                             let step = w.job.steps[w.job.index].0.clone();
-                            self.finish_step(&mut w, &step, value, None, true);
+                            self.finish_step(&mut w, &step, StepJson::Value(value), None, true);
                         }
                         Some(Err(error)) => return Err(w.job.fail(error)),
                         None => {
@@ -8862,7 +9290,7 @@ impl EngineHost {
                         }
                         Ok(Some(value)) => {
                             let step = w.job.steps[w.job.index].0.clone();
-                            self.finish_step(&mut w, &step, value, before, true);
+                            self.finish_step(&mut w, &step, StepJson::Value(value), before, true);
                         }
                         Err(reason) => {
                             let (step, timeout) = w.job.steps[w.job.index].clone();
@@ -8897,7 +9325,7 @@ impl EngineHost {
                     if self.thread.browser.page(pid).is_none() {
                         return Err(w.job.fail(CdpError::server("page is gone")));
                     }
-                    w.job.results.push(json!({}));
+                    w.job.results.push(StepJson::Value(json!({})));
                     self.next_step(&mut w);
                 }
                 Phase::Try => {
@@ -8915,8 +9343,9 @@ impl EngineHost {
                         let requests = self.logged_requests(&w.job);
                         return Ok(Drive::Done(w.job.reply(requests)));
                     };
-                    let (step, timeout) = (step.clone(), *timeout);
-                    if let Step::Goto { url, dom_ready } = &step {
+                    let (step_rc, timeout) = (Rc::clone(step), *timeout);
+                    let step: &Step = &step_rc;
+                    if let Step::Goto { url, dom_ready } = step {
                         let loader = self
                             .thread
                             .browser
@@ -8932,7 +9361,7 @@ impl EngineHost {
                         continue;
                     }
                     if let Step::Idle = step {
-                        w.job.results.push(json!({}));
+                        w.job.results.push(StepJson::Value(json!({})));
                         w.phase =
                             Phase::Settle { after: 0, since: now, until: w.step_deadline, updates: SETTLE_UPDATES, navigating: false };
                         continue;
@@ -9012,7 +9441,7 @@ impl EngineHost {
                         Step::Release { hold, body } => {
                             match self.release_hold(w.job.page, hold, body.as_deref()).map_err(|e| w.job.fail(e))? {
                                 Some((released, delivered)) => {
-                                    w.job.results.push(json!({ "released": released }));
+                                    w.job.results.push(StepJson::Value(json!({ "released": released })));
                                     if delivered.is_empty() {
                                         // Sent on to the network: nothing reaches the page yet.
                                         self.next_step(&mut w);
@@ -9089,7 +9518,12 @@ impl EngineHost {
                             {
                                 Evaluated::Value(value) => {
                                     turn = stamp.is_none() || self.thread.browser.work_stamp(pid) != stamp;
-                                    (Attempt::Done(value), None)
+                                    (Attempt::DoneRaw(match value {
+                                        StepJson::Raw(r) => r,
+                                        StepJson::Value(v) => serde_json::value::RawValue::from_string(v.to_string())
+                                            .expect("Value serializes to JSON"),
+                                        StepJson::Reply(_) => unreachable!("eval_step never returns Reply"),
+                                    }), None)
                                 }
                                 Evaluated::Pending(settled) => {
                                     w.phase = Phase::Await(settled);
@@ -9105,7 +9539,12 @@ impl EngineHost {
                             {
                                 Evaluated::Value(value) => {
                                     turn = stamp.is_none() || self.thread.browser.work_stamp(pid) != stamp;
-                                    (Attempt::Done(value), None)
+                                    (Attempt::DoneRaw(match value {
+                                        StepJson::Raw(r) => r,
+                                        StepJson::Value(v) => serde_json::value::RawValue::from_string(v.to_string())
+                                            .expect("Value serializes to JSON"),
+                                        StepJson::Reply(_) => unreachable!("eval_step never returns Reply"),
+                                    }), None)
                                 }
                                 Evaluated::Pending(settled) => {
                                     w.phase = Phase::Await(settled);
@@ -9203,7 +9642,8 @@ impl EngineHost {
                         }
                     };
                     match attempt {
-                        Attempt::Done(value) => self.finish_step(&mut w, &step, value, before, turn),
+                        Attempt::Done(value) => self.finish_step(&mut w, &step, StepJson::Value(value), before, turn),
+                        Attempt::DoneRaw(raw) => self.finish_step(&mut w, &step, StepJson::Raw(raw), before, turn),
                         Attempt::Continue(seq) => {
                             let (hop, at) = match seq.stability_frame() {
                                 Some(frame) => (Some(frame), now),
@@ -9234,7 +9674,7 @@ impl EngineHost {
     /// event of a focus that revealed its element) runs before the next
     /// step, unless it queued nothing (`turn` is false: an `eval` that only
     /// read); other steps go straight on.
-    fn finish_step(&mut self, w: &mut Waiter, step: &Step, value: Value, before: Option<u64>, turn: bool) {
+    fn finish_step(&mut self, w: &mut Waiter, step: &Step, value: StepJson, before: Option<u64>, turn: bool) {
         if let Step::Read { key: Some(key), .. }
         | Step::Eval { key: Some(key), .. }
         | Step::Download { key: Some(key), .. }
@@ -9244,8 +9684,14 @@ impl EngineHost {
         {
             w.job.reads.insert(key.clone(), value.clone());
         } else if let Step::Request(RequestMatch { key: Some(key), response_body, .. }) = step {
-            let read =
-                if *response_body { value.get("responseBody").cloned().unwrap_or(Value::Null) } else { value.clone() };
+            let read = if *response_body {
+                match &value {
+                    StepJson::Value(v) => StepJson::Value(v.get("responseBody").cloned().unwrap_or(Value::Null)),
+                    _ => value.clone(),
+                }
+            } else {
+                value.clone()
+            };
             w.job.reads.insert(key.clone(), read);
         } else if let Step::MatchScreenshot(shot) = step {
             if let Some(key) = &shot.key {
@@ -9519,13 +9965,13 @@ impl EngineHost {
                     scope
                         .then(
                             v,
-                            move |_, v| *ok.borrow_mut() = Some(Ok(json_of(v))),
+                            move |_, v| *ok.borrow_mut() = Some(Ok(StepJson::Raw(raw_json_of(v)))),
                             move |s, v| *err.borrow_mut() = Some(Err(JsException::from_value(s, v).message)),
                         )
                         .map_err(super::remote::js_to_cdp)?;
                     Evaluated::Pending(settled)
                 }
-                Ok(v) => Evaluated::Value(json_of(v)),
+                Ok(v) => Evaluated::Value(StepJson::Raw(raw_json_of(v))),
                 Err(e) => return Err(self.script_error(&scope, e)),
             }
         };
@@ -9572,7 +10018,7 @@ impl EngineHost {
                 }
             }
             let arg = match &call.arg {
-                Some(arg) => scope.parse_json(&arg.to_string()).unwrap_or_else(|| scope.undefined()),
+                Some(arg) => scope.parse_json(arg.get()).unwrap_or_else(|| scope.undefined()),
                 None => scope.undefined(),
             };
             args.push(&scope, arg);
@@ -9590,13 +10036,13 @@ impl EngineHost {
                 scope
                     .then(
                         v,
-                        move |_, v| *ok.borrow_mut() = Some(Ok(json_of(v))),
+                        move |_, v| *ok.borrow_mut() = Some(Ok(StepJson::Raw(raw_json_of(v)))),
                         move |s, v| *err.borrow_mut() = Some(Err(JsException::from_value(s, v).message)),
                     )
                     .map_err(super::remote::js_to_cdp)?;
                 Evaluated::Pending(settled)
             } else {
-                Evaluated::Value(json_of(v))
+                Evaluated::Value(StepJson::Raw(raw_json_of(v)))
             }
         };
         self.thread.browser.checkpoint();
@@ -9656,8 +10102,8 @@ impl EngineHost {
     /// run left the current one (its request log and downloads).
     fn switch_page(&mut self, job: &mut Job, target: &str) -> Attempt {
         let id = match job.reads.get(target) {
-            Some(read) => read["targetId"].as_str().unwrap_or(target).to_owned(),
-            None => target.to_owned(),
+            Some(StepJson::Value(read)) => read["targetId"].as_str().unwrap_or(target).to_owned(),
+            _ => target.to_owned(),
         };
         let context = self.pages.get(&job.home).map(|s| s.context);
         let found = if target == "main" {
@@ -9761,10 +10207,40 @@ impl EngineHost {
                         )));
                         Ok(None)
                     }
+                    Attempt::DoneRaw(raw) => {
+                        self.collector.push(Queued::Frame(msg::result_frame(
+                            cmd.command.id,
+                            &QueryValue { value: raw },
+                            Some(cmd.session_id),
+                        )));
+                        Ok(None)
+                    }
                     _ => Err(CdpError::server(format!("{} matched no element", p.locator.describe()))),
                 };
             }
-            Some(_) => return Err(CdpError::invalid_params("mode must be default, or ai for an aria read")),
+            Some("agent") if read == Read::Aria => {
+                let opts = p.agent.unwrap_or_default();
+                return match self.read_aria_agent(&page, &p.locator, &opts)? {
+                    Attempt::DoneRaw(raw) => {
+                        self.collector.push(Queued::Frame(msg::result_frame(
+                            cmd.command.id,
+                            &QueryValue { value: &*raw },
+                            Some(cmd.session_id),
+                        )));
+                        Ok(None)
+                    }
+                    Attempt::Done(v) => {
+                        self.collector.push(Queued::Frame(msg::result_frame(
+                            cmd.command.id,
+                            &QueryValue { value: v },
+                            Some(cmd.session_id),
+                        )));
+                        Ok(None)
+                    }
+                    _ => Err(CdpError::server(format!("{} matched no element", p.locator.describe()))),
+                };
+            }
+            Some(_) => return Err(CdpError::invalid_params("mode must be default, ai, or agent for an aria read")),
         }
         if read == Read::Count {
             let found = p.locator.resolve(&page, &self.waiters.selectors)?;
@@ -9793,8 +10269,8 @@ impl EngineHost {
         let prop = p.property.as_deref();
         let frame = match read {
             Read::Count => msg::result_frame(cmd.command.id, &QueryValue { value: Value::Null }, Some(cmd.session_id)),
-            Read::Aria => match super::aria_snapshot::aria_node(&page.dom.borrow(), &page.layout(), page.document(), el) {
-                Ok(node) => msg::result_frame(cmd.command.id, &QueryValue { value: node }, Some(cmd.session_id)),
+            Read::Aria => match super::aria_snapshot::aria_tree_raw(&page, el) {
+                Ok(raw) => msg::result_frame(cmd.command.id, &QueryValue { value: &*raw }, Some(cmd.session_id)),
                 Err(e) => {
                     msg::result_frame(cmd.command.id, &QueryValue { value: ErrorObj { error: &e } }, Some(cmd.session_id))
                 }
@@ -9917,7 +10393,7 @@ impl EngineHost {
             if answered {
                 running.forget_answered(&w.job.session, w.job.id);
             }
-            sessions.contains_key(&w.job.session) && !answered
+            sessions.contains_key(w.job.session.as_str()) && !answered
         });
         let browser = &self.thread.browser;
         let log_changed = std::mem::take(&mut self.waiters.log_changed);
@@ -9928,15 +10404,23 @@ impl EngineHost {
         // Clear ready waiters from `running.deadlines` before driving them so
         // an actively running step cannot be expired by its stale parked deadline.
         self.publish_deadlines();
+        let multi_ready = ready.len() > 1;
         for w in ready {
             let (id, session) = (w.job.id, w.job.session.clone());
-            let _running = self.running.enter(&session, id);
+            let session_rc = self
+                .sessions
+                .get(session.as_str())
+                .map(|s| s.id.clone())
+                .unwrap_or_else(|| Rc::from(session.as_str()));
+            let _running = self.running.enter(session_rc, id);
             w.job.trace_driving(Instant::now());
             let frame = match self.drive(w) {
                 Ok(Drive::Park(w)) => {
                     w.trace_wait(&self.thread.browser, Instant::now());
                     self.waiters.list.push(*w);
-                    self.publish_deadlines();
+                    if multi_ready {
+                        self.publish_deadlines();
+                    }
                     continue;
                 }
                 Ok(Drive::Done(value)) => msg::result_frame(id, &value, Some(&session)),
@@ -9956,6 +10440,13 @@ impl EngineHost {
     /// Tells the connection's watchdog when each parked run's current step
     /// times out ([`RunningCommand::expired`]).
     pub(super) fn publish_deadlines(&self) {
+        if self.waiters.list.is_empty() {
+            let mut deadlines = self.running.deadlines.borrow_mut();
+            if !deadlines.is_empty() {
+                deadlines.clear();
+            }
+            return;
+        }
         let deadlines = self
             .waiters
             .list
@@ -9969,7 +10460,7 @@ impl EngineHost {
                 if matches!(
                     w.phase,
                     Phase::Act { .. } | Phase::Settle { navigating: false, .. } | Phase::Deliver { .. }
-                ) || matches!(step, Step::Idle)
+                ) || matches!(step.as_ref(), Step::Idle)
                 {
                     return None;
                 }
@@ -9987,8 +10478,13 @@ impl EngineHost {
                     Phase::Await(settled) => Some(settled.clone()),
                     _ => None,
                 };
+                let session = self
+                    .sessions
+                    .get(w.job.session.as_str())
+                    .map(|s| s.id.clone())
+                    .unwrap_or_else(|| Rc::from(w.job.session.as_str()));
                 Some(PublishedDeadline {
-                    session: w.job.session.clone(),
+                    session,
                     id: w.job.id,
                     at: w.step_deadline,
                     message,
@@ -10129,7 +10625,7 @@ mod tests {
     fn settled_await_deadline_is_not_expired_by_watchdog() {
         let running = RunningCommand::default();
         let past = Instant::now() - Duration::from_secs(1);
-        let settled: Settlement = Rc::new(RefCell::new(Some(Ok(json!(42)))));
+        let settled: Settlement = Rc::new(RefCell::new(Some(Ok(StepJson::Value(json!(42))))));
         let unsettled: Settlement = Rc::new(RefCell::new(None));
         *running.deadlines.borrow_mut() = vec![
             PublishedDeadline {

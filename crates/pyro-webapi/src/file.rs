@@ -22,9 +22,14 @@ pub struct BlobData {
     pub file: Option<(String, f64)>,
 }
 
-/// Keeps install.js's `blobParts` helper for the Blob and File constructors.
+/// Keeps install.js's `blobParts` helper for the Blob and File constructors,
+/// and hooks `Blob` population so `Blob.prototype` is not materialized eagerly.
 pub(crate) fn install(s: &Scope<'_>, helper: Value<'_>) -> JsResult<()> {
-    crate::target::page_of(s)?.blob_parts.borrow_mut().insert(s.realm_id(), pyro_js::Persistent::new(s, helper));
+    let pair = helper.as_object().ok_or_else(|| JsError::Type("install.js blobParts".into()))?;
+    let convert = pair.get_index(0)?;
+    let hook = pair.get_index(1)?.as_object().ok_or_else(|| JsError::Type("install.js blobPopulated".into()))?;
+    s.after_populate::<Blob>(hook)?;
+    crate::target::page_of(s)?.blob_parts.borrow_mut().insert(s.realm_id(), pyro_js::Persistent::new(s, convert));
     Ok(())
 }
 
@@ -61,6 +66,9 @@ fn native_newlines(text: &str) -> String {
 /// `blobParts` converted as `sequence<BlobPart>` (install.js), before the
 /// options are read.
 fn convert_parts<'s>(s: &Scope<'s>, parts: Value<'s>) -> JsResult<Option<Object<'s>>> {
+    if parts.is_undefined() {
+        return Ok(None);
+    }
     let page = crate::target::page_of(s)?;
     let convert = page.blob_parts.borrow().get(&s.realm_id()).and_then(|p| p.get(s).as_object());
     let Some(convert) = convert else { return Ok(None) };
@@ -77,12 +85,16 @@ fn blob_parts(s: &Scope<'_>, list: Option<Object<'_>>, native: bool) -> JsResult
         if let Some(b) = s.unwrap::<Blob>(p) {
             out.extend_from_slice(&b.bytes);
         } else if p.as_object().is_some() {
-            if let Some(bytes) = crate::encoding::buffer_source_bytes(s, p)? {
-                out.extend_from_slice(&bytes);
-            }
+            let _ = crate::encoding::with_buffer_source_bytes(s, p, |bytes| out.extend_from_slice(bytes))?;
         } else {
-            let text = dom_string(p)?;
-            out.extend_from_slice(if native { native_newlines(&text) } else { text }.as_bytes());
+            with_str(p, |text| {
+                if native {
+                    out.extend_from_slice(native_newlines(text).as_bytes());
+                } else {
+                    out.extend_from_slice(text.as_bytes());
+                }
+                Ok(())
+            })?;
         }
     }
     Ok(out)
@@ -145,8 +157,12 @@ impl JsClass for Blob {
         def.promise_method("text", 0, |s, b, _a| {
             let d = s.deferred()?;
             // "UTF-8 decode": a leading BOM is dropped, as `Response.text()` and `TextDecoder` do.
-            let text = crate::module_script::utf8_decode(&b.bytes);
-            d.resolve(s, s.string(&text))?;
+            let stripped = b.bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&b.bytes);
+            let js_str = match std::str::from_utf8(stripped) {
+                Ok(text) => s.string(text),
+                Err(_) => s.string(&String::from_utf8_lossy(stripped)),
+            };
+            d.resolve(s, js_str)?;
             Ok(d.promise.get(s))
         });
         def.promise_method("arrayBuffer", 0, |s, b, _a| {

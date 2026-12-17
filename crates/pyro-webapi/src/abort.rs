@@ -340,14 +340,37 @@ pub(crate) fn signal_data(s: &Scope<'_>) -> JsResult<(AbortSignalData, pyro_js::
 
 /// The controller's signal, a hidden property of the controller's wrapper.
 pub(crate) const SIGNAL: &str = "__lpAbortControllerSignal";
+/// Abort reason stashed on the controller when `abort(reason)` ran before `.signal` was accessed.
+const PENDING_REASON: &str = "__lpAbortControllerReason";
 
 pub struct ControllerData {
     pub(crate) wrapper: WrapperRef,
+    pub(crate) aborted: Cell<bool>,
+    pub(crate) signal_created: Cell<bool>,
 }
 
 impl ControllerData {
     pub(crate) fn signal<'s>(&self, s: &Scope<'s>) -> JsResult<Value<'s>> {
-        Ok(self.wrapper.hidden(s, SIGNAL)?.unwrap_or(s.undefined()))
+        if self.signal_created.get() {
+            if let Some(existing) = self.wrapper.hidden(s, SIGNAL)? {
+                return Ok(existing);
+            }
+        }
+        let owner = self.wrapper.get(s)?;
+        let sig = new_signal(s)?;
+        if self.aborted.get() {
+            if let Some(d) = s.unwrap::<AbortSignal>(sig.value()) {
+                d.aborted.set(true);
+            }
+            let reason = match s.get_hidden(owner, PENDING_REASON)? {
+                Some(r) => r,
+                None => JsError::dom("AbortError", "signal is aborted without reason").to_value(s),
+            };
+            s.set_hidden(sig, REASON, reason)?;
+        }
+        s.set_hidden(owner, SIGNAL, sig.value())?;
+        self.signal_created.set(true);
+        Ok(sig.value())
     }
 }
 
@@ -358,20 +381,34 @@ impl JsClass for AbortController {
     type Parent = NoParent;
     fn define(def: &mut ClassDef<Self>) {
         def.constructor(0, |s, nt, _a| {
-            let sig = new_signal(s)?;
             let page = page_of(s)?;
             let identity = page.event_identity(page.next_event_id());
-            let data = ControllerData { wrapper: WrapperRef::new(s, identity) };
-            let controller = s.wrap_new::<AbortController>(data, nt, Some(identity))?;
-            s.set_hidden(controller, SIGNAL, sig.value())?;
-            Ok(controller)
+            let data = ControllerData {
+                wrapper: WrapperRef::new(s, identity),
+                aborted: Cell::new(false),
+                signal_created: Cell::new(false),
+            };
+            s.wrap_new::<AbortController>(data, nt, Some(identity))
         });
         def.getter("signal", |s, c| c.signal(s));
         def.method("abort", 0, |s, c, a| {
-            if let Some(d) = s.unwrap::<AbortSignal>(c.signal(s)?) {
-                d.abort(s, a.get(0));
+            if c.signal_created.get() {
+                if let Some(sig) = c.wrapper.hidden(s, SIGNAL)? {
+                    if let Some(d) = s.unwrap::<AbortSignal>(sig) {
+                        d.abort(s, a.get(0));
+                    }
+                    rethrow_algorithm_exception()?;
+                    return Ok(s.undefined());
+                }
             }
-            rethrow_algorithm_exception()?;
+            if !c.aborted.replace(true) {
+                let reason = a.get(0);
+                if !reason.is_undefined() {
+                    if let Ok(owner) = c.wrapper.get(s) {
+                        let _ = s.set_hidden(owner, PENDING_REASON, reason);
+                    }
+                }
+            }
             Ok(s.undefined())
         });
     }

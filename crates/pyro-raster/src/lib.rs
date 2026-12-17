@@ -236,21 +236,19 @@ fn decode_jpeg_noting(
     let orientation = decoded.exif_orientation().and_then(Orientation::from_exif).unwrap_or(Orientation::NoTransforms);
     let mut own = decoded.warnings.is_empty();
     let pixels_data = if cmyk_icc {
-        let converted = decoded.icc_profile.as_deref().and_then(|p| icc::cmyk_to_srgb(p, &decoded.data));
-        match converted {
-            Some(rgba) => {
-                own = false;
-                rgba
-            }
-            None => {
-                // Unexpected CMYK transform failure: re-decode as RGBA rather than treating CMYK as RGBA.
-                let fallback = Decoder::new_with_limits(bytes, limits)
-                    .map_err(error)?
-                    .with_output_format(PixelFormat::Rgba)
-                    .decode_image()
-                    .map_err(error)?;
-                fallback.data
-            }
+        let mut data = decoded.data;
+        let ok = decoded.icc_profile.as_deref().is_some_and(|p| icc::cmyk_to_srgb_in_place(p, &mut data));
+        if ok {
+            own = false;
+            data
+        } else {
+            // Unexpected CMYK transform failure: re-decode as RGBA rather than treating CMYK as RGBA.
+            let fallback = Decoder::new_with_limits(bytes, limits)
+                .map_err(error)?
+                .with_output_format(PixelFormat::Rgba)
+                .decode_image()
+                .map_err(error)?;
+            fallback.data
         }
     } else {
         decoded.data
@@ -441,20 +439,20 @@ fn find_jpeg_exif_tiff(bytes: &[u8]) -> Option<&[u8]> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-struct CacheKey {
+pub(crate) struct CacheKey {
     hash: u64,
     len: usize,
 }
 
 impl CacheKey {
     #[inline]
-    fn of(bytes: &[u8]) -> Self {
+    pub(crate) fn of(bytes: &[u8]) -> Self {
         Self { hash: xxhash_rust::xxh3::xxh3_64(bytes), len: bytes.len() }
     }
 }
 
 const LRU_NONE: usize = usize::MAX;
-const MAX_CACHE_ENTRIES: usize = 64;
+const MAX_CACHE_ENTRIES: usize = 4096;
 
 #[derive(Debug)]
 struct LruNode {
@@ -472,6 +470,7 @@ struct RasterCache {
     head: usize,
     /// Most recently used (back).
     tail: usize,
+    max_entries: usize,
 }
 
 impl Default for RasterCache {
@@ -482,6 +481,7 @@ impl Default for RasterCache {
             free: Vec::new(),
             head: LRU_NONE,
             tail: LRU_NONE,
+            max_entries: MAX_CACHE_ENTRIES,
         }
     }
 }
@@ -648,11 +648,16 @@ pub struct SourceLease {
     bytes: Arc<Vec<u8>>,
     registry: Weak<SourceRegistry>,
     reservation: Reservation,
+    digest: std::sync::OnceLock<CacheKey>,
 }
 
 impl SourceLease {
     pub fn belongs_to(&self, page: &PageRasters) -> bool { self.reservation.belongs_to(page) }
     pub fn bytes(&self) -> &Arc<Vec<u8>> { &self.bytes }
+    #[inline]
+    fn digest(&self) -> CacheKey {
+        *self.digest.get_or_init(|| CacheKey::of(&self.bytes))
+    }
 }
 
 impl PartialEq for SourceLease {
@@ -723,7 +728,12 @@ impl PageRasters {
         let key = Arc::as_ptr(&bytes) as usize;
         if let Some(lease) = registry.get(&key).and_then(Weak::upgrade) { return Ok(lease); }
         let reservation = self.reserve(bytes.capacity().checked_add(std::mem::size_of::<SourceLease>()).ok_or_else(limit)?)?;
-        let lease = Arc::new(SourceLease { bytes, reservation, registry: Arc::downgrade(&self.sources) });
+        let lease = Arc::new(SourceLease {
+            bytes,
+            reservation,
+            registry: Arc::downgrade(&self.sources),
+            digest: std::sync::OnceLock::new(),
+        });
         registry.insert(key, Arc::downgrade(&lease));
         Ok(lease)
     }
@@ -742,6 +752,23 @@ impl PageRasters {
 
     pub fn decode(&self, bytes: &[u8]) -> ImageResult<Raster> {
         self.decode_prepared(bytes, None)
+    }
+
+    /// Decodes a retained [`SourceLease`], reusing its cached `xxh3_64` digest to avoid
+    /// re-hashing the compressed file on every cache hit.
+    pub fn decode_lease(&self, lease: &SourceLease) -> ImageResult<Raster> {
+        let bytes = lease.bytes();
+        if !capture::charge(bytes.len().div_ceil(64).saturating_mul(64)) {
+            return Err(limit());
+        }
+        let digest = lease.digest();
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(result) = cache.get(&digest) {
+                return Ok(result);
+            }
+        }
+        self.decode_with_digest(bytes, digest, None)
     }
 
     /// Reserves what decoding `bytes` takes, for a decode ahead of the file's turn on another
@@ -780,7 +807,6 @@ impl PageRasters {
         // (A capture budget charges the decode it sees: one made ahead is made again.)
         let prepared = prepared.filter(|_| !capture::active());
         if !capture::charge(bytes.len().div_ceil(64).saturating_mul(64)) { return Err(limit()); }
-        let format = guess_raster_format(bytes)?;
         let digest = match &prepared {
             Some(prepared) => prepared.ahead.1,
             None => CacheKey::of(bytes),
@@ -791,11 +817,16 @@ impl PageRasters {
                 return Ok(result);
             }
         }
+        self.decode_with_digest(bytes, digest, prepared)
+    }
+
+    fn decode_with_digest(&self, bytes: &[u8], digest: CacheKey, prepared: Option<Prepared>) -> ImageResult<Raster> {
+        let format = guess_raster_format(bytes)?;
         if let Some(prepared) = prepared {
             let raster = prepared.result?;
             let mut cache = self.cache.lock().unwrap_or_else(|err| err.into_inner());
             if !cache.contains(&digest) {
-                while cache.len() >= MAX_CACHE_ENTRIES { cache.pop_front(); }
+                while cache.len() >= cache.max_entries { cache.pop_front(); }
                 if let Ok(key) = self.reserve(std::mem::size_of::<Entry>()) {
                     cache.insert(digest, key, raster.clone());
                 }
@@ -822,7 +853,7 @@ impl PageRasters {
         drop(scratch);
         let mut cache = self.cache.lock().unwrap_or_else(|err| err.into_inner());
         if !cache.contains(&digest) {
-            while cache.len() >= MAX_CACHE_ENTRIES { cache.pop_front(); }
+            while cache.len() >= cache.max_entries { cache.pop_front(); }
             if let Ok(key) = self.reserve(std::mem::size_of::<Entry>()) {
                 cache.insert(digest, key, raster.clone());
             }
@@ -905,7 +936,7 @@ fn decode_reserved(
             return Ok(raster);
         }
     }
-    if format == RasterFormat::Image(image::ImageFormat::Gif) {
+    if format == RasterFormat::Image(image::ImageFormat::Gif) && gif::is_animated(bytes) {
         #[cfg(any(test, feature = "test-budgets"))]
         PIXEL_DECODES.update(|count| count + 1);
         if let Ok(Some(raster)) = contained(image::ImageFormat::Gif, || gif::decode_animated_gif(bytes, &mut charge_slot)) {
@@ -919,44 +950,72 @@ fn decode_reserved(
             return Ok(raster);
         }
     }
-    if format == RasterFormat::Jxl {
-        #[cfg(any(test, feature = "test-budgets"))]
-        PIXEL_DECODES.update(|count| count + 1);
-        if let Ok(Some(raster)) = jxl::decode_animated_jxl(bytes, &mut charge_slot) {
-            return Ok(raster);
-        }
-        if let Ok(Some(raster)) = jxl::decode_animated_avif(bytes, &mut charge_slot) {
-            return Ok(raster);
-        }
-    }
-    let charge = charge_slot.ok_or_else(limit)?;
-    let available = charge.1;
     let mut source = None;
     let mut already_oriented = false;
     let (mut image, profile, orientation) = if format == RasterFormat::Jxl {
         #[cfg(any(test, feature = "test-budgets"))]
         PIXEL_DECODES.update(|count| count + 1);
-        let (width, height, exif_orientation, oriented, rgba) = jxl::decode_jxl_rgba(bytes, available)?;
-        already_oriented = oriented;
-        if rgba_bytes(width.into(), height.into())? != available {
-            return Err(limit());
+        let max_alloc = charge_slot.as_ref().ok_or_else(limit)?.1;
+        match jxl::decode_imageio(bytes, &mut charge_slot, max_alloc)? {
+            jxl::ImageIoDecoded::Animated(raster) => return Ok(raster),
+            jxl::ImageIoDecoded::Still { width, height, exif_orientation, oriented, rgba } => {
+                already_oriented = oriented;
+                if rgba_bytes(width.into(), height.into())? != max_alloc {
+                    return Err(limit());
+                }
+                let pixels = image::RgbaImage::from_raw(width, height, rgba).ok_or_else(limit)?;
+                let orientation = Orientation::from_exif(exif_orientation).unwrap_or(Orientation::NoTransforms);
+                (image::DynamicImage::ImageRgba8(pixels), None, orientation)
+            }
         }
-        let pixels = image::RgbaImage::from_raw(width, height, rgba).ok_or_else(limit)?;
-        let orientation = Orientation::from_exif(exif_orientation).unwrap_or(Orientation::NoTransforms);
-        (image::DynamicImage::ImageRgba8(pixels), None, orientation)
     } else if bytes.starts_with(&[0xff, 0xd8]) {
+        let available = charge_slot.as_ref().ok_or_else(limit)?.1;
         let (image, orientation, own) = decode_jpeg_noting(bytes, available + scratch.1, true, jpeg_dims)?;
         if rgba_bytes(image.width().into(), image.height().into())? != available { return Err(limit()); }
         if own && orientation == Orientation::NoTransforms {
             source = jpeg_source::embeddable(bytes, image.width(), image.height());
         }
         (image, None, orientation)
+    } else if format == RasterFormat::Image(image::ImageFormat::WebP) {
+        let available = charge_slot.as_ref().ok_or_else(limit)?.1;
+        if let Some((w, h, exif_o, rgba)) = jxl::decode_webp_imageio(bytes, available) {
+            #[cfg(any(test, feature = "test-budgets"))]
+            PIXEL_DECODES.update(|count| count + 1);
+            if rgba_bytes(w.into(), h.into())? != available {
+                return Err(limit());
+            }
+            let pixels = image::RgbaImage::from_raw(w, h, rgba).ok_or_else(limit)?;
+            let orientation = Orientation::from_exif(exif_o).unwrap_or(Orientation::NoTransforms);
+            (image::DynamicImage::ImageRgba8(pixels), None, orientation)
+        } else {
+            let mut reader = image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::WebP);
+            let mut limits = Limits::default();
+            limits.max_alloc = Some(scratch.1 as u64);
+            reader.limits(limits);
+            let mut decoder = reader.into_decoder()?;
+            let (width, height) = decoder.dimensions();
+            if decoder.total_bytes() > scratch.1 as u64 || rgba_bytes(width.into(), height.into())? != available {
+                return Err(limit());
+            }
+            Limits::default().reserve(decoder.total_bytes())?;
+            let profile = decoder.icc_profile().ok().flatten().map(ColorProfileInput::Icc);
+            let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+            #[cfg(any(test, feature = "test-budgets"))]
+            PIXEL_DECODES.update(|count| count + 1);
+            let decoded = contained(image::ImageFormat::WebP, || image::DynamicImage::from_decoder(decoder))?;
+            (decoded, profile, orientation)
+        }
+    } else if format == RasterFormat::Image(image::ImageFormat::Png) {
+        let available = charge_slot.as_ref().ok_or_else(limit)?.1;
+        let (decoded, profile, orientation) = decode_png_direct(bytes, available, scratch.1)?;
+        (decoded, profile, orientation)
     } else {
+        let available = charge_slot.as_ref().ok_or_else(limit)?.1;
         let img_format = match format {
             RasterFormat::Image(f) => f,
             RasterFormat::Jxl => unreachable!(),
         };
-        let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+        let mut reader = image::ImageReader::with_format(Cursor::new(bytes), img_format);
         let mut limits = Limits::default();
         limits.max_alloc = Some(scratch.1 as u64);
         reader.limits(limits);
@@ -966,34 +1025,11 @@ fn decode_reserved(
             return Err(limit());
         }
         Limits::default().reserve(decoder.total_bytes())?;
-        let profile = decoder.icc_profile().ok().flatten();
-        // A PNG's cICP chunk names its colour space directly and wins over an embedded profile.
-        let profile = icc::png_cicp_profile(bytes).or(profile);
+        let profile = decoder.icc_profile().ok().flatten().map(ColorProfileInput::Icc);
         let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-        // CSS Images 3 §5.1 / PNG spec: late eXIf chunks after the first IDAT must be ignored.
-        // The `image` crate's PNG decoder reads metadata chunks after IDAT too, so for PNGs,
-        // drop any orientation if eXIf only appears after IDAT, and fall back to a pre-IDAT
-        // `zTXt` "Raw profile type exif" chunk if present.
-        let orientation = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            if png_has_late_exif(bytes) {
-                Orientation::NoTransforms
-            } else if orientation == Orientation::NoTransforms {
-                png_ztxt_exif_orientation(bytes).unwrap_or(orientation)
-            } else {
-                orientation
-            }
-        } else {
-            orientation
-        };
         #[cfg(any(test, feature = "test-budgets"))]
         PIXEL_DECODES.update(|count| count + 1);
-        let decoded = match contained(img_format, || image::DynamicImage::from_decoder(decoder)) {
-            Ok(img) => img,
-            Err(err) if img_format == image::ImageFormat::Png => {
-                decode_png_progressive(bytes, width, height, scratch.1).ok_or(err)?
-            }
-            Err(err) => return Err(err),
-        };
+        let decoded = contained(img_format, || image::DynamicImage::from_decoder(decoder))?;
         (decoded, profile, orientation)
     };
     let raw_dims = (image.width(), image.height());
@@ -1003,31 +1039,55 @@ fn decode_reserved(
     } else {
         (1.0, 1.0)
     };
-    if !already_oriented {
-        image.apply_orientation(orientation);
-    }
-    let (width, height) = (image.width(), image.height());
-    let pixels = if let Some(profile) = profile.as_deref() {
+    let (width, height, pixels) = if let Some(profile) = profile.as_ref() {
         let converted16 = matches!(
             image,
             image::DynamicImage::ImageRgb16(_) | image::DynamicImage::ImageRgba16(_)
         )
         .then(|| {
+            if !already_oriented {
+                image.apply_orientation(orientation);
+            }
+            let (w, h) = (image.width(), image.height());
             let rgba16 = image.to_rgba16();
-            icc::to_srgb_16(profile, rgba16.as_raw())
+            match profile {
+                ColorProfileInput::Cicp(space) => icc::cicp_to_srgb_16(*space, rgba16.as_raw()),
+                ColorProfileInput::Icc(icc) => icc::to_srgb_16(icc, rgba16.as_raw()),
+            }
+            .map(|px| (w, h, px))
         })
         .flatten();
         match converted16 {
-            Some(pixels) => pixels,
+            Some(res) => res,
             None => {
-                let mut pixels = image.into_rgba8().into_raw();
-                icc::to_srgb(profile, &mut pixels);
-                pixels
+                let (w, h, pixels) = dynamic_image_into_rgba8(image);
+                let (w, h, mut pixels) = if already_oriented {
+                    (w, h, pixels)
+                } else {
+                    orient_rgba8(pixels, w, h, orientation)
+                };
+                match profile {
+                    ColorProfileInput::Cicp(space) => {
+                        if let Some(xform) = icc::cicp_transform_to_srgb(*space) {
+                            icc::apply_srgb_transform(&xform, &mut pixels);
+                        }
+                    }
+                    ColorProfileInput::Icc(icc) => {
+                        icc::to_srgb(icc, &mut pixels);
+                    }
+                }
+                (w, h, pixels)
             }
         }
     } else {
-        image.into_rgba8().into_raw()
+        let (w, h, pixels) = dynamic_image_into_rgba8(image);
+        if already_oriented {
+            (w, h, pixels)
+        } else {
+            orient_rgba8(pixels, w, h, orientation)
+        }
     };
+    let charge = charge_slot.ok_or_else(limit)?;
     if pixels.capacity() != charge.1 { return Err(limit()); }
     // The source is charged to the page the pixels are (it is freed with them); a page with no
     // room for it prints the pixels.
@@ -1042,6 +1102,876 @@ fn decode_reserved(
         jpeg_source::keep(blob.id(), source, charge);
     }
     Ok(Raster { width, height, blob, orientation: orientation.to_exif(), animation: None, density })
+}
+
+enum ColorProfileInput {
+    Cicp(icc::CicpSpace),
+    Icc(Vec<u8>),
+}
+
+/// Decodes a still PNG directly via `png::Decoder`, emitting `Rgba8` in a single allocation for
+/// 8-bit / sub-8-bit / indexed / 16-bit-without-ICC images, while keeping 16-bit RGB/RGBA intact
+/// when a non-sRGB ICC/cICP profile is present (for `icc::to_srgb_16` / `icc::cicp_to_srgb_16`).
+fn decode_png_direct(
+    bytes: &[u8],
+    available: usize,
+    max_alloc: usize,
+) -> ImageResult<(image::DynamicImage, Option<ColorProfileInput>, Orientation)> {
+    let png_err = |e: png::DecodingError| -> ImageError {
+        match e {
+            png::DecodingError::LimitsExceeded => limit(),
+            other => ImageError::Decoding(image::error::DecodingError::new(
+                image::ImageFormat::Png.into(),
+                other,
+            )),
+        }
+    };
+
+    // Pass 1: inspect header & metadata with EXPAND only (so RGB8 doesn't pay png's scalar
+    // expand_trns_line; we expand RGB8->RGBA8 with NEON below).
+    let mut dec = png::Decoder::new_with_limits(Cursor::new(bytes), png::Limits { bytes: max_alloc });
+    dec.set_transformations(png::Transformations::EXPAND);
+    let mut reader = dec.read_info().map_err(png_err)?;
+    let (width, height, bit_depth, raw_color_type, has_trns, cicp_space, icc_profile, raw_exif, has_ztxt) = {
+        let info = reader.info();
+        let cicp = info.coding_independent_code_points.and_then(|c| {
+            icc::parse_cicp_chunk(&[
+                c.color_primaries,
+                c.transfer_function,
+                c.matrix_coefficients,
+                u8::from(c.is_video_full_range_image),
+            ])
+        });
+        let icc = if cicp.is_none() {
+            info.icc_profile.as_deref().map(|b| b.to_vec())
+        } else {
+            None
+        };
+        let exif = info.exif_metadata.as_deref().map(|b| b.to_vec());
+        let has_ztxt = !info.compressed_latin1_text.is_empty();
+        (info.width, info.height, info.bit_depth, info.color_type, info.trns.is_some(), cicp, icc, exif, has_ztxt)
+    };
+
+    if rgba_bytes(width.into(), height.into())? != available {
+        return Err(limit());
+    }
+
+    let profile = cicp_space
+        .map(ColorProfileInput::Cicp)
+        .or_else(|| icc_profile.map(ColorProfileInput::Icc));
+
+    // For Indexed without tRNS, enable ALPHA so `png`'s palette lookup writes RGBA8 directly in one pass.
+    // Note: we do NOT use `STRIP_16` because `png::STRIP_16` truncates (`v >> 8`) whereas
+    // `image::into_rgba8` rounds (`(v * 255 + 32895) >> 16`); instead we convert 16-bit BE directly
+    // to rounded 8-bit in one pass below when no non-sRGB ICC profile is present.
+    if raw_color_type == png::ColorType::Indexed && !has_trns {
+        let mut dec2 = png::Decoder::new_with_limits(Cursor::new(bytes), png::Limits { bytes: max_alloc });
+        dec2.set_ignore_text_chunk(true);
+        dec2.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+        reader = dec2.read_info().map_err(png_err)?;
+    }
+
+    let (out_color, out_depth) = reader.output_color_type();
+    let out_bytes = reader.output_buffer_size().ok_or_else(limit)?;
+    if out_bytes > max_alloc {
+        return Err(limit());
+    }
+    Limits::default().reserve(out_bytes as u64)?;
+
+    // EXIF orientation from pre-IDAT `eXIf` (ignoring late post-IDAT `eXIf`), falling back to
+    // pre-IDAT `zTXt` "Raw profile type exif" only when `compressed_latin1_text` is non-empty.
+    let mut orientation = raw_exif
+        .as_deref()
+        .and_then(tiff_orientation)
+        .and_then(Orientation::from_exif)
+        .unwrap_or(Orientation::NoTransforms);
+    if orientation != Orientation::NoTransforms && png_has_late_exif(bytes) {
+        orientation = Orientation::NoTransforms;
+    } else if orientation == Orientation::NoTransforms && has_ztxt {
+        orientation = png_ztxt_exif_orientation(bytes).unwrap_or(orientation);
+    }
+
+    let keep_16 = bit_depth == png::BitDepth::Sixteen
+        && matches!(raw_color_type, png::ColorType::Rgb | png::ColorType::Rgba)
+        && match profile.as_ref() {
+            Some(ColorProfileInput::Cicp(_)) => true,
+            Some(ColorProfileInput::Icc(icc)) => icc::is_non_srgb_rgb(icc),
+            None => false,
+        };
+
+    #[cfg(any(test, feature = "test-budgets"))]
+    PIXEL_DECODES.update(|count| count + 1);
+
+    // Decode directly into the final RGBA8 buffer for Rgba/Rgb/Gray/GrayAlpha (expanding
+    // Rgb/Gray/GrayAlpha in-place backwards into the single `available`-byte allocation, avoiding
+    // a second allocation and avoiding `png`'s slow per-pixel `expand_trns_line`).
+    let decoded = match (out_color, out_depth) {
+        (png::ColorType::Rgba, png::BitDepth::Eight) => {
+            if out_bytes != available {
+                return Err(limit());
+            }
+            let mut buf = vec![0u8; available];
+            match contained(image::ImageFormat::Png, || reader.next_frame(&mut buf).map_err(png_err)) {
+                Ok(_) => image::RgbaImage::from_raw(width, height, buf)
+                    .map(image::DynamicImage::ImageRgba8)
+                    .ok_or_else(limit)?,
+                Err(err) => decode_png_progressive(bytes, width, height, max_alloc).ok_or(err)?,
+            }
+        }
+        (png::ColorType::Rgb, png::BitDepth::Eight) => {
+            let mut buf = vec![0u8; available];
+            match contained(image::ImageFormat::Png, || {
+                reader.next_frame(&mut buf[..out_bytes]).map_err(png_err)
+            }) {
+                Ok(_) => {
+                    expand_rgb8_to_rgba8_in_place(&mut buf, out_bytes / 3);
+                    image::RgbaImage::from_raw(width, height, buf)
+                        .map(image::DynamicImage::ImageRgba8)
+                        .ok_or_else(limit)?
+                }
+                Err(err) => decode_png_progressive(bytes, width, height, max_alloc).ok_or(err)?,
+            }
+        }
+        (png::ColorType::GrayscaleAlpha, png::BitDepth::Eight) => {
+            let mut buf = vec![0u8; available];
+            match contained(image::ImageFormat::Png, || {
+                reader.next_frame(&mut buf[..out_bytes]).map_err(png_err)
+            }) {
+                Ok(_) => {
+                    expand_ga8_to_rgba8_in_place(&mut buf, out_bytes / 2);
+                    image::RgbaImage::from_raw(width, height, buf)
+                        .map(image::DynamicImage::ImageRgba8)
+                        .ok_or_else(limit)?
+                }
+                Err(err) => decode_png_progressive(bytes, width, height, max_alloc).ok_or(err)?,
+            }
+        }
+        (png::ColorType::Grayscale, png::BitDepth::Eight) => {
+            let mut buf = vec![0u8; available];
+            match contained(image::ImageFormat::Png, || {
+                reader.next_frame(&mut buf[..out_bytes]).map_err(png_err)
+            }) {
+                Ok(_) => {
+                    expand_luma8_to_rgba8_in_place(&mut buf, out_bytes);
+                    image::RgbaImage::from_raw(width, height, buf)
+                        .map(image::DynamicImage::ImageRgba8)
+                        .ok_or_else(limit)?
+                }
+                Err(err) => decode_png_progressive(bytes, width, height, max_alloc).ok_or(err)?,
+            }
+        }
+        (png::ColorType::Rgba | png::ColorType::Rgb | png::ColorType::Grayscale | png::ColorType::GrayscaleAlpha, png::BitDepth::Sixteen) => {
+            let mut buf = vec![0u8; out_bytes];
+            match contained(image::ImageFormat::Png, || reader.next_frame(&mut buf).map_err(png_err)) {
+                Ok(_) => {
+                    if keep_16 {
+                        let samples: Vec<u16> = buf
+                            .chunks_exact(2)
+                            .map(|b| u16::from_be_bytes([b[0], b[1]]))
+                            .collect();
+                        if out_color == png::ColorType::Rgba {
+                            image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::from_raw(width, height, samples)
+                                .map(image::DynamicImage::ImageRgba16)
+                                .ok_or_else(limit)?
+                        } else {
+                            image::ImageBuffer::<image::Rgb<u16>, Vec<u16>>::from_raw(width, height, samples)
+                                .map(image::DynamicImage::ImageRgb16)
+                                .ok_or_else(limit)?
+                        }
+                    } else {
+                        // Single-pass BE u16 -> rounded u8 RGBA (exact match with `image::into_rgba8`,
+                        // avoiding intermediate Vec<u16> allocation + endian-swap pass).
+                        #[inline(always)]
+                        fn u16be_to_u8(hi: u8, lo: u8) -> u8 {
+                            let v = u32::from(u16::from_be_bytes([hi, lo]));
+                            ((v * 255 + 32895) >> 16) as u8
+                        }
+                        let mut rgba: Vec<u8> = Vec::with_capacity(available);
+                        match out_color {
+                            png::ColorType::Rgba => {
+                                let count = buf.len() / 2;
+                                debug_assert_eq!(count, available);
+                                // SAFETY: `rgba` has capacity `available == count`, every byte written below.
+                                unsafe {
+                                    let src_ptr = buf.as_ptr();
+                                    let dst_ptr = rgba.as_mut_ptr();
+                                    #[cfg(target_arch = "aarch64")]
+                                    {
+                                        use std::arch::aarch64::*;
+                                        let v255 = vdupq_n_u32(255);
+                                        let vbias = vdupq_n_u32(32895);
+                                        let mut i = 0usize;
+                                        while i + 8 <= count {
+                                            let raw = vld1q_u8(src_ptr.add(i * 2));
+                                            let swapped = vreinterpretq_u16_u8(vrev16q_u8(raw));
+                                            let lo = vshrq_n_u32(vmlaq_u32(vbias, vmovl_u16(vget_low_u16(swapped)), v255), 16);
+                                            let hi = vshrq_n_u32(vmlaq_u32(vbias, vmovl_u16(vget_high_u16(swapped)), v255), 16);
+                                            let packed = vcombine_u16(vmovn_u32(lo), vmovn_u32(hi));
+                                            vst1_u8(dst_ptr.add(i), vmovn_u16(packed));
+                                            i += 8;
+                                        }
+                                        while i < count {
+                                            *dst_ptr.add(i) = u16be_to_u8(*src_ptr.add(i * 2), *src_ptr.add(i * 2 + 1));
+                                            i += 1;
+                                        }
+                                    }
+                                    #[cfg(not(target_arch = "aarch64"))]
+                                    {
+                                        for i in 0..count {
+                                            *dst_ptr.add(i) = u16be_to_u8(*src_ptr.add(i * 2), *src_ptr.add(i * 2 + 1));
+                                        }
+                                    }
+                                    rgba.set_len(count);
+                                }
+                            }
+                            png::ColorType::Rgb => {
+                                let pixels = buf.len() / 6;
+                                debug_assert_eq!(pixels * 4, available);
+                                // SAFETY: `rgba` has capacity `available == pixels * 4`, every byte written below.
+                                unsafe {
+                                    let src_ptr = buf.as_ptr();
+                                    let dst_ptr = rgba.as_mut_ptr();
+                                    let mut i = 0usize;
+                                    #[cfg(target_arch = "aarch64")]
+                                    {
+                                        use std::arch::aarch64::*;
+                                        #[inline(always)]
+                                        unsafe fn be16x8_to_u8(raw: uint16x8_t, v255: uint32x4_t, vbias: uint32x4_t) -> uint8x8_t {
+                                            unsafe {
+                                                let swapped = vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(raw)));
+                                                let lo = vshrq_n_u32(vmlaq_u32(vbias, vmovl_u16(vget_low_u16(swapped)), v255), 16);
+                                                let hi = vshrq_n_u32(vmlaq_u32(vbias, vmovl_u16(vget_high_u16(swapped)), v255), 16);
+                                                vmovn_u16(vcombine_u16(vmovn_u32(lo), vmovn_u32(hi)))
+                                            }
+                                        }
+                                        let v255 = vdupq_n_u32(255);
+                                        let vbias = vdupq_n_u32(32895);
+                                        let alpha = vdup_n_u8(255);
+                                        while i + 8 <= pixels {
+                                            let rgb16 = vld3q_u16(src_ptr.add(i * 6).cast());
+                                            let r = be16x8_to_u8(rgb16.0, v255, vbias);
+                                            let g = be16x8_to_u8(rgb16.1, v255, vbias);
+                                            let b = be16x8_to_u8(rgb16.2, v255, vbias);
+                                            vst4_u8(dst_ptr.add(i * 4), uint8x8x4_t(r, g, b, alpha));
+                                            i += 8;
+                                        }
+                                    }
+                                    while i < pixels {
+                                        let s = src_ptr.add(i * 6);
+                                        let d = dst_ptr.add(i * 4);
+                                        *d = u16be_to_u8(*s, *s.add(1));
+                                        *d.add(1) = u16be_to_u8(*s.add(2), *s.add(3));
+                                        *d.add(2) = u16be_to_u8(*s.add(4), *s.add(5));
+                                        *d.add(3) = 255;
+                                        i += 1;
+                                    }
+                                    rgba.set_len(pixels * 4);
+                                }
+                            }
+                            png::ColorType::GrayscaleAlpha => {
+                                let pixels = buf.len() / 4;
+                                debug_assert_eq!(pixels * 4, available);
+                                unsafe {
+                                    let src_ptr = buf.as_ptr();
+                                    let dst_ptr = rgba.as_mut_ptr();
+                                    let mut i = 0usize;
+                                    #[cfg(target_arch = "aarch64")]
+                                    {
+                                        use std::arch::aarch64::*;
+                                        #[inline(always)]
+                                        unsafe fn be16x8_to_u8(raw: uint16x8_t, v255: uint32x4_t, vbias: uint32x4_t) -> uint8x8_t {
+                                            unsafe {
+                                                let swapped = vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(raw)));
+                                                let lo = vshrq_n_u32(vmlaq_u32(vbias, vmovl_u16(vget_low_u16(swapped)), v255), 16);
+                                                let hi = vshrq_n_u32(vmlaq_u32(vbias, vmovl_u16(vget_high_u16(swapped)), v255), 16);
+                                                vmovn_u16(vcombine_u16(vmovn_u32(lo), vmovn_u32(hi)))
+                                            }
+                                        }
+                                        let v255 = vdupq_n_u32(255);
+                                        let vbias = vdupq_n_u32(32895);
+                                        while i + 8 <= pixels {
+                                            let ga16 = vld2q_u16(src_ptr.add(i * 4).cast());
+                                            let g = be16x8_to_u8(ga16.0, v255, vbias);
+                                            let a = be16x8_to_u8(ga16.1, v255, vbias);
+                                            vst4_u8(dst_ptr.add(i * 4), uint8x8x4_t(g, g, g, a));
+                                            i += 8;
+                                        }
+                                    }
+                                    while i < pixels {
+                                        let s = src_ptr.add(i * 4);
+                                        let d = dst_ptr.add(i * 4);
+                                        let g = u16be_to_u8(*s, *s.add(1));
+                                        let a = u16be_to_u8(*s.add(2), *s.add(3));
+                                        *d = g;
+                                        *d.add(1) = g;
+                                        *d.add(2) = g;
+                                        *d.add(3) = a;
+                                        i += 1;
+                                    }
+                                    rgba.set_len(pixels * 4);
+                                }
+                            }
+                            png::ColorType::Grayscale => {
+                                let pixels = buf.len() / 2;
+                                debug_assert_eq!(pixels * 4, available);
+                                unsafe {
+                                    let src_ptr = buf.as_ptr();
+                                    let dst_ptr = rgba.as_mut_ptr();
+                                    let mut i = 0usize;
+                                    #[cfg(target_arch = "aarch64")]
+                                    {
+                                        use std::arch::aarch64::*;
+                                        let v255 = vdupq_n_u32(255);
+                                        let vbias = vdupq_n_u32(32895);
+                                        let alpha = vdup_n_u8(255);
+                                        while i + 8 <= pixels {
+                                            let raw = vld1q_u8(src_ptr.add(i * 2));
+                                            let swapped = vreinterpretq_u16_u8(vrev16q_u8(raw));
+                                            let lo = vshrq_n_u32(vmlaq_u32(vbias, vmovl_u16(vget_low_u16(swapped)), v255), 16);
+                                            let hi = vshrq_n_u32(vmlaq_u32(vbias, vmovl_u16(vget_high_u16(swapped)), v255), 16);
+                                            let g = vmovn_u16(vcombine_u16(vmovn_u32(lo), vmovn_u32(hi)));
+                                            vst4_u8(dst_ptr.add(i * 4), uint8x8x4_t(g, g, g, alpha));
+                                            i += 8;
+                                        }
+                                    }
+                                    while i < pixels {
+                                        let s = src_ptr.add(i * 2);
+                                        let d = dst_ptr.add(i * 4);
+                                        let g = u16be_to_u8(*s, *s.add(1));
+                                        *d = g;
+                                        *d.add(1) = g;
+                                        *d.add(2) = g;
+                                        *d.add(3) = 255;
+                                        i += 1;
+                                    }
+                                    rgba.set_len(pixels * 4);
+                                }
+                            }
+                            png::ColorType::Indexed => unreachable!(),
+                        }
+                        image::RgbaImage::from_raw(width, height, rgba)
+                            .map(image::DynamicImage::ImageRgba8)
+                            .ok_or_else(limit)?
+                    }
+                }
+                Err(err) => decode_png_progressive(bytes, width, height, max_alloc).ok_or(err)?,
+            }
+        }
+        _ => return Err(limit()),
+    };
+
+    Ok((decoded, profile, orientation))
+}
+
+/// Expands `pixel_count` RGB8 pixels stored in `buf[..pixel_count * 3]` to RGBA8 in
+/// `buf[..pixel_count * 4]` in-place by walking backwards (using NEON `vld3q_u8`+`vst4q_u8`).
+#[inline]
+fn expand_rgb8_to_rgba8_in_place(buf: &mut [u8], pixel_count: usize) {
+    debug_assert!(buf.len() >= pixel_count * 4);
+    let mut i = pixel_count;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let ptr = buf.as_mut_ptr();
+        let alpha = vdupq_n_u8(255);
+        while i >= 16 {
+            i -= 16;
+            // Safe because `(i + 16) * 3 <= (i + 16) * 4`, and for `i >= 48` ranges don't overlap;
+            // even when overlapping (`i < 48`), `vld3q_u8` loads all 48 bytes into registers BEFORE `vst4q_u8` stores.
+            let rgb = vld3q_u8(ptr.add(i * 3));
+            let rgba = uint8x16x4_t(rgb.0, rgb.1, rgb.2, alpha);
+            vst4q_u8(ptr.add(i * 4), rgba);
+        }
+    }
+    while i > 0 {
+        i -= 1;
+        let r = buf[i * 3];
+        let g = buf[i * 3 + 1];
+        let b = buf[i * 3 + 2];
+        let d = i * 4;
+        buf[d] = r;
+        buf[d + 1] = g;
+        buf[d + 2] = b;
+        buf[d + 3] = 255;
+    }
+}
+
+/// Expands `pixel_count` Grayscale8 pixels stored in `buf[..pixel_count]` to RGBA8 in
+/// `buf[..pixel_count * 4]` in-place by walking backwards.
+#[inline]
+fn expand_luma8_to_rgba8_in_place(buf: &mut [u8], pixel_count: usize) {
+    debug_assert!(buf.len() >= pixel_count * 4);
+    let mut i = pixel_count;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let ptr = buf.as_mut_ptr();
+        let alpha = vdupq_n_u8(255);
+        while i >= 16 {
+            i -= 16;
+            let g = vld1q_u8(ptr.add(i));
+            let rgba = uint8x16x4_t(g, g, g, alpha);
+            vst4q_u8(ptr.add(i * 4), rgba);
+        }
+    }
+    while i > 0 {
+        i -= 1;
+        let g = buf[i];
+        let d = i * 4;
+        buf[d] = g;
+        buf[d + 1] = g;
+        buf[d + 2] = g;
+        buf[d + 3] = 255;
+    }
+}
+
+/// Expands `pixel_count` Grayscale+Alpha8 pixels stored in `buf[..pixel_count * 2]` to RGBA8 in
+/// `buf[..pixel_count * 4]` in-place by walking backwards.
+#[inline]
+fn expand_ga8_to_rgba8_in_place(buf: &mut [u8], pixel_count: usize) {
+    debug_assert!(buf.len() >= pixel_count * 4);
+    let mut i = pixel_count;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let ptr = buf.as_mut_ptr();
+        while i >= 16 {
+            i -= 16;
+            let ga = vld2q_u8(ptr.add(i * 2));
+            let rgba = uint8x16x4_t(ga.0, ga.0, ga.0, ga.1);
+            vst4q_u8(ptr.add(i * 4), rgba);
+        }
+    }
+    while i > 0 {
+        i -= 1;
+        let g = buf[i * 2];
+        let a = buf[i * 2 + 1];
+        let d = i * 4;
+        buf[d] = g;
+        buf[d + 1] = g;
+        buf[d + 2] = g;
+        buf[d + 3] = a;
+    }
+}
+
+/// Converts a `DynamicImage` into tightly packed RGBA8 `(width, height, Vec<u8>)` with fast
+/// SIMD / chunked paths for `Rgb8`, `Luma8`, and `LumaA8`.
+pub(crate) fn dynamic_image_into_rgba8(image: image::DynamicImage) -> (u32, u32, Vec<u8>) {
+    match image {
+        image::DynamicImage::ImageRgba8(img) => {
+            let (w, h) = img.dimensions();
+            (w, h, img.into_raw())
+        }
+        image::DynamicImage::ImageRgb8(img) => {
+            let (w, h) = img.dimensions();
+            let raw = img.into_raw();
+            (w, h, rgb8_to_rgba8(&raw))
+        }
+        image::DynamicImage::ImageLuma8(img) => {
+            let (w, h) = img.dimensions();
+            let raw = img.into_raw();
+            (w, h, luma8_to_rgba8(&raw))
+        }
+        image::DynamicImage::ImageLumaA8(img) => {
+            let (w, h) = img.dimensions();
+            let raw = img.into_raw();
+            (w, h, luma_a8_to_rgba8(&raw))
+        }
+        other => {
+            let rgba = other.into_rgba8();
+            let (w, h) = rgba.dimensions();
+            (w, h, rgba.into_raw())
+        }
+    }
+}
+
+#[inline]
+fn rgb8_to_rgba8(src: &[u8]) -> Vec<u8> {
+    let pixels = src.len() / 3;
+    let out_len = pixels * 4;
+    let mut dst = Vec::with_capacity(out_len);
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let dst_ptr: *mut u8 = dst.as_mut_ptr();
+        let src_ptr: *const u8 = src.as_ptr();
+        let alpha = vdupq_n_u8(255);
+        let mut i = 0usize;
+        while i + 16 <= pixels {
+            let rgb = vld3q_u8(src_ptr.add(i * 3));
+            let rgba = uint8x16x4_t(rgb.0, rgb.1, rgb.2, alpha);
+            vst4q_u8(dst_ptr.add(i * 4), rgba);
+            i += 16;
+        }
+        while i < pixels {
+            let s = src_ptr.add(i * 3);
+            let d = dst_ptr.add(i * 4);
+            *d = *s;
+            *d.add(1) = *s.add(1);
+            *d.add(2) = *s.add(2);
+            *d.add(3) = 255;
+            i += 1;
+        }
+        dst.set_len(out_len);
+        return dst;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        dst.resize(out_len, 255);
+        for (s, d) in src.chunks_exact(3).zip(dst.chunks_exact_mut(4)) {
+            d[0] = s[0];
+            d[1] = s[1];
+            d[2] = s[2];
+            d[3] = 255;
+        }
+        dst
+    }
+}
+
+#[inline]
+fn luma8_to_rgba8(src: &[u8]) -> Vec<u8> {
+    let pixels = src.len();
+    let out_len = pixels * 4;
+    let mut dst = Vec::with_capacity(out_len);
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let dst_ptr: *mut u8 = dst.as_mut_ptr();
+        let src_ptr: *const u8 = src.as_ptr();
+        let alpha = vdupq_n_u8(255);
+        let mut i = 0usize;
+        while i + 16 <= pixels {
+            let g = vld1q_u8(src_ptr.add(i));
+            let rgba = uint8x16x4_t(g, g, g, alpha);
+            vst4q_u8(dst_ptr.add(i * 4), rgba);
+            i += 16;
+        }
+        while i < pixels {
+            let g = *src_ptr.add(i);
+            let d = dst_ptr.add(i * 4);
+            *d = g;
+            *d.add(1) = g;
+            *d.add(2) = g;
+            *d.add(3) = 255;
+            i += 1;
+        }
+        dst.set_len(out_len);
+        return dst;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        dst.resize(out_len, 255);
+        for (&g, d) in src.iter().zip(dst.chunks_exact_mut(4)) {
+            d[0] = g;
+            d[1] = g;
+            d[2] = g;
+            d[3] = 255;
+        }
+        dst
+    }
+}
+
+#[inline]
+fn luma_a8_to_rgba8(src: &[u8]) -> Vec<u8> {
+    let pixels = src.len() / 2;
+    let out_len = pixels * 4;
+    let mut dst = Vec::with_capacity(out_len);
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let dst_ptr: *mut u8 = dst.as_mut_ptr();
+        let src_ptr: *const u8 = src.as_ptr();
+        let mut i = 0usize;
+        while i + 16 <= pixels {
+            let ga = vld2q_u8(src_ptr.add(i * 2));
+            let rgba = uint8x16x4_t(ga.0, ga.0, ga.0, ga.1);
+            vst4q_u8(dst_ptr.add(i * 4), rgba);
+            i += 16;
+        }
+        while i < pixels {
+            let g = *src_ptr.add(i * 2);
+            let a = *src_ptr.add(i * 2 + 1);
+            let d = dst_ptr.add(i * 4);
+            *d = g;
+            *d.add(1) = g;
+            *d.add(2) = g;
+            *d.add(3) = a;
+            i += 1;
+        }
+        dst.set_len(out_len);
+        return dst;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        dst.resize(out_len, 0);
+        for (s, d) in src.chunks_exact(2).zip(dst.chunks_exact_mut(4)) {
+            d[0] = s[0];
+            d[1] = s[0];
+            d[2] = s[0];
+            d[3] = s[1];
+        }
+        dst
+    }
+}
+
+/// Applies EXIF `orientation` to tightly packed RGBA8 pixels `(w, h)` using NEON 4x4 in-register
+/// transpose inside 16x16 tiles for 90°/270° rotations (fusing flips for orientations 5 & 7) and
+/// in-place `u32` ops for flips / 180° rotations.
+pub(crate) fn orient_rgba8(mut pixels: Vec<u8>, w: u32, h: u32, orientation: Orientation) -> (u32, u32, Vec<u8>) {
+    if orientation == Orientation::NoTransforms || w == 0 || h == 0 {
+        return (w, h, pixels);
+    }
+    let w_us = w as usize;
+    let h_us = h as usize;
+    debug_assert_eq!(pixels.len(), w_us * h_us * 4);
+
+    // View as `[u8; 4]` (alignment 1, zero-cost, compiles to 32-bit loads/stores).
+    let (px, rem) = pixels.as_chunks_mut::<4>();
+    debug_assert!(rem.is_empty());
+
+    match orientation {
+        Orientation::NoTransforms => (w, h, pixels),
+        Orientation::FlipHorizontal => {
+            for row in px.chunks_exact_mut(w_us) {
+                row.reverse();
+            }
+            (w, h, pixels)
+        }
+        Orientation::Rotate180 => {
+            px.reverse();
+            (w, h, pixels)
+        }
+        Orientation::FlipVertical => {
+            for y in 0..h_us / 2 {
+                let top = y * w_us;
+                let bot = (h_us - 1 - y) * w_us;
+                let (head, tail) = px.split_at_mut(bot);
+                head[top..top + w_us].swap_with_slice(&mut tail[..w_us]);
+            }
+            (w, h, pixels)
+        }
+        Orientation::Rotate90
+        | Orientation::Rotate270
+        | Orientation::Rotate90FlipH
+        | Orientation::Rotate270FlipH => {
+            let len = pixels.len();
+            let mut out: Vec<u8> = Vec::with_capacity(len);
+            let src_ptr = pixels.as_ptr().cast::<u32>();
+            let dst_ptr = out.as_mut_ptr().cast::<u32>();
+
+            // Fast 4x4 NEON transpose kernel on aarch64: transposes 4x4 u32 blocks directly in
+            // registers and writes contiguous 16-byte rows to `dst` (zero scratch array, zero
+            // scalar element-by-element scatter).
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                use std::arch::aarch64::*;
+                #[inline(always)]
+                unsafe fn transpose_4x4(r0: uint32x4_t, r1: uint32x4_t, r2: uint32x4_t, r3: uint32x4_t) -> [uint32x4_t; 4] {
+                    unsafe {
+                        let t0 = vtrn1q_u32(r0, r1);
+                        let t1 = vtrn2q_u32(r0, r1);
+                        let t2 = vtrn1q_u32(r2, r3);
+                        let t3 = vtrn2q_u32(r2, r3);
+                        let c0 = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+                        let c1 = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+                        let c2 = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+                        let c3 = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+                        [c0, c1, c2, c3]
+                    }
+                }
+
+                const TILE: usize = 32;
+                let w4 = w_us & !3;
+                let h4 = h_us & !3;
+                match orientation {
+                    Orientation::Rotate90 => {
+                        for y0 in (0..h4).step_by(TILE) {
+                            let y_end = (y0 + TILE).min(h4);
+                            for x0 in (0..w4).step_by(TILE) {
+                                let x_end = (x0 + TILE).min(w4);
+                                let mut y = y0;
+                                while y < y_end {
+                                    let dst_col = h_us - y - 4;
+                                    let mut x = x0;
+                                    while x < x_end {
+                                        // Load rows in reverse y order so transposed rows have [y+3, y+2, y+1, y].
+                                        let r0 = vld1q_u32(src_ptr.add((y + 3) * w_us + x));
+                                        let r1 = vld1q_u32(src_ptr.add((y + 2) * w_us + x));
+                                        let r2 = vld1q_u32(src_ptr.add((y + 1) * w_us + x));
+                                        let r3 = vld1q_u32(src_ptr.add(y * w_us + x));
+                                        let c = transpose_4x4(r0, r1, r2, r3);
+                                        vst1q_u32(dst_ptr.add(x * h_us + dst_col), c[0]);
+                                        vst1q_u32(dst_ptr.add((x + 1) * h_us + dst_col), c[1]);
+                                        vst1q_u32(dst_ptr.add((x + 2) * h_us + dst_col), c[2]);
+                                        vst1q_u32(dst_ptr.add((x + 3) * h_us + dst_col), c[3]);
+                                        x += 4;
+                                    }
+                                    y += 4;
+                                }
+                            }
+                        }
+                        // Edge remainders
+                        for y in 0..h_us {
+                            let dc = h_us - 1 - y;
+                            for x in w4..w_us {
+                                *dst_ptr.add(x * h_us + dc) = *src_ptr.add(y * w_us + x);
+                            }
+                        }
+                        for y in h4..h_us {
+                            let dc = h_us - 1 - y;
+                            for x in 0..w4 {
+                                *dst_ptr.add(x * h_us + dc) = *src_ptr.add(y * w_us + x);
+                            }
+                        }
+                    }
+                    Orientation::Rotate270 => {
+                        for y0 in (0..h4).step_by(TILE) {
+                            let y_end = (y0 + TILE).min(h4);
+                            for x0 in (0..w4).step_by(TILE) {
+                                let x_end = (x0 + TILE).min(w4);
+                                let mut y = y0;
+                                while y < y_end {
+                                    let mut x = x0;
+                                    while x < x_end {
+                                        let r0 = vld1q_u32(src_ptr.add(y * w_us + x));
+                                        let r1 = vld1q_u32(src_ptr.add((y + 1) * w_us + x));
+                                        let r2 = vld1q_u32(src_ptr.add((y + 2) * w_us + x));
+                                        let r3 = vld1q_u32(src_ptr.add((y + 3) * w_us + x));
+                                        let c = transpose_4x4(r0, r1, r2, r3);
+                                        let base = w_us - 1 - x;
+                                        vst1q_u32(dst_ptr.add(base * h_us + y), c[0]);
+                                        vst1q_u32(dst_ptr.add((base - 1) * h_us + y), c[1]);
+                                        vst1q_u32(dst_ptr.add((base - 2) * h_us + y), c[2]);
+                                        vst1q_u32(dst_ptr.add((base - 3) * h_us + y), c[3]);
+                                        x += 4;
+                                    }
+                                    y += 4;
+                                }
+                            }
+                        }
+                        for y in 0..h_us {
+                            for x in w4..w_us {
+                                *dst_ptr.add((w_us - 1 - x) * h_us + y) = *src_ptr.add(y * w_us + x);
+                            }
+                        }
+                        for y in h4..h_us {
+                            for x in 0..w4 {
+                                *dst_ptr.add((w_us - 1 - x) * h_us + y) = *src_ptr.add(y * w_us + x);
+                            }
+                        }
+                    }
+                    Orientation::Rotate90FlipH => {
+                        for y0 in (0..h4).step_by(TILE) {
+                            let y_end = (y0 + TILE).min(h4);
+                            for x0 in (0..w4).step_by(TILE) {
+                                let x_end = (x0 + TILE).min(w4);
+                                let mut y = y0;
+                                while y < y_end {
+                                    let mut x = x0;
+                                    while x < x_end {
+                                        let r0 = vld1q_u32(src_ptr.add(y * w_us + x));
+                                        let r1 = vld1q_u32(src_ptr.add((y + 1) * w_us + x));
+                                        let r2 = vld1q_u32(src_ptr.add((y + 2) * w_us + x));
+                                        let r3 = vld1q_u32(src_ptr.add((y + 3) * w_us + x));
+                                        let c = transpose_4x4(r0, r1, r2, r3);
+                                        vst1q_u32(dst_ptr.add(x * h_us + y), c[0]);
+                                        vst1q_u32(dst_ptr.add((x + 1) * h_us + y), c[1]);
+                                        vst1q_u32(dst_ptr.add((x + 2) * h_us + y), c[2]);
+                                        vst1q_u32(dst_ptr.add((x + 3) * h_us + y), c[3]);
+                                        x += 4;
+                                    }
+                                    y += 4;
+                                }
+                            }
+                        }
+                        for y in 0..h_us {
+                            for x in w4..w_us {
+                                *dst_ptr.add(x * h_us + y) = *src_ptr.add(y * w_us + x);
+                            }
+                        }
+                        for y in h4..h_us {
+                            for x in 0..w4 {
+                                *dst_ptr.add(x * h_us + y) = *src_ptr.add(y * w_us + x);
+                            }
+                        }
+                    }
+                    Orientation::Rotate270FlipH => {
+                        for y0 in (0..h4).step_by(TILE) {
+                            let y_end = (y0 + TILE).min(h4);
+                            for x0 in (0..w4).step_by(TILE) {
+                                let x_end = (x0 + TILE).min(w4);
+                                let mut y = y0;
+                                while y < y_end {
+                                    let dst_col = h_us - y - 4;
+                                    let mut x = x0;
+                                    while x < x_end {
+                                        let r0 = vld1q_u32(src_ptr.add((y + 3) * w_us + x));
+                                        let r1 = vld1q_u32(src_ptr.add((y + 2) * w_us + x));
+                                        let r2 = vld1q_u32(src_ptr.add((y + 1) * w_us + x));
+                                        let r3 = vld1q_u32(src_ptr.add(y * w_us + x));
+                                        let c = transpose_4x4(r0, r1, r2, r3);
+                                        let base = w_us - 1 - x;
+                                        vst1q_u32(dst_ptr.add(base * h_us + dst_col), c[0]);
+                                        vst1q_u32(dst_ptr.add((base - 1) * h_us + dst_col), c[1]);
+                                        vst1q_u32(dst_ptr.add((base - 2) * h_us + dst_col), c[2]);
+                                        vst1q_u32(dst_ptr.add((base - 3) * h_us + dst_col), c[3]);
+                                        x += 4;
+                                    }
+                                    y += 4;
+                                }
+                            }
+                        }
+                        for y in 0..h_us {
+                            let dc = h_us - 1 - y;
+                            for x in w4..w_us {
+                                *dst_ptr.add((w_us - 1 - x) * h_us + dc) = *src_ptr.add(y * w_us + x);
+                            }
+                        }
+                        for y in h4..h_us {
+                            let dc = h_us - 1 - y;
+                            for x in 0..w4 {
+                                *dst_ptr.add((w_us - 1 - x) * h_us + dc) = *src_ptr.add(y * w_us + x);
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                out.set_len(len);
+                return (h, w, out);
+            }
+
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let (src, srem) = pixels.as_chunks::<4>();
+                debug_assert!(srem.is_empty());
+                let dst_u32: &mut [std::mem::MaybeUninit<[u8; 4]>] = unsafe {
+                    std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), w_us * h_us)
+                };
+                const TILE: usize = 32;
+                for y0 in (0..h_us).step_by(TILE) {
+                    let y_end = (y0 + TILE).min(h_us);
+                    for x0 in (0..w_us).step_by(TILE) {
+                        let x_end = (x0 + TILE).min(w_us);
+                        for y in y0..y_end {
+                            let s_row = &src[y * w_us..];
+                            for x in x0..x_end {
+                                let (dx, dy) = match orientation {
+                                    Orientation::Rotate90 => (h_us - 1 - y, x),
+                                    Orientation::Rotate270 => (y, w_us - 1 - x),
+                                    Orientation::Rotate90FlipH => (y, x),
+                                    Orientation::Rotate270FlipH => (h_us - 1 - y, w_us - 1 - x),
+                                    _ => unreachable!(),
+                                };
+                                dst_u32[dy * h_us + dx].write(s_row[x]);
+                            }
+                        }
+                    }
+                }
+                unsafe { out.set_len(len) };
+                (h, w, out)
+            }
+        }
+    }
 }
 
 /// Progressive fallback for truncated Adam7-interlaced PNGs (PNG 3rd ed. § 13 "Progressive
@@ -1212,14 +2142,61 @@ fn tiff_orientation(tiff: &[u8]) -> Option<u8> {
     None
 }
 
+#[inline]
+fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let len = needle.len();
+    if len == 0 || haystack.len() < len {
+        return None;
+    }
+    let first_lower = needle[0].to_ascii_lowercase();
+    let first_upper = needle[0].to_ascii_uppercase();
+    let limit = haystack.len() - len + 1;
+    let mut i = 0usize;
+
+    #[cfg(target_arch = "aarch64")]
+    if first_lower != first_upper {
+        // ASCII letter: `(b | 0x20) == first_lower` matches both cases in 1 NEON op (16 bytes/iter).
+        unsafe {
+            use std::arch::aarch64::*;
+            let ptr = haystack.as_ptr();
+            let vmask = vdupq_n_u8(0x20);
+            let vtarget = vdupq_n_u8(first_lower);
+            while i + 16 <= limit {
+                let chunk = vld1q_u8(ptr.add(i));
+                let eq = vceqq_u8(vorrq_u8(chunk, vmask), vtarget);
+                if vmaxvq_u8(eq) != 0 {
+                    for j in i..i + 16 {
+                        let b = *ptr.add(j);
+                        if (b | 0x20) == first_lower && haystack[j..j + len].eq_ignore_ascii_case(needle) {
+                            return Some(j);
+                        }
+                    }
+                }
+                i += 16;
+            }
+        }
+    }
+
+    while i < limit {
+        let b = haystack[i];
+        if (b == first_lower || b == first_upper) && haystack[i..i + len].eq_ignore_ascii_case(needle) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Rewrites CSS Color 4 `color(display-p3 r g b [/ a])` in an SVG document to `rgb(...)` /
 /// `rgba(...)` in sRGB (`to_srgb = true`) or Display-P3 (`to_srgb = false`) for `usvg`.
 pub fn rewrite_svg_display_p3(source: &[u8], to_srgb: bool) -> Option<Vec<u8>> {
-    if !source.windows(10).any(|w| w.eq_ignore_ascii_case(b"display-p3")) {
-        return None;
-    }
+    use std::fmt::Write as _;
+    // First check `display-p3` existence; remember its position so we can skip straight to nearby
+    // `color(` without rescanning any prefix before the first `display-p3` (only up to 16 bytes
+    // before `display-p3` can hold `color(` + whitespace).
+    let first_p3 = find_ascii_ci(source, b"display-p3")?;
     let text = std::str::from_utf8(source).ok()?;
-    let lower = text.to_ascii_lowercase();
+    let text_bytes = text.as_bytes();
     let parse_chan = |tok: &str| -> Option<f64> {
         if tok.eq_ignore_ascii_case("none") {
             return Some(0.0);
@@ -1241,9 +2218,18 @@ pub fn rewrite_svg_display_p3(source: &[u8], to_srgb: bool) -> Option<Vec<u8>> {
     };
     let mut out = String::with_capacity(text.len());
     let mut pos = 0;
+    // Walk back across ASCII whitespace before `first_p3` to find any preceding `color(`.
+    let mut search_from = first_p3;
+    while search_from > 0 && text_bytes[search_from - 1].is_ascii_whitespace() {
+        search_from -= 1;
+    }
+    search_from = search_from.saturating_sub(6);
+    while search_from > 0 && !text.is_char_boundary(search_from) {
+        search_from -= 1;
+    }
     let mut changed = false;
-    while let Some(rel) = lower[pos..].find("color(") {
-        let start = pos + rel;
+    while let Some(rel) = find_ascii_ci(&text_bytes[search_from..], b"color(") {
+        let start = search_from + rel;
         let Some(end_rel) = text[start + 6..].find(')') else { break };
         let end = start + 6 + end_rel;
         let inner = text[start + 6..end].trim();
@@ -1252,7 +2238,7 @@ pub fn rewrite_svg_display_p3(source: &[u8], to_srgb: bool) -> Option<Vec<u8>> {
             None => (inner, None),
         };
         let mut parts = rgb_part.split_whitespace();
-        let replaced = match (parts.next(), parts.next(), parts.next(), parts.next(), parts.next()) {
+        let parsed = match (parts.next(), parts.next(), parts.next(), parts.next(), parts.next()) {
             (Some(cs), Some(rs), Some(gs), Some(bs), None) if cs.eq_ignore_ascii_case("display-p3") => {
                 if let (Some(r), Some(g), Some(b)) = (parse_chan(rs), parse_chan(gs), parse_chan(bs)) {
                     let (ro, go, bo) = if to_srgb {
@@ -1270,9 +2256,9 @@ pub fn rewrite_svg_display_p3(source: &[u8], to_srgb: bool) -> Option<Vec<u8>> {
                         )
                     };
                     if let Some(a_str) = alpha_part {
-                        parse_chan(a_str).map(|a| format!("rgba({ro}, {go}, {bo}, {})", a.clamp(0.0, 1.0)))
+                        parse_chan(a_str).map(|a| (ro, go, bo, Some(a.clamp(0.0, 1.0))))
                     } else {
-                        Some(format!("rgb({ro}, {go}, {bo})"))
+                        Some((ro, go, bo, None))
                     }
                 } else {
                     None
@@ -1280,14 +2266,20 @@ pub fn rewrite_svg_display_p3(source: &[u8], to_srgb: bool) -> Option<Vec<u8>> {
             }
             _ => None,
         };
-        if let Some(rep) = replaced {
+        if let Some((ro, go, bo, alpha)) = parsed {
             out.push_str(&text[pos..start]);
-            out.push_str(&rep);
+            if let Some(a) = alpha {
+                let _ = write!(out, "rgba({ro}, {go}, {bo}, {a})");
+            } else {
+                let _ = write!(out, "rgb({ro}, {go}, {bo})");
+            }
             pos = end + 1;
+            search_from = pos;
             changed = true;
         } else {
             out.push_str(&text[pos..start + 6]);
             pos = start + 6;
+            search_from = pos;
         }
     }
     if !changed {
@@ -1438,6 +2430,7 @@ mod tests {
     #[test]
     fn lru_cache_evicts_least_recently_used_and_handles_parallel_decodes() {
         let page = PageRasters::default();
+        page.cache.lock().unwrap().max_entries = 64;
         let files: Vec<Vec<u8>> = (0..66).map(photo).collect();
         // Decode 0..64, then touch 0 so 1 becomes the LRU entry.
         let r0 = page.decode(&files[0]).unwrap();
@@ -1447,7 +2440,7 @@ mod tests {
         assert_eq!(page.decode(&files[0]).unwrap().blob.id(), r0.blob.id());
         // Inserting #64 evicts #1 (not #0).
         page.decode(&files[64]).unwrap();
-        assert_eq!(page.cache.lock().unwrap().len(), MAX_CACHE_ENTRIES);
+        assert_eq!(page.cache.lock().unwrap().len(), 64);
         assert!(page.cache.lock().unwrap().contains(&CacheKey::of(&files[0])));
         assert!(!page.cache.lock().unwrap().contains(&CacheKey::of(&files[1])));
 
@@ -1465,5 +2458,164 @@ mod tests {
         });
         assert_eq!(results.len(), 8);
         assert_eq!(parallel_page.cache.lock().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn decode_lease_reuses_cached_digest_and_matches_decode() {
+        let page = PageRasters::default();
+        let file = Arc::new(photo(7));
+        let lease = page.retain_source(file.clone()).unwrap();
+        let r1 = page.decode_lease(&lease).unwrap();
+        let r2 = page.decode_lease(&lease).unwrap();
+        let r3 = page.decode(&file).unwrap();
+        assert_eq!(r1.blob.id(), r2.blob.id());
+        assert_eq!(r1.blob.id(), r3.blob.id());
+    }
+
+    #[test]
+    fn u16_to_u8_rounding_is_exact_for_all_values() {
+        for v in 0u32..=65535 {
+            let exact = ((v * 255 + 32768) / 65535) as u8;
+            let fast = ((v * 255 + 32895) >> 16) as u8;
+            assert_eq!(fast, exact, "mismatch at v={v}");
+        }
+    }
+
+    #[test]
+    fn orient_rgba8_matches_image_crate_all_orientations() {
+        for (w, h) in [(16u32, 12u32), (17u32, 13u32), (35u32, 33u32), (1u32, 5u32)] {
+            let base = image::RgbaImage::from_fn(w, h, |x, y| {
+                image::Rgba([(x * 11 + 3) as u8, (y * 17 + 7) as u8, ((x ^ y) * 5) as u8, 255 - (x as u8)])
+            });
+            for orient in [
+                Orientation::NoTransforms,
+                Orientation::FlipHorizontal,
+                Orientation::Rotate180,
+                Orientation::FlipVertical,
+                Orientation::Rotate90FlipH,
+                Orientation::Rotate90,
+                Orientation::Rotate270FlipH,
+                Orientation::Rotate270,
+            ] {
+                let mut expected = image::DynamicImage::ImageRgba8(base.clone());
+                expected.apply_orientation(orient);
+                let (ew, eh) = (expected.width(), expected.height());
+                let (aw, ah, actual) = orient_rgba8(base.as_raw().clone(), w, h, orient);
+                assert_eq!((aw, ah), (ew, eh), "dims mismatch for {w}x{h} {orient:?}");
+                assert_eq!(actual, expected.into_rgba8().into_raw(), "pixels mismatch for {w}x{h} {orient:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn direct_png_decode_and_expansion_match_image_crate() {
+        for (w, h) in [(17u32, 13u32), (64u32, 32u32)] {
+            // RGB8
+            let rgb = image::RgbImage::from_fn(w, h, |x, y| image::Rgb([(x * 9) as u8, (y * 13) as u8, (x + y) as u8]));
+            let mut bytes = Cursor::new(Vec::new());
+            rgb.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            let raster = PageRasters::default().decode(bytes.get_ref()).unwrap();
+            assert_eq!(raster.blob.data(), image::DynamicImage::ImageRgb8(rgb).into_rgba8().as_raw());
+
+            // Luma8
+            let gray = image::GrayImage::from_fn(w, h, |x, y| image::Luma([((x * 7 + y * 3) & 0xff) as u8]));
+            let mut bytes = Cursor::new(Vec::new());
+            gray.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            let raster = PageRasters::default().decode(bytes.get_ref()).unwrap();
+            assert_eq!(raster.blob.data(), image::DynamicImage::ImageLuma8(gray).into_rgba8().as_raw());
+
+            // LumaA8
+            let ga = image::GrayAlphaImage::from_fn(w, h, |x, y| image::LumaA([(x * 5) as u8, (y * 11) as u8]));
+            let mut bytes = Cursor::new(Vec::new());
+            ga.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            let raster = PageRasters::default().decode(bytes.get_ref()).unwrap();
+            assert_eq!(raster.blob.data(), image::DynamicImage::ImageLumaA8(ga).into_rgba8().as_raw());
+
+            // RGBA16
+            let rgba16 = image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::from_fn(w, h, |x, y| {
+                image::Rgba([(x * 1000) as u16, (y * 1500) as u16, ((x + y) * 700) as u16, 65535])
+            });
+            let mut bytes = Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba16(rgba16.clone()).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            let raster = PageRasters::default().decode(bytes.get_ref()).unwrap();
+            assert_eq!(raster.blob.data(), image::DynamicImage::ImageRgba16(rgba16).into_rgba8().as_raw());
+
+            // RGB16
+            let rgb16 = image::ImageBuffer::<image::Rgb<u16>, Vec<u16>>::from_fn(w, h, |x, y| {
+                image::Rgb([(x * 1000) as u16, (y * 1500) as u16, ((x + y) * 700) as u16])
+            });
+            let mut bytes = Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb16(rgb16.clone()).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            let raster = PageRasters::default().decode(bytes.get_ref()).unwrap();
+            assert_eq!(raster.blob.data(), image::DynamicImage::ImageRgb16(rgb16).into_rgba8().as_raw());
+
+            // Luma16
+            let luma16 = image::ImageBuffer::<image::Luma<u16>, Vec<u16>>::from_fn(w, h, |x, y| {
+                image::Luma([((x * 1300 + y * 900) & 0xffff) as u16])
+            });
+            let mut bytes = Cursor::new(Vec::new());
+            image::DynamicImage::ImageLuma16(luma16.clone()).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            let raster = PageRasters::default().decode(bytes.get_ref()).unwrap();
+            assert_eq!(raster.blob.data(), image::DynamicImage::ImageLuma16(luma16).into_rgba8().as_raw());
+
+            // LumaA16
+            let lumaa16 = image::ImageBuffer::<image::LumaA<u16>, Vec<u16>>::from_fn(w, h, |x, y| {
+                image::LumaA([((x * 1300) & 0xffff) as u16, ((y * 1700) & 0xffff) as u16])
+            });
+            let mut bytes = Cursor::new(Vec::new());
+            image::DynamicImage::ImageLumaA16(lumaa16.clone()).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            let raster = PageRasters::default().decode(bytes.get_ref()).unwrap();
+            assert_eq!(raster.blob.data(), image::DynamicImage::ImageLumaA16(lumaa16).into_rgba8().as_raw());
+        }
+    }
+
+    #[test]
+    fn apng_neon_blend_matches_scalar_reference() {
+        for (w, h) in [(17u32, 5u32), (64u32, 16u32)] {
+            let n = (w * h * 4) as usize;
+            let src: Vec<u8> = (0..n)
+                .map(|i| {
+                    let px = i / 4;
+                    if i % 4 == 3 {
+                        match (px / 8) % 5 {
+                            0 => 0,
+                            1 => 255,
+                            2 => 128,
+                            3 => ((px * 37) & 0xff) as u8,
+                            _ => 64,
+                        }
+                    } else {
+                        ((i * 19 + 7) & 0xff) as u8
+                    }
+                })
+                .collect();
+            for dst_alpha_mode in [0u8, 255, 180] {
+                let mut dst_neon: Vec<u8> = (0..n)
+                    .map(|i| if i % 4 == 3 { dst_alpha_mode } else { ((i * 11 + 3) & 0xff) as u8 })
+                    .collect();
+                let mut dst_ref = dst_neon.clone();
+                apng::test_blend_over_rgba_row(&src, &mut dst_neon);
+                apng::test_blend_over_rgba_row_scalar(&src, &mut dst_ref);
+                assert_eq!(dst_neon, dst_ref, "APNG blend mismatch for {w}x{h} dst_a={dst_alpha_mode}");
+            }
+        }
+    }
+
+    #[test]
+    fn rewrite_svg_display_p3_handles_negative_and_positive() {
+        let plain = b"<svg><rect width='100' height='100' fill='rgb(1,2,3)'/></svg>";
+        assert!(rewrite_svg_display_p3(plain, true).is_none());
+        let p3 = b"<svg><rect fill='color(display-p3 1 0 0)'/><circle fill='COLOR(DISPLAY-P3 0 1 0 / 0.5)'/></svg>";
+        let out = String::from_utf8(rewrite_svg_display_p3(p3, false).unwrap()).unwrap();
+        assert_eq!(out, "<svg><rect fill='rgb(255, 0, 0)'/><circle fill='rgba(0, 255, 0, 0.5)'/></svg>");
+    }
+
+    #[test]
+    fn pq_neon_matches_scalar_within_1_lsb() {
+        let buf: Vec<f32> = (0..4096 * 4).map(|i| ((i * 17) % 1009) as f32 / 1009.0).collect();
+        let (old_out, new_out) = jxl::test_pq_neon_vs_scalar(&buf, 4096 * 4);
+        assert_eq!(old_out.len(), new_out.len());
+        let max_diff = old_out.iter().zip(&new_out).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+        assert!(max_diff <= 1, "PQ NEON max_diff={max_diff}");
     }
 }

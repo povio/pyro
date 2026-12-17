@@ -4064,14 +4064,35 @@ impl PageDom {
             return self.used_font_families.borrow().as_ref().is_some_and(|(_, used)| loading.iter().any(|family| used.contains(family)));
         }
         let mut used = std::collections::HashSet::new();
+        let mut last_families = String::new();
+        let mut scratch = String::new();
         if let Ok(nodes) = dom.descendants(self.document()) {
             for id in nodes {
                 if dom.element(id).is_err() {
                     continue;
                 }
                 if let Some(families) = layout.style().computed_value(&dom, id, "font-family") {
+                    if families == last_families {
+                        continue;
+                    }
+                    last_families.clear();
+                    last_families.push_str(&families);
                     for family in families.split(',') {
-                        used.insert(family.trim().trim_matches(['"', '\'']).to_lowercase());
+                        let trimmed = family.trim().trim_matches(['"', '\'']);
+                        scratch.clear();
+                        if trimmed.is_ascii() {
+                            scratch.push_str(trimmed);
+                            scratch.make_ascii_lowercase();
+                        } else {
+                            for ch in trimmed.chars() {
+                                for lc in ch.to_lowercase() {
+                                    scratch.push(lc);
+                                }
+                            }
+                        }
+                        if !used.contains(scratch.as_str()) {
+                            used.insert(scratch.clone());
+                        }
                     }
                 }
             }
@@ -5138,18 +5159,23 @@ impl PageDom {
         self.visual_viewport_after_task();
         crate::layout_api::schedule_scroll_clamp(self);
         crate::input::update_hover_after_task(self);
-        self.url_params_helpers.borrow_mut().retain(|realm, _| {
-            self.realms.borrow().get(realm).and_then(|r| r.upgrade()).is_some_and(|r| !r.is_disposed())
-        });
-        self.header_helpers.borrow_mut().retain(|realm, _| {
-            self.realms.borrow().get(realm).and_then(|r| r.upgrade()).is_some_and(|r| !r.is_disposed())
-        });
-        self.encoding_helpers.borrow_mut().retain(|realm, _| {
-            self.realms.borrow().get(realm).and_then(|r| r.upgrade()).is_some_and(|r| !r.is_disposed())
-        });
-        self.blob_parts.borrow_mut().retain(|realm, _| {
-            self.realms.borrow().get(realm).and_then(|r| r.upgrade()).is_some_and(|r| !r.is_disposed())
-        });
+        let prune_helpers = {
+            let realms = self.realms.borrow();
+            let realm_count = realms.len();
+            realms.values().any(|r| r.upgrade().is_none_or(|r| r.is_disposed()))
+                || self.url_params_helpers.borrow().len() > realm_count
+                || self.header_helpers.borrow().len() > realm_count
+                || self.encoding_helpers.borrow().len() > realm_count
+                || self.blob_parts.borrow().len() > realm_count
+        };
+        if prune_helpers {
+            let realms = self.realms.borrow();
+            let alive = |realm: &RealmId| realms.get(realm).and_then(|r| r.upgrade()).is_some_and(|r| !r.is_disposed());
+            self.url_params_helpers.borrow_mut().retain(|realm, _| alive(realm));
+            self.header_helpers.borrow_mut().retain(|realm, _| alive(realm));
+            self.encoding_helpers.borrow_mut().retain(|realm, _| alive(realm));
+            self.blob_parts.borrow_mut().retain(|realm, _| alive(realm));
+        }
         let pending = std::mem::take(&mut *self.pending_release.borrow_mut());
         let mut dom = self.dom.borrow_mut();
         for id in pending {

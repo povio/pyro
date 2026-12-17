@@ -495,7 +495,9 @@ impl Bridge {
             *f = fetcher;
         }
         if let Ok(mut s) = self.provider.sheets.lock() {
-            s.clone_from(&snap.sheets);
+            if *s != snap.sheets {
+                s.clone_from(&snap.sheets);
+            }
         }
         self.set_frames(&snap.frames);
     }
@@ -503,6 +505,9 @@ impl Bridge {
     /// pyro: the frame table now (its frames' sheets).
     pub(crate) fn set_frames(&self, frames: &blitz_dom::FrameTable) {
         if let Ok(mut s) = self.provider.frame_sheets.lock() {
+            if frames.entries.is_empty() && s.is_empty() {
+                return;
+            }
             *s = frame_sheets(frames);
         }
     }
@@ -612,11 +617,15 @@ impl Bridge {
             if self.outstanding.load(Ordering::Acquire) == 0 {
                 // A resolve may refresh hover after clearing damage, leaving
                 // another style pass necessary. Only elide a truly clean pass.
+                // For `style_only`, `resolve_style` intentionally leaves layout
+                // damage (`damaged_descendants` / `damage`) intact for the next
+                // geometry query, so check style cleanliness only.
                 let clean = doc.try_root_element().is_some_and(|root| {
                     !root.has_dirty_descendants()
-                        && !root.has_damaged_descendants()
                         && !root.has_snapshot()
-                        && root.damage().is_some_and(|damage| damage.is_empty())
+                        && (style_only
+                            || (!root.has_damaged_descendants()
+                                && root.damage().is_some_and(|damage| damage.is_empty())))
                 });
                 return (waited, passes, clean);
             }

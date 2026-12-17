@@ -366,6 +366,10 @@ trait Sink {
     fn preserves_void_children(&self) -> bool {
         false
     }
+    /// Whether this sink reads the serialized `tag` string in `open()`/`close()`.
+    fn needs_tag(&self) -> bool {
+        false
+    }
 }
 
 struct HtmlSink<'a> {
@@ -381,6 +385,8 @@ struct HtmlSink<'a> {
     /// pyro: the document's snapshot nonce, which every element given engine attributes carries
     /// ([`NONCE_ATTRIBUTE`]).
     nonce: String,
+    /// Precomputed `state_ns(&nonce)` atom for O(1) namespace filtering per attribute.
+    state_ns: markup5ever::Namespace,
 }
 
 
@@ -417,6 +423,9 @@ fn escape_render(out: &mut String, s: &str, attr: bool) {
 }
 
 impl Sink for HtmlSink<'_> {
+    fn needs_tag(&self) -> bool {
+        true
+    }
     fn doctype(&mut self, name: &str) {
         self.out.push_str("<!DOCTYPE ");
         self.out.push_str(name);
@@ -433,13 +442,11 @@ impl Sink for HtmlSink<'_> {
             self.open.push(written);
         }
         // pyro: the engine's attributes under their nonce names ([`engine_name`]).
-        let nonce = self.nonce.clone();
-        let named = |canonical: &str| engine_name(&nonce, canonical);
         let out = &mut self.out;
         out.push('<');
         if written == Written::AsPre {
             out.push_str("pre ");
-            out.push_str(&named(TAG_ATTRIBUTE));
+            out.push_str(&engine_name(&self.nonce, TAG_ATTRIBUTE));
             out.push_str("=\"");
             out.push_str(&name.local);
             out.push('"');
@@ -451,7 +458,7 @@ impl Sink for HtmlSink<'_> {
         // them for `content: attr()`.
         let html = name.ns == ns!(html);
         for a in attrs.iter().filter(|a| {
-            *a.name.ns != *state_ns(&self.nonce) && !(html && a.name.ns == ns!() && a.name.local.starts_with("on"))
+            a.name.ns != self.state_ns && !(html && a.name.ns == ns!() && a.name.local.starts_with("on"))
         }) {
             out.push(' ');
             match &a.name.prefix {
@@ -470,19 +477,24 @@ impl Sink for HtmlSink<'_> {
         }
         if let (true, Some(name)) = (marked, self.mark) {
             out.push(' ');
-            out.push_str(&named(name));
+            out.push_str(&engine_name(&self.nonce, name));
         }
         if let Some((_, (x, y))) = self.scroll.iter().find(|(id, _)| *id == key) {
             use std::fmt::Write;
-            let _ = write!(out, " {}=\"{x}\" {}=\"{y}\"", named("data-pyro-scroll-left"), named("data-pyro-scroll-top"));
+            let _ = write!(
+                out,
+                " {}=\"{x}\" {}=\"{y}\"",
+                engine_name(&self.nonce, "data-pyro-scroll-left"),
+                engine_name(&self.nonce, "data-pyro-scroll-top")
+            );
         }
         if let Some((_, (x, y))) = self.sticky.iter().find(|(id, _)| *id == key) {
             use std::fmt::Write;
-            let _ = write!(out, " {}=\"{x} {y}\"", named("data-pyro-sticky"));
+            let _ = write!(out, " {}=\"{x} {y}\"", engine_name(&self.nonce, "data-pyro-sticky"));
         }
         if self.keyed.contains(&key) {
             use std::fmt::Write;
-            let _ = write!(out, " {}=\"{key}\"", named("data-pyro-key"));
+            let _ = write!(out, " {}=\"{key}\"", engine_name(&self.nonce, "data-pyro-key"));
         }
         out.push('>');
         if written == Written::AsPre {
@@ -584,6 +596,48 @@ impl Sink for TreeSink {
     }
 }
 
+/// Reusable scratch buffers for [`Dom::render_walk_from_with`], hoisted across
+/// per-node walks in [`Dom::render_delta_inner`] to avoid repeated allocations.
+struct RenderWalkScratch<'dom> {
+    walk_doc: u32,
+    walk_nonce: String,
+    walk_state_ns_str: String,
+    walk_state_ns: markup5ever::Namespace,
+    has_global_state: bool,
+    hosts: Vec<(u32, Scope)>,
+    tags: Vec<Cow<'dom, str>>,
+    stack: Vec<Step>,
+    attrs: Vec<RAttr<'dom>>,
+    light_indices: rustc_hash::FxHashMap<u32, usize>,
+    light_counts: rustc_hash::FxHashMap<u32, usize>,
+    selected_options: rustc_hash::FxHashMap<u32, rustc_hash::FxHashSet<u32>>,
+    host_slots: rustc_hash::FxHashMap<u32, rustc_hash::FxHashMap<&'dom str, Vec<u32>>>,
+}
+
+impl<'dom> RenderWalkScratch<'dom> {
+    fn new(dom: &Dom, walk_doc: u32, single: bool) -> Self {
+        let walk_nonce = if walk_doc != NIL { dom.snapshot_nonce(walk_doc) } else { String::new() };
+        let walk_state_ns_str = state_ns(&walk_nonce);
+        let walk_state_ns = markup5ever::Namespace::from(walk_state_ns_str.as_str());
+        let has_global_state = dom.has_any_global_render_state();
+        Self {
+            walk_doc,
+            walk_nonce,
+            walk_state_ns_str,
+            walk_state_ns,
+            has_global_state,
+            hosts: Vec::new(),
+            tags: Vec::new(),
+            stack: Vec::with_capacity(if single { 4 } else { 64 }),
+            attrs: Vec::with_capacity(16),
+            light_indices: Default::default(),
+            light_counts: Default::default(),
+            selected_options: Default::default(),
+            host_slots: Default::default(),
+        }
+    }
+}
+
 impl Dom {
     /// Serializes document `doc` for rendering (see the module docs).
     pub fn render_html(&self, doc: NodeId, opts: &RenderHtml<'_>) -> DomResult<String> {
@@ -623,6 +677,8 @@ impl Dom {
         keyed: &[u64],
     ) -> DomResult<String> {
         let nonce = self.snapshot_nonce(self.check(doc)?);
+        let state_ns_str = state_ns(&nonce);
+        let state_ns = markup5ever::Namespace::from(state_ns_str.as_str());
         let mut sink = HtmlSink {
             out: String::with_capacity(64 * 1024),
             mark: opts.mark.map(|m| m.1),
@@ -631,6 +687,7 @@ impl Dom {
             keyed,
             open: Vec::new(),
             nonce,
+            state_ns,
         };
         self.render_walk(doc, opts, &mut sink)?;
         Ok(sink.out)
@@ -761,32 +818,49 @@ impl Dom {
     /// `single`: stop after the first node written to `sink` (its own
     /// content, no subtree).
     fn render_walk_from(&self, roots: &[u32], opts: &RenderHtml<'_>, sink: &mut dyn Sink, root: u32, single: bool) {
-        // pyro: the nonce of the document walked (its engine attributes' names, [`state_ns`]).
-        let walk_nonce = roots.first().map(|&r| self.snapshot_nonce(self.n(r).owner_doc)).unwrap_or_default();
+        let walk_doc = roots.first().map(|&r| self.n(r).owner_doc).unwrap_or(NIL);
+        let mut scratch = RenderWalkScratch::new(self, walk_doc, single);
+        self.render_walk_from_with(roots, opts, sink, root, single, &mut scratch);
+    }
+
+    fn render_walk_from_with<'dom>(
+        &'dom self,
+        roots: &[u32],
+        opts: &RenderHtml<'_>,
+        sink: &mut dyn Sink,
+        root: u32,
+        single: bool,
+        scratch: &mut RenderWalkScratch<'dom>,
+    ) {
+        let needs_tag = sink.needs_tag();
+        let has_shadows = self.shadow_root_count() != 0;
+        let has_smil_classes = !self.smil_classes.is_empty();
+        let has_svg_pans = !self.svg_pans.is_empty();
+        let has_frames = !self.frame_documents.is_empty();
+        let has_csp = !self.nonces.csp_documents.is_empty();
+        let has_custom_states = self.has_internals();
+        let walk_doc = scratch.walk_doc;
+        let has_global_state = scratch.has_global_state;
         let mark = opts.mark.and_then(|(id, _)| self.check(id).ok());
-        // Shadow hosts entered: (host, the host's own scope).
-        let mut hosts: Vec<(u32, Scope)> = Vec::new();
-        // Tags of the open elements, for `close`.
-        let mut tags: Vec<String> = Vec::with_capacity(if single { 0 } else { 32 });
+        scratch.hosts.clear();
+        scratch.tags.clear();
+        scratch.stack.clear();
         // Adopted sheets rendered so far.
         let mut emitted = 0usize;
-        // The element index of each light child of a shadow host or `<details>` (`LIGHT_INDEX_ATTR`),
-        // counted once per parent: one pass over its children, however many it has.
-        let mut light_indices: rustc_hash::FxHashMap<u32, usize> = Default::default();
-        let mut light_counts: rustc_hash::FxHashMap<u32, usize> = Default::default();
-        // The selected options of each select met, worked out once (see `option_selected_cached`).
-        let mut selected_options: rustc_hash::FxHashMap<u32, rustc_hash::FxHashSet<u32>> = Default::default();
-        let mut stack = Vec::with_capacity(if single { 1 } else { 64 });
-        push_children(&mut stack, roots, NONE);
-        while let Some(step) = stack.pop() {
+        push_children(&mut scratch.stack, roots, NONE);
+        while let Some(step) = scratch.stack.pop() {
             let (n, scope) = match step {
                 Step::Synthetic(e, text, kind) => {
                     sink.text(render_key(self.id_of(e)) | SYNTHETIC_TEXT, &text, kind);
                     continue;
                 }
                 Step::Close => {
-                    let tag = tags.pop().unwrap_or_default();
-                    sink.close(&tag);
+                    if needs_tag {
+                        let tag = scratch.tags.pop().unwrap_or(Cow::Borrowed(""));
+                        sink.close(&tag);
+                    } else {
+                        sink.close("");
+                    }
                     continue;
                 }
                 Step::Adopted(key, text) => {
@@ -812,8 +886,8 @@ impl Dom {
                 Step::PiLink(key, href, sheet_key, policy, media) => {
                     let name = QualName::new(None, ns!(html), markup5ever::local_name!("link"));
                     let plain = |local: &str| Cow::Owned(QualName::new(None, ns!(), local.into()));
-                    let sheet_attr = engine_name(&walk_nonce, SHEET_ATTRIBUTE);
-                    let policy_attr = engine_name(&walk_nonce, SHEET_POLICY_ATTRIBUTE);
+                    let sheet_attr = engine_name(&scratch.walk_nonce, SHEET_ATTRIBUTE);
+                    let policy_attr = engine_name(&scratch.walk_nonce, SHEET_POLICY_ATTRIBUTE);
                     let mut attrs = Vec::with_capacity(5);
                     attrs.push(RAttr { name: plain("rel"), value: Cow::Borrowed("stylesheet"), valueless: false });
                     attrs.push(RAttr { name: plain("href"), value: Cow::Borrowed(href.as_str()), valueless: false });
@@ -831,7 +905,7 @@ impl Dom {
                 Step::DetailsSlot(key, content, kids, kids_scope, fallback_details) => {
                     let name = QualName::new(None, ns!(html), markup5ever::local_name!("slot"));
                     let marker = |name: &str| RAttr {
-                        name: Cow::Owned(QualName::new(None, state_ns(&walk_nonce).into(), name.into())),
+                        name: Cow::Owned(QualName::new(None, scratch.walk_state_ns.clone(), name.into())),
                         value: Cow::Borrowed(""),
                         valueless: true,
                     };
@@ -840,14 +914,16 @@ impl Dom {
                         attrs.push(marker(DETAILS_CONTENT_ATTR));
                     }
                     sink.open(key, "slot", &name, &attrs, false, false);
-                    tags.push("slot".into());
-                    stack.push(Step::Close);
+                    if needs_tag {
+                        scratch.tags.push(Cow::Borrowed("slot"));
+                    }
+                    scratch.stack.push(Step::Close);
                     if kids.is_empty() {
                         if let Some(details_n) = fallback_details {
-                            stack.push(Step::Synthetic(details_n, "Details".into(), TextKind::Node));
+                            scratch.stack.push(Step::Synthetic(details_n, "Details".into(), TextKind::Node));
                         }
                     } else {
-                        push_children(&mut stack, &kids, kids_scope);
+                        push_children(&mut scratch.stack, &kids, kids_scope);
                     }
                     continue;
                 }
@@ -863,7 +939,7 @@ impl Dom {
                 }
                 NodeKind::Comment(_) | NodeKind::ProcessingInstruction(_) | NodeKind::Attr(_) => {}
                 NodeKind::Document(_) | NodeKind::Fragment(_) => {
-                    self.push_dom_children(&mut stack, n, scope);
+                    self.push_dom_children(&mut scratch.stack, n, scope);
                 }
                 NodeKind::Element(e) => {
                     let html = e.is_html();
@@ -882,7 +958,7 @@ impl Dom {
                     // A slot in a shadow tree: its children are the host's light children
                     // assigned to it, else its fallback content.
                     let slot_kids = (html && local == "slot" && scope != NONE).then(|| {
-                        let (host, host_scope) = hosts[scope];
+                        let (host, host_scope) = scratch.hosts[scope];
                         let name = e.attr("name").unwrap_or("");
                         // Only the slot the root assigns that name to: a second slot of the
                         // name rendered the same children again (two nodes of one key, which
@@ -890,7 +966,21 @@ impl Dom {
                         let assigned = if self.assigns_manually(n) {
                             self.slot_assigned(n)
                         } else if self.takes_assignment(n, name) {
-                            self.slotted(host, name)
+                            let by_name = scratch.host_slots.entry(host).or_insert_with(|| {
+                                let mut map: rustc_hash::FxHashMap<&str, Vec<u32>> = Default::default();
+                                for c in self.child_idx_iter(host) {
+                                    let slot_name = match &self.n(c).kind {
+                                        NodeKind::Text(_) => Some(""),
+                                        NodeKind::Element(ce) => Some(ce.attr("slot").unwrap_or("")),
+                                        _ => None,
+                                    };
+                                    if let Some(sn) = slot_name {
+                                        map.entry(sn).or_default().push(c);
+                                    }
+                                }
+                                map
+                            });
+                            by_name.get(name).cloned().unwrap_or_default()
                         } else {
                             Vec::new()
                         };
@@ -920,11 +1010,15 @@ impl Dom {
                     // would fetch it at its first layout).
                     let image_deferred = html && local == "img" && self.image_deferred(id);
                     let image_source = (html && local == "img" && !image_deferred).then(|| self.image_source(id)).flatten();
-                    let smil_class = self
-                        .smil_classes
-                        .get(&n)
-                        .map(|atoms| atoms.as_slice().iter().map(|a| &**a).collect::<Vec<_>>().join(" "));
-                    let mut attrs: Vec<RAttr<'_>> = Vec::with_capacity(e.attrs.len() + 1);
+                    let smil_class = if has_smil_classes {
+                        self.smil_classes
+                            .get(&n)
+                            .map(|atoms| atoms.as_slice().iter().map(|a| &**a).collect::<Vec<_>>().join(" "))
+                    } else {
+                        None
+                    };
+                    let attrs = &mut scratch.attrs;
+                    attrs.clear();
                     for a in &e.attrs {
                         let name: &str = &a.name.local;
                         // pyro: a page attribute in the state namespace is the page's own: the
@@ -948,7 +1042,7 @@ impl Dom {
                                 ("iframe" | "frame", "src") => html,
                                 // An `<object>` showing a frame document: its `data` is not an image.
                                 ("object", "data" | "srcdoc") | ("embed", "src" | "srcdoc") => {
-                                    html && self.frame_documents.contains_key(&n)
+                                    html && has_frames && self.frame_documents.contains_key(&n)
                                 }
                                 ("img", "src") => image_source.is_some() || image_deferred,
                                 // pyro: a lazy `<video>` whose load waits has no `poster` there either: the
@@ -987,7 +1081,7 @@ impl Dom {
                     // Keep the reflected attribute available to CSS attribute selectors.
                     // Only the declaration parser consumes this private snapshot value.
                     // pyro: a `style` attribute CSP blocked declares nothing in the renderer too.
-                    let blocked_style = self.style_attribute_blocked_idx(n);
+                    let blocked_style = has_csp && self.style_attribute_blocked_idx(n);
                     let cascade_style: Option<Cow<'_, str>> = if blocked_style {
                         Some(Cow::Borrowed(""))
                     } else if let Some(cascade) = e.cascade_inline_style() {
@@ -1071,7 +1165,7 @@ impl Dom {
                             }
                         }
                     }
-                    if html && matches!(local, "iframe" | "frame" | "object" | "embed") {
+                    if html && has_frames && matches!(local, "iframe" | "frame" | "object" | "embed") {
                         if let Some(frame) = self.frame_documents.get(&n) {
                             // pyro: only the index of its entry in the frame table (and the
                             // entry's version, so a new document loads again).
@@ -1098,7 +1192,8 @@ impl Dom {
                     }
                     if html
                         && local == "select"
-                        && selected_options
+                        && scratch
+                            .selected_options
                             .entry(n)
                             .or_insert_with(|| self.selected_options_idx(n).into_iter().collect())
                             .is_empty()
@@ -1109,54 +1204,59 @@ impl Dom {
                             valueless: true,
                         });
                     }
-                    if html && local == "option" && self.option_selected_cached(n, &mut selected_options) {
+                    if html && local == "option" && self.option_selected_cached(n, &mut scratch.selected_options) {
                         attrs.push(RAttr { name: plain("selected"), value: Cow::Borrowed(""), valueless: true });
                     }
-                    if let Some(states) = self.render_states(n) {
+                    if let Some(states) = self.render_states_fast(n, has_global_state) {
                         attrs.push(RAttr {
                             name: Cow::Owned(QualName::new(None, STATE_NS.into(), "state".into())),
                             value: Cow::Owned(states),
                             valueless: false,
                         });
                     }
-                    if let Some(states) = self.render_custom_states(n) {
-                        attrs.push(RAttr {
-                            name: Cow::Owned(QualName::new(None, STATE_NS.into(), "custom-states".into())),
-                            value: Cow::Owned(states),
-                            valueless: false,
-                        });
+                    if has_custom_states {
+                        if let Some(states) = self.render_custom_states(n) {
+                            attrs.push(RAttr {
+                                name: Cow::Owned(QualName::new(None, STATE_NS.into(), "custom-states".into())),
+                                value: Cow::Owned(states),
+                                valueless: false,
+                            });
+                        }
                     }
                     let marker = |name: &str| RAttr {
-                        name: Cow::Owned(QualName::new(None, state_ns(&walk_nonce).into(), name.into())),
+                        name: Cow::Owned(QualName::new(None, scratch.walk_state_ns.clone(), name.into())),
                         value: Cow::Borrowed(""),
                         valueless: true,
                     };
                     if slot_kids.as_ref().is_some_and(|(_, _, assigned)| *assigned) {
                         attrs.push(marker(ASSIGNED_SLOT_ATTR));
                     }
-                    if let Some(&(tx, ty, scale)) = self.svg_pans.get(&n).filter(|_| e.name.ns == ns!(svg) && local == "svg") {
-                        attrs.push(RAttr {
-                            name: Cow::Owned(QualName::new(None, STATE_NS.into(), SVG_PAN_ATTR.into())),
-                            value: Cow::Owned(format!("{tx} {ty} {scale}")),
-                            valueless: false,
-                        });
+                    if has_svg_pans && e.name.ns == ns!(svg) && local == "svg" {
+                        if let Some(&(tx, ty, scale)) = self.svg_pans.get(&n) {
+                            attrs.push(RAttr {
+                                name: Cow::Owned(QualName::new(None, STATE_NS.into(), SVG_PAN_ATTR.into())),
+                                value: Cow::Owned(format!("{tx} {ty} {scale}")),
+                                valueless: false,
+                            });
+                        }
                     }
                     // A light child of a shadow host (rendered under the slot it is assigned to).
                     // pyro: or of a `<details>` element (its user-agent shadow tree's slots).
                     let parent = self.n(n).parent;
                     if parent != NIL
-                        && (self.n(parent).element().is_some_and(|p| p.shadow_root != NIL && !self.has_ua_shadow_idx(p.shadow_root))
+                        && ((has_shadows
+                            && self.n(parent).element().is_some_and(|p| p.shadow_root != NIL && !self.has_ua_shadow_idx(p.shadow_root)))
                             || self.renders_details_slots(parent))
                     {
-                        let count = *light_counts.entry(parent).or_insert_with(|| {
+                        let count = *scratch.light_counts.entry(parent).or_insert_with(|| {
                             let mut count = 0;
                             for child in self.child_idx_iter(parent).filter(|&c| self.n(c).is_element()) {
-                                light_indices.insert(child, count);
+                                scratch.light_indices.insert(child, count);
                                 count += 1;
                             }
                             count
                         });
-                        let index = light_indices.get(&n).copied().unwrap_or(0);
+                        let index = scratch.light_indices.get(&n).copied().unwrap_or(0);
                         attrs.push(RAttr {
                             name: Cow::Owned(QualName::new(None, STATE_NS.into(), LIGHT_INDEX_ATTR.into())),
                             value: Cow::Owned(format!("{index}/{count}")),
@@ -1166,33 +1266,52 @@ impl Dom {
                     // User-agent shadow roots render as if absent, except SVG `<use>` instances
                     // whose shadow tree provides SVG 2 selector isolation, style inheritance,
                     // `:hover`, and independent CSS animations/transitions.
-                    let rendered_shadow = e.shadow_root != NIL
+                    let rendered_shadow = has_shadows
+                        && e.shadow_root != NIL
                         && (!self.has_ua_shadow_idx(e.shadow_root) || (e.name.ns == ns!(svg) && local == "use"));
-                    let details_slots = self.renders_details_slots(n);
+                    let details_slots = html && local == "details" && self.renders_details_slots(n);
                     if rendered_shadow || details_slots {
                         attrs.push(marker(SHADOW_HOST_ATTR));
                     }
                     // pyro: the engine's attributes first, then the page's that collide with none.
-                    let nonce = self.snapshot_nonce(self.n(n).owner_doc);
+                    let doc = self.n(n).owner_doc;
+                    let nonce_owned;
+                    let nonce: &str = if doc == walk_doc {
+                        &scratch.walk_nonce
+                    } else {
+                        nonce_owned = self.snapshot_nonce(doc);
+                        &nonce_owned
+                    };
                     if attrs.len() == page_end && opts.mark.is_none() {
-                        attrs.retain(|a| page_attribute_allowed(&a.name, &[], &nonce));
+                        attrs.retain(|a| page_attribute_allowed(&a.name, &[], nonce));
                     } else {
                         let page: Vec<RAttr<'_>> = attrs.drain(..page_end).collect();
+                        let state_ns_owned;
+                        let own_state_ns: &str = if doc == walk_doc {
+                            &scratch.walk_state_ns_str
+                        } else {
+                            state_ns_owned = state_ns(nonce);
+                            &state_ns_owned
+                        };
+                        let own_state_atom = if doc == walk_doc {
+                            scratch.walk_state_ns.clone()
+                        } else {
+                            markup5ever::Namespace::from(own_state_ns)
+                        };
                         // pyro: the engine's reserved ones under their nonce names ([`engine_name`]).
                         for a in attrs.iter_mut() {
                             if a.name.ns == ns!() && a.name.local.starts_with(ENGINE_ATTRIBUTE_PREFIX) {
-                                let renamed = engine_name(&nonce, &a.name.local);
+                                let renamed = engine_name(nonce, &a.name.local);
                                 a.name = Cow::Owned(QualName::new(None, ns!(), renamed.into()));
                             } else if &*a.name.ns == STATE_NS {
                                 // pyro: and its state in the nonce namespace ([`state_ns`]).
-                                a.name = Cow::Owned(QualName::new(None, state_ns(&nonce).into(), a.name.local.clone()));
+                                a.name = Cow::Owned(QualName::new(None, own_state_atom.clone(), a.name.local.clone()));
                             }
                         }
                         // (The engine's state, in the nonce namespace, collides with no page attribute.)
-                        let own_state_ns = state_ns(&nonce);
                         let mut engine: Vec<String> = attrs
                             .iter()
-                            .filter(|a| *a.name.ns != *own_state_ns)
+                            .filter(|a| *a.name.ns != own_state_atom)
                             .map(|a| match &a.name.prefix {
                                 Some(prefix) if !prefix.is_empty() => format!("{prefix}:{}", a.name.local),
                                 _ => a.name.local.to_string(),
@@ -1202,29 +1321,31 @@ impl Dom {
                         if let Some((_, name)) = opts.mark {
                             engine.push(name.to_ascii_lowercase());
                         }
-                        attrs.extend(page.into_iter().filter(|a| page_attribute_allowed(&a.name, &engine, &nonce)));
+                        attrs.extend(page.into_iter().filter(|a| page_attribute_allowed(&a.name, &engine, nonce)));
                     }
-                    let tag = self.serialized_tag(n);
+                    let tag = if needs_tag { self.serialized_tag_cow(n) } else { Cow::Borrowed("") };
                     let void = html
                         && is_void(local)
                         && (!sink.preserves_void_children()
                             || self.n(n).first_child == NIL
                             || self.is_omitted_void_html(n, local));
-                    sink.open(render_key(id), &tag, &e.name, &attrs, mark == Some(n), void);
+                    sink.open(render_key(id), &tag, &e.name, attrs, mark == Some(n), void);
                     if single {
                         return;
                     }
                     if void {
                         continue;
                     }
-                    tags.push(tag);
-                    stack.push(Step::Close);
+                    if needs_tag {
+                        scratch.tags.push(tag);
+                    }
+                    scratch.stack.push(Step::Close);
                     if is_script || childless {
                         continue;
                     }
                     if html && local == "style" {
                         let text = (opts.style_text)(id).unwrap_or_else(|| self.child_text_content(id).into_owned());
-                        stack.push(Step::Synthetic(n, text, TextKind::Style));
+                        scratch.stack.push(Step::Synthetic(n, text, TextKind::Style));
                         continue;
                     }
                     // pyro: an SVG `<style>` whose type is not CSS has no sheet: the renderer gets it
@@ -1233,21 +1354,21 @@ impl Dom {
                         continue;
                     }
                     if html && local == "textarea" {
-                        stack.push(Step::Synthetic(n, self.value(id).unwrap_or_default(), TextKind::Textarea));
+                        scratch.stack.push(Step::Synthetic(n, self.value(id).unwrap_or_default(), TextKind::Textarea));
                         continue;
                     }
                     // pyro: a raw-text element's text is one stream to a parser: written whole (its
                     // text nodes joined), so an end tag split across nodes is seen and neutralised
                     // ([`raw_text_safe`]); element children would be text in a reparse anyway.
                     if html && matches!(local, "noembed" | "noframes") {
-                        stack.push(Step::Synthetic(n, self.child_text_content(id).into_owned(), TextKind::Node));
+                        scratch.stack.push(Step::Synthetic(n, self.child_text_content(id).into_owned(), TextKind::Node));
                         continue;
                     }
-                    if html && (matches!(local, "iframe" | "frame") || (local == "object" && self.frame_documents.contains_key(&n))) {
+                    if html && (matches!(local, "iframe" | "frame") || (local == "object" && has_frames && self.frame_documents.contains_key(&n))) {
                         continue;
                     }
                     if let Some((kids, kids_scope, _)) = slot_kids {
-                        push_children(&mut stack, &kids, kids_scope);
+                        push_children(&mut scratch.stack, &kids, kids_scope);
                     } else if details_slots {
                         // pyro: its first `<summary>` in the summary slot, everything else in the
                         // content slot (Chromium's user-agent shadow tree for `<details>`).
@@ -1257,10 +1378,10 @@ impl Dom {
                         });
                         let rest: Vec<u32> = kids.iter().copied().filter(|&k| Some(k) != summary).collect();
                         let key = render_key(id);
-                        stack.push(Step::DetailsSlot(key | DETAILS_SUMMARY_SLOT_KEY | DETAILS_CONTENT_SLOT_KEY, true, rest, scope, None));
-                        stack.push(Step::DetailsSlot(key | DETAILS_SUMMARY_SLOT_KEY, false, summary.into_iter().collect(), scope, summary.is_none().then_some(n)));
+                        scratch.stack.push(Step::DetailsSlot(key | DETAILS_SUMMARY_SLOT_KEY | DETAILS_CONTENT_SLOT_KEY, true, rest, scope, None));
+                        scratch.stack.push(Step::DetailsSlot(key | DETAILS_SUMMARY_SLOT_KEY, false, summary.into_iter().collect(), scope, summary.is_none().then_some(n)));
                     } else if rendered_shadow {
-                        hosts.push((n, scope));
+                        scratch.hosts.push((n, scope));
                         // pyro: its light `<style>` children no slot takes still style its tree scope:
                         // rendered after its shadow tree in a slot marked assigned (`<style>` boxes are
                         // `display: none`).
@@ -1271,17 +1392,17 @@ impl Dom {
                         // (the shadow tree's slots looked up once for all of them)
                         let unassigned = if styles.is_empty() { styles } else { self.unassigned_children(n, styles) };
                         if !unassigned.is_empty() {
-                            stack.push(Step::DetailsSlot(render_key(id) | UNASSIGNED_STYLE_SLOT_KEY, false, unassigned, scope, None));
+                            scratch.stack.push(Step::DetailsSlot(render_key(id) | UNASSIGNED_STYLE_SLOT_KEY, false, unassigned, scope, None));
                         }
-                        self.push_adopted(&mut stack, opts, e.shadow_root, &mut emitted);
-                        self.push_dom_children(&mut stack, e.shadow_root, hosts.len() - 1);
+                        self.push_adopted(&mut scratch.stack, opts, e.shadow_root, &mut emitted);
+                        self.push_dom_children(&mut scratch.stack, e.shadow_root, scratch.hosts.len() - 1);
                     } else {
                         if n == root && self.n(n).parent != NIL {
-                            self.push_adopted(&mut stack, opts, self.n(n).parent, &mut emitted);
+                            self.push_adopted(&mut scratch.stack, opts, self.n(n).parent, &mut emitted);
                         }
-                        self.push_dom_children(&mut stack, n, scope);
+                        self.push_dom_children(&mut scratch.stack, n, scope);
                         if n == root {
-                            self.push_pi_sheets(&mut stack, opts, self.n(n).parent);
+                            self.push_pi_sheets(&mut scratch.stack, opts, self.n(n).parent);
                         }
                     }
                 }
@@ -1637,38 +1758,54 @@ impl Dom {
         }
         // Where a node is rendered: connected to `doc`, outside elements whose
         // children are not rendered. `Err`: in an element rendered specially.
-        let rendered = |mut i: u32| -> Result<Option<bool>, ()> {
-            if !self.slot_live(i) {
+        // Memoized per node so sibling batches don't walk to the root repeatedly.
+        let mut rendered_cache: rustc_hash::FxHashMap<u32, Result<Option<bool>, ()>> = Default::default();
+        let mut rendered_trail: Vec<u32> = Vec::with_capacity(16);
+        let mut rendered = |start: u32| -> Result<Option<bool>, ()> {
+            if let Some(&cached) = rendered_cache.get(&start) {
+                return cached;
+            }
+            if !self.slot_live(start) {
                 return Ok(Some(false));
             }
-            loop {
+            rendered_trail.clear();
+            let mut i = start;
+            let res = loop {
+                if let Some(&cached) = rendered_cache.get(&i) {
+                    break cached;
+                }
                 if i == d {
-                    return Ok(Some(true));
+                    break Ok(Some(true));
                 }
                 if has_shadows && matches!(self.n(i).kind, NodeKind::Fragment(ref f) if f.shadow.is_some()) {
-                    return Ok(None);
+                    break Ok(None);
                 }
                 if let NodeKind::Element(e) = &self.n(i).kind {
                     if has_shadows && e.shadow_root != NIL {
-                        return Ok(None);
+                        break Ok(None);
                     }
                     let local: &str = &e.name.local;
                     if e.is_html() && (is_childless_html(local) || self.is_omitted_void_html(i, local) || matches!(local, "script" | "iframe" | "frame")) {
-                        return Ok(Some(false));
+                        break Ok(Some(false));
                     }
                     if e.is_html() && matches!(local, "style" | "textarea" | "link" | "slot") {
-                        return Err(());
+                        break Err(());
                     }
                     if e.name.ns == ns!(svg) && local == "script" {
-                        return Ok(Some(false));
+                        break Ok(Some(false));
                     }
                 }
+                rendered_trail.push(i);
                 let parent = self.n(i).parent;
                 if parent == NIL {
-                    return Ok(Some(false));
+                    break Ok(Some(false));
                 }
                 i = parent;
+            };
+            for &node in &rendered_trail {
+                rendered_cache.insert(node, res);
             }
+            res
         };
         // The `<style>` element `i` is or is in: its render content is its
         // sheet's text, its child text content, which only a change of its
@@ -1686,7 +1823,11 @@ impl Dom {
         };
         let mut styles: Vec<u32> = Vec::new();
         // Nodes inside a subtree that is serialized whole (an inserted one).
+        let has_inserted = !inserted.is_empty();
         let covered = |mut i: u32| {
+            if !has_inserted {
+                return false;
+            }
             i = self.n(i).parent;
             while i != NIL && i != d {
                 if inserted.contains(&i) {
@@ -1721,6 +1862,9 @@ impl Dom {
         }
         let mut ops = Vec::with_capacity(parents.len() + changed.len());
         let mut seen = rustc_hash::FxHashSet::default();
+        // Hoist walk scratch + TreeSink across all parents and changed nodes in this delta.
+        let mut walk_scratch = RenderWalkScratch::new(self, d, false);
+        let mut sink = TreeSink::default();
         for &p in &parents {
             // pyro: a `<details>` element whose children came or went renders them in its slots
             // again (its first `<summary>` may be another one): the whole tree. A change deeper in
@@ -1750,21 +1894,61 @@ impl Dom {
             }
             let kids: Vec<u32> = self.child_idx_iter(p).filter(|&k| self.render_child(k)).collect();
             let fresh: Vec<u32> = kids.iter().copied().filter(|k| inserted.contains(k)).collect();
-            let mut sink = TreeSink::default();
-            self.render_walk_from(&fresh, opts, &mut sink, NIL, false);
+            sink.tree.nodes.clear();
+            sink.tree.mark = None;
+            sink.open.clear();
+            if !fresh.is_empty() {
+                self.render_walk_from_with(&fresh, opts, &mut sink, NIL, false, &mut walk_scratch);
+            }
             ops.push(DeltaOp::Children {
                 parent: (p != d).then(|| render_key(self.id_of(p))),
                 kids: kids.iter().map(|&k| render_key(self.id_of(k))).collect(),
-                nodes: sink.tree.nodes,
+                nodes: std::mem::take(&mut sink.tree.nodes),
             });
         }
         // Validity is not local: a form or fieldset follows its controls,
         // and a required radio group spans its radios. The directionality of a
         // `dir=auto` element (or a `<bdi>`) follows its content.
+        // Deduplicate ancestor climbs so 100 changed siblings walk to the root once.
         let mut dependents = Vec::new();
+        let mut visited_state_anc: rustc_hash::FxHashSet<u32> = Default::default();
+        let mut visited_dir_anc: rustc_hash::FxHashSet<u32> = Default::default();
+        let is_radio = |e: &crate::node::ElementData| {
+            e.is_html() && &*e.name.local == "input" && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("radio"))
+        };
         for &i in changed.iter().chain(parents.iter()) {
-            self.state_dependents(i, &mut dependents);
-            self.auto_dir_ancestors(i, &mut dependents);
+            if !self.slot_live(i) {
+                continue;
+            }
+            let mut cur = self.n(i).parent;
+            while cur != NIL && visited_state_anc.insert(cur) {
+                if let Some(e) = self.n(cur).element() {
+                    if e.is_html() && matches!(&*e.name.local, "form" | "fieldset" | "select") {
+                        dependents.push(cur);
+                    }
+                }
+                cur = self.n(cur).parent;
+            }
+            if self.n(i).element().is_some_and(is_radio) {
+                let root = self.root_idx(i);
+                let mut n = root;
+                while n != NIL {
+                    if n != i && self.n(n).element().is_some_and(is_radio) {
+                        dependents.push(n);
+                    }
+                    n = self.following_in(n, root);
+                }
+            }
+            let mut k = i;
+            while k != NIL && visited_dir_anc.insert(k) {
+                if self.has_auto_directionality(k) {
+                    dependents.push(k);
+                }
+                k = match &self.n(k).kind {
+                    NodeKind::Fragment(f) if f.shadow.is_some() => f.host,
+                    _ => self.n(k).parent,
+                };
+            }
         }
         // `state_dependents` starts above the node: a form, fieldset or select that gained or lost
         // a child follows it too (WPT pseudo-classes/valid-invalid: an invalid control appended to
@@ -1830,9 +2014,11 @@ impl Dom {
             }
             // The node alone: the walk stops at the first node it writes
             // (the node's own content, not its subtree).
-            let mut sink = TreeSink::default();
-            self.render_walk_from(&[i], opts, &mut sink, NIL, true);
-            let Some(first) = sink.tree.nodes.into_iter().next() else { continue };
+            sink.tree.nodes.clear();
+            sink.tree.mark = None;
+            sink.open.clear();
+            self.render_walk_from_with(&[i], opts, &mut sink, NIL, true, &mut walk_scratch);
+            let Some(first) = sink.tree.nodes.pop() else { continue };
             if first.key != render_key(self.id_of(i)) {
                 return None;
             }
@@ -1881,11 +2067,42 @@ impl Dom {
     /// space-separated value of the [`STATE_NS`] `state` attribute; `None`
     /// for elements without any.
     fn render_states(&self, n: u32) -> Option<String> {
+        self.render_states_fast(n, self.has_any_global_render_state())
+    }
+
+    fn render_states_fast(&self, n: u32, has_global_state: bool) -> Option<String> {
         use crate::select::PseudoClass::*;
         let e = self.n(n).element()?;
         let local: &str = &e.name.local;
+        let is_html = e.is_html();
+        // Fast path for common non-control HTML elements when no rare global render state is active.
+        if !has_global_state
+            && is_html
+            && e.flags == 0
+            && matches!(
+                local,
+                "div" | "span" | "p" | "td" | "tr" | "th" | "li" | "ul" | "ol" | "a" | "table" | "tbody" | "thead"
+                    | "tfoot" | "section" | "article" | "header" | "footer" | "nav" | "main" | "aside" | "h1" | "h2"
+                    | "h3" | "h4" | "h5" | "h6" | "strong" | "em" | "b" | "i" | "small" | "code" | "pre" | "br" | "hr"
+                    | "label" | "dt" | "dd" | "dl" | "figure" | "figcaption" | "blockquote" | "html" | "body" | "head"
+                    | "meta" | "link" | "style" | "script" | "title" | "slot"
+            )
+        {
+            let mut has_special_attr = false;
+            for a in &e.attrs {
+                if a.name.ns == ns!()
+                    && matches!(&*a.name.local, "popover" | "contenteditable" | "dir")
+                {
+                    has_special_attr = true;
+                    break;
+                }
+            }
+            if !has_special_attr {
+                return None;
+            }
+        }
         let control = matches!(local, "input" | "textarea" | "select" | "button" | "output");
-        let kind = e.is_html()
+        let kind = is_html
             && (control
                 || matches!(
                     local,
@@ -1903,16 +2120,17 @@ impl Dom {
                         | "menuitemradio"
                 )
                 || e.attr("popover").is_some()
-                || self.is_popover_showing_idx(n)
-                // An interest invoker and its target (any element) carry their state.
-                || self.is_interest_source_idx(n)
-                || self.is_interest_target_idx(n)
-                || self.is_granted_idx(n)
-                || self.is_xr_overlay_idx(n)
-                || self.is_animated_image_idx(n)
-                || self.is_tool_form_active_idx(n)
-                || self.is_tool_submit_active_idx(n)
-                || self.is_navigation_source_idx(n)
+                || (has_global_state
+                    && (self.is_popover_showing_idx(n)
+                        // An interest invoker and its target (any element) carry their state.
+                        || self.is_interest_source_idx(n)
+                        || self.is_interest_target_idx(n)
+                        || self.is_granted_idx(n)
+                        || self.is_xr_overlay_idx(n)
+                        || self.is_animated_image_idx(n)
+                        || self.is_tool_form_active_idx(n)
+                        || self.is_tool_submit_active_idx(n)
+                        || self.is_navigation_source_idx(n)))
                 || e.flags & crate::node::element_flags::FORM_ASSOCIATED != 0);
         let editable = e.attr("contenteditable").is_some();
         // An image button (`<input type=image>`) is laid out like `<img>`:
@@ -1922,22 +2140,28 @@ impl Dom {
             || local == "video"
             || local == "object"
             || (local == "input" && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("image")));
-        let natural = (e.is_html() && is_image).then(|| self.natural_size(self.id_of(n))).flatten();
+        let natural = (is_html && is_image).then(|| self.natural_size(self.id_of(n))).flatten();
         // The directionality of an element whose content decides it (`dir=auto`, `<bdi>`).
         let auto_dir = self.has_auto_directionality(n).then(|| self.directionality_idx(n));
         // A custom element not defined yet is not `:defined`.
         let undefined = !e.is_defined();
         // pyro: the scope of an active element-scoped view transition (`Dom::set_view_transition_scope`).
-        let scope = self.view_transition_scope_idx(n);
+        let scope = if has_global_state { self.view_transition_scope_idx(n) } else { None };
         // pyro: a root whose view transition is active, and its types (`Dom::set_view_transition_active`).
-        let vt_active = self.view_transition_active_idx(n);
-        let fullscreen = self.is_fullscreen_idx(n);
-        let picture_in_picture = self.is_picture_in_picture_idx(n);
-        let is_media = e.is_html() && matches!(local, "audio" | "video");
+        let vt_active = if has_global_state { self.view_transition_active_idx(n) } else { None };
+        let fullscreen = has_global_state && self.is_fullscreen_idx(n);
+        let picture_in_picture = has_global_state && self.is_picture_in_picture_idx(n);
+        let is_media = is_html && matches!(local, "audio" | "video");
         if !kind && !editable && natural.is_none() && auto_dir.is_none() && !undefined && scope.is_none() && vt_active.is_none() && !fullscreen && !picture_in_picture && !is_media {
             return None;
         }
         let mut out = String::new();
+        let push_state = |out: &mut String, s: &str| {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(s);
+        };
         if undefined {
             out.push_str("undefined");
         }
@@ -1948,59 +2172,118 @@ impl Dom {
             out.push_str(&format!("natural={w},{h}"));
         }
         if let Some(dir) = auto_dir {
-            if !out.is_empty() {
-                out.push(' ');
-            }
-            out.push_str(match dir {
-                crate::direction::Direction::Ltr => "dir=ltr",
-                crate::direction::Direction::Rtl => "dir=rtl",
-            });
+            push_state(
+                &mut out,
+                match dir {
+                    crate::direction::Direction::Ltr => "dir=ltr",
+                    crate::direction::Direction::Rtl => "dir=rtl",
+                },
+            );
         }
-        for (pc, name) in [
-            (Valid, "valid"),
-            (Invalid, "invalid"),
-            (Indeterminate, "indeterminate"),
-            (Required, "required"),
-            (Optional, "optional"),
-            (ReadWrite, "read-write"),
-            (PlaceholderShown, "placeholder-shown"),
-            (Default, "default"),
-            (Open, "open"),
-            (Modal, "modal"),
-            (PopoverOpen, "popover-open"),
-            (InterestSource, "interest-source"),
-            (InterestTarget, "interest-target"),
-            (Granted, "granted"),
-            (XrOverlay, "xr-overlay"),
-            (AnimatedImage, "animated-image"),
-            (ToolFormActive, "tool-form-active"),
-            (ToolSubmitActive, "tool-submit-active"),
-            (Filtered, "filtered"),
-            (ActiveOption, "active-option"),
-            (NavigationSource, "navigation-source"),
-            (InRange, "in-range"),
-            (OutOfRange, "out-of-range"),
-            (UserValid, "user-valid"),
-            (UserInvalid, "user-invalid"),
-            // `:enabled`/`:disabled` with what Blitz cannot derive from the element alone: options
-            // and optgroups, fieldsets, and controls a disabled fieldset or optgroup disables.
-            (Enabled, "enabled"),
-            (Disabled, "disabled"),
-        ] {
-            if self.matches_state(n, &pc) {
-                if !out.is_empty() {
-                    out.push(' ');
+        // Mutually exclusive & tag-gated pseudo-class checks to avoid redundant constraint
+        // validation / descendant walks and global-table probes on every form control.
+        let form_or_ctrl = is_html
+            && (control
+                || matches!(local, "form" | "fieldset")
+                || e.flags & crate::node::element_flags::FORM_ASSOCIATED != 0);
+        if form_or_ctrl {
+            let mut is_valid = false;
+            let mut is_invalid = false;
+            if self.matches_state(n, &Valid) {
+                is_valid = true;
+                push_state(&mut out, "valid");
+            } else if self.matches_state(n, &Invalid) {
+                is_invalid = true;
+                push_state(&mut out, "invalid");
+            }
+            if local == "input" || local == "progress" {
+                if self.matches_state(n, &Indeterminate) {
+                    push_state(&mut out, "indeterminate");
                 }
-                out.push_str(name);
+            }
+            if matches!(local, "input" | "textarea" | "select") {
+                if self.matches_state(n, &Required) {
+                    push_state(&mut out, "required");
+                } else if self.matches_state(n, &Optional) {
+                    push_state(&mut out, "optional");
+                }
+            }
+            if matches!(local, "input" | "textarea") {
+                if self.matches_state(n, &PlaceholderShown) {
+                    push_state(&mut out, "placeholder-shown");
+                }
+            }
+            if local == "input" {
+                if self.matches_state(n, &InRange) {
+                    push_state(&mut out, "in-range");
+                } else if self.matches_state(n, &OutOfRange) {
+                    push_state(&mut out, "out-of-range");
+                }
+            }
+            if e.control().is_some_and(|c| c.user_validity) {
+                if is_valid {
+                    push_state(&mut out, "user-valid");
+                } else if is_invalid {
+                    push_state(&mut out, "user-invalid");
+                }
+            }
+        } else if is_html && local == "progress" && self.matches_state(n, &Indeterminate) {
+            push_state(&mut out, "indeterminate");
+        }
+        if editable || (is_html && matches!(local, "input" | "textarea")) {
+            if self.matches_state(n, &ReadWrite) {
+                push_state(&mut out, "read-write");
+            }
+        }
+        if is_html
+            && (matches!(local, "input" | "button" | "option" | "menuitemcheckbox" | "menuitemradio")
+                || e.flags & crate::node::element_flags::FORM_ASSOCIATED != 0)
+            && self.matches_state(n, &Default)
+        {
+            push_state(&mut out, "default");
+        }
+        if is_html && matches!(local, "details" | "dialog" | "select" | "input" | "menuitem") {
+            if self.matches_state(n, &Open) {
+                push_state(&mut out, "open");
+            }
+        }
+        if has_global_state {
+            for (pc, name) in [
+                (Modal, "modal"),
+                (PopoverOpen, "popover-open"),
+                (InterestSource, "interest-source"),
+                (InterestTarget, "interest-target"),
+                (Granted, "granted"),
+                (XrOverlay, "xr-overlay"),
+                (AnimatedImage, "animated-image"),
+                (ToolFormActive, "tool-form-active"),
+                (ToolSubmitActive, "tool-submit-active"),
+                (Filtered, "filtered"),
+                (ActiveOption, "active-option"),
+                (NavigationSource, "navigation-source"),
+            ] {
+                if self.matches_state(n, &pc) {
+                    push_state(&mut out, name);
+                }
+            }
+        }
+        // `:enabled`/`:disabled` with what Blitz cannot derive from the element alone: options
+        // and optgroups, fieldsets, and controls a disabled fieldset or optgroup disables.
+        if is_html
+            && (control
+                || matches!(local, "fieldset" | "option" | "optgroup")
+                || e.flags & crate::node::element_flags::FORM_ASSOCIATED != 0)
+        {
+            if self.matches_state(n, &Enabled) {
+                push_state(&mut out, "enabled");
+            } else if self.matches_state(n, &Disabled) {
+                push_state(&mut out, "disabled");
             }
         }
         // pyro: a dialog in the top layer, modal or kept there for its `overlay` transition: the
         // UA sheet lays it out as a modal dialog (`:-moz-topmost-modal`).
-        if self.is_dialog_in_top_layer_idx(n) {
-            if !out.is_empty() {
-                out.push(' ');
-            }
-            out.push_str("dialog-in-top-layer");
+        if has_global_state && self.is_dialog_in_top_layer_idx(n) {
+            push_state(&mut out, "dialog-in-top-layer");
         }
         if fullscreen {
             if !out.is_empty() {
@@ -2096,56 +2379,6 @@ impl Dom {
         }
     }
 
-    /// Elements whose [`Dom::render_states`] a change at `i` can change
-    /// besides `i`: the forms, fieldsets and selects around it, and every
-    /// radio when `i` is one (a renamed radio leaves one group for another).
-    fn state_dependents(&self, i: u32, out: &mut Vec<u32>) {
-        if !self.slot_live(i) {
-            return;
-        }
-        let mut cur = self.n(i).parent;
-        while cur != NIL {
-            if let Some(e) = self.n(cur).element() {
-                if e.is_html() && matches!(&*e.name.local, "form" | "fieldset" | "select") {
-                    out.push(cur);
-                }
-            }
-            cur = self.n(cur).parent;
-        }
-        let is_radio = |e: &crate::node::ElementData| {
-            e.is_html() && &*e.name.local == "input" && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("radio"))
-        };
-        if self.n(i).element().is_some_and(is_radio) {
-            let root = self.root_idx(i);
-            let mut n = root;
-            while n != NIL {
-                if n != i && self.n(n).element().is_some_and(is_radio) {
-                    out.push(n);
-                }
-                n = self.following_in(n, root);
-            }
-        }
-    }
-
-    /// The inclusive ancestors of `i` whose directionality comes from their
-    /// content ([`Dom::has_auto_directionality`]): a change at `i` can change
-    /// their `dir` state token.
-    fn auto_dir_ancestors(&self, i: u32, out: &mut Vec<u32>) {
-        if !self.slot_live(i) {
-            return;
-        }
-        let mut k = i;
-        while k != NIL {
-            if self.has_auto_directionality(k) {
-                out.push(k);
-            }
-            k = match &self.n(k).kind {
-                NodeKind::Fragment(f) if f.shadow.is_some() => f.host,
-                _ => self.n(k).parent,
-            };
-        }
-    }
-
     /// Whether child `k` appears in the render tree (as itself).
     fn render_child(&self, k: u32) -> bool {
         match &self.n(k).kind {
@@ -2163,35 +2396,17 @@ impl Dom {
     fn takes_assignment(&self, slot: u32, name: &str) -> bool {
         let root = self.root_idx(slot);
         match &self.n(root).kind {
-            NodeKind::Fragment(f) if f.shadow.is_some() && f.flags & crate::node::shadow_flags::MANUAL_SLOTS == 0 => {}
-            _ => return false,
-        }
-        let mut cur = self.n(root).first_child;
-        while cur != NIL {
-            if self.is_slot(cur) && self.n(cur).element().and_then(|e| e.attr("name")).unwrap_or("") == name {
-                return cur == slot;
+            NodeKind::Fragment(f) if f.shadow.is_some() && f.flags & crate::node::shadow_flags::MANUAL_SLOTS == 0 => {
+                self.find_named_slot_cached(root, name) == Some(slot)
             }
-            cur = self.following_in(cur, root);
+            _ => false,
         }
-        false
     }
 
     /// Whether `slot`'s shadow root assigns its slots manually (`HTMLSlotElement.assign()`).
     fn assigns_manually(&self, slot: u32) -> bool {
         matches!(&self.n(self.root_idx(slot)).kind,
             NodeKind::Fragment(f) if f.shadow.is_some() && f.flags & crate::node::shadow_flags::MANUAL_SLOTS != 0)
-    }
-
-    /// Light children of `host` assigned to the slot named `name` (the
-    /// default slot takes text and children without a `slot` attribute).
-    fn slotted(&self, host: u32, name: &str) -> Vec<u32> {
-        self.child_idx_iter(host)
-            .filter(|&c| match &self.n(c).kind {
-                NodeKind::Text(_) => name.is_empty(),
-                NodeKind::Element(e) => e.attr("slot").unwrap_or("") == name,
-                _ => false,
-            })
-            .collect()
     }
 }
 

@@ -144,7 +144,7 @@ impl Nel {
         &self,
         url: &Url,
         method: &Method,
-        referrer: Option<&Url>,
+        referrer: impl FnOnce() -> Option<Url>,
         headers: &HeaderMap,
         started: Instant,
         outcome: Outcome,
@@ -186,7 +186,7 @@ impl Nel {
         let body = if same_origin {
             NelBody {
                 sampling_fraction: fraction,
-                referrer: referrer.map(strip).unwrap_or_default(),
+                referrer: referrer().as_ref().map(strip).unwrap_or_default(),
                 server_ip: String::new(),
                 protocol: protocol.to_owned(),
                 method: method.as_str().to_owned(),
@@ -574,7 +574,7 @@ mod tests {
         nel.record(
             &Url::parse(url).unwrap(),
             &Method::GET,
-            None,
+            || None,
             h,
             Instant::now(),
             Outcome::Response { status, protocol: http::Version::HTTP_11 },
@@ -623,7 +623,7 @@ mod tests {
         nel.record(
             &Url::parse("https://www.a.test/q").unwrap(),
             &Method::GET,
-            None,
+            || None,
             &HeaderMap::new(),
             Instant::now(),
             Outcome::Failure { phase: "dns", kind: "dns.name_not_resolved" },

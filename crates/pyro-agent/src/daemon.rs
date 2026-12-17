@@ -6,22 +6,18 @@
 //! or the idle timeout expires.
 
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use pyro_cdp::engine::BrowserProfile;
-use pyro_cdp::serve::{EngineReuse, ThreadPerConnection};
-use pyro_cdp::server::{Server, ServerConfig};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 
 use crate::client::{meta_path, session_dir, socket_path};
 use crate::protocol::{
-    CommandRequest, CommandResponse, SessionInitConfig, SessionMeta, PROTOCOL_VERSION,
+    CommandRequest, CommandResponse, DeferredData, SessionInitConfig, SessionMeta, PROTOCOL_VERSION,
 };
 use crate::security::SecurityGuard;
 use crate::session::AgentSession;
@@ -85,26 +81,12 @@ async fn run_daemon(init: SessionInitConfig) -> Result<(), String> {
     let cwd = std::env::current_dir().ok();
     let guard = SecurityGuard::new(init.security.clone(), cwd.as_deref())?;
 
-    // Start in-process pyro-cdp server on 127.0.0.1:0 unless --ws was provided.
-    let ws_url = if let Some(ref ws) = init.ws {
-        ws.clone()
+    // Connect directly to an in-process Browser<EngineHost> unless --ws was provided.
+    let mut session = if let Some(ref ws) = init.ws {
+        AgentSession::connect(ws, init.clone(), guard).await?
     } else {
-        let profile = BrowserProfile::default();
-        let factory = ThreadPerConnection::without_spare(profile).reuse(EngineReuse::Off);
-        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-        let server = Server::bind(addr, ServerConfig::default(), factory)
-            .await
-            .map_err(|e| format!("bind internal CDP server: {e}"))?;
-        let local = server
-            .local_addr()
-            .map_err(|e| format!("internal CDP local_addr: {e}"))?;
-        tokio::spawn(async move {
-            let _ = server.run().await;
-        });
-        format!("ws://{local}/")
+        AgentSession::connect_local(init.clone(), guard).await?
     };
-
-    let mut session = AgentSession::connect(&ws_url, init.clone(), guard).await?;
 
     let listener = UnixListener::bind(&sock)
         .map_err(|e| format!("bind socket '{}': {e}", sock.display()))?;
@@ -114,7 +96,8 @@ async fn run_daemon(init: SessionInitConfig) -> Result<(), String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    write_meta(&meta, &init, started_at, &session.active_url());
+    let mut last_written_url = session.active_url();
+    write_meta(&meta, &init, started_at, &last_written_url);
 
     let idle_secs = init.idle_timeout_secs.unwrap_or(DEFAULT_IDLE_TIMEOUT_SECS);
     let idle_dur = Duration::from_secs(idle_secs.max(5));
@@ -151,7 +134,8 @@ async fn run_daemon(init: SessionInitConfig) -> Result<(), String> {
 
         let (r, mut w) = stream.into_split();
         let mut reader = BufReader::new(r);
-        let mut line = String::new();
+        let mut line = String::with_capacity(512);
+        let mut resp_buf: Vec<u8> = Vec::with_capacity(1024);
         while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -172,16 +156,27 @@ async fn run_daemon(init: SessionInitConfig) -> Result<(), String> {
                 }
                 Err(e) => CommandResponse::err(0, 2, format!("invalid request JSON: {e}")),
             };
-            let out = serde_json::to_string(&resp).unwrap_or_else(|_| {
-                format!(
+            resp_buf.clear();
+            if resp.write_json(&mut resp_buf).is_err() {
+                resp_buf.clear();
+                let fallback = format!(
                     "{{\"v\":{PROTOCOL_VERSION},\"id\":0,\"ok\":false,\"exitCode\":1,\"error\":\"serialize failed\"}}"
-                )
-            });
-            let _ = w.write_all(out.as_bytes()).await;
-            let _ = w.write_all(b"\n").await;
+                );
+                resp_buf.extend_from_slice(fallback.as_bytes());
+            }
+            resp_buf.push(b'\n');
+            let _ = w.write_all(&resp_buf).await;
             let _ = w.flush().await;
+            if resp_buf.capacity() > 256 * 1024 {
+                resp_buf.clear();
+                resp_buf.shrink_to(16 * 1024);
+            }
 
-            write_meta(&meta, &init, started_at, &session.active_url());
+            let cur_url = session.active_url();
+            if cur_url != last_written_url {
+                write_meta(&meta, &init, started_at, &cur_url);
+                last_written_url = cur_url;
+            }
             line.clear();
             if should_exit {
                 break;
@@ -218,7 +213,12 @@ async fn handle_request(
             return CommandResponse::err(req.id, 2, "batch requires an array of commands");
         };
         let bail = req.args.get("bail").and_then(Value::as_bool).unwrap_or(true);
-        let mut results = Vec::with_capacity(items.len());
+        let want_data = req.want_data;
+        let mut results: Vec<Box<serde_json::value::RawValue>> = if want_data {
+            Vec::with_capacity(items.len())
+        } else {
+            Vec::new()
+        };
         let mut lines = Vec::new();
         let mut all_ok = true;
         for (idx, item) in items.iter().enumerate() {
@@ -230,10 +230,15 @@ async fn handle_request(
                 args: item.get("args").cloned().unwrap_or(Value::Null),
                 explicit_security: None,
                 cwd: req.cwd.clone(),
+                want_data,
             };
             let r = if sub_req.cmd == "close" {
                 *should_exit = true;
-                CommandResponse::ok(sub_req.id, "Closed session", json!({ "closed": true }))
+                CommandResponse::ok(
+                    sub_req.id,
+                    "Closed session",
+                    if want_data { json!({ "closed": true }) } else { Value::Null },
+                )
             } else {
                 session.execute(&sub_req).await
             };
@@ -243,7 +248,11 @@ async fn handle_request(
             } else if let Some(ref e) = r.error {
                 lines.push(format!("ERROR: {e}"));
             }
-            results.push(serde_json::to_value(&r).unwrap_or(Value::Null));
+            if want_data {
+                if let Ok(raw) = r.to_raw_value() {
+                    results.push(raw);
+                }
+            }
             if !ok {
                 all_ok = false;
                 if bail {
@@ -251,7 +260,18 @@ async fn handle_request(
                 }
             }
         }
-        let mut resp = CommandResponse::ok(req.id, lines.join("\n"), json!({ "results": results }));
+        let mut resp = if want_data {
+            #[derive(serde::Serialize)]
+            struct BatchData {
+                results: Vec<Box<serde_json::value::RawValue>>,
+            }
+            let raw = serde_json::value::to_raw_value(&BatchData { results }).ok();
+            let mut r = CommandResponse::ok(req.id, lines.join("\n"), Value::Null);
+            r.deferred_data = raw.map(DeferredData::Raw);
+            r
+        } else {
+            CommandResponse::ok(req.id, lines.join("\n"), Value::Null)
+        };
         if !all_ok {
             resp.ok = false;
             resp.exit_code = 1;

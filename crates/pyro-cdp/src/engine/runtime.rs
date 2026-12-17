@@ -18,25 +18,43 @@ pub(crate) fn context_id(realm: RealmId) -> ExecutionContextId {
     i64::from(realm.0)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ContextAuxData<'a> {
+    is_default: bool,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    frame_id: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ContextDescription<'a> {
+    id: ExecutionContextId,
+    origin: &'a str,
+    name: &'a str,
+    unique_id: String,
+    aux_data: ContextAuxData<'a>,
+}
+
 /// `Runtime.ExecutionContextDescription` for a realm of `frame_id`.
-pub(crate) fn context_description(
+pub(crate) fn context_description<'a>(
     realm: RealmId,
-    world: Option<&str>,
-    origin: &str,
-    frame_id: &str,
-) -> serde_json::Value {
-    let origin = if origin == "null" { "" } else { origin };
-    json!({
-        "id": context_id(realm),
-        "origin": origin,
-        "name": world.unwrap_or(""),
-        "uniqueId": format!("{}", realm.0),
-        "auxData": {
-            "isDefault": world.is_none(),
-            "type": if world.is_none() { "default" } else { "isolated" },
-            "frameId": frame_id,
+    world: Option<&'a str>,
+    origin: &'a str,
+    frame_id: &'a str,
+) -> ContextDescription<'a> {
+    ContextDescription {
+        id: context_id(realm),
+        origin: if origin == "null" { "" } else { origin },
+        name: world.unwrap_or(""),
+        unique_id: realm.0.to_string(),
+        aux_data: ContextAuxData {
+            is_default: world.is_none(),
+            kind: if world.is_none() { "default" } else { "isolated" },
+            frame_id,
         },
-    })
+    }
 }
 
 /// Most `awaitPromise` replies that may wait for settlement per connection.
@@ -762,6 +780,16 @@ struct PropertyDescriptor {
     symbol: Option<RemoteObject>,
 }
 
+#[inline]
+fn is_canonical_u32_index(s: &str) -> bool {
+    let b = s.as_bytes();
+    match b {
+        [b'0'] => true,
+        [b'1'..=b'9', rest @ ..] => rest.iter().all(u8::is_ascii_digit) && s.parse::<u32>().is_ok(),
+        _ => false,
+    }
+}
+
 fn iife_function_source(expr: &str) -> Option<&str> {
     let t = expr.trim();
     if t.ends_with(")()")
@@ -939,9 +967,13 @@ impl EngineHost {
                 continue;
             };
             for r in &realms {
+                #[derive(Serialize)]
+                struct ContextCreated<'a> {
+                    context: &'a ContextDescription<'a>,
+                }
                 let origin = r.realm.origin().unwrap_or_default();
                 let context = context_description(r.realm.id(), r.world.as_deref(), &origin, &info.id.0);
-                self.event("Runtime.executionContextCreated", &json!({ "context": context }), session_id);
+                self.event("Runtime.executionContextCreated", &ContextCreated { context: &context }, session_id);
             }
         }
     }
@@ -1214,10 +1246,7 @@ impl EngineHost {
                 continue;
             }
             let name = flat.get_index(name_idx).ok().and_then(|n| n.as_string()).unwrap_or_default();
-            if p.non_indexed_properties_only
-                && !has_sym
-                && name.parse::<u32>().is_ok_and(|i| i.to_string() == name)
-            {
+            if p.non_indexed_properties_only && !has_sym && is_canonical_u32_index(&name) {
                 continue;
             }
             let prop_i = result.len();
@@ -1363,9 +1392,15 @@ impl EngineHost {
 
     /// `Runtime.bindingCalled` to the page's sessions that added the binding.
     pub(super) fn on_binding_called(&mut self, page: PageKey, realm_id: RealmId, name: String, payload: String) {
-        let params = json!({ "name": name, "payload": payload, "executionContextId": context_id(realm_id) });
-        let sessions = self.sessions_of(page, |s| s.bindings.contains(&name));
-        self.event_to("Runtime.bindingCalled", &params, &sessions);
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Params<'a> {
+            name: &'a str,
+            payload: &'a str,
+            execution_context_id: ExecutionContextId,
+        }
+        let params = Params { name: &name, payload: &payload, execution_context_id: context_id(realm_id) };
+        self.event_to_page(page, |s| s.bindings.contains(&name), "Runtime.bindingCalled", &params);
     }
 
     pub(super) fn on_console(
@@ -1377,6 +1412,18 @@ impl EngineHost {
         timestamp: f64,
         stack: Option<String>,
     ) {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ConsoleParams<'a> {
+            #[serde(rename = "type")]
+            ty: &'static str,
+            args: &'a [RemoteObject],
+            execution_context_id: i64,
+            timestamp: f64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            stack_trace: Option<&'a crate::runtime_protocol::StackTrace>,
+        }
+
         let sessions = self.sessions_of(page, |s| s.runtime_enabled);
         if sessions.is_empty() {
             return;
@@ -1384,6 +1431,37 @@ impl EngineHost {
         let Some(realm) = self.realm(page, realm_id) else { return };
         let Ok(scope) = realm.scope() else { return };
         let context = context_id(realm_id);
+        let stack_trace = stack.as_deref().map(console_stack);
+
+        if sessions.len() == 1 {
+            let session_id = &sessions[0];
+            let Some(session) = self.sessions.get(session_id) else { return };
+            let handles = session.handles.clone();
+            let mut remote_args = Vec::with_capacity(args.len());
+            for arg in &args {
+                let value = arg.get(&scope);
+                let remote = remote::describe(&scope, value, false)
+                    .map(|mut d| {
+                        if d.keep.is_some() {
+                            remote::add_preview(&scope, value, &mut d.remote);
+                        }
+                        d
+                    })
+                    .and_then(|d| remote::register(d, &handles, context, None))
+                    .unwrap_or_else(|_| RemoteObject::undefined());
+                remote_args.push(remote);
+            }
+            let params = ConsoleParams {
+                ty: level.cdp_type(),
+                args: &remote_args,
+                execution_context_id: context,
+                timestamp,
+                stack_trace: stack_trace.as_ref(),
+            };
+            self.event("Runtime.consoleAPICalled", &params, session_id);
+            return;
+        }
+
         // Described once for every session; objects carry a preview, as in
         // Chrome (Playwright renders console text for objects from it).
         let described: Vec<Option<(RemoteObject, Option<Rc<Persistent>>)>> = args
@@ -1397,8 +1475,6 @@ impl EngineHost {
                 Some((d.remote, d.keep.map(Rc::new)))
             })
             .collect();
-        // Parsed once for every session.
-        let stack_trace = stack.map(|s| console_stack(&s));
         for session_id in sessions {
             let Some(session) = self.sessions.get(&session_id) else { continue };
             let handles = session.handles.clone();
@@ -1410,20 +1486,25 @@ impl EngineHost {
                     .and_then(|(remote, keep)| remote::register_shared(remote, keep, &handles, context, None));
                 remote_args.push(remote.unwrap_or_else(|_| RemoteObject::undefined()));
             }
-            let mut params = json!({
-                "type": level.cdp_type(),
-                "args": remote_args,
-                "executionContextId": context,
-                "timestamp": timestamp,
-            });
-            if let Some(trace) = stack_trace.as_ref() {
-                params["stackTrace"] = json!(trace);
-            }
+            let params = ConsoleParams {
+                ty: level.cdp_type(),
+                args: &remote_args,
+                execution_context_id: context,
+                timestamp,
+                stack_trace: stack_trace.as_ref(),
+            };
             self.event("Runtime.consoleAPICalled", &params, &session_id);
         }
     }
 
     pub(super) fn on_exception(&mut self, page: PageKey, realm_id: RealmId, exception: JsException, timestamp: f64) {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ExceptionThrownParams<'a> {
+            timestamp: f64,
+            exception_details: &'a crate::runtime_protocol::ExceptionDetails,
+        }
+
         let sessions = self.sessions_of(page, |s| s.runtime_enabled);
         if sessions.is_empty() {
             return;
@@ -1432,13 +1513,8 @@ impl EngineHost {
         let Ok(scope) = realm.scope() else { return };
         let exception_id = self.next_exception_id();
         let details = remote::exception_details(&scope, &exception, exception_id, Some(context_id(realm_id)));
-        for session_id in sessions {
-            self.event(
-                "Runtime.exceptionThrown",
-                &json!({ "timestamp": timestamp, "exceptionDetails": details }),
-                &session_id,
-            );
-        }
+        let params = ExceptionThrownParams { timestamp, exception_details: &details };
+        self.event_to("Runtime.exceptionThrown", &params, &sessions);
     }
 }
 

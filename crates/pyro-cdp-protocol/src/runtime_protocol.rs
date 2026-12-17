@@ -9,6 +9,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+#[cfg(test)]
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -127,8 +128,31 @@ fn format_number_cow(n: f64) -> Cow<'static, str> {
         "80", "81", "82", "83", "84", "85", "86", "87", "88", "89",
         "90", "91", "92", "93", "94", "95", "96", "97", "98", "99",
     ];
-    if n >= 0.0 && n < 100.0 && n.fract() == 0.0 {
-        return Cow::Borrowed(SMALL[n as usize]);
+    if n.fract() == 0.0 {
+        if n >= 0.0 && n < 100.0 {
+            return Cow::Borrowed(SMALL[n as usize]);
+        }
+        if n.abs() <= 9_007_199_254_740_991.0 {
+            let mut buf = [0u8; 24];
+            let mut pos = buf.len();
+            let i = n as i64;
+            let neg = i < 0;
+            let mut v = i.unsigned_abs();
+            loop {
+                pos -= 1;
+                buf[pos] = b'0' + (v % 10) as u8;
+                v /= 10;
+                if v == 0 {
+                    break;
+                }
+            }
+            if neg {
+                pos -= 1;
+                buf[pos] = b'-';
+            }
+            // SAFETY: only ASCII digits and '-' were written.
+            return Cow::Owned(unsafe { std::str::from_utf8_unchecked(&buf[pos..]) }.to_owned());
+        }
     }
     Cow::Owned(format_number(n))
 }
@@ -212,13 +236,19 @@ fn split_location(location: &str) -> (&str, Option<i64>, Option<i64>) {
 /// format Playwright splits into name/message/stack for `pageerror` and
 /// evaluation errors. Line/column are printed 1-based like V8.
 pub fn v8_style_description(name: &str, message: &str, frames: &[CallFrame]) -> String {
-    let mut out = if message.is_empty() { name.to_owned() } else { format!("{name}: {message}") };
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(name.len() + message.len() + 2 + frames.len() * 48);
+    out.push_str(name);
+    if !message.is_empty() {
+        out.push_str(": ");
+        out.push_str(message);
+    }
     for f in frames {
         let function = if f.function_name.is_empty() { "<anonymous>" } else { &f.function_name };
         if f.url.is_empty() {
-            out.push_str(&format!("\n    at {function} (native)"));
+            let _ = write!(out, "\n    at {function} (native)");
         } else {
-            out.push_str(&format!("\n    at {function} ({}:{}:{})", f.url, f.line_number + 1, f.column_number + 1));
+            let _ = write!(out, "\n    at {function} ({}:{}:{})", f.url, f.line_number + 1, f.column_number + 1);
         }
     }
     out
@@ -241,6 +271,134 @@ pub struct CallArgument {
 
 fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Box<RawValue>>, D::Error> {
     Box::<RawValue>::deserialize(d).map(Some)
+}
+
+/// Zero-allocation borrowed argument of `Runtime.callFunctionOn`.
+#[derive(Debug, Clone)]
+pub struct CallArgumentRef<'a> {
+    /// Raw JSON slice of `value`, already validated by [`parse_call_arguments`].
+    pub value: Option<&'a str>,
+    pub unserializable_value: Option<Cow<'a, str>>,
+    pub object_id: Option<Cow<'a, str>>,
+}
+
+/// Decoded borrowed argument from [`CallArgumentRef::decode`].
+#[derive(Debug, Clone)]
+pub enum BorrowedArgument<'a> {
+    Undefined,
+    /// Validated JSON text slice.
+    Json(&'a str),
+    Number(f64),
+    BigInt(&'a str),
+    Object(&'a str),
+}
+
+impl<'a> CallArgumentRef<'a> {
+    pub fn decode(&'a self) -> CdpResult<BorrowedArgument<'a>> {
+        match (self.value, self.unserializable_value.as_deref(), self.object_id.as_deref()) {
+            (None, None, None) => Ok(BorrowedArgument::Undefined),
+            (Some(v), None, None) => Ok(BorrowedArgument::Json(v)),
+            (None, Some(u), None) => match parse_unserializable(u)? {
+                Argument::Number(n) => Ok(BorrowedArgument::Number(n)),
+                Argument::BigInt(d) => Ok(BorrowedArgument::BigInt(d)),
+                _ => unreachable!(),
+            },
+            (None, None, Some(id)) => Ok(BorrowedArgument::Object(id)),
+            _ => Err(CdpError::invalid_params("Only one of value, unserializableValue or objectId may be set")),
+        }
+    }
+}
+
+/// Fast parser for a JSON array of `Runtime.callFunctionOn` arguments into
+/// borrowed [`CallArgumentRef`]s without `serde_json` overhead on the common path.
+pub fn parse_call_arguments<'a>(raw: &'a str) -> Option<Vec<CallArgumentRef<'a>>> {
+    let b = raw.as_bytes();
+    let mut i = crate::msg::skip_json_ws(b, 0);
+    if b.get(i) != Some(&b'[') {
+        return None;
+    }
+    i = crate::msg::skip_json_ws(b, i + 1);
+    if b.get(i) == Some(&b']') {
+        return (crate::msg::skip_json_ws(b, i + 1) == b.len()).then(Vec::new);
+    }
+    let mut out = Vec::with_capacity(4);
+    loop {
+        if b.get(i) != Some(&b'{') {
+            return None;
+        }
+        i = crate::msg::skip_json_ws(b, i + 1);
+        let mut value: Option<&'a str> = None;
+        let mut unserializable_value: Option<Cow<'a, str>> = None;
+        let mut object_id: Option<Cow<'a, str>> = None;
+        if b.get(i) != Some(&b'}') {
+            loop {
+                let (key, next) = crate::msg::scan_plain_str(raw, i)?;
+                i = crate::msg::skip_json_ws(b, next);
+                if b.get(i) != Some(&b':') {
+                    return None;
+                }
+                i = crate::msg::skip_json_ws(b, i + 1);
+                match key {
+                    "value" => {
+                        if value.is_some() {
+                            return None;
+                        }
+                        let end = crate::msg::skip_json_value(b, i, 0)?;
+                        value = Some(&raw[i..end]);
+                        i = end;
+                    }
+                    "unserializableValue" => {
+                        if unserializable_value.is_some() {
+                            return None;
+                        }
+                        if b[i..].starts_with(b"null") {
+                            i += 4;
+                        } else {
+                            let (v, end) = crate::msg::scan_plain_str(raw, i)?;
+                            unserializable_value = Some(Cow::Borrowed(v));
+                            i = end;
+                        }
+                    }
+                    "objectId" => {
+                        if object_id.is_some() {
+                            return None;
+                        }
+                        if b[i..].starts_with(b"null") {
+                            i += 4;
+                        } else {
+                            let (v, end) = crate::msg::scan_plain_str(raw, i)?;
+                            object_id = Some(Cow::Borrowed(v));
+                            i = end;
+                        }
+                    }
+                    _ => {
+                        i = crate::msg::skip_json_value(b, i, 0)?;
+                    }
+                }
+                i = crate::msg::skip_json_ws(b, i);
+                match b.get(i) {
+                    Some(&b',') => i = crate::msg::skip_json_ws(b, i + 1),
+                    Some(&b'}') => {
+                        i = crate::msg::skip_json_ws(b, i + 1);
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+        } else {
+            i = crate::msg::skip_json_ws(b, i + 1);
+        }
+        out.push(CallArgumentRef { value, unserializable_value, object_id });
+        match b.get(i) {
+            Some(&b',') => i = crate::msg::skip_json_ws(b, i + 1),
+            Some(&b']') => {
+                i = crate::msg::skip_json_ws(b, i + 1);
+                break;
+            }
+            _ => return None,
+        }
+    }
+    (i == b.len()).then_some(out)
 }
 
 /// Decoded argument, ready to convert into an engine value.
@@ -297,16 +455,24 @@ fn is_bigint_literal(digits: &str) -> bool {
 /// reused. Every entry is threaded on two intrusive lists, one per execution
 /// context and one per object group, so releasing a context or group visits
 /// only the entries it releases.
+const INLINE_CONTEXTS: usize = 64;
+
 pub struct HandleTable<H> {
     slots: Vec<Slot<H>>,
     free: Vec<u32>,
     len: usize,
-    /// First entry of each execution context's list.
-    contexts: HashMap<ExecutionContextId, u32>,
+    /// Direct-indexed heads for common small non-negative execution context IDs
+    /// (`0..INLINE_CONTEXTS`), avoiding hashing on 99%+ of inserts/releases.
+    inline_contexts: [u32; INLINE_CONTEXTS],
+    /// Overflow map for execution context IDs outside `0..INLINE_CONTEXTS`.
+    contexts: crate::fast_hash::FastMap<ExecutionContextId, u32>,
     /// Interned object groups; a group's slot is freed with its last entry.
     groups: Vec<Option<Group>>,
     free_groups: Vec<u32>,
-    group_ids: HashMap<Rc<str>, u32>,
+    group_ids: crate::fast_hash::FastMap<Rc<str>, u32>,
+    /// 1-slot MRU cache for `intern_group` (Playwright reuses the same group name
+    /// across thousands of consecutive handles).
+    last_group: u32,
     budget: HandleBudget,
 }
 
@@ -426,6 +592,33 @@ fn format_object_id(context: ExecutionContextId, n: u64) -> String {
     unsafe { std::str::from_utf8_unchecked(&buf[pos..]) }.to_owned()
 }
 
+/// Accumulates canonical decimal digits (no leading zeros unless the number is
+/// zero). Up to 19 digits cannot overflow a `u64`; longer runs are checked.
+#[inline]
+fn parse_canonical_digits(d: &[u8]) -> Option<u64> {
+    if d.is_empty() || (d.len() > 1 && d[0] == b'0') {
+        return None;
+    }
+    let mut v = 0u64;
+    if d.len() <= 19 {
+        for &c in d {
+            let digit = c.wrapping_sub(b'0');
+            if digit > 9 {
+                return None;
+            }
+            v = v * 10 + u64::from(digit);
+        }
+    } else {
+        for &c in d {
+            if !c.is_ascii_digit() {
+                return None;
+            }
+            v = v.checked_mul(10)?.checked_add(u64::from(c - b'0'))?;
+        }
+    }
+    Some(v)
+}
+
 /// Splits `"<context>.<n>"` into its two integers, accepting only the
 /// canonical spelling the table hands out (no `+`, no leading zeros).
 fn parse_object_id(id: &str) -> Option<(ExecutionContextId, u64)> {
@@ -433,28 +626,16 @@ fn parse_object_id(id: &str) -> Option<(ExecutionContextId, u64)> {
     let dot = b.iter().position(|&c| c == b'.')?;
     let ctx_b = &b[..dot];
     let n_b = &b[dot + 1..];
-    if ctx_b.is_empty() || n_b.is_empty() {
-        return None;
-    }
-    let (neg, ctx_digits) = if ctx_b[0] == b'-' {
-        let rest = &ctx_b[1..];
-        if rest.is_empty() || rest == b"0" {
-            return None;
+    let (neg, ctx_digits) = match ctx_b.split_first() {
+        Some((b'-', rest)) => {
+            if rest == b"0" {
+                return None;
+            }
+            (true, rest)
         }
-        (true, rest)
-    } else {
-        (false, ctx_b)
+        _ => (false, ctx_b),
     };
-    if ctx_digits.len() > 1 && ctx_digits[0] == b'0' {
-        return None;
-    }
-    let mut ctx_abs = 0u64;
-    for &c in ctx_digits {
-        if !c.is_ascii_digit() {
-            return None;
-        }
-        ctx_abs = ctx_abs.checked_mul(10)?.checked_add(u64::from(c - b'0'))?;
-    }
+    let ctx_abs = parse_canonical_digits(ctx_digits)?;
     let context = if neg {
         if ctx_abs == (i64::MAX as u64) + 1 {
             i64::MIN
@@ -464,17 +645,7 @@ fn parse_object_id(id: &str) -> Option<(ExecutionContextId, u64)> {
     } else {
         i64::try_from(ctx_abs).ok()?
     };
-    if n_b.len() > 1 && n_b[0] == b'0' {
-        return None;
-    }
-    let mut n = 0u64;
-    for &c in n_b {
-        if !c.is_ascii_digit() {
-            return None;
-        }
-        n = n.checked_mul(10)?.checked_add(u64::from(c - b'0'))?;
-    }
-    Some((context, n))
+    Some((context, parse_canonical_digits(n_b)?))
 }
 
 fn not_found() -> CdpError {
@@ -491,10 +662,12 @@ impl<H> HandleTable<H> {
             slots: Vec::new(),
             free: Vec::new(),
             len: 0,
-            contexts: HashMap::new(),
+            inline_contexts: [NIL; INLINE_CONTEXTS],
+            contexts: Default::default(),
             groups: Vec::new(),
             free_groups: Vec::new(),
-            group_ids: HashMap::new(),
+            group_ids: Default::default(),
+            last_group: NIL,
             budget,
         }
     }
@@ -505,6 +678,25 @@ impl<H> HandleTable<H> {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    #[inline]
+    fn context_head_slot(&mut self, context: ExecutionContextId) -> &mut u32 {
+        if (0..INLINE_CONTEXTS as ExecutionContextId).contains(&context) {
+            &mut self.inline_contexts[context as usize]
+        } else {
+            self.contexts.entry(context).or_insert(NIL)
+        }
+    }
+
+    #[inline]
+    fn remove_context_head(&mut self, context: ExecutionContextId) -> Option<u32> {
+        if (0..INLINE_CONTEXTS as ExecutionContextId).contains(&context) {
+            let head = std::mem::replace(&mut self.inline_contexts[context as usize], NIL);
+            (head != NIL).then_some(head)
+        } else {
+            self.contexts.remove(&context)
+        }
     }
 
     pub fn insert(&mut self, context: ExecutionContextId, group: Option<&str>, handle: H) -> CdpResult<String> {
@@ -524,7 +716,7 @@ impl<H> HandleTable<H> {
         };
         let group = group.map_or(NIL, |name| self.intern_group(name));
         let mut entry = Entry { context, group, handle, in_context: UNLINKED, in_group: UNLINKED };
-        let head = self.contexts.entry(context).or_insert(NIL);
+        let head = self.context_head_slot(context);
         entry.in_context.next = std::mem::replace(head, index);
         if entry.in_context.next != NIL {
             self.entry_mut(entry.in_context.next).in_context.prev = index;
@@ -545,7 +737,15 @@ impl<H> HandleTable<H> {
     }
 
     fn intern_group(&mut self, name: &str) -> u32 {
+        if self.last_group != NIL {
+            if let Some(Some(g)) = self.groups.get(self.last_group as usize) {
+                if &*g.name == name {
+                    return self.last_group;
+                }
+            }
+        }
         if let Some(&id) = self.group_ids.get(name) {
+            self.last_group = id;
             return id;
         }
         let name: Rc<str> = Rc::from(name);
@@ -561,6 +761,7 @@ impl<H> HandleTable<H> {
             }
         };
         self.group_ids.insert(name, id);
+        self.last_group = id;
         id
     }
 
@@ -607,6 +808,9 @@ impl<H> HandleTable<H> {
 
     pub fn release_group(&mut self, group: &str) -> usize {
         let Some(id) = self.group_ids.remove(group) else { return 0 };
+        if self.last_group == id {
+            self.last_group = NIL;
+        }
         let mut index = self.groups[id as usize].take().expect("live group").head;
         self.free_groups.push(id);
         let mut released = 0;
@@ -622,7 +826,7 @@ impl<H> HandleTable<H> {
 
     /// Drops every handle of a destroyed execution context.
     pub fn release_context(&mut self, context: ExecutionContextId) -> usize {
-        let Some(mut index) = self.contexts.remove(&context) else { return 0 };
+        let Some(mut index) = self.remove_context_head(context) else { return 0 };
         let mut released = 0;
         while index != NIL {
             let next = self.entry_mut(index).in_context.next;
@@ -643,10 +847,12 @@ impl<H> HandleTable<H> {
             }
         }
         self.len = 0;
+        self.inline_contexts.fill(NIL);
         self.contexts.clear();
         self.groups.clear();
         self.free_groups.clear();
         self.group_ids.clear();
+        self.last_group = NIL;
     }
 
     /// Frees slot `index` and unlinks it from its group and context lists
@@ -660,8 +866,8 @@ impl<H> HandleTable<H> {
         let Link { prev, next } = entry.in_context;
         if unlink_context {
             match (prev, next) {
-                (NIL, NIL) => drop(self.contexts.remove(&entry.context)),
-                (NIL, next) => drop(self.contexts.insert(entry.context, next)),
+                (NIL, NIL) => drop(self.remove_context_head(entry.context)),
+                (NIL, next) => *self.context_head_slot(entry.context) = next,
                 (prev, next) => self.entry_mut(prev).in_context.next = next,
             }
         }
@@ -683,6 +889,9 @@ impl<H> HandleTable<H> {
             if g.len == 0 {
                 let name = self.groups[entry.group as usize].take().expect("live group").name;
                 self.group_ids.remove(&name);
+                if self.last_group == entry.group {
+                    self.last_group = NIL;
+                }
                 self.free_groups.push(entry.group);
             }
         }
@@ -717,9 +926,15 @@ impl<H> HandleTable<H> {
             }
             seen
         };
-        assert_eq!(self.contexts.len(), by_context.len());
+        let inline_live = self.inline_contexts.iter().filter(|&&h| h != NIL).count();
+        assert_eq!(inline_live + self.contexts.len(), by_context.len());
         for (context, expected) in &by_context {
-            assert_eq!(&walk(self.contexts[context], |e| e.in_context), expected);
+            let head = if (0..INLINE_CONTEXTS as ExecutionContextId).contains(context) {
+                self.inline_contexts[*context as usize]
+            } else {
+                self.contexts[context]
+            };
+            assert_eq!(&walk(head, |e| e.in_context), expected);
         }
         assert_eq!(self.groups.iter().filter(|g| g.is_some()).count(), by_group.len());
         assert_eq!(self.group_ids.len(), by_group.len());

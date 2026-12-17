@@ -217,57 +217,55 @@
     return apply(wmGet, storageBacking, [v]);
   };
 
-  // headers: [helpers, the step completing Headers.prototype once its
-  // members are installed].
-  const headersPopulated = (proto) => {
-    const entries = proto.entries;
-    defineProperty(proto, symbolIterator, { __proto__: null, value: entries, writable: true, configurable: true });
-    defineProperty(proto, 'forEach', { __proto__: null, value: forEachOf(entries), writable: true, enumerable: true, configurable: true });
-  };
-  // WebIDL default iterator objects: one "Headers Iterator" prototype per
-  // realm inheriting %IteratorPrototype%, whose `next` runs the iterator's
-  // own native step (kept out of reach of page script).
   const weakMapGet = WeakMap.prototype.get, weakMapSet = WeakMap.prototype.set;
-  const headersIteratorSteps = new WeakMap();
-  const headersIteratorPrototype = create(iteratorPrototypeOfArrays);
-  defineProperty(headersIteratorPrototype, 'next', { __proto__: null, value: {
-    next() {
-      const step = apply(weakMapGet, headersIteratorSteps, [this]);
-      if (step === undefined) throw new TypeError_('next called on an object that is not a Headers Iterator');
-      return step();
-    },
-  }.next, writable: true, enumerable: true, configurable: true });
-  defineProperty(headersIteratorPrototype, toStringTag, { __proto__: null, value: 'Headers Iterator', configurable: true });
-  const headersHelpers = {
-    iterator(next) {
-      const iterator = create(headersIteratorPrototype);
-      apply(weakMapSet, headersIteratorSteps, [iterator, next]);
-      return iterator;
-    },
-    fill(init, convert) {
-      const result = [];
-      if ((typeof init !== 'object' && typeof init !== 'function') || init === null)
-        throw new TypeError_('Headers init must be an object');
-      const method = init[symbolIterator];
-      if (method !== undefined && method !== null) {
-        if (typeof method !== 'function') throw new TypeError_('Invalid iterator');
-        for (const pair of { [symbolIterator]() { return apply(method, init, []); } }) {
-          if ((typeof pair !== 'object' && typeof pair !== 'function') || pair === null)
-            throw new TypeError_('Header entry must be an iterable pair');
-          const values = [];
-          for (const value of pair) append(values, convert(value));
-          append(result, values);
-        }
-      } else {
-        for (const key of ownKeys(init)) {
-          if (getOwnPropertyDescriptor(init, key)?.enumerable) {
-            const name = convert(key);
-            append(result, [name, convert(init[key])]);
+  // headers: factory(convert) -> [helpers, headersPopulated, headersIteratorPopulated]
+  const headers = (convert) => {
+    const populated = (proto) => {
+      const entries = proto.entries;
+      defineProperty(proto, symbolIterator, { __proto__: null, value: entries, writable: true, configurable: true });
+      defineProperty(proto, 'forEach', { __proto__: null, value: forEachOf(entries), writable: true, enumerable: true, configurable: true });
+    };
+    const iteratorPopulated = (iteratorPrototype) => {
+      delete iteratorPrototype.constructor;
+      setPrototypeOf(iteratorPrototype, iteratorPrototypeOfArrays);
+      defineProperty(iteratorPrototype, toStringTag, { __proto__: null, value: 'Headers Iterator', configurable: true });
+    };
+    const isByteStr = (s) => {
+      for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) > 255) return false;
+      return true;
+    };
+    const asByteStr = (v) => (typeof v === 'string' && isByteStr(v) ? v : convert(v));
+    const helpers = {
+      fill(init) {
+        const result = [];
+        if ((typeof init !== 'object' && typeof init !== 'function') || init === null)
+          throw new TypeError_('Headers init must be an object');
+        const method = init[symbolIterator];
+        if (method !== undefined && method !== null) {
+          if (typeof method !== 'function') throw new TypeError_('Invalid iterator');
+          for (const pair of { [symbolIterator]() { return apply(method, init, []); } }) {
+            if ((typeof pair !== 'object' && typeof pair !== 'function') || pair === null)
+              throw new TypeError_('Header entry must be an iterable pair');
+            const values = [];
+            for (const value of pair) append(values, asByteStr(value));
+            if (values.length !== 2) throw new TypeError_('Header entry must have two items');
+            append(result, values[0]);
+            append(result, values[1]);
+          }
+        } else {
+          for (const key of ownKeys(init)) {
+            if (getOwnPropertyDescriptor(init, key)?.enumerable) {
+              const name = asByteStr(key);
+              const value = asByteStr(init[key]);
+              append(result, name);
+              append(result, value);
+            }
           }
         }
-      }
-      return result;
-    },
+        return result;
+      },
+    };
+    return [helpers, populated, iteratorPopulated];
   };
 
   const fontFeatureMap = (proto) => {
@@ -371,18 +369,35 @@
   // @@iterator, each item converted as it comes. Blobs stay objects (the
   // native side reads them), buffer sources become Uint8Arrays over their
   // bytes, anything else a USVString.
-  const blobSize = getOwnPropertyDescriptor(Blob.prototype, 'size').get;
+  // Captured via `after_populate::<Blob>` so Blob is not materialized eagerly.
+  let blobSize;
+  const blobPopulated = (proto) => {
+    blobSize = getOwnPropertyDescriptor(proto, 'size').get;
+  };
   const bufferLength = getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get;
   // SharedArrayBuffer.prototype, also where the global is not exposed (a context that is not
-  // cross-origin isolated): pages still get shared buffers from a shared WebAssembly.Memory.
-  const sharedProto = typeof SharedArrayBuffer === 'function' ? SharedArrayBuffer.prototype : (() => {
-    // (A JSC without shared Wasm memory hands out an ArrayBuffer instead: not a shared one.)
-    try {
-      const proto = getPrototypeOf(new WebAssembly.Memory({ initial: 0, maximum: 0, shared: true }).buffer);
-      return proto === ArrayBuffer.prototype ? undefined : proto;
-    } catch (_) { return undefined; }
-  })();
-  const sharedLength = sharedProto ? getOwnPropertyDescriptor(sharedProto, 'byteLength').get : undefined;
+  // cross-origin isolated): resolved lazily on first non-ArrayBuffer check so realm creation
+  // never allocates a shared WebAssembly.Memory.
+  let _sharedInit = false, _sharedLength, _growable;
+  const initShared = () => {
+    if (_sharedInit) return;
+    _sharedInit = true;
+    let proto;
+    if (typeof SharedArrayBuffer === 'function') {
+      proto = SharedArrayBuffer.prototype;
+    } else {
+      try {
+        const p = getPrototypeOf(new WebAssembly.Memory({ initial: 0, maximum: 0, shared: true }).buffer);
+        proto = p === ArrayBuffer.prototype ? undefined : p;
+      } catch (_) {}
+    }
+    if (proto) {
+      _sharedLength = getOwnPropertyDescriptor(proto, 'byteLength')?.get;
+      _growable = getOwnPropertyDescriptor(proto, 'growable')?.get;
+    }
+  };
+  const sharedLength = () => { initShared(); return _sharedLength; };
+  const growable = () => { initShared(); return _growable; };
   const isView = ArrayBuffer.isView;
   const typedArrayProto = getPrototypeOf(Uint8Array_.prototype);
   const viewBuffer = getOwnPropertyDescriptor(typedArrayProto, 'buffer').get;
@@ -398,7 +413,6 @@
     return new Uint8Array_(apply(viewBuffer, value, []), apply(viewOffset, value, []), length);
   };
   const resizable = getOwnPropertyDescriptor(ArrayBuffer.prototype, 'resizable')?.get;
-  const growable = sharedProto ? getOwnPropertyDescriptor(sharedProto, 'growable')?.get : undefined;
   // Returns true if `value` is a fixed-length BufferSource (rejects resizable ArrayBuffers and growable SharedArrayBuffers).
   const checkFixedBufferSource = value => {
     let buffer;
@@ -409,9 +423,10 @@
         apply(bufferLength, value, []);
         buffer = value;
       } catch (_) {
-        if (!sharedLength) return false;
+        const sl = sharedLength();
+        if (!sl) return false;
         try {
-          apply(sharedLength, value, []);
+          apply(sl, value, []);
           buffer = value;
         } catch (_) {
           return false;
@@ -421,22 +436,50 @@
     let variable = false;
     if (resizable) {
       try { variable = apply(resizable, buffer, []); }
-      catch (_) { if (growable) variable = apply(growable, buffer, []); }
+      catch (_) { const g = growable(); if (g) variable = apply(g, buffer, []); }
     }
     if (variable) throw new TypeError_('Resizable or growable buffers are not allowed here.');
     return true;
   };
+  const bindCall = Function.prototype.call.bind.bind(Function.prototype.call);
+  const callViewName = bindCall(viewName), callViewBuffer = bindCall(viewBuffer);
+  const callViewLength = bindCall(viewLength), callDataViewBuffer = bindCall(dataViewBuffer);
+  const callBufferLength = bindCall(bufferLength);
+  const callResizable = resizable ? bindCall(resizable) : undefined;
+  // Returns true if `value` is a non-shared fixed-length BufferSource (zero-copy safe),
+  // false if it is shared (caller falls back to privateDecoderView), or throws TypeError.
+  const decodeFastCheck = value => {
+    let buffer = value;
+    if (isView(value)) {
+      buffer = callViewName(value) === undefined ? callDataViewBuffer(value) : callViewBuffer(value);
+    }
+    try {
+      callBufferLength(buffer);
+      if (callResizable && callResizable(buffer)) throw new TypeError_('Expected a fixed-length buffer');
+      return true;
+    } catch (error) {
+      if (error instanceof TypeError_) throw error;
+      const sl = sharedLength();
+      if (sl) {
+        try {
+          apply(sl, buffer, []);
+          return false;
+        } catch (_) {}
+      }
+      throw new TypeError_('Expected a BufferSource');
+    }
+  };
   // Web IDL [AllowShared] Uint8Array, without [AllowResizable].
   const encodeIntoCapacity = view => {
-    if (apply(viewName, view, []) !== 'Uint8Array') throw new TypeError_('Expected a Uint8Array');
-    const buffer = apply(viewBuffer, view, []);
+    if (callViewName(view) !== 'Uint8Array') throw new TypeError_('Expected a Uint8Array');
+    const buffer = callViewBuffer(view);
     let variable = false;
-    if (resizable) {
-      try { variable = apply(resizable, buffer, []); }
-      catch (_) { if (growable) variable = apply(growable, buffer, []); }
+    if (callResizable) {
+      try { variable = callResizable(buffer); }
+      catch (_) { const g = growable(); if (g) variable = apply(g, buffer, []); }
     }
     if (variable) throw new TypeError_('Expected a fixed-length backing buffer');
-    return apply(viewLength, view, []);
+    return callViewLength(view);
   };
   // WebCodecs uses fixed BufferSources, including shared buffers and views.
   // Use brand-checking intrinsic getters so an overridden buffer or byteLength
@@ -449,11 +492,12 @@
     let shared = false, length;
     try { length = apply(bufferLength, buffer, []); }
     catch (error) {
-      if (!sharedLength) throw error;
-      length = apply(sharedLength, buffer, []);
+      const sl = sharedLength();
+      if (!sl) throw error;
+      length = apply(sl, buffer, []);
       shared = true;
     }
-    const variable = shared ? growable : resizable;
+    const variable = shared ? growable() : resizable;
     if (variable && apply(variable, buffer, [])) throw new TypeError_('Expected a fixed-length buffer');
     // Reading the bytes held by a detached input produces the empty byte
     // sequence. A copy destination must remain writable.
@@ -462,7 +506,7 @@
     const offset = apply(typed ? viewOffset : dataViewOffset, value, []);
     return new Uint8Array_(buffer, offset, apply(typed ? viewLength : dataViewLength, value, []));
   };
-  const atomicLoad = typeof Atomics === 'object' ? Atomics.load : undefined;
+  let _atomicLoad, _atomicInit = false;
   // Only private bytes may reach the native decoder's slice copy. A shared
   // source is read through its Uint8Array, one byte at a time, after options
   // conversion. Ordinary Uint8Array element reads are also tear-free.
@@ -474,15 +518,18 @@
       apply(byteSet, copy, [view]);
       return copy;
     } catch (_) {
+      if (!_atomicInit) {
+        _atomicInit = true;
+        _atomicLoad = typeof Atomics === 'object' ? Atomics.load : undefined;
+      }
       const length = apply(viewLength, view, []);
       const copy = new Uint8Array_(length);
-      for (let i = 0; i < length; i++) copy[i] = atomicLoad ? atomicLoad(view, i) : view[i];
+      for (let i = 0; i < length; i++) copy[i] = _atomicLoad ? _atomicLoad(view, i) : view[i];
       return copy;
     }
   };
   const transferBuffer = ArrayBuffer.prototype.transfer, byteSet = Uint8Array_.prototype.set;
   const Set_ = Set, setAdd = Set.prototype.add, setHas = Set.prototype.has;
-  const CloneException = DOMException;
   const chunkTransferList = value => {
     const out = [];
     if (value !== undefined) {
@@ -500,10 +547,10 @@
     const seen = new Set_();
     for (let i = 0; i < transfers.length; i++) {
       const entry = transfers[i];
-      if (apply(setHas, seen, [entry])) throw new CloneException('Duplicate transfer', 'DataCloneError');
+      if (apply(setHas, seen, [entry])) throw new DOMException_('Duplicate transfer', 'DataCloneError');
       apply(setAdd, seen, [entry]);
       try { new Uint8Array_(entry, 0, 0); }
-      catch (_) { throw new CloneException('Detached transfer', 'DataCloneError'); }
+      catch (_) { throw new DOMException_('Detached transfer', 'DataCloneError'); }
     }
     // Take a snapshot, including for shared data, before detaching any input.
     const input = size === undefined ? bytes :
@@ -531,13 +578,16 @@
       if (step.done) break;
       const v = step.value;
       if (v !== null && typeof v === 'object') {
-        try { apply(blobSize, v, []); append(out, v); continue; } catch (_) {}
+        if (blobSize) try { apply(blobSize, v, []); append(out, v); continue; } catch (_) {}
         // A buffer source over a detached buffer holds no bytes.
         const view = viewBytes(v);
         if (view !== null) { append(out, view); continue; }
         let isBuffer = false;
         try { apply(bufferLength, v, []); isBuffer = true; } catch (_) {}
-        if (!isBuffer && sharedLength) try { apply(sharedLength, v, []); isBuffer = true; } catch (_) {}
+        if (!isBuffer) {
+          const sl = sharedLength();
+          if (sl) try { apply(sl, v, []); isBuffer = true; } catch (_) {}
+        }
         if (isBuffer) {
           let bytes;
           try { bytes = new Uint8Array_(v); } catch (_) { bytes = new Uint8Array_(0); }
@@ -1446,19 +1496,21 @@
     });
   };
 
+  const childUnscopables = unscopable(child);
   return {
+    defineProperty,
     intrinsics,
     datasetProxy,
     highlightPrimitives,
     rtcPrimitives,
-    blobParts,
-    encoding: { __proto__: null, viewBytes, encodeIntoCapacity, checkFixedBufferSource, fixedByteView, privateDecoderView, chunkTransferList, copyChunkInput, copyChunkTo, webIdlNumber: value => +value },
+    blobParts: [blobParts, blobPopulated],
+    encoding: { __proto__: null, viewBytes, encodeIntoCapacity, checkFixedBufferSource, decodeFastCheck, fixedByteView, privateDecoderView, chunkTransferList, copyChunkInput, copyChunkTo, webIdlNumber: value => +value },
     mutationOptions,
     intersection: [intersectionThresholds, freeze],
     formData: [formDataPopulated, formDataIteratorPopulated],
     eventCountsPopulated,
     storage: [storagePopulated, storageProxyFactory, unwrapStorage],
-    headers: [headersHelpers, headersPopulated],
+    headers,
     urlSearchParams,
     fontFeatureMap,
     mediaSourceStatics(_prototype, constructor) {
@@ -1476,14 +1528,18 @@
       };
     },
     structuredClone: [
-      (invoke) => function structuredClone(value, options = undefined) {
-        return apply(invoke, this, arguments);
+      (init) => {
+        let impl;
+        return function structuredClone(value, options = undefined) {
+          return apply(impl || (impl = init()), this, arguments);
+        };
       },
       tracker,
+      [bindCall, bindCall(Object.prototype.propertyIsEnumerable)],
     ],
     wasmStreaming,
     // Element's own [Unscopable] `slot` (DOM) joins ChildNode's and ParentNode's.
-    unscopables: [unscopable([...child, ...parent, 'slot']), unscopable(child), unscopable(child), unscopable([...parent, 'fullscreen']), unscopable(parent)],
+    unscopables: [unscopable([...child, ...parent, 'slot']), childUnscopables, childUnscopables, unscopable([...parent, 'fullscreen']), unscopable(parent)],
     // An enumerable, configurable getter on the global (pyro-browser's
     // `window[0]`.. frame indices).
     accessor: (global, key, get) => defineProperty(global, key, { get, enumerable: true, configurable: true }),

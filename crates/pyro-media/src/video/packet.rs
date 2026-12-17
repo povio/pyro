@@ -371,16 +371,55 @@ fn remove_emulation_prevention(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     std::borrow::Cow::Owned(out)
 }
 
+/// Fast search for the Annex B 3-byte start code `[0, 0, 1]`.
+pub(super) fn find_start_code(data: &[u8]) -> Option<usize> {
+    let len = data.len();
+    if len < 3 {
+        return None;
+    }
+    let mut i = 2usize;
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let ones = unsafe { vdupq_n_u8(1) };
+        while i + 16 <= len {
+            // SAFETY: `i + 16 <= len` keeps the 16-byte load in bounds.
+            let has_one = unsafe {
+                let v = vld1q_u8(data.as_ptr().add(i));
+                vmaxvq_u8(vceqq_u8(v, ones)) != 0
+            };
+            if has_one {
+                let end = i + 16;
+                while i < end {
+                    if data[i] == 1 && data[i - 1] == 0 && data[i - 2] == 0 {
+                        return Some(i - 2);
+                    }
+                    i += 1;
+                }
+            } else {
+                i += 16;
+            }
+        }
+    }
+    while i < len {
+        if data[i] == 1 && data[i - 1] == 0 && data[i - 2] == 0 {
+            return Some(i - 2);
+        }
+        i += 1;
+    }
+    None
+}
+
 // ISO/IEC 14496-10 Annex B: the three-byte start-code prefix may be
 // preceded by zero bytes (including the zero_byte of a four-byte prefix).
 fn annex_b(mut data: &[u8], visit: &mut impl FnMut(&[u8]) -> Option<()>) -> Option<()> {
-    let first = data.windows(3).position(|w| w == [0, 0, 1])?;
+    let first = find_start_code(data)?;
     if data[..first].iter().any(|&b| b != 0) {
         return None;
     }
     data = &data[first + 3..];
     for _ in 0..MAX_UNITS {
-        let Some(next) = data.windows(3).position(|w| w == [0, 0, 1]) else { return visit(data) };
+        let Some(next) = find_start_code(data) else { return visit(data) };
         visit(&data[..next])?;
         data = &data[next + 3..];
     }
@@ -446,6 +485,29 @@ impl PacketDecoder {
         packet_frames(self.config.limited_bt709() || backend.native_i420(), decoded)
     }
 
+    /// Decodes `data` into the codec state, converting and returning only pictures whose tag
+    /// satisfies `want_tag`. Intermediate reference pictures skip YUV->RGBA conversion completely.
+    pub fn decode_matching(
+        &mut self,
+        data: &[u8],
+        tag: u64,
+        mut want_tag: impl FnMut(u64) -> bool,
+    ) -> Result<Vec<PacketFrame>, String> {
+        self.config.inspect(data).ok_or("Unsupported video access unit framing")?;
+        if self.backend.is_none() {
+            self.backend = self.config.backend();
+        }
+        let backend = self.backend.as_mut().ok_or("Could not start video decoder")?;
+        let decoded = collect_matching(|want, out| backend.feed(data, tag, want, out), &mut want_tag)?;
+        packet_frames_filtered(self.config.limited_bt709() || backend.native_i420(), decoded)
+    }
+
+    /// Decodes `data` to advance reference-frame state without converting any output picture.
+    pub fn decode_discard(&mut self, data: &[u8], tag: u64) -> Result<(), String> {
+        let _ = self.decode_matching(data, tag, |_| false)?;
+        Ok(())
+    }
+
     /// What the decoder did so far (VP8/VP9 only), for tests: packets that reached libvpx and packets refused before it.
     pub fn counters(&self) -> Option<super::DecodeCounters> {
         self.backend.as_ref()?.counters()
@@ -457,6 +519,13 @@ impl PacketDecoder {
         let Some(mut backend) = self.backend.take() else { return Ok(Vec::new()) };
         let decoded = collect(|want, out| backend.finish(want, out))?;
         packet_frames(self.config.limited_bt709() || backend.native_i420(), decoded)
+    }
+
+    /// Drains delayed pictures, converting and returning only those matching `want_tag`.
+    pub fn flush_matching(&mut self, mut want_tag: impl FnMut(u64) -> bool) -> Result<Vec<PacketFrame>, String> {
+        let Some(mut backend) = self.backend.take() else { return Ok(Vec::new()) };
+        let decoded = collect_matching(|want, out| backend.finish(want, out), &mut want_tag)?;
+        packet_frames_filtered(self.config.limited_bt709() || backend.native_i420(), decoded)
     }
 }
 
@@ -476,6 +545,44 @@ fn collect(
         },
         &mut out,
     )?;
+    Ok(out)
+}
+
+fn collect_matching(
+    run: impl FnOnce(&mut dyn FnMut(u64, u32, u32) -> bool, &mut Vec<Decoded>) -> Result<(), String>,
+    want_tag: &mut dyn FnMut(u64) -> bool,
+) -> Result<Vec<Decoded>, String> {
+    let mut remaining = MAX_OUTPUT_PIXELS;
+    let mut out = Vec::new();
+    run(
+        &mut |tag, width, height| {
+            if !want_tag(tag) {
+                return false;
+            }
+            let pixels = u64::from(width) * u64::from(height);
+            if pixels == 0 || pixels > u64::from(MAX_PICTURE_PIXELS) || pixels > remaining {
+                return false;
+            }
+            remaining -= pixels;
+            true
+        },
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+fn packet_frames_filtered(native: bool, decoded: Vec<Decoded>) -> Result<Vec<PacketFrame>, String> {
+    let mut out = Vec::new();
+    for frame in decoded {
+        let Some((width, height, bytes)) = frame.image else { continue };
+        let pixels = match frame.native_yuv {
+            Some("I420") => PacketPixels::I420LimitedBt709(bytes),
+            Some(format) => PacketPixels::YuvLimitedBt709 { format, data: bytes },
+            None if native => PacketPixels::I420LimitedBt709(bytes),
+            None => PacketPixels::Rgba(bytes),
+        };
+        out.push(PacketFrame { tag: frame.tag, width, height, pixels });
+    }
     Ok(out)
 }
 

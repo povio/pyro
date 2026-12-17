@@ -72,10 +72,17 @@ fn needed(eagerness: Eagerness) -> u8 {
 }
 
 /// The URL a trigger is recorded under: a link to `u#x` and one to `u` start the same candidate.
+#[inline]
+fn trigger_key_str(url: &Url) -> &str {
+    let s = url.as_str();
+    match s.find('#') {
+        Some(i) => &s[..i],
+        None => s,
+    }
+}
+
 fn trigger_key(url: &Url) -> String {
-    let mut url = url.clone();
-    url.set_fragment(None);
-    url.into()
+    trigger_key_str(url).to_owned()
 }
 
 /// What an evaluation read, to know whether another is needed.
@@ -245,7 +252,8 @@ fn collect_link_nodes(dom: &Dom, root: NodeId, out: &mut Vec<NodeId>) {
 fn document_links(dom: &Dom, layout: &pyro_dom::layout::Layout, root: NodeId, document_url: Option<&Url>) -> Vec<Link> {
     let mut nodes = Vec::new();
     collect_link_nodes(dom, root, &mut nodes);
-    let mut out = Vec::new();
+    let doc_key = document_url.map(trigger_key_str);
+    let mut out = Vec::with_capacity(nodes.len());
     for node in nodes {
         let Some(href) = dom.get_attribute(node, "href").ok().flatten() else { continue };
         let rel = dom.get_attribute(node, "rel").ok().flatten().unwrap_or("");
@@ -257,7 +265,7 @@ fn document_links(dom: &Dom, layout: &pyro_dom::layout::Layout, root: NodeId, do
             continue;
         }
         // A fragment link to the document itself is a same-document navigation.
-        if url.fragment().is_some() && document_url.is_some_and(|d| trigger_key(d) == trigger_key(&url)) {
+        if url.fragment().is_some() && doc_key.is_some_and(|d| d == trigger_key_str(&url)) {
             continue;
         }
         if !in_flat_tree(dom, node) {
@@ -282,7 +290,7 @@ fn document_links(dom: &Dom, layout: &pyro_dom::layout::Layout, root: NodeId, do
 struct Evaluator<'a, 's> {
     bindings: &'a std::rc::Rc<pyro_webapi::PageDom>,
     links: &'a [Link],
-    urls: Vec<String>,
+    urls: std::cell::OnceCell<Vec<String>>,
     scope: Option<&'a pyro_js::Scope<'s>>,
     /// The document base URL now, which `href_matches` of an inline rule set resolves against.
     document_base: &'a str,
@@ -292,12 +300,23 @@ impl Evaluator<'_, '_> {
     /// For each link, whether it matches `predicate`; `dynamic_base`: patterns resolve against
     /// the document base URL as it is now (an inline rule set's), not as it was at parsing.
     fn eval(&self, predicate: &Predicate, dynamic_base: bool) -> Vec<bool> {
+        self.eval_masked(predicate, dynamic_base, None)
+    }
+
+    fn eval_masked(&self, predicate: &Predicate, dynamic_base: bool, mask: Option<&[bool]>) -> Vec<bool> {
         let n = self.links.len();
         match predicate {
             Predicate::And(items) => {
-                let mut out = vec![true; n];
+                let mut out = match mask {
+                    Some(m) => m.to_vec(),
+                    None => vec![true; n],
+                };
                 for item in items {
-                    for (o, r) in out.iter_mut().zip(self.eval(item, dynamic_base)) {
+                    if !out.iter().any(|&b| b) {
+                        break;
+                    }
+                    let res = self.eval_masked(item, dynamic_base, Some(&out));
+                    for (o, r) in out.iter_mut().zip(res) {
                         *o &= r;
                     }
                 }
@@ -305,16 +324,34 @@ impl Evaluator<'_, '_> {
             }
             Predicate::Or(items) => {
                 let mut out = vec![false; n];
+                let mut remaining = match mask {
+                    Some(m) => m.to_vec(),
+                    None => vec![true; n],
+                };
                 for item in items {
-                    for (o, r) in out.iter_mut().zip(self.eval(item, dynamic_base)) {
-                        *o |= r;
+                    if !remaining.iter().any(|&b| b) {
+                        break;
+                    }
+                    let res = self.eval_masked(item, dynamic_base, Some(&remaining));
+                    for ((o, rem), r) in out.iter_mut().zip(remaining.iter_mut()).zip(res) {
+                        if r {
+                            *o = true;
+                            *rem = false;
+                        }
                     }
                 }
                 out
             }
-            Predicate::Not(inner) => self.eval(inner, dynamic_base).into_iter().map(|b| !b).collect(),
+            Predicate::Not(inner) => {
+                let mut res = self.eval_masked(inner, dynamic_base, mask);
+                for b in &mut res {
+                    *b = !*b;
+                }
+                res
+            }
             Predicate::HrefMatches { patterns, base } => {
                 let Some(scope) = self.scope else { return vec![false; n] };
+                let urls = self.urls.get_or_init(|| self.links.iter().map(|l| l.url.to_string()).collect());
                 let patterns: Vec<pyro_webapi::PatternInput> = patterns
                     .iter()
                     .map(|p| match p {
@@ -324,13 +361,28 @@ impl Evaluator<'_, '_> {
                     .collect();
                 let base = if dynamic_base { self.document_base } else { base.as_str() };
                 // An invalid pattern makes the predicate match nothing.
-                pyro_webapi::href_matches(scope, &patterns, base, &self.urls).unwrap_or_else(|| vec![false; n])
+                pyro_webapi::href_matches(scope, &patterns, base, urls).unwrap_or_else(|| vec![false; n])
             }
             Predicate::SelectorMatches(selectors) => {
                 let parsed: Vec<_> = selectors.iter().filter_map(|s| pyro_dom::select::parse_selectors(s).ok()).collect();
+                if parsed.is_empty() {
+                    return vec![false; n];
+                }
                 // Borrowed only here: the `href_matches` leaves run script helpers.
                 let Ok(dom) = self.bindings.dom.try_borrow() else { return vec![false; n] };
-                self.links.iter().map(|l| parsed.iter().any(|s| dom.matches(l.node, s).unwrap_or(false))).collect()
+                match mask {
+                    Some(m) => self
+                        .links
+                        .iter()
+                        .zip(m)
+                        .map(|(l, &active)| active && parsed.iter().any(|s| dom.matches(l.node, s).unwrap_or(false)))
+                        .collect(),
+                    None => self
+                        .links
+                        .iter()
+                        .map(|l| parsed.iter().any(|s| dom.matches(l.node, s).unwrap_or(false)))
+                        .collect(),
+                }
             }
         }
     }
@@ -347,7 +399,7 @@ impl Browser {
         let triggers = self.document_rules.docs.get(&page.page).filter(|s| s.loader == loader).map(|s| &s.triggers);
         let reached = |eagerness: Eagerness, url: &Url| {
             let need = needed(eagerness);
-            need == 0 || triggers.and_then(|t| t.get(&trigger_key(url))).is_some_and(|&level| level >= need)
+            need == 0 || triggers.and_then(|t| t.get(trigger_key_str(url))).is_some_and(|&level| level >= need)
         };
         for candidate in self.speculation_candidates(page) {
             if candidate.eagerness != Eagerness::Immediate && reached(candidate.eagerness, &candidate.url) {
@@ -383,7 +435,7 @@ impl Browser {
         let evaluator = Evaluator {
             bindings: &bindings,
             links: &links,
-            urls: links.iter().map(|l| l.url.to_string()).collect(),
+            urls: std::cell::OnceCell::new(),
             scope: scope.as_ref(),
             document_base: &document_base,
         };
@@ -393,10 +445,10 @@ impl Browser {
                 Some(p) => evaluator.eval(p, inline_sets.contains(&document_rule.set)),
                 None => vec![true; links.len()],
             };
-            let mut seen = HashSet::new();
+            let mut seen: HashSet<&str> = HashSet::with_capacity(links.len());
             for (link, _) in links.iter().zip(matched).filter(|(_, m)| *m) {
                 let rule = &document_rule.rule;
-                if !reached(rule.eagerness, &link.url) || !seen.insert(link.url.to_string()) {
+                if !reached(rule.eagerness, &link.url) || !seen.insert(link.url.as_str()) {
                     continue;
                 }
                 out.push(Candidate {

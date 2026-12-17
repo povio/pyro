@@ -252,6 +252,46 @@ pub enum DomText {
     Wtf16(Vec<u16>),
 }
 
+pub enum DomTextRef<'a> {
+    Utf8(&'a str),
+    Wtf16(&'a [u16]),
+}
+
+/// Zero-allocation fast path for converting a JS value to DOM text (preserving lone surrogates).
+pub fn with_dom_text<R>(v: Value<'_>, f: impl FnOnce(DomTextRef<'_>) -> JsResult<R>) -> JsResult<R> {
+    if let Some(units) = v.string_units() {
+        return match units {
+            pyro_js::StringUnits::Latin1(bytes) => {
+                if bytes.is_ascii() {
+                    // SAFETY: ASCII bytes are valid UTF-8.
+                    f(DomTextRef::Utf8(unsafe { std::str::from_utf8_unchecked(bytes) }))
+                } else {
+                    let s: String = bytes.iter().map(|&b| b as char).collect();
+                    f(DomTextRef::Utf8(&s))
+                }
+            }
+            pyro_js::StringUnits::Utf16(u) => match String::from_utf16(u) {
+                Ok(s) => f(DomTextRef::Utf8(&s)),
+                Err(_) => f(DomTextRef::Wtf16(u)),
+            },
+        };
+    }
+    let js_str = v.to_js_string()?;
+    let u = js_str.utf16();
+    if u.len() <= 256 && u.iter().all(|&c| c < 0x80) {
+        let mut buf = [0u8; 256];
+        for (dst, &src) in buf.iter_mut().zip(u.iter()) {
+            *dst = src as u8;
+        }
+        // SAFETY: all bytes are < 0x80 (ASCII), hence valid UTF-8.
+        return f(DomTextRef::Utf8(unsafe { std::str::from_utf8_unchecked(&buf[..u.len()]) }));
+    }
+    match String::from_utf16(u) {
+        Ok(s) => f(DomTextRef::Utf8(&s)),
+        Err(_) => f(DomTextRef::Wtf16(u)),
+    }
+}
+
 impl DomText {
     pub fn to_value<'s>(&self, s: &Scope<'s>) -> Value<'s> {
         match self {

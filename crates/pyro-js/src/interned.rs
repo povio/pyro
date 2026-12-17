@@ -141,16 +141,31 @@ impl InternedStrings {
     #[inline(never)]
     fn sweep(&mut self, group: sys::JSContextGroupRef, collections: u32) {
         let Some((_, release, get)) = self.fns else { return };
-        self.map.retain(|_, e| {
-            // SAFETY: the table owns its handles, released once here.
-            unsafe {
-                let live = !get(e.weak).is_null();
+        if let Some(release_many) = sys::spi::get().weak_release_many {
+            let mut dead = Vec::new();
+            self.map.retain(|_, e| {
+                // SAFETY: the table owns its handles, released once in a batch below.
+                let live = !unsafe { get(e.weak) }.is_null();
                 if !live {
-                    release(group, e.weak);
+                    dead.push(e.weak);
                 }
                 live
+            });
+            if !dead.is_empty() {
+                unsafe { release_many(group, dead.as_ptr(), dead.len()) };
             }
-        });
+        } else {
+            self.map.retain(|_, e| {
+                // SAFETY: the table owns its handles, released once here.
+                unsafe {
+                    let live = !get(e.weak).is_null();
+                    if !live {
+                        release(group, e.weak);
+                    }
+                    live
+                }
+            });
+        }
         if self.map.capacity() > 4 * self.map.len().max(KEEP_CAPACITY) {
             self.map.shrink_to(2 * self.map.len().max(KEEP_CAPACITY));
         }
@@ -160,9 +175,17 @@ impl InternedStrings {
     /// Releases every handle (the realm is being disposed; the VM is live).
     pub(crate) fn clear(&mut self, group: sys::JSContextGroupRef) {
         let Some((_, release, _)) = self.fns else { return };
-        for (_, e) in self.map.drain() {
-            // SAFETY: owned by the table; the VM outlives the realm.
-            unsafe { release(group, e.weak) };
+        if let Some(release_many) = sys::spi::get().weak_release_many {
+            let handles: Vec<sys::JSWeakRef> = self.map.drain().map(|(_, e)| e.weak).collect();
+            if !handles.is_empty() {
+                // SAFETY: owned by the table; the VM outlives the realm.
+                unsafe { release_many(group, handles.as_ptr(), handles.len()) };
+            }
+        } else {
+            for (_, e) in self.map.drain() {
+                // SAFETY: owned by the table; the VM outlives the realm.
+                unsafe { release(group, e.weak) };
+            }
         }
         (self.kept, self.added) = (0, 0);
     }
@@ -272,6 +295,10 @@ impl<'s> Scope<'s> {
     /// the table already, and one copy of this one serves them all.
     #[inline(never)]
     pub fn text_string(&self, text: &str) -> Value<'s> {
+        if text.is_empty() {
+            // SAFETY: protected empty string of this VM, valid in every realm.
+            return unsafe { Value::from_raw(self.ctx, self.realm.engine.empty_string()) };
+        }
         if text.len() > MAX_TEXT {
             return self.string(text);
         }

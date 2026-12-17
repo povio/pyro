@@ -125,12 +125,14 @@ fn blake2b_long(outlen: usize, input: &[u8]) -> Vec<u8> {
     out
 }
 
+#[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline]
 fn blamka_g(a: u64, b: u64) -> u64 {
     let mul = (a & 0xffff_ffff).wrapping_mul(b & 0xffff_ffff);
     a.wrapping_add(b).wrapping_add(mul.wrapping_mul(2))
 }
 
+#[cfg(any(not(target_arch = "aarch64"), test))]
 macro_rules! g_round {
     ($v:expr, $i0:expr, $i1:expr, $i2:expr, $i3:expr) => {{
         $v[$i0] = blamka_g($v[$i0], $v[$i1]);
@@ -144,6 +146,7 @@ macro_rules! g_round {
     }};
 }
 
+#[cfg(any(not(target_arch = "aarch64"), test))]
 fn permute_16(v: &mut [u64; 16]) {
     g_round!(v, 0, 4, 8, 12);
     g_round!(v, 1, 5, 9, 13);
@@ -157,7 +160,20 @@ fn permute_16(v: &mut [u64; 16]) {
 
 type Block = [u64; 128];
 
-fn compress(x: &Block, y: &Block) -> Block {
+fn compress_into(x: &Block, y: &Block, out: &mut Block, xor_out: bool) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe { compress_into_neon(x, y, out, xor_out) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        compress_into_scalar(x, y, out, xor_out);
+    }
+}
+
+#[cfg(any(not(target_arch = "aarch64"), test))]
+fn compress_into_scalar(x: &Block, y: &Block, out: &mut Block, xor_out: bool) {
     let mut r = [0u64; 128];
     for i in 0..128 {
         r[i] = x[i] ^ y[i];
@@ -165,9 +181,8 @@ fn compress(x: &Block, y: &Block) -> Block {
     let mut z = r;
     for row in 0..8 {
         let base = row * 16;
-        let mut v: [u64; 16] = z[base..base + 16].try_into().expect("16 words");
-        permute_16(&mut v);
-        z[base..base + 16].copy_from_slice(&v);
+        let v: &mut [u64; 16] = (&mut z[base..base + 16]).try_into().expect("16 words");
+        permute_16(v);
     }
     for col in 0..8 {
         let mut v = [0u64; 16];
@@ -181,10 +196,188 @@ fn compress(x: &Block, y: &Block) -> Block {
             z[col * 2 + r_idx * 16 + 1] = v[r_idx * 2 + 1];
         }
     }
-    for i in 0..128 {
-        z[i] ^= r[i];
+    if xor_out {
+        for i in 0..128 {
+            out[i] ^= r[i] ^ z[i];
+        }
+    } else {
+        for i in 0..128 {
+            out[i] = r[i] ^ z[i];
+        }
     }
-    z
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn compress_into_neon(x: &Block, y: &Block, out: &mut Block, xor_out: bool) {
+    use std::arch::aarch64::*;
+
+    #[inline(always)]
+    unsafe fn blamka_g_vec(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
+        unsafe {
+            let mul = vmull_u32(vmovn_u64(a), vmovn_u64(b));
+            vaddq_u64(vaddq_u64(a, b), vshlq_n_u64::<1>(mul))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn rotr32(v: uint64x2_t) -> uint64x2_t {
+        unsafe { vreinterpretq_u64_u32(vrev64q_u32(vreinterpretq_u32_u64(v))) }
+    }
+
+    #[inline(always)]
+    unsafe fn rotr24(v: uint64x2_t, shuf24: uint8x16_t) -> uint64x2_t {
+        unsafe { vreinterpretq_u64_u8(vqtbl1q_u8(vreinterpretq_u8_u64(v), shuf24)) }
+    }
+
+    #[inline(always)]
+    unsafe fn rotr16(v: uint64x2_t, shuf16: uint8x16_t) -> uint64x2_t {
+        unsafe { vreinterpretq_u64_u8(vqtbl1q_u8(vreinterpretq_u8_u64(v), shuf16)) }
+    }
+
+    #[inline(always)]
+    unsafe fn rotr63(v: uint64x2_t) -> uint64x2_t {
+        unsafe { vsriq_n_u64::<63>(vaddq_u64(v, v), v) }
+    }
+
+    #[inline(always)]
+    unsafe fn g_round_vec(
+        a: &mut uint64x2_t,
+        b: &mut uint64x2_t,
+        c: &mut uint64x2_t,
+        d: &mut uint64x2_t,
+        shuf24: uint8x16_t,
+        shuf16: uint8x16_t,
+    ) {
+        unsafe {
+            *a = blamka_g_vec(*a, *b);
+            *d = rotr32(veorq_u64(*d, *a));
+            *c = blamka_g_vec(*c, *d);
+            *b = rotr24(veorq_u64(*b, *c), shuf24);
+            *a = blamka_g_vec(*a, *b);
+            *d = rotr16(veorq_u64(*d, *a), shuf16);
+            *c = blamka_g_vec(*c, *d);
+            *b = rotr63(veorq_u64(*b, *c));
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn permute_8x2(
+        a0: &mut uint64x2_t,
+        a1: &mut uint64x2_t,
+        b0: &mut uint64x2_t,
+        b1: &mut uint64x2_t,
+        c0: &mut uint64x2_t,
+        c1: &mut uint64x2_t,
+        d0: &mut uint64x2_t,
+        d1: &mut uint64x2_t,
+        shuf24: uint8x16_t,
+        shuf16: uint8x16_t,
+    ) {
+        unsafe {
+            g_round_vec(a0, b0, c0, d0, shuf24, shuf16);
+            g_round_vec(a1, b1, c1, d1, shuf24, shuf16);
+
+            let mut rb0 = vextq_u64::<1>(*b0, *b1);
+            let mut rb1 = vextq_u64::<1>(*b1, *b0);
+            let mut rc0 = *c1;
+            let mut rc1 = *c0;
+            let mut rd0 = vextq_u64::<1>(*d1, *d0);
+            let mut rd1 = vextq_u64::<1>(*d0, *d1);
+
+            g_round_vec(a0, &mut rb0, &mut rc0, &mut rd0, shuf24, shuf16);
+            g_round_vec(a1, &mut rb1, &mut rc1, &mut rd1, shuf24, shuf16);
+
+            *b0 = vextq_u64::<1>(rb1, rb0);
+            *b1 = vextq_u64::<1>(rb0, rb1);
+            *c0 = rc1;
+            *c1 = rc0;
+            *d0 = vextq_u64::<1>(rd0, rd1);
+            *d1 = vextq_u64::<1>(rd1, rd0);
+        }
+    }
+
+    unsafe {
+        // Byte-rotation masks for rotr24 (3 bytes) and rotr16 (2 bytes) on each 64-bit lane.
+        const SHUF24: [u8; 16] = [3, 4, 5, 6, 7, 0, 1, 2, 11, 12, 13, 14, 15, 8, 9, 10];
+        const SHUF16: [u8; 16] = [2, 3, 4, 5, 6, 7, 0, 1, 10, 11, 12, 13, 14, 15, 8, 9];
+        let shuf24 = vld1q_u8(SHUF24.as_ptr());
+        let shuf16 = vld1q_u8(SHUF16.as_ptr());
+
+        let mut r = std::mem::MaybeUninit::<[uint64x2_t; 64]>::uninit();
+        let mut z = std::mem::MaybeUninit::<[uint64x2_t; 64]>::uninit();
+        let rp = r.as_mut_ptr() as *mut uint64x2_t;
+        let zp = z.as_mut_ptr() as *mut uint64x2_t;
+
+        // Fuse x ^ y directly with row permutation (avoids one full 1 KiB load/store pass).
+        for row in 0..8 {
+            let base = row * 8;
+            let mut a0 = veorq_u64(vld1q_u64(x.as_ptr().add(base * 2)), vld1q_u64(y.as_ptr().add(base * 2)));
+            let mut a1 = veorq_u64(vld1q_u64(x.as_ptr().add((base + 1) * 2)), vld1q_u64(y.as_ptr().add((base + 1) * 2)));
+            let mut b0 = veorq_u64(vld1q_u64(x.as_ptr().add((base + 2) * 2)), vld1q_u64(y.as_ptr().add((base + 2) * 2)));
+            let mut b1 = veorq_u64(vld1q_u64(x.as_ptr().add((base + 3) * 2)), vld1q_u64(y.as_ptr().add((base + 3) * 2)));
+            let mut c0 = veorq_u64(vld1q_u64(x.as_ptr().add((base + 4) * 2)), vld1q_u64(y.as_ptr().add((base + 4) * 2)));
+            let mut c1 = veorq_u64(vld1q_u64(x.as_ptr().add((base + 5) * 2)), vld1q_u64(y.as_ptr().add((base + 5) * 2)));
+            let mut d0 = veorq_u64(vld1q_u64(x.as_ptr().add((base + 6) * 2)), vld1q_u64(y.as_ptr().add((base + 6) * 2)));
+            let mut d1 = veorq_u64(vld1q_u64(x.as_ptr().add((base + 7) * 2)), vld1q_u64(y.as_ptr().add((base + 7) * 2)));
+            rp.add(base).write(a0);
+            rp.add(base + 1).write(a1);
+            rp.add(base + 2).write(b0);
+            rp.add(base + 3).write(b1);
+            rp.add(base + 4).write(c0);
+            rp.add(base + 5).write(c1);
+            rp.add(base + 6).write(d0);
+            rp.add(base + 7).write(d1);
+            permute_8x2(&mut a0, &mut a1, &mut b0, &mut b1, &mut c0, &mut c1, &mut d0, &mut d1, shuf24, shuf16);
+            zp.add(base).write(a0);
+            zp.add(base + 1).write(a1);
+            zp.add(base + 2).write(b0);
+            zp.add(base + 3).write(b1);
+            zp.add(base + 4).write(c0);
+            zp.add(base + 5).write(c1);
+            zp.add(base + 6).write(d0);
+            zp.add(base + 7).write(d1);
+        }
+
+        // Fuse column permutation directly with final XOR & store into `out`.
+        for col in 0..8 {
+            let mut a0 = *zp.add(col);
+            let mut a1 = *zp.add(col + 8);
+            let mut b0 = *zp.add(col + 16);
+            let mut b1 = *zp.add(col + 24);
+            let mut c0 = *zp.add(col + 32);
+            let mut c1 = *zp.add(col + 40);
+            let mut d0 = *zp.add(col + 48);
+            let mut d1 = *zp.add(col + 56);
+            permute_8x2(&mut a0, &mut a1, &mut b0, &mut b1, &mut c0, &mut c1, &mut d0, &mut d1, shuf24, shuf16);
+            zp.add(col).write(a0);
+            zp.add(col + 8).write(a1);
+            zp.add(col + 16).write(b0);
+            zp.add(col + 24).write(b1);
+            zp.add(col + 32).write(c0);
+            zp.add(col + 40).write(c1);
+            zp.add(col + 48).write(d0);
+            zp.add(col + 56).write(d1);
+        }
+        if xor_out {
+            for i in 0..64 {
+                let p = out.as_mut_ptr().add(i * 2);
+                let prev = vld1q_u64(p);
+                vst1q_u64(p, veorq_u64(prev, veorq_u64(*rp.add(i), *zp.add(i))));
+            }
+        } else {
+            for i in 0..64 {
+                let p = out.as_mut_ptr().add(i * 2);
+                vst1q_u64(p, veorq_u64(*rp.add(i), *zp.add(i)));
+            }
+        }
+    }
+}
+
+fn compress(x: &Block, y: &Block) -> Block {
+    let mut out = [0u64; 128];
+    compress_into(x, y, &mut out, false);
+    out
 }
 
 fn bytes_to_block(bytes: &[u8]) -> Block {
@@ -293,85 +486,192 @@ pub(super) fn derive(
         }
     }
 
-    let zero = [0u64; 128];
-    for pass in 0..passes {
-        for slice in 0..4usize {
-            let data_independent =
-                variant == Variant::Argon2i || (variant == Variant::Argon2id && pass == 0 && slice < 2);
-            let starting_index = if pass == 0 && slice == 0 { 2 } else { 0 };
-            for lane in 0..p {
-                let mut addr_counter = 0u64;
-                let mut addr_block = [0u64; 128];
-                let mut addr_batch = usize::MAX;
-                for index in starting_index..segment_length {
-                    let curr_offset = lane * lane_length + slice * segment_length + index;
-                    let prev_offset = if curr_offset % lane_length == 0 {
-                        curr_offset + lane_length - 1
-                    } else {
-                        curr_offset - 1
-                    };
+    struct SharedBlocks(*mut Block);
+    // SAFETY: Within each Argon2 slice, each lane `l` writes only to its own current segment
+    // `[l * lane_length + slice * segment_length .. + segment_length]` and reads only from
+    // earlier slices (of any lane) or earlier indices of its own lane.
+    unsafe impl Send for SharedBlocks {}
+    unsafe impl Sync for SharedBlocks {}
 
-                    let (j1, j2) = if data_independent {
-                        let batch = index / 128;
-                        if batch != addr_batch {
-                            addr_counter += 1;
-                            let mut input_block = [0u64; 128];
-                            input_block[0] = pass as u64;
-                            input_block[1] = lane as u64;
-                            input_block[2] = slice as u64;
-                            input_block[3] = memory_blocks as u64;
-                            input_block[4] = passes as u64;
-                            input_block[5] = variant as u64;
-                            input_block[6] = addr_counter;
-                            let inner = compress(&zero, &input_block);
-                            addr_block = compress(&zero, &inner);
-                            addr_batch = batch;
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn fill_lane_segment(
+        blocks_ptr: *mut Block,
+        p: usize,
+        segment_length: usize,
+        lane_length: usize,
+        memory_blocks: usize,
+        passes: u32,
+        variant: Variant,
+        pass: u32,
+        slice: usize,
+        lane: usize,
+        data_independent: bool,
+        starting_index: usize,
+    ) {
+        let zero = [0u64; 128];
+        let mut addr_counter = 0u64;
+        let mut addr_block = [0u64; 128];
+        let mut addr_batch = usize::MAX;
+        let lane_base = lane * lane_length;
+        let slice_base = slice * segment_length;
+        let start_pos = if pass == 0 || slice == 3 { 0 } else { (slice + 1) * segment_length };
+        for index in starting_index..segment_length {
+            let curr_offset = lane_base + slice_base + index;
+            let prev_offset = if slice == 0 && index == 0 {
+                lane_base + lane_length - 1
+            } else {
+                curr_offset - 1
+            };
+
+            let (j1, j2) = if data_independent {
+                let batch = index >> 7;
+                if batch != addr_batch {
+                    addr_counter += 1;
+                    let mut input_block = [0u64; 128];
+                    input_block[0] = pass as u64;
+                    input_block[1] = lane as u64;
+                    input_block[2] = slice as u64;
+                    input_block[3] = memory_blocks as u64;
+                    input_block[4] = passes as u64;
+                    input_block[5] = variant as u64;
+                    input_block[6] = addr_counter;
+                    let inner = compress(&zero, &input_block);
+                    addr_block = compress(&zero, &inner);
+                    addr_batch = batch;
+                }
+                let w = addr_block[index & 127];
+                ((w & 0xffff_ffff) as u32, (w >> 32) as u32)
+            } else {
+                // SAFETY: `prev_offset` is in the same lane (already written) or prior slice.
+                let w = unsafe { (*blocks_ptr.add(prev_offset))[0] };
+                ((w & 0xffff_ffff) as u32, (w >> 32) as u32)
+            };
+
+            let ref_lane = if pass == 0 && slice == 0 || p == 1 { lane } else { (j2 as usize) % p };
+            let ref_area = if pass == 0 {
+                if slice == 0 {
+                    index - 1
+                } else if ref_lane == lane {
+                    slice_base + index - 1
+                } else {
+                    slice_base - usize::from(index == 0)
+                }
+            } else if ref_lane == lane {
+                lane_length - segment_length + index - 1
+            } else {
+                lane_length - segment_length - usize::from(index == 0)
+            };
+
+            let x = ((j1 as u64) * (j1 as u64)) >> 32;
+            let y = ((ref_area as u64) * x) >> 32;
+            let rel_pos = (ref_area as u64) - 1 - y;
+            let sum_pos = start_pos + rel_pos as usize;
+            let ref_index = if sum_pos >= lane_length { sum_pos - lane_length } else { sum_pos };
+            let ref_offset = ref_lane * lane_length + ref_index;
+
+            // SAFETY: `prev_offset` and `ref_offset` are disjoint from `curr_offset` and from all other
+            // lanes' active segments.
+            unsafe {
+                let prev = &*blocks_ptr.add(prev_offset);
+                let ref_b = &*blocks_ptr.add(ref_offset);
+                let curr = &mut *blocks_ptr.add(curr_offset);
+                compress_into(prev, ref_b, curr, pass != 0);
+            }
+        }
+    }
+
+    let max_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let workers = p.min(max_threads);
+    let parallel = workers > 1 && segment_length >= 64;
+    let shared = SharedBlocks(blocks.as_mut_ptr());
+    if parallel {
+        let barrier = std::sync::Barrier::new(workers);
+        let ptr = &shared;
+        std::thread::scope(|scope| {
+            for worker_id in 1..workers {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    for pass in 0..passes {
+                        for slice in 0..4usize {
+                            let data_independent =
+                                variant == Variant::Argon2i || (variant == Variant::Argon2id && pass == 0 && slice < 2);
+                            let starting_index = if pass == 0 && slice == 0 { 2 } else { 0 };
+                            let mut lane = worker_id;
+                            while lane < p {
+                                unsafe {
+                                    fill_lane_segment(
+                                        ptr.0,
+                                        p,
+                                        segment_length,
+                                        lane_length,
+                                        memory_blocks,
+                                        passes,
+                                        variant,
+                                        pass,
+                                        slice,
+                                        lane,
+                                        data_independent,
+                                        starting_index,
+                                    );
+                                }
+                                lane += workers;
+                            }
+                            barrier.wait();
                         }
-                        let w = addr_block[index % 128];
-                        ((w & 0xffff_ffff) as u32, (w >> 32) as u32)
-                    } else {
-                        let w = blocks[prev_offset][0];
-                        ((w & 0xffff_ffff) as u32, (w >> 32) as u32)
-                    };
-
-                    let ref_lane = if pass == 0 && slice == 0 {
-                        lane
-                    } else {
-                        (j2 as usize) % p
-                    };
-
-                    let ref_area = if pass == 0 {
-                        if slice == 0 {
-                            index - 1
-                        } else if ref_lane == lane {
-                            slice * segment_length + index - 1
-                        } else {
-                            slice * segment_length - usize::from(index == 0)
+                    }
+                });
+            }
+            for pass in 0..passes {
+                for slice in 0..4usize {
+                    let data_independent =
+                        variant == Variant::Argon2i || (variant == Variant::Argon2id && pass == 0 && slice < 2);
+                    let starting_index = if pass == 0 && slice == 0 { 2 } else { 0 };
+                    let mut lane = 0usize;
+                    while lane < p {
+                        unsafe {
+                            fill_lane_segment(
+                                ptr.0,
+                                p,
+                                segment_length,
+                                lane_length,
+                                memory_blocks,
+                                passes,
+                                variant,
+                                pass,
+                                slice,
+                                lane,
+                                data_independent,
+                                starting_index,
+                            );
                         }
-                    } else if ref_lane == lane {
-                        lane_length - segment_length + index - 1
-                    } else {
-                        lane_length - segment_length - usize::from(index == 0)
-                    };
-
-                    let x = ((j1 as u64) * (j1 as u64)) >> 32;
-                    let y = ((ref_area as u64) * x) >> 32;
-                    let rel_pos = (ref_area as u64) - 1 - y;
-                    let start_pos = if pass == 0 || slice == 3 {
-                        0
-                    } else {
-                        (slice + 1) * segment_length
-                    };
-                    let ref_index = (start_pos + rel_pos as usize) % lane_length;
-                    let ref_offset = ref_lane * lane_length + ref_index;
-
-                    let next = compress(&blocks[prev_offset], &blocks[ref_offset]);
-                    if pass == 0 {
-                        blocks[curr_offset] = next;
-                    } else {
-                        for k in 0..128 {
-                            blocks[curr_offset][k] ^= next[k];
-                        }
+                        lane += workers;
+                    }
+                    barrier.wait();
+                }
+            }
+        });
+    } else {
+        for pass in 0..passes {
+            for slice in 0..4usize {
+                let data_independent =
+                    variant == Variant::Argon2i || (variant == Variant::Argon2id && pass == 0 && slice < 2);
+                let starting_index = if pass == 0 && slice == 0 { 2 } else { 0 };
+                for lane in 0..p {
+                    unsafe {
+                        fill_lane_segment(
+                            shared.0,
+                            p,
+                            segment_length,
+                            lane_length,
+                            memory_blocks,
+                            passes,
+                            variant,
+                            pass,
+                            slice,
+                            lane,
+                            data_independent,
+                            starting_index,
+                        );
                     }
                 }
             }
@@ -440,5 +740,23 @@ mod tests {
         assert!(derive("Argon2id", &p, &n, 4, 32, 0, 0x13, &[], &[], 32).is_err());
         assert!(derive("Argon2id", &p, &n, 4, 32, 3, 0x10, &[], &[], 32).is_err());
         assert!(derive("Argon2id", &p, &n, 4, 32, 3, 0x13, &[], &[], 3).is_err());
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_compress_matches_scalar() {
+        let mut x = [0u64; 128];
+        let mut y = [0u64; 128];
+        for i in 0..128 {
+            x[i] = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1);
+            y[i] = (i as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9).wrapping_add(3);
+        }
+        for xor_out in [false, true] {
+            let mut out_scalar = [42u64; 128];
+            let mut out_neon = [42u64; 128];
+            compress_into_scalar(&x, &y, &mut out_scalar, xor_out);
+            unsafe { compress_into_neon(&x, &y, &mut out_neon, xor_out) };
+            assert_eq!(out_neon, out_scalar);
+        }
     }
 }

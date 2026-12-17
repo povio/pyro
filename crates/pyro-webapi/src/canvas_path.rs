@@ -37,6 +37,12 @@ fn arc_tolerance(radius: f64, t: Affine) -> f64 {
 }
 
 impl Path {
+    pub(crate) fn clear(&mut self) {
+        self.bez.truncate(0);
+        self.start = None;
+        self.last = None;
+        self.closed = false;
+    }
     pub(crate) fn move_to(&mut self, p: Point) {
         self.bez.move_to(p);
         self.start = Some(p);

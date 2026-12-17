@@ -83,8 +83,6 @@ fn get_random_values<'s>(s: &Scope<'s>, v: Value<'s>) -> JsResult<Value<'s>> {
     if len == 0 {
         return Ok(v);
     }
-    let mut random = vec![0u8; len];
-    fill_random(&mut random)?;
     let mut exc = std::ptr::null();
     // SAFETY: as above. JSObjectGetTypedArrayBytesPtr returns the start of the
     // backing store, so the view's byteOffset is added; the view spans `len`
@@ -95,20 +93,42 @@ fn get_random_values<'s>(s: &Scope<'s>, v: Value<'s>) -> JsResult<Value<'s>> {
         let ptr = sys::JSObjectGetTypedArrayBytesPtr(ctx, obj.as_raw(), &mut exc) as *mut u8;
         check_exc(s, exc)?;
         if !ptr.is_null() {
-            std::ptr::copy_nonoverlapping(random.as_ptr(), ptr.add(offset), len);
+            fill_random(std::slice::from_raw_parts_mut(ptr.add(offset), len))?;
         }
     }
     Ok(v)
 }
 
-/// RFC 4122 version 4 UUID string.
-pub(crate) fn random_uuid() -> JsResult<String> {
+#[inline]
+fn format_uuid(b: &[u8; 16], out: &mut [u8; 36]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut o = 0usize;
+    for (i, &byte) in b.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            out[o] = b'-';
+            o += 1;
+        }
+        out[o] = HEX[(byte >> 4) as usize];
+        out[o + 1] = HEX[(byte & 0x0f) as usize];
+        o += 2;
+    }
+}
+
+fn random_uuid_bytes() -> JsResult<[u8; 36]> {
     let mut b = [0u8; 16];
     fill_random(&mut b)?;
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
-    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    Ok(format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32]))
+    let mut out = [0u8; 36];
+    format_uuid(&b, &mut out);
+    Ok(out)
+}
+
+/// RFC 4122 version 4 UUID string.
+pub(crate) fn random_uuid() -> JsResult<String> {
+    let out = random_uuid_bytes()?;
+    // SAFETY: `format_uuid` writes only ASCII hex digits and '-'.
+    Ok(unsafe { std::str::from_utf8_unchecked(&out) }.to_owned())
 }
 
 pub struct Crypto;
@@ -121,7 +141,11 @@ impl JsClass for Crypto {
             a.require(1, "Crypto.getRandomValues")?;
             get_random_values(s, a.get(0))
         });
-        def.method("randomUUID", 0, |s, _d, _a| Ok(s.string(&random_uuid()?)));
+        def.method("randomUUID", 0, |s, _d, _a| {
+            let out = random_uuid_bytes()?;
+            // SAFETY: `format_uuid` writes only ASCII hex digits and '-'.
+            Ok(s.string(unsafe { std::str::from_utf8_unchecked(&out) }))
+        });
         def.getter("subtle", |s, _d| {
             let key = IdentityKey(1 << 55, 2);
             let page = crate::target::page_of(s)?;

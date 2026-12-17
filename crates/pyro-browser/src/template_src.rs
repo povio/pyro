@@ -313,7 +313,7 @@ impl Browser {
         self.drain_dom_resources(page);
     }
 
-    pub(crate) fn stream_template_chunk(&mut self, id: u64, chunk: Vec<u8>) {
+    pub(crate) fn stream_template_chunk(&mut self, id: u64, chunk: bytes::Bytes) {
         let Some(mut st) = self.streaming_templates.remove(&id) else { return };
         if !self.doc(st.page).is_some_and(|p| p.main_frame.loader_id == st.loader) {
             return;

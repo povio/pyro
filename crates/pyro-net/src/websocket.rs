@@ -416,9 +416,88 @@ fn parse_frame(buf: &mut BytesMut, max: usize, rsv1: bool) -> Result<Option<Fram
     Ok(Some(Frame { fin, rsv1: b0 & 0x40 != 0, opcode, payload: buf.split_to(len).freeze() }))
 }
 
-/// A masked client frame; `rsv1` marks a compressed message.
-fn encode_frame(opcode: u8, rsv1: bool, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(payload.len() + 14);
+/// Fast per-thread PRNG for WebSocket masking keys (seeded once per thread from `getrandom`):
+/// avoids a `getrandom` syscall on every frame while preserving unpredictable per-frame masks.
+fn next_mask_key() -> [u8; 4] {
+    thread_local! {
+        static RNG: std::cell::Cell<u64> = {
+            let mut seed = [0u8; 8];
+            let _ = getrandom::fill(&mut seed);
+            let s = u64::from_ne_bytes(seed);
+            std::cell::Cell::new(if s == 0 { 0x9e37_79b9_7f4a_7c15 } else { s })
+        };
+    }
+    let v = RNG.with(|c| {
+        let mut x = c.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        c.set(x);
+        x
+    });
+    (v as u32).to_ne_bytes()
+}
+
+/// Copies `payload` into `out`'s spare capacity while applying a 4-byte WebSocket XOR mask
+/// in a single pass (64-byte unrolled NEON on aarch64, 8-byte SWAR elsewhere).
+#[inline]
+fn copy_masked_into(out: &mut Vec<u8>, payload: &[u8], key: [u8; 4]) {
+    let len = payload.len();
+    if len == 0 {
+        return;
+    }
+    out.reserve(len);
+    let start = out.len();
+    let src = payload.as_ptr();
+    let dst = out.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+    let mut i = 0usize;
+
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: aarch64 always supports NEON; `src` is valid for `len` bytes, `dst` is uniquely
+    // owned spare capacity of at least `len` bytes, and `src`/`dst` do not overlap.
+    unsafe {
+        use std::arch::aarch64::*;
+        let key16 = [
+            key[0], key[1], key[2], key[3], key[0], key[1], key[2], key[3],
+            key[0], key[1], key[2], key[3], key[0], key[1], key[2], key[3],
+        ];
+        let k = vld1q_u8(key16.as_ptr());
+        while i + 64 <= len {
+            let v0 = veorq_u8(vld1q_u8(src.add(i)), k);
+            let v1 = veorq_u8(vld1q_u8(src.add(i + 16)), k);
+            let v2 = veorq_u8(vld1q_u8(src.add(i + 32)), k);
+            let v3 = veorq_u8(vld1q_u8(src.add(i + 48)), k);
+            vst1q_u8(dst.add(i), v0);
+            vst1q_u8(dst.add(i + 16), v1);
+            vst1q_u8(dst.add(i + 32), v2);
+            vst1q_u8(dst.add(i + 48), v3);
+            i += 64;
+        }
+        while i + 16 <= len {
+            vst1q_u8(dst.add(i), veorq_u8(vld1q_u8(src.add(i)), k));
+            i += 16;
+        }
+    }
+
+    // SAFETY: `i <= len`, `src` and `dst` are valid for `len` bytes and non-overlapping.
+    unsafe {
+        let key8 = u64::from_ne_bytes([key[0], key[1], key[2], key[3], key[0], key[1], key[2], key[3]]);
+        while i + 8 <= len {
+            let w = src.add(i).cast::<u64>().read_unaligned() ^ key8;
+            dst.add(i).cast::<u64>().write_unaligned(w);
+            i += 8;
+        }
+        while i < len {
+            dst.add(i).write(*src.add(i) ^ key[i & 3]);
+            i += 1;
+        }
+        out.set_len(start + len);
+    }
+}
+
+/// Appends a masked client frame to `out`; `rsv1` marks a compressed message.
+fn encode_frame_into(out: &mut Vec<u8>, opcode: u8, rsv1: bool, payload: &[u8]) {
+    out.reserve(payload.len() + 14);
     out.push(0x80 | if rsv1 { 0x40 } else { 0 } | opcode);
     match payload.len() {
         n @ 0..=125 => out.push(0x80 | n as u8),
@@ -431,16 +510,16 @@ fn encode_frame(opcode: u8, rsv1: bool, payload: &[u8]) -> Vec<u8> {
             out.extend_from_slice(&(n as u64).to_be_bytes());
         }
     }
-    let mut key = [0u8; 4];
-    // A key is needed for masking, not for secrecy of the payload; a failed
-    // random source leaves the zero key (no masking effect).
-    let _ = getrandom::fill(&mut key);
+    let key = next_mask_key();
     out.extend_from_slice(&key);
-    let start = out.len();
-    out.extend_from_slice(payload);
-    for (i, b) in out[start..].iter_mut().enumerate() {
-        *b ^= key[i & 3];
-    }
+    copy_masked_into(out, payload, key);
+}
+
+/// A masked client frame; `rsv1` marks a compressed message.
+#[cfg(test)]
+fn encode_frame(opcode: u8, rsv1: bool, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 14);
+    encode_frame_into(&mut out, opcode, rsv1, payload);
     out
 }
 
@@ -511,7 +590,7 @@ impl Io {
     /// without it only `http/1.1` is offered, for the upgrade is an HTTP/1.1 mechanism.
     fn ws_connector(&self, h2: bool) -> hyper_rustls::HttpsConnector<ProxyConnector> {
         let config = &self.shared.config;
-        let mut tcp = HttpConnector::new_with_resolver(crate::timing::TimedResolver::new());
+        let mut tcp = HttpConnector::new_with_resolver(self.shared.resolver.clone());
         tcp.set_connect_timeout(Some(config.connect_timeout));
         tcp.set_nodelay(true);
         tcp.enforce_http(false);
@@ -665,7 +744,7 @@ impl Io {
         if http_url.port_or_known_default().is_some_and(is_bad_port) {
             return Err("net::ERR_UNSAFE_PORT".into());
         }
-        if self.shared.settings.lock().unwrap().offline {
+        if self.shared.offline.load(std::sync::atomic::Ordering::Acquire) {
             return Err("net::ERR_INTERNET_DISCONNECTED".into());
         }
         // Device Bound Session Credentials: the handshake is a request in scope of a session too.
@@ -987,6 +1066,7 @@ impl Io {
         let mut credit = demand_controlled.then_some(0usize);
         let max = self.shared.config.max_body;
         let mut inbuf = BytesMut::with_capacity(8 * 1024);
+        let mut outbuf: Vec<u8> = Vec::with_capacity(8 * 1024);
         // An unfinished fragmented message: its opcode, whether it is
         // compressed, and its bytes so far.
         let mut fragment: Option<(u8, bool, BytesMut)> = None;
@@ -1063,7 +1143,7 @@ impl Io {
                         if !close_sent {
                             // Echo the code, as Chromium does.
                             let echo = if code == 1005 { None } else { Some(code) };
-                            let _ = write_frame(&mut io, 0x8, false, &close_payload(echo, "")).await;
+                            let _ = write_frame(&mut io, &mut outbuf, 0x8, false, &close_payload(echo, "")).await;
                             close_sent = true;
                         }
                         // The first Close frame is the one reported (a
@@ -1074,7 +1154,7 @@ impl Io {
                     }
                     0x9 => {
                         if !close_sent {
-                            let _ = write_frame(&mut io, 0xA, false, &frame.payload).await;
+                            let _ = write_frame(&mut io, &mut outbuf, 0xA, false, &frame.payload).await;
                         }
                         None
                     }
@@ -1093,27 +1173,51 @@ impl Io {
                         *remaining -= 1;
                     }
                 }
+                enum Payload {
+                    Owned(Vec<u8>),
+                    Shared(Bytes),
+                }
                 let payload = match (compressed, deflate.as_mut()) {
                     (true, Some(deflate)) => match deflate.decompress(&payload, max).await {
-                        Ok(inflated) => Bytes::from(inflated),
+                        Ok(inflated) => Payload::Owned(inflated),
                         Err(InflateError(code, message)) => {
                             return self.ws_fail(&mut io, delivery, close_sent, code, message).await;
                         }
                     },
-                    _ => payload,
+                    _ => Payload::Shared(payload),
                 };
                 if opcode == 0x1 {
-                    let Ok(text) = std::str::from_utf8(&payload) else {
-                        return self.ws_fail(&mut io, delivery, close_sent, 1007, "Could not decode a text frame as UTF-8.".into()).await;
-                    };
-                    delivery.observe(|| WebSocketActivity::FrameReceived { opcode, payload: payload.clone() });
-                    if deliver_message {
-                        delivery.send(WsEvent::Text(text.to_owned()));
+                    match payload {
+                        Payload::Owned(vec) => {
+                            let Ok(text) = String::from_utf8(vec) else {
+                                return self.ws_fail(&mut io, delivery, close_sent, 1007, "Could not decode a text frame as UTF-8.".into()).await;
+                            };
+                            delivery.observe(|| WebSocketActivity::FrameReceived {
+                                opcode,
+                                payload: Bytes::copy_from_slice(text.as_bytes()),
+                            });
+                            if deliver_message {
+                                delivery.send(WsEvent::Text(text));
+                            }
+                        }
+                        Payload::Shared(bytes) => {
+                            let Ok(text) = std::str::from_utf8(&bytes) else {
+                                return self.ws_fail(&mut io, delivery, close_sent, 1007, "Could not decode a text frame as UTF-8.".into()).await;
+                            };
+                            delivery.observe(|| WebSocketActivity::FrameReceived { opcode, payload: bytes.clone() });
+                            if deliver_message {
+                                delivery.send(WsEvent::Text(text.to_owned()));
+                            }
+                        }
                     }
                 } else {
-                    delivery.observe(|| WebSocketActivity::FrameReceived { opcode, payload: payload.clone() });
+                    let bytes = match payload {
+                        Payload::Owned(vec) => Bytes::from(vec),
+                        Payload::Shared(bytes) => bytes,
+                    };
+                    delivery.observe(|| WebSocketActivity::FrameReceived { opcode, payload: bytes.clone() });
                     if deliver_message {
-                        delivery.send(WsEvent::Binary(payload));
+                        delivery.send(WsEvent::Binary(bytes));
                     }
                 }
             };
@@ -1145,55 +1249,96 @@ impl Io {
                     }
                 }
                 command = rx.recv() => {
-                    let Some(command) = command else {
+                    let Some(first_cmd) = command else {
                         // The owner dropped its handle: abort.
                         delivery.sink = None;
                         delivery.close(false, 1006, String::new(), false);
                         return;
                     };
-                    let (opcode, payload, len) = match command {
-                        WsCommand::Pull => {
-                            if let Some(remaining) = &mut credit {
-                                *remaining = remaining.saturating_add(1);
-                            }
-                            continue;
-                        }
-                        WsCommand::Text(text) => {
-                            let len = text.len();
-                            (0x1, Bytes::from(text), len)
-                        }
-                        WsCommand::Binary(bytes) => {
-                            let len = bytes.len();
-                            (0x2, bytes, len)
-                        }
-                        WsCommand::Close(code, reason) => {
-                            if !close_sent {
-                                close_sent = true;
-                                let _ = write_frame(&mut io, 0x8, false, &close_payload(code, &reason)).await;
-                                if deadline.is_none() {
-                                    deadline = Some(tokio::time::Instant::now() + CLOSING_HANDSHAKE_TIMEOUT);
+                    // Coalesce queued outbound commands into a single write+flush batch.
+                    const MAX_BATCH_BYTES: usize = 256 * 1024;
+                    const MAX_BATCH_FRAMES: usize = 64;
+                    outbuf.clear();
+                    let mut sent_lens: Vec<usize> = Vec::new();
+                    let mut observed_frames: Vec<(u8, Bytes)> = Vec::new();
+                    let observe = delivery.observer.shared.observed();
+                    let mut current = Some(first_cmd);
+                    let mut count = 0usize;
+                    while let Some(cmd) = current {
+                        match cmd {
+                            WsCommand::Pull => {
+                                if let Some(remaining) = &mut credit {
+                                    *remaining = remaining.saturating_add(1);
                                 }
                             }
-                            continue;
+                            WsCommand::Close(code, reason) => {
+                                if !close_sent {
+                                    close_sent = true;
+                                    encode_frame_into(&mut outbuf, 0x8, false, &close_payload(code, &reason));
+                                    if deadline.is_none() {
+                                        deadline = Some(tokio::time::Instant::now() + CLOSING_HANDSHAKE_TIMEOUT);
+                                    }
+                                }
+                                break;
+                            }
+                            WsCommand::Text(text) => {
+                                if !close_sent {
+                                    let len = text.len();
+                                    let payload = Bytes::from(text);
+                                    let compressed = match deflate.as_mut() {
+                                        Some(d) => d.compress(&payload).await,
+                                        None => None,
+                                    };
+                                    match &compressed {
+                                        Some(wire) => encode_frame_into(&mut outbuf, 0x1, true, wire),
+                                        None => encode_frame_into(&mut outbuf, 0x1, false, &payload),
+                                    }
+                                    sent_lens.push(len);
+                                    if observe {
+                                        observed_frames.push((0x1, payload));
+                                    }
+                                }
+                            }
+                            WsCommand::Binary(bytes) => {
+                                if !close_sent {
+                                    let len = bytes.len();
+                                    let compressed = match deflate.as_mut() {
+                                        Some(d) => d.compress(&bytes).await,
+                                        None => None,
+                                    };
+                                    match &compressed {
+                                        Some(wire) => encode_frame_into(&mut outbuf, 0x2, true, wire),
+                                        None => encode_frame_into(&mut outbuf, 0x2, false, &bytes),
+                                    }
+                                    sent_lens.push(len);
+                                    if observe {
+                                        observed_frames.push((0x2, bytes));
+                                    }
+                                }
+                            }
                         }
-                    };
-                    if close_sent {
-                        continue;
+                        count += 1;
+                        if outbuf.len() >= MAX_BATCH_BYTES || count >= MAX_BATCH_FRAMES {
+                            break;
+                        }
+                        current = rx.try_recv().ok();
                     }
-                    let compressed = match deflate.as_mut() {
-                        Some(d) => d.compress(&payload).await,
-                        None => None,
-                    };
-                    let written = match &compressed {
-                        Some(wire) => write_frame(&mut io, opcode, true, wire).await,
-                        None => write_frame(&mut io, opcode, false, &payload).await,
-                    };
-                    if written.is_err() {
-                        delivery.close(false, 1006, String::new(), false);
-                        return;
+                    if !outbuf.is_empty() {
+                        if io.write_all(&outbuf).await.is_err() || io.flush().await.is_err() {
+                            delivery.close(false, 1006, String::new(), false);
+                            return;
+                        }
+                        outbuf.clear();
+                        if outbuf.capacity() > 1 << 20 {
+                            outbuf = Vec::with_capacity(8 * 1024);
+                        }
                     }
-                    delivery.observe(|| WebSocketActivity::FrameSent { opcode, payload });
-                    delivery.send(WsEvent::Sent(len));
+                    for (opcode, payload) in observed_frames {
+                        delivery.observe(|| WebSocketActivity::FrameSent { opcode, payload });
+                    }
+                    for len in sent_lens {
+                        delivery.send(WsEvent::Sent(len));
+                    }
                 }
                 () = timeout => {
                     match close_received.take() {
@@ -1217,7 +1362,8 @@ impl Io {
         message: String,
     ) {
         if !close_sent {
-            let _ = write_frame(io, 0x8, false, &close_payload(Some(code), "")).await;
+            let mut outbuf = Vec::with_capacity(16);
+            let _ = write_frame(io, &mut outbuf, 0x8, false, &close_payload(Some(code), "")).await;
         }
         let _ = io.shutdown().await;
         delivery.fail(message);
@@ -1226,11 +1372,14 @@ impl Io {
 
 async fn write_frame(
     io: &mut TokioIo<hyper::upgrade::Upgraded>,
+    outbuf: &mut Vec<u8>,
     opcode: u8,
     rsv1: bool,
     payload: &[u8],
 ) -> std::io::Result<()> {
-    io.write_all(&encode_frame(opcode, rsv1, payload)).await?;
+    outbuf.clear();
+    encode_frame_into(outbuf, opcode, rsv1, payload);
+    io.write_all(outbuf).await?;
     io.flush().await
 }
 
@@ -1251,6 +1400,11 @@ async fn wait_for_drop(rx: &mut mpsc::UnboundedReceiver<WsCommand>) {
     // Commands cannot arrive before `Open` (the owner sends only once open,
     // except Close, which it turns into a drop while connecting).
     while rx.recv().await.is_some() {}
+}
+
+#[cfg(test)]
+pub(crate) fn bench_encode_frame(opcode: u8, rsv1: bool, payload: &[u8]) -> Vec<u8> {
+    encode_frame(opcode, rsv1, payload)
 }
 
 #[cfg(test)]

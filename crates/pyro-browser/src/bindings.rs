@@ -222,14 +222,13 @@ impl PageHooks for Hooks {
             key = parent;
         }
         // Descendants of the same origin as this document.
-        let Some(me) = host.frame(self.page) else { return out };
-        let same = |f: &crate::Frame| f.origin == me.origin && (f.origin != "null" || f.opaque_origin == me.opaque_origin);
+        if !host.has_frame(self.page) {
+            return out;
+        }
         let mut stack: Vec<FrameKey> = host.child_keys(self.page).into_iter().collect();
         while let Some(child) = stack.pop() {
-            if let Some(f) = host.frame(child) {
-                if same(&f) {
-                    out.extend(f.page_dom.clone());
-                }
+            if host.same_origin(self.page, child) {
+                out.extend(host.page_dom(child));
             }
             stack.extend(host.child_keys(child));
         }
@@ -259,10 +258,9 @@ impl PageHooks for Hooks {
         if !host.matches(self.page, &self.loader) {
             return ScriptWindowRelation::Other;
         }
-        let Some(me) = host.frame(self.page) else { return ScriptWindowRelation::Other };
-        let same = |f: &crate::Frame| {
-            f.origin == me.origin && (f.origin != "null" || f.opaque_origin == me.opaque_origin)
-        };
+        if !host.has_frame(self.page) {
+            return ScriptWindowRelation::Other;
+        }
         // Check within this frame tree first (`self`, `descendant`, `ancestor`, `same-page`).
         let mut target_key = None;
         for k in host.keys() {
@@ -277,8 +275,7 @@ impl PageHooks for Hooks {
             }
         }
         if let Some(target) = target_key {
-            let Some(tf) = host.frame(target) else { return ScriptWindowRelation::Other };
-            if !same(&tf) {
+            if !host.same_origin(self.page, target) {
                 return ScriptWindowRelation::Other;
             }
             if target == self.page {
@@ -309,12 +306,15 @@ impl PageHooks for Hooks {
             return ScriptWindowRelation::SamePage;
         }
         // Fallback: same-origin page elsewhere in the browsing context group (e.g. opener/popup).
-        for peer in self.browsing_context_group_pages() {
-            if peer.id() == source_page_id && !peer.is_disposed() && !peer.is_frame_detached() {
-                let peer_origin = peer.origin_key();
-                let my_origin = me.origin.as_str();
-                if peer_origin == my_origin && my_origin != "null" {
-                    return ScriptWindowRelation::SamePage;
+        let Some(my_origin) = host.with_frame(self.page, |f| f.origin.clone()) else {
+            return ScriptWindowRelation::Other;
+        };
+        if my_origin != "null" {
+            for peer in self.browsing_context_group_pages() {
+                if peer.id() == source_page_id && !peer.is_disposed() && !peer.is_frame_detached() {
+                    if peer.origin_key() == my_origin {
+                        return ScriptWindowRelation::SamePage;
+                    }
                 }
             }
         }
@@ -327,21 +327,16 @@ impl PageHooks for Hooks {
         target_page_id: u64,
     ) -> Option<pyro_js::Value<'s>> {
         let host = self.frames.upgrade()?;
-        if !host.matches(self.page, &self.loader) {
+        if !host.matches(self.page, &self.loader) || !host.has_frame(self.page) {
             return None;
         }
-        let me = host.frame(self.page)?;
-        let same = |f: &crate::Frame| {
-            f.origin == me.origin && (f.origin != "null" || f.opaque_origin == me.opaque_origin)
-        };
         for k in host.keys() {
             let Some(dom) = host.page_dom(k) else { continue };
             if dom.id() == target_page_id {
                 if dom.is_disposed() || dom.is_detached() || host.container_removed(k) {
                     return None;
                 }
-                let tf = host.frame(k)?;
-                if !same(&tf) {
+                if !host.same_origin(self.page, k) {
                     return None;
                 }
                 return host.window_value(scope, self.page, k).ok();
@@ -352,8 +347,8 @@ impl PageHooks for Hooks {
 
     fn is_secure_context(&self) -> Option<bool> {
         let host = self.frames.upgrade()?;
-        let url = host.nav(self.page)?.url();
-        Some(crate::window::frame_chain_secure(&host, self.page, &url))
+        let nav = host.nav(self.page)?;
+        Some(nav.with_url(|url| crate::window::frame_chain_secure(&host, self.page, url)))
     }
 
     fn embedder_trustworthy(&self) -> Option<bool> {
@@ -999,7 +994,7 @@ impl PageHooks for Hooks {
     fn request_animation_frame(&self) {
         if let Some(host) = self.frames.upgrade() {
             if host.matches(self.page, &self.loader) {
-                if let Some(realm) = host.frame(self.page).and_then(|f| f.main_realm().cloned()) {
+                if let Some(realm) = host.with_frame(self.page, |f| f.main_realm().cloned()).flatten() {
                     crate::window::request_frame(&realm);
                 }
             }
@@ -1011,14 +1006,14 @@ impl PageHooks for Hooks {
         if !host.matches(self.page, &self.loader) {
             return false;
         }
-        let Some(realm) = host.frame(self.page).and_then(|f| f.main_realm().cloned()) else { return false };
+        let Some(realm) = host.with_frame(self.page, |f| f.main_realm().cloned()).flatten() else { return false };
         crate::window::animation_frame_pending(&realm)
     }
 
     fn request_rendering_frame(&self) {
         if let Some(host) = self.frames.upgrade() {
             if host.matches(self.page, &self.loader) {
-                if let Some(realm) = host.frame(self.page).and_then(|f| f.main_realm().cloned()) {
+                if let Some(realm) = host.with_frame(self.page, |f| f.main_realm().cloned()).flatten() {
                     crate::window::request_rendering_frame(&realm);
                 }
             }
@@ -1028,7 +1023,7 @@ impl PageHooks for Hooks {
     fn iframe_connected(&self, node: pyro_dom::NodeId) {
         if let Some(host) = self.frames.upgrade() {
             if let Err(e) = host.connected(self.page, &self.loader, node) {
-                if let Some(realm) = host.frame(self.page).and_then(|f| f.main_realm().cloned()) {
+                if let Some(realm) = host.with_frame(self.page, |f| f.main_realm().cloned()).flatten() {
                     if let Ok(scope) = realm.scope() {
                         scope.report_exception(&e);
                     }
@@ -1049,12 +1044,12 @@ impl PageHooks for Hooks {
         let Some(host) = self.frames.upgrade() else { return };
         let mut key = self.page;
         while key.child.is_some() {
-            let owner = host.frame(key).and_then(|f| f.owner);
+            let owner = host.with_frame(key, |f| f.owner).flatten();
             let parent = host.parent_key(key);
             if parent == key {
                 break;
             }
-            if let (Some(owner), Some(parent_dom)) = (owner, host.frame(parent).and_then(|f| f.page_dom)) {
+            if let (Some(owner), Some(parent_dom)) = (owner, host.page_dom(parent)) {
                 pyro_webapi::layout_api::scroll_element_into_view(&parent_dom, owner);
             }
             key = parent;
@@ -1340,6 +1335,10 @@ impl PageHooks for Hooks {
             return None;
         }
         let host = self.frames.upgrade()?;
+        let hash = pyro_dom::window_name_hash(name.encode_utf16());
+        if !host.child_name_may_exist(hash) {
+            return None;
+        }
         if !host.matches(self.page, &self.loader) {
             return None;
         }
@@ -1356,6 +1355,9 @@ impl PageHooks for Hooks {
 
     fn named_child_may_exist(&self, hash: u64) -> bool {
         let Some(host) = self.frames.upgrade() else { return false };
+        if !host.child_name_may_exist(hash) {
+            return false;
+        }
         if !host.matches(self.page, &self.loader) {
             return false;
         }
@@ -1454,18 +1456,37 @@ impl Browser {
         self.fetch_rendered_objects(&host);
         self.resume_lazy_frames(&host);
         host.refresh_media_visibility();
-        // Every frame's lazy images: the checkpoint drains a page once, with its top-level key,
-        // and peer windows in the same DOM-store group (e.g. a popup that adopted a lazy `<img>`).
-        for key in host.keys() {
-            self.fetch_rendered_images(key);
+        let peers = host.dom_group();
+        // Every frame's lazy and responsive images: check root directly and scan children once
+        // so frames without deferred/offer/responsive images pay no per-frame doc lookup.
+        self.fetch_rendered_images(page);
+        self.reselect_responsive_images(page);
+        if host.has_children() {
+            let mut deferred_or_offer: crate::frames::FrameKeys = Default::default();
+            let mut responsive: crate::frames::FrameKeys = Default::default();
+            {
+                let children = host.children.borrow();
+                for (&id, d) in children.iter() {
+                    let k = FrameKey { page: page.page, child: Some(id) };
+                    if d.images.has_offers_or_deferred() {
+                        deferred_or_offer.push(k);
+                    }
+                    if d.images.has_responsive() {
+                        responsive.push(k);
+                    }
+                }
+            }
+            for k in deferred_or_offer {
+                self.fetch_rendered_images(k);
+            }
+            for k in responsive {
+                self.reselect_responsive_images(k);
+            }
         }
-        for peer in host.dom_group() {
+        for peer in &peers {
             for key in peer.keys() {
                 self.fetch_rendered_images(key);
             }
-        }
-        for key in host.keys() {
-            self.reselect_responsive_images(key);
         }
         // Runs at every checkpoint: leave early when nothing is queued.
         let (iframe_events, resource_events) = {
@@ -1488,45 +1509,106 @@ impl Browser {
             return;
         }
         let events = host.dom.borrow_mut().take_resource_events();
+        let mut has_unlinked = false;
+        let mut has_img = false;
+        for event in &events {
+            if event.kind == pyro_dom::script::ResourceKind::Stylesheet
+                && event.reason == pyro_dom::script::ResourceReason::Unlinked
+            {
+                has_unlinked = true;
+            } else if event.kind == pyro_dom::script::ResourceKind::Img {
+                has_img = true;
+            }
+        }
         // Links whose `rel` lost `stylesheet` since the last drain: one that has it back is a new
         // stylesheet link (`ResourceReason::Unlinked`).
-        let unlinked: std::collections::HashSet<pyro_dom::NodeId> = events
-            .iter()
-            .filter(|event| {
-                event.kind == pyro_dom::script::ResourceKind::Stylesheet
-                    && event.reason == pyro_dom::script::ResourceReason::Unlinked
-            })
-            .map(|event| event.node)
-            .collect();
-        let mut stylesheet_nodes = std::collections::HashSet::new();
-        let mut image_nodes = std::collections::HashSet::new();
-        // `<img>`s this drain has only insertion events for (`Browser::image_inserted`).
-        let image_inserted_only: std::collections::HashSet<pyro_dom::NodeId> = {
-            let img = |event: &&pyro_dom::script::ResourceEvent| event.kind == pyro_dom::script::ResourceKind::Img;
-            let other: std::collections::HashSet<_> = events
+        let unlinked: rustc_hash::FxHashSet<pyro_dom::NodeId> = if has_unlinked {
+            events
                 .iter()
-                .filter(img)
-                .filter(|event| event.reason != pyro_dom::script::ResourceReason::Connected)
+                .filter(|event| {
+                    event.kind == pyro_dom::script::ResourceKind::Stylesheet
+                        && event.reason == pyro_dom::script::ResourceReason::Unlinked
+                })
                 .map(|event| event.node)
-                .collect();
-            events.iter().filter(img).map(|event| event.node).filter(|node| !other.contains(node)).collect()
+                .collect()
+        } else {
+            Default::default()
         };
-        let mut preload_nodes = std::collections::HashSet::new();
+        let mut stylesheet_nodes = rustc_hash::FxHashSet::default();
+        let mut image_nodes = rustc_hash::FxHashSet::default();
+        // `<img>`s this drain has only insertion events for (`Browser::image_inserted`).
+        let image_inserted_only: rustc_hash::FxHashSet<pyro_dom::NodeId> = if has_img {
+            let mut other = rustc_hash::FxHashSet::default();
+            for event in &events {
+                if event.kind == pyro_dom::script::ResourceKind::Img
+                    && event.reason != pyro_dom::script::ResourceReason::Connected
+                {
+                    other.insert(event.node);
+                }
+            }
+            events
+                .iter()
+                .filter(|event| event.kind == pyro_dom::script::ResourceKind::Img)
+                .map(|event| event.node)
+                .filter(|node| !other.contains(node))
+                .collect()
+        } else {
+            Default::default()
+        };
+        let mut preload_nodes = rustc_hash::FxHashSet::default();
         // `<style>` elements processed by this drain (a parsed one's
         // insertion and pop come together): once each, until removed.
-        let mut style_nodes = std::collections::HashSet::new();
-        // The store is shared with the pages of this page's DOM-store group (its popups, its opener):
-        // the queue holds their documents' events too, which go to their frames, not dropped.
-        let peers = host.dom_group();
+        let mut style_nodes = rustc_hash::FxHashSet::default();
+        // Pre-index document -> frame key once instead of scanning `keys()` per event (O(E * F) -> O(E + F)).
+        let host_docs: smallvec::SmallVec<[(Option<pyro_dom::NodeId>, FrameKey); 8]> = host
+            .keys()
+            .into_iter()
+            .map(|key| (host.with_frame(key, |f| f.document).flatten(), key))
+            .collect();
+        let mut peer_docs: Option<Vec<(Rc<crate::frames::FrameHost>, smallvec::SmallVec<[(Option<pyro_dom::NodeId>, FrameKey); 4]>)>> = None;
+        let mut last_doc: Option<(Option<pyro_dom::NodeId>, Rc<crate::frames::FrameHost>, FrameKey)> = None;
         let mut deferred: Vec<pyro_dom::script::ResourceEvent> = Vec::new();
-        let mut img_targets: Vec<FrameKey> = Vec::new();
+        let mut img_targets: smallvec::SmallVec<[FrameKey; 4]> = smallvec::SmallVec::new();
         for event in events {
             let document = host.dom.borrow().owner_document(event.node).ok().flatten();
-            let find = |h: &crate::frames::FrameHost| {
-                h.keys().into_iter().find(|key| h.with_frame(*key, |f| f.document == document).unwrap_or(false))
+            let resolved = if let Some((cached_doc, ref cached_host, cached_key)) = last_doc {
+                if cached_doc == document {
+                    Some((cached_host.clone(), cached_key))
+                } else {
+                    None
+                }
+            } else {
+                None
             };
-            let Some((frame_host, target)) =
-                find(&host).map(|t| (host.clone(), t)).or_else(|| peers.iter().find_map(|p| find(p).map(|t| (p.clone(), t))))
+            let found = resolved.or_else(|| {
+                if let Some(&(_, key)) = host_docs.iter().find(|(d, _)| *d == document) {
+                    last_doc = Some((document, host.clone(), key));
+                    Some((host.clone(), key))
+                } else if !peers.is_empty() {
+                    let pdocs = peer_docs.get_or_insert_with(|| {
+                        peers
+                            .iter()
+                            .map(|p| {
+                                let docs = p
+                                    .keys()
+                                    .into_iter()
+                                    .map(|key| (p.with_frame(key, |f| f.document).flatten(), key))
+                                    .collect();
+                                (p.clone(), docs)
+                            })
+                            .collect()
+                    });
+                    pdocs.iter().find_map(|(p, docs)| {
+                        docs.iter().find(|(d, _)| *d == document).map(|&(_, key)| {
+                            last_doc = Some((document, p.clone(), key));
+                            (p.clone(), key)
+                        })
+                    })
+                } else {
+                    None
+                }
+            });
+            let Some((frame_host, target)) = found
             else {
                 // A document without a frame (createHTMLDocument, template contents) runs no
                 // script: a script prepared at its insertion and moved here since lets go of

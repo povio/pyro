@@ -18,11 +18,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Decoder only (the encoders and everything that is not the library are off), with the checks an untrusted stream
-/// needs: `--size-limit` makes libvpx itself refuse a frame wider or taller than this (our own area check comes first,
-/// in pyro-media), and the options that add code the decoder does not need are off: threads (single-threaded decode;
-/// libvpx's row-multithreading was the site of a 2026 out-of-bounds write), post-processing (two heap overflows fixed in
-/// 1.17.0) and the example/tool/test programs. `--enable-vp9-highbitdepth` and `--enable-runtime-cpu-detect` as chosen.
+/// Both codecs (the decoders, and the encoders `enc.c` wraps for WebCodecs), with the checks an untrusted stream needs:
+/// `--size-limit` makes libvpx itself refuse a frame wider or taller than this (our own area check comes first, in
+/// pyro-media), and the options that add code nothing needs are off: post-processing (two heap overflows fixed in 1.17.0)
+/// and the example/tool/test programs. Threads are compiled in for the encoder (`enc.c` picks a count by frame size: 2x
+/// to 4.7x faster real-time encoding at 720p/1080p); the decoder stays single-threaded because pyro-media opens it with
+/// `threads: 1` and never enables row-MT (libvpx's decoder row-multithreading was the site of a 2026 out-of-bounds
+/// write), so its code paths are the same as before. `--enable-vp9-highbitdepth` and `--enable-runtime-cpu-detect` as
+/// chosen.
 const FLAGS: &[&str] = &[
     "--disable-examples",
     "--disable-tools",
@@ -31,8 +34,8 @@ const FLAGS: &[&str] = &[
     "--disable-docs",
     "--enable-vp9-highbitdepth",
     "--enable-runtime-cpu-detect",
+    "--enable-realtime-only",
     "--size-limit=8192x8192",
-    "--disable-multithread",
     "--disable-postproc",
     "--disable-vp9-postproc",
     "--disable-libyuv",
@@ -70,6 +73,8 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=layout.c");
     println!("cargo:rerun-if-changed=enc.c");
+    println!("cargo:rerun-if-changed=dec.c");
+    println!("cargo:rerun-if-changed=vt_vp9.c");
     // Every file of the vendored tree by name, not the directory: a patched file must rebuild the library (cargo's scan of a
     // directory did not notice a restored or touched file in a fuzz build, which then linked the old objects).
     watch(&src);
@@ -166,8 +171,16 @@ fn main() {
     }
     let Some(dir) = built else { panic!("libvpx did not build: {last_error}") };
 
-    // Encoder shim compiled before linking libvpx so GNU ld resolves libvpx symbols from it.
-    cc::Build::new().file("enc.c").include(&src).warnings(false).compile("pyro_vpx_enc");
+    // Encoder & decoder control shims compiled before linking libvpx so GNU ld resolves libvpx symbols from them.
+    cc::Build::new().file("enc.c").file("dec.c").include(&src).warnings(false).compile("pyro_vpx_enc");
+
+    if os == "macos" {
+        cc::Build::new().file("vt_vp9.c").warnings(false).compile("pyro_vt_vp9");
+        println!("cargo:rustc-link-lib=framework=VideoToolbox");
+        println!("cargo:rustc-link-lib=framework=CoreMedia");
+        println!("cargo:rustc-link-lib=framework=CoreVideo");
+        println!("cargo:rustc-link-lib=framework=CoreFoundation");
+    }
 
     println!("cargo:rustc-link-search=native={}", dir.display());
     if is_windows {
@@ -177,6 +190,8 @@ fn main() {
     }
     if os != "macos" && os != "windows" {
         println!("cargo:rustc-link-lib=m");
+        // The encoder's worker threads (CONFIG_MULTITHREAD).
+        println!("cargo:rustc-link-lib=pthread");
     }
 
     // The struct layouts the Rust declarations assume, as the C compiler sees them (checked by this crate's tests).
@@ -209,7 +224,7 @@ fn find_assembler() -> Option<&'static str> {
         Ok("none") => None,
         Ok("nasm") => Some("nasm"),
         Ok("yasm") => Some("yasm"),
-        _ => ["yasm", "nasm"].into_iter().find(|t| usable(t)),
+        _ => ["nasm", "yasm"].into_iter().find(|t| usable(t)),
     }
 }
 

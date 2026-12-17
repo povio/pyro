@@ -31,6 +31,29 @@ pub enum Message {
     Close(Option<(u16, String)>),
 }
 
+/// Borrowed view of a decoded WebSocket message, avoiding per-message `String` /
+/// `Vec<u8>` allocations when the caller consumes the payload immediately.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MessageRef<'a> {
+    Text(&'a str),
+    Binary(&'a [u8]),
+    Ping(&'a [u8]),
+    Pong(&'a [u8]),
+    Close(Option<(u16, &'a str)>),
+}
+
+impl MessageRef<'_> {
+    pub fn into_owned(self) -> Message {
+        match self {
+            MessageRef::Text(s) => Message::Text(s.to_owned()),
+            MessageRef::Binary(b) => Message::Binary(b.to_vec()),
+            MessageRef::Ping(b) => Message::Ping(b.to_vec()),
+            MessageRef::Pong(b) => Message::Pong(b.to_vec()),
+            MessageRef::Close(c) => Message::Close(c.map(|(code, r)| (code, r.to_owned()))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WsError {
     Protocol(&'static str),
@@ -79,6 +102,11 @@ const OP_PONG: u8 = 0xA;
 
 const DECODER_SHRINK_THRESHOLD: usize = 256 * 1024;
 const DECODER_RETAIN_CAP: usize = 64 * 1024;
+/// An oversized buffer is shrunk only after this many consecutive drains
+/// that held no large message: a client sending one big script after
+/// another (Playwright's injected scripts, `setInputFiles`) keeps its buffer
+/// instead of reallocating and faulting in fresh pages every message.
+const DECODER_SMALL_DRAINS_BEFORE_SHRINK: u32 = 8;
 
 pub struct Decoder {
     config: WsConfig,
@@ -91,12 +119,45 @@ pub struct Decoder {
     end: usize,
     /// Opcode and payload of a fragmented message in progress.
     partial: Option<(u8, Vec<u8>)>,
+    /// Reassembled fragmented payload kept alive for [`Decoder::next_message_ref`].
+    partial_ready: Vec<u8>,
     failed: bool,
+    /// Consecutive drains of an oversized `buf` that held no large message.
+    small_drains: u32,
 }
 
 impl Decoder {
     pub fn new(config: WsConfig) -> Self {
-        Self { config, buf: Vec::new(), pos: 0, end: 0, partial: None, failed: false }
+        Self {
+            config,
+            buf: Vec::new(),
+            pos: 0,
+            end: 0,
+            partial: None,
+            partial_ready: Vec::new(),
+            failed: false,
+            small_drains: 0,
+        }
+    }
+
+    /// Every buffered byte was consumed: start over at the front, and give
+    /// back an oversized buffer once large messages have stopped coming.
+    fn reset_drained(&mut self) {
+        let consumed = self.end;
+        self.pos = 0;
+        self.end = 0;
+        if self.buf.len() > DECODER_SHRINK_THRESHOLD {
+            if consumed > DECODER_RETAIN_CAP {
+                self.small_drains = 0;
+            } else {
+                self.small_drains += 1;
+                if self.small_drains >= DECODER_SMALL_DRAINS_BEFORE_SHRINK {
+                    self.small_drains = 0;
+                    self.buf.truncate(DECODER_RETAIN_CAP);
+                    self.buf.shrink_to_fit();
+                }
+            }
+        }
     }
 
     fn compact(&mut self) {
@@ -104,12 +165,7 @@ impl Decoder {
             return;
         }
         if self.pos == self.end {
-            self.pos = 0;
-            self.end = 0;
-            if self.buf.len() > DECODER_SHRINK_THRESHOLD {
-                self.buf.truncate(DECODER_RETAIN_CAP);
-                self.buf.shrink_to_fit();
-            }
+            self.reset_drained();
         } else if self.pos * 2 >= self.end {
             self.buf.copy_within(self.pos..self.end, 0);
             self.end -= self.pos;
@@ -143,6 +199,52 @@ impl Decoder {
         Ok(n)
     }
 
+    /// Reads up to `chunk_size` bytes asynchronously directly into the decoder's
+    /// internal buffer, avoiding both an intermediate staging copy and zero-filling
+    /// spare capacity.
+    pub async fn read_from_async<R: tokio::io::AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        chunk_size: usize,
+    ) -> std::io::Result<usize> {
+        self.compact();
+        let need = self.end + chunk_size;
+        if self.buf.capacity() < need {
+            self.buf.reserve(need - self.buf.len());
+        }
+        let start = self.end;
+        let cap = self.buf.capacity().min(need);
+        let init_len = self.buf.len();
+        let n = std::future::poll_fn(|cx| {
+            let spare = unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.buf.as_mut_ptr().add(start) as *mut std::mem::MaybeUninit<u8>,
+                    cap - start,
+                )
+            };
+            let mut rbuf = tokio::io::ReadBuf::uninit(spare);
+            let already_init = init_len.saturating_sub(start).min(cap - start);
+            // SAFETY: bytes `start..start + already_init` are within `0..self.buf.len()` and initialized.
+            unsafe { rbuf.assume_init(already_init) };
+            match std::pin::Pin::new(&mut *reader).poll_read(cx, &mut rbuf) {
+                std::task::Poll::Ready(Ok(())) => {
+                    let filled = rbuf.filled().len();
+                    let new_init = start + rbuf.initialized().len();
+                    if new_init > self.buf.len() {
+                        // SAFETY: `rbuf.initialized()` bytes were initialized by `poll_read`.
+                        unsafe { self.buf.set_len(new_init) };
+                    }
+                    self.end = start + filled;
+                    std::task::Poll::Ready(Ok(filled))
+                }
+                std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        })
+        .await?;
+        Ok(n)
+    }
+
     /// Unconsumed buffered bytes; lets callers bound read-ahead.
     pub fn buffered(&self) -> usize {
         self.end - self.pos
@@ -166,14 +268,24 @@ impl Decoder {
         result
     }
 
+    /// Decodes the next complete message borrowing directly from the decoder's
+    /// internal buffer (zero allocation/copy for single-frame messages).
+    pub fn next_message_ref(&mut self) -> Result<Option<MessageRef<'_>>, WsError> {
+        if self.failed {
+            return Err(WsError::Protocol("decoder already failed"));
+        }
+        self.decode_ref()
+    }
+
+    #[inline]
+    fn fail<T>(&mut self, err: WsError) -> Result<T, WsError> {
+        self.failed = true;
+        Err(err)
+    }
+
     fn reset_if_empty(&mut self) {
         if self.pos == self.end {
-            self.pos = 0;
-            self.end = 0;
-            if self.buf.len() > DECODER_SHRINK_THRESHOLD {
-                self.buf.truncate(DECODER_RETAIN_CAP);
-                self.buf.shrink_to_fit();
-            }
+            self.reset_drained();
         }
     }
 
@@ -234,26 +346,34 @@ impl Decoder {
             let mask = [input[header_len], input[header_len + 1], input[header_len + 2], input[header_len + 3]];
             header_len += 4;
             let start = self.pos + header_len;
+            self.pos = start + len;
+
+            // Fast path for unfragmented data frames: unmask directly into the
+            // owned output buffer (and check ASCII in the same pass for text),
+            // avoiding an in-place write to `self.buf` plus a second copy and
+            // separate UTF-8 scan.
+            if fin && matches!(opcode, OP_TEXT | OP_BINARY) {
+                if self.partial.is_some() {
+                    return Err(WsError::Protocol("new data frame while a fragmented message is open"));
+                }
+                let src = &self.buf[start..start + len];
+                let res = if opcode == OP_TEXT {
+                    unmask_to_string(src, mask).map(Message::Text)
+                } else {
+                    Ok(Message::Binary(unmask_to_vec(src, mask)))
+                };
+                self.reset_if_empty();
+                return res.map(Some);
+            }
+
             let payload = &mut self.buf[start..start + len];
             unmask(payload, mask);
-            self.pos = start + len;
             let payload = &self.buf[start..start + len];
 
             match opcode {
                 OP_TEXT | OP_BINARY => {
                     if self.partial.is_some() {
                         return Err(WsError::Protocol("new data frame while a fragmented message is open"));
-                    }
-                    if fin {
-                        let res = if opcode == OP_TEXT {
-                            std::str::from_utf8(payload)
-                                .map(|s| Message::Text(s.to_owned()))
-                                .map_err(|_| WsError::InvalidUtf8)
-                        } else {
-                            Ok(Message::Binary(payload.to_vec()))
-                        };
-                        self.reset_if_empty();
-                        return res.map(Some);
                     }
                     self.partial = Some((opcode, payload.to_vec()));
                 }
@@ -276,6 +396,120 @@ impl Decoder {
             self.reset_if_empty();
         }
     }
+
+    fn decode_ref(&mut self) -> Result<Option<MessageRef<'_>>, WsError> {
+        loop {
+            let input = &self.buf[self.pos..self.end];
+            if input.len() < 2 {
+                return Ok(None);
+            }
+            let fin = input[0] & 0x80 != 0;
+            if input[0] & 0x70 != 0 {
+                return self.fail(WsError::Protocol("reserved bits set without a negotiated extension"));
+            }
+            let opcode = input[0] & 0x0F;
+            if input[1] & 0x80 == 0 {
+                return self.fail(WsError::Protocol("client frames must be masked"));
+            }
+            let (len, mut header_len) = match input[1] & 0x7F {
+                126 => {
+                    if input.len() < 4 {
+                        return Ok(None);
+                    }
+                    let len = u16::from_be_bytes([input[2], input[3]]);
+                    if len < 126 {
+                        return self.fail(WsError::Protocol("payload length is not minimally encoded"));
+                    }
+                    (u64::from(len), 4)
+                }
+                127 => {
+                    if input.len() < 10 {
+                        return Ok(None);
+                    }
+                    let mut b = [0u8; 8];
+                    b.copy_from_slice(&input[2..10]);
+                    let len = u64::from_be_bytes(b);
+                    if len >> 63 != 0 {
+                        return self.fail(WsError::Protocol("payload length has the high bit set"));
+                    }
+                    if len <= u64::from(u16::MAX) {
+                        return self.fail(WsError::Protocol("payload length is not minimally encoded"));
+                    }
+                    (len, 10)
+                }
+                n => (u64::from(n), 2),
+            };
+            let is_control = opcode & 0x8 != 0;
+            if is_control && (!fin || len > 125) {
+                return self.fail(WsError::Protocol("invalid control frame"));
+            }
+            let pending = self.partial.as_ref().map_or(0, |(_, p)| p.len() as u64);
+            if !is_control && pending + len > self.config.max_message_size as u64 {
+                return self.fail(WsError::MessageTooBig);
+            }
+            let len = len as usize;
+            if input.len() < header_len + 4 + len {
+                return Ok(None);
+            }
+            let mask = [input[header_len], input[header_len + 1], input[header_len + 2], input[header_len + 3]];
+            header_len += 4;
+            let start = self.pos + header_len;
+            unmask(&mut self.buf[start..start + len], mask);
+            self.pos = start + len;
+
+            match opcode {
+                OP_TEXT | OP_BINARY => {
+                    if self.partial.is_some() {
+                        return self.fail(WsError::Protocol("new data frame while a fragmented message is open"));
+                    }
+                    if fin {
+                        if opcode == OP_TEXT {
+                            if std::str::from_utf8(&self.buf[start..start + len]).is_err() {
+                                return self.fail(WsError::InvalidUtf8);
+                            }
+                            // SAFETY: validated UTF-8 immediately above.
+                            let s = unsafe { std::str::from_utf8_unchecked(&self.buf[start..start + len]) };
+                            return Ok(Some(MessageRef::Text(s)));
+                        } else {
+                            return Ok(Some(MessageRef::Binary(&self.buf[start..start + len])));
+                        }
+                    }
+                    self.partial = Some((opcode, self.buf[start..start + len].to_vec()));
+                }
+                OP_CONTINUATION => {
+                    let Some((_, data)) = self.partial.as_mut() else {
+                        return self.fail(WsError::Protocol("continuation frame without a fragmented message"));
+                    };
+                    data.extend_from_slice(&self.buf[start..start + len]);
+                    if fin {
+                        let (op, data) = self.partial.take().expect("checked above");
+                        self.reset_if_empty();
+                        self.partial_ready = data;
+                        if op == OP_TEXT {
+                            if std::str::from_utf8(&self.partial_ready).is_err() {
+                                return self.fail(WsError::InvalidUtf8);
+                            }
+                            // SAFETY: validated UTF-8 immediately above.
+                            let s = unsafe { std::str::from_utf8_unchecked(&self.partial_ready) };
+                            return Ok(Some(MessageRef::Text(s)));
+                        } else {
+                            return Ok(Some(MessageRef::Binary(&self.partial_ready)));
+                        }
+                    }
+                }
+                OP_PING => return Ok(Some(MessageRef::Ping(&self.buf[start..start + len]))),
+                OP_PONG => return Ok(Some(MessageRef::Pong(&self.buf[start..start + len]))),
+                OP_CLOSE => {
+                    if let Err(e) = parse_close_ref(&self.buf[start..start + len]) {
+                        return self.fail(e);
+                    }
+                    return parse_close_ref(&self.buf[start..start + len]).map(|c| Some(MessageRef::Close(c)));
+                }
+                _ => return self.fail(WsError::Protocol("unknown opcode")),
+            }
+            self.reset_if_empty();
+        }
+    }
 }
 
 fn finish_data(opcode: u8, data: Vec<u8>) -> Result<Message, WsError> {
@@ -287,6 +521,10 @@ fn finish_data(opcode: u8, data: Vec<u8>) -> Result<Message, WsError> {
 }
 
 fn parse_close(payload: &[u8]) -> Result<Option<(u16, String)>, WsError> {
+    parse_close_ref(payload).map(|opt| opt.map(|(code, reason)| (code, reason.to_owned())))
+}
+
+fn parse_close_ref(payload: &[u8]) -> Result<Option<(u16, &str)>, WsError> {
     match payload.len() {
         0 => Ok(None),
         1 => Err(WsError::Protocol("close frame with a one-byte payload")),
@@ -297,21 +535,148 @@ fn parse_close(payload: &[u8]) -> Result<Option<(u16, String)>, WsError> {
                 return Err(WsError::Protocol("invalid close status code"));
             }
             let reason = std::str::from_utf8(&payload[2..]).map_err(|_| WsError::InvalidUtf8)?;
-            Ok(Some((code, reason.to_owned())))
+            Ok(Some((code, reason)))
         }
     }
 }
 
-fn unmask(payload: &mut [u8], mask: [u8; 4]) {
+/// Unmasks `src` into a new `Vec<u8>` in one pass, returning `(vec, is_ascii)`.
+fn unmask_copy(src: &[u8], mask: [u8; 4]) -> (Vec<u8>, bool) {
+    let len = src.len();
+    let mut out = Vec::<u8>::with_capacity(len);
     let word = u32::from_ne_bytes(mask);
     let wide = u64::from(word) | (u64::from(word) << 32);
-    let mut chunks = payload.chunks_exact_mut(8);
+    let mut or_wide = 0u64;
+    let mut or_tail = 0u8;
+    // SAFETY: `out` has capacity `len`; we write every byte in `0..len`
+    // before calling `set_len(len)`.
+    unsafe {
+        let mut s = src.as_ptr();
+        let mut d = out.as_mut_ptr();
+        let mut rem = len;
+        while rem >= 32 {
+            let v0 = s.cast::<u64>().read_unaligned() ^ wide;
+            let v1 = s.add(8).cast::<u64>().read_unaligned() ^ wide;
+            let v2 = s.add(16).cast::<u64>().read_unaligned() ^ wide;
+            let v3 = s.add(24).cast::<u64>().read_unaligned() ^ wide;
+            d.cast::<u64>().write_unaligned(v0);
+            d.add(8).cast::<u64>().write_unaligned(v1);
+            d.add(16).cast::<u64>().write_unaligned(v2);
+            d.add(24).cast::<u64>().write_unaligned(v3);
+            or_wide |= v0 | v1 | v2 | v3;
+            s = s.add(32);
+            d = d.add(32);
+            rem -= 32;
+        }
+        while rem >= 8 {
+            let v = s.cast::<u64>().read_unaligned() ^ wide;
+            d.cast::<u64>().write_unaligned(v);
+            or_wide |= v;
+            s = s.add(8);
+            d = d.add(8);
+            rem -= 8;
+        }
+        for i in 0..rem {
+            let b = *s.add(i) ^ mask[i & 3];
+            *d.add(i) = b;
+            or_tail |= b;
+        }
+        out.set_len(len);
+    }
+    let is_ascii = (or_wide & 0x8080_8080_8080_8080) == 0 && (or_tail & 0x80) == 0;
+    (out, is_ascii)
+}
+
+fn unmask_to_string(src: &[u8], mask: [u8; 4]) -> Result<String, WsError> {
+    let (out, is_ascii) = unmask_copy(src, mask);
+    if is_ascii {
+        // SAFETY: every byte has high bit 0 (ASCII), which is valid UTF-8.
+        Ok(unsafe { String::from_utf8_unchecked(out) })
+    } else {
+        String::from_utf8(out).map_err(|_| WsError::InvalidUtf8)
+    }
+}
+
+fn unmask_to_vec(src: &[u8], mask: [u8; 4]) -> Vec<u8> {
+    unmask_copy(src, mask).0
+}
+
+fn unmask(payload: &mut [u8], mask: [u8; 4]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if payload.len() >= 32 {
+            // SAFETY: NEON is mandatory on all aarch64 targets; pointer bounds are checked.
+            unsafe { unmask_neon(payload, mask) };
+            return;
+        }
+    }
+    unmask_scalar(payload, mask);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn unmask_neon(payload: &mut [u8], mask: [u8; 4]) {
+    use std::arch::aarch64::{veorq_u8, vld1q_u8, vst1q_u8};
+    let mut m16 = [0u8; 16];
+    m16[0..4].copy_from_slice(&mask);
+    m16[4..8].copy_from_slice(&mask);
+    m16[8..12].copy_from_slice(&mask);
+    m16[12..16].copy_from_slice(&mask);
+    // SAFETY: m16 is a valid 16-byte array on stack.
+    let vmask = unsafe { vld1q_u8(m16.as_ptr()) };
+    let mut ptr = payload.as_mut_ptr();
+    let mut rem = payload.len();
+    while rem >= 64 {
+        // SAFETY: rem >= 64 guarantees 64 readable/writable bytes at ptr.
+        unsafe {
+            let a = veorq_u8(vld1q_u8(ptr), vmask);
+            let b = veorq_u8(vld1q_u8(ptr.add(16)), vmask);
+            let c = veorq_u8(vld1q_u8(ptr.add(32)), vmask);
+            let d = veorq_u8(vld1q_u8(ptr.add(48)), vmask);
+            vst1q_u8(ptr, a);
+            vst1q_u8(ptr.add(16), b);
+            vst1q_u8(ptr.add(32), c);
+            vst1q_u8(ptr.add(48), d);
+            ptr = ptr.add(64);
+        }
+        rem -= 64;
+    }
+    while rem >= 16 {
+        // SAFETY: rem >= 16 guarantees 16 readable/writable bytes at ptr.
+        unsafe {
+            let a = veorq_u8(vld1q_u8(ptr), vmask);
+            vst1q_u8(ptr, a);
+            ptr = ptr.add(16);
+        }
+        rem -= 16;
+    }
+    if rem > 0 {
+        let off = payload.len() - rem;
+        // 16 is a multiple of 4, so mask phase is 0.
+        unmask_scalar(&mut payload[off..], mask);
+    }
+}
+
+#[inline]
+fn unmask_scalar(payload: &mut [u8], mask: [u8; 4]) {
+    let word = u32::from_ne_bytes(mask);
+    let wide = u64::from(word) | (u64::from(word) << 32);
+    // 32-byte unrolled chunks auto-vectorize to 2x 128-bit XORs without
+    // per-call setup cost on short frames.
+    let mut chunks = payload.chunks_exact_mut(32);
     for chunk in &mut chunks {
-        let v = u64::from_ne_bytes(chunk.try_into().expect("8-byte chunk")) ^ wide;
-        chunk.copy_from_slice(&v.to_ne_bytes());
+        for slot in chunk.chunks_exact_mut(8) {
+            let v = u64::from_ne_bytes(slot.try_into().expect("8 bytes")) ^ wide;
+            slot.copy_from_slice(&v.to_ne_bytes());
+        }
+    }
+    let mut tail = chunks.into_remainder().chunks_exact_mut(8);
+    for slot in &mut tail {
+        let v = u64::from_ne_bytes(slot.try_into().expect("8 bytes")) ^ wide;
+        slot.copy_from_slice(&v.to_ne_bytes());
     }
     // Chunks of 8 keep the 4-byte mask phase aligned for the tail.
-    for (i, b) in chunks.into_remainder().iter_mut().enumerate() {
+    for (i, b) in tail.into_remainder().iter_mut().enumerate() {
         *b ^= mask[i & 3];
     }
 }
@@ -336,7 +701,24 @@ impl OutFrame {
     pub fn take_pooled(payload_capacity: usize) -> Self {
         let need = MAX_HEADER + payload_capacity;
         if need <= FRAME_POOL_MAX_CAP {
-            if let Some(buf) = FRAME_POOL.with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop())) {
+            let recycled = FRAME_POOL.with(|pool| {
+                let mut p = pool.try_borrow_mut().ok()?;
+                if let Some(buf) = p.pop() {
+                    return Some(buf);
+                }
+                // Refill a small batch from the cross-thread pool (helps multi-threaded
+                // producer/consumer paths like `server.rs`).
+                if let Ok(mut shared) = SHARED_FRAME_POOL.try_lock() {
+                    let take = shared.len().min(SHARED_POOL_BATCH);
+                    if take > 0 {
+                        let split = shared.len() - take;
+                        p.extend(shared.drain(split..));
+                        return p.pop();
+                    }
+                }
+                None
+            });
+            if let Some(buf) = recycled {
                 let mut f = Self::with_buffer(buf);
                 if f.buf.capacity() < need {
                     f.buf.reserve(need - f.buf.len());
@@ -344,7 +726,9 @@ impl OutFrame {
                 return f;
             }
         }
-        Self::with_capacity(payload_capacity)
+        // A fresh pooled-size buffer is never smaller than the floor, so a
+        // buffer first used for an empty reply serves any small reply later.
+        Self::with_capacity(payload_capacity.max(FRAME_POOL_MIN_PAYLOAD))
     }
 
     /// A frame reusing `buf`'s allocation (its contents are discarded).
@@ -393,8 +777,16 @@ impl OutFrame {
     }
 }
 
-const FRAME_POOL_LIMIT: usize = 16;
-const FRAME_POOL_MAX_CAP: usize = 16 * 1024;
+const FRAME_POOL_LIMIT: usize = 32;
+/// Buffers up to this size go back to the pool: most replies (DOM/AX trees,
+/// by-value results) fit, and a reply that does no longer regrows from a few
+/// hundred bytes every time.
+const FRAME_POOL_MAX_CAP: usize = 64 * 1024;
+const FRAME_POOL_MIN_PAYLOAD: usize = 512;
+const SHARED_POOL_LIMIT: usize = 128;
+const SHARED_POOL_BATCH: usize = 8;
+
+static SHARED_FRAME_POOL: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
 
 thread_local! {
     static FRAME_POOL: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -418,6 +810,15 @@ impl Drop for FrameBytes {
                 if let Ok(mut p) = pool.try_borrow_mut() {
                     if p.len() < FRAME_POOL_LIMIT {
                         p.push(buf);
+                    } else if let Ok(mut shared) = SHARED_FRAME_POOL.try_lock() {
+                        // Spill a batch to the shared pool so cross-thread
+                        // producers can reuse buffers dropped on the I/O thread.
+                        if shared.len() < SHARED_POOL_LIMIT {
+                            let spill = SHARED_POOL_BATCH.min(p.len()).min(SHARED_POOL_LIMIT - shared.len());
+                            let split = p.len() - spill;
+                            shared.extend(p.drain(split..));
+                            p.push(buf);
+                        }
                     }
                 }
             });
@@ -428,6 +829,27 @@ impl Drop for FrameBytes {
 impl AsRef<[u8]> for FrameBytes {
     fn as_ref(&self) -> &[u8] {
         &self.buf[self.start..]
+    }
+}
+
+impl FrameBytes {
+    /// Copies already-framed wire bytes into a pooled `FrameBytes`.
+    pub(crate) fn from_wire_slice(wire: &[u8]) -> Self {
+        let mut buf = if wire.len() <= FRAME_POOL_MAX_CAP {
+            FRAME_POOL
+                .with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+                .unwrap_or_else(|| Vec::with_capacity(wire.len()))
+        } else {
+            Vec::with_capacity(wire.len())
+        };
+        buf.clear();
+        buf.extend_from_slice(wire);
+        FrameBytes {
+            buf,
+            start: 0,
+            #[cfg(feature = "perf-trace")]
+            queued_at: crate::perf::now(),
+        }
     }
 }
 
@@ -511,6 +933,27 @@ mod tests {
         assert_eq!(d.next_message(), Ok(Some(Message::Text("Hello".into()))));
         assert_eq!(d.next_message(), Ok(None));
         assert_eq!(d.buffered(), 0);
+    }
+
+    #[test]
+    fn decodes_ascii_and_utf8_text_across_chunk_boundaries() {
+        for pad in [0, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 100] {
+            let ascii = "a".repeat(pad);
+            let mut d = decoder();
+            d.feed(&client_frame(true, OP_TEXT, ascii.as_bytes()));
+            assert_eq!(d.next_message(), Ok(Some(Message::Text(ascii))), "ascii pad {pad}");
+
+            let utf8 = format!("{}é😀", "b".repeat(pad));
+            let mut d = decoder();
+            d.feed(&client_frame(true, OP_TEXT, utf8.as_bytes()));
+            assert_eq!(d.next_message(), Ok(Some(Message::Text(utf8))), "utf8 pad {pad}");
+
+            let mut bad = vec![b'c'; pad];
+            bad.push(0x80);
+            let mut d = decoder();
+            d.feed(&client_frame(true, OP_TEXT, &bad));
+            assert_eq!(d.next_message(), Err(WsError::InvalidUtf8), "bad utf8 pad {pad}");
+        }
     }
 
     #[test]

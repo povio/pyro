@@ -35,9 +35,11 @@ const MAX_ENTRIES: usize = 1000;
 /// The most dictionary bytes kept, and the largest dictionary.
 pub(crate) const MAX_BYTES: usize = 200 << 20;
 
-/// A registered dictionary's content and its SHA-256.
+/// A registered dictionary's content, its SHA-256, and its precomputed
+/// `Available-Dictionary` sf-binary header value.
 pub(crate) struct Dictionary {
     pub hash: [u8; 32],
+    pub hash_header: HeaderValue,
     pub bytes: Vec<u8>,
 }
 
@@ -310,7 +312,7 @@ pub(crate) fn usable_until(headers: &HeaderMap, request_time: f64, response_time
 
 struct Entry {
     top: Option<String>,
-    origin: String,
+    origin: crate::client::OriginKey,
     reg: Registration,
     dict: Arc<Dictionary>,
     until: f64,
@@ -326,15 +328,20 @@ pub(crate) struct Dictionaries {
 }
 
 impl Dictionaries {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// Registers `body`, the decoded response to `url`, replacing a
     /// dictionary with the same `match` and `match-dest` there.
     pub fn register(&mut self, top: Option<String>, url: &Url, reg: Registration, body: Vec<u8>, until: f64) {
-        let origin = url.origin().ascii_serialization();
+        let origin = crate::client::OriginKey::from_url(url);
         let hash: [u8; 32] = Sha256::digest(&body).into();
+        let hash_header = HeaderValue::from_str(&hash_header(&hash)).expect("base64 sf-binary is valid header");
         self.remove(|e| e.top == top && e.origin == origin && e.reg.match_str == reg.match_str && e.reg.dest == reg.dest);
         self.seq += 1;
         self.bytes += body.len();
-        let dict = Arc::new(Dictionary { hash, bytes: body });
+        let dict = Arc::new(Dictionary { hash, hash_header, bytes: body });
         self.entries.push(Entry { top, origin, reg, dict, until, seq: self.seq });
         while self.entries.len() > MAX_ENTRIES || self.bytes > MAX_BYTES {
             let gone = self.entries.remove(0);
@@ -356,10 +363,9 @@ impl Dictionaries {
     /// The best dictionary for a request to `url` of destination `dest`
     /// (Fetch's string, "" for none) under `top`, and its `id`.
     pub fn best(&self, top: Option<&str>, url: &Url, dest: &str, now: f64) -> Option<(&Arc<Dictionary>, Option<&str>)> {
-        let origin = url.origin().ascii_serialization();
         self.entries
             .iter()
-            .filter(|e| e.top.as_deref() == top && e.origin == origin && e.until > now)
+            .filter(|e| e.top.as_deref() == top && e.origin.matches_url(url) && e.until > now)
             .filter(|e| e.reg.dest.is_empty() || e.reg.dest.iter().any(|d| d == dest))
             .filter(|e| e.reg.pattern.test(urlpattern::UrlPatternMatchInput::Url(url.clone())).unwrap_or(false))
             .max_by_key(|e| (!e.reg.dest.is_empty(), e.reg.match_str.len(), e.seq))
@@ -368,14 +374,14 @@ impl Dictionaries {
 
     /// The dictionary an `Available-Dictionary` value names.
     pub fn by_header(&self, value: &HeaderValue) -> Option<Arc<Dictionary>> {
-        self.entries.iter().rev().find(|e| hash_header(&e.dict.hash).as_bytes() == value.as_bytes()).map(|e| e.dict.clone())
+        let target = value.as_bytes();
+        self.entries.iter().rev().find(|e| e.dict.hash_header.as_bytes() == target).map(|e| e.dict.clone())
     }
 
     /// `Clear-Site-Data` from `url` naming "cache" or "cookies" (or "*", both):
     /// the origin's dictionaries go.
     pub fn clear_origin(&mut self, url: &Url) {
-        let origin = url.origin().ascii_serialization();
-        self.remove(|e| e.origin == origin);
+        self.remove(|e| e.origin.matches_url(url));
     }
 }
 

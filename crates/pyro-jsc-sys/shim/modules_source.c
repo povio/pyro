@@ -6,7 +6,14 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 typedef const struct OpaqueJSContext *JSContextRef;
 typedef const struct OpaqueJSContextGroup *JSContextGroupRef;
@@ -16,6 +23,7 @@ typedef const struct OpaqueJSValue *JSValueRef;
 typedef struct OpaqueJSValue *JSObjectRef;
 
 JSStringRef JSStringCreateWithUTF8CString(const char *string);
+JSStringRef JSStringCreateWithLatin1Characters(const unsigned char *characters, size_t length);
 JSStringRef JSValueToStringCopy(JSContextRef ctx, JSValueRef value, JSValueRef *exception);
 void JSStringRelease(JSStringRef string);
 
@@ -96,10 +104,57 @@ void pyro_jsc_module_loader_release(void *handle) {
     free(loader);
 }
 
-// JSStringCreateWithUTF8CString needs NUL termination; the Rust callers pass slices.
+static bool pyro_is_ascii(const char *s, size_t len) {
+    size_t i = 0;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    while (i + 64 <= len) {
+        uint8x16_t a = vld1q_u8((const uint8_t *)(s + i));
+        uint8x16_t b = vld1q_u8((const uint8_t *)(s + i + 16));
+        uint8x16_t c = vld1q_u8((const uint8_t *)(s + i + 32));
+        uint8x16_t d = vld1q_u8((const uint8_t *)(s + i + 48));
+        uint8x16_t any = vorrq_u8(vorrq_u8(a, b), vorrq_u8(c, d));
+        if (vmaxvq_u8(any) >= 0x80) return false;
+        i += 64;
+    }
+#elif defined(__SSE2__)
+    while (i + 64 <= len) {
+        __m128i a = _mm_loadu_si128((const __m128i *)(s + i));
+        __m128i b = _mm_loadu_si128((const __m128i *)(s + i + 16));
+        __m128i c = _mm_loadu_si128((const __m128i *)(s + i + 32));
+        __m128i d = _mm_loadu_si128((const __m128i *)(s + i + 48));
+        __m128i any = _mm_or_si128(_mm_or_si128(a, b), _mm_or_si128(c, d));
+        if (_mm_movemask_epi8(any) != 0) return false;
+        i += 64;
+    }
+#endif
+    while (i + 8 <= len) {
+        uint64_t word;
+        memcpy(&word, s + i, 8);
+        if (word & 0x8080808080808080ULL) return false;
+        i += 8;
+    }
+    while (i < len) {
+        if ((unsigned char)s[i] >= 0x80) return false;
+        i++;
+    }
+    return true;
+}
+
+// Fast path: ASCII slices go directly to JSStringCreateWithLatin1Characters
+// (patch 0016) with zero heap allocation, NUL-copy, or UTF-8 decode. Non-ASCII
+// UTF-8 uses a stack buffer for short strings (e.g. URLs) and memcpy.
 static JSStringRef pyro_string(const char *utf8, size_t len) {
+    if (pyro_is_ascii(utf8, len)) {
+        return JSStringCreateWithLatin1Characters((const unsigned char *)utf8, len);
+    }
+    char stack_buf[512];
+    if (len < sizeof(stack_buf)) {
+        memcpy(stack_buf, utf8, len);
+        stack_buf[len] = 0;
+        return JSStringCreateWithUTF8CString(stack_buf);
+    }
     char *copy = malloc(len + 1);
-    for (size_t i = 0; i < len; i++) copy[i] = utf8[i];
+    memcpy(copy, utf8, len);
     copy[len] = 0;
     JSStringRef s = JSStringCreateWithUTF8CString(copy);
     free(copy);

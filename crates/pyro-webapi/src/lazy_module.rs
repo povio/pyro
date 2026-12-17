@@ -54,13 +54,8 @@ impl LazyModule {
     }
 
     /// This realm's module, made on first use.
-    pub(crate) fn module<'s>(&self, s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
-        let holder = crate::worker_scope::module_holder(s, page).ok();
-        let cached = match holder {
-            Some(nav) => s.get_hidden(nav, self.key)?,
-            None => s.kept_value(self.key),
-        };
-        if let Some(module) = cached.and_then(|v| v.as_object()) {
+    pub(crate) fn module<'s>(&self, s: &Scope<'s>, _page: &Rc<PageDom>) -> JsResult<Object<'s>> {
+        if let Some(module) = s.kept_value(self.key).and_then(|v| v.as_object()) {
             return Ok(module);
         }
         let factory = s.eval(self.source, Some(self.url), 1)?;
@@ -69,20 +64,13 @@ impl LazyModule {
             None => s.undefined(),
         };
         let module = factory.as_object().ok_or_else(unavailable)?.call(None, &[natives, intrinsics(s)])?;
-        match holder {
-            Some(nav) => s.set_hidden(nav, self.key, module)?,
-            None => s.keep_value(self.key, module),
-        }
+        s.keep_value(self.key, module);
         module.as_object().ok_or_else(unavailable)
     }
 
     /// This realm's module if it was made.
-    pub(crate) fn existing<'s>(&self, s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Option<Object<'s>>> {
-        let cached = match crate::worker_scope::module_holder(s, page) {
-            Ok(nav) => s.get_hidden(nav, self.key)?,
-            Err(_) => s.kept_value(self.key),
-        };
-        Ok(cached.and_then(|v| v.as_object()))
+    pub(crate) fn existing<'s>(&self, s: &Scope<'s>, _page: &Rc<PageDom>) -> JsResult<Option<Object<'s>>> {
+        Ok(s.kept_value(self.key).and_then(|v| v.as_object()))
     }
 
     /// Calls module helper `name`.
@@ -95,6 +83,18 @@ impl LazyModule {
     ) -> JsResult<Value<'s>> {
         let module = self.module(s, page)?;
         module.get(name)?.as_object().ok_or_else(unavailable)?.call(None, args)
+    }
+
+    /// Calls module helper `name` using a cached JS atom key.
+    pub(crate) fn helper_atom<'s>(
+        &self,
+        s: &Scope<'s>,
+        page: &Rc<PageDom>,
+        name: &'static str,
+        args: &[Value<'s>],
+    ) -> JsResult<Value<'s>> {
+        let module = self.module(s, page)?;
+        module.get_atom(name)?.as_object().ok_or_else(unavailable)?.call(None, args)
     }
 }
 

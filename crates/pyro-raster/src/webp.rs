@@ -10,7 +10,7 @@
 //! charges to the caller's budget besides the final RGBA pixels).
 
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use image::{
     AnimationDecoder, ImageDecoder, ImageError, ImageFormat, ImageResult,
@@ -18,9 +18,9 @@ use image::{
     error::DecodingError,
     metadata::LoopCount,
 };
-use linebender_resource_handle::Blob;
 
-use crate::{AnimatedFrame, AnimatedRaster, PageRasters, Pixels, Raster, Reservation, icc, limit, rgba_bytes};
+use crate::apng::LazyFrameSource;
+use crate::{AnimatedRaster, PageRasters, Pixels, Raster, Reservation, icc, limit, rgba_bytes};
 
 /// Maximum number of frames we pre-composite for a single animated WebP so hostile files cannot
 /// exhaust the page raster budget.
@@ -197,15 +197,86 @@ fn extended(bytes: &[u8], start: usize, size: usize) -> ImageResult<usize> {
     Ok(scratch)
 }
 
+/// Fast RIFF chunk header scan: extracts `ANMF` frame delays (ms) without decoding VP8/VP8L bitstreams.
+fn scan_animated_webp_delays(bytes: &[u8]) -> Option<Vec<u32>> {
+    if bytes.get(0..4) != Some(b"RIFF") || bytes.get(8..12) != Some(b"WEBP") {
+        return None;
+    }
+    let mut at = 12usize;
+    let mut delays = Vec::new();
+    while let Some((fourcc, payload, size)) = chunk_at(bytes, at) {
+        if &fourcc == b"ANMF" {
+            if let Some(dur) = u24_at(bytes, payload + 12) {
+                delays.push(dur);
+                if delays.len() >= MAX_WEBP_FRAMES {
+                    break;
+                }
+            }
+        }
+        at = payload.saturating_add(rounded(size));
+    }
+    (delays.len() >= 2).then_some(delays)
+}
+
+struct WebpLazySource {
+    frames_iter: Option<image::Frames<'static>>,
+    srgb_xform: Option<icc::Rgba8Transform>,
+    next_idx: usize,
+    frame_bytes: usize,
+    page: PageRasters,
+}
+
+// SAFETY: `WebPDecoder<Cursor<Arc<[u8]>>>` contains only pure-Rust owned state (no `Rc` or TLS)
+// and `WebpLazySource` is exclusively accessed behind `LazyDriver`'s `Mutex`.
+unsafe impl Send for WebpLazySource {}
+
+impl LazyFrameSource for WebpLazySource {
+    fn decode_up_to(&mut self, target_index: usize, slots: &[Arc<OnceLock<Arc<Pixels>>>]) {
+        while self.next_idx <= target_index && self.next_idx < slots.len() {
+            let Some(iter) = self.frames_iter.as_mut() else {
+                break;
+            };
+            match iter.next() {
+                Some(Ok(frame)) => {
+                    let mut raw = frame.into_buffer().into_raw();
+                    if raw.len() != self.frame_bytes {
+                        self.frames_iter = None;
+                        break;
+                    }
+                    if let Some(xform) = &self.srgb_xform {
+                        icc::apply_srgb_transform(xform, &mut raw);
+                    }
+                    let Ok(charge) = self.page.reserve(raw.capacity()) else {
+                        self.frames_iter = None;
+                        break;
+                    };
+                    let _ = slots[self.next_idx].set(Arc::new(Pixels(raw, charge, Default::default())));
+                    self.next_idx += 1;
+                }
+                _ => {
+                    self.frames_iter = None;
+                    self.next_idx = slots.len();
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// Decodes an animated WebP (2+ frames) into a `Raster` whose `blob` is frame 0 and `animation`
-/// holds all composited frames. Returns `Ok(None)` for single-frame WebPs so they fall through to
-/// the standard still-image path.
+/// lazily decodes frames `1..N` on demand. Returns `Ok(None)` for single-frame WebPs so they fall
+/// through to the standard still-image path.
 pub(crate) fn decode_animated_webp(
     bytes: &[u8],
     first_charge: &mut Option<Reservation>,
 ) -> ImageResult<Option<Raster>> {
-    let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
+    let Some(delays_ms) = scan_animated_webp_delays(bytes) else {
+        return Ok(None);
+    };
+    let owned: Arc<[u8]> = Arc::from(bytes);
+    let mut decoder = WebPDecoder::new(Cursor::new(owned))?;
     let profile = decoder.icc_profile().ok().flatten();
+    let srgb_xform = profile.as_deref().and_then(icc::transform_to_srgb);
     let num_plays = match decoder.loop_count() {
         LoopCount::Infinite => 0,
         LoopCount::Finite(n) => n.get(),
@@ -213,11 +284,6 @@ pub(crate) fn decode_animated_webp(
     let mut frames_iter = decoder.into_frames();
 
     let first = match frames_iter.next() {
-        Some(Ok(frame)) => frame,
-        Some(Err(err)) => return Err(err),
-        None => return Ok(None),
-    };
-    let second = match frames_iter.next() {
         Some(Ok(frame)) => frame,
         Some(Err(err)) => return Err(err),
         None => return Ok(None),
@@ -231,53 +297,32 @@ pub(crate) fn decode_animated_webp(
     }
     let page = PageRasters { used: charge_ref.0.clone(), ..Default::default() };
 
-    let mut frames = Vec::with_capacity(4);
-    let mut total_duration_ms: u64 = 0;
+    let mut raw0 = first.into_buffer().into_raw();
+    if raw0.len() != frame_bytes {
+        return Err(invalid("WebP frame dimensions mismatch"));
+    }
+    if let Some(xform) = &srgb_xform {
+        icc::apply_srgb_transform(xform, &mut raw0);
+    }
+    let charge0 = first_charge.take().ok_or_else(limit)?;
+    let frame0 = Arc::new(Pixels(raw0, charge0, Default::default()));
 
-    let mut push_frame = |frame: image::Frame| -> ImageResult<()> {
-        let (num, den) = frame.delay().numer_denom_ms();
-        let delay_ms = if den == 0 {
-            num
-        } else {
-            ((u64::from(num) + u64::from(den) / 2) / u64::from(den)).min(u64::from(u32::MAX)) as u32
-        };
-        let mut raw = frame.into_buffer().into_raw();
-        if raw.len() != frame_bytes {
-            return Err(invalid("WebP frame dimensions mismatch"));
-        }
-        if let Some(profile) = profile.as_deref() {
-            icc::to_srgb(profile, &mut raw);
-        }
-        let charge = match first_charge.take() {
-            Some(c) => c,
-            None => page.reserve(raw.capacity())?,
-        };
-        let pixels = Arc::new(Pixels(raw, charge, Default::default()));
-        let blob = Blob::new(pixels);
-        total_duration_ms = total_duration_ms.saturating_add(u64::from(delay_ms));
-        frames.push(AnimatedFrame { blob, delay_ms });
-        Ok(())
+    let lazy_source = WebpLazySource {
+        frames_iter: Some(frames_iter),
+        srgb_xform,
+        next_idx: 1,
+        frame_bytes,
+        page,
     };
 
-    push_frame(first)?;
-    push_frame(second)?;
-
-    for next in frames_iter.take(MAX_WEBP_FRAMES.saturating_sub(2)) {
-        match next {
-            Ok(frame) => push_frame(frame)?,
-            Err(_) => break,
-        }
-    }
-
-    let first_blob = frames[0].blob.clone();
-    let animation = Some(Arc::new(AnimatedRaster { frames, num_plays, total_duration_ms }));
+    let (first_blob, anim) = AnimatedRaster::from_lazy(frame0, &delays_ms, num_plays, lazy_source);
     Ok(Some(Raster {
         width: canvas_w,
         height: canvas_h,
         blob: first_blob,
         orientation: 1,
         density: (1.0, 1.0),
-        animation,
+        animation: Some(Arc::new(anim)),
     }))
 }
 

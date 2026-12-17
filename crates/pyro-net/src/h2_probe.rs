@@ -324,21 +324,21 @@ impl Probe {
 
 /// What a connection has carried, for the one resend `Io::send` makes (Chrome's
 /// HttpNetworkTransaction::ShouldResendRequest: the connection was reused and not one response byte came).
-/// `responses` counts the response heads that arrived on it, so a connection with none is fresh. `since_write`
-/// counts the bytes read since the request now in flight began to be written, so it is 0 when no byte of its
-/// answer came, however far a server got (half a status line, a head without its blank line) before it closed.
-/// The count starts again at the first write after a response head arrived (`served`: `Io::send` saw the head),
+/// `responses` counts the response heads that arrived on it, so a connection with none is fresh. `read_since_write`
+/// tracks whether any byte was read since the request now in flight began to be written, so it is false when no
+/// byte of its answer came, however far a server got (half a status line, a head without its blank line) before
+/// it closed. The flag resets at the first write after a response head arrived (`served`: `Io::send` saw the head),
 /// not at a write that only continues a request body while the answer has begun but its head is not complete.
 #[derive(Debug, Default)]
 pub(crate) struct ConnState {
-    since_write: AtomicU64,
+    read_since_write: AtomicBool,
     responses: AtomicU64,
     served: AtomicBool,
 }
 
 impl ConnState {
     pub(crate) fn since_write(&self) -> u64 {
-        self.since_write.load(Ordering::Acquire)
+        u64::from(self.read_since_write.load(Ordering::Acquire))
     }
     pub(crate) fn responses(&self) -> u64 {
         self.responses.load(Ordering::Acquire)
@@ -348,14 +348,16 @@ impl ConnState {
         self.responses.fetch_add(1, Ordering::AcqRel);
         self.served.store(true, Ordering::Release);
     }
+    #[inline]
     fn note_read(&self, bytes: usize) {
-        if bytes > 0 {
-            self.since_write.fetch_add(bytes as u64, Ordering::AcqRel);
+        if bytes > 0 && !self.read_since_write.load(Ordering::Relaxed) {
+            self.read_since_write.store(true, Ordering::Release);
         }
     }
+    #[inline]
     fn note_write(&self, bytes: usize) {
-        if bytes > 0 && self.served.swap(false, Ordering::AcqRel) {
-            self.since_write.store(0, Ordering::Release);
+        if bytes > 0 && self.served.load(Ordering::Relaxed) && self.served.swap(false, Ordering::AcqRel) {
+            self.read_since_write.store(false, Ordering::Release);
         }
     }
 }
@@ -422,16 +424,20 @@ impl<T: Read + Unpin> Read for ProbeStream<T> {
                 return eof_is_end(polled);
             }
         };
-        // Until the preface frame is complete, read into a scratch buffer to
-        // see the bytes (a cursor does not show what was written to it).
-        let mut scratch = vec![0u8; buf.remaining().min(MAX_PREFACE)];
-        let mut tmp = ReadBuf::new(&mut scratch);
-        match Pin::new(&mut this.inner).poll_read(cx, tmp.unfilled()) {
+        // Until the preface frame is complete, read directly into the caller's buffer via a ReadBuf
+        // view so we can inspect the bytes without a heap allocation or extra copy.
+        let raw = unsafe { buf.as_mut() };
+        let cap = raw.len().min(MAX_PREFACE);
+        let mut view = ReadBuf::uninit(&mut raw[..cap]);
+        match Pin::new(&mut this.inner).poll_read(cx, view.unfilled()) {
             Poll::Ready(Ok(())) => {
-                let filled = tmp.filled();
-                this.state.note_read(filled.len());
-                probe.feed(filled);
-                buf.put_slice(filled);
+                let filled = view.filled();
+                let n = filled.len();
+                if n > 0 {
+                    this.state.note_read(n);
+                    probe.feed(filled);
+                    unsafe { buf.advance(n) };
+                }
                 Poll::Ready(Ok(()))
             }
             other => eof_is_end(other),

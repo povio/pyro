@@ -380,7 +380,7 @@ impl Io {
             if resp.status() != StatusCode::OK {
                 return None;
             }
-            let encoding = content_encoding(&own_headers(resp.headers())).map(Cow::into_owned);
+            let encoding = content_encoding(resp.headers()).map(Cow::into_owned);
             let body = read_whole_body(resp, encoding.as_deref(), None, MAX_BODY).await.ok()?;
             serde_json::from_slice::<serde_json::Value>(&body).ok().filter(|v| v.is_object())
         };
@@ -505,9 +505,9 @@ impl Io {
             headers.insert(dbsc::SECURE_SESSION_RESPONSE, HeaderValue::from_str(proof).ok()?);
         }
         let work = async {
-            let resp = self.send(Method::POST, url, headers, &[], None).await.ok()?;
+            let mut resp = self.send(Method::POST, url, headers, &[], None).await.ok()?;
             let status = resp.status();
-            let resp_headers = own_headers(resp.headers());
+            let resp_headers = own_headers(std::mem::take(resp.headers_mut()));
             // The answer's cookies count whatever its status: a 403 can set cookies too.
             self.store_cookies(&r, url, &resp_headers, true);
             let ctx = response_cookie_site(&r, url);

@@ -43,8 +43,12 @@ pub(crate) fn source(host: &Rc<FrameHost>, key: FrameKey) -> pyro_webapi::Respon
 /// iframe's size; a cross-origin one resets it; WPT css-sizing
 /// `responsive-iframe/responsive-iframe-navigation`).
 fn sync(host: &FrameHost, parent: FrameKey, sized: &RefCell<Vec<SizedFrame>>) {
+    let had_sized = !sized.borrow().is_empty();
+    if !host.has_direct_children(parent) && !had_sized {
+        return;
+    }
     let children = host.child_keys(parent);
-    if children.is_empty() && sized.borrow().is_empty() {
+    if children.is_empty() && !had_sized {
         return;
     }
     let Some(parent_dom) = host.page_dom(parent) else { return };
@@ -52,31 +56,37 @@ fn sync(host: &FrameHost, parent: FrameKey, sized: &RefCell<Vec<SizedFrame>>) {
     let mut next: Vec<SizedFrame> = Vec::new();
     let mut parent_origin: Option<Option<String>> = None;
     for key in children {
-        let Some((owner, page_dom, document, url, opaque)) = host
-            .with_frame(key, |f| (f.owner, f.page_dom.clone(), f.document, f.url.clone(), f.sandbox.opaque))
+        let Some((owner, page_dom, document)) = host.with_frame(key, |f| (f.owner, f.page_dom.clone(), f.document))
         else {
             continue;
         };
         let Some(owner) = owner else { continue };
-        let previous = sized.borrow().iter().find(|s| s.owner == owner).cloned();
+        let previous = if had_sized { sized.borrow().iter().find(|s| s.owner == owner).cloned() } else { None };
         let (Some(page_dom), Some(document)) = (page_dom, document) else {
             keep(owner, previous, &mut sizes, &mut next);
             continue;
         };
         let state = page_dom.dom.try_borrow().ok().map(|dom| {
-            (
-                dom.is_responsively_embedded(document),
-                dom.responsive_embedding_policy(document).map(str::to_owned),
-                dom.has_body(document),
-            )
+            let responsive = dom.is_responsively_embedded(document);
+            let policy = responsive.then(|| dom.responsive_embedding_policy(document).map(str::to_owned)).flatten();
+            (responsive, policy, dom.has_body(document))
         });
         // (A store borrowed elsewhere: as it was.)
         let Some((responsive, policy, has_body)) = state else {
             keep(owner, previous, &mut sizes, &mut next);
             continue;
         };
+        if !responsive && (has_body || previous.is_none()) {
+            if previous.is_some() {
+                sizes.push((owner, None));
+            }
+            continue;
+        }
         // (The origin is asked for only here: this runs after every task of a page with frames.)
-        let child_origin = || crate::bindings::frame_origin(host, key, &url, opaque);
+        let child_origin = || {
+            host.with_frame(key, |f| (f.url.clone(), f.sandbox.opaque))
+                .and_then(|(url, opaque)| crate::bindings::frame_origin(host, key, &url, opaque))
+        };
         if responsive {
             let child_origin = child_origin();
             let embedder = parent_origin.get_or_insert_with(|| embedder_origin(host, parent, &parent_dom)).clone();
@@ -100,13 +110,22 @@ fn sync(host: &FrameHost, parent: FrameKey, sized: &RefCell<Vec<SizedFrame>>) {
             keep(owner, previous.filter(|p| origin.is_some() && p.origin == origin), &mut sizes, &mut next);
             continue;
         }
-        sizes.push((owner, None));
+        if previous.is_some() {
+            sizes.push((owner, None));
+        }
     }
-    // Iframes that no longer show a frame of this document.
-    let gone: Vec<NodeId> =
-        sized.borrow().iter().map(|s| s.owner).filter(|owner| !sizes.iter().any(|(o, _)| o == owner)).collect();
-    sizes.extend(gone.into_iter().map(|owner| (owner, None)));
-    *sized.borrow_mut() = next;
+    if had_sized {
+        // Iframes that no longer show a frame of this document.
+        let gone: Vec<NodeId> =
+            sized.borrow().iter().map(|s| s.owner).filter(|owner| !sizes.iter().any(|(o, _)| o == owner)).collect();
+        sizes.extend(gone.into_iter().map(|owner| (owner, None)));
+        *sized.borrow_mut() = next;
+    } else if !next.is_empty() {
+        *sized.borrow_mut() = next;
+    }
+    if sizes.is_empty() {
+        return;
+    }
     let Ok(mut dom) = parent_dom.dom.try_borrow_mut() else { return };
     for (owner, size) in sizes {
         dom.set_frame_content_size(owner, size);
@@ -120,12 +139,9 @@ fn keep(
     sizes: &mut Vec<(NodeId, Option<(f32, f32)>)>,
     next: &mut Vec<SizedFrame>,
 ) {
-    match previous {
-        Some(previous) => {
-            sizes.push((owner, Some(previous.size)));
-            next.push(previous);
-        }
-        None => sizes.push((owner, None)),
+    if let Some(previous) = previous {
+        sizes.push((owner, Some(previous.size)));
+        next.push(previous);
     }
 }
 

@@ -91,12 +91,12 @@ impl EngineHost {
             if events.is_empty() {
                 continue;
             }
-            let sessions: Vec<String> = self
+            let sessions: Vec<std::rc::Rc<str>> = self
                 .pages
                 .values()
                 .filter(|p| p.context == context)
                 .flat_map(|p| p.sessions.iter())
-                .filter(|s| self.sessions.get(*s).is_some_and(|s| s.fedcm_enabled))
+                .filter(|s| self.sessions.get(&**s).is_some_and(|s| s.fedcm_enabled))
                 .cloned()
                 .collect();
             for (method, params) in events {
