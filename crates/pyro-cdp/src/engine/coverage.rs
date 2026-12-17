@@ -34,12 +34,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pyro_browser::PageId;
 use pyro_js::{RealmId, ScriptCoverage};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::runtime::context_id;
-use super::EngineHost;
-use crate::msg::{CdpError, CdpResult};
+use super::{EngineHost, Queued};
+use crate::msg::{self, CdpError, CdpResult};
 use crate::target::{PageCommand, PageKey};
 
 /// The least time between two looks at a document for used CSS rules after
@@ -171,8 +171,18 @@ impl EngineHost {
             }
             "takePreciseCoverage" => {
                 self.poll_scripts();
-                let result = self.take_precise_coverage(cmd.page);
-                Ok(Some(json!({ "result": result, "timestamp": timestamp() })))
+                #[derive(Serialize)]
+                struct PreciseCoverageOut {
+                    result: Vec<V8ScriptCoverage>,
+                    timestamp: f64,
+                }
+                let out = PreciseCoverageOut { result: self.take_precise_coverage(cmd.page), timestamp: timestamp() };
+                self.collector.push(Queued::Frame(msg::result_frame(
+                    cmd.command.id,
+                    &out,
+                    Some(cmd.session_id),
+                )));
+                Ok(None)
             }
             _ => Err(CdpError::unsupported(&cmd.command.method)),
         }
@@ -287,13 +297,12 @@ impl EngineHost {
             }
             "stopRuleUsageTracking" | "takeCoverageDelta" => {
                 self.poll_sheets(cmd.page, true);
-                let usage = self.rule_usage(cmd.page);
+                let frame = self.rule_usage_frame(cmd.page, cmd.command.id, cmd.session_id, action == "stopRuleUsageTracking");
                 if action == "stopRuleUsageTracking" {
                     self.stop_rule_usage_tracking(cmd.page, cmd.session_id);
-                    Ok(Some(json!({ "ruleUsage": usage })))
-                } else {
-                    Ok(Some(json!({ "coverage": usage, "timestamp": timestamp() })))
                 }
+                self.collector.push(Queued::Frame(frame));
+                Ok(None)
             }
             _ => Err(CdpError::unsupported(&cmd.command.method)),
         }
@@ -486,7 +495,7 @@ impl EngineHost {
 
     /// `Profiler.takePreciseCoverage` for `page`: its scripts, V8's format,
     /// with what ran since it started coverage or since its last take.
-    fn take_precise_coverage(&mut self, page: PageKey) -> Vec<Value> {
+    fn take_precise_coverage(&mut self, page: PageKey) -> Vec<V8ScriptCoverage> {
         let Some(state) = self.coverage.pages.get(&page) else { return Vec::new() };
         if state.precise.is_empty() {
             return Vec::new();
@@ -514,11 +523,11 @@ impl EngineHost {
             if functions.is_empty() {
                 continue;
             }
-            result.push(json!({
-                "scriptId": script.source_id.to_string(),
-                "url": known.url,
-                "functions": functions,
-            }));
+            result.push(V8ScriptCoverage {
+                script_id: script.source_id.to_string(),
+                url: known.url.clone(),
+                functions,
+            });
         }
         if let Some(state) = self.coverage.pages.get_mut(&page) {
             state.baseline = next_baseline;
@@ -632,22 +641,50 @@ impl EngineHost {
         }
     }
 
-    /// `CSS.stopRuleUsageTracking`'s `ruleUsage`: every rule of every sheet.
-    fn rule_usage(&self, page: PageKey) -> Vec<Value> {
-        let Some(state) = self.coverage.pages.get(&page) else { return Vec::new() };
-        let mut usage = Vec::new();
-        for sheet in &state.sheets.borrow().list {
-            let units = Utf16Offsets::new(&sheet.text);
-            for (rule, used) in sheet.rules.iter().zip(&sheet.used) {
-                usage.push(json!({
-                    "styleSheetId": sheet.id,
-                    "startOffset": units.at(rule.start),
-                    "endOffset": units.at(rule.end),
-                    "used": used,
-                }));
+    /// Serializes `CSS.stopRuleUsageTracking` / `CSS.takeCoverageDelta` directly
+    /// from borrowed sheet slices without intermediate `serde_json::Value` maps.
+    fn rule_usage_frame(&self, page: PageKey, cmd_id: u64, session_id: &str, is_stop: bool) -> crate::ws::OutFrame {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RuleUsageOut<'a> {
+            style_sheet_id: &'a str,
+            start_offset: usize,
+            end_offset: usize,
+            used: bool,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct StopOut<'a> {
+            rule_usage: Vec<RuleUsageOut<'a>>,
+        }
+        #[derive(Serialize)]
+        struct DeltaOut<'a> {
+            coverage: Vec<RuleUsageOut<'a>>,
+            timestamp: f64,
+        }
+
+        let sheets_ref = self.coverage.pages.get(&page).map(|s| s.sheets.borrow());
+        let total: usize = sheets_ref.as_ref().map_or(0, |s| s.list.iter().map(|sh| sh.rules.len()).sum());
+        let mut usage = Vec::with_capacity(total);
+        if let Some(sheets) = &sheets_ref {
+            for sheet in &sheets.list {
+                let units = Utf16Offsets::new(&sheet.text);
+                let sid = sheet.id.as_str();
+                for (rule, &used) in sheet.rules.iter().zip(&sheet.used) {
+                    usage.push(RuleUsageOut {
+                        style_sheet_id: sid,
+                        start_offset: units.at(rule.start),
+                        end_offset: units.at(rule.end),
+                        used,
+                    });
+                }
             }
         }
-        usage
+        if is_stop {
+            msg::result_frame(cmd_id, &StopOut { rule_usage: usage }, Some(session_id))
+        } else {
+            msg::result_frame(cmd_id, &DeltaOut { coverage: usage, timestamp: timestamp() }, Some(session_id))
+        }
     }
 
     /// `Debugger.scriptParsed` for `script` of `page`.
@@ -862,6 +899,30 @@ fn unprefix(script: &mut ScriptCoverage, prefix: u32) {
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct V8Range {
+    start_offset: u32,
+    end_offset: u32,
+    count: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct V8FunctionCoverage {
+    function_name: String,
+    is_block_coverage: bool,
+    ranges: Vec<V8Range>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct V8ScriptCoverage {
+    script_id: String,
+    url: String,
+    functions: Vec<V8FunctionCoverage>,
+}
+
 /// The `functions` of a V8 `ScriptCoverage`: the script as a whole first, then
 /// each function in source order. A function's first range is the function
 /// with how often it ran; the ranges after it are the blocks in it (not in
@@ -869,6 +930,9 @@ fn unprefix(script: &mut ScriptCoverage, prefix: u32) {
 #[cfg(test)]
 fn v8_functions(script: &ScriptCoverage, length: usize, source: &str) -> Vec<Value> {
     v8_functions_with_cache(script, length, source, None, None)
+        .into_iter()
+        .map(|f| serde_json::to_value(f).expect("serialize V8FunctionCoverage"))
+        .collect()
 }
 
 fn v8_functions_with_cache(
@@ -877,7 +941,7 @@ fn v8_functions_with_cache(
     source: &str,
     cached_utf16: Option<&[u16]>,
     cached_names: Option<&HashMap<u32, Vec<(u32, String, bool)>>>,
-) -> Vec<Value> {
+) -> Vec<V8FunctionCoverage> {
     struct Function {
         start: u32,
         end: u32,
@@ -1071,10 +1135,11 @@ fn v8_functions_with_cache(
     }
 
     let ranges = |start: u32, end_inclusive: u32, count: u64, unexecuted: &[(u32, u32)]| {
-        let mut ranges = vec![json!({ "startOffset": start, "endOffset": end_inclusive + 1, "count": count })];
+        let mut ranges = Vec::with_capacity(1 + if count > 0 { unexecuted.len() } else { 0 });
+        ranges.push(V8Range { start_offset: start, end_offset: end_inclusive + 1, count });
         if count > 0 {
             for &(s, e) in unexecuted {
-                ranges.push(json!({ "startOffset": s, "endOffset": e + 1, "count": 0 }));
+                ranges.push(V8Range { start_offset: s, end_offset: e + 1, count: 0 });
             }
         }
         ranges
@@ -1084,7 +1149,8 @@ fn v8_functions_with_cache(
     // as V8 resets the counts when precise coverage starts.
     let top_count = top_entry.map_or(0, |(_, count)| count);
     let top_end = length.saturating_sub(1) as u32;
-    let mut candidates = vec![(0, top_end, top_count, "", &top_unexecuted)];
+    let mut candidates = Vec::with_capacity(functions.len() + 1);
+    candidates.push((0, top_end, top_count, "", &top_unexecuted));
     for f in &functions {
         let count = match (f.executed, f.entry) {
             (false, _) => 0,
@@ -1109,11 +1175,11 @@ fn v8_functions_with_cache(
             continue;
         }
         nesting.push((end, count));
-        out.push(json!({
-            "functionName": name,
-            "isBlockCoverage": true,
-            "ranges": ranges(start, end, count, unexecuted),
-        }));
+        out.push(V8FunctionCoverage {
+            function_name: name.to_owned(),
+            is_block_coverage: true,
+            ranges: ranges(start, end, count, unexecuted),
+        });
     }
     out
 }

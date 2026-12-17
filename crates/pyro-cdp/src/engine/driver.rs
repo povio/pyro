@@ -4324,30 +4324,40 @@ impl Names<'_> {
         } else {
             pyro_dom::style::TextTransform::None
         };
-        let kids: Vec<NodeId> = if self.chrome { self.flat_children(id) } else { dom.children(id).into_iter().flatten().collect() };
-        for c in kids {
-            match dom.node(c).map(|n| &n.kind) {
-                Ok(NodeKind::Text(t)) => {
-                    if transform == pyro_dom::style::TextTransform::None {
-                        out.push_str(t);
-                    } else {
-                        out.push_str(&apply_text_transform_enum(t, transform));
-                    }
+        let mut visit_child = |c: NodeId| match dom.node(c).map(|n| &n.kind) {
+            Ok(NodeKind::Text(t)) => {
+                if transform == pyro_dom::style::TextTransform::None {
+                    out.push_str(t);
+                } else {
+                    out.push_str(&apply_text_transform_enum(t, transform));
                 }
-                Ok(NodeKind::Element(_)) => {
-                    let is_block = style
-                        .computed(dom, c)
-                        .is_some_and(|s| s.box_kind != pyro_dom::style::BoxKind::Inline || s.atomic_inline);
-                    let token = self.alternative(c, opts);
-                    if is_block || local(dom, c) == Some("br") {
-                        out.push(' ');
-                        out.push_str(&token);
-                        out.push(' ');
-                    } else {
-                        out.push_str(&token);
-                    }
+            }
+            Ok(NodeKind::Element(_)) => {
+                let is_block = style
+                    .computed(dom, c)
+                    .is_some_and(|s| s.box_kind != pyro_dom::style::BoxKind::Inline || s.atomic_inline);
+                let token = self.alternative(c, opts);
+                if is_block || local(dom, c) == Some("br") {
+                    out.push(' ');
+                    out.push_str(&token);
+                    out.push(' ');
+                } else {
+                    out.push_str(&token);
                 }
-                _ => {}
+            }
+            _ => {}
+        };
+        let simple_children = !self.chrome || {
+            let (owns, relocated) = self.aria_owns_map();
+            dom.shadow_root_count() == 0 && owns.is_empty() && relocated.is_empty()
+        };
+        if simple_children {
+            for c in dom.children(id).into_iter().flatten() {
+                visit_child(c);
+            }
+        } else {
+            for c in self.flat_children(id) {
+                visit_child(c);
             }
         }
         out.push_str(&self.pseudo_content(id, &pyro_dom::stylo::PseudoElement::After));

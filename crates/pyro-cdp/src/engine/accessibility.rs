@@ -29,8 +29,7 @@ use serde_json::{json, Value};
 use super::dom::NodeParams;
 use super::driver::{
     ax_name_with_owns, aria_attr, aria_true, attr, has_aria_labelledby, has_explicit_name, has_minimum_group_attr,
-    id_refs, implicit_role, labels, local, normalize, role_of, role_of_str, text_of, AriaOwnsCache, FxHashMap,
-    NameVisited,
+    id_refs, implicit_role, labels, local, normalize, role_of, role_of_str, text_of, AriaOwnsCache, NameVisited,
 };
 use super::{EngineHost, Queued};
 use crate::msg::{self, CdpError, CdpResult};
@@ -395,6 +394,9 @@ fn boolean_or_undefined(v: bool) -> Prop {
 }
 fn token(v: &str) -> Prop {
     Prop::Plain(AxVal::Token(Cow::Owned(v.to_owned())))
+}
+fn token_static(v: &'static str) -> Prop {
+    Prop::Plain(AxVal::Token(Cow::Borrowed(v)))
 }
 fn tristate(v: &'static str) -> Prop {
     Prop::Plain(AxVal::Tristate(v))
@@ -1228,20 +1230,25 @@ impl<'a> Builder<'a> {
             let relevant = attr(dom, el, "aria-relevant").unwrap_or("additions text");
             props.push(("relevant", Prop::Plain(AxVal::TokenList(relevant.to_owned()))));
         }
-        if dom.is_disabled(el).unwrap_or(false) || aria_true(dom, el, "aria-disabled") {
+        let disabled = dom.is_disabled(el).unwrap_or(false);
+        if disabled || aria_true(dom, el, "aria-disabled") {
             props.push(("disabled", boolean(true)));
         }
         let form_control = matches!(tag, Some("input" | "button" | "select" | "textarea" | "output" | "fieldset"));
         if let Some(invalid) = attr(dom, el, "aria-invalid") {
-            let v = invalid.trim().to_ascii_lowercase();
-            let v = match v.as_str() {
-                "" | "false" => "false",
-                "grammar" | "spelling" => v.as_str(),
-                _ => "true",
+            let trimmed = invalid.trim();
+            let v = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("false") {
+                "false"
+            } else if trimmed.eq_ignore_ascii_case("grammar") {
+                "grammar"
+            } else if trimmed.eq_ignore_ascii_case("spelling") {
+                "spelling"
+            } else {
+                "true"
             };
-            props.push(("invalid", token(v)));
+            props.push(("invalid", token_static(v)));
         } else if form_control {
-            props.push(("invalid", token("false")));
+            props.push(("invalid", token_static("false")));
         }
         if self.focusable(el, tag) && !matches!(tag, Some("iframe" | "frame")) {
             props.push(("focusable", boolean_or_undefined(true)));
@@ -1251,30 +1258,40 @@ impl<'a> Builder<'a> {
         }
         let readonly = attr(dom, el, "readonly").is_some() || aria_true(dom, el, "aria-readonly");
         if text_field {
-            props.push(("editable", token("plaintext")));
+            props.push(("editable", token_static("plaintext")));
         } else if let Some(e) = ctx.editable {
-            props.push(("editable", token(e)));
+            props.push(("editable", token_static(e)));
         } else if let Some(e) = attr(dom, el, "contenteditable").filter(|v| !v.eq_ignore_ascii_case("false")) {
             props.push((
                 "editable",
-                token(if e.eq_ignore_ascii_case("plaintext-only") { "plaintext" } else { "richtext" }),
+                token_static(if e.eq_ignore_ascii_case("plaintext-only") { "plaintext" } else { "richtext" }),
             ));
         }
-        let disabled = dom.is_disabled(el).unwrap_or(false);
         if (text_field && !readonly || input_type == Some(InputType::Range)) && !disabled {
             props.push(("settable", boolean_or_undefined(true)));
         }
         let select_combobox = tag == Some("select") && role == "combobox";
-        let popup = match attr(dom, el, "aria-haspopup").map(|v| v.trim().to_ascii_lowercase()) {
-            Some(v) if v == "false" => None,
-            Some(v) if v == "true" || v.is_empty() => Some("menu".to_owned()),
-            Some(v) => Some(v),
-            None if select_combobox => Some("menu".into()),
-            None if role == "combobox" => Some("listbox".into()),
-            None => None,
-        };
-        if let Some(p) = popup {
-            props.push(("hasPopup", token(&p)));
+        if let Some(raw) = attr(dom, el, "aria-haspopup") {
+            let trimmed = raw.trim();
+            if !trimmed.eq_ignore_ascii_case("false") {
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("menu") {
+                    props.push(("hasPopup", token_static("menu")));
+                } else if trimmed.eq_ignore_ascii_case("listbox") {
+                    props.push(("hasPopup", token_static("listbox")));
+                } else if trimmed.eq_ignore_ascii_case("tree") {
+                    props.push(("hasPopup", token_static("tree")));
+                } else if trimmed.eq_ignore_ascii_case("grid") {
+                    props.push(("hasPopup", token_static("grid")));
+                } else if trimmed.eq_ignore_ascii_case("dialog") {
+                    props.push(("hasPopup", token_static("dialog")));
+                } else {
+                    props.push(("hasPopup", token(&trimmed.to_ascii_lowercase())));
+                }
+            }
+        } else if select_combobox {
+            props.push(("hasPopup", token_static("menu")));
+        } else if role == "combobox" {
+            props.push(("hasPopup", token_static("listbox")));
         }
         let level = match (role, tag) {
             ("heading", _) => Some(num_attr(dom, el, "aria-level").map(|l| l as i64).unwrap_or_else(|| match tag {
@@ -1295,14 +1312,24 @@ impl<'a> Builder<'a> {
                 || tag == Some("select") && attr(dom, el, "multiple").is_some();
             props.push(("multiselectable", boolean(multi)));
         }
-        let orientation =
-            attr(dom, el, "aria-orientation").map(|o| o.trim().to_ascii_lowercase()).or_else(|| match role {
-                "tablist" | "menubar" | "toolbar" | "separator" | "slider" => Some("horizontal".into()),
-                "menu" | "listbox" | "tree" | "scrollbar" => Some("vertical".into()),
+        let orientation = if let Some(o) = attr(dom, el, "aria-orientation") {
+            let trimmed = o.trim();
+            if trimmed.eq_ignore_ascii_case("horizontal") {
+                Some("horizontal")
+            } else if trimmed.eq_ignore_ascii_case("vertical") {
+                Some("vertical")
+            } else {
+                None
+            }
+        } else {
+            match role {
+                "tablist" | "menubar" | "toolbar" | "separator" | "slider" => Some("horizontal"),
+                "menu" | "listbox" | "tree" | "scrollbar" => Some("vertical"),
                 _ => None,
-            });
-        if let Some(o) = orientation.filter(|o| matches!(o.as_str(), "horizontal" | "vertical")) {
-            props.push(("orientation", token(&o)));
+            }
+        };
+        if let Some(o) = orientation {
+            props.push(("orientation", token_static(o)));
         }
         if role == "textbox" {
             let multiline = tag == Some("textarea") || tag != Some("input") && aria_true(dom, el, "aria-multiline");
@@ -1358,17 +1385,17 @@ impl<'a> Builder<'a> {
                     "false"
                 }
             } else {
-                match attr(dom, el, "aria-checked").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-                    Some("true") => "true",
-                    Some("mixed") => "mixed",
+                match attr(dom, el, "aria-checked").map(str::trim) {
+                    Some(v) if v.eq_ignore_ascii_case("true") => "true",
+                    Some(v) if v.eq_ignore_ascii_case("mixed") => "mixed",
                     _ => "false",
                 }
             };
             props.push(("checked", tristate(checked)));
         }
-        let expanded = match attr(dom, el, "aria-expanded").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-            Some("true") => Some(true),
-            Some("false") => Some(false),
+        let expanded = match attr(dom, el, "aria-expanded").map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("true") => Some(true),
+            Some(v) if v.eq_ignore_ascii_case("false") => Some(false),
             _ if select_combobox => Some(false),
             _ if role == "DisclosureTriangle" => {
                 Some(dom.parent_element(el).ok().flatten().is_some_and(|d| attr(dom, d, "open").is_some()))
@@ -1381,12 +1408,15 @@ impl<'a> Builder<'a> {
         if matches!(role, "dialog" | "alertdialog") {
             props.push(("modal", boolean(aria_true(dom, el, "aria-modal"))));
         }
-        if let Some(p) = attr(dom, el, "aria-pressed").map(|v| v.trim().to_ascii_lowercase()) {
-            let tri = match p.as_str() {
-                "true" => Some("true"),
-                "false" => Some("false"),
-                "mixed" => Some("mixed"),
-                _ => None,
+        if let Some(p) = attr(dom, el, "aria-pressed").map(str::trim) {
+            let tri = if p.eq_ignore_ascii_case("true") {
+                Some("true")
+            } else if p.eq_ignore_ascii_case("false") {
+                Some("false")
+            } else if p.eq_ignore_ascii_case("mixed") {
+                Some("mixed")
+            } else {
+                None
             };
             if let Some(tri) = tri {
                 props.push(("pressed", tristate(tri)));
@@ -1397,9 +1427,11 @@ impl<'a> Builder<'a> {
                 "selected",
                 boolean_or_undefined(dom.option_selected_cached_id(el, &mut self.option_selected.borrow_mut())),
             ));
-        } else if let Some(s) = attr(dom, el, "aria-selected").map(|v| v.trim().to_ascii_lowercase()) {
-            if matches!(s.as_str(), "true" | "false") {
-                props.push(("selected", boolean_or_undefined(s == "true")));
+        } else if let Some(s) = attr(dom, el, "aria-selected").map(str::trim) {
+            if s.eq_ignore_ascii_case("true") {
+                props.push(("selected", boolean_or_undefined(true)));
+            } else if s.eq_ignore_ascii_case("false") {
+                props.push(("selected", boolean_or_undefined(false)));
             }
         }
         if !described.is_empty() {
@@ -1482,10 +1514,9 @@ fn describe_pending(
 
 /// Serialization of built nodes with backend ids.
 struct Out<'h> {
-    host: &'h mut EngineHost,
-    key: crate::target::PageKey,
+    dom_nodes: &'h mut super::dom::BackendNodes,
+    next_backend_node: &'h mut u64,
     page: Rc<PageDom>,
-    ids: FxHashMap<NodeId, Option<u64>>,
     /// The page's backend id table is full: stop asking (each failed
     /// `identify` sweeps the table).
     exhausted: bool,
@@ -1620,30 +1651,30 @@ struct AxTreeResult<'a> {
 }
 
 impl<'h> Out<'h> {
-    fn new(host: &'h mut EngineHost, key: crate::target::PageKey, page: Rc<PageDom>) -> Self {
-        Out { host, key, page, ids: FxHashMap::default(), exhausted: false }
+    fn new(host: &'h mut EngineHost, key: crate::target::PageKey, page: Rc<PageDom>) -> CdpResult<Self> {
+        let state = host.pages.get_mut(&key).ok_or_else(|| CdpError::server("page is gone"))?;
+        Ok(Out {
+            dom_nodes: &mut state.dom_nodes,
+            next_backend_node: &mut host.next_backend_node,
+            page,
+            exhausted: false,
+        })
     }
 
     /// The DOM domain's backend node id, or `None` once the page's backend id
     /// budget is spent (the node is then reported without one).
+    #[inline]
     fn backend(&mut self, node: NodeId) -> CdpResult<Option<u64>> {
-        if let Some(id) = self.ids.get(&node) {
-            return Ok(*id);
+        if self.exhausted {
+            return Ok(None);
         }
-        let id = if self.exhausted {
-            None
-        } else {
-            let state = self.host.pages.get_mut(&self.key).ok_or_else(|| CdpError::server("page is gone"))?;
-            match state.dom_nodes.identify(&self.page, node, &mut self.host.next_backend_node) {
-                Ok(id) => Some(id),
-                Err(_) => {
-                    self.exhausted = true;
-                    None
-                }
+        match self.dom_nodes.identify(&self.page, node, self.next_backend_node) {
+            Ok(id) => Ok(Some(id)),
+            Err(_) => {
+                self.exhausted = true;
+                Ok(None)
             }
-        };
-        self.ids.insert(node, id);
-        Ok(id)
+        }
     }
 
     fn related_node(&mut self, node: NodeId) -> CdpResult<AxRelatedNodeOut> {
@@ -1846,7 +1877,7 @@ impl EngineHost {
         let built = self.build_ax(cmd, &page, false, DescribeMode::All, None)?;
         let order = walk_to_depth(&built.nodes, p.depth.map(|d| d.clamp(0, u32::MAX as i64) as u32));
         let nodes = {
-            let mut out = Out::new(self, cmd.page, page);
+            let mut out = Out::new(self, cmd.page, page)?;
             order
                 .into_iter()
                 .map(|i| out.node(&built.nodes, i, built.frame.as_deref(), false))
@@ -1973,7 +2004,7 @@ impl EngineHost {
             describe_pending(&dom, &layout, page.document(), &mut built, &order);
         }
         let nodes = {
-            let mut out = Out::new(self, cmd.page, page);
+            let mut out = Out::new(self, cmd.page, page)?;
             order
                 .into_iter()
                 .map(|i| out.node(&built.nodes, i, built.frame.as_deref(), false))
@@ -2041,7 +2072,7 @@ impl EngineHost {
                 .collect()
         };
         let nodes = {
-            let mut out = Out::new(self, cmd.page, page);
+            let mut out = Out::new(self, cmd.page, page)?;
             matches
                 .into_iter()
                 .map(|i| out.node(&built.nodes, i, built.frame.as_deref(), true))

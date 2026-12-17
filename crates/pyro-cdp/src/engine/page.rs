@@ -3,8 +3,8 @@
 
 use pyro_browser::{FrameId, FrameInfo, HistoryHandling, InitScript, NavigateOpts, NavigationReason, PageEvent};
 use pyro_js::RealmId;
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use super::runtime::{context_description, context_id};
 use super::EngineHost;
@@ -547,9 +547,17 @@ impl EngineHost {
     }
 
     fn lifecycle(&self, session_id: &str, name: &str, frame_id: &str, loader_id: &str, timestamp: f64) {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct LifecycleEvent<'a> {
+            frame_id: &'a str,
+            loader_id: &'a str,
+            name: &'a str,
+            timestamp: f64,
+        }
         self.event(
             "Page.lifecycleEvent",
-            &json!({ "frameId": frame_id, "loaderId": loader_id, "name": name, "timestamp": timestamp }),
+            &LifecycleEvent { frame_id, loader_id, name, timestamp },
             session_id,
         );
     }
@@ -568,20 +576,94 @@ impl EngineHost {
     }
 
     pub(super) fn on_page_event(&mut self, page: PageKey, event: PageEvent) {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct FrameIdOnly<'a> {
+            frame_id: &'a str,
+        }
+        #[derive(Serialize)]
+        struct TimestampOnly {
+            timestamp: f64,
+        }
+        #[derive(Serialize)]
+        struct EmptyParams {}
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct FrameScheduledNav<'a> {
+            frame_id: &'a str,
+            delay: u32,
+            reason: &'static str,
+            url: &'a str,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct FrameRequestedNav<'a> {
+            frame_id: &'a str,
+            reason: &'static str,
+            url: &'a str,
+            disposition: &'static str,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct FrameStartedNavigating<'a> {
+            frame_id: &'a str,
+            url: &'a str,
+            loader_id: &'a str,
+            navigation_type: &'static str,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct NavigatedWithinDoc<'a> {
+            frame_id: &'a str,
+            url: &'a str,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct FrameAttached<'a> {
+            frame_id: &'a str,
+            parent_frame_id: &'a str,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct FrameDetached<'a> {
+            frame_id: &'a str,
+            reason: &'static str,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ExecutionContextDestroyed {
+            execution_context_id: i64,
+            execution_context_unique_id: String,
+        }
+        #[derive(Serialize)]
+        struct ContextCreated<'a> {
+            context: &'a Value,
+        }
+        #[derive(Serialize)]
+        struct FrameNavigatedEvent<'a> {
+            frame: &'a Value,
+            #[serde(rename = "type")]
+            ty: &'static str,
+        }
+
+        let is_root = |host: &Self, fid: &FrameId| -> bool {
+            host.pages
+                .get(&page)
+                .and_then(|p| host.thread.browser.page(p.id))
+                .is_some_and(|p| p.main_frame.id == *fid)
+        };
+
         // Page-domain events go only to sessions that enabled Page (Chrome
         // semantics); lifecycle additionally needs setLifecycleEventsEnabled.
-        let all = self.sessions_of(page, |s| s.page_enabled);
-        let lifecycle = self.sessions_of(page, |s| s.page_enabled && s.lifecycle_events);
-        let runtime = self.sessions_of(page, |s| s.runtime_enabled);
-        let root = self.pages.get(&page).and_then(|p| self.thread.browser.page(p.id)).map(|p| p.main_frame.id.clone());
         match event {
             PageEvent::FrameNavigate { frame_id, loader_id, url, reason, cdp_request_id, .. } => {
+                let root_match = is_root(self, &frame_id);
                 if let Some(state) = self.pages.get_mut(&page) {
                     let frame = state.frames.entry(frame_id.clone()).or_default();
                     frame.navigating = true;
                     frame.requested = reason_name(reason).is_some();
                     frame.pending_realms.clear();
-                    if root.as_ref() == Some(&frame_id) {
+                    if root_match {
                         state.network.bodies.clear();
                     } else {
                         state.network.bodies.clear_frame(&frame_id.0);
@@ -600,27 +682,33 @@ impl EngineHost {
                     }
                     state.pending_navigations = retained;
                 }
+                let all = self.sessions_of(page, |s| s.page_enabled);
                 for s in &all {
                     if let Some(reason) = reason_name(reason) {
                         if reason != "initialFrameNavigation" {
                             self.event(
                                 "Page.frameScheduledNavigation",
-                                &json!({ "frameId": frame_id.0, "delay": 0, "reason": reason, "url": url }),
+                                &FrameScheduledNav { frame_id: &frame_id.0, delay: 0, reason, url: &url },
                                 s,
                             );
                         }
                         self.event(
                             "Page.frameRequestedNavigation",
-                            &json!({ "frameId": frame_id.0, "reason": reason, "url": url, "disposition": "currentTab" }),
+                            &FrameRequestedNav { frame_id: &frame_id.0, reason, url: &url, disposition: "currentTab" },
                             s,
                         );
                     }
                     self.event(
                         "Page.frameStartedNavigating",
-                        &json!({ "frameId": frame_id.0, "url": url, "loaderId": loader_id.0, "navigationType": "differentDocument" }),
+                        &FrameStartedNavigating {
+                            frame_id: &frame_id.0,
+                            url: &url,
+                            loader_id: &loader_id.0,
+                            navigation_type: "differentDocument",
+                        },
                         s,
                     );
-                    self.event("Page.frameStartedLoading", &json!({ "frameId": frame_id.0 }), s);
+                    self.event("Page.frameStartedLoading", &FrameIdOnly { frame_id: &frame_id.0 }, s);
                 }
             }
             PageEvent::RealmDestroyed { frame_id, realm } => {
@@ -634,13 +722,14 @@ impl EngineHost {
                 }
                 let navigating =
                     self.pages.get(&page).and_then(|p| p.frames.get(&frame_id)).is_some_and(|f| f.navigating);
-                if !navigating || root.as_ref() != Some(&frame_id) {
-                    for s in &runtime {
-                        self.event(
-                            "Runtime.executionContextDestroyed",
-                            &json!({ "executionContextId": context_id(realm), "executionContextUniqueId": realm.0.to_string() }),
-                            s,
-                        );
+                if !navigating || !is_root(self, &frame_id) {
+                    let runtime = self.sessions_of(page, |s| s.runtime_enabled);
+                    if !runtime.is_empty() {
+                        let params = ExecutionContextDestroyed {
+                            execution_context_id: context_id(realm),
+                            execution_context_unique_id: realm.0.to_string(),
+                        };
+                        self.event_to("Runtime.executionContextDestroyed", &params, &runtime);
                     }
                 }
             }
@@ -652,8 +741,11 @@ impl EngineHost {
                         state.frames.entry(frame_id.clone()).or_default().pending_realms.push((realm, world, origin));
                     }
                 } else {
-                    let context = context_description(realm, world.as_deref(), &origin, &frame_id.0);
-                    self.event_to("Runtime.executionContextCreated", &json!({ "context": context }), &runtime);
+                    let runtime = self.sessions_of(page, |s| s.runtime_enabled);
+                    if !runtime.is_empty() {
+                        let context = context_description(realm, world.as_deref(), &origin, &frame_id.0);
+                        self.event_to("Runtime.executionContextCreated", &ContextCreated { context: &context }, &runtime);
+                    }
                 }
             }
             PageEvent::FrameNavigated {
@@ -665,14 +757,15 @@ impl EngineHost {
                 timestamp,
                 unreachable_url,
             } => {
-                if root.as_ref() == Some(&frame_id) {
+                let root_match = is_root(self, &frame_id);
+                if root_match {
                     if let Some(state) = self.pages.get_mut(&page) {
                         state.uncommitted_popup_of = None;
                         state.popup_referrer = None;
                     }
                     self.popup_url_committed(page, &url);
                     for session in self.sessions_of(page, |s| s.dom_enabled) {
-                        self.event("DOM.documentUpdated", &json!({}), &session);
+                        self.event("DOM.documentUpdated", &EmptyParams {}, &session);
                     }
                 }
                 if let Some(id) = cdp_request_id {
@@ -683,18 +776,17 @@ impl EngineHost {
                         json!({ "frameId": frame_id.0, "loaderId": loader_id.0 }),
                     );
                 }
+                let lifecycle = self.sessions_of(page, |s| s.page_enabled && s.lifecycle_events);
                 for s in &lifecycle {
                     self.lifecycle(s, "init", &frame_id.0, &loader_id.0, timestamp);
                 }
-                if reason_name(reason).is_some() {
-                    for s in &all {
-                        self.event("Page.frameClearedScheduledNavigation", &json!({ "frameId": frame_id.0 }), s);
-                    }
+                let all = self.sessions_of(page, |s| s.page_enabled);
+                if reason_name(reason).is_some() && !all.is_empty() {
+                    self.event_to("Page.frameClearedScheduledNavigation", &FrameIdOnly { frame_id: &frame_id.0 }, &all);
                 }
-                if root.as_ref() == Some(&frame_id) {
-                    for s in &runtime {
-                        self.event("Runtime.executionContextsCleared", &json!({}), s);
-                    }
+                let runtime = self.sessions_of(page, |s| s.runtime_enabled);
+                if root_match && !runtime.is_empty() {
+                    self.event_to("Runtime.executionContextsCleared", &EmptyParams {}, &runtime);
                 }
                 let (parent, pending) = match self.pages.get_mut(&page) {
                     Some(state) => {
@@ -704,29 +796,33 @@ impl EngineHost {
                     }
                     None => (None, Vec::new()),
                 };
-                let info = self.pages.get(&page).and_then(|p| {
-                    self.thread.browser.with_frame(p.id, &frame_id, |f| (f.origin.clone(), f.name.clone()))
-                });
-                let origin = pending
-                    .iter()
-                    .find(|(_, world, _)| world.is_none())
-                    .map(|(_, _, origin)| origin.as_str())
-                    .or_else(|| info.as_ref().map(|(origin, _)| origin.as_str()))
-                    .unwrap_or("null");
-                let name = info.as_ref().map_or("", |(_, name)| name.as_str());
-                let frame = frame_description(
-                    &frame_id.0,
-                    parent.as_ref(),
-                    &loader_id.0,
-                    &url,
-                    name,
-                    origin,
-                    unreachable_url.as_deref(),
-                );
-                self.event_to("Page.frameNavigated", &json!({"frame":frame,"type":"Navigation"}), &all);
-                for (realm, world, origin) in pending {
-                    let context = context_description(realm, world.as_deref(), &origin, &frame_id.0);
-                    self.event_to("Runtime.executionContextCreated", &json!({ "context": context }), &runtime);
+                if !all.is_empty() {
+                    let info = self.pages.get(&page).and_then(|p| {
+                        self.thread.browser.with_frame(p.id, &frame_id, |f| (f.origin.clone(), f.name.clone()))
+                    });
+                    let origin = pending
+                        .iter()
+                        .find(|(_, world, _)| world.is_none())
+                        .map(|(_, _, origin)| origin.as_str())
+                        .or_else(|| info.as_ref().map(|(origin, _)| origin.as_str()))
+                        .unwrap_or("null");
+                    let name = info.as_ref().map_or("", |(_, name)| name.as_str());
+                    let frame = frame_description(
+                        &frame_id.0,
+                        parent.as_ref(),
+                        &loader_id.0,
+                        &url,
+                        name,
+                        origin,
+                        unreachable_url.as_deref(),
+                    );
+                    self.event_to("Page.frameNavigated", &FrameNavigatedEvent { frame: &frame, ty: "Navigation" }, &all);
+                }
+                if !runtime.is_empty() {
+                    for (realm, world, origin) in pending {
+                        let context = context_description(realm, world.as_deref(), &origin, &frame_id.0);
+                        self.event_to("Runtime.executionContextCreated", &ContextCreated { context: &context }, &runtime);
+                    }
                 }
             }
             PageEvent::FrameNavigateFailed { frame_id, loader_id, error, cdp_request_id, error_page, .. } => {
@@ -751,56 +847,66 @@ impl EngineHost {
                     requested = std::mem::take(&mut frame.requested);
                     frame.pending_realms.clear();
                 }
+                let all = self.sessions_of(page, |s| s.page_enabled);
                 for s in &all {
                     // Chrome clears a requested (anchor/script) navigation it
                     // aborted, e.g. when the response became a download.
                     if requested {
-                        self.event("Page.frameClearedScheduledNavigation", &json!({ "frameId": frame_id.0 }), s);
+                        self.event("Page.frameClearedScheduledNavigation", &FrameIdOnly { frame_id: &frame_id.0 }, s);
                     }
-                    self.event("Page.frameStoppedLoading", &json!({ "frameId": frame_id.0 }), s);
+                    self.event("Page.frameStoppedLoading", &FrameIdOnly { frame_id: &frame_id.0 }, s);
                 }
             }
             PageEvent::FrameDomContentLoaded { frame_id, loader_id, timestamp } => {
-                if root.as_ref() == Some(&frame_id) {
-                    for s in &all {
-                        self.event("Page.domContentEventFired", &json!({ "timestamp": timestamp }), s);
+                if is_root(self, &frame_id) {
+                    let all = self.sessions_of(page, |s| s.page_enabled);
+                    if !all.is_empty() {
+                        self.event_to("Page.domContentEventFired", &TimestampOnly { timestamp }, &all);
                     }
                 }
+                let lifecycle = self.sessions_of(page, |s| s.page_enabled && s.lifecycle_events);
                 for s in &lifecycle {
                     self.lifecycle(s, "DOMContentLoaded", &frame_id.0, &loader_id.0, timestamp);
                 }
             }
             PageEvent::FrameLoaded { frame_id, loader_id, timestamp } => {
-                if root.as_ref() == Some(&frame_id) {
-                    for s in &all {
-                        self.event("Page.loadEventFired", &json!({ "timestamp": timestamp }), s);
-                    }
+                let all = self.sessions_of(page, |s| s.page_enabled);
+                if is_root(self, &frame_id) && !all.is_empty() {
+                    self.event_to("Page.loadEventFired", &TimestampOnly { timestamp }, &all);
                 }
+                let lifecycle = self.sessions_of(page, |s| s.page_enabled && s.lifecycle_events);
                 for s in &lifecycle {
                     self.lifecycle(s, "load", &frame_id.0, &loader_id.0, timestamp);
                 }
-                for s in &all {
-                    self.event("Page.frameStoppedLoading", &json!({ "frameId": frame_id.0 }), s);
+                if !all.is_empty() {
+                    self.event_to("Page.frameStoppedLoading", &FrameIdOnly { frame_id: &frame_id.0 }, &all);
                 }
             }
             PageEvent::FrameNetworkAlmostIdle { frame_id, loader_id } => {
-                let now = self.thread.browser.timestamp();
-                for s in &lifecycle {
-                    self.lifecycle(s, "networkAlmostIdle", &frame_id.0, &loader_id.0, now);
+                let lifecycle = self.sessions_of(page, |s| s.page_enabled && s.lifecycle_events);
+                if !lifecycle.is_empty() {
+                    let now = self.thread.browser.timestamp();
+                    for s in &lifecycle {
+                        self.lifecycle(s, "networkAlmostIdle", &frame_id.0, &loader_id.0, now);
+                    }
                 }
             }
             PageEvent::FrameNetworkIdle { frame_id, loader_id } => {
-                let now = self.thread.browser.timestamp();
-                for s in &lifecycle {
-                    self.lifecycle(s, "networkIdle", &frame_id.0, &loader_id.0, now);
+                let lifecycle = self.sessions_of(page, |s| s.page_enabled && s.lifecycle_events);
+                if !lifecycle.is_empty() {
+                    let now = self.thread.browser.timestamp();
+                    for s in &lifecycle {
+                        self.lifecycle(s, "networkIdle", &frame_id.0, &loader_id.0, now);
+                    }
                 }
             }
             PageEvent::FrameNavigatedWithinDocument { frame_id, url, .. } => {
-                if root.as_ref() == Some(&frame_id) {
+                if is_root(self, &frame_id) {
                     self.popup_url_committed(page, &url);
                 }
-                for s in &all {
-                    self.event("Page.navigatedWithinDocument", &json!({ "frameId": frame_id.0, "url": url }), s);
+                let all = self.sessions_of(page, |s| s.page_enabled);
+                if !all.is_empty() {
+                    self.event_to("Page.navigatedWithinDocument", &NavigatedWithinDoc { frame_id: &frame_id.0, url: &url }, &all);
                 }
             }
             PageEvent::FrameChildFrameCreated { parent, frame_id } => {
@@ -815,8 +921,13 @@ impl EngineHost {
                         },
                     );
                 }
-                for s in &all {
-                    self.event("Page.frameAttached", &json!({ "frameId": frame_id.0, "parentFrameId": parent.0 }), s);
+                let all = self.sessions_of(page, |s| s.page_enabled);
+                if !all.is_empty() {
+                    self.event_to(
+                        "Page.frameAttached",
+                        &FrameAttached { frame_id: &frame_id.0, parent_frame_id: &parent.0 },
+                        &all,
+                    );
                 }
             }
             PageEvent::FrameChildFrameDetached { frame_id, .. } => {
@@ -835,19 +946,21 @@ impl EngineHost {
                         false
                     });
                 }
-                for s in &all {
-                    self.event("Page.frameDetached", &json!({ "frameId": frame_id.0, "reason": "remove" }), s);
+                let all = self.sessions_of(page, |s| s.page_enabled);
+                if !all.is_empty() {
+                    self.event_to("Page.frameDetached", &FrameDetached { frame_id: &frame_id.0, reason: "remove" }, &all);
                 }
             }
             PageEvent::PopupRequested { url, opener, ticket, window_features, window_name, user_gesture, referrer, referrer_policy, initiator_origin, initiator_document, sandbox_bits, .. } => {
-                let params = json!({
-                    "url": url,
-                    "windowName": window_name,
-                    "windowFeatures": window_features.enabled_features(),
-                    "userGesture": user_gesture,
-                });
-                for session in &all {
-                    self.event("Page.windowOpen", &params, session);
+                let all = self.sessions_of(page, |s| s.page_enabled);
+                if !all.is_empty() {
+                    let params = json!({
+                        "url": url,
+                        "windowName": window_name,
+                        "windowFeatures": window_features.enabled_features(),
+                        "userGesture": user_gesture,
+                    });
+                    self.event_to("Page.windowOpen", &params, &all);
                 }
                 self.popup_requests.push(crate::target::PopupRequest {
                     opener: page,
@@ -904,6 +1017,7 @@ impl EngineHost {
                     state.unanswered_dialogs = state.unanswered_dialogs.saturating_add(1).min(16);
                 }
                 let (_, _, url) = self.main_frame(page).unwrap_or_default();
+                let all = self.sessions_of(page, |s| s.page_enabled);
                 for s in &all {
                     self.event(
                         "Page.javascriptDialogOpening",
@@ -916,6 +1030,7 @@ impl EngineHost {
                 }
             }
             PageEvent::JavascriptDialogClosed { frame_id } => {
+                let all = self.sessions_of(page, |s| s.page_enabled);
                 for s in &all {
                     self.event(
                         "Page.javascriptDialogClosed",

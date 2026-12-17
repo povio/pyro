@@ -394,8 +394,8 @@ fn squash(s: &str) -> String {
 }
 
 #[inline]
-fn is_display_inline(style: &pyro_dom::style::StyleEngine, dom: &Dom, id: NodeId) -> bool {
-    style.computed(dom, id).is_some_and(|c| c.box_kind == pyro_dom::style::BoxKind::Inline && !c.atomic_inline)
+fn is_display_inline_cs(cs: Option<pyro_dom::style::ComputedStyle>) -> bool {
+    cs.is_some_and(|c| c.box_kind == pyro_dom::style::BoxKind::Inline && !c.atomic_inline)
 }
 
 /// The typed ARIA tree under `root` (directly serializable without building
@@ -620,12 +620,13 @@ impl<'a, 'p> Walk<'a, 'p> {
         }
         // AI mode ("ariaOrVisible"): an element hidden for ARIA but shown
         // on screen stays, and a hidden one's children are still walked.
+        let cs = self.layout.style().computed(dom, id);
         let (visible, aria_visible, cached_box_visible) = if self.ai.is_some() {
             let aria_visible = !hidden_for_aria(dom, self.layout, id, !self.parent_aria_visible);
             if aria_visible {
                 (true, true, None)
             } else {
-                let bv = self.box_visible(id);
+                let bv = self.box_visible_cs(id, cs);
                 (bv, false, Some(bv))
             }
         } else if hidden_for_aria(dom, self.layout, id, false) {
@@ -653,26 +654,33 @@ impl<'a, 'p> Walk<'a, 'p> {
         };
         (self.parent_visible, self.parent_aria_visible, self.parent_aria_disabled) =
             (visible, aria_visible, cur_aria_disabled);
-        match if visible { self.node_for(id, cached_box_visible) } else { None } {
+        match if visible { self.node_for(id, cs, cached_box_visible) } else { None } {
             Some(mut node) => {
-                self.content(&mut node, id, &owned);
+                self.content(&mut node, id, cs, &owned);
                 parent.children.push(Child::Node(node));
             }
-            None => self.content(parent, id, &owned),
+            None => self.content(parent, id, cs, &owned),
         }
         (self.parent_visible, self.parent_aria_visible, self.parent_aria_disabled) = saved;
     }
 
-    fn box_visible(&self, id: NodeId) -> bool {
-        box_visible(self.dom, self.layout, id)
+    fn box_visible_cs(&self, id: NodeId, cs: Option<pyro_dom::style::ComputedStyle>) -> bool {
+        box_visible_with_cs(self.dom, self.layout, id, cs)
     }
 
     /// Playwright's `computeAriaRef` (refs "interactable"), `active` and
     /// the cursor, for a node of the AI tree.
-    fn ai_fields(&mut self, node: &mut AriaNode, id: NodeId, pointer_events: bool, cached_box_visible: Option<bool>) {
+    fn ai_fields(
+        &mut self,
+        node: &mut AriaNode,
+        id: NodeId,
+        cs: Option<pyro_dom::style::ComputedStyle>,
+        pointer_events: bool,
+        cached_box_visible: Option<bool>,
+    ) {
         let Some(ai) = &self.ai else { return };
         node.active = ai.active == Some(id);
-        if !pointer_events || !cached_box_visible.unwrap_or_else(|| self.box_visible(id)) {
+        if !pointer_events || !cached_box_visible.unwrap_or_else(|| self.box_visible_cs(id, cs)) {
             return;
         }
         let pointer = self.layout.computed_style_value(self.dom, id, "cursor") == "pointer";
@@ -696,13 +704,18 @@ impl<'a, 'p> Walk<'a, 'p> {
     }
 
     /// Playwright's `toAriaNode`: `None` for elements without a role.
-    fn node_for(&mut self, id: NodeId, cached_box_visible: Option<bool>) -> Option<AriaNode> {
+    fn node_for(
+        &mut self,
+        id: NodeId,
+        cs: Option<pyro_dom::style::ComputedStyle>,
+        cached_box_visible: Option<bool>,
+    ) -> Option<AriaNode> {
         let dom = self.dom;
         let tag = local(dom, id);
         if tag == Some("iframe") {
             let mut n = AriaNode::new("iframe", String::new());
             if self.ai.is_some() {
-                self.ai_fields(&mut n, id, true, cached_box_visible);
+                self.ai_fields(&mut n, id, cs, true, cached_box_visible);
             }
             return Some(n);
         }
@@ -715,9 +728,8 @@ impl<'a, 'p> Walk<'a, 'p> {
         if matches!(r, "presentation" | "none") {
             return None;
         }
-        let style = self.layout.style();
         // Playwright's `computeBox` calls only `display: inline` inline.
-        if r == "generic" && only_text_child(dom, id) && is_display_inline(style, dom, id) {
+        if r == "generic" && only_text_child(dom, id) && is_display_inline_cs(cs) {
             return None;
         }
         let name = squash_owned(accessible_name_in_with_owns(
@@ -732,8 +744,8 @@ impl<'a, 'p> Walk<'a, 'p> {
         ));
         let mut n = AriaNode::new(r, name);
         if self.ai.is_some() {
-            let pointer_events = !style.has_pointer_events_none(dom, id);
-            self.ai_fields(&mut n, id, pointer_events, cached_box_visible);
+            let pointer_events = !cs.is_some_and(|c| c.pointer_events_none);
+            self.ai_fields(&mut n, id, cs, pointer_events, cached_box_visible);
         }
         if is_checked_role(r) {
             n.checked = Some(checked(dom, id, tag));
@@ -776,11 +788,11 @@ impl<'a, 'p> Walk<'a, 'p> {
     }
 
     /// Playwright's `processElement`: the element's content into `node`.
-    fn content(&mut self, node: &mut AriaNode, id: NodeId, owned: &[NodeId]) {
+    fn content(&mut self, node: &mut AriaNode, id: NodeId, cs: Option<pyro_dom::style::ComputedStyle>, owned: &[NodeId]) {
         let dom = self.dom;
         let style = self.layout.style();
         let tag = local(dom, id);
-        let block = tag == Some("br") || !is_display_inline(style, dom, id);
+        let block = tag == Some("br") || !is_display_inline_cs(cs);
         if block {
             node.children.push(Child::Space);
         }
@@ -867,10 +879,14 @@ impl<'a, 'p> Walk<'a, 'p> {
 /// `collapse`) with an area; a `display: contents` element through its
 /// children (an element child visible, or a text child with a box).
 pub(super) fn box_visible(dom: &Dom, layout: &Layout, id: NodeId) -> bool {
-    if layout.in_hidden_contents(dom, id) {
+    box_visible_with_cs(dom, layout, id, layout.style().computed(dom, id))
+}
+
+fn box_visible_with_cs(dom: &Dom, layout: &Layout, id: NodeId, cs: Option<pyro_dom::style::ComputedStyle>) -> bool {
+    if cs.is_some_and(|c| c.in_hidden_contents) {
         return false;
     }
-    if layout.style().computed(dom, id).is_some_and(|c| c.display_contents) {
+    if cs.is_some_and(|c| c.display_contents) {
         return dom.children(id).into_iter().flatten().any(|c| match dom.node(c).map(|n| &n.kind) {
             Ok(NodeKind::Element(_)) => box_visible(dom, layout, c),
             Ok(NodeKind::Text(t)) => {
@@ -881,8 +897,8 @@ pub(super) fn box_visible(dom: &Dom, layout: &Layout, id: NodeId) -> bool {
             _ => false,
         });
     }
-    layout.is_visible(dom, id)
-        && !layout.style().has_visibility_hidden_inherited(dom, id)
+    !cs.is_some_and(|c| c.visibility_hidden)
+        && layout.is_visible(dom, id)
         && layout.client_rect(dom, id).is_some_and(|r| r.width > 0.0 && r.height > 0.0)
 }
 
