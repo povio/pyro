@@ -670,17 +670,14 @@ impl PrivateKey {
     /// A new key of `bits` bits with the supported public exponent.
     pub(super) fn generate(bits: u32, exponent: &[u8]) -> JsResult<PrivateKey> {
         let e = Self::generation_exponent(bits, exponent)?;
+        let prime_bits = bits / 2;
         loop {
             // Two top bits set in each prime: the product has exactly `bits` bits.
+            // For >= 1024-bit moduli, fan out prime search across multiple cores to find 2 distinct primes.
             let (p, q) = if bits >= 1024 {
-                std::thread::scope(|s| {
-                    let handle = s.spawn(|| generate_prime_send(bits / 2, e));
-                    let q = generate_prime_send(bits / 2, e);
-                    let p = handle.join().map_err(|_| operation_error("RSA key generation failed"))?;
-                    Ok((p.map_err(operation_error)?, q.map_err(operation_error)?))
-                })?
+                generate_two_primes_parallel(prime_bits, e)?
             } else {
-                (generate_prime(bits / 2, e)?, generate_prime(bits / 2, e)?)
+                (generate_prime(prime_bits, e)?, generate_prime(prime_bits, e)?)
             };
             if p != q {
                 return PrivateKey::from_primes(&p, &q, e);
@@ -690,23 +687,48 @@ impl PrivateKey {
 
     /// The key with primes `p` and `q` and public exponent `e` (prime, and
     /// coprime to p - 1 and q - 1), with d = e^-1 mod lcm(p - 1, q - 1) as
-    /// BoringSSL makes it.
+    /// BoringSSL makes it. Constructs `PrivateKey` directly without redundant re-parsing.
     fn from_primes(p: &BoxedUint, q: &BoxedUint, e: u32) -> JsResult<PrivateKey> {
         let failed = || operation_error("RSA key generation failed");
         let precision = p.bits_precision().max(q.bits_precision());
-        let (p, q) = (resize(p.clone(), precision), resize(q.clone(), precision));
-        let lambda = minus_one(&p).lcm(&minus_one(&q));
-        let d = invert_small(e, &lambda).ok_or_else(failed)?;
-        let n = p.concatenating_mul(&q);
-        PrivateKey::from_components(
-            &be_bytes(&n),
-            &be_bytes(&BoxedUint::from(e)),
-            &be_bytes(&d),
-            &be_bytes(&p),
-            &be_bytes(&q),
-            None,
-        )
-        .map_err(|_| failed())
+        let (p_u, q_u) = (resize(p.clone(), precision), resize(q.clone(), precision));
+        let p_odd = Odd::new(p_u).into_option().ok_or_else(failed)?;
+        let q_odd = Odd::new(q_u).into_option().ok_or_else(failed)?;
+        let p1 = NonZero::new(minus_one(p_odd.as_ref())).into_option().ok_or_else(failed)?;
+        let q1 = NonZero::new(minus_one(q_odd.as_ref())).into_option().ok_or_else(failed)?;
+        let lambda = p1.as_ref().lcm(q1.as_ref());
+        let d_raw = invert_small(e, &lambda).ok_or_else(failed)?;
+        let n_raw = p_odd.as_ref().concatenating_mul(q_odd.as_ref());
+        let n_bits = n_raw.bits_vartime();
+        let n_uint = resize(n_raw, n_bits);
+        let d = resize(d_raw, n_uint.bits_precision());
+        let n = Odd::new(n_uint).into_option().ok_or_else(failed)?;
+        let dp = d.rem(&p1);
+        let dq = d.rem(&q1);
+        let qinv = q_odd.as_ref().rem(p_odd.as_nz_ref()).invert_odd_mod(&p_odd).into_option().ok_or_else(failed)?;
+        let public = PublicKey {
+            n,
+            e_u64: u64::from(e),
+            e: BoxedUint::from(e),
+            params: OnceLock::new(),
+            fixed2048: OnceLock::new(),
+            ring_components: OnceLock::new(),
+        };
+        Ok(PrivateKey {
+            public,
+            d,
+            p: p_odd,
+            q: q_odd,
+            p_params: OnceLock::new(),
+            q_params: OnceLock::new(),
+            qinv_mont: OnceLock::new(),
+            dp,
+            dq,
+            qinv,
+            fixed_crt: OnceLock::new(),
+            blinding: std::sync::Mutex::new(None),
+            ring_key: OnceLock::new(),
+        })
     }
 
     /// RSADP / RSASP1: `c^d mod n` for `c < n`, by CRT on a blinded input,
@@ -866,10 +888,115 @@ impl PrivateKey {
     }
 }
 
+/// Find two distinct `bits`-bit primes in parallel across up to `min(8, cores)` threads,
+/// stopping all workers via `AtomicUsize` as soon as 2 primes are found.
+fn generate_two_primes_parallel(bits: u32, e: u32) -> JsResult<(BoxedUint, BoxedUint)> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
+    // 2 threads for 1024-bit RSA (512-bit primes take ~1 ms), up to 8 threads for >= 2048-bit RSA.
+    let workers = if bits >= 1024 { cores.min(8).max(2) } else { 2 };
+    let found_count = AtomicUsize::new(0);
+    let results: std::sync::Mutex<Vec<BoxedUint>> = std::sync::Mutex::new(Vec::with_capacity(2));
+    let e_nz = NonZero::new(Limb::from(e))
+        .into_option()
+        .ok_or_else(|| operation_error("Invalid RSA public exponent"))?;
+
+    let worker = || -> Result<(), String> {
+        let mut rng = OsRng::new();
+        while found_count.load(Ordering::Relaxed) < 2 {
+            let prime = if bits <= 1024 {
+                let factory = SmallFactorsSieveFactory::<U1024>::new(Flavor::Any, bits, SetBits::TwoMsb)
+                    .map_err(|err| err.to_string())?;
+                sieve_and_find(&mut rng, factory, |_, candidate| {
+                    if found_count.load(Ordering::Relaxed) >= 2 {
+                        return true; // early-exit sieve
+                    }
+                    if candidate.wrapping_sub(&U1024::ONE).rem_limb(e_nz) == Limb::ZERO {
+                        return false;
+                    }
+                    is_prime(Flavor::Any, candidate)
+                })
+                .map_err(|err| err.to_string())?
+                .and_then(|p| {
+                    if found_count.load(Ordering::Relaxed) >= 2 {
+                        None
+                    } else {
+                        let be = p.to_be_bytes();
+                        uint(&be, bits)
+                    }
+                })
+            } else if bits <= 2048 {
+                let factory = SmallFactorsSieveFactory::<U2048>::new(Flavor::Any, bits, SetBits::TwoMsb)
+                    .map_err(|err| err.to_string())?;
+                sieve_and_find(&mut rng, factory, |_, candidate| {
+                    if found_count.load(Ordering::Relaxed) >= 2 {
+                        return true;
+                    }
+                    if candidate.wrapping_sub(&U2048::ONE).rem_limb(e_nz) == Limb::ZERO {
+                        return false;
+                    }
+                    is_prime(Flavor::Any, candidate)
+                })
+                .map_err(|err| err.to_string())?
+                .and_then(|p| {
+                    if found_count.load(Ordering::Relaxed) >= 2 {
+                        None
+                    } else {
+                        let be = p.to_be_bytes();
+                        uint(&be, bits)
+                    }
+                })
+            } else {
+                let factory = SmallFactorsSieveFactory::<BoxedUint>::new(Flavor::Any, bits, SetBits::TwoMsb)
+                    .map_err(|err| err.to_string())?;
+                sieve_and_find(&mut rng, factory, |_, candidate| {
+                    if found_count.load(Ordering::Relaxed) >= 2 {
+                        return true;
+                    }
+                    if minus_one(candidate).rem_limb(e_nz) == Limb::ZERO {
+                        return false;
+                    }
+                    is_prime(Flavor::Any, candidate)
+                })
+                .map_err(|err| err.to_string())?
+                .filter(|_| found_count.load(Ordering::Relaxed) < 2)
+            };
+            if let Some(p) = prime {
+                let mut guard = results.lock().expect("results mutex");
+                if guard.len() < 2 {
+                    guard.push(p);
+                    found_count.store(guard.len(), Ordering::Release);
+                }
+                if guard.len() >= 2 {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    };
+
+    std::thread::scope(|s| -> JsResult<()> {
+        let mut handles = Vec::with_capacity(workers - 1);
+        for _ in 1..workers {
+            handles.push(s.spawn(worker));
+        }
+        worker().map_err(operation_error)?;
+        for h in handles {
+            h.join().map_err(|_| operation_error("RSA key generation failed"))?.map_err(operation_error)?;
+        }
+        Ok(())
+    })?;
+    let mut guard = results.into_inner().expect("results mutex");
+    if guard.len() < 2 {
+        return Err(operation_error("RSA key generation failed"));
+    }
+    let q = guard.pop().unwrap();
+    let p = guard.pop().unwrap();
+    Ok((p, q))
+}
+
 /// A prime of exactly `bits` bits with its two top bits set and `p - 1`
 /// coprime to the (prime) public exponent `e`.
-/// Uses fixed-width stack `U1024`/`U2048` when `bits` fits and filters `(candidate - 1) % e != 0`
-/// BEFORE running the expensive BPSW primality test.
 fn generate_prime_send(bits: u32, e: u32) -> Result<BoxedUint, String> {
     let e_nz = NonZero::new(Limb::from(e)).into_option().ok_or_else(|| "Invalid RSA public exponent".to_owned())?;
     let mut rng = OsRng::new();

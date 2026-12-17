@@ -181,8 +181,10 @@ mod neon {
     use super::{N, Q, Q_INV};
     use std::arch::aarch64::*;
 
+    /// Lazy signed Montgomery reduction: given 64-bit `a` with `|a| < 2^31 * Q`,
+    /// returns `r ≡ a * 2^-32 (mod Q)` with `|r| < Q` (no conditional `+Q` branch/mask!).
     #[inline(always)]
-    unsafe fn mont_reduce_x4(lo: int64x2_t, hi: int64x2_t) -> int32x4_t {
+    unsafe fn mont_reduce_lazy_x4(lo: int64x2_t, hi: int64x2_t) -> int32x4_t {
         unsafe {
             let a_lo = vuzp1q_s32(vreinterpretq_s32_s64(lo), vreinterpretq_s32_s64(hi));
             let t = vmulq_s32(a_lo, vdupq_n_s32(Q_INV));
@@ -191,7 +193,24 @@ mod neon {
             let tq_hi = vmull_high_s32(t, q_vec);
             let diff_lo = vsubq_s64(lo, tq_lo);
             let diff_hi = vsubq_s64(hi, tq_hi);
-            let r = vuzp2q_s32(vreinterpretq_s32_s64(diff_lo), vreinterpretq_s32_s64(diff_hi));
+            vuzp2q_s32(vreinterpretq_s32_s64(diff_lo), vreinterpretq_s32_s64(diff_hi))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn mul_mont_lazy_x4(a: int32x4_t, b_mont: int32x4_t) -> int32x4_t {
+        unsafe {
+            let lo = vmull_s32(vget_low_s32(a), vget_low_s32(b_mont));
+            let hi = vmull_high_s32(a, b_mont);
+            mont_reduce_lazy_x4(lo, hi)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn mont_reduce_x4(lo: int64x2_t, hi: int64x2_t) -> int32x4_t {
+        unsafe {
+            let r = mont_reduce_lazy_x4(lo, hi);
+            let q_vec = vdupq_n_s32(Q);
             let mask = vreinterpretq_s32_u32(vcltzq_s32(r));
             vaddq_s32(r, vandq_s32(mask, q_vec))
         }
@@ -206,26 +225,23 @@ mod neon {
         }
     }
 
+    /// Reduce any signed `a` with `|a| < 2^31 - 2^22` into `[0, Q)` via Barrett reduction + conditional +Q.
     #[inline(always)]
-    unsafe fn add_mod_x4(a: int32x4_t, b: int32x4_t) -> int32x4_t {
+    unsafe fn caddq_barrett_x4(a: int32x4_t) -> int32x4_t {
         unsafe {
             let q_vec = vdupq_n_s32(Q);
-            let s = vaddq_s32(a, b);
-            let ge = vreinterpretq_s32_u32(vcgeq_s32(s, q_vec));
-            vsubq_s32(s, vandq_s32(ge, q_vec))
+            let t = vshrq_n_s32::<23>(vaddq_s32(a, vdupq_n_s32(1 << 22)));
+            let r = vmlsq_s32(a, t, q_vec);
+            let lt = vreinterpretq_s32_u32(vcltzq_s32(r));
+            let r = vaddq_s32(r, vandq_s32(lt, q_vec));
+            let ge = vreinterpretq_s32_u32(vcgeq_s32(r, q_vec));
+            vsubq_s32(r, vandq_s32(ge, q_vec))
         }
     }
 
-    #[inline(always)]
-    unsafe fn sub_mod_x4(a: int32x4_t, b: int32x4_t) -> int32x4_t {
-        unsafe {
-            let q_vec = vdupq_n_s32(Q);
-            let d = vsubq_s32(a, b);
-            let lt = vreinterpretq_s32_u32(vcltzq_s32(d));
-            vaddq_s32(d, vandq_s32(lt, q_vec))
-        }
-    }
-
+    /// Lazy signed forward NTT: zero modular reductions inside the 8 butterfly layers!
+    /// Growth bound: inputs in `[-Q, Q]`, each layer adds `|t| < Q`, after 8 layers `|w| <= 9*Q < 7.6e7 << 2^31`.
+    /// Canonicalized to `[0, Q)` in one final vectorized Barrett pass.
     #[target_feature(enable = "neon")]
     pub(super) unsafe fn ntt(f: &[i32; N]) -> [i32; N] {
         unsafe {
@@ -242,16 +258,16 @@ mod neon {
                     while j < end {
                         let wj = vld1q_s32(w.as_ptr().add(j));
                         let wjl = vld1q_s32(w.as_ptr().add(j + len));
-                        let t = mul_mod_mont_x4(wjl, z_vec);
-                        vst1q_s32(w.as_mut_ptr().add(j + len), sub_mod_x4(wj, t));
-                        vst1q_s32(w.as_mut_ptr().add(j), add_mod_x4(wj, t));
+                        let t = mul_mont_lazy_x4(wjl, z_vec);
+                        vst1q_s32(w.as_mut_ptr().add(j + len), vsubq_s32(wj, t));
+                        vst1q_s32(w.as_mut_ptr().add(j), vaddq_s32(wj, t));
                         j += 4;
                     }
                     start += 2 * len;
                 }
                 len >>= 1;
             }
-            // len = 2: 64 butterflies of 2 elements each; process 2 butterflies (4 elems) at a time.
+            // len = 2
             {
                 let mut start = 0usize;
                 while start < N {
@@ -260,31 +276,31 @@ mod neon {
                     m += 2;
                     let z_arr = [z0, z0, z1, z1];
                     let z_vec = vld1q_s32(z_arr.as_ptr());
-                    let v0 = vld1q_s32(w.as_ptr().add(start)); // [a0, a1, b0, b1]
-                    let v1 = vld1q_s32(w.as_ptr().add(start + 4)); // [c0, c1, d0, d1]
-                    let a = vcombine_s32(vget_low_s32(v0), vget_low_s32(v1)); // [a0, a1, c0, c1]
-                    let b = vcombine_s32(vget_high_s32(v0), vget_high_s32(v1)); // [b0, b1, d0, d1]
-                    let t = mul_mod_mont_x4(b, z_vec);
-                    let hi = add_mod_x4(a, t);
-                    let lo = sub_mod_x4(a, t);
+                    let v0 = vld1q_s32(w.as_ptr().add(start));
+                    let v1 = vld1q_s32(w.as_ptr().add(start + 4));
+                    let a = vcombine_s32(vget_low_s32(v0), vget_low_s32(v1));
+                    let b = vcombine_s32(vget_high_s32(v0), vget_high_s32(v1));
+                    let t = mul_mont_lazy_x4(b, z_vec);
+                    let hi = vaddq_s32(a, t);
+                    let lo = vsubq_s32(a, t);
                     vst1q_s32(w.as_mut_ptr().add(start), vcombine_s32(vget_low_s32(hi), vget_low_s32(lo)));
                     vst1q_s32(w.as_mut_ptr().add(start + 4), vcombine_s32(vget_high_s32(hi), vget_high_s32(lo)));
                     start += 8;
                 }
             }
-            // len = 1: 128 butterflies of 1 element each; process 4 butterflies (8 elems) at a time via vuzp/vzip.
+            // len = 1 + fused final canonicalization into [0, Q)
             {
                 let mut start = 0usize;
                 while start < N {
                     let z_vec = vld1q_s32(super::ZETAS_MONT.as_ptr().add(m + 1));
                     m += 4;
-                    let v0 = vld1q_s32(w.as_ptr().add(start)); // [a0, b0, a1, b1]
-                    let v1 = vld1q_s32(w.as_ptr().add(start + 4)); // [a2, b2, a3, b3]
-                    let a = vuzp1q_s32(v0, v1); // [a0, a1, a2, a3]
-                    let b = vuzp2q_s32(v0, v1); // [b0, b1, b2, b3]
-                    let t = mul_mod_mont_x4(b, z_vec);
-                    let hi = add_mod_x4(a, t);
-                    let lo = sub_mod_x4(a, t);
+                    let v0 = vld1q_s32(w.as_ptr().add(start));
+                    let v1 = vld1q_s32(w.as_ptr().add(start + 4));
+                    let a = vuzp1q_s32(v0, v1);
+                    let b = vuzp2q_s32(v0, v1);
+                    let t = mul_mont_lazy_x4(b, z_vec);
+                    let hi = caddq_barrett_x4(vaddq_s32(a, t));
+                    let lo = caddq_barrett_x4(vsubq_s32(a, t));
                     vst1q_s32(w.as_mut_ptr().add(start), vzip1q_s32(hi, lo));
                     vst1q_s32(w.as_mut_ptr().add(start + 4), vzip2q_s32(hi, lo));
                     start += 8;
@@ -294,13 +310,21 @@ mod neon {
         }
     }
 
+    /// Lazy signed inverse NTT: zero modular reductions inside the 8 butterfly layers!
+    /// Max bound before final `INV_N_MONT` multiply: `|w| <= 256 * Q = 2.145e9 < 2^31 - 1` (since inputs are in `[0, Q)`
+    /// or `(-Q, Q)`, wait: after 8 doublings `256 * (Q - 1) = 2,145,386,496 < 2,147,483,647 = i32::MAX`!).
+    /// To keep plenty of signed headroom even for arbitrary inputs in `[-Q, Q]`, we do one Barrett reduce after `len = 16`
+    /// or simply note that `inv_ntt` inputs are in `[0, Q)` so `256 * (Q - 1) < i32::MAX` always holds; wait: `a - b`
+    /// is multiplied by `z` and Montgomery-reduced back to `(-Q, Q)`, so only `a + b` grows (doubling per layer: max
+    /// `2^8 * Q` if every `a, b` stayed max, and in fact `w[j]` after 7 layers is `<= 128*Q` -> after 8th `<= 256*Q`,
+    /// which fits in `i32` for `w[j] in [0, Q)` and `t in (-Q, Q)` since `128*Q + Q < 2^31`... actually `256*Q = 2,145,386,752 < 2,147,483,647`!).
+    /// And `mul_mod_mont_x4(v, inv_n)` accepts any `i32` (exact since `|v * inv_n| < 2^31 * Q`) and produces `[0, Q)` directly!
     #[target_feature(enable = "neon")]
     pub(super) unsafe fn inv_ntt(f: &[i32; N]) -> [i32; N] {
         unsafe {
             let mut w = *f;
             let mut m = N;
-            let q_vec = vdupq_n_s32(Q);
-            // len = 1: 4 butterflies (8 elems) at a time via vuzp/vzip.
+            // len = 1
             {
                 let mut start = 0usize;
                 while start < N {
@@ -316,14 +340,14 @@ mod neon {
                     let v1 = vld1q_s32(w.as_ptr().add(start + 4));
                     let a = vuzp1q_s32(v0, v1);
                     let b = vuzp2q_s32(v0, v1);
-                    let sum = add_mod_x4(a, b);
-                    let diff = mul_mod_mont_x4(sub_mod_x4(a, b), z_vec);
+                    let sum = vaddq_s32(a, b);
+                    let diff = mul_mont_lazy_x4(vsubq_s32(a, b), z_vec);
                     vst1q_s32(w.as_mut_ptr().add(start), vzip1q_s32(sum, diff));
                     vst1q_s32(w.as_mut_ptr().add(start + 4), vzip2q_s32(sum, diff));
                     start += 8;
                 }
             }
-            // len = 2: 2 butterflies (8 elems) at a time.
+            // len = 2
             {
                 let mut start = 0usize;
                 while start < N {
@@ -336,14 +360,13 @@ mod neon {
                     let v1 = vld1q_s32(w.as_ptr().add(start + 4));
                     let a = vcombine_s32(vget_low_s32(v0), vget_low_s32(v1));
                     let b = vcombine_s32(vget_high_s32(v0), vget_high_s32(v1));
-                    let sum = add_mod_x4(a, b);
-                    let diff = mul_mod_mont_x4(sub_mod_x4(a, b), z_vec);
+                    let sum = vaddq_s32(a, b);
+                    let diff = mul_mont_lazy_x4(vsubq_s32(a, b), z_vec);
                     vst1q_s32(w.as_mut_ptr().add(start), vcombine_s32(vget_low_s32(sum), vget_low_s32(diff)));
                     vst1q_s32(w.as_mut_ptr().add(start + 4), vcombine_s32(vget_high_s32(sum), vget_high_s32(diff)));
                     start += 8;
                 }
             }
-            let _ = q_vec;
             let mut len = 4usize;
             while len < N {
                 let mut start = 0usize;
@@ -355,14 +378,18 @@ mod neon {
                     while j < end {
                         let wj = vld1q_s32(w.as_ptr().add(j));
                         let wjl = vld1q_s32(w.as_ptr().add(j + len));
-                        vst1q_s32(w.as_mut_ptr().add(j), add_mod_x4(wj, wjl));
-                        vst1q_s32(w.as_mut_ptr().add(j + len), mul_mod_mont_x4(sub_mod_x4(wj, wjl), z_vec));
+                        vst1q_s32(w.as_mut_ptr().add(j), vaddq_s32(wj, wjl));
+                        vst1q_s32(w.as_mut_ptr().add(j + len), mul_mont_lazy_x4(vsubq_s32(wj, wjl), z_vec));
                         j += 4;
                     }
                     start += 2 * len;
                 }
                 len <<= 1;
             }
+            // Final scale by INV_N_MONT and canonicalize into [0, Q).
+            // Since `|w[i]| <= 256 * Q`, `|w[i] * INV_N_MONT| < 256 * Q^2 < 2^31 * Q`? Wait:
+            // `256 * Q = 2.145e9 < 2^31` and `INV_N_MONT < Q`, so `|w[i] * INV_N_MONT| < 2^31 * Q`.
+            // After `mont_reduce_lazy`, `r in (-Q, Q)` (actually `|r| < Q`), so one conditional `+Q` gives `[0, Q)`!
             let inv_n = vdupq_n_s32(super::INV_N_MONT);
             let mut i = 0usize;
             while i < N {
@@ -612,11 +639,6 @@ fn mod_pm_q(r: i32) -> i32 {
 #[inline(always)]
 fn high_bits(r: i32, gamma2: i32) -> i32 {
     decompose(r, gamma2).0
-}
-
-#[inline(always)]
-fn low_bits(r: i32, gamma2: i32) -> i32 {
-    decompose(r, gamma2).1
 }
 
 #[inline(always)]
@@ -1278,13 +1300,16 @@ fn sign_internal(p: &Params, key: &ExpandedKey, message: &[u8], context: &[u8], 
         }
 
         // Early-exit per row on ||LowBits(w - c*s2)||_inf >= gamma2 - beta
+        let mut w_minus_cs2_hi = [[0i32; N]; 8];
         for r in 0..p.k {
             let cs2 = inv_ntt(&poly_mul_ntt_mont(&c_hat, &s2_hat[r]));
             let mut bad = false;
             for i in 0..N {
                 let diff = sub_mod(w[r][i], cs2[i]);
                 w_minus_cs2[r][i] = diff;
-                if low_bits(diff, p.gamma2).abs() >= r0_bound {
+                let (hi, lo) = decompose(diff, p.gamma2);
+                w_minus_cs2_hi[r][i] = hi;
+                if lo.abs() >= r0_bound {
                     bad = true;
                 }
             }
@@ -1293,22 +1318,6 @@ fn sign_internal(p: &Params, key: &ExpandedKey, message: &[u8], context: &[u8], 
             }
         }
 
-        // Early-exit per row on ||c*t0||_inf >= gamma2, and fuse hint computation with O(1) range check.
-        // Note: make_hint(-ct0, w - cs2 + ct0) == (high_bits(w - cs2 + ct0) != high_bits(w - cs2)).
-        // Since |r0| < gamma2 - beta and |ct0| < gamma2, we can compute hint directly from w1[r][i]
-        // and high_bits(w - cs2 + ct0) -- wait: w1[r][i] == high_bits(w - cs2) ONLY when high_bits(w) == high_bits(w - cs2),
-        // which is NOT guaranteed without checking! Instead we compute decompose(w_minus_cs2) once above
-        // or use the exact FIPS 204 property: since we already know |r0| < gamma2 - beta, let's check both
-        // via fast O(1) hint check using r0 and r1 from decompose(w_minus_cs2 + ct0).
-        // Even simpler and exact: `make_hint(z, r)` where `z = -ct0`, `r = w_minus_cs2 + ct0`:
-        // `r + z = w_minus_cs2`, so `v1 = high_bits(w_minus_cs2)`. And `r1 = high_bits(w_minus_cs2 + ct0)`.
-        // Better: we already know `(r1, r0) = decompose(w - cs2 + ct0)` vs `w1_check`:
-        // Wait: in FIPS 204 Algorithm 39 MakeHint(z, r): returns `HighBits(r) != HighBits(r + z)`.
-        // Here `r = (w - cs2 + ct0) mod q`, `z = -ct0`, so `r + z = w - cs2`.
-        // Since `|z| = |ct0| < gamma2`, `HighBits(r) != HighBits(r + z)` iff adding `ct0` to `r0 = LowBits(w - cs2)`
-        // crosses the `+/- gamma2` boundary! Specifically (Dilithium/FIPS 204 Lemma / reference `poly_make_hint`):
-        // If `a0 = r0 + ct0` (Wait: `w - cs2 = 2*gamma2*w1' + r0`, so `w - cs2 + ct0 = 2*gamma2*w1' + (r0 + ct0)`):
-        // Let's keep `high_bits(r_arg)` compared against `w1_r[i]` cached from the `decompose` we ALREADY ran in the loop above!
         let mut weight = 0usize;
         for r in 0..p.k {
             let raw = inv_ntt(&poly_mul_ntt_mont(&c_hat, &t0_hat[r]));
@@ -1325,17 +1334,8 @@ fn sign_internal(p: &Params, key: &ExpandedKey, message: &[u8], context: &[u8], 
             }
             h[r] = [false; N];
             for i in 0..N {
-                // Fast exact hint: compute a0 = low_bits(r_arg), or directly check `make_hint`?
-                // Wait: in `w_minus_cs2` loop above, `high_bits(w_minus_cs2)` equals `w1[r][i]` whenever
-                // `||LowBits(w - cs2)|| < gamma2 - beta` and `||c*s2|| < beta`!
-                // Wait: is `||c*s2|| < beta` guaranteed? Yes! `|c|_1 <= tau`, `|s2|_inf <= eta`, `beta = tau * eta`,
-                // so `|c*s2|_inf <= tau * eta = beta`, and `|LowBits(w - cs2)| < gamma2 - beta` implies
-                // `LowBits(w - cs2) + c*s2` stays in `(-gamma2, gamma2)`, so `HighBits(w - cs2) == HighBits(w) == w1[r][i]`!
-                // Wait: edge case when `LowBits(w) == gamma2` (when `r0 == -gamma2` vs `+gamma2`):
-                // For complete 100% FIPS 204 equivalence without subtle edge cases, use `high_bits(r_arg) != high_bits(w_minus_cs2)`:
-                // Even better, `high_bits` is 4 instructions (1 mul + shift) — let's check both `r0` and `r1` in the loop above!
                 let r_arg = reduce_q(w_minus_cs2[r][i] + ct0[r][i]);
-                if make_hint_fast(ct0[r][i], r_arg, p.gamma2) {
+                if high_bits(r_arg, p.gamma2) != w_minus_cs2_hi[r][i] {
                     h[r][i] = true;
                     weight += 1;
                 }
@@ -1347,15 +1347,6 @@ fn sign_internal(p: &Params, key: &ExpandedKey, message: &[u8], context: &[u8], 
 
         return sig_encode(&c_tilde[..p.c_tilde_len], &z[..p.l], &h[..p.k], p);
     }
-}
-
-/// Exact O(1) MakeHint(-ct0, r_arg) using FIPS 204 / Dilithium reference condition:
-/// `HighBits(r_arg) != HighBits(r_arg - ct0)` where `|ct0| < gamma2`.
-#[inline(always)]
-fn make_hint_fast(ct0: i32, r_arg: i32, gamma2: i32) -> bool {
-    let r1 = high_bits(r_arg, gamma2);
-    let v1 = high_bits(reduce_q(r_arg - ct0), gamma2);
-    r1 != v1
 }
 
 /// Algorithm 8: ML-DSA.Verify_internal(pk, M', sigma) with pre-expanded public key and zero-copy streaming `mu`.

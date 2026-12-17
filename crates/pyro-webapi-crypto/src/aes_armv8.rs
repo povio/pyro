@@ -425,6 +425,337 @@ impl Armv8Aes {
             }
         }
     }
+
+    /// Fused 8-block pipelined AES-CTR XOR from `src` into `dst` (same length) for standard 32/64/128-bit
+    /// counter widths (when counter won't wrap within `length` bits or handled by `mask`).
+    #[target_feature(enable = "aes")]
+    pub(super) unsafe fn ctr_xor(&self, mut value: u128, mask: u128, src: &[u8], dst: &mut [u8]) {
+        unsafe {
+            let rounds = self.rounds;
+            let mut sp = src.as_ptr();
+            let mut dp = dst.as_mut_ptr();
+            let mut rem = src.len();
+            let fixed = value & !mask;
+            while rem >= 128 {
+                let b0 = value.to_be_bytes(); value = fixed | (value.wrapping_add(1) & mask);
+                let b1 = value.to_be_bytes(); value = fixed | (value.wrapping_add(1) & mask);
+                let b2 = value.to_be_bytes(); value = fixed | (value.wrapping_add(1) & mask);
+                let b3 = value.to_be_bytes(); value = fixed | (value.wrapping_add(1) & mask);
+                let b4 = value.to_be_bytes(); value = fixed | (value.wrapping_add(1) & mask);
+                let b5 = value.to_be_bytes(); value = fixed | (value.wrapping_add(1) & mask);
+                let b6 = value.to_be_bytes(); value = fixed | (value.wrapping_add(1) & mask);
+                let b7 = value.to_be_bytes(); value = fixed | (value.wrapping_add(1) & mask);
+                let mut s0 = vld1q_u8(b0.as_ptr());
+                let mut s1 = vld1q_u8(b1.as_ptr());
+                let mut s2 = vld1q_u8(b2.as_ptr());
+                let mut s3 = vld1q_u8(b3.as_ptr());
+                let mut s4 = vld1q_u8(b4.as_ptr());
+                let mut s5 = vld1q_u8(b5.as_ptr());
+                let mut s6 = vld1q_u8(b6.as_ptr());
+                let mut s7 = vld1q_u8(b7.as_ptr());
+                for r in 0..(rounds - 1) {
+                    let k = *self.enc.get_unchecked(r);
+                    s0 = aese_mc(s0, k);
+                    s1 = aese_mc(s1, k);
+                    s2 = aese_mc(s2, k);
+                    s3 = aese_mc(s3, k);
+                    s4 = aese_mc(s4, k);
+                    s5 = aese_mc(s5, k);
+                    s6 = aese_mc(s6, k);
+                    s7 = aese_mc(s7, k);
+                }
+                let kl1 = *self.enc.get_unchecked(rounds - 1);
+                let kl2 = *self.enc.get_unchecked(rounds);
+                vst1q_u8(dp, veorq_u8(veorq_u8(aese(s0, kl1), kl2), vld1q_u8(sp)));
+                vst1q_u8(dp.add(16), veorq_u8(veorq_u8(aese(s1, kl1), kl2), vld1q_u8(sp.add(16))));
+                vst1q_u8(dp.add(32), veorq_u8(veorq_u8(aese(s2, kl1), kl2), vld1q_u8(sp.add(32))));
+                vst1q_u8(dp.add(48), veorq_u8(veorq_u8(aese(s3, kl1), kl2), vld1q_u8(sp.add(48))));
+                vst1q_u8(dp.add(64), veorq_u8(veorq_u8(aese(s4, kl1), kl2), vld1q_u8(sp.add(64))));
+                vst1q_u8(dp.add(80), veorq_u8(veorq_u8(aese(s5, kl1), kl2), vld1q_u8(sp.add(80))));
+                vst1q_u8(dp.add(96), veorq_u8(veorq_u8(aese(s6, kl1), kl2), vld1q_u8(sp.add(96))));
+                vst1q_u8(dp.add(112), veorq_u8(veorq_u8(aese(s7, kl1), kl2), vld1q_u8(sp.add(112))));
+                sp = sp.add(128);
+                dp = dp.add(128);
+                rem -= 128;
+            }
+            while rem >= 16 {
+                let b = value.to_be_bytes();
+                value = fixed | (value.wrapping_add(1) & mask);
+                let ks = self.enc1_vec(vld1q_u8(b.as_ptr()));
+                vst1q_u8(dp, veorq_u8(ks, vld1q_u8(sp)));
+                sp = sp.add(16);
+                dp = dp.add(16);
+                rem -= 16;
+            }
+            if rem > 0 {
+                let b = value.to_be_bytes();
+                let mut ks = [0u8; 16];
+                vst1q_u8(ks.as_mut_ptr(), self.enc1_vec(vld1q_u8(b.as_ptr())));
+                for i in 0..rem {
+                    *dp.add(i) = *sp.add(i) ^ ks[i];
+                }
+            }
+        }
+    }
+
+    /// Fused 8-block pipelined GCTR (32-bit big-endian counter increment in last 4 bytes) in-place or src->dst.
+    #[target_feature(enable = "aes")]
+    pub(super) unsafe fn gcm_ctr_xor(&self, mut j: [u8; 16], src: &[u8], dst: &mut [u8]) {
+        unsafe {
+            let rounds = self.rounds;
+            let mut n = u32::from_be_bytes(j[12..16].try_into().expect("4 bytes"));
+            let mut sp = src.as_ptr();
+            let mut dp = dst.as_mut_ptr();
+            let mut rem = src.len();
+            while rem >= 128 {
+                let mut c = [[0u8; 16]; 8];
+                for blk in &mut c {
+                    n = n.wrapping_add(1);
+                    j[12..16].copy_from_slice(&n.to_be_bytes());
+                    *blk = j;
+                }
+                let mut s0 = vld1q_u8(c[0].as_ptr());
+                let mut s1 = vld1q_u8(c[1].as_ptr());
+                let mut s2 = vld1q_u8(c[2].as_ptr());
+                let mut s3 = vld1q_u8(c[3].as_ptr());
+                let mut s4 = vld1q_u8(c[4].as_ptr());
+                let mut s5 = vld1q_u8(c[5].as_ptr());
+                let mut s6 = vld1q_u8(c[6].as_ptr());
+                let mut s7 = vld1q_u8(c[7].as_ptr());
+                for r in 0..(rounds - 1) {
+                    let k = *self.enc.get_unchecked(r);
+                    s0 = aese_mc(s0, k);
+                    s1 = aese_mc(s1, k);
+                    s2 = aese_mc(s2, k);
+                    s3 = aese_mc(s3, k);
+                    s4 = aese_mc(s4, k);
+                    s5 = aese_mc(s5, k);
+                    s6 = aese_mc(s6, k);
+                    s7 = aese_mc(s7, k);
+                }
+                let kl1 = *self.enc.get_unchecked(rounds - 1);
+                let kl2 = *self.enc.get_unchecked(rounds);
+                vst1q_u8(dp, veorq_u8(veorq_u8(aese(s0, kl1), kl2), vld1q_u8(sp)));
+                vst1q_u8(dp.add(16), veorq_u8(veorq_u8(aese(s1, kl1), kl2), vld1q_u8(sp.add(16))));
+                vst1q_u8(dp.add(32), veorq_u8(veorq_u8(aese(s2, kl1), kl2), vld1q_u8(sp.add(32))));
+                vst1q_u8(dp.add(48), veorq_u8(veorq_u8(aese(s3, kl1), kl2), vld1q_u8(sp.add(48))));
+                vst1q_u8(dp.add(64), veorq_u8(veorq_u8(aese(s4, kl1), kl2), vld1q_u8(sp.add(64))));
+                vst1q_u8(dp.add(80), veorq_u8(veorq_u8(aese(s5, kl1), kl2), vld1q_u8(sp.add(80))));
+                vst1q_u8(dp.add(96), veorq_u8(veorq_u8(aese(s6, kl1), kl2), vld1q_u8(sp.add(96))));
+                vst1q_u8(dp.add(112), veorq_u8(veorq_u8(aese(s7, kl1), kl2), vld1q_u8(sp.add(112))));
+                sp = sp.add(128);
+                dp = dp.add(128);
+                rem -= 128;
+            }
+            while rem >= 16 {
+                n = n.wrapping_add(1);
+                j[12..16].copy_from_slice(&n.to_be_bytes());
+                let ks = self.enc1_vec(vld1q_u8(j.as_ptr()));
+                vst1q_u8(dp, veorq_u8(ks, vld1q_u8(sp)));
+                sp = sp.add(16);
+                dp = dp.add(16);
+                rem -= 16;
+            }
+            if rem > 0 {
+                n = n.wrapping_add(1);
+                j[12..16].copy_from_slice(&n.to_be_bytes());
+                let mut ks = [0u8; 16];
+                vst1q_u8(ks.as_mut_ptr(), self.enc1_vec(vld1q_u8(j.as_ptr())));
+                for i in 0..rem {
+                    *dp.add(i) = *sp.add(i) ^ ks[i];
+                }
+            }
+        }
+    }
+
+    /// Fused 8-block pipelined AES-OCB main body loop over full 16-byte blocks (`src.len() == dst.len()`, multiple of 16).
+    /// Returns updated `(offset, checksum)`.
+    #[target_feature(enable = "aes")]
+    pub(super) unsafe fn ocb_crypt_blocks(
+        &self,
+        encrypt: bool,
+        l_table: &[[u8; 16]],
+        offset_in: [u8; 16],
+        src: &[u8],
+        dst: &mut [u8],
+    ) -> ([u8; 16], [u8; 16]) {
+        unsafe {
+            let rounds = self.rounds;
+            let mut offset = vld1q_u8(offset_in.as_ptr());
+            let mut checksum = vdupq_n_u8(0);
+            let mut sp = src.as_ptr();
+            let mut dp = dst.as_mut_ptr();
+            let total_blocks = src.len() / 16;
+            let mut idx = 0usize;
+
+            if encrypt {
+                let l0 = vld1q_u8(l_table[0].as_ptr());
+                let l1 = vld1q_u8(l_table[1].as_ptr());
+                let l2 = vld1q_u8(l_table[2].as_ptr());
+                while idx + 8 <= total_blocks {
+                    // For idx = 8k: trailing_zeros of (idx+1..idx+8) are ALWAYS:
+                    // +1: 0, +2: 1, +3: 0, +4: 2, +5: 0, +6: 1, +7: 0, +8: (idx+8).trailing_zeros() >= 3!
+                    let o0 = veorq_u8(offset, l0);
+                    let o1 = veorq_u8(o0, l1);
+                    let o2 = veorq_u8(o1, l0);
+                    let o3 = veorq_u8(o2, l2);
+                    let o4 = veorq_u8(o3, l0);
+                    let o5 = veorq_u8(o4, l1);
+                    let o6 = veorq_u8(o5, l0);
+                    let ntz8 = (idx + 8).trailing_zeros() as usize;
+                    let o7 = veorq_u8(o6, vld1q_u8(l_table.get_unchecked(ntz8).as_ptr()));
+                    offset = o7;
+
+                    let p0 = vld1q_u8(sp);
+                    let p1 = vld1q_u8(sp.add(16));
+                    let p2 = vld1q_u8(sp.add(32));
+                    let p3 = vld1q_u8(sp.add(48));
+                    let p4 = vld1q_u8(sp.add(64));
+                    let p5 = vld1q_u8(sp.add(80));
+                    let p6 = vld1q_u8(sp.add(96));
+                    let p7 = vld1q_u8(sp.add(112));
+
+                    checksum = veorq_u8(
+                        checksum,
+                        veorq_u8(
+                            veorq_u8(veorq_u8(p0, p1), veorq_u8(p2, p3)),
+                            veorq_u8(veorq_u8(p4, p5), veorq_u8(p6, p7)),
+                        ),
+                    );
+
+                    let mut s0 = veorq_u8(p0, o0);
+                    let mut s1 = veorq_u8(p1, o1);
+                    let mut s2 = veorq_u8(p2, o2);
+                    let mut s3 = veorq_u8(p3, o3);
+                    let mut s4 = veorq_u8(p4, o4);
+                    let mut s5 = veorq_u8(p5, o5);
+                    let mut s6 = veorq_u8(p6, o6);
+                    let mut s7 = veorq_u8(p7, o7);
+
+                    for r in 0..(rounds - 1) {
+                        let k = *self.enc.get_unchecked(r);
+                        s0 = aese_mc(s0, k);
+                        s1 = aese_mc(s1, k);
+                        s2 = aese_mc(s2, k);
+                        s3 = aese_mc(s3, k);
+                        s4 = aese_mc(s4, k);
+                        s5 = aese_mc(s5, k);
+                        s6 = aese_mc(s6, k);
+                        s7 = aese_mc(s7, k);
+                    }
+                    let kl1 = *self.enc.get_unchecked(rounds - 1);
+                    let kl2 = *self.enc.get_unchecked(rounds);
+                    vst1q_u8(dp, veorq_u8(veorq_u8(aese(s0, kl1), kl2), o0));
+                    vst1q_u8(dp.add(16), veorq_u8(veorq_u8(aese(s1, kl1), kl2), o1));
+                    vst1q_u8(dp.add(32), veorq_u8(veorq_u8(aese(s2, kl1), kl2), o2));
+                    vst1q_u8(dp.add(48), veorq_u8(veorq_u8(aese(s3, kl1), kl2), o3));
+                    vst1q_u8(dp.add(64), veorq_u8(veorq_u8(aese(s4, kl1), kl2), o4));
+                    vst1q_u8(dp.add(80), veorq_u8(veorq_u8(aese(s5, kl1), kl2), o5));
+                    vst1q_u8(dp.add(96), veorq_u8(veorq_u8(aese(s6, kl1), kl2), o6));
+                    vst1q_u8(dp.add(112), veorq_u8(veorq_u8(aese(s7, kl1), kl2), o7));
+
+                    sp = sp.add(128);
+                    dp = dp.add(128);
+                    idx += 8;
+                }
+                while idx < total_blocks {
+                    idx += 1;
+                    let ntz = idx.trailing_zeros() as usize;
+                    offset = veorq_u8(offset, vld1q_u8(l_table.get_unchecked(ntz).as_ptr()));
+                    let p = vld1q_u8(sp);
+                    checksum = veorq_u8(checksum, p);
+                    let c = veorq_u8(self.enc1_vec(veorq_u8(p, offset)), offset);
+                    vst1q_u8(dp, c);
+                    sp = sp.add(16);
+                    dp = dp.add(16);
+                }
+            } else {
+                let l0 = vld1q_u8(l_table[0].as_ptr());
+                let l1 = vld1q_u8(l_table[1].as_ptr());
+                let l2 = vld1q_u8(l_table[2].as_ptr());
+                while idx + 8 <= total_blocks {
+                    let o0 = veorq_u8(offset, l0);
+                    let o1 = veorq_u8(o0, l1);
+                    let o2 = veorq_u8(o1, l0);
+                    let o3 = veorq_u8(o2, l2);
+                    let o4 = veorq_u8(o3, l0);
+                    let o5 = veorq_u8(o4, l1);
+                    let o6 = veorq_u8(o5, l0);
+                    let ntz8 = (idx + 8).trailing_zeros() as usize;
+                    let o7 = veorq_u8(o6, vld1q_u8(l_table.get_unchecked(ntz8).as_ptr()));
+                    offset = o7;
+
+                    let mut s0 = veorq_u8(vld1q_u8(sp), o0);
+                    let mut s1 = veorq_u8(vld1q_u8(sp.add(16)), o1);
+                    let mut s2 = veorq_u8(vld1q_u8(sp.add(32)), o2);
+                    let mut s3 = veorq_u8(vld1q_u8(sp.add(48)), o3);
+                    let mut s4 = veorq_u8(vld1q_u8(sp.add(64)), o4);
+                    let mut s5 = veorq_u8(vld1q_u8(sp.add(80)), o5);
+                    let mut s6 = veorq_u8(vld1q_u8(sp.add(96)), o6);
+                    let mut s7 = veorq_u8(vld1q_u8(sp.add(112)), o7);
+
+                    for r in 0..(rounds - 1) {
+                        let k = *self.dec.get_unchecked(r);
+                        s0 = aesd_imc(s0, k);
+                        s1 = aesd_imc(s1, k);
+                        s2 = aesd_imc(s2, k);
+                        s3 = aesd_imc(s3, k);
+                        s4 = aesd_imc(s4, k);
+                        s5 = aesd_imc(s5, k);
+                        s6 = aesd_imc(s6, k);
+                        s7 = aesd_imc(s7, k);
+                    }
+                    let kl1 = *self.dec.get_unchecked(rounds - 1);
+                    let kl2 = *self.dec.get_unchecked(rounds);
+                    let p0 = veorq_u8(veorq_u8(aesd(s0, kl1), kl2), o0);
+                    let p1 = veorq_u8(veorq_u8(aesd(s1, kl1), kl2), o1);
+                    let p2 = veorq_u8(veorq_u8(aesd(s2, kl1), kl2), o2);
+                    let p3 = veorq_u8(veorq_u8(aesd(s3, kl1), kl2), o3);
+                    let p4 = veorq_u8(veorq_u8(aesd(s4, kl1), kl2), o4);
+                    let p5 = veorq_u8(veorq_u8(aesd(s5, kl1), kl2), o5);
+                    let p6 = veorq_u8(veorq_u8(aesd(s6, kl1), kl2), o6);
+                    let p7 = veorq_u8(veorq_u8(aesd(s7, kl1), kl2), o7);
+
+                    checksum = veorq_u8(
+                        checksum,
+                        veorq_u8(
+                            veorq_u8(veorq_u8(p0, p1), veorq_u8(p2, p3)),
+                            veorq_u8(veorq_u8(p4, p5), veorq_u8(p6, p7)),
+                        ),
+                    );
+
+                    vst1q_u8(dp, p0);
+                    vst1q_u8(dp.add(16), p1);
+                    vst1q_u8(dp.add(32), p2);
+                    vst1q_u8(dp.add(48), p3);
+                    vst1q_u8(dp.add(64), p4);
+                    vst1q_u8(dp.add(80), p5);
+                    vst1q_u8(dp.add(96), p6);
+                    vst1q_u8(dp.add(112), p7);
+
+                    sp = sp.add(128);
+                    dp = dp.add(128);
+                    idx += 8;
+                }
+                while idx < total_blocks {
+                    idx += 1;
+                    let ntz = idx.trailing_zeros() as usize;
+                    offset = veorq_u8(offset, vld1q_u8(l_table.get_unchecked(ntz).as_ptr()));
+                    let p = veorq_u8(self.dec1_vec(veorq_u8(vld1q_u8(sp), offset)), offset);
+                    checksum = veorq_u8(checksum, p);
+                    vst1q_u8(dp, p);
+                    sp = sp.add(16);
+                    dp = dp.add(16);
+                }
+            }
+
+            let mut out_off = [0u8; 16];
+            let mut out_chk = [0u8; 16];
+            vst1q_u8(out_off.as_mut_ptr(), offset);
+            vst1q_u8(out_chk.as_mut_ptr(), checksum);
+            (out_off, out_chk)
+        }
+    }
 }
 
 // ----- ARMv8 PMULL GHASH (4-block Karatsuba aggregated over POLYVAL) ---------
@@ -620,5 +951,188 @@ impl PmullGhashKey {
             vst1q_u8(out.as_mut_ptr(), bswap128(y));
             out
         }
+    }
+}
+
+// ----- ARMv8 Hardware SHA-1 (`sha2` feature on aarch64) ----------------------
+
+/// Compute SHA-1 digest using ARMv8 hardware SHA-1 instructions (`SHA1C`/`SHA1P`/`SHA1M`/`SHA1H`/`SHA1SU0`/`SHA1SU1`).
+pub(super) fn sha1_digest(data: &[u8]) -> Option<[u8; 20]> {
+    if !std::arch::is_aarch64_feature_detected!("sha2") {
+        return None;
+    }
+    // SAFETY: `sha2` target feature on aarch64 covers ARMv8 SHA-1 + SHA-256 instructions.
+    Some(unsafe { sha1_digest_hw(data) })
+}
+
+#[target_feature(enable = "sha2")]
+unsafe fn sha1_compress_block(state: &mut [u32; 5], block: &[u8; 64]) {
+    unsafe {
+        let mut abcd = vld1q_u32(state.as_ptr());
+        let mut e0 = state[4];
+
+        let mut msg0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr())));
+        let mut msg1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(16))));
+        let mut msg2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(32))));
+        let mut msg3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(48))));
+
+        let abcd_saved = abcd;
+        let e0_saved = e0;
+
+        let k0 = vdupq_n_u32(0x5a827999);
+        let k1 = vdupq_n_u32(0x6ed9eba1);
+        let k2 = vdupq_n_u32(0x8f1bbcdc);
+        let k3 = vdupq_n_u32(0xca62c1d6);
+
+        let mut tmp0 = vaddq_u32(msg0, k0);
+        let mut tmp1 = vaddq_u32(msg1, k0);
+
+        // Rounds 0..3
+        let mut e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1cq_u32(abcd, e0, tmp0);
+        msg0 = vsha1su1q_u32(vsha1su0q_u32(msg0, msg1, msg2), msg3);
+
+        // Rounds 4..7
+        e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1cq_u32(abcd, e1, tmp1);
+        tmp0 = vaddq_u32(msg2, k0);
+        msg1 = vsha1su1q_u32(vsha1su0q_u32(msg1, msg2, msg3), msg0);
+
+        // Rounds 8..11
+        e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1cq_u32(abcd, e0, tmp0);
+        tmp1 = vaddq_u32(msg3, k0);
+        msg2 = vsha1su1q_u32(vsha1su0q_u32(msg2, msg3, msg0), msg1);
+
+        // Rounds 12..15
+        e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1cq_u32(abcd, e1, tmp1);
+        tmp0 = vaddq_u32(msg0, k0);
+        msg3 = vsha1su1q_u32(vsha1su0q_u32(msg3, msg0, msg1), msg2);
+
+        // Rounds 16..19
+        e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1cq_u32(abcd, e0, tmp0);
+        tmp1 = vaddq_u32(msg1, k1);
+        msg0 = vsha1su1q_u32(vsha1su0q_u32(msg0, msg1, msg2), msg3);
+
+        // Rounds 20..23
+        e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1pq_u32(abcd, e1, tmp1);
+        tmp0 = vaddq_u32(msg2, k1);
+        msg1 = vsha1su1q_u32(vsha1su0q_u32(msg1, msg2, msg3), msg0);
+
+        // Rounds 24..27
+        e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1pq_u32(abcd, e0, tmp0);
+        tmp1 = vaddq_u32(msg3, k1);
+        msg2 = vsha1su1q_u32(vsha1su0q_u32(msg2, msg3, msg0), msg1);
+
+        // Rounds 28..31
+        e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1pq_u32(abcd, e1, tmp1);
+        tmp0 = vaddq_u32(msg0, k1);
+        msg3 = vsha1su1q_u32(vsha1su0q_u32(msg3, msg0, msg1), msg2);
+
+        // Rounds 32..35
+        e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1pq_u32(abcd, e0, tmp0);
+        tmp1 = vaddq_u32(msg1, k1);
+        msg0 = vsha1su1q_u32(vsha1su0q_u32(msg0, msg1, msg2), msg3);
+
+        // Rounds 36..39
+        e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1pq_u32(abcd, e1, tmp1);
+        tmp0 = vaddq_u32(msg2, k2);
+        msg1 = vsha1su1q_u32(vsha1su0q_u32(msg1, msg2, msg3), msg0);
+
+        // Rounds 40..43
+        e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1mq_u32(abcd, e0, tmp0);
+        tmp1 = vaddq_u32(msg3, k2);
+        msg2 = vsha1su1q_u32(vsha1su0q_u32(msg2, msg3, msg0), msg1);
+
+        // Rounds 44..47
+        e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1mq_u32(abcd, e1, tmp1);
+        tmp0 = vaddq_u32(msg0, k2);
+        msg3 = vsha1su1q_u32(vsha1su0q_u32(msg3, msg0, msg1), msg2);
+
+        // Rounds 48..51
+        e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1mq_u32(abcd, e0, tmp0);
+        tmp1 = vaddq_u32(msg1, k2);
+        msg0 = vsha1su1q_u32(vsha1su0q_u32(msg0, msg1, msg2), msg3);
+
+        // Rounds 52..55
+        e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1mq_u32(abcd, e1, tmp1);
+        tmp0 = vaddq_u32(msg2, k2);
+        msg1 = vsha1su1q_u32(vsha1su0q_u32(msg1, msg2, msg3), msg0);
+
+        // Rounds 56..59
+        e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1mq_u32(abcd, e0, tmp0);
+        tmp1 = vaddq_u32(msg3, k3);
+        msg2 = vsha1su1q_u32(vsha1su0q_u32(msg2, msg3, msg0), msg1);
+
+        // Rounds 60..63
+        e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1pq_u32(abcd, e1, tmp1);
+        tmp0 = vaddq_u32(msg0, k3);
+        msg3 = vsha1su1q_u32(vsha1su0q_u32(msg3, msg0, msg1), msg2);
+
+        // Rounds 64..67
+        e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1pq_u32(abcd, e0, tmp0);
+        tmp1 = vaddq_u32(msg1, k3);
+
+        // Rounds 68..71
+        e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1pq_u32(abcd, e1, tmp1);
+        tmp0 = vaddq_u32(msg2, k3);
+
+        // Rounds 72..75
+        e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1pq_u32(abcd, e0, tmp0);
+        tmp1 = vaddq_u32(msg3, k3);
+
+        // Rounds 76..79
+        e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+        abcd = vsha1pq_u32(abcd, e1, tmp1);
+
+        abcd = vaddq_u32(abcd, abcd_saved);
+        e0 = e0.wrapping_add(e0_saved);
+        vst1q_u32(state.as_mut_ptr(), abcd);
+        state[4] = e0;
+    }
+}
+
+#[target_feature(enable = "sha2")]
+unsafe fn sha1_digest_hw(data: &[u8]) -> [u8; 20] {
+    unsafe {
+        let mut state: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+        let mut chunks = data.chunks_exact(64);
+        for chunk in chunks.by_ref() {
+            let block: &[u8; 64] = chunk.try_into().expect("64 bytes");
+            sha1_compress_block(&mut state, block);
+        }
+        let rem = chunks.remainder();
+        let mut pad = [0u8; 64];
+        pad[..rem.len()].copy_from_slice(rem);
+        pad[rem.len()] = 0x80;
+        let bit_len = (data.len() as u64).wrapping_mul(8);
+        if rem.len() >= 56 {
+            sha1_compress_block(&mut state, &pad);
+            pad = [0u8; 64];
+        }
+        pad[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        sha1_compress_block(&mut state, &pad);
+
+        let mut out = [0u8; 20];
+        for (i, &w) in state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        out
     }
 }

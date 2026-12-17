@@ -4,23 +4,10 @@
 //! p = 2^448 - 2^224 - 1 (the Goldilocks prime).
 
 use super::{data_error, keccak::Sponge, operation_error};
-use crypto_bigint::{NonZero, U1024};
 use pyro_js::JsResult;
 use std::sync::OnceLock;
 
 const MASK56: u64 = (1u64 << 56) - 1;
-
-/// Ed448 curve parameter d = -39081 mod p.
-const ED448_D: Fe = Fe([
-    0xffffffffff6756,
-    0xffffffffffffff,
-    0xffffffffffffff,
-    0xffffffffffffff,
-    0xfffffffffffffe,
-    0xffffffffffffff,
-    0xffffffffffffff,
-    0xffffffffffffff,
-]);
 
 /// Ed448 basepoint B = (Bx, By) (RFC 8032 Section 5.2).
 const ED448_BX: Fe = Fe([
@@ -407,12 +394,23 @@ impl Fe {
         x223.sqn(223).mul(&x222).sqn(2).mul(self)
     }
 
-    /// Square root candidate self^((p + 1) / 4) = self^(2^446 - 2^222).
-    fn sqrt(&self) -> Fe {
-        // (p + 1) / 4 = (2^224 - 1) * 2^222
-        let (_, x223) = self.pow_222_m1();
-        let x224 = x223.sq().mul(self);
-        x224.sqn(222)
+    /// Combined `sqrt(u / v)` via RFC 8032 Section 5.2.3 single-exponentiation formula:
+    /// `x = u^3 * v * (u^5 * v^3)^((p - 3) / 4)` where `(p - 3) / 4 = 2^446 - 2^222 - 1`.
+    /// Saves a full 448-bit inversion (~450 squarings) compared to `(u * v.inv()).sqrt()`.
+    fn sqrt_ratio(u: &Fe, v: &Fe) -> Fe {
+        let u2 = u.sq();
+        let u3 = u2.mul(u);
+        let u5 = u3.mul(&u2);
+        let v3 = v.sq().mul(v);
+        let base = u5.mul(&v3);
+        // (p - 3) / 4 = (2^223 - 1) * 2^223 + (2^222 - 1) - wait:
+        // (2^448 - 2^224 - 1 - 3) / 4 = 2^446 - 2^222 - 1
+        // = (2^224 - 1) * 2^222 - 1 = (2^224 - 2) * 2^222 + (2^222 - 1)
+        // = (2^223 - 1) * 2^223 + (2^222 - 1)
+        // Verify: (2^223 - 1) * 2^223 + 2^222 - 1 = 2^446 - 2^223 + 2^222 - 1 = 2^446 - 2^222 - 1. Exact!
+        let (x222, x223) = base.pow_222_m1();
+        let pow = x223.sqn(223).mul(&x222);
+        u3.mul(v).mul(&pow)
     }
 }
 
@@ -682,19 +680,15 @@ impl Point {
         let x_sign = bytes[56] >> 7;
         let y_bytes: &[u8; 56] = bytes[..56].try_into().expect("56 bytes");
         let y = Fe::from_bytes(y_bytes);
-        // Check y < p canonically:
-        if !y.eq(&y) {
-            return None;
-        }
-        // Check y < p directly (since Fe::from_bytes might produce y >= p if >= 2^448 - 2^224 - 1):
+        // Check y < p directly:
         let y_can = y.canonical();
         if y.0 != y_can.0 {
             return None;
         }
         let y2 = y_can.sq();
         let u = y2.sub(&Fe::ONE);
-        let v = ED448_D.mul(&y2).sub(&Fe::ONE);
-        let mut x = u.mul(&v.inv()).sqrt();
+        let v = y2.mul_small(39081).neg().sub(&Fe::ONE);
+        let mut x = Fe::sqrt_ratio(&u, &v);
         if !x.sq().mul(&v).eq(&u) {
             return None;
         }
@@ -729,27 +723,107 @@ fn dom4(context: &[u8]) -> Vec<u8> {
     out
 }
 
-const fn make_ed448_order() -> NonZero<U1024> {
-    let mut le = [0u8; 128];
-    let mut i = 0;
-    while i < 57 {
-        le[i] = ED448_L_LE[i];
-        i += 1;
+/// Fast variable-time modular reduction of `<= 114`-byte little-endian integer modulo Ed448 order
+/// `L = 2^446 - C` where `C = 0x8335dc163bb124b65129c96fde933d8d723a70aadc873d6d54a7bb0d` (224 bits).
+/// Replaces constant-time 1024-bit `U1024::rem`.
+const ED448_L_U64: [u64; 7] = [
+    u64::from_le_bytes([0xf3, 0x44, 0x58, 0xab, 0x92, 0xc2, 0x78, 0x23]),
+    u64::from_le_bytes([0x55, 0x8f, 0xc5, 0x8d, 0x72, 0xc2, 0x6c, 0x21]),
+    u64::from_le_bytes([0x90, 0x36, 0xd6, 0xae, 0x49, 0xdb, 0x4e, 0xc4]),
+    u64::from_le_bytes([0xe9, 0x23, 0xca, 0x7c, 0xff, 0xff, 0xff, 0xff]),
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+    0x3fff_ffff_ffff_ffff,
+];
+/// `C = 2^446 - L` in 4 little-endian `u64` limbs (`C < 2^224`).
+const ED448_C_U64: [u64; 4] = [
+    0xdc87_3d6d_54a7_bb0d,
+    0xde93_3d8d_723a_70aa,
+    0x3bb1_24b6_5129_c96f,
+    0x0000_0000_8335_dc16,
+];
+
+/// Reduce a 15-limb (`<= 960`-bit) little-endian integer modulo `L = 2^446 - C`.
+/// Uses `2^446 ≡ C (mod L)` repeatedly until value < `2^446`, then at most one subtraction of `L`.
+fn reduce_mod_l(limbs: [u64; 15]) -> [u8; 57] {
+    let mut x = limbs;
+    // Step 1: fold bits >= 446 (upper limbs) into lower 446 bits:
+    // After 1st fold: max bit-length <= 514 + 224 = 738 bits.
+    // After 2nd fold: max bit-length <= 292 + 224 = 516 bits.
+    // After 3rd fold: max bit-length <= 70 + 224 = 294 bits -> <= 447 bits!
+    // After 4th fold: strictly < 2^446 + C < 2*L.
+    for _ in 0..4 {
+        // Extract hi = x >> 446 (starts at bit 62 of limb 6).
+        let mut hi = [0u64; 9];
+        for i in 0..8 {
+            hi[i] = (x[6 + i] >> 62) | (x[7 + i] << 2);
+        }
+        hi[8] = x[14] >> 62;
+        if hi.iter().all(|&w| w == 0) {
+            break;
+        }
+        // Keep low 446 bits in x[0..7], zero upper limbs.
+        x[6] &= 0x3fff_ffff_ffff_ffff;
+        for w in &mut x[7..] {
+            *w = 0;
+        }
+        // x += hi * C (hi has 9 limbs, C has 4 limbs -> max 13 limbs).
+        for i in 0..9 {
+            let h = hi[i] as u128;
+            if h == 0 {
+                continue;
+            }
+            let mut carry = 0u128;
+            for j in 0..4 {
+                let prod = h * (ED448_C_U64[j] as u128) + (x[i + j] as u128) + carry;
+                x[i + j] = prod as u64;
+                carry = prod >> 64;
+            }
+            let mut k = i + 4;
+            while carry != 0 {
+                let sum = (x[k] as u128) + carry;
+                x[k] = sum as u64;
+                carry = sum >> 64;
+                k += 1;
+            }
+        }
     }
-    NonZero::<U1024>::new_unwrap(U1024::from_le_slice(&le))
+    // Now x < 2^446; subtract L if x >= L.
+    let mut ge = true;
+    for i in (0..7).rev() {
+        if x[i] < ED448_L_U64[i] {
+            ge = false;
+            break;
+        }
+        if x[i] > ED448_L_U64[i] {
+            break;
+        }
+    }
+    if ge {
+        let mut borrow = 0u128;
+        for i in 0..7 {
+            let (d1, b1) = x[i].overflowing_sub(ED448_L_U64[i]);
+            let (d2, b2) = d1.overflowing_sub(borrow as u64);
+            x[i] = d2;
+            borrow = u128::from(b1) + u128::from(b2);
+        }
+    }
+    let mut out = [0u8; 57];
+    for i in 0..7 {
+        out[i * 8..i * 8 + 8].copy_from_slice(&x[i].to_le_bytes());
+    }
+    out[56] = 0;
+    out
 }
 
-const ED448_L_NZ: NonZero<U1024> = make_ed448_order();
-
 fn le_to_scalar_mod_l(bytes: &[u8]) -> [u8; 57] {
-    let mut le = [0u8; 128];
+    let mut le = [0u8; 120];
     le[..bytes.len()].copy_from_slice(bytes);
-    let x = U1024::from_le_slice(&le);
-    let r = x.rem(&ED448_L_NZ);
-    let r_le = r.to_le_bytes();
-    let mut out = [0u8; 57];
-    out.copy_from_slice(&r_le[..57]);
-    out
+    let mut limbs = [0u64; 15];
+    for i in 0..15 {
+        limbs[i] = u64::from_le_bytes(le[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
+    }
+    reduce_mod_l(limbs)
 }
 
 fn le_57_lt_l(s: &[u8; 57]) -> bool {
@@ -817,23 +891,42 @@ pub(super) fn ed448_sign_cached(key: &Ed448SigningKey, data: &[u8], context: &[u
     let k_hash = shake256_114(&[&dom, &r_point, &key.a_bytes, data]);
     let k_bytes = le_to_scalar_mod_l(&k_hash);
 
-    // Compute S = (r + k * s) mod L.
-    let to_u1024 = |le: &[u8; 57]| {
-        let mut buf = [0u8; 128];
+    // Compute S = (r + k * s) mod L using fast Solinas reduction (no 1024-bit division).
+    let to_limbs = |le: &[u8; 57]| -> [u64; 8] {
+        let mut buf = [0u8; 64];
         buf[..57].copy_from_slice(le);
-        U1024::from_le_slice(&buf)
+        let mut out = [0u64; 8];
+        for i in 0..8 {
+            out[i] = u64::from_le_bytes(buf[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
+        }
+        out
     };
-    let r_int = to_u1024(&r_bytes);
-    let k_int = to_u1024(&k_bytes);
-    let s_int = to_u1024(&key.s_bytes);
-    // Product of two < 448-bit numbers fits in 896 bits (< 1024 bits).
-    let ks = k_int.wrapping_mul(&s_int);
-    let sum = r_int.wrapping_add(&ks);
-    let s_out = sum.rem(&ED448_L_NZ).to_le_bytes();
+    let r_limbs = to_limbs(&r_bytes);
+    let k_limbs = to_limbs(&k_bytes);
+    let s_limbs = to_limbs(&key.s_bytes);
+    let mut acc = [0u64; 15];
+    acc[..8].copy_from_slice(&r_limbs);
+    for i in 0..7 {
+        let ki = k_limbs[i] as u128;
+        let mut carry = 0u128;
+        for j in 0..7 {
+            let prod = ki * (s_limbs[j] as u128) + (acc[i + j] as u128) + carry;
+            acc[i + j] = prod as u64;
+            carry = prod >> 64;
+        }
+        let mut idx = i + 7;
+        while carry != 0 {
+            let sum = (acc[idx] as u128) + carry;
+            acc[idx] = sum as u64;
+            carry = sum >> 64;
+            idx += 1;
+        }
+    }
+    let s_out = reduce_mod_l(acc);
 
     let mut sig = Vec::with_capacity(114);
     sig.extend_from_slice(&r_point);
-    sig.extend_from_slice(&s_out[..57]);
+    sig.extend_from_slice(&s_out);
     Ok(sig)
 }
 
@@ -906,7 +999,7 @@ pub(super) fn ed448_verify_cached(
     let k_bytes = le_to_scalar_mod_l(&k_hash);
 
     let lhs = Point::base_scalar_mul(s_bytes);
-    let rhs = r_point.add(&Point::scalar_mul_with_table(a_table, &k_bytes));
+    let rhs = Point::scalar_mul_with_table(a_table, &k_bytes).add_affine(&r_point.x, &r_point.y);
     Ok(lhs.eq(&rhs))
 }
 

@@ -110,6 +110,7 @@ enum CachedKey {
     Ed448Sign(Box<curve448::Ed448SigningKey>),
     Ed448Verify(Box<curve448::Ed448VerifyingKey>),
     Aes(Aes),
+    AesOcb(Box<ocb::CachedOcbKey>),
     AesGcm { ring: Option<ring::aead::LessSafeKey>, fallback: std::cell::OnceCell<GcmFallbackKey> },
     RingAead(ring::aead::LessSafeKey),
     Hmac { hash: Hash, key: ring::hmac::Key },
@@ -399,6 +400,10 @@ impl Hash {
 
     fn digest(self, data: &[u8]) -> Vec<u8> {
         if self == Hash::Sha1 {
+            #[cfg(target_arch = "aarch64")]
+            if let Some(d) = aes_armv8::sha1_digest(data) {
+                return d.to_vec();
+            }
             use sha1::Digest as _;
             return sha1::Sha1::digest(data).to_vec();
         }
@@ -617,6 +622,12 @@ fn aes_ctr_with(cipher: &Aes, counter: &[u8], length: u32, data: &[u8]) -> JsRes
     }
     let mask = if length == 128 { u128::MAX } else { (1u128 << length) - 1 };
     let mut value = u128::from_be_bytes(counter);
+    #[cfg(target_arch = "aarch64")]
+    if let Aes::Armv8(hw) = cipher {
+        let mut out = vec![0u8; data.len()];
+        unsafe { hw.ctr_xor(value, mask, data, &mut out) };
+        return Ok(out);
+    }
     let mut out = data.to_vec();
     let mut buf = [aes::Block::default(); 8];
     let mut chunks8 = out.chunks_exact_mut(128);
@@ -734,12 +745,22 @@ fn aes_gcm_fallback(key: &GcmFallbackKey, encrypt: bool, iv: &[u8], data: &[u8],
     let mut tag_mask = j0;
     key.aes.encrypt(&mut tag_mask);
     if encrypt {
-        let mut out = Vec::with_capacity(data.len() + tag_bytes);
-        out.extend_from_slice(data);
-        gcm_ctr(&key.aes, j0, &mut out);
-        let mut tag = key.ghash(aad, &out);
+        let mut out = vec![0u8; data.len() + tag_bytes];
+        #[cfg(target_arch = "aarch64")]
+        if let Aes::Armv8(hw) = &key.aes {
+            unsafe { hw.gcm_ctr_xor(j0, data, &mut out[..data.len()]) };
+        } else {
+            out[..data.len()].copy_from_slice(data);
+            gcm_ctr(&key.aes, j0, &mut out[..data.len()]);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            out[..data.len()].copy_from_slice(data);
+            gcm_ctr(&key.aes, j0, &mut out[..data.len()]);
+        }
+        let mut tag = key.ghash(aad, &out[..data.len()]);
         xor_into(&mut tag, &tag_mask);
-        out.extend_from_slice(&tag[..tag_bytes]);
+        out[data.len()..].copy_from_slice(&tag[..tag_bytes]);
         Ok(out)
     } else {
         if data.len() < tag_bytes {
@@ -752,8 +773,19 @@ fn aes_gcm_fallback(key: &GcmFallbackKey, encrypt: bool, iv: &[u8], data: &[u8],
         if diff != 0 {
             return Err(operation_error("The AES-GCM authentication tag does not match"));
         }
-        let mut out = body.to_vec();
-        gcm_ctr(&key.aes, j0, &mut out);
+        let mut out = vec![0u8; body.len()];
+        #[cfg(target_arch = "aarch64")]
+        if let Aes::Armv8(hw) = &key.aes {
+            unsafe { hw.gcm_ctr_xor(j0, body, &mut out) };
+        } else {
+            out.copy_from_slice(body);
+            gcm_ctr(&key.aes, j0, &mut out);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            out.copy_from_slice(body);
+            gcm_ctr(&key.aes, j0, &mut out);
+        }
         Ok(out)
     }
 }
@@ -1760,15 +1792,15 @@ pub fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     });
     native!("aesOcb", |s, a| {
         let key_mat = s.unwrap::<KeyHandle>(a.get(1)).ok_or_else(|| JsError::Type("expected key material".into()))?;
-        let cached = key_mat.get_or_init(|b| Ok(CachedKey::Aes(Aes::new(b)?)))?;
-        let CachedKey::Aes(aes) = cached else {
+        let cached = key_mat.get_or_init(|b| Ok(CachedKey::AesOcb(Box::new(ocb::CachedOcbKey::new(b)?))))?;
+        let CachedKey::AesOcb(ocb_key) = cached else {
             return Err(operation_error("Invalid AES key"));
         };
         let encrypt = a.get(0).to_bool();
         let tag_bytes = u32_arg(a.get(5))? as usize;
         let out = with_bytes_arg(s, a.get(2), |iv| {
             with_bytes_arg(s, a.get(4), |aad| {
-                with_bytes_arg(s, a.get(3), |data| ocb::ocb(aes, encrypt, iv, aad, data, tag_bytes))
+                with_bytes_arg(s, a.get(3), |data| ocb::ocb_cached(ocb_key, encrypt, iv, aad, data, tag_bytes))
             })
         })????;
         emit(s, out, a.get(6))
@@ -2295,6 +2327,23 @@ mod tests {
         let aes = Aes::new(&kek).unwrap();
         assert_eq!(aes_kw_with(&aes, true, &kd).unwrap(), expected);
         assert_eq!(aes_kw_with(&aes, false, &expected).unwrap(), kd);
+        // Hardware SHA-1 matches sha1 crate across block boundaries
+        for len in [0usize, 1, 55, 56, 63, 64, 65, 127, 128, 1000] {
+            let msg: Vec<u8> = (0..len).map(|i| (i * 29 + 11) as u8).collect();
+            use sha1::Digest as _;
+            assert_eq!(Hash::Sha1.digest(&msg), sha1::Sha1::digest(&msg).as_slice(), "SHA-1 mismatch len={len}");
+        }
+        // Fused ARMv8 AES-OCB matches generic OCB across sizes and tag lengths
+        let ocb_key = ocb::CachedOcbKey::new(&kek).unwrap();
+        for len in [0usize, 1, 15, 16, 17, 127, 128, 129, 256, 300] {
+            let msg: Vec<u8> = (0..len).map(|i| (i * 37 + 5) as u8).collect();
+            let nonce = [0x99u8; 12];
+            let aad = &msg[..len.min(40)];
+            for tag_len in [8usize, 12, 16] {
+                let ct = ocb::ocb_cached(&ocb_key, true, &nonce, aad, &msg, tag_len).unwrap();
+                assert_eq!(ocb::ocb_cached(&ocb_key, false, &nonce, aad, &ct, tag_len).unwrap(), msg);
+            }
+        }
     }
 
     #[test]

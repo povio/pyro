@@ -118,7 +118,7 @@ mod arm_sha3 {
 }
 
 /// 2x-parallel Keccak-p[1600, rounds] over two independent states.
-/// Uses ARMv8.2-SHA3 (`EOR3`/`RAX1`/`XAR`/`BCAX`) when available, otherwise scalar fallback.
+#[cfg(test)]
 #[inline]
 pub(super) fn keccak_p_x2(s0: &mut [u64; 25], s1: &mut [u64; 25], rounds: usize) {
     #[cfg(target_arch = "aarch64")]
@@ -145,9 +145,10 @@ pub(super) fn keccak_p_x2(s0: &mut [u64; 25], s1: &mut [u64; 25], rounds: usize)
 }
 
 /// 2x-parallel Sponge for ML-DSA sampling (`ExpandA`, `ExpandS`, `ExpandMask`) and KT128/KT256 leaves.
+/// Stores interleaved `[u64; 2]` pairs (`[lane0, lane1]`) per state word so ARMv8.2-SHA3 `keccak_p_x2`
+/// loads/stores directly with zero scatter/gather repacking.
 pub(super) struct SpongeX2 {
-    a0: [u64; 25],
-    a1: [u64; 25],
+    lanes: [[u64; 2]; 25],
     rate: usize,
     rounds: usize,
     pos: usize,
@@ -155,7 +156,7 @@ pub(super) struct SpongeX2 {
 
 impl SpongeX2 {
     pub(super) fn new(rate: usize, rounds: usize) -> Self {
-        Self { a0: [0; 25], a1: [0; 25], rate, rounds, pos: 0 }
+        Self { lanes: [[0; 2]; 25], rate, rounds, pos: 0 }
     }
 
     pub(super) fn shake128() -> Self {
@@ -166,6 +167,36 @@ impl SpongeX2 {
         Self::new(136, 24)
     }
 
+    #[inline]
+    fn permute(&mut self) {
+        #[cfg(target_arch = "aarch64")]
+        if arm_sha3::is_available() {
+            // SAFETY: `[u64; 2]` has identical size and representation to `uint64x2_t`, and we load/store via vld1q/vst1q.
+            unsafe {
+                let mut v = [core::arch::aarch64::vdupq_n_u64(0); 25];
+                for i in 0..25 {
+                    v[i] = core::arch::aarch64::vld1q_u64(self.lanes[i].as_ptr());
+                }
+                arm_sha3::keccak_p_x2(&mut v, self.rounds);
+                for i in 0..25 {
+                    core::arch::aarch64::vst1q_u64(self.lanes[i].as_mut_ptr(), v[i]);
+                }
+            }
+            return;
+        }
+        let mut s0 = [0u64; 25];
+        let mut s1 = [0u64; 25];
+        for i in 0..25 {
+            s0[i] = self.lanes[i][0];
+            s1[i] = self.lanes[i][1];
+        }
+        keccak_p(&mut s0, self.rounds);
+        keccak_p(&mut s1, self.rounds);
+        for i in 0..25 {
+            self.lanes[i] = [s0[i], s1[i]];
+        }
+    }
+
     /// Absorb identical prefix into both lanes (e.g., `rho`, `rho'`, `rho''`).
     pub(super) fn absorb_same(&mut self, mut data: &[u8]) {
         if self.pos == 0 {
@@ -174,29 +205,29 @@ impl SpongeX2 {
                 let (block, rest) = data.split_at(rate);
                 for (i, chunk) in block.chunks_exact(8).enumerate() {
                     let w = u64::from_le_bytes(chunk.try_into().expect("8 bytes"));
-                    self.a0[i] ^= w;
-                    self.a1[i] ^= w;
+                    self.lanes[i][0] ^= w;
+                    self.lanes[i][1] ^= w;
                 }
-                keccak_p_x2(&mut self.a0, &mut self.a1, self.rounds);
+                self.permute();
                 data = rest;
             }
         }
         while !data.is_empty() {
             if self.pos.is_multiple_of(8) && data.len() >= 8 {
                 let w = u64::from_le_bytes(data[..8].try_into().expect("8 bytes"));
-                self.a0[self.pos / 8] ^= w;
-                self.a1[self.pos / 8] ^= w;
+                self.lanes[self.pos / 8][0] ^= w;
+                self.lanes[self.pos / 8][1] ^= w;
                 data = &data[8..];
                 self.pos += 8;
             } else {
                 let w = (data[0] as u64) << (8 * (self.pos % 8));
-                self.a0[self.pos / 8] ^= w;
-                self.a1[self.pos / 8] ^= w;
+                self.lanes[self.pos / 8][0] ^= w;
+                self.lanes[self.pos / 8][1] ^= w;
                 data = &data[1..];
                 self.pos += 1;
             }
             if self.pos == self.rate {
-                keccak_p_x2(&mut self.a0, &mut self.a1, self.rounds);
+                self.permute();
                 self.pos = 0;
             }
         }
@@ -212,31 +243,31 @@ impl SpongeX2 {
                 let (b1, r1) = d1.split_at(rate);
                 for i in 0..(rate / 8) {
                     let off = i * 8;
-                    self.a0[i] ^= u64::from_le_bytes(b0[off..off + 8].try_into().expect("8 bytes"));
-                    self.a1[i] ^= u64::from_le_bytes(b1[off..off + 8].try_into().expect("8 bytes"));
+                    self.lanes[i][0] ^= u64::from_le_bytes(b0[off..off + 8].try_into().expect("8 bytes"));
+                    self.lanes[i][1] ^= u64::from_le_bytes(b1[off..off + 8].try_into().expect("8 bytes"));
                 }
-                keccak_p_x2(&mut self.a0, &mut self.a1, self.rounds);
+                self.permute();
                 d0 = r0;
                 d1 = r1;
             }
         }
         while !d0.is_empty() {
             if self.pos.is_multiple_of(8) && d0.len() >= 8 {
-                self.a0[self.pos / 8] ^= u64::from_le_bytes(d0[..8].try_into().expect("8 bytes"));
-                self.a1[self.pos / 8] ^= u64::from_le_bytes(d1[..8].try_into().expect("8 bytes"));
+                self.lanes[self.pos / 8][0] ^= u64::from_le_bytes(d0[..8].try_into().expect("8 bytes"));
+                self.lanes[self.pos / 8][1] ^= u64::from_le_bytes(d1[..8].try_into().expect("8 bytes"));
                 d0 = &d0[8..];
                 d1 = &d1[8..];
                 self.pos += 8;
             } else {
                 let shift = 8 * (self.pos % 8);
-                self.a0[self.pos / 8] ^= (d0[0] as u64) << shift;
-                self.a1[self.pos / 8] ^= (d1[0] as u64) << shift;
+                self.lanes[self.pos / 8][0] ^= (d0[0] as u64) << shift;
+                self.lanes[self.pos / 8][1] ^= (d1[0] as u64) << shift;
                 d0 = &d0[1..];
                 d1 = &d1[1..];
                 self.pos += 1;
             }
             if self.pos == self.rate {
-                keccak_p_x2(&mut self.a0, &mut self.a1, self.rounds);
+                self.permute();
                 self.pos = 0;
             }
         }
@@ -245,11 +276,11 @@ impl SpongeX2 {
     pub(super) fn finish(&mut self, domain: u8) {
         let d = (domain as u64) << (8 * (self.pos % 8));
         let end = 0x80u64 << (8 * ((self.rate - 1) % 8));
-        self.a0[self.pos / 8] ^= d;
-        self.a1[self.pos / 8] ^= d;
-        self.a0[(self.rate - 1) / 8] ^= end;
-        self.a1[(self.rate - 1) / 8] ^= end;
-        keccak_p_x2(&mut self.a0, &mut self.a1, self.rounds);
+        self.lanes[self.pos / 8][0] ^= d;
+        self.lanes[self.pos / 8][1] ^= d;
+        self.lanes[(self.rate - 1) / 8][0] ^= end;
+        self.lanes[(self.rate - 1) / 8][1] ^= end;
+        self.permute();
         self.pos = 0;
     }
 
@@ -262,13 +293,13 @@ impl SpongeX2 {
         debug_assert_eq!(out0.len(), self.rate);
         debug_assert_eq!(out1.len(), self.rate);
         if self.pos == self.rate {
-            keccak_p_x2(&mut self.a0, &mut self.a1, self.rounds);
+            self.permute();
             self.pos = 0;
         }
         for i in 0..(self.rate / 8) {
             let off = i * 8;
-            out0[off..off + 8].copy_from_slice(&self.a0[i].to_le_bytes());
-            out1[off..off + 8].copy_from_slice(&self.a1[i].to_le_bytes());
+            out0[off..off + 8].copy_from_slice(&self.lanes[i][0].to_le_bytes());
+            out1[off..off + 8].copy_from_slice(&self.lanes[i][1].to_le_bytes());
         }
         self.pos = self.rate;
     }
@@ -277,7 +308,7 @@ impl SpongeX2 {
         debug_assert_eq!(out0.len(), out1.len());
         while !out0.is_empty() {
             if self.pos == self.rate {
-                keccak_p_x2(&mut self.a0, &mut self.a1, self.rounds);
+                self.permute();
                 self.pos = 0;
             }
             if self.pos.is_multiple_of(8) && out0.len() >= 8 {
@@ -286,16 +317,16 @@ impl SpongeX2 {
                 let (dst1, r1) = out1.split_at_mut(take);
                 let base = self.pos / 8;
                 for i in 0..(take / 8) {
-                    dst0[i * 8..i * 8 + 8].copy_from_slice(&self.a0[base + i].to_le_bytes());
-                    dst1[i * 8..i * 8 + 8].copy_from_slice(&self.a1[base + i].to_le_bytes());
+                    dst0[i * 8..i * 8 + 8].copy_from_slice(&self.lanes[base + i][0].to_le_bytes());
+                    dst1[i * 8..i * 8 + 8].copy_from_slice(&self.lanes[base + i][1].to_le_bytes());
                 }
                 self.pos += take;
                 out0 = r0;
                 out1 = r1;
             } else {
                 let take = (self.rate - self.pos).min(out0.len()).min(8 - (self.pos % 8));
-                let l0 = self.a0[self.pos / 8].to_le_bytes();
-                let l1 = self.a1[self.pos / 8].to_le_bytes();
+                let l0 = self.lanes[self.pos / 8][0].to_le_bytes();
+                let l1 = self.lanes[self.pos / 8][1].to_le_bytes();
                 let off = self.pos % 8;
                 out0[..take].copy_from_slice(&l0[off..off + take]);
                 out1[..take].copy_from_slice(&l1[off..off + take]);
@@ -310,6 +341,11 @@ impl SpongeX2 {
 /// Keccak-p[1600, rounds]: the last `rounds` of Keccak-f's 24 rounds.
 #[inline]
 fn keccak_p(a: &mut [u64; 25], rounds: usize) {
+    keccak_p_scalar(a, rounds);
+}
+
+#[inline]
+fn keccak_p_scalar(a: &mut [u64; 25], rounds: usize) {
     let [
         mut a00, mut a01, mut a02, mut a03, mut a04,
         mut a05, mut a06, mut a07, mut a08, mut a09,
@@ -779,14 +815,20 @@ mod tests {
             s1[i] = (i as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         }
         let (mut r0, mut r1) = (s0, s1);
-        keccak_p(&mut r0, 24);
-        keccak_p(&mut r1, 24);
+        keccak_p_scalar(&mut r0, 24);
+        keccak_p_scalar(&mut r1, 24);
+        let mut x1 = s0;
+        keccak_p(&mut x1, 24);
+        assert_eq!(x1, r0);
         keccak_p_x2(&mut s0, &mut s1, 24);
         assert_eq!(s0, r0);
         assert_eq!(s1, r1);
         let (mut r0, mut r1) = (s0, s1);
-        keccak_p(&mut r0, 12);
-        keccak_p(&mut r1, 12);
+        keccak_p_scalar(&mut r0, 12);
+        keccak_p_scalar(&mut r1, 12);
+        let mut x1 = s0;
+        keccak_p(&mut x1, 12);
+        assert_eq!(x1, r0);
         keccak_p_x2(&mut s0, &mut s1, 12);
         assert_eq!(s0, r0);
         assert_eq!(s1, r1);

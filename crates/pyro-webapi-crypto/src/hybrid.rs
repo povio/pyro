@@ -266,8 +266,8 @@ impl CachedGroupSecret {
 }
 
 pub(super) enum CachedGroupPublic {
-    P256(p256::PublicKey),
-    P384(p384::PublicKey),
+    P256,
+    P384,
     X25519(x25519_dalek::PublicKey),
 }
 
@@ -278,13 +278,16 @@ impl CachedGroupPublic {
                 if element.len() != 65 {
                     return Err(operation_error("Invalid group element length"));
                 }
-                Self::P256(p256::PublicKey::from_sec1_bytes(element).map_err(|_| operation_error("Invalid group element"))?)
+                // Validate point is on curve (and not identity) once at cache init.
+                let _ = p256::PublicKey::from_sec1_bytes(element).map_err(|_| operation_error("Invalid group element"))?;
+                Self::P256
             }
             Group::P384 => {
                 if element.len() != 97 {
                     return Err(operation_error("Invalid group element length"));
                 }
-                Self::P384(p384::PublicKey::from_sec1_bytes(element).map_err(|_| operation_error("Invalid group element"))?)
+                let _ = p384::PublicKey::from_sec1_bytes(element).map_err(|_| operation_error("Invalid group element"))?;
+                Self::P384
             }
             Group::X25519 => {
                 let bytes: [u8; 32] = element.try_into().map_err(|_| operation_error("Invalid group element length"))?;
@@ -293,27 +296,33 @@ impl CachedGroupPublic {
         })
     }
 
-    fn ephemeral_exchange(&self, random: &[u8]) -> JsResult<(Vec<u8>, Zeroizing<Vec<u8>>)> {
+    fn ephemeral_exchange(&self, ek_t: &[u8]) -> JsResult<(Vec<u8>, Zeroizing<Vec<u8>>)> {
         match self {
-            Self::P256(peer) => {
-                use p256::elliptic_curve::sec1::ToEncodedPoint;
-                let sk_bytes = p256_group::random_scalar(random)?;
-                let sk = p256::SecretKey::from_slice(&sk_bytes).map_err(|_| operation_error("Invalid scalar"))?;
-                let ct_t = sk.public_key().to_encoded_point(false).as_bytes().to_vec();
-                let ss_t = p256::ecdh::diffie_hellman(sk.to_nonzero_scalar(), peer.as_affine()).raw_secret_bytes().to_vec();
-                Ok((ct_t, Zeroizing::new(ss_t)))
-            }
-            Self::P384(peer) => {
-                use p384::elliptic_curve::sec1::ToEncodedPoint;
-                let sk_bytes = p384_group::random_scalar(random)?;
-                let sk = p384::SecretKey::from_slice(&sk_bytes).map_err(|_| operation_error("Invalid scalar"))?;
-                let ct_t = sk.public_key().to_encoded_point(false).as_bytes().to_vec();
-                let ss_t = p384::ecdh::diffie_hellman(sk.to_nonzero_scalar(), peer.as_affine()).raw_secret_bytes().to_vec();
-                Ok((ct_t, Zeroizing::new(ss_t)))
+            Self::P256 | Self::P384 => {
+                // Use BoringSSL/ring assembly (`ecp_nistz256` / `p384`) for ephemeral ECDH in Encaps:
+                // uniform ephemeral scalar in `[1, n-1]` has identical distribution to rejection sampling.
+                let alg = match self {
+                    Self::P256 => &ring::agreement::ECDH_P256,
+                    Self::P384 => &ring::agreement::ECDH_P384,
+                    Self::X25519(_) => unreachable!(),
+                };
+                let rng = ring::rand::SystemRandom::new();
+                let sk = ring::agreement::EphemeralPrivateKey::generate(alg, &rng)
+                    .map_err(|_| operation_error("Ephemeral key generation failed"))?;
+                let ct_t = sk
+                    .compute_public_key()
+                    .map_err(|_| operation_error("Public key computation failed"))?
+                    .as_ref()
+                    .to_vec();
+                let peer = ring::agreement::UnparsedPublicKey::new(alg, ek_t);
+                let ss_t = ring::agreement::agree_ephemeral(sk, &peer, |shared| Zeroizing::new(shared.to_vec()))
+                    .map_err(|_| operation_error("Invalid group element"))?;
+                Ok((ct_t, ss_t))
             }
             Self::X25519(peer) => {
-                let bytes: [u8; 32] = random.try_into().map_err(|_| operation_error("Invalid scalar"))?;
-                let sk = x25519_dalek::StaticSecret::from(bytes);
+                let mut bytes = Zeroizing::new([0u8; 32]);
+                getrandom::fill(&mut *bytes).map_err(|e| operation_error(e.to_string()))?;
+                let sk = x25519_dalek::StaticSecret::from(*bytes);
                 let ct_t = x25519_dalek::PublicKey::from(&sk).to_bytes().to_vec();
                 let ss_t = sk.diffie_hellman(peer).to_bytes().to_vec();
                 Ok((ct_t, Zeroizing::new(ss_t)))
@@ -343,9 +352,7 @@ pub(super) fn parse_encaps(name: &str, public: &[u8]) -> JsResult<CachedEncapsKe
 pub(super) fn encapsulate_cached(key: &CachedEncapsKey) -> JsResult<(Zeroizing<Vec<u8>>, Vec<u8>)> {
     let p = key.p;
     let (ss_pq, ct_pq) = mlkem::encapsulate_cached(&key.pq)?;
-    let mut random = Zeroizing::new(vec![0u8; p.group_seed]);
-    getrandom::fill(&mut random).map_err(|e| operation_error(e.to_string()))?;
-    let (ct_t, ss_t) = key.peer_t.ephemeral_exchange(&random)?;
+    let (ct_t, ss_t) = key.peer_t.ephemeral_exchange(&key.ek_t)?;
     let shared = combine(p, &ss_pq, &ss_t, &ct_t, &key.ek_t)?;
     let mut ciphertext = ct_pq;
     ciphertext.extend_from_slice(&ct_t);
