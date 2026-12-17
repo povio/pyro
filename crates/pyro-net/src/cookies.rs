@@ -12,6 +12,8 @@ use std::collections::BinaryHeap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use bytes::{BufMut, BytesMut};
+use http::HeaderValue;
 use rustc_hash::FxHashMap;
 use url::{Host, Url};
 
@@ -958,7 +960,11 @@ impl CookieJar {
             }
         }
         let evicted = {
-            let bucket = self.by_domain.entry(c.domain.clone()).or_default();
+            let bucket = if let Some(b) = self.by_domain.get_mut(&c.domain) {
+                b
+            } else {
+                self.by_domain.entry(c.domain.clone()).or_default()
+            };
             bucket.note_expires(c.expires);
             bucket.cookies.push(c);
             self.count += 1;
@@ -1245,6 +1251,81 @@ impl CookieJar {
             }
         }
         Some(s)
+    }
+
+    /// Zero-copy `Cookie` `HeaderValue` directly into `BytesMut` for the HTTP client.
+    pub(crate) fn header_value_for_context(
+        &mut self,
+        url: &Url,
+        site: SiteContext,
+        now: f64,
+        partition: Option<&str>,
+        ancestor: bool,
+    ) -> Option<HeaderValue> {
+        if self.by_domain.is_empty() {
+            return None;
+        }
+        let host = host_str(url)?;
+        let secure_ok = is_trustworthy(url);
+        let path = url.path();
+        let ip = is_ip(&host);
+        self.purge_expired_for_host(&host, ip, now);
+        const STACK_CAP: usize = 16;
+        let mut stack: [Option<&Cookie>; STACK_CAP] = [None; STACK_CAP];
+        let mut stack_len = 0usize;
+        let mut overflow: Vec<&Cookie> = Vec::new();
+        let mut total_bytes = 0usize;
+        self.for_each_matching(&host, ip, path, secure_ok, Access::Http, site, partition, ancestor, |c| {
+            total_bytes += c.size() + 3;
+            if overflow.is_empty() && stack_len < STACK_CAP {
+                stack[stack_len] = Some(c);
+                stack_len += 1;
+            } else {
+                if overflow.is_empty() {
+                    overflow.reserve(STACK_CAP * 2);
+                    for slot in &stack[..stack_len] {
+                        overflow.push(slot.unwrap());
+                    }
+                }
+                overflow.push(c);
+            }
+        });
+        if stack_len == 0 {
+            return None;
+        }
+        let mut buf = BytesMut::with_capacity(total_bytes);
+        if overflow.is_empty() {
+            if stack_len > 1 {
+                stack[..stack_len].sort_by(|a, b| {
+                    let (a, b) = (a.unwrap(), b.unwrap());
+                    b.path.len().cmp(&a.path.len()).then(a.creation.cmp(&b.creation))
+                });
+            }
+            for (i, slot) in stack[..stack_len].iter().enumerate() {
+                let c = slot.unwrap();
+                if i > 0 {
+                    buf.put_slice(b"; ");
+                }
+                if !c.name.is_empty() {
+                    buf.put_slice(c.name.as_bytes());
+                    buf.put_u8(b'=');
+                }
+                buf.put_slice(c.value.as_bytes());
+            }
+        } else {
+            overflow.sort_by(|a, b| b.path.len().cmp(&a.path.len()).then(a.creation.cmp(&b.creation)));
+            for (i, c) in overflow.iter().enumerate() {
+                if i > 0 {
+                    buf.put_slice(b"; ");
+                }
+                if !c.name.is_empty() {
+                    buf.put_slice(c.name.as_bytes());
+                    buf.put_u8(b'=');
+                }
+                buf.put_slice(c.value.as_bytes());
+            }
+        }
+        HeaderValue::from_maybe_shared(buf.freeze()).ok()
     }
 
     /// Snapshots the cookie values matching `url` for each name in `names`.
