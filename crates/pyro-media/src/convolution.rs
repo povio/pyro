@@ -75,7 +75,7 @@ struct Kernel {
 
 impl Kernel {
     fn new(ir: &[f32], scale: f32, planner: &mut FftPlanner<f32>) -> Self {
-        let head =
+        let head: Vec<(usize, f32)> =
             ir.iter().take(QUANTUM).enumerate().filter(|(_, x)| **x != 0.0).map(|(i, x)| (i, x * scale)).collect();
         let mut partitions = Vec::new();
         let mut offset = QUANTUM;
@@ -226,6 +226,93 @@ impl PartitionState {
     }
 }
 
+#[inline]
+fn fir_head_add(head: &[(usize, f32)], samples: &[f32; QUANTUM * 2], dst: &mut [f32]) {
+    let n = dst.len();
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let mut chunks = head.chunks_exact(4);
+        let dst_ptr = dst.as_mut_ptr();
+        let s_ptr = samples.as_ptr();
+        for chunk in &mut chunks {
+            let [(k0, v0), (k1, v1), (k2, v2), (k3, v3)] = *chunk else { unreachable!() };
+            let mut i = 0;
+            // SAFETY: `k <= QUANTUM`, `i + 4 <= n <= QUANTUM`, so `QUANTUM - k + i + 4 <= 2 * QUANTUM`.
+            unsafe {
+                let p0 = s_ptr.add(QUANTUM - k0);
+                let p1 = s_ptr.add(QUANTUM - k1);
+                let p2 = s_ptr.add(QUANTUM - k2);
+                let p3 = s_ptr.add(QUANTUM - k3);
+                while i + 8 <= n {
+                    let mut d0 = vld1q_f32(dst_ptr.add(i));
+                    let mut d1 = vld1q_f32(dst_ptr.add(i + 4));
+                    d0 = vfmaq_n_f32(d0, vld1q_f32(p0.add(i)), v0);
+                    d1 = vfmaq_n_f32(d1, vld1q_f32(p0.add(i + 4)), v0);
+                    d0 = vfmaq_n_f32(d0, vld1q_f32(p1.add(i)), v1);
+                    d1 = vfmaq_n_f32(d1, vld1q_f32(p1.add(i + 4)), v1);
+                    d0 = vfmaq_n_f32(d0, vld1q_f32(p2.add(i)), v2);
+                    d1 = vfmaq_n_f32(d1, vld1q_f32(p2.add(i + 4)), v2);
+                    d0 = vfmaq_n_f32(d0, vld1q_f32(p3.add(i)), v3);
+                    d1 = vfmaq_n_f32(d1, vld1q_f32(p3.add(i + 4)), v3);
+                    vst1q_f32(dst_ptr.add(i), d0);
+                    vst1q_f32(dst_ptr.add(i + 4), d1);
+                    i += 8;
+                }
+                while i + 4 <= n {
+                    let mut d = vld1q_f32(dst_ptr.add(i));
+                    d = vfmaq_n_f32(d, vld1q_f32(p0.add(i)), v0);
+                    d = vfmaq_n_f32(d, vld1q_f32(p1.add(i)), v1);
+                    d = vfmaq_n_f32(d, vld1q_f32(p2.add(i)), v2);
+                    d = vfmaq_n_f32(d, vld1q_f32(p3.add(i)), v3);
+                    vst1q_f32(dst_ptr.add(i), d);
+                    i += 4;
+                }
+                while i < n {
+                    *dst_ptr.add(i) += *p0.add(i) * v0 + *p1.add(i) * v1 + *p2.add(i) * v2 + *p3.add(i) * v3;
+                    i += 1;
+                }
+            }
+        }
+        for &(k, value) in chunks.remainder() {
+            let mut i = 0;
+            // SAFETY: as above.
+            unsafe {
+                let p = s_ptr.add(QUANTUM - k);
+                while i + 4 <= n {
+                    let d = vfmaq_n_f32(vld1q_f32(dst_ptr.add(i)), vld1q_f32(p.add(i)), value);
+                    vst1q_f32(dst_ptr.add(i), d);
+                    i += 4;
+                }
+                while i < n {
+                    *dst_ptr.add(i) += *p.add(i) * value;
+                    i += 1;
+                }
+            }
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut chunks = head.chunks_exact(4);
+        for chunk in &mut chunks {
+            let [(k0, v0), (k1, v1), (k2, v2), (k3, v3)] = *chunk else { unreachable!() };
+            let s0 = &samples[QUANTUM - k0..];
+            let s1 = &samples[QUANTUM - k1..];
+            let s2 = &samples[QUANTUM - k2..];
+            let s3 = &samples[QUANTUM - k3..];
+            for i in 0..n {
+                dst[i] += s0[i] * v0 + s1[i] * v1 + s2[i] * v2 + s3[i] * v3;
+            }
+        }
+        for &(k, value) in chunks.remainder() {
+            for (output, input) in dst.iter_mut().zip(&samples[QUANTUM - k..]) {
+                *output += input * value;
+            }
+        }
+    }
+}
+
 struct Path {
     kernel: Arc<Kernel>,
     previous: Block,
@@ -242,30 +329,219 @@ impl Path {
         samples[..QUANTUM].copy_from_slice(&self.previous);
         samples[QUANTUM..QUANTUM + src.len()].copy_from_slice(src);
         self.previous.copy_from_slice(&samples[src.len()..src.len() + QUANTUM]);
-        let mut chunks = self.kernel.head.chunks_exact(4);
-        for chunk in &mut chunks {
-            let [(k0, v0), (k1, v1), (k2, v2), (k3, v3)] = *chunk else { unreachable!() };
-            let s0 = &samples[QUANTUM - k0..];
-            let s1 = &samples[QUANTUM - k1..];
-            let s2 = &samples[QUANTUM - k2..];
-            let s3 = &samples[QUANTUM - k3..];
-            for i in 0..dst.len() {
-                dst[i] += s0[i] * v0 + s1[i] * v1 + s2[i] * v2 + s3[i] * v3;
-            }
-        }
-        for &(k, value) in chunks.remainder() {
-            for (output, input) in dst.iter_mut().zip(&samples[QUANTUM - k..]) {
-                *output += input * value;
-            }
-        }
+        fir_head_add(&self.kernel.head, &samples, dst);
         for (state, partition) in self.partitions.iter_mut().zip(&self.kernel.partitions) {
             state.add(partition, src, dst);
         }
     }
 }
 
+/// Shared-FFT 4-channel matrix state: computes `Lout = L*IR0 + R*IR2`, `Rout = L*IR1 + R*IR3`
+/// with 2 forward FFTs and 2 inverse FFTs per partition instead of 4 forward + 4 inverse.
+struct Matrix4Partition {
+    index: usize,
+    filled: usize,
+    input_l: Vec<Vec<Complex32>>,
+    input_r: Vec<Vec<Complex32>>,
+    work_l: Vec<Complex32>,
+    work_r: Vec<Complex32>,
+    scratch: Vec<Complex32>,
+    pending_l: Vec<f32>,
+    pending_r: Vec<f32>,
+    overlap_l: Vec<f32>,
+    overlap_r: Vec<f32>,
+}
+
+impl Matrix4Partition {
+    fn new(p: &Partition) -> Self {
+        let zeros = vec![Complex32::default(); p.size];
+        let scratch_len = p.forward.get_inplace_scratch_len().max(p.inverse.get_inplace_scratch_len());
+        Self {
+            index: 0,
+            filled: 0,
+            input_l: vec![zeros.clone(); p.kernels.len()],
+            input_r: vec![zeros.clone(); p.kernels.len()],
+            work_l: zeros.clone(),
+            work_r: zeros,
+            scratch: vec![Complex32::default(); scratch_len],
+            pending_l: vec![0.; p.size],
+            pending_r: vec![0.; p.size],
+            overlap_l: vec![0.; p.size],
+            overlap_r: vec![0.; p.size],
+        }
+    }
+
+    fn add(
+        &mut self,
+        p0: &Partition,
+        p1: &Partition,
+        p2: &Partition,
+        p3: &Partition,
+        src_l: &[f32],
+        src_r: &[f32],
+        dst_l: &mut [f32],
+        dst_r: &mut [f32],
+    ) {
+        let mut offset = 0;
+        while offset < src_l.len() {
+            let count = (p0.size - self.filled).min(src_l.len() - offset);
+            let slot_l = &mut self.input_l[self.index];
+            let slot_r = &mut self.input_r[self.index];
+            for index in 0..count {
+                let pos = self.filled + index;
+                dst_l[offset + index] += self.pending_l[pos];
+                dst_r[offset + index] += self.pending_r[pos];
+                let sl = src_l[offset + index];
+                let sr = src_r[offset + index];
+                if pos & 1 == 0 {
+                    slot_l[pos >> 1].re = sl;
+                    slot_r[pos >> 1].re = sr;
+                } else {
+                    slot_l[pos >> 1].im = sl;
+                    slot_r[pos >> 1].im = sr;
+                }
+            }
+            offset += count;
+            self.filled += count;
+            if self.filled == p0.size {
+                self.finish_partition(p0, p1, p2, p3);
+            }
+        }
+    }
+
+    fn finish_partition(&mut self, p0: &Partition, p1: &Partition, p2: &Partition, p3: &Partition) {
+        self.filled = 0;
+        let half = p0.size / 2;
+        let newest_l = &mut self.input_l[self.index];
+        newest_l[half..].fill(Complex32::default());
+        rfft_forward(newest_l, &*p0.forward, &p0.twiddles, &mut self.scratch);
+
+        let newest_r = &mut self.input_r[self.index];
+        newest_r[half..].fill(Complex32::default());
+        rfft_forward(newest_r, &*p0.forward, &p0.twiddles, &mut self.scratch);
+
+        self.work_l.fill(Complex32::default());
+        self.work_r.fill(Complex32::default());
+        let mut slot = self.index;
+        for k in 0..p0.kernels.len() {
+            let in_l = &self.input_l[slot];
+            let in_r = &self.input_r[slot];
+            let k0 = &p0.kernels[k];
+            let k1 = &p1.kernels[k];
+            let k2 = &p2.kernels[k];
+            let k3 = &p3.kernels[k];
+            self.work_l[0].re += in_l[0].re * k0[0].re + in_r[0].re * k2[0].re;
+            self.work_l[0].im += in_l[0].im * k0[0].im + in_r[0].im * k2[0].im;
+            self.work_r[0].re += in_l[0].re * k1[0].re + in_r[0].re * k3[0].re;
+            self.work_r[0].im += in_l[0].im * k1[0].im + in_r[0].im * k3[0].im;
+            complex_mac_slice(&mut self.work_l[1..], &in_l[1..], &k0[1..]);
+            complex_mac_slice(&mut self.work_l[1..], &in_r[1..], &k2[1..]);
+            complex_mac_slice(&mut self.work_r[1..], &in_l[1..], &k1[1..]);
+            complex_mac_slice(&mut self.work_r[1..], &in_r[1..], &k3[1..]);
+            slot = slot.checked_sub(1).unwrap_or(self.input_l.len() - 1);
+        }
+        rfft_inverse(&mut self.work_l, &*p0.inverse, &p0.twiddles, &mut self.scratch);
+        rfft_inverse(&mut self.work_r, &*p0.inverse, &p0.twiddles, &mut self.scratch);
+        for i in 0..half {
+            let zl0 = self.work_l[i];
+            let zl1 = self.work_l[half + i];
+            self.pending_l[2 * i] = zl0.re + self.overlap_l[2 * i];
+            self.pending_l[2 * i + 1] = zl0.im + self.overlap_l[2 * i + 1];
+            self.overlap_l[2 * i] = zl1.re;
+            self.overlap_l[2 * i + 1] = zl1.im;
+
+            let zr0 = self.work_r[i];
+            let zr1 = self.work_r[half + i];
+            self.pending_r[2 * i] = zr0.re + self.overlap_r[2 * i];
+            self.pending_r[2 * i + 1] = zr0.im + self.overlap_r[2 * i + 1];
+            self.overlap_r[2 * i] = zr1.re;
+            self.overlap_r[2 * i + 1] = zr1.im;
+        }
+        self.index = (self.index + 1) % self.input_l.len();
+    }
+}
+
+struct Matrix4State {
+    kernels: [Arc<Kernel>; 4],
+    prev_l: Block,
+    prev_r: Block,
+    partitions: Vec<Matrix4Partition>,
+}
+
+impl Matrix4State {
+    fn new(kernels: [Arc<Kernel>; 4]) -> Self {
+        let partitions = kernels[0].partitions.iter().map(Matrix4Partition::new).collect();
+        Self { kernels, prev_l: [0.; QUANTUM], prev_r: [0.; QUANTUM], partitions }
+    }
+
+    fn render(&mut self, left: &[f32], right: &[f32], l: &mut [f32], r: &mut [f32]) {
+        let mut sl = [0.; QUANTUM * 2];
+        sl[..QUANTUM].copy_from_slice(&self.prev_l);
+        sl[QUANTUM..QUANTUM + left.len()].copy_from_slice(left);
+        self.prev_l.copy_from_slice(&sl[left.len()..left.len() + QUANTUM]);
+
+        let mut sr = [0.; QUANTUM * 2];
+        sr[..QUANTUM].copy_from_slice(&self.prev_r);
+        sr[QUANTUM..QUANTUM + right.len()].copy_from_slice(right);
+        self.prev_r.copy_from_slice(&sr[right.len()..right.len() + QUANTUM]);
+
+        fir_head_add(&self.kernels[0].head, &sl, l);
+        fir_head_add(&self.kernels[1].head, &sl, r);
+        fir_head_add(&self.kernels[2].head, &sr, l);
+        fir_head_add(&self.kernels[3].head, &sr, r);
+
+        for (idx, state) in self.partitions.iter_mut().enumerate() {
+            state.add(
+                &self.kernels[0].partitions[idx],
+                &self.kernels[1].partitions[idx],
+                &self.kernels[2].partitions[idx],
+                &self.kernels[3].partitions[idx],
+                left,
+                right,
+                l,
+                r,
+            );
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let kernel_bytes: usize = self
+            .kernels
+            .iter()
+            .map(|k| {
+                k.head.capacity() * size_of::<(usize, f32)>()
+                    + k.partitions
+                        .iter()
+                        .flat_map(|p| &p.kernels)
+                        .map(|v| v.capacity() * size_of::<Complex32>())
+                        .sum::<usize>()
+            })
+            .sum();
+        let state_bytes: usize = self
+            .partitions
+            .iter()
+            .map(|s| {
+                (s.work_l.capacity()
+                    + s.work_r.capacity()
+                    + s.scratch.capacity()
+                    + s.input_l.iter().map(Vec::capacity).sum::<usize>()
+                    + s.input_r.iter().map(Vec::capacity).sum::<usize>())
+                    * size_of::<Complex32>()
+                    + (s.pending_l.capacity()
+                        + s.pending_r.capacity()
+                        + s.overlap_l.capacity()
+                        + s.overlap_r.capacity())
+                        * size_of::<f32>()
+            })
+            .sum();
+        kernel_bytes + state_bytes
+    }
+}
+
 pub struct Convolver {
     paths: Vec<Path>,
+    matrix4: Option<Box<Matrix4State>>,
     impulse_channels: usize,
     impulse_length: usize,
     stereo_tail: usize,
@@ -293,12 +569,24 @@ impl Convolver {
         let mut planner = FftPlanner::new();
         let mut kernels: Vec<_> =
             impulse.iter().map(|ch| Arc::new(Kernel::new(ch, scale as f32, &mut planner))).collect();
+        if channels == 4 {
+            let [k0, k1, k2, k3]: [Arc<Kernel>; 4] = kernels.try_into().ok()?;
+            return Some(Self {
+                paths: Vec::new(),
+                matrix4: Some(Box::new(Matrix4State::new([k0, k1, k2, k3]))),
+                impulse_channels: channels,
+                impulse_length: length,
+                stereo_tail: 0,
+                mono_tail: 0,
+            });
+        }
         if channels == 1 {
             kernels.push(kernels[0].clone());
             kernels.push(kernels[0].clone());
         }
         Some(Self {
             paths: kernels.into_iter().map(Path::new).collect(),
+            matrix4: None,
             impulse_channels: channels,
             impulse_length: length,
             stereo_tail: 0,
@@ -379,13 +667,11 @@ impl Convolver {
         }
 
         let right = right.unwrap_or(left);
-        self.paths[0].add(left, l);
-        if self.impulse_channels == 4 {
-            // Lout = L*IR0 + R*IR2. Rout = L*IR1 + R*IR3.
-            self.paths[1].add(left, r);
-            self.paths[2].add(right, l);
-            self.paths[3].add(right, r);
+        if let Some(m4) = &mut self.matrix4 {
+            // Lout = L*IR0 + R*IR2. Rout = L*IR1 + R*IR3 (shared input/output FFTs).
+            m4.render(left, right, l, r);
         } else {
+            self.paths[0].add(left, l);
             self.paths[1].add(right, r);
         }
     }
@@ -394,6 +680,9 @@ impl Convolver {
 impl Convolver {
     /// Bytes in the long-lived DSP arrays (excluding shared FFT plans).
     pub fn heap_bytes(&self) -> usize {
+        if let Some(m4) = &self.matrix4 {
+            return m4.heap_bytes();
+        }
         use std::mem::size_of;
         let kernel_bytes: usize = self.paths[..self.impulse_channels]
             .iter()

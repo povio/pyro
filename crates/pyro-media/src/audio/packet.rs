@@ -207,7 +207,7 @@ impl PacketDecoder {
                 }
                 let mut out = Channels::default();
                 out.push_interleaved(pcm, *channels);
-                Decoded { sample_rate: 48_000, channels: out.0 }
+                Decoded { sample_rate: 48_000, channels: out.planes }
             }
         };
         if std::mem::take(&mut self.first_mp3) {

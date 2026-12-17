@@ -197,6 +197,7 @@ impl WebmParser {
     pub fn append(&mut self, data: &[u8]) -> Result<Vec<Event>> {
         self.input.extend_from_slice(data);
         let mut events = Vec::new();
+        let mut pending_samples: Vec<Sample> = Vec::new();
         loop {
             if self.state == State::Cluster {
                 if let Some(end) = self.cluster_end {
@@ -267,6 +268,9 @@ impl WebmParser {
                     self.parse_info(&body)?;
                 }
                 (State::Segment, ID_TRACKS) => {
+                    if !pending_samples.is_empty() {
+                        events.push(Event::Samples(std::mem::take(&mut pending_samples)));
+                    }
                     let tracks = self.parse_tracks(&body)?;
                     if tracks.is_empty() {
                         return Err(Error::Unsupported);
@@ -279,15 +283,11 @@ impl WebmParser {
                 }
                 (State::Cluster, ID_SIMPLE_BLOCK) => {
                     let samples = self.parse_block(body, true, None)?;
-                    if !samples.is_empty() {
-                        events.push(Event::Samples(samples));
-                    }
+                    pending_samples.extend(samples);
                 }
                 (State::Cluster, ID_BLOCK_GROUP) => {
                     let samples = self.parse_block_group(body)?;
-                    if !samples.is_empty() {
-                        events.push(Event::Samples(samples));
-                    }
+                    pending_samples.extend(samples);
                 }
                 (State::Cluster, _) => {
                     // Other Cluster children (Position, PrevSize, SilentTracks, etc.).
@@ -295,6 +295,9 @@ impl WebmParser {
                 (State::Top, _) => return Err(Error::Invalid),
                 (State::Segment, _) => {}
             }
+        }
+        if !pending_samples.is_empty() {
+            events.push(Event::Samples(pending_samples));
         }
         Ok(events)
     }

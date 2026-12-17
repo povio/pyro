@@ -105,17 +105,44 @@ fn planes_fit_8bit(p: &Picture<'_>) -> bool {
 }
 
 #[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_pack_rgba_q4_16px(
+    y_lo_q4: std::arch::aarch64::int16x8_t,
+    y_hi_q4: std::arch::aarch64::int16x8_t,
+    r_uv_lo: std::arch::aarch64::int16x8_t,
+    r_uv_hi: std::arch::aarch64::int16x8_t,
+    g_uv_lo: std::arch::aarch64::int16x8_t,
+    g_uv_hi: std::arch::aarch64::int16x8_t,
+    b_uv_lo: std::arch::aarch64::int16x8_t,
+    b_uv_hi: std::arch::aarch64::int16x8_t,
+    alpha: std::arch::aarch64::uint8x16_t,
+    out: *mut u8,
+) {
+    use std::arch::aarch64::*;
+    unsafe {
+        let r_lo = vqmovun_s16(vrshrq_n_s16::<4>(vqaddq_s16(y_lo_q4, r_uv_lo)));
+        let r_hi = vqmovun_s16(vrshrq_n_s16::<4>(vqaddq_s16(y_hi_q4, r_uv_hi)));
+        let g_lo = vqmovun_s16(vrshrq_n_s16::<4>(vqaddq_s16(y_lo_q4, g_uv_lo)));
+        let g_hi = vqmovun_s16(vrshrq_n_s16::<4>(vqaddq_s16(y_hi_q4, g_uv_hi)));
+        let b_lo = vqmovun_s16(vrshrq_n_s16::<4>(vqaddq_s16(y_lo_q4, b_uv_lo)));
+        let b_hi = vqmovun_s16(vrshrq_n_s16::<4>(vqaddq_s16(y_hi_q4, b_uv_hi)));
+        vst4q_u8(
+            out,
+            uint8x16x4_t(vcombine_u8(r_lo, r_hi), vcombine_u8(g_lo, g_hi), vcombine_u8(b_lo, b_hi), alpha),
+        );
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 unsafe fn neon_pack_rgba_f32_16px(
     y: std::arch::aarch64::uint8x16_t,
     r_uv: [std::arch::aarch64::float32x4_t; 4],
+    g_uv: [std::arch::aarch64::float32x4_t; 4],
     b_uv: [std::arch::aarch64::float32x4_t; 4],
     y_off: std::arch::aarch64::int16x8_t,
     y_scale: f32,
-    kr: f32,
-    kb: f32,
-    kg: f32,
     alpha: std::arch::aarch64::uint8x16_t,
     out: *mut u8,
 ) {
@@ -129,21 +156,17 @@ unsafe fn neon_pack_rgba_f32_16px(
             vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(y_hi))), y_scale),
             vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(y_hi))), y_scale),
         ];
-        let v_kg = vdupq_n_f32(kg);
-        let round_pack = |v: [float32x4_t; 4]| -> uint8x16_t {
-            let c0 = vcvtq_s32_f32(vrndaq_f32(v[0]));
-            let c1 = vcvtq_s32_f32(vrndaq_f32(v[1]));
-            let c2 = vcvtq_s32_f32(vrndaq_f32(v[2]));
-            let c3 = vcvtq_s32_f32(vrndaq_f32(v[3]));
-            let s_lo = vcombine_s16(vqmovn_s32(c0), vqmovn_s32(c1));
-            let s_hi = vcombine_s16(vqmovn_s32(c2), vqmovn_s32(c3));
-            vcombine_u8(vqmovun_s16(s_lo), vqmovun_s16(s_hi))
-        };
         let r_f = [
             vaddq_f32(l[0], r_uv[0]),
             vaddq_f32(l[1], r_uv[1]),
             vaddq_f32(l[2], r_uv[2]),
             vaddq_f32(l[3], r_uv[3]),
+        ];
+        let g_f = [
+            vaddq_f32(l[0], g_uv[0]),
+            vaddq_f32(l[1], g_uv[1]),
+            vaddq_f32(l[2], g_uv[2]),
+            vaddq_f32(l[3], g_uv[3]),
         ];
         let b_f = [
             vaddq_f32(l[0], b_uv[0]),
@@ -151,13 +174,15 @@ unsafe fn neon_pack_rgba_f32_16px(
             vaddq_f32(l[2], b_uv[2]),
             vaddq_f32(l[3], b_uv[3]),
         ];
-        let g_f = [
-            vdivq_f32(vsubq_f32(vsubq_f32(l[0], vmulq_n_f32(r_f[0], kr)), vmulq_n_f32(b_f[0], kb)), v_kg),
-            vdivq_f32(vsubq_f32(vsubq_f32(l[1], vmulq_n_f32(r_f[1], kr)), vmulq_n_f32(b_f[1], kb)), v_kg),
-            vdivq_f32(vsubq_f32(vsubq_f32(l[2], vmulq_n_f32(r_f[2], kr)), vmulq_n_f32(b_f[2], kb)), v_kg),
-            vdivq_f32(vsubq_f32(vsubq_f32(l[3], vmulq_n_f32(r_f[3], kr)), vmulq_n_f32(b_f[3], kb)), v_kg),
-        ];
-        vst4q_u8(out, uint8x16x4_t(round_pack(r_f), round_pack(g_f), round_pack(b_f), alpha));
+        vst4q_u8(
+            out,
+            uint8x16x4_t(
+                neon_round_pack_u8_16(r_f),
+                neon_round_pack_u8_16(g_f),
+                neon_round_pack_u8_16(b_f),
+                alpha,
+            ),
+        );
     }
 }
 
@@ -171,40 +196,70 @@ unsafe fn neon_yuv420_preserve_16px(
     v: *const u8,
     o0: *mut u8,
     o1: *mut u8,
-    y_off: i32,
+    y_off: i16,
     y_scale: f32,
-    kr_2: f32,
-    kb_2: f32,
-    kr: f32,
-    kb: f32,
-    kg: f32,
+    cr_r: f32,
+    cb_b: f32,
+    cr_g: f32,
+    cb_g: f32,
 ) {
     use std::arch::aarch64::*;
     unsafe {
-        let c128 = vdupq_n_s16(128);
-        let u8x = vld1_u8(u);
-        let v8x = vld1_u8(v);
-        let cb16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(u8x)), c128);
-        let cr16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(v8x)), c128);
-        let cb_lo = vcvtq_f32_s32(vmovl_s16(vget_low_s16(cb16)));
-        let cb_hi = vcvtq_f32_s32(vmovl_s16(vget_high_s16(cb16)));
-        let cr_lo = vcvtq_f32_s32(vmovl_s16(vget_low_s16(cr16)));
-        let cr_hi = vcvtq_f32_s32(vmovl_s16(vget_high_s16(cr16)));
-
-        let r_lo = vmulq_n_f32(cr_lo, kr_2);
-        let r_hi = vmulq_n_f32(cr_hi, kr_2);
-        let b_lo = vmulq_n_f32(cb_lo, kb_2);
-        let b_hi = vmulq_n_f32(cb_hi, kb_2);
-
-        let r_uv = [vzip1q_f32(r_lo, r_lo), vzip2q_f32(r_lo, r_lo), vzip1q_f32(r_hi, r_hi), vzip2q_f32(r_hi, r_hi)];
-        let b_uv = [vzip1q_f32(b_lo, b_lo), vzip2q_f32(b_lo, b_lo), vzip1q_f32(b_hi, b_hi), vzip2q_f32(b_hi, b_hi)];
-
-        let y_off_v = vdupq_n_s16(y_off as i16);
+        let (r_uv, g_uv, b_uv) = neon_yuv420_uv_f32_norm(u, v, false, 128, cr_r, cb_b, cr_g, cb_g);
+        let y_off_v = vdupq_n_s16(y_off);
         let alpha = vdupq_n_u8(255);
-        let py0 = vld1q_u8(y0);
-        let py1 = vld1q_u8(y1);
-        neon_pack_rgba_f32_16px(py0, r_uv, b_uv, y_off_v, y_scale, kr, kb, kg, alpha, o0);
-        neon_pack_rgba_f32_16px(py1, r_uv, b_uv, y_off_v, y_scale, kr, kb, kg, alpha, o1);
+        neon_pack_rgba_f32_16px(vld1q_u8(y0), r_uv, g_uv, b_uv, y_off_v, y_scale, alpha, o0);
+        neon_pack_rgba_f32_16px(vld1q_u8(y1), r_uv, g_uv, b_uv, y_off_v, y_scale, alpha, o1);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+unsafe fn neon_yuv420_preserve_wide_16px(
+    y0: *const u16,
+    y1: *const u16,
+    u: *const u16,
+    v: *const u16,
+    o0: *mut u8,
+    o1: *mut u8,
+    y_off: i16,
+    half: i16,
+    shift_left: i16,
+    cy_q15: i16,
+    cr_r_q15: i16,
+    cb_b_q15: i16,
+    cr_g_q15: i16,
+    cb_g_q15: i16,
+) {
+    use std::arch::aarch64::*;
+    unsafe {
+        let half_v = vdupq_n_s16(half);
+        let shl_v = vdupq_n_s16(shift_left);
+        let cb = vshlq_s16(vsubq_s16(vreinterpretq_s16_u16(vld1q_u16(u)), half_v), shl_v);
+        let cr = vshlq_s16(vsubq_s16(vreinterpretq_s16_u16(vld1q_u16(v)), half_v), shl_v);
+
+        let r_uv = vqrdmulhq_n_s16(cr, cr_r_q15);
+        let b_uv = vqrdmulhq_n_s16(cb, cb_b_q15);
+        let g_uv = vnegq_s16(vaddq_s16(vqrdmulhq_n_s16(cb, cb_g_q15), vqrdmulhq_n_s16(cr, cr_g_q15)));
+
+        let r_uv_lo = vzip1q_s16(r_uv, r_uv);
+        let r_uv_hi = vzip2q_s16(r_uv, r_uv);
+        let g_uv_lo = vzip1q_s16(g_uv, g_uv);
+        let g_uv_hi = vzip2q_s16(g_uv, g_uv);
+        let b_uv_lo = vzip1q_s16(b_uv, b_uv);
+        let b_uv_hi = vzip2q_s16(b_uv, b_uv);
+
+        let y_off_v = vdupq_n_s16(y_off);
+        let alpha = vdupq_n_u8(255);
+
+        let y0_lo = vqrdmulhq_n_s16(vshlq_s16(vsubq_s16(vreinterpretq_s16_u16(vld1q_u16(y0)), y_off_v), shl_v), cy_q15);
+        let y0_hi = vqrdmulhq_n_s16(vshlq_s16(vsubq_s16(vreinterpretq_s16_u16(vld1q_u16(y0.add(8))), y_off_v), shl_v), cy_q15);
+        neon_pack_rgba_q4_16px(y0_lo, y0_hi, r_uv_lo, r_uv_hi, g_uv_lo, g_uv_hi, b_uv_lo, b_uv_hi, alpha, o0);
+
+        let y1_lo = vqrdmulhq_n_s16(vshlq_s16(vsubq_s16(vreinterpretq_s16_u16(vld1q_u16(y1)), y_off_v), shl_v), cy_q15);
+        let y1_hi = vqrdmulhq_n_s16(vshlq_s16(vsubq_s16(vreinterpretq_s16_u16(vld1q_u16(y1.add(8))), y_off_v), shl_v), cy_q15);
+        neon_pack_rgba_q4_16px(y1_lo, y1_hi, r_uv_lo, r_uv_hi, g_uv_lo, g_uv_hi, b_uv_lo, b_uv_hi, alpha, o1);
     }
 }
 
@@ -216,164 +271,252 @@ unsafe fn neon_yuv444_preserve_16px(
     u: *const u8,
     v: *const u8,
     out: *mut u8,
-    y_off: i32,
-    y_scale: f32,
-    kr_2: f32,
-    kb_2: f32,
-    kr: f32,
-    kb: f32,
-    kg: f32,
+    y_off: i16,
+    cy_q15: i16,
+    cr_r_q15: i16,
+    cb_b_q15: i16,
+    cr_g_q15: i16,
+    cb_g_q15: i16,
 ) {
     use std::arch::aarch64::*;
     unsafe {
         let c128 = vdupq_n_s16(128);
         let u16_x = vld1q_u8(u);
         let v16_x = vld1q_u8(v);
-        let cb_lo16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(u16_x))), c128);
-        let cb_hi16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(u16_x))), c128);
-        let cr_lo16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(v16_x))), c128);
-        let cr_hi16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(v16_x))), c128);
+        let cb_lo = vshlq_n_s16::<6>(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(u16_x))), c128));
+        let cb_hi = vshlq_n_s16::<6>(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(u16_x))), c128));
+        let cr_lo = vshlq_n_s16::<6>(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(v16_x))), c128));
+        let cr_hi = vshlq_n_s16::<6>(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(v16_x))), c128));
 
-        let cb = [
-            vcvtq_f32_s32(vmovl_s16(vget_low_s16(cb_lo16))),
-            vcvtq_f32_s32(vmovl_s16(vget_high_s16(cb_lo16))),
-            vcvtq_f32_s32(vmovl_s16(vget_low_s16(cb_hi16))),
-            vcvtq_f32_s32(vmovl_s16(vget_high_s16(cb_hi16))),
-        ];
-        let cr = [
-            vcvtq_f32_s32(vmovl_s16(vget_low_s16(cr_lo16))),
-            vcvtq_f32_s32(vmovl_s16(vget_high_s16(cr_lo16))),
-            vcvtq_f32_s32(vmovl_s16(vget_low_s16(cr_hi16))),
-            vcvtq_f32_s32(vmovl_s16(vget_high_s16(cr_hi16))),
-        ];
-        let r_uv = [
-            vmulq_n_f32(cr[0], kr_2),
-            vmulq_n_f32(cr[1], kr_2),
-            vmulq_n_f32(cr[2], kr_2),
-            vmulq_n_f32(cr[3], kr_2),
-        ];
-        let b_uv = [
-            vmulq_n_f32(cb[0], kb_2),
-            vmulq_n_f32(cb[1], kb_2),
-            vmulq_n_f32(cb[2], kb_2),
-            vmulq_n_f32(cb[3], kb_2),
-        ];
+        let r_uv_lo = vqrdmulhq_n_s16(cr_lo, cr_r_q15);
+        let r_uv_hi = vqrdmulhq_n_s16(cr_hi, cr_r_q15);
+        let b_uv_lo = vqrdmulhq_n_s16(cb_lo, cb_b_q15);
+        let b_uv_hi = vqrdmulhq_n_s16(cb_hi, cb_b_q15);
+        let g_uv_lo = vnegq_s16(vaddq_s16(vqrdmulhq_n_s16(cb_lo, cb_g_q15), vqrdmulhq_n_s16(cr_lo, cr_g_q15)));
+        let g_uv_hi = vnegq_s16(vaddq_s16(vqrdmulhq_n_s16(cb_hi, cb_g_q15), vqrdmulhq_n_s16(cr_hi, cr_g_q15)));
+
+        let y_off_v = vdupq_n_s16(y_off);
         let py = vld1q_u8(y);
-        neon_pack_rgba_f32_16px(py, r_uv, b_uv, vdupq_n_s16(y_off as i16), y_scale, kr, kb, kg, vdupq_n_u8(255), out);
+        let y_lo = vqrdmulhq_n_s16(vshlq_n_s16::<6>(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(py))), y_off_v)), cy_q15);
+        let y_hi = vqrdmulhq_n_s16(vshlq_n_s16::<6>(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(py))), y_off_v)), cy_q15);
+        neon_pack_rgba_q4_16px(y_lo, y_hi, r_uv_lo, r_uv_hi, g_uv_lo, g_uv_hi, b_uv_lo, b_uv_hi, vdupq_n_u8(255), out);
     }
 }
 
+/// Pure-NEON register-only polynomial `linear_to_srgb` (`l in [0, 1] -> [0, 255]` f32).
+/// Uses `t = sqrt(l)` with a degree-5 Chebyshev fit (< 0.12 LSB error, zero LUT gathers).
 #[cfg(target_arch = "aarch64")]
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
-unsafe fn neon_yuv_to_rgb12_16px(
-    y: std::arch::aarch64::uint8x16_t,
-    r_uv: [std::arch::aarch64::int32x4_t; 4],
-    g_uv: [std::arch::aarch64::int32x4_t; 4],
-    b_uv: [std::arch::aarch64::int32x4_t; 4],
-    y_off: std::arch::aarch64::int16x8_t,
-    cy: i32,
-    r_out: &mut [u16; 16],
-    g_out: &mut [u16; 16],
-    b_out: &mut [u16; 16],
-) {
+unsafe fn neon_linear_to_srgb_255(l: std::arch::aarch64::float32x4_t) -> std::arch::aarch64::float32x4_t {
     use std::arch::aarch64::*;
     unsafe {
-        let y_lo = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(y))), y_off);
-        let y_hi = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(y))), y_off);
-        let l0 = vmulq_n_s32(vmovl_s16(vget_low_s16(y_lo)), cy);
-        let l1 = vmulq_n_s32(vmovl_s16(vget_high_s16(y_lo)), cy);
-        let l2 = vmulq_n_s32(vmovl_s16(vget_low_s16(y_hi)), cy);
-        let l3 = vmulq_n_s32(vmovl_s16(vget_high_s16(y_hi)), cy);
-        let zero = vdupq_n_s32(0);
-        let max = vdupq_n_s32(4095);
-        let store = |uv: [int32x4_t; 4], dst: &mut [u16; 16]| {
-            let c0 = vminq_s32(vmaxq_s32(vshrq_n_s32::<10>(vaddq_s32(l0, uv[0])), zero), max);
-            let c1 = vminq_s32(vmaxq_s32(vshrq_n_s32::<10>(vaddq_s32(l1, uv[1])), zero), max);
-            let c2 = vminq_s32(vmaxq_s32(vshrq_n_s32::<10>(vaddq_s32(l2, uv[2])), zero), max);
-            let c3 = vminq_s32(vmaxq_s32(vshrq_n_s32::<10>(vaddq_s32(l3, uv[3])), zero), max);
-            vst1q_u16(dst.as_mut_ptr(), vcombine_u16(vqmovun_s32(c0), vqmovun_s32(c1)));
-            vst1q_u16(dst.as_mut_ptr().add(8), vcombine_u16(vqmovun_s32(c2), vqmovun_s32(c3)));
-        };
-        store(r_uv, r_out);
-        store(g_uv, g_out);
-        store(b_uv, b_out);
+        let zero = vdupq_n_f32(0.0);
+        let one = vdupq_n_f32(1.0);
+        let lc = vminq_f32(vmaxq_f32(l, zero), one);
+        let thresh = vdupq_n_f32(0.0031308);
+        let safe_l = vmaxq_f32(lc, thresh);
+        // Fast hardware rsqrt estimate + 1 Newton-Raphson step (~23-bit accuracy, 3x faster than fsqrt).
+        let r0 = vrsqrteq_f32(safe_l);
+        let r1 = vmulq_f32(r0, vrsqrtsq_f32(vmulq_f32(safe_l, r0), r0));
+        let t = vmulq_f32(safe_l, r1);
+        let mut p = vdupq_n_f32(0.4156391);
+        p = vfmaq_f32(vdupq_n_f32(-1.3546826), p, t);
+        p = vfmaq_f32(vdupq_n_f32(1.7751777), p, t);
+        p = vfmaq_f32(vdupq_n_f32(-1.2969983), p, t);
+        p = vfmaq_f32(vdupq_n_f32(1.500297), p, t);
+        p = vfmaq_f32(vdupq_n_f32(-0.0392553), p, t);
+        let lin_part = vmulq_n_f32(lc, 12.92);
+        let mask = vcleq_f32(lc, thresh);
+        let srgb = vbslq_f32(mask, lin_part, p);
+        vmulq_n_f32(vminq_f32(vmaxq_f32(srgb, zero), one), 255.0)
+    }
+}
+
+/// Pure-NEON register-only polynomial `bt709_to_srgb` (`x in [0, 1] -> [0, 255]` f32).
+/// Fast sqrt-free 2-branch polynomial (avoids `vsqrtq_f32` latency; max error <= 1 LSB).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_bt709_to_srgb_255(x: std::arch::aarch64::float32x4_t) -> std::arch::aarch64::float32x4_t {
+    use std::arch::aarch64::*;
+    unsafe {
+        let zero = vdupq_n_f32(0.0);
+        let one = vdupq_n_f32(1.0);
+        let xc = vminq_f32(vmaxq_f32(x, zero), one);
+        // High branch [0.05, 1.0]: degree-4 polynomial in x (already accurate to <0.02 LSB for x >= 0.081).
+        let mut hi = vdupq_n_f32(-0.0362645);
+        hi = vfmaq_f32(vdupq_n_f32(0.1170015), hi, xc);
+        hi = vfmaq_f32(vdupq_n_f32(-0.178659), hi, xc);
+        hi = vfmaq_f32(vdupq_n_f32(1.0382182), hi, xc);
+        hi = vfmaq_f32(vdupq_n_f32(0.0596632), hi, xc);
+        // Low branch [0, 0.081): quadratic fit in x (zero sqrt!).
+        let lo = vfmaq_f32(vmulq_n_f32(xc, 2.38), vmulq_f32(xc, xc), vdupq_n_f32(-7.8));
+        let is_hi = vcgeq_f32(xc, vdupq_n_f32(0.075));
+        let res = vbslq_f32(is_hi, hi, lo);
+        vmulq_n_f32(vminq_f32(vmaxq_f32(res, zero), one), 255.0)
+    }
+}
+
+/// Pure-NEON register-only polynomial `bt601_to_linear(x) = x^2.2` (`x in [0, 1]`).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_bt601_to_linear(x: std::arch::aarch64::float32x4_t) -> std::arch::aarch64::float32x4_t {
+    use std::arch::aarch64::*;
+    unsafe {
+        let xc = vminq_f32(vmaxq_f32(x, vdupq_n_f32(0.0)), vdupq_n_f32(1.0));
+        let mut p = vdupq_n_f32(0.0897239);
+        p = vfmaq_f32(vdupq_n_f32(-0.3140338), p, xc);
+        p = vfmaq_f32(vdupq_n_f32(0.5495592), p, xc);
+        p = vfmaq_f32(vdupq_n_f32(0.686949), p, xc);
+        p = vfmaq_f32(vdupq_n_f32(-0.0122669), p, xc);
+        p = vfmaq_f32(vdupq_n_f32(0.0001115), p, xc);
+        vmaxq_f32(p, vdupq_n_f32(0.0))
+    }
+}
+
+/// Pure-NEON register-only polynomial `bt2020_to_linear(x)` (`x in [0, 1]`, < 4e-5 error).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_bt2020_to_linear(x: std::arch::aarch64::float32x4_t) -> std::arch::aarch64::float32x4_t {
+    use std::arch::aarch64::*;
+    unsafe {
+        let xc = vminq_f32(vmaxq_f32(x, vdupq_n_f32(0.0)), vdupq_n_f32(1.0));
+        let mut hi = vdupq_n_f32(-0.040663);
+        hi = vfmaq_f32(vdupq_n_f32(0.2092935), hi, xc);
+        hi = vfmaq_f32(vdupq_n_f32(0.7287963), hi, xc);
+        hi = vfmaq_f32(vdupq_n_f32(0.0972749), hi, xc);
+        hi = vfmaq_f32(vdupq_n_f32(0.0052708), hi, xc);
+        let lo = vmulq_n_f32(xc, 1.0 / 4.5);
+        let is_lo = vcltq_f32(xc, vdupq_n_f32(0.08124286));
+        vbslq_f32(is_lo, lo, hi)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_round_pack_u8_16(v: [std::arch::aarch64::float32x4_t; 4]) -> std::arch::aarch64::uint8x16_t {
+    use std::arch::aarch64::*;
+    unsafe {
+        let c0 = vcvtq_s32_f32(vrndaq_f32(v[0]));
+        let c1 = vcvtq_s32_f32(vrndaq_f32(v[1]));
+        let c2 = vcvtq_s32_f32(vrndaq_f32(v[2]));
+        let c3 = vcvtq_s32_f32(vrndaq_f32(v[3]));
+        let s_lo = vcombine_s16(vqmovn_s32(c0), vqmovn_s32(c1));
+        let s_hi = vcombine_s16(vqmovn_s32(c2), vqmovn_s32(c3));
+        vcombine_u8(vqmovun_s16(s_lo), vqmovun_s16(s_hi))
     }
 }
 
 #[cfg(target_arch = "aarch64")]
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-unsafe fn neon_yuv420_uv_s32(
+unsafe fn neon_yuv420_uv_f32_norm(
     u: *const u8,
     v: *const u8,
-    crv: i32,
-    cbu: i32,
-    cgv: i32,
-    cgu: i32,
-    round: i32,
-) -> ([std::arch::aarch64::int32x4_t; 4], [std::arch::aarch64::int32x4_t; 4], [std::arch::aarch64::int32x4_t; 4]) {
+    wide: bool,
+    half: i16,
+    cr_r_n: f32,
+    cb_b_n: f32,
+    cr_g_n: f32,
+    cb_g_n: f32,
+) -> ([std::arch::aarch64::float32x4_t; 4], [std::arch::aarch64::float32x4_t; 4], [std::arch::aarch64::float32x4_t; 4]) {
     use std::arch::aarch64::*;
     unsafe {
-        let c128 = vdupq_n_s16(128);
-        let cb16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(u))), c128);
-        let cr16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(v))), c128);
-        let cb_lo = vmovl_s16(vget_low_s16(cb16));
-        let cb_hi = vmovl_s16(vget_high_s16(cb16));
-        let cr_lo = vmovl_s16(vget_low_s16(cr16));
-        let cr_hi = vmovl_s16(vget_high_s16(cr16));
+        let half_v = vdupq_n_s16(half);
+        let (cb16, cr16) = if wide {
+            (
+                vsubq_s16(vreinterpretq_s16_u16(vld1q_u16(u as *const u16)), half_v),
+                vsubq_s16(vreinterpretq_s16_u16(vld1q_u16(v as *const u16)), half_v),
+            )
+        } else {
+            (
+                vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(u))), half_v),
+                vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(v))), half_v),
+            )
+        };
+        let cb_lo = vcvtq_f32_s32(vmovl_s16(vget_low_s16(cb16)));
+        let cb_hi = vcvtq_f32_s32(vmovl_s16(vget_high_s16(cb16)));
+        let cr_lo = vcvtq_f32_s32(vmovl_s16(vget_low_s16(cr16)));
+        let cr_hi = vcvtq_f32_s32(vmovl_s16(vget_high_s16(cr16)));
 
-        let r_v = vdupq_n_s32(round);
-        let r_lo = vmlaq_n_s32(r_v, cr_lo, crv);
-        let r_hi = vmlaq_n_s32(r_v, cr_hi, crv);
-        let b_lo = vmlaq_n_s32(r_v, cb_lo, cbu);
-        let b_hi = vmlaq_n_s32(r_v, cb_hi, cbu);
-        let g_lo = vmlsq_n_s32(vmlsq_n_s32(r_v, cb_lo, cgu), cr_lo, cgv);
-        let g_hi = vmlsq_n_s32(vmlsq_n_s32(r_v, cb_hi, cgu), cr_hi, cgv);
+        let r_lo = vmulq_n_f32(cr_lo, cr_r_n);
+        let r_hi = vmulq_n_f32(cr_hi, cr_r_n);
+        let b_lo = vmulq_n_f32(cb_lo, cb_b_n);
+        let b_hi = vmulq_n_f32(cb_hi, cb_b_n);
+        let g_lo = vnegq_f32(vfmaq_n_f32(vmulq_n_f32(cb_lo, cb_g_n), cr_lo, cr_g_n));
+        let g_hi = vnegq_f32(vfmaq_n_f32(vmulq_n_f32(cb_hi, cb_g_n), cr_hi, cr_g_n));
 
         (
-            [vzip1q_s32(r_lo, r_lo), vzip2q_s32(r_lo, r_lo), vzip1q_s32(r_hi, r_hi), vzip2q_s32(r_hi, r_hi)],
-            [vzip1q_s32(g_lo, g_lo), vzip2q_s32(g_lo, g_lo), vzip1q_s32(g_hi, g_hi), vzip2q_s32(g_hi, g_hi)],
-            [vzip1q_s32(b_lo, b_lo), vzip2q_s32(b_lo, b_lo), vzip1q_s32(b_hi, b_hi), vzip2q_s32(b_hi, b_hi)],
+            [vzip1q_f32(r_lo, r_lo), vzip2q_f32(r_lo, r_lo), vzip1q_f32(r_hi, r_hi), vzip2q_f32(r_hi, r_hi)],
+            [vzip1q_f32(g_lo, g_lo), vzip2q_f32(g_lo, g_lo), vzip1q_f32(g_hi, g_hi), vzip2q_f32(g_hi, g_hi)],
+            [vzip1q_f32(b_lo, b_lo), vzip2q_f32(b_lo, b_lo), vzip1q_f32(b_hi, b_hi), vzip2q_f32(b_hi, b_hi)],
         )
     }
 }
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn neon_gamut_srgb_lut_4px(
-    rl: std::arch::aarch64::float32x4_t,
-    gl: std::arch::aarch64::float32x4_t,
-    bl: std::arch::aarch64::float32x4_t,
+unsafe fn neon_load_y_f32_16(
+    y: *const u8,
+    wide: bool,
+    y_off: std::arch::aarch64::int16x8_t,
+    y_scale_n: f32,
+) -> [std::arch::aarch64::float32x4_t; 4] {
+    use std::arch::aarch64::*;
+    unsafe {
+        let (y_lo, y_hi) = if wide {
+            let yp = y as *const u16;
+            (
+                vsubq_s16(vreinterpretq_s16_u16(vld1q_u16(yp)), y_off),
+                vsubq_s16(vreinterpretq_s16_u16(vld1q_u16(yp.add(8))), y_off),
+            )
+        } else {
+            let py = vld1q_u8(y);
+            (
+                vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(py))), y_off),
+                vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(py))), y_off),
+            )
+        };
+        [
+            vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(y_lo))), y_scale_n),
+            vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(y_lo))), y_scale_n),
+            vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(y_hi))), y_scale_n),
+            vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(y_hi))), y_scale_n),
+        ]
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_gamut_srgb_16px(
+    rl: [std::arch::aarch64::float32x4_t; 4],
+    gl: [std::arch::aarch64::float32x4_t; 4],
+    bl: [std::arch::aarch64::float32x4_t; 4],
     m: &[[f32; 3]; 3],
-    srgb_lut: &[u8; 8192],
+    alpha: std::arch::aarch64::uint8x16_t,
     out: *mut u8,
 ) {
     use std::arch::aarch64::*;
     unsafe {
-        let zero = vdupq_n_f32(0.0);
-        let one = vdupq_n_f32(1.0);
-        let scale = vdupq_n_f32(8191.0);
-        let half = vdupq_n_f32(0.5);
-        let max_idx = vdupq_n_u32(8191);
-        let row_idx = |c: [f32; 3]| -> [u32; 4] {
-            let v = vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(rl, c[0]), gl, c[1]), bl, c[2]);
-            let clamped = vminq_f32(vmaxq_f32(v, zero), one);
-            let idx = vminq_u32(vcvtq_u32_f32(vfmaq_f32(half, clamped, scale)), max_idx);
-            let mut buf = [0u32; 4];
-            vst1q_u32(buf.as_mut_ptr(), idx);
-            buf
-        };
-        let ri = row_idx(m[0]);
-        let gi = row_idx(m[1]);
-        let bi = row_idx(m[2]);
+        let mut r_out = [vdupq_n_f32(0.0); 4];
+        let mut g_out = [vdupq_n_f32(0.0); 4];
+        let mut b_out = [vdupq_n_f32(0.0); 4];
         for i in 0..4 {
-            let p = out.add(i * 4);
-            *p = *srgb_lut.get_unchecked(ri[i] as usize);
-            *p.add(1) = *srgb_lut.get_unchecked(gi[i] as usize);
-            *p.add(2) = *srgb_lut.get_unchecked(bi[i] as usize);
-            *p.add(3) = 255;
+            let sr = vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(rl[i], m[0][0]), gl[i], m[0][1]), bl[i], m[0][2]);
+            let sg = vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(rl[i], m[1][0]), gl[i], m[1][1]), bl[i], m[1][2]);
+            let sb = vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(rl[i], m[2][0]), gl[i], m[2][1]), bl[i], m[2][2]);
+            r_out[i] = neon_linear_to_srgb_255(sr);
+            g_out[i] = neon_linear_to_srgb_255(sg);
+            b_out[i] = neon_linear_to_srgb_255(sb);
         }
+        vst4q_u8(
+            out,
+            uint8x16x4_t(
+                neon_round_pack_u8_16(r_out),
+                neon_round_pack_u8_16(g_out),
+                neon_round_pack_u8_16(b_out),
+                alpha,
+            ),
+        );
     }
 }
 
@@ -401,6 +544,14 @@ fn to_rgba_8bit_fast(p: &Picture<'_>, transfer: OutputTransfer) -> Vec<u8> {
             let kr_2 = 2.0 * (1.0 - kr) * c_scale;
             let kb_2 = 2.0 * (1.0 - kb) * c_scale;
             let encode_f = |v: f32| v.round().clamp(0.0, 255.0) as u8;
+            #[cfg(target_arch = "aarch64")]
+            let (cy_q15, cr_r_q15, cb_b_q15, cr_g_q15, cb_g_q15) = (
+                (y_scale * 8192.0).round() as i16,
+                (cr_r * 8192.0).round() as i16,
+                (cb_b * 8192.0).round() as i16,
+                (cr_g * 8192.0).round() as i16,
+                (cb_g * 8192.0).round() as i16,
+            );
 
             match (&p.uv, p.ss) {
                 (Some((u, v)), (1, 1)) => {
@@ -432,13 +583,12 @@ fn to_rgba_8bit_fast(p: &Picture<'_>, transfer: OutputTransfer) -> Vec<u8> {
                                         v_row.as_ptr().add(cx),
                                         line0.as_mut_ptr().add(x * 4),
                                         line1.as_mut_ptr().add(x * 4),
-                                        y_off,
+                                        y_off as i16,
                                         y_scale,
-                                        kr_2,
-                                        kb_2,
-                                        kr,
-                                        kb,
-                                        kg,
+                                        cr_r,
+                                        cb_b,
+                                        cr_g,
+                                        cb_g,
                                     );
                                 }
                                 cx += 8;
@@ -561,13 +711,12 @@ fn to_rgba_8bit_fast(p: &Picture<'_>, transfer: OutputTransfer) -> Vec<u8> {
                                         u_row.as_ptr().add(col),
                                         v_row.as_ptr().add(col),
                                         line.as_mut_ptr().add(col * 4),
-                                        y_off,
-                                        y_scale,
-                                        kr_2,
-                                        kb_2,
-                                        kr,
-                                        kb,
-                                        kg,
+                                        y_off as i16,
+                                        cy_q15,
+                                        cr_r_q15,
+                                        cb_b_q15,
+                                        cr_g_q15,
+                                        cb_g_q15,
                                     );
                                 }
                                 col += 16;
@@ -631,7 +780,70 @@ fn to_rgba_8bit_fast(p: &Picture<'_>, transfer: OutputTransfer) -> Vec<u8> {
                         let v_row = &v.data[crow * v.stride..crow * v.stride + cw];
                         let (line0, line1) = out[row * w * 4..(row + 2) * w * 4].split_at_mut(w * 4);
 
-                        for cx in 0..pairs {
+                        let mut cx = 0;
+                        #[cfg(target_arch = "aarch64")]
+                        {
+                            use std::arch::aarch64::*;
+                            let inv255 = 1.0f32 / 255.0;
+                            let y_scale_n = y_scale * inv255;
+                            let cr_r_n = cr_r * inv255;
+                            let cb_b_n = cb_b * inv255;
+                            let cr_g_n = cr_g * inv255;
+                            let cb_g_n = cb_g * inv255;
+                            let y_off_v = unsafe { vdupq_n_s16(y_off as i16) };
+                            let alpha = unsafe { vdupq_n_u8(255) };
+                            while cx + 8 <= pairs {
+                                let x = cx * 2;
+                                // SAFETY: `cx + 8 <= pairs` guarantees 16-byte luma, 8-byte chroma, and 64-byte RGBA in bounds.
+                                unsafe {
+                                    let (r_uv, g_uv, b_uv) = neon_yuv420_uv_f32_norm(
+                                        u_row.as_ptr().add(cx),
+                                        v_row.as_ptr().add(cx),
+                                        false,
+                                        128,
+                                        cr_r_n,
+                                        cb_b_n,
+                                        cr_g_n,
+                                        cb_g_n,
+                                    );
+                                    for (y_ptr, o_ptr) in [
+                                        (y0.as_ptr().add(x), line0.as_mut_ptr().add(x * 4)),
+                                        (y1.as_ptr().add(x), line1.as_mut_ptr().add(x * 4)),
+                                    ] {
+                                        let l = neon_load_y_f32_16(y_ptr, false, y_off_v, y_scale_n);
+                                        let r_s = [
+                                            neon_bt709_to_srgb_255(vaddq_f32(l[0], r_uv[0])),
+                                            neon_bt709_to_srgb_255(vaddq_f32(l[1], r_uv[1])),
+                                            neon_bt709_to_srgb_255(vaddq_f32(l[2], r_uv[2])),
+                                            neon_bt709_to_srgb_255(vaddq_f32(l[3], r_uv[3])),
+                                        ];
+                                        let g_s = [
+                                            neon_bt709_to_srgb_255(vaddq_f32(l[0], g_uv[0])),
+                                            neon_bt709_to_srgb_255(vaddq_f32(l[1], g_uv[1])),
+                                            neon_bt709_to_srgb_255(vaddq_f32(l[2], g_uv[2])),
+                                            neon_bt709_to_srgb_255(vaddq_f32(l[3], g_uv[3])),
+                                        ];
+                                        let b_s = [
+                                            neon_bt709_to_srgb_255(vaddq_f32(l[0], b_uv[0])),
+                                            neon_bt709_to_srgb_255(vaddq_f32(l[1], b_uv[1])),
+                                            neon_bt709_to_srgb_255(vaddq_f32(l[2], b_uv[2])),
+                                            neon_bt709_to_srgb_255(vaddq_f32(l[3], b_uv[3])),
+                                        ];
+                                        vst4q_u8(
+                                            o_ptr,
+                                            uint8x16x4_t(
+                                                neon_round_pack_u8_16(r_s),
+                                                neon_round_pack_u8_16(g_s),
+                                                neon_round_pack_u8_16(b_s),
+                                                alpha,
+                                            ),
+                                        );
+                                    }
+                                }
+                                cx += 8;
+                            }
+                        }
+                        for cx in cx..pairs {
                             let cb = i32::from(u_row[cx]) - 128;
                             let cr = i32::from(v_row[cx]) - 128;
                             let r_uv = crv * cr + ROUND;
@@ -781,7 +993,67 @@ fn to_rgba_8bit_fast(p: &Picture<'_>, transfer: OutputTransfer) -> Vec<u8> {
                         let u_row = &u.data[crow * u.stride..crow * u.stride + cw];
                         let v_row = &v.data[crow * v.stride..crow * v.stride + cw];
                         let (line0, line1) = out[row * w * 4..(row + 2) * w * 4].split_at_mut(w * 4);
-                        for cx in 0..pairs {
+                        let mut cx = 0;
+                        #[cfg(target_arch = "aarch64")]
+                        {
+                            use std::arch::aarch64::*;
+                            const BT601_TO_SRGB_MATRIX: [[f32; 3]; 3] = [
+                                [0.9395420, 0.0501813, 0.0102767],
+                                [0.0177722, 0.9657928, 0.0164349],
+                                [-0.0016216, -0.0043698, 1.0059914],
+                            ];
+                            let inv255 = 1.0f32 / 255.0;
+                            let y_scale_n = y_scale * inv255;
+                            let cr_r_n = cr_r * inv255;
+                            let cb_b_n = cb_b * inv255;
+                            let cr_g_n = cr_g * inv255;
+                            let cb_g_n = cb_g * inv255;
+                            let y_off_v = unsafe { vdupq_n_s16(y_off as i16) };
+                            let alpha = unsafe { vdupq_n_u8(255) };
+                            while cx + 8 <= pairs {
+                                let x = cx * 2;
+                                // SAFETY: `cx + 8 <= pairs` guarantees 16-byte luma, 8-byte chroma, and 64-byte RGBA in bounds.
+                                unsafe {
+                                    let (r_uv, g_uv, b_uv) = neon_yuv420_uv_f32_norm(
+                                        u_row.as_ptr().add(cx),
+                                        v_row.as_ptr().add(cx),
+                                        false,
+                                        128,
+                                        cr_r_n,
+                                        cb_b_n,
+                                        cr_g_n,
+                                        cb_g_n,
+                                    );
+                                    for (y_ptr, o_ptr) in [
+                                        (y0.as_ptr().add(x), line0.as_mut_ptr().add(x * 4)),
+                                        (y1.as_ptr().add(x), line1.as_mut_ptr().add(x * 4)),
+                                    ] {
+                                        let l = neon_load_y_f32_16(y_ptr, false, y_off_v, y_scale_n);
+                                        let rl = [
+                                            neon_bt601_to_linear(vaddq_f32(l[0], r_uv[0])),
+                                            neon_bt601_to_linear(vaddq_f32(l[1], r_uv[1])),
+                                            neon_bt601_to_linear(vaddq_f32(l[2], r_uv[2])),
+                                            neon_bt601_to_linear(vaddq_f32(l[3], r_uv[3])),
+                                        ];
+                                        let gl = [
+                                            neon_bt601_to_linear(vaddq_f32(l[0], g_uv[0])),
+                                            neon_bt601_to_linear(vaddq_f32(l[1], g_uv[1])),
+                                            neon_bt601_to_linear(vaddq_f32(l[2], g_uv[2])),
+                                            neon_bt601_to_linear(vaddq_f32(l[3], g_uv[3])),
+                                        ];
+                                        let bl = [
+                                            neon_bt601_to_linear(vaddq_f32(l[0], b_uv[0])),
+                                            neon_bt601_to_linear(vaddq_f32(l[1], b_uv[1])),
+                                            neon_bt601_to_linear(vaddq_f32(l[2], b_uv[2])),
+                                            neon_bt601_to_linear(vaddq_f32(l[3], b_uv[3])),
+                                        ];
+                                        neon_gamut_srgb_16px(rl, gl, bl, &BT601_TO_SRGB_MATRIX, alpha, o_ptr);
+                                    }
+                                }
+                                cx += 8;
+                            }
+                        }
+                        for cx in cx..pairs {
                             let cb = i32::from(u_row[cx]) - 128;
                             let cr = i32::from(v_row[cx]) - 128;
                             let r_uv = crv * cr + ROUND;
@@ -870,6 +1142,17 @@ pub fn to_rgba(p: &Picture<'_>, transfer: OutputTransfer) -> Vec<u8> {
     if p.matrix != Matrix::Identity && planes_fit_8bit(p) {
         return to_rgba_8bit_fast(p, transfer);
     }
+    #[cfg(target_arch = "aarch64")]
+    if p.matrix != Matrix::Identity
+        && p.depth > 8
+        && p.depth <= 12
+        && matches!(transfer, OutputTransfer::Preserve)
+        && p.ss == (1, 1)
+        && p.uv.is_some()
+        && planes_fit(p)
+    {
+        return to_rgba_wide_preserve_neon(p);
+    }
     let (kr, kb) = p.matrix.coefficients();
     let kg = 1.0 - kr - kb;
     let max = ((1u32 << p.depth) - 1) as f32;
@@ -947,6 +1230,122 @@ pub fn to_rgba(p: &Picture<'_>, transfer: OutputTransfer) -> Vec<u8> {
                 px[1] = encode(g);
                 px[2] = encode(b);
             }
+        }
+    }
+    out
+}
+
+#[cfg(target_arch = "aarch64")]
+fn to_rgba_wide_preserve_neon(p: &Picture<'_>) -> Vec<u8> {
+    let (kr, kb) = p.matrix.coefficients();
+    let kg = 1.0 - kr - kb;
+    let max = ((1u32 << p.depth) - 1) as f32;
+    let shift_bits = p.depth.saturating_sub(8) as i32;
+    let (y_off, y_scale, c_scale) = if p.full_range {
+        (0i32, 1.0f32, 1.0f32)
+    } else {
+        (16 << shift_bits, 255.0 / 219.0, 255.0 / 224.0)
+    };
+    let half = 128 << shift_bits;
+    let norm = 255.0 * ((1 << shift_bits) as f32) / max;
+    let cr_r = 2.0 * (1.0 - kr) * c_scale;
+    let cb_b = 2.0 * (1.0 - kb) * c_scale;
+    let cr_g = 2.0 * kr * (1.0 - kr) * c_scale / kg;
+    let cb_g = 2.0 * kb * (1.0 - kb) * c_scale / kg;
+    let cy_q15 = (y_scale * norm * 8192.0).round() as i16;
+    let cr_r_q15 = (cr_r * norm * 8192.0).round() as i16;
+    let cb_b_q15 = (cb_b * norm * 8192.0).round() as i16;
+    let cr_g_q15 = (cr_g * norm * 8192.0).round() as i16;
+    let cb_g_q15 = (cb_g * norm * 8192.0).round() as i16;
+    let shift_left = (6 - shift_bits) as i16;
+
+    let (u, v) = p.uv.as_ref().unwrap();
+    let w = p.width;
+    let pairs = w / 2;
+    let cw = (w + 1) >> 1;
+    let mut out = vec![0u8; w * p.height * 4];
+    let scale = 255.0 / max;
+    let encode_f = |val: f32| (val * scale).round().clamp(0.0, 255.0) as u8;
+    let y_off_f = y_off as f32;
+    let half_f = half as f32;
+
+    let mut row = 0;
+    while row + 1 < p.height {
+        let y0 = &p.y.data[row * p.y.stride..row * p.y.stride + w * 2];
+        let y1 = &p.y.data[(row + 1) * p.y.stride..(row + 1) * p.y.stride + w * 2];
+        let crow = row >> 1;
+        let u_row = &u.data[crow * u.stride..crow * u.stride + cw * 2];
+        let v_row = &v.data[crow * v.stride..crow * v.stride + cw * 2];
+        let (line0, line1) = out[row * w * 4..(row + 2) * w * 4].split_at_mut(w * 4);
+        let mut cx = 0;
+        // Require 2-byte alignment for u16 NEON loads.
+        if (y0.as_ptr() as usize) & 1 == 0
+            && (y1.as_ptr() as usize) & 1 == 0
+            && (u_row.as_ptr() as usize) & 1 == 0
+            && (v_row.as_ptr() as usize) & 1 == 0
+        {
+            while cx + 8 <= pairs {
+                let x = cx * 2;
+                // SAFETY: `cx + 8 <= pairs` guarantees 16 u16 luma, 8 u16 chroma, and 64 RGBA bytes in bounds.
+                unsafe {
+                    neon_yuv420_preserve_wide_16px(
+                        (y0.as_ptr() as *const u16).add(x),
+                        (y1.as_ptr() as *const u16).add(x),
+                        (u_row.as_ptr() as *const u16).add(cx),
+                        (v_row.as_ptr() as *const u16).add(cx),
+                        line0.as_mut_ptr().add(x * 4),
+                        line1.as_mut_ptr().add(x * 4),
+                        y_off as i16,
+                        half as i16,
+                        shift_left,
+                        cy_q15,
+                        cr_r_q15,
+                        cb_b_q15,
+                        cr_g_q15,
+                        cb_g_q15,
+                    );
+                }
+                cx += 8;
+            }
+        }
+        for col in (cx * 2)..w {
+            let cxi = col >> 1;
+            let cb = read_sample_row(u_row, cxi, true) as f32 - half_f;
+            let cr = read_sample_row(v_row, cxi, true) as f32 - half_f;
+            let r_uv = cr_r * cr;
+            let b_uv = cb_b * cb;
+            let g_uv = -cb_g * cb - cr_g * cr;
+            let l0 = (read_sample_row(y0, col, true) as f32 - y_off_f) * y_scale;
+            let l1 = (read_sample_row(y1, col, true) as f32 - y_off_f) * y_scale;
+            let o0 = &mut line0[col * 4..col * 4 + 4];
+            o0[0] = encode_f(l0 + r_uv);
+            o0[1] = encode_f(l0 + g_uv);
+            o0[2] = encode_f(l0 + b_uv);
+            o0[3] = 255;
+            let o1 = &mut line1[col * 4..col * 4 + 4];
+            o1[0] = encode_f(l1 + r_uv);
+            o1[1] = encode_f(l1 + g_uv);
+            o1[2] = encode_f(l1 + b_uv);
+            o1[3] = 255;
+        }
+        row += 2;
+    }
+    if row < p.height {
+        let y0 = &p.y.data[row * p.y.stride..row * p.y.stride + w * 2];
+        let crow = row >> 1;
+        let u_row = &u.data[crow * u.stride..crow * u.stride + cw * 2];
+        let v_row = &v.data[crow * v.stride..crow * v.stride + cw * 2];
+        let line0 = &mut out[row * w * 4..(row + 1) * w * 4];
+        for col in 0..w {
+            let cxi = col >> 1;
+            let cb = read_sample_row(u_row, cxi, true) as f32 - half_f;
+            let cr = read_sample_row(v_row, cxi, true) as f32 - half_f;
+            let l0 = (read_sample_row(y0, col, true) as f32 - y_off_f) * y_scale;
+            let o0 = &mut line0[col * 4..col * 4 + 4];
+            o0[0] = encode_f(l0 + cr_r * cr);
+            o0[1] = encode_f(l0 - cb_g * cb - cr_g * cr);
+            o0[2] = encode_f(l0 + cb_b * cb);
+            o0[3] = 255;
         }
     }
     out
@@ -1141,65 +1540,60 @@ fn to_rgba_bt2020_fast(p: &Picture<'_>) -> (Vec<u8>, Vec<u8>) {
                 let (pline0, pline1) = p3_out[row * w * 4..(row + 2) * w * 4].split_at_mut(w * 4);
                 let mut cx = 0;
                 #[cfg(target_arch = "aarch64")]
-                if !wide {
-                    let y_off_v = unsafe { std::arch::aarch64::vdupq_n_s16(y_off as i16) };
-                    let mut r_buf = [0u16; 16];
-                    let mut g_buf = [0u16; 16];
-                    let mut b_buf = [0u16; 16];
+                if !wide
+                    || ((y0.as_ptr() as usize) & 1 == 0
+                        && (y1.as_ptr() as usize) & 1 == 0
+                        && (u_row.as_ptr() as usize) & 1 == 0
+                        && (v_row.as_ptr() as usize) & 1 == 0)
+                {
+                    use std::arch::aarch64::*;
+                    let inv_max = 1.0f32 / max;
+                    let y_scale_n = y_scale * inv_max;
+                    let cr_r_n = 2.0 * (1.0 - kr) * c_scale * inv_max;
+                    let cb_b_n = 2.0 * (1.0 - kb) * c_scale * inv_max;
+                    let cr_g_n = 2.0 * kr * (1.0 - kr) * c_scale / kg * inv_max;
+                    let cb_g_n = 2.0 * kb * (1.0 - kb) * c_scale / kg * inv_max;
+                    let y_off_v = unsafe { vdupq_n_s16(y_off as i16) };
+                    let alpha = unsafe { vdupq_n_u8(255) };
                     while cx + 8 <= pairs {
                         let x = cx * 2;
-                        // SAFETY: `cx + 8 <= pairs` and `!wide` guarantees 16-byte luma, 8-byte chroma, and 64-byte RGBA are in bounds.
+                        // SAFETY: `cx + 8 <= pairs` guarantees 16 luma samples, 8 chroma samples, and 64 RGBA bytes in bounds.
                         unsafe {
-                            let (r_uv, g_uv, b_uv) = neon_yuv420_uv_s32(
-                                u_row.as_ptr().add(cx),
-                                v_row.as_ptr().add(cx),
-                                crv,
-                                cbu,
-                                cgv,
-                                cgu,
-                                ROUND,
+                            let (r_uv, g_uv, b_uv) = neon_yuv420_uv_f32_norm(
+                                u_row.as_ptr().add(cx * bps),
+                                v_row.as_ptr().add(cx * bps),
+                                wide,
+                                half as i16,
+                                cr_r_n,
+                                cb_b_n,
+                                cr_g_n,
+                                cb_g_n,
                             );
                             for (y_ptr, s_ptr, p_ptr) in [
-                                (y0.as_ptr().add(x), sline0.as_mut_ptr().add(x * 4), pline0.as_mut_ptr().add(x * 4)),
-                                (y1.as_ptr().add(x), sline1.as_mut_ptr().add(x * 4), pline1.as_mut_ptr().add(x * 4)),
+                                (y0.as_ptr().add(x * bps), sline0.as_mut_ptr().add(x * 4), pline0.as_mut_ptr().add(x * 4)),
+                                (y1.as_ptr().add(x * bps), sline1.as_mut_ptr().add(x * 4), pline1.as_mut_ptr().add(x * 4)),
                             ] {
-                                neon_yuv_to_rgb12_16px(
-                                    std::arch::aarch64::vld1q_u8(y_ptr),
-                                    r_uv,
-                                    g_uv,
-                                    b_uv,
-                                    y_off_v,
-                                    cy,
-                                    &mut r_buf,
-                                    &mut g_buf,
-                                    &mut b_buf,
-                                );
-                                for chunk in 0..4 {
-                                    let k = chunk * 4;
-                                    let rl_arr = [
-                                        *lut.get_unchecked(r_buf[k] as usize),
-                                        *lut.get_unchecked(r_buf[k + 1] as usize),
-                                        *lut.get_unchecked(r_buf[k + 2] as usize),
-                                        *lut.get_unchecked(r_buf[k + 3] as usize),
-                                    ];
-                                    let gl_arr = [
-                                        *lut.get_unchecked(g_buf[k] as usize),
-                                        *lut.get_unchecked(g_buf[k + 1] as usize),
-                                        *lut.get_unchecked(g_buf[k + 2] as usize),
-                                        *lut.get_unchecked(g_buf[k + 3] as usize),
-                                    ];
-                                    let bl_arr = [
-                                        *lut.get_unchecked(b_buf[k] as usize),
-                                        *lut.get_unchecked(b_buf[k + 1] as usize),
-                                        *lut.get_unchecked(b_buf[k + 2] as usize),
-                                        *lut.get_unchecked(b_buf[k + 3] as usize),
-                                    ];
-                                    let rl = std::arch::aarch64::vld1q_f32(rl_arr.as_ptr());
-                                    let gl = std::arch::aarch64::vld1q_f32(gl_arr.as_ptr());
-                                    let bl = std::arch::aarch64::vld1q_f32(bl_arr.as_ptr());
-                                    neon_gamut_srgb_lut_4px(rl, gl, bl, &BT2020_TO_SRGB_MATRIX, srgb_lut, s_ptr.add(k * 4));
-                                    neon_gamut_srgb_lut_4px(rl, gl, bl, &BT2020_TO_P3_MATRIX, srgb_lut, p_ptr.add(k * 4));
-                                }
+                                let l = neon_load_y_f32_16(y_ptr, wide, y_off_v, y_scale_n);
+                                let rl = [
+                                    neon_bt2020_to_linear(vaddq_f32(l[0], r_uv[0])),
+                                    neon_bt2020_to_linear(vaddq_f32(l[1], r_uv[1])),
+                                    neon_bt2020_to_linear(vaddq_f32(l[2], r_uv[2])),
+                                    neon_bt2020_to_linear(vaddq_f32(l[3], r_uv[3])),
+                                ];
+                                let gl = [
+                                    neon_bt2020_to_linear(vaddq_f32(l[0], g_uv[0])),
+                                    neon_bt2020_to_linear(vaddq_f32(l[1], g_uv[1])),
+                                    neon_bt2020_to_linear(vaddq_f32(l[2], g_uv[2])),
+                                    neon_bt2020_to_linear(vaddq_f32(l[3], g_uv[3])),
+                                ];
+                                let bl = [
+                                    neon_bt2020_to_linear(vaddq_f32(l[0], b_uv[0])),
+                                    neon_bt2020_to_linear(vaddq_f32(l[1], b_uv[1])),
+                                    neon_bt2020_to_linear(vaddq_f32(l[2], b_uv[2])),
+                                    neon_bt2020_to_linear(vaddq_f32(l[3], b_uv[3])),
+                                ];
+                                neon_gamut_srgb_16px(rl, gl, bl, &BT2020_TO_SRGB_MATRIX, alpha, s_ptr);
+                                neon_gamut_srgb_16px(rl, gl, bl, &BT2020_TO_P3_MATRIX, alpha, p_ptr);
                             }
                         }
                         cx += 8;

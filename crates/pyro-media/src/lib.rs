@@ -23,3 +23,6 @@ pub mod mse;
 pub mod mse_buffer;
 pub mod mux;
 pub mod video;
+
+#[cfg(test)]
+mod perf_bench;
