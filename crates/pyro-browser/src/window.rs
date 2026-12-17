@@ -1922,10 +1922,13 @@ pub(crate) fn refresh_frame_indices(
     let Some(define) = w.frame_definer.borrow().clone() else { return Ok(()) };
     let count = host.document_tree_child_keys(key).len();
     let old = w.frame_index_count.replace(count);
+    if count == old {
+        return Ok(());
+    }
     for i in count..old {
         scope.global().delete(&i.to_string())?;
     }
-    for i in 0..count {
+    for i in old..count {
         let host = Rc::downgrade(host);
         let get = scope.function("get frame", move |s, this, _| {
             if let Some(obj) = this.as_object() {

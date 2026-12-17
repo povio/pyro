@@ -114,7 +114,64 @@ impl Images {
         if (!image.pending || !image.lazy) && self.requested.len() < 4096 {
             self.requested.insert(image.url.clone());
         }
-        self.entries.insert(node, image);
+        self.insert_entry(node, image);
+    }
+
+    fn insert_entry(&mut self, node: NodeId, image: Image) {
+        let new_url = image.url.clone();
+        if let Some(old) = self.entries.insert(node, image) {
+            if old.url != new_url {
+                self.unindex_url(&old.url, node);
+            }
+        }
+        let bucket = self.url_to_nodes.entry(new_url).or_default();
+        if !bucket.contains(&node) {
+            bucket.push(node);
+        }
+    }
+
+    fn remove_entry(&mut self, node: NodeId) -> Option<Image> {
+        let removed = self.entries.remove(&node)?;
+        self.unindex_url(&removed.url, node);
+        Some(removed)
+    }
+
+    fn retain_entries(&mut self, mut keep: impl FnMut(&NodeId, &mut Image) -> bool) {
+        let url_to_nodes = &mut self.url_to_nodes;
+        self.entries.retain(|id, img| {
+            let kept = keep(id, img);
+            if !kept {
+                if let Some(bucket) = url_to_nodes.get_mut(&img.url) {
+                    if let Some(pos) = bucket.iter().position(|n| n == id) {
+                        bucket.swap_remove(pos);
+                    }
+                    if bucket.is_empty() {
+                        url_to_nodes.remove(&img.url);
+                    }
+                }
+            }
+            kept
+        });
+    }
+
+    fn unindex_url(&mut self, url: &str, node: NodeId) {
+        if let Some(bucket) = self.url_to_nodes.get_mut(url) {
+            if let Some(pos) = bucket.iter().position(|&n| n == node) {
+                bucket.swap_remove(pos);
+            }
+            if bucket.is_empty() {
+                self.url_to_nodes.remove(url);
+            }
+        }
+    }
+
+    fn nodes_for_url(&self, url: &str) -> &[NodeId] {
+        self.url_to_nodes.get(url).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+
+    /// Whether this document has any image checkpoint work (`fetch_rendered_images` / `reselect_responsive_images`).
+    pub(crate) fn has_checkpoint_work(&self) -> bool {
+        !self.offers.is_empty() || !self.deferred.is_empty() || !self.responsive.is_empty()
     }
 }
 
@@ -148,6 +205,11 @@ pub(crate) struct Images {
     /// `fetch` event of the worker; it is answered with the element's failure instead.
     failures: VecDeque<(Shape, NodeId, String)>,
     entries: HashMap<NodeId, Image>,
+    /// Secondary index: `image.url` -> nodes in `entries` with that URL (avoids O(K) scans in `dispatch_image`).
+    url_to_nodes: HashMap<String, smallvec::SmallVec<[NodeId; 2]>, rustc_hash::FxBuildHasher>,
+    /// Version-cached `<video poster>` and `<input type="image" src>` candidates in the document,
+    /// avoiding O(N) full-DOM traversals on every CSS background-image request in `dispatch_image`.
+    layout_img_candidates: RefCell<Option<(u64, Vec<NodeId>, Vec<NodeId>)>>,
     /// Shared per-document `<svg><use href="...">` fetches keyed by fragment-stripped URL so
     /// thousands of `<use href="sprite.svg#...">` icons trigger one network request.
     svg_use_urls: HashMap<String, SvgUseFetch, rustc_hash::FxBuildHasher>,
@@ -261,15 +323,19 @@ impl Browser {
         }
         if layout && request.kind == ResourceKind::Image {
             let embed_or_object = self.doc(frame).and_then(|state| {
+                let nodes = state.images.nodes_for_url(&request.url);
+                if nodes.is_empty() {
+                    return None;
+                }
                 let page = state.main_frame.page_dom.clone()?;
                 if page.is_image_document_url(&request.url) { return None; }
                 let dom = page.dom.borrow();
                 let mut kind = None;
-                for (node, i) in &state.images.entries {
-                    if i.url != request.url || !dom.is_alive(*node) || dom.is_connected(*node) != Ok(true) {
+                for &node in nodes {
+                    if !dom.is_alive(node) || dom.is_connected(node) != Ok(true) {
                         continue;
                     }
-                    let Ok(el) = dom.element(*node) else { continue };
+                    let Ok(el) = dom.element(node) else { continue };
                     match &*el.name.local {
                         "embed" => kind = Some(ResourceKind::Embed),
                         "object" => kind = Some(ResourceKind::Object),
@@ -288,9 +354,13 @@ impl Browser {
         // srcset/avoid-reload-on-resize).
         if layout && matches!(request.initiator, Some(pyro_webapi::resource_timing::Initiator::Css)) {
             let of_element = self.doc(frame).is_some_and(|state| {
+                let nodes = state.images.nodes_for_url(&request.url);
+                if nodes.is_empty() {
+                    return false;
+                }
                 let Some(page) = state.main_frame.page_dom.clone() else { return false };
                 let dom = page.dom.borrow();
-                state.images.entries.iter().any(|(node, i)| i.url == request.url && dom.is_alive(*node) && dom.is_connected(*node) == Ok(true))
+                nodes.iter().any(|&node| dom.is_alive(node) && dom.is_connected(node) == Ok(true))
             });
             if of_element {
                 request.initiator = None;
@@ -322,23 +392,42 @@ impl Browser {
                             });
                         }
                     }
-                    if let Ok(nodes) = dom.descendants(page.document()) {
-                        for n in nodes {
-                            let Ok(el) = dom.element(n) else { continue };
-                            if &*el.name.local == "video" {
-                                if let Some(dangling) = dom.get_attribute(n, "poster").ok().flatten().and_then(|p| matches_req(n, p)) {
-                                    return Some(if dangling {
-                                        LayoutImageMatch::Dangling
-                                    } else {
-                                        LayoutImageMatch::Initiator(pyro_webapi::resource_timing::Initiator::Video)
-                                    });
+                    let ver = dom.version_raw();
+                    let mut cache = state.images.layout_img_candidates.borrow_mut();
+                    let refresh = cache.as_ref().is_none_or(|(v, _, _)| *v != ver);
+                    if refresh {
+                        let mut videos = Vec::new();
+                        let mut inputs = Vec::new();
+                        if let Ok(nodes) = dom.descendants(page.document()) {
+                            for n in nodes {
+                                let Ok(el) = dom.element(n) else { continue };
+                                if &*el.name.local == "video" {
+                                    if dom.get_attribute(n, "poster").ok().flatten().is_some() {
+                                        videos.push(n);
+                                    }
+                                } else if &*el.name.local == "input"
+                                    && dom.get_attribute(n, "type").ok().flatten().is_some_and(|t| t.eq_ignore_ascii_case("image"))
+                                    && dom.get_attribute(n, "src").ok().flatten().is_some()
+                                {
+                                    inputs.push(n);
                                 }
-                            } else if &*el.name.local == "input"
-                                && dom.get_attribute(n, "type").ok().flatten().is_some_and(|t| t.eq_ignore_ascii_case("image"))
-                            {
-                                if dom.get_attribute(n, "src").ok().flatten().and_then(|s| matches_req(n, s)) == Some(true) {
-                                    return Some(LayoutImageMatch::Dangling);
-                                }
+                            }
+                        }
+                        *cache = Some((ver, videos, inputs));
+                    }
+                    if let Some((_, videos, inputs)) = cache.as_ref() {
+                        for &n in videos {
+                            if let Some(dangling) = dom.get_attribute(n, "poster").ok().flatten().and_then(|p| matches_req(n, p)) {
+                                return Some(if dangling {
+                                    LayoutImageMatch::Dangling
+                                } else {
+                                    LayoutImageMatch::Initiator(pyro_webapi::resource_timing::Initiator::Video)
+                                });
+                            }
+                        }
+                        for &n in inputs {
+                            if dom.get_attribute(n, "src").ok().flatten().and_then(|s| matches_req(n, s)) == Some(true) {
+                                return Some(LayoutImageMatch::Dangling);
                             }
                         }
                     }
@@ -367,12 +456,16 @@ impl Browser {
         // guard, so a redirect is still checked, but nobody reports its findings a second time.
         if layout && request.csp.is_none() {
             let guard = self.doc(frame).and_then(|state| {
+                let nodes = state.images.nodes_for_url(&request.url);
+                if nodes.is_empty() {
+                    return None;
+                }
                 let page = state.main_frame.page_dom.clone()?;
                 if page.is_image_document_url(&request.url) { return None; }
                 let dom = page.dom.borrow();
-                let is_imageset = state.images.entries.iter().find_map(|(node, i)| {
-                    (i.url == request.url && dom.is_alive(*node) && dom.is_connected(*node) == Ok(true)).then(|| {
-                        pyro_webapi::resource_timing::element_initiator(&dom, *node, pyro_webapi::resource_timing::Initiator::Img)
+                let is_imageset = nodes.iter().find_map(|&node| {
+                    (dom.is_alive(node) && dom.is_connected(node) == Ok(true)).then(|| {
+                        pyro_webapi::resource_timing::element_initiator(&dom, node, pyro_webapi::resource_timing::Initiator::Img)
                             == pyro_webapi::resource_timing::Initiator::Imageset
                     })
                 });
@@ -626,7 +719,9 @@ impl Browser {
                                 .unwrap_or_else(|| bindings.referrer_policy());
                             let cors = image_cors(&dom, node);
                             bindings.available_html_image(u.as_str(), cors, policy, url::Url::parse(&base).ok()).is_some()
-                                || state.images.entries.iter().any(|(&id, e)| id != node && e.url == u.as_str() && e.outcome != Some(false))
+                                || state.images.nodes_for_url(u.as_str()).iter().any(|&id| {
+                                    id != node && state.images.entries.get(&id).is_some_and(|e| e.outcome != Some(false))
+                                })
                         });
                 !cached
             } else {
@@ -685,7 +780,9 @@ impl Browser {
                                 .unwrap_or_else(|| bindings.referrer_policy());
                             let cors = image_cors(&dom, node);
                             bindings.available_html_image(u.as_str(), cors, policy, url::Url::parse(&base).ok()).is_some()
-                                || state.images.entries.iter().any(|(&id, e)| id != node && e.url == u.as_str() && e.outcome != Some(false))
+                                || state.images.nodes_for_url(u.as_str()).iter().any(|&id| {
+                                    id != node && state.images.entries.get(&id).is_some_and(|e| e.outcome != Some(false))
+                                })
                         });
                 (in_picture, cached)
             };
@@ -1034,7 +1131,7 @@ impl Browser {
                     }
                 }
                 let mut state = self.doc_mut(page).expect("page");
-                state.images.entries.remove(&node);
+                state.images.remove_entry(node);
                 state.images.offers.retain(|(_, owner, ..)| *owner != node);
                 state.images.failures.retain(|(_, owner, _)| *owner != node);
                 drop(state);
@@ -1066,7 +1163,7 @@ impl Browser {
             let generation = images.generation;
             if images.entries.len() >= images.sweep_at {
                 let dom = bindings.dom.borrow();
-                images.entries.retain(|id, i| i.pending || dom.is_alive(*id));
+                images.retain_entries(|id, i| i.pending || dom.is_alive(*id));
                 images.sweep_at = (images.entries.len() * 2).max(64);
             }
             // Replacing an entry drops its cancellation, stopping the old request.
@@ -1501,11 +1598,14 @@ impl Browser {
             return;
         }
         let viewport = bindings.viewport();
+        let needs_reselect = self.doc(page).is_some_and(|state| {
+            !(state.images.responsive.values().all(|seen| *seen == viewport) && state.images.auto_widths.is_empty())
+        });
+        if !needs_reselect {
+            return;
+        }
         let mut nodes: Vec<NodeId> = {
             let Some(mut state) = self.doc_mut(page) else { return };
-            if state.images.responsive.values().all(|seen| *seen == viewport) && state.images.auto_widths.is_empty() {
-                return;
-            }
             let dom = bindings.dom.borrow();
             // (Removed nodes, and those adopted into another document, leave the set here.)
             state.images.responsive.retain(|node, _| dom.is_alive(*node) && dom.node_document(*node).ok() == Some(bindings.document()));
@@ -1578,6 +1678,10 @@ impl Browser {
     /// The deferred lazy images of `page` that are rendered now run their steps again (select
     /// with their layout, then fetch).
     pub(crate) fn fetch_rendered_images(&mut self, page: FrameKey) {
+        let has_work = self.doc(page).is_some_and(|s| !s.images.offers.is_empty() || !s.images.deferred.is_empty());
+        if !has_work {
+            return;
+        }
         let Some(mut state) = self.doc_mut(page) else { return };
         if let Some(bindings) = state.main_frame.page_dom.as_ref().filter(|_| !state.images.offers.is_empty()).cloned() {
             let dom = bindings.dom.borrow();
@@ -1933,7 +2037,7 @@ impl Browser {
             Target::Local => {
                 drop(state);
                 if let Some(mut doc) = self.doc_mut(page) {
-                    doc.images.entries.remove(&node);
+                    doc.images.remove_entry(node);
                 }
                 return;
             }
@@ -1947,7 +2051,7 @@ impl Browser {
         let Some(mut doc) = self.doc_mut(page) else { return };
         doc.images.svg_use_seq = doc.images.svg_use_seq.wrapping_add(1);
         let next_gen = doc.images.svg_use_seq;
-        doc.images.entries.insert(
+        doc.images.insert_entry(
             node,
             Image {
                 _node: None,
@@ -2124,11 +2228,11 @@ impl Browser {
             Source::Url(url) if current.as_ref() == Some(&(url.clone(), cors)) => return,
             Source::Url(url) => url,
             Source::None => {
-                self.doc_mut(page).expect("page").images.entries.remove(&node);
+                self.doc_mut(page).expect("page").images.remove_entry(node);
                 return;
             }
             Source::Invalid => {
-                self.doc_mut(page).expect("page").images.entries.remove(&node);
+                self.doc_mut(page).expect("page").images.remove_entry(node);
                 self.image_error_task(page, loader, &bindings, node);
                 return;
             }
@@ -2345,7 +2449,7 @@ impl Browser {
                 if document {
                     // A later fetch of the same URL (after a `type` change) runs again.
                     if let Some(mut state) = self.doc_mut(page) {
-                        state.images.entries.remove(&node);
+                        state.images.remove_entry(node);
                     }
                     bindings.dom.borrow_mut().set_object_document(node);
                     drop(hold);

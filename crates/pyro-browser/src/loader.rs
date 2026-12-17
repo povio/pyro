@@ -715,6 +715,9 @@ fn prepare_net_request(
 impl Browser {
     fn fetch_ready(&mut self, priority: Option<(String, bool)>, id: u64, result: Result<Resource, String>) {
         let Some((document, blocking)) = priority else { return self.complete_fetch(id, result) };
+        if blocking && !self.ready_responses.0.contains_key(&document) {
+            return self.complete_fetch(id, result);
+        }
         self.ready_responses.push(&document, blocking, id, result);
         self.scheduler().post(TaskSource::Networking, move |browser| {
             if let Some((id, result)) = browser.ready_responses.take(&document) {
@@ -1640,8 +1643,12 @@ impl ResourceLoader for NetLoader {
                             && h.status.is_success()
                             && h.status.as_u16() != 204
                             && h.status.as_u16() != 205
-                            && (!h.headers.contains_key(http::header::CONTENT_LENGTH)
-                                || h.headers.contains_key(http::header::TRANSFER_ENCODING))
+                            && (h.headers.contains_key(http::header::TRANSFER_ENCODING)
+                                || h.headers.contains_key(http::header::CONTENT_ENCODING)
+                                || h.headers
+                                    .get(http::header::CONTENT_LENGTH)
+                                    .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
+                                    .is_none_or(|cl| (chunk.len() as u64) < cl))
                             && !h
                                 .headers
                                 .get(http::header::CONTENT_DISPOSITION)

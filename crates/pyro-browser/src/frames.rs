@@ -289,6 +289,11 @@ struct LingeringWindow {
 
 pub(crate) struct FrameHost {
     pub children: RefCell<BTreeMap<u64, DocumentState>>,
+    /// Direct child frame IDs indexed by parent (`None` = root frame, `Some(id)` = child frame `id`),
+    /// kept in ascending `u64` creation/insertion order.
+    children_by_parent: RefCell<rustc_hash::FxHashMap<Option<u64>, smallvec::SmallVec<[u64; 4]>>>,
+    /// Container DOM node (`<iframe>`/`<frame>`/`<object>`/`<embed>`) -> child frame ID.
+    owner_to_child: RefCell<rustc_hash::FxHashMap<NodeId, u64>>,
     pub root: RefCell<Frame>,
     root_nav: Rc<PageNav>,
     pub dom: pyro_dom::parse::DomRef,
@@ -388,6 +393,9 @@ pub(crate) struct FrameHost {
     pending_child_restores: RefCell<std::collections::HashMap<FrameKey, std::collections::VecDeque<crate::nav::ChildHistorySnapshot>>>,
     /// Cached child-frame snapshots keyed by `FrameKey`, invalidated by `(observation_stamp, client, base, url)` or descendant updates.
     pub(crate) snapshot_cache: RefCell<rustc_hash::FxHashMap<FrameKey, CachedFrameSnapshot>>,
+    /// `(main_document_id, owner_node_ids)` from the last full `update_frame_documents_of` sync,
+    /// avoiding redundant `FrameDocument` clones and `dom.set_frame_documents` scans on cache hits.
+    pub(crate) last_frame_docs_sync: RefCell<Option<(pyro_dom::NodeId, Vec<pyro_dom::NodeId>)>>,
 }
 
 #[derive(Clone)]
@@ -627,6 +635,8 @@ impl FrameHost {
         settings.extra_headers = Default::default();
         let host = Rc::new(Self {
             children: RefCell::new(BTreeMap::new()),
+            children_by_parent: RefCell::new(Default::default()),
+            owner_to_child: RefCell::new(Default::default()),
             root: RefCell::new(frame.clone()),
             root_nav: nav.clone(),
             // The opener's DOM store, as its frames share it: a node of the opener's documents can be
@@ -674,6 +684,7 @@ impl FrameHost {
             hidden_checked_at: Cell::new(None),
             pending_child_restores: RefCell::default(),
             snapshot_cache: RefCell::default(),
+            last_frame_docs_sync: RefCell::new(None),
             focus: RefCell::new(crate::focus::FocusState::new(id)),
         });
         host.creator_secure.set(Some(creator_secure));
@@ -753,6 +764,8 @@ impl FrameHost {
         let layout_bodies = state.layout_bodies.clone();
         Rc::new(Self {
             children: RefCell::new(BTreeMap::new()),
+            children_by_parent: RefCell::new(Default::default()),
+            owner_to_child: RefCell::new(Default::default()),
             root: RefCell::new(root),
             root_nav: nav,
             dom: Rc::new(RefCell::new(pyro_dom::Dom::new())),
@@ -810,6 +823,7 @@ impl FrameHost {
             hidden_checked_at: Cell::new(None),
             pending_child_restores: RefCell::default(),
             snapshot_cache: RefCell::default(),
+            last_frame_docs_sync: RefCell::new(None),
             focus: RefCell::new(crate::focus::FocusState::new(page)),
         })
     }
@@ -849,6 +863,26 @@ impl FrameHost {
     pub fn has_children(&self) -> bool {
         !self.children.borrow().is_empty()
     }
+    /// Whether this frame host and all its child frames have no pending checkpoint work
+    /// (no pending objects/lazy frames/media policy/DOM peers, every child frame is loaded,
+    /// has no pending URL or image checkpoint work, and is quiet since last task).
+    pub(crate) fn frames_idle(&self) -> bool {
+        if self.media_policy_frames.get()
+            || !self.pending_objects.borrow().is_empty()
+            || !self.hidden_objects.borrow().is_empty()
+            || !self.lazy_frames.borrow().is_empty()
+            || !self.dom_peers.borrow().is_empty()
+        {
+            return false;
+        }
+        let Ok(children) = self.children.try_borrow() else { return false };
+        children.values().all(|c| {
+            c.main_frame.loaded
+                && !c.nav.has_pending_frame_url()
+                && !c.images.has_checkpoint_work()
+                && c.main_frame.page_dom.as_ref().is_none_or(|d| d.quiet_since_last_task())
+        })
+    }
     pub fn key(&self, id: &FrameId) -> Option<FrameKey> {
         self.key_of(&id.0)
     }
@@ -870,11 +904,40 @@ impl FrameHost {
             .collect()
     }
     pub fn owner(&self, node: NodeId) -> Option<FrameKey> {
-        self.children
+        self.owner_to_child
             .borrow()
-            .iter()
-            .find(|(_, d)| d.main_frame.owner == Some(node))
-            .map(|(id, _)| FrameKey { page: self.page, child: Some(*id) })
+            .get(&node)
+            .copied()
+            .map(|id| FrameKey { page: self.page, child: Some(id) })
+    }
+    /// Removes all child frames for bfcache parking and clears the tree indices.
+    pub(crate) fn take_children_for_bfcache(&self) -> BTreeMap<u64, DocumentState> {
+        self.children_by_parent.borrow_mut().clear();
+        self.owner_to_child.borrow_mut().clear();
+        *self.last_frame_docs_sync.borrow_mut() = None;
+        std::mem::take(&mut *self.children.borrow_mut())
+    }
+    /// Restores child frames from bfcache and rebuilds the tree indices in ascending ID order.
+    pub(crate) fn restore_children_from_bfcache(&self, children: BTreeMap<u64, DocumentState>) {
+        let root_id = self.root.borrow().id.0.clone();
+        let mut by_parent: rustc_hash::FxHashMap<Option<u64>, smallvec::SmallVec<[u64; 4]>> = Default::default();
+        let mut by_owner: rustc_hash::FxHashMap<NodeId, u64> = Default::default();
+        for (&id, state) in &children {
+            if let Some(parent_fid) = state.main_frame.parent.as_ref() {
+                let parent_key = if parent_fid.0 == root_id {
+                    None
+                } else {
+                    child_of_frame_id(&parent_fid.0)
+                };
+                by_parent.entry(parent_key).or_default().push(id);
+            }
+            if let Some(owner) = state.main_frame.owner {
+                by_owner.insert(owner, id);
+            }
+        }
+        *self.children.borrow_mut() = children;
+        *self.children_by_parent.borrow_mut() = by_parent;
+        *self.owner_to_child.borrow_mut() = by_owner;
     }
     /// Finds the host and key owning the child frame for container `node`, checking
     /// this host first and then sibling pages sharing its `Dom` (`dom_group`).
@@ -908,9 +971,10 @@ impl FrameHost {
         nav: Rc<PageNav>,
         world: Option<String>,
     ) -> Result<Realm, JsError> {
-        let frame = self.frame(key).ok_or(JsError::ContextDestroyed)?;
-        let proxy_key = proxy_key(&frame);
-        let dom = frame.page_dom.ok_or(JsError::ContextDestroyed)?;
+        let (frame_id, frame_origin, proxy_key, dom) = self
+            .with_frame(key, |f| (f.id.clone(), f.origin.clone(), proxy_key(f), f.page_dom.clone()))
+            .ok_or(JsError::ContextDestroyed)?;
+        let dom = dom.ok_or(JsError::ContextDestroyed)?;
         let class = self.window_class();
         let (scripts, bindings) = {
             let settings = self.settings.borrow();
@@ -922,25 +986,45 @@ impl FrameHost {
         let options = RealmOptions {
             name: world.clone().unwrap_or_default(),
             global_class: Some(class),
-            origin: Some(frame.origin.clone()),
+            origin: Some(frame_origin.clone()),
         };
-        // An isolated world that nothing fills when its document is made
-        // (no init script with any source, no binding) is made when first
-        // entered: Playwright's utility world, announced for every document
-        // (`Page.addScriptToEvaluateOnNewDocument` with an empty source,
-        // then `Page.createIsolatedWorld`), is entered only by its actions,
-        // and a realm costs about 1.3 ms of CPU (as much as the main world).
-        // The realm exists now, with its id and origin, for the events and
-        // lookups; its context, bindings and init scripts (all empty) come
-        // with its first `scope()`, wherever that happens.
-        let deferred = (world.is_some() || key.child.is_none())
+        // A realm that nothing fills when its document is made (no init script with any source,
+        // no binding) is made when first entered — for isolated worlds, top-level frames, AND
+        // child frames. Deferring child-frame realms avoids creating a full JS realm (~1.0-1.3ms)
+        // for initial about:blank and scriptless/untouched iframes until script runs or
+        // `contentWindow`/`contentDocument` is accessed.
+        let has_kept_same_origin_proxy = world.is_none()
+            && key.child.is_some_and(|child| {
+                self.window_proxies
+                    .borrow()
+                    .get(&child)
+                    .is_some_and(|kept| kept.entries.iter().any(|e| e.key == proxy_key))
+            });
+        let deferred = !has_kept_same_origin_proxy
             && bindings.is_empty()
             && scripts.iter().all(|script| script.source.trim().is_empty());
         if deferred {
+            if world.is_none() {
+                if let Some(child) = key.child {
+                    // Any previously materialized proxy of another origin for this child frame
+                    // must be shielded immediately on navigation commit, even before this new
+                    // document's realm is materialized.
+                    self.shield_other_proxies(child, &proxy_key)?;
+                    if nav.is_initial_blank() {
+                        dom.set_reusable_window(true);
+                    }
+                }
+            }
             let host = Rc::downgrade(self);
-            let (setup_nav, setup_dom, setup_world) = (nav, dom.clone(), world.clone());
+            let (setup_nav, setup_dom, setup_world, setup_proxy_key) =
+                (nav, dom.clone(), world.clone(), proxy_key);
             let setup: pyro_js::DeferredSetup = Box::new(move |realm: &Realm| {
                 let host = host.upgrade().ok_or(JsError::ContextDestroyed)?;
+                if setup_world.is_none() {
+                    if let Some(child) = key.child {
+                        host.keep_window_proxy(child, realm, setup_proxy_key.clone())?;
+                    }
+                }
                 host.setup_realm(realm, key, setup_nav, &setup_dom)?;
                 host.finish_realm(realm, key, &setup_world, &[], &[])
             });
@@ -949,7 +1033,7 @@ impl FrameHost {
                 dom.register_realm(&realm);
             }
             self.push_realm(key, world.clone(), &realm)?;
-            self.emit(PageEvent::RealmCreated { frame_id: frame.id, realm: realm.id(), world, origin: frame.origin });
+            self.emit(PageEvent::RealmCreated { frame_id, realm: realm.id(), world, origin: frame_origin });
             return Ok(realm);
         }
         // A main-world realm prepared while this thread was idle (see
@@ -957,7 +1041,7 @@ impl FrameHost {
         let spare = if world.is_none() { SPARE_REALM.with(|s| s.borrow_mut().take()) } else { None };
         let realm = match spare.filter(|r| !r.is_disposed()) {
             Some(realm) => {
-                realm.set_origin(Some(frame.origin.clone()));
+                realm.set_origin(Some(frame_origin.clone()));
                 realm
             }
             None => Engine::create_realm_in_current_thread(options)?,
@@ -975,7 +1059,7 @@ impl FrameHost {
         self.setup_realm(&realm, key, nav, &dom)?;
         self.push_realm(key, world.clone(), &realm)?;
         self.finish_realm(&realm, key, &world, &bindings, &scripts)?;
-        self.emit(PageEvent::RealmCreated { frame_id: frame.id, realm: realm.id(), world, origin: frame.origin });
+        self.emit(PageEvent::RealmCreated { frame_id, realm: realm.id(), world, origin: frame_origin });
         Ok(realm)
     }
     /// HTML Window reuse: the main-world `realm` of the frame's initial
@@ -1028,6 +1112,54 @@ impl FrameHost {
     /// new document again; the realm's own proxy is the origin's otherwise. The proxy of the origin the
     /// frame came from is shielded (`shield_proxy`): the new document must not be reachable through it, and
     /// scripts of the old origin keep one object that now answers as a cross-origin window.
+    /// Shields any unshielded proxies of other origins for `child` when a new document commits
+    /// with a deferred realm (so no new proxy is created yet, but old-origin proxies must stop
+    /// reaching the old document immediately).
+    fn shield_other_proxies(self: &Rc<Self>, child: u64, key: &str) -> Result<(), JsError> {
+        if !Realm::can_adopt_global_proxy() {
+            return Ok(());
+        }
+        let has_unshielded_other = self.window_proxies.borrow().get(&child).is_some_and(|kept| {
+            kept.entries.iter().any(|e| e.key != key && !e.shielded)
+        });
+        if !has_unshielded_other {
+            return Ok(());
+        }
+        let Some(mut kept) = self.window_proxies.borrow_mut().remove(&child) else {
+            return Ok(());
+        };
+        let result = (|| {
+            if !Realm::can_set_global_chain() {
+                kept.entries.retain(|e| e.key == key);
+                return Ok(());
+            }
+            let mut at = 0;
+            while at < kept.entries.len() {
+                if kept.entries[at].key == key || kept.entries[at].shielded {
+                    at += 1;
+                    continue;
+                }
+                self.shield_proxy(child, &kept.entries[at])?;
+                if kept.entries[at].key.starts_with("opaque:") {
+                    kept.entries.remove(at);
+                    continue;
+                }
+                kept.entries[at].shielded = true;
+                at += 1;
+            }
+            while kept.entries.len() > MAX_KEPT_PROXIES {
+                match kept.entries.iter().position(|e| e.shielded) {
+                    Some(oldest) => {
+                        kept.entries.remove(oldest);
+                    }
+                    None => break,
+                }
+            }
+            Ok(())
+        })();
+        self.window_proxies.borrow_mut().insert(child, kept);
+        result
+    }
     fn keep_window_proxy(self: &Rc<Self>, child: u64, realm: &Realm, key: String) -> Result<(), JsError> {
         if !Realm::can_adopt_global_proxy() {
             return Ok(());
@@ -1212,29 +1344,34 @@ impl FrameHost {
             // name through the same proxy (the ECMAScript builtins, and `DOMException`, which errors made by natives
             // are made from), minus the ones that run code (`eval`, `Function`, `WebAssembly`). `undefined`, `NaN`,
             // `Infinity` and `globalThis` cannot be deleted at all.
-            let sweep = scope.eval(
-                r#"(function (g, names) {
-  const keep = new Set([
-    "window","self","frames","length","top","opener","parent","closed","location","close","focus","blur",
-    "postMessage","DOMException","Object","Array","RegExp","Iterator","SuppressedError","DisposableStack",
-    "AsyncDisposableStack","String","Promise","BigInt","Symbol","Intl","Temporal","Reflect","Proxy",
-    "WeakMap","Set","Error","Date","Map","WeakSet","ArrayBuffer","SharedArrayBuffer","DataView","JSON",
-    "Number","Boolean","Math","Atomics","WeakRef","FinalizationRegistry","AggregateError","EvalError",
-    "RangeError","ReferenceError","SyntaxError","TypeError","URIError","Int8Array","Uint8Array",
-    "Uint8ClampedArray","Int16Array","Uint16Array","Int32Array","Uint32Array","Float16Array",
-    "Float32Array","Float64Array","BigInt64Array","BigUint64Array","isFinite","isNaN","parseFloat",
-    "parseInt","decodeURI","decodeURIComponent","encodeURI","encodeURIComponent","escape","unescape"
-  ]);
-  for (const k of names(g)) { if (!keep.has(k)) { try { delete g[k]; } catch (e) {} } }
-})"#,
-                Some("shield.js"),
-                1,
-            )?;
-            let names = object.get("getOwnPropertyNames")?;
-            sweep.as_object().ok_or(JsError::ContextDestroyed)?.call(
-                None,
-                &[scope.global().value(), names],
-            )?;
+            const SHIELD_KEEP: &[&str] = &[
+                "AggregateError", "Array", "ArrayBuffer", "AsyncDisposableStack", "Atomics",
+                "BigInt", "BigInt64Array", "BigUint64Array", "Boolean", "DOMException",
+                "DataView", "Date", "DisposableStack", "Error", "EvalError", "FinalizationRegistry",
+                "Float16Array", "Float32Array", "Float64Array", "Int16Array", "Int32Array",
+                "Int8Array", "Intl", "Iterator", "JSON", "Map", "Math", "Number", "Object",
+                "Promise", "Proxy", "RangeError", "ReferenceError", "Reflect", "RegExp", "Set",
+                "SharedArrayBuffer", "String", "SuppressedError", "Symbol", "SyntaxError",
+                "Temporal", "TypeError", "URIError", "Uint16Array", "Uint32Array", "Uint8Array",
+                "Uint8ClampedArray", "WeakMap", "WeakRef", "WeakSet", "blur", "close", "closed",
+                "decodeURI", "decodeURIComponent", "encodeURI", "encodeURIComponent", "escape",
+                "focus", "frames", "isFinite", "isNaN", "length", "location", "opener", "parent",
+                "parseFloat", "parseInt", "postMessage", "self", "top", "unescape", "window",
+            ];
+            let get_names = object.get("getOwnPropertyNames")?.as_object().ok_or(JsError::ContextDestroyed)?;
+            let global = scope.global();
+            if let Some(names_arr) = get_names.call(None, &[global.value()])?.as_object() {
+                let len = names_arr.get("length")?.to_number()? as u32;
+                for i in 0..len {
+                    if let Ok(v) = names_arr.get_index(i) {
+                        if let Ok(name) = v.to_string() {
+                            if SHIELD_KEEP.binary_search(&name.as_str()).is_err() {
+                                let _ = global.delete(&name);
+                            }
+                        }
+                    }
+                }
+            }
         }
         if !shield.adopt_global_proxy(&kept.proxy)? {
             return Err(JsError::ContextDestroyed);
@@ -1315,7 +1452,7 @@ impl FrameHost {
     }
 
     fn refresh_indices(self: &Rc<Self>, key: FrameKey) {
-        let realms = self.frame(key).map(|f| f.realms).unwrap_or_default();
+        let realms = self.with_frame(key, |f| f.realms.clone()).unwrap_or_default();
         // A deferred realm defines its indices when it is made.
         for world in realms.into_iter().filter(|w| !w.realm.is_deferred()) {
             if let Err(e) = window::refresh_frame_indices(&world.realm, self, key) {
@@ -1524,6 +1661,8 @@ impl FrameHost {
                 written_closed: false,
             },
         );
+        self.children_by_parent.borrow_mut().entry(parent.child).or_default().push(id);
+        self.owner_to_child.borrow_mut().insert(node, id);
         self.refresh_indices(parent);
         self.emit(PageEvent::FrameChildFrameCreated { parent: ancestor.id, frame_id: fid.clone() });
         let result = (|| {
@@ -1862,18 +2001,17 @@ impl FrameHost {
         let Some((frame_id, owner, parent_id)) = self.with_frame(key, |f| (f.id.clone(), f.owner, f.parent.clone())) else {
             return;
         };
-        let descendants: Vec<_> = self
-            .children
-            .borrow()
-            .iter()
-            .filter(|(_, d)| d.main_frame.parent.as_ref() == Some(&frame_id))
-            .map(|(id, _)| FrameKey { page: self.page, child: Some(*id) })
-            .collect();
+        let descendants = self.child_keys(key);
         for child in descendants {
             self.detach(child);
         }
         if let Some(id) = key.child {
             if let Some(owner) = owner {
+                let mut map = self.owner_to_child.borrow_mut();
+                if map.get(&owner) == Some(&id) {
+                    map.remove(&owner);
+                }
+                drop(map);
                 if let Ok(mut dom) = self.dom.try_borrow_mut() {
                     dom.set_frame_document(owner, None);
                 }
@@ -1882,11 +2020,25 @@ impl FrameHost {
             // document or a shield); only the frame's list of them goes.
             pyro_webapi::drop_reserved(&self.settings.borrow().services, &frame_id.0);
             self.window_proxies.borrow_mut().remove(&id);
+            *self.last_frame_docs_sync.borrow_mut() = None;
+            self.children_by_parent.borrow_mut().remove(&Some(id));
+            let parent = parent_id.and_then(|pid| self.key(&pid));
+            if let Some(p) = parent {
+                let mut by_parent = self.children_by_parent.borrow_mut();
+                if let Some(list) = by_parent.get_mut(&p.child) {
+                    if let Some(pos) = list.iter().position(|&c| c == id) {
+                        list.remove(pos);
+                    }
+                    if list.is_empty() {
+                        by_parent.remove(&p.child);
+                    }
+                }
+            }
             let removed = self.children.borrow_mut().remove(&id);
             if let Some(state) = removed {
                 self.retired.borrow_mut().push(state);
             }
-            if let Some(parent) = parent_id.and_then(|id| self.key(&id)) {
+            if let Some(parent) = parent {
                 self.refresh_indices(parent);
             }
         }
@@ -1930,14 +2082,7 @@ impl FrameHost {
     }
 
     pub fn retire_children(self: &Rc<Self>, parent: FrameKey) {
-        let Some(frame) = self.frame(parent) else { return };
-        let keys: Vec<_> = self
-            .children
-            .borrow()
-            .iter()
-            .filter(|(_, d)| d.main_frame.parent.as_ref() == Some(&frame.id))
-            .map(|(id, _)| FrameKey { page: self.page, child: Some(*id) })
-            .collect();
+        let keys = self.child_keys(parent);
         for key in keys {
             self.detach(key);
         }
@@ -2285,12 +2430,12 @@ impl Browser {
 
 impl FrameHost {
     pub(crate) fn same_origin(&self, a: FrameKey, b: FrameKey) -> bool {
-        let (Some(a), Some(b)) = (self.frame(a), self.frame(b)) else { return false };
-        frames_same_origin(&a, &b)
+        self.with_frame(a, |fa| self.with_frame(b, |fb| frames_same_origin(fa, fb)).unwrap_or(false))
+            .unwrap_or(false)
     }
     pub(crate) fn same_origin_domain(&self, a: FrameKey, b: FrameKey) -> bool {
-        let (Some(a), Some(b)) = (self.frame(a), self.frame(b)) else { return false };
-        frames_same_origin_domain(&a, &b)
+        self.with_frame(a, |fa| self.with_frame(b, |fb| frames_same_origin_domain(fa, fb)).unwrap_or(false))
+            .unwrap_or(false)
     }
 
     /// Attached ancestor frame keys sharing `key`'s exact HTML origin (nearest first).
@@ -2500,7 +2645,10 @@ impl FrameHost {
     }
 
     pub(crate) fn parent_key(&self, key: FrameKey) -> FrameKey {
-        self.frame(key).and_then(|f| f.parent).and_then(|id| self.key(&id)).unwrap_or(key)
+        self.with_frame(key, |f| f.parent.clone())
+            .flatten()
+            .and_then(|id| self.key(&id))
+            .unwrap_or(key)
     }
     /// HTML "allowed by sandboxing to navigate" for frame `source` navigating frame `target` of
     /// this page, with or without transient activation: a sandbox navigates only its own frame
@@ -2535,13 +2683,11 @@ impl FrameHost {
         if !self.has_children() {
             return FrameKeys::new();
         }
-        let Some(id) = self.with_frame(key, |f| f.id.clone()) else { return FrameKeys::new() };
-        self.children
-            .borrow()
-            .iter()
-            .filter(|(_, d)| d.main_frame.parent.as_ref() == Some(&id))
-            .map(|(id, _)| FrameKey { page: self.page, child: Some(*id) })
-            .collect()
+        let by_parent = self.children_by_parent.borrow();
+        let Some(ids) = by_parent.get(&key.child) else {
+            return FrameKeys::new();
+        };
+        ids.iter().map(|&id| FrameKey { page: self.page, child: Some(id) }).collect()
     }
 
     /// HTML "document-tree child navigables": child frames whose container element
@@ -2552,12 +2698,12 @@ impl FrameHost {
         if all.is_empty() {
             return all;
         }
-        let Some(page_dom) = self.frame(key).and_then(|f| f.page_dom) else { return all };
+        let Some(page_dom) = self.page_dom(key) else { return all };
         let dom = page_dom.dom.borrow();
         let doc = page_dom.document();
         all.into_iter()
             .filter(|&child| {
-                let owner = self.frame(child).and_then(|f| f.owner);
+                let owner = self.with_frame(child, |f| f.owner).flatten();
                 owner.is_none_or(|el| dom.root_node(el, false).ok() == Some(doc))
             })
             .collect()
@@ -2570,11 +2716,11 @@ impl FrameHost {
         if out.len() <= 1 {
             return out;
         }
-        let Some(page_dom) = self.frame(key).and_then(|f| f.page_dom) else { return out };
+        let Some(page_dom) = self.page_dom(key) else { return out };
         let dom = page_dom.dom.borrow();
         out.sort_by(|&a, &b| {
-            let oa = self.frame(a).and_then(|f| f.owner);
-            let ob = self.frame(b).and_then(|f| f.owner);
+            let oa = self.with_frame(a, |f| f.owner).flatten();
+            let ob = self.with_frame(b, |f| f.owner).flatten();
             match (oa, ob) {
                 (Some(x), Some(y)) if x != y => {
                     if dom.compare_document_position(x, y).is_ok_and(|pos| pos & 4 != 0) {
@@ -2589,9 +2735,11 @@ impl FrameHost {
         out
     }
     pub fn realm(self: &Rc<Self>, key: FrameKey, world: Option<&str>) -> Result<Realm, JsError> {
-        let frame = self.frame(key).ok_or(JsError::ContextDestroyed)?;
-        if let Some(realm) = frame.realms.iter().find(|r| r.world.as_deref() == world) {
-            return Ok(realm.realm.clone());
+        let existing = self
+            .with_frame(key, |f| f.realms.iter().find(|r| r.world.as_deref() == world).map(|r| r.realm.clone()))
+            .ok_or(JsError::ContextDestroyed)?;
+        if let Some(realm) = existing {
+            return Ok(realm);
         }
         let nav = match key.child {
             None => self.root_nav.clone(),
@@ -2605,9 +2753,8 @@ impl FrameHost {
         self.with_frame(key, |f| f.realms.iter().any(|r| r.realm.id() == realm)).unwrap_or(false)
     }
     pub(crate) fn world_of(&self, source: FrameKey, realm: pyro_js::RealmId) -> Result<Option<String>, JsError> {
-        self.frame(source)
-            .and_then(|f| f.realms.into_iter().find(|r| r.realm.id() == realm))
-            .map(|r| r.world)
+        self.with_frame(source, |f| f.realms.iter().find(|r| r.realm.id() == realm).map(|r| r.world.clone()))
+            .flatten()
             .ok_or(JsError::ContextDestroyed)
     }
     /// Realms of `realm`'s world in the frames of this tree other than `source`.
@@ -3126,7 +3273,9 @@ impl FrameHost {
     /// the target name `key`, as `foreign_window` gives it; `None` for none.
     /// The child window of `parent` whose target name is `name`, if there is one.
     fn named_child(&self, parent: FrameKey, name: &str) -> Option<FrameKey> {
-        self.document_tree_child_keys(parent).into_iter().find(|c| self.frame(*c).is_some_and(|f| f.name == name))
+        self.document_tree_child_keys(parent)
+            .into_iter()
+            .find(|c| self.with_frame(*c, |f| f.name == name).unwrap_or(false))
     }
 
     pub(crate) fn foreign_child<'s>(
@@ -3141,7 +3290,7 @@ impl FrameHost {
         let child = match index {
             Some(i) => children.get(i as usize).copied(),
             None if key.is_empty() => None,
-            None => children.iter().copied().find(|c| self.frame(*c).is_some_and(|f| f.name == key)),
+            None => children.iter().copied().find(|c| self.with_frame(*c, |f| f.name == key).unwrap_or(false)),
         };
         child.map(|child| self.foreign_window(s, child, accessor)).transpose()
     }
