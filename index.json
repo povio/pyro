@@ -15,5 +15,22 @@
       "mutate2k": 2.4,
       "pdfAvoid": 4.3495
     }
+  },
+  {
+    "sha": "3303976b33a7eb0ea39bdb34c68728e1d8991719",
+    "shortSha": "3303976b3",
+    "date": "2026-12-17T11:32:22+01:00",
+    "subject": "fix(render,blitz-dom): preserve registered @font-face fonts in replace_font_ctx (#564)",
+    "host": "Ubuntu 24.04.5 LTS x64 (4 CPUs, Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz)",
+    "event": "push",
+    "runId": "50032391788",
+    "keyMetrics": {
+      "dom2k": 12.164,
+      "targetLifecycle": 0.8828,
+      "pwFlow": 32.6148,
+      "getByRole": 0.08,
+      "mutate2k": 2.76,
+      "pdfAvoid": 4.4745
+    }
   }
 ]
