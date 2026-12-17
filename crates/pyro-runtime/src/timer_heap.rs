@@ -1,15 +1,14 @@
-//! The timer deadlines: a min-heap of (deadline, sequence, timer).
+//! The timer deadlines: a binary min-heap of `(stored_ns, sequence, timer)`.
 //!
-//! Shifting every deadline by the same amount (virtual time) keeps the heap
-//! order, so it is done in place instead of `BinaryHeap`'s take-apart and
-//! rebuild (3.3x faster over 50k timers). Pops go bottom-up (Floyd).
+//! Deadlines are stored as shifted nanoseconds (`i64`) relative to the loop's
+//! origin so virtual-time shifts (`advance_timers` / `delay_timers`) are O(1)
+//! without touching the heap. Pops go bottom-up (Floyd).
 //! Binary: a 4-ary layout measured ~25% slower to pop over 300k timers on
 //! an M1 Pro (more deadline comparisons per level outweighed the halved
 //! depth).
 use super::TimerId;
-use std::time::{Duration, Instant};
 
-pub(super) type Deadline = (Instant, u64, TimerId);
+pub(super) type Deadline = (i64, u64, TimerId);
 
 /// Children per node.
 const ARITY: usize = 2;
@@ -27,6 +26,11 @@ fn less(a: &Deadline, b: &Deadline) -> bool {
 
 impl TimerHeap {
     #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.v.is_empty()
+    }
+
+    #[inline]
     pub(super) fn len(&self) -> usize {
         self.v.len()
     }
@@ -36,11 +40,13 @@ impl TimerHeap {
         self.v.first()
     }
 
+    #[inline]
     pub(super) fn push(&mut self, d: Deadline) {
         self.v.push(d);
         self.sift_up(self.v.len() - 1);
     }
 
+    #[inline]
     pub(super) fn pop(&mut self) -> Option<Deadline> {
         let last = self.v.pop()?;
         if self.v.is_empty() {
@@ -74,28 +80,6 @@ impl TimerHeap {
     pub(super) fn retain(&mut self, keep: impl FnMut(&Deadline) -> bool) {
         self.v.retain(keep);
         self.heapify();
-    }
-
-    /// Every deadline `by` sooner (saturating at the clock's origin).
-    pub(super) fn advance(&mut self, by: Duration) {
-        let mut saturated = false;
-        for d in &mut self.v {
-            match d.0.checked_sub(by) {
-                Some(at) => d.0 = at,
-                None => saturated = true,
-            }
-        }
-        // A deadline that could not move breaks the uniform shift.
-        if saturated {
-            self.heapify();
-        }
-    }
-
-    /// Every deadline `by` later.
-    pub(super) fn delay(&mut self, by: Duration) {
-        for d in &mut self.v {
-            d.0 += by;
-        }
     }
 
     #[cfg(test)]
@@ -156,11 +140,10 @@ impl TimerHeap {
 mod tests {
     use super::*;
 
-    /// Pops in (deadline, sequence) order through pushes, pops, retains and
-    /// shifts, matching a sorted reference.
+    /// Pops in (deadline, sequence) order through pushes, pops, and retains,
+    /// matching a sorted reference.
     #[test]
     fn heap_pops_in_deadline_then_sequence_order() {
-        let base = Instant::now();
         let mut h = TimerHeap::default();
         let mut reference: Vec<Deadline> = Vec::new();
         let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -171,7 +154,7 @@ mod tests {
             x
         };
         for seq in 0..5000u64 {
-            let d = (base + Duration::from_micros(rand() % 200), seq, TimerId(seq as u32));
+            let d = ((rand() % 200) as i64 * 1_000, seq, TimerId(seq as u32));
             h.push(d);
             reference.push(d);
             if rand() % 3 == 0 {
@@ -182,11 +165,6 @@ mod tests {
         assert!(h.is_heap());
         h.retain(|d| d.1 % 7 != 0);
         reference.retain(|d| d.1 % 7 != 0);
-        h.delay(Duration::from_secs(1));
-        h.advance(Duration::from_millis(500));
-        for d in &mut reference {
-            d.0 = d.0 + Duration::from_secs(1) - Duration::from_millis(500);
-        }
         assert!(h.is_heap());
         reference.sort_by_key(|d| (d.0, d.1));
         assert_eq!(h.len(), reference.len());
