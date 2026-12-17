@@ -288,6 +288,42 @@ struct Batch {
     resources: Resources,
     ops: u32,
     active_clips: Vec<ClipPath>,
+    has_non_src_over: bool,
+    target_transparent: bool,
+    seeded_pixmap: bool,
+    blend_mode: peniko::BlendMode,
+}
+
+impl Batch {
+    fn new(ctx: RenderContext) -> Box<Self> {
+        Box::new(Self {
+            ctx,
+            resources: Resources::new(),
+            ops: 0,
+            active_clips: Vec::new(),
+            has_non_src_over: false,
+            target_transparent: false,
+            seeded_pixmap: false,
+            blend_mode: peniko::BlendMode::default(),
+        })
+    }
+
+    fn pop_all_clips(&mut self) {
+        for _ in 0..self.active_clips.len() {
+            self.ctx.pop_clip();
+        }
+        self.active_clips.clear();
+    }
+
+    fn reset(&mut self) {
+        self.ctx.reset();
+        self.ops = 0;
+        self.active_clips.clear();
+        self.has_non_src_over = false;
+        self.target_transparent = false;
+        self.seeded_pixmap = false;
+        self.blend_mode = peniko::BlendMode::default();
+    }
 }
 
 #[derive(Clone)]
@@ -337,6 +373,7 @@ impl OwnedDrawState {
 #[derive(Clone)]
 enum LayerOp {
     Fill { path: BezPath, evenodd: bool, paint: Paint, state: OwnedDrawState },
+    FillRect { rect: Rect, paint: Paint, state: OwnedDrawState },
     Stroke { path: BezPath, stroke: Stroke, paint: Paint, state: OwnedDrawState },
     DrawImage { image: Bitmap, src: Rect, dst: Rect, state: OwnedDrawState },
     DrawTransparent { width: u32, height: u32, src: Rect, dst: Rect, state: OwnedDrawState },
@@ -468,8 +505,22 @@ pub fn allocated_bytes() -> usize {
 }
 
 fn settings(width: u16, height: u16) -> RenderContext {
-    // One thread: a page's canvas work stays on its thread, like its JS.
+    // One thread: scratch and small canvas work stays on its thread.
     let settings = RenderSettings { num_threads: 0, ..RenderSettings::default() };
+    RenderContext::new_with(width, height, settings)
+}
+
+fn batch_settings(width: u16, height: u16) -> RenderContext {
+    // Multi-thread large canvases (>= 800x600) outside fork-safe mode; the batch
+    // RenderContext (and its pool) is reused across frames.
+    let pixels = u64::from(width) * u64::from(height);
+    let num_threads = if pixels >= 800 * 600 && !crate::fonts::fork_safe_fonts() {
+        std::thread::available_parallelism()
+            .map_or(0, |n| n.get().saturating_sub(1).clamp(0, 6) as u16)
+    } else {
+        0
+    };
+    let settings = RenderSettings { num_threads, ..RenderSettings::default() };
     RenderContext::new_with(width, height, settings)
 }
 
@@ -621,6 +672,24 @@ impl Surface {
         self.cached_clip = None;
     }
 
+    /// HTML `beginLayer()` without a filter: skips recording per-draw `LayerOp` clones.
+    pub fn begin_layer_unfiltered(&mut self) {
+        self.flush();
+        self.materialize_clean();
+        self.materialize_opaque();
+        let parent = LayerFrame {
+            pixmap: self.pixmap.take(),
+            batch: self.batch.take(),
+            ops: None,
+            clean: self.clean,
+        };
+        self.layers.push(parent);
+        self.clean = true;
+        self.straight = None;
+        self.premul = None;
+        self.cached_clip = None;
+    }
+
     /// HTML `endLayer()`: the innermost layer is drawn onto its parent, whole and in device
     /// space, with `state`'s alpha, composite operator, shadow, clip and filter (the layer's
     /// own transform is already in its pixels, so `state.transform` is only used for the
@@ -738,6 +807,23 @@ impl Surface {
             return;
         }
         let whole = Rect::new(0.0, 0.0, f64::from(self.width), f64::from(self.height));
+        // Zero-copy swap when parent is empty and layer composites 1:1 with SourceOver at full alpha.
+        if ctx_filter.is_none()
+            && state.shadow.is_none()
+            && state.clip.is_empty()
+            && state.composite == Composite::SourceOver
+            && (draw_alpha - 1.0).abs() < 1e-6
+            && (self.pixmap.is_none() || self.clean)
+            && self.batch.as_ref().is_none_or(|b| b.ops == 0)
+            && !(self.opaque && self.layers.is_empty())
+        {
+            if let Some(layer_bmp) = layer {
+                self.pixmap = Some(layer_bmp);
+                self.clean = false;
+                self.changed();
+                return;
+            }
+        }
         // One layer pixel lands on one canvas pixel: nothing to smooth.
         let state = DrawState {
             transform: Affine::IDENTITY,
@@ -872,27 +958,57 @@ impl Surface {
     pub fn flush(&mut self) {
         let Some(mut batch) = self.batch.take() else { return };
         if batch.ops > 0 {
-            for _ in 0..batch.active_clips.len() {
-                batch.ctx.pop_clip();
-            }
-            batch.active_clips.clear();
+            batch.pop_all_clips();
             let was_clean = self.clean;
             let opaque = self.opaque && self.layers.is_empty();
-            let pixmap_opt = if was_clean { self.pixmap_mut_for_overwrite() } else { self.pixmap_mut() };
-            if let Some(pixmap) = pixmap_opt {
-                batch.ctx.flush();
-                let target_init = if was_clean {
+            let need_force_opaque = batch.has_non_src_over;
+            if batch.seeded_pixmap {
+                if let Some((w, h)) = self.drawable() {
+                    let mut dst = take_scratch_pixmap(&mut self.scratch_pixmap, w, h);
+                    batch.ctx.flush();
+                    let settings = RasterizerSettings {
+                        target_init: TargetInit::Clear(Color::TRANSPARENT),
+                        ..RasterizerSettings::default()
+                    };
+                    batch.ctx.render_with(&mut dst, &mut batch.resources, settings);
+                    // Drop batch's Arc<Pixmap> reference to the old self.pixmap before swapping.
+                    batch.reset();
+                    self.clean = false;
+                    if let Some(p) = self.pixmap.as_mut().and_then(|b| Arc::get_mut(&mut b.pixmap)) {
+                        std::mem::swap(p, &mut dst);
+                        self.scratch_pixmap = Some(dst);
+                    } else if let Some(bmp) = Bitmap::new(dst) {
+                        self.pixmap = Some(bmp);
+                    }
+                    if need_force_opaque {
+                        self.force_opaque();
+                    }
+                } else {
+                    batch.reset();
+                }
+            } else {
+                let target_init = if batch.target_transparent {
+                    TargetInit::Clear(Color::TRANSPARENT)
+                } else if was_clean {
                     TargetInit::Clear(if opaque { Color::BLACK } else { Color::TRANSPARENT })
                 } else {
                     TargetInit::SrcOver
                 };
-                let settings = RasterizerSettings { target_init, ..RasterizerSettings::default() };
-                batch.ctx.render_with(pixmap, &mut batch.resources, settings);
+                let pixmap_opt = if was_clean || batch.target_transparent {
+                    self.pixmap_mut_for_overwrite()
+                } else {
+                    self.pixmap_mut()
+                };
+                if let Some(pixmap) = pixmap_opt {
+                    batch.ctx.flush();
+                    let settings = RasterizerSettings { target_init, ..RasterizerSettings::default() };
+                    batch.ctx.render_with(pixmap, &mut batch.resources, settings);
+                }
+                batch.reset();
+                if need_force_opaque {
+                    self.force_opaque();
+                }
             }
-            batch.ctx.reset();
-            batch.ops = 0;
-            // (Batched draws are all source-over: onto an opaque bitmap that leaves every alpha at
-            // 255, with no pass over the bitmap here; `an_opaque_surface_stays_opaque_under_antialiasing`.)
         }
         self.batch = Some(batch);
     }
@@ -974,180 +1090,7 @@ impl Surface {
     pub fn fill(&mut self, path: &BezPath, evenodd: bool, paint: &Paint, state: &DrawState<'_>) {
         if let Some(r) = axis_aligned_rect(path) {
             if rect_within_guard(r, self.width, self.height) {
-                self.record_layer_op(|| LayerOp::Fill {
-                    path: path.clone(),
-                    evenodd,
-                    paint: paint.clone(),
-                    state: OwnedDrawState::from_ref(state),
-                });
-                let has_filter = state.filter.is_some() && FILTER_RENDERER.get().is_some();
-                if let Paint::Color(color) = *paint {
-                    if !has_filter && state.alpha.is_finite() {
-                        if let Some(clip_box) = integer_clip_rect(state.clip, self.width, self.height) {
-                            let (cx0, cy0, cx1, cy1) = clip_box;
-                            if let Some(shadow) = state.visible_shadow() {
-                                let op = state.composite;
-                                if composite::is_porter_duff(op)
-                                    && composite::bounded(op)
-                                    && r.x0.fract() == 0.0
-                                    && r.y0.fract() == 0.0
-                                    && r.x1.fract() == 0.0
-                                    && r.y1.fract() == 0.0
-                                    && shadow.offset.x.fract() == 0.0
-                                    && shadow.offset.y.fract() == 0.0
-                                {
-                                    if cx0 >= cx1
-                                        || cy0 >= cy1
-                                        || r.x0 >= r.x1
-                                        || r.y0 >= r.y1
-                                        || (state.alpha <= 0.0 && op == Composite::SourceOver)
-                                    {
-                                        return;
-                                    }
-                                    self.flush();
-                                    let Some((w, h)) = self.drawable() else { return };
-                                    let (uw, uh) = (usize::from(w), usize::from(h));
-                                    let Some(pixmap) = self.pixmap_mut() else { return };
-                                    let alpha = state.alpha.clamp(0.0, 1.0);
-                                    let far = 2.0 * (1e6 + 64.0 * f64::from(w.max(h)));
-                                    if shadow.offset.x.abs() <= far && shadow.offset.y.abs() <= far {
-                                        let ox = shadow.offset.x as i64;
-                                        let oy = shadow.offset.y as i64;
-                                        let shifted = (
-                                            r.x0 as i64 + ox,
-                                            r.y0 as i64 + oy,
-                                            r.x1 as i64 + ox,
-                                            r.y1 as i64 + oy,
-                                        );
-                                        let src_alpha = color.components[3].clamp(0.0, 1.0);
-                                        composite::shadow_solid_rect_apply(
-                                            pixmap.data_as_u8_slice_mut(),
-                                            uw,
-                                            uh,
-                                            shifted,
-                                            clip_box,
-                                            src_alpha,
-                                            alpha,
-                                            op,
-                                            &shadow,
-                                        );
-                                    }
-                                    if let Some((x0, y0, x1, y1)) =
-                                        integer_rect_clamped(r, u32::from(w), u32::from(h))
-                                    {
-                                        if x0 < x1 && y0 < y1 {
-                                            let sp = color.premultiply().to_rgba8().to_u8_array();
-                                            composite::fill_solid_rect_clipped(
-                                                pixmap.data_as_u8_slice_mut(),
-                                                uw,
-                                                uh,
-                                                (x0, y0, x1, y1),
-                                                clip_box,
-                                                sp,
-                                                alpha,
-                                                op,
-                                            );
-                                        }
-                                    }
-                                    self.force_opaque_in(Some(clip_box));
-                                    self.changed();
-                                    return;
-                                }
-                            } else if let Some((x0, y0, x1, y1)) = integer_rect_clamped(r, self.width, self.height) {
-                                if cx0 >= cx1 || cy0 >= cy1 {
-                                    return;
-                                }
-                                if state.composite == Composite::SourceOver {
-                                    if state.alpha <= 0.0 {
-                                        return;
-                                    }
-                                    let bx0 = x0.max(cx0);
-                                    let by0 = y0.max(cy0);
-                                    let bx1 = x1.min(cx1);
-                                    let by1 = y1.min(cy1);
-                                    if bx0 >= bx1 || by0 >= by1 {
-                                        return;
-                                    }
-                                    if self.batch.as_ref().is_none_or(|b| b.ops == 0) {
-                                        let Some((w, h)) = self.drawable() else { return };
-                                        let (uw, uh) = (usize::from(w), usize::from(h));
-                                        let sp = color.multiply_alpha(state.alpha).premultiply().to_rgba8().to_u8_array();
-                                        let full_overwrite =
-                                            sp[3] == 255 && bx0 == 0 && by0 == 0 && bx1 == uw && by1 == uh;
-                                        let Some(pixmap) = (if full_overwrite {
-                                            self.pixmap_mut_for_overwrite()
-                                        } else {
-                                            self.pixmap_mut()
-                                        }) else {
-                                            return;
-                                        };
-                                        composite::fill_solid_rect_clipped(
-                                            pixmap.data_as_u8_slice_mut(),
-                                            uw,
-                                            uh,
-                                            (bx0, by0, bx1, by1),
-                                            clip_box,
-                                            sp,
-                                            1.0,
-                                            Composite::SourceOver,
-                                        );
-                                        self.changed();
-                                        return;
-                                    }
-                                } else {
-                                    self.flush();
-                                    let Some((w, h)) = self.drawable() else { return };
-                                    let (uw, uh) = (usize::from(w), usize::from(h));
-                                    let op = state.composite;
-                                    let full_overwrite = op == Composite::Copy
-                                        && x0 == 0
-                                        && y0 == 0
-                                        && x1 == uw
-                                        && y1 == uh
-                                        && clip_box == (0, 0, uw, uh);
-                                    let Some(pixmap) = (if full_overwrite {
-                                        self.pixmap_mut_for_overwrite()
-                                    } else {
-                                        self.pixmap_mut()
-                                    }) else {
-                                        return;
-                                    };
-                                    let sp = color.premultiply().to_rgba8().to_u8_array();
-                                    composite::fill_solid_rect_clipped(
-                                        pixmap.data_as_u8_slice_mut(),
-                                        uw,
-                                        uh,
-                                        (x0, y0, x1, y1),
-                                        clip_box,
-                                        sp,
-                                        state.alpha.clamp(0.0, 1.0),
-                                        op,
-                                    );
-                                    let dirty = if composite::bounded(op) {
-                                        Some((x0.max(cx0), y0.max(cy0), x1.min(cx1), y1.min(cy1)))
-                                    } else {
-                                        Some(clip_box)
-                                    };
-                                    self.force_opaque_in(dirty);
-                                    self.changed();
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                }
-                let rule = if evenodd { Fill::EvenOdd } else { Fill::NonZero };
-                self.draw_ref(
-                    PaintRef::from_paint(paint),
-                    state,
-                    Affine::IDENTITY,
-                    &mut || Some(r),
-                    true,
-                    &mut |ctx, _| {
-                        ctx.set_fill_rule(rule);
-                        ctx.fill_rect(&r);
-                    },
-                );
+                self.fill_rect(r, paint, state);
                 return;
             }
         }
@@ -1169,6 +1112,189 @@ impl Surface {
             &mut |ctx, _| {
                 ctx.set_fill_rule(rule);
                 ctx.fill_path(&path);
+            },
+        );
+    }
+
+    /// Fills an axis-aligned rectangle `rect` (device coordinates), using direct pixel
+    /// writes or `vello_cpu`'s `fill_rect` fast path.
+    pub fn fill_rect(&mut self, rect: Rect, paint: &Paint, state: &DrawState<'_>) {
+        let r = rect.abs();
+        if r.width() == 0.0 || r.height() == 0.0 {
+            return;
+        }
+        self.record_layer_op(|| LayerOp::FillRect {
+            rect: r,
+            paint: paint.clone(),
+            state: OwnedDrawState::from_ref(state),
+        });
+        let has_filter = state.filter.is_some() && FILTER_RENDERER.get().is_some();
+        if let Paint::Color(color) = *paint {
+            if !has_filter && state.alpha.is_finite() {
+                if let Some(clip_box) = integer_clip_rect(state.clip, self.width, self.height) {
+                    let (cx0, cy0, cx1, cy1) = clip_box;
+                    if let Some(shadow) = state.visible_shadow() {
+                        let op = state.composite;
+                        if composite::is_porter_duff(op)
+                            && composite::bounded(op)
+                            && r.x0.fract() == 0.0
+                            && r.y0.fract() == 0.0
+                            && r.x1.fract() == 0.0
+                            && r.y1.fract() == 0.0
+                            && shadow.offset.x.fract() == 0.0
+                            && shadow.offset.y.fract() == 0.0
+                        {
+                            if cx0 >= cx1
+                                || cy0 >= cy1
+                                || r.x0 >= r.x1
+                                || r.y0 >= r.y1
+                                || (state.alpha <= 0.0 && op == Composite::SourceOver)
+                            {
+                                return;
+                            }
+                            self.flush();
+                            let Some((w, h)) = self.drawable() else { return };
+                            let (uw, uh) = (usize::from(w), usize::from(h));
+                            let Some(pixmap) = self.pixmap_mut() else { return };
+                            let alpha = state.alpha.clamp(0.0, 1.0);
+                            let far = 2.0 * (1e6 + 64.0 * f64::from(w.max(h)));
+                            if shadow.offset.x.abs() <= far && shadow.offset.y.abs() <= far {
+                                let ox = shadow.offset.x as i64;
+                                let oy = shadow.offset.y as i64;
+                                let shifted = (
+                                    r.x0 as i64 + ox,
+                                    r.y0 as i64 + oy,
+                                    r.x1 as i64 + ox,
+                                    r.y1 as i64 + oy,
+                                );
+                                let src_alpha = color.components[3].clamp(0.0, 1.0);
+                                composite::shadow_solid_rect_apply(
+                                    pixmap.data_as_u8_slice_mut(),
+                                    uw,
+                                    uh,
+                                    shifted,
+                                    clip_box,
+                                    src_alpha,
+                                    alpha,
+                                    op,
+                                    &shadow,
+                                );
+                            }
+                            if let Some((x0, y0, x1, y1)) =
+                                integer_rect_clamped(r, u32::from(w), u32::from(h))
+                            {
+                                if x0 < x1 && y0 < y1 {
+                                    let sp = color.premultiply().to_rgba8().to_u8_array();
+                                    composite::fill_solid_rect_clipped(
+                                        pixmap.data_as_u8_slice_mut(),
+                                        uw,
+                                        uh,
+                                        (x0, y0, x1, y1),
+                                        clip_box,
+                                        sp,
+                                        alpha,
+                                        op,
+                                    );
+                                }
+                            }
+                            self.force_opaque_in(Some(clip_box));
+                            self.changed();
+                            return;
+                        }
+                    } else if let Some((x0, y0, x1, y1)) = integer_rect_clamped(r, self.width, self.height) {
+                        if cx0 >= cx1 || cy0 >= cy1 {
+                            return;
+                        }
+                        if state.composite == Composite::SourceOver {
+                            if state.alpha <= 0.0 {
+                                return;
+                            }
+                            let bx0 = x0.max(cx0);
+                            let by0 = y0.max(cy0);
+                            let bx1 = x1.min(cx1);
+                            let by1 = y1.min(cy1);
+                            if bx0 >= bx1 || by0 >= by1 {
+                                return;
+                            }
+                            if self.batch.as_ref().is_none_or(|b| b.ops == 0) {
+                                let Some((w, h)) = self.drawable() else { return };
+                                let (uw, uh) = (usize::from(w), usize::from(h));
+                                let sp = color.multiply_alpha(state.alpha).premultiply().to_rgba8().to_u8_array();
+                                let full_overwrite =
+                                    sp[3] == 255 && bx0 == 0 && by0 == 0 && bx1 == uw && by1 == uh;
+                                let Some(pixmap) = (if full_overwrite {
+                                    self.pixmap_mut_for_overwrite()
+                                } else {
+                                    self.pixmap_mut()
+                                }) else {
+                                    return;
+                                };
+                                composite::fill_solid_rect_clipped(
+                                    pixmap.data_as_u8_slice_mut(),
+                                    uw,
+                                    uh,
+                                    (bx0, by0, bx1, by1),
+                                    clip_box,
+                                    sp,
+                                    1.0,
+                                    Composite::SourceOver,
+                                );
+                                self.changed();
+                                return;
+                            }
+                        } else if self.batch.as_ref().is_none_or(|b| b.ops == 0)
+                            || batchable_blend_mode(state.composite, &PaintRef::Color(color), state.alpha).is_none()
+                        {
+                            self.flush();
+                            let Some((w, h)) = self.drawable() else { return };
+                            let (uw, uh) = (usize::from(w), usize::from(h));
+                            let op = state.composite;
+                            let full_overwrite = op == Composite::Copy
+                                && x0 == 0
+                                && y0 == 0
+                                && x1 == uw
+                                && y1 == uh
+                                && clip_box == (0, 0, uw, uh);
+                            let Some(pixmap) = (if full_overwrite {
+                                self.pixmap_mut_for_overwrite()
+                            } else {
+                                self.pixmap_mut()
+                            }) else {
+                                return;
+                            };
+                            let sp = color.premultiply().to_rgba8().to_u8_array();
+                            composite::fill_solid_rect_clipped(
+                                pixmap.data_as_u8_slice_mut(),
+                                uw,
+                                uh,
+                                (x0, y0, x1, y1),
+                                clip_box,
+                                sp,
+                                state.alpha.clamp(0.0, 1.0),
+                                op,
+                            );
+                            let dirty = if composite::bounded(op) {
+                                Some((x0.max(cx0), y0.max(cy0), x1.min(cx1), y1.min(cy1)))
+                            } else {
+                                Some(clip_box)
+                            };
+                            self.force_opaque_in(dirty);
+                            self.changed();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        self.draw_ref(
+            PaintRef::from_paint(paint),
+            state,
+            Affine::IDENTITY,
+            &mut || Some(r),
+            true,
+            &mut |ctx, _| {
+                ctx.set_fill_rule(Fill::NonZero);
+                ctx.fill_rect(&r);
             },
         );
     }
@@ -1253,9 +1379,7 @@ impl Surface {
                 let tol = (0.05 / scale.max(1e-3)).min(0.05);
                 let expanded =
                     kurbo::stroke(user.elements().iter().copied(), &eff_stroke, &kurbo::StrokeOpts::default(), tol);
-                let mut flat = BezPath::new();
-                kurbo::flatten(expanded.elements().iter().copied(), tol, |el| flat.push(el));
-                Some(flat)
+                Some(expanded)
             } else {
                 None
             }
@@ -1557,9 +1681,7 @@ impl Surface {
             // buffer is deferred via `self.clean` so the next `flush()` overwrites directly with
             // `TargetInit::Clear`.
             if let Some(batch) = self.batch.as_mut() {
-                batch.ctx.reset();
-                batch.ops = 0;
-                batch.active_clips.clear();
+                batch.reset();
             }
             let unique = self.pixmap.as_mut().is_some_and(|b| Arc::get_mut(&mut b.pixmap).is_some());
             if !unique {
@@ -1825,36 +1947,95 @@ impl Surface {
         clip_pattern_band: bool,
         draw: &mut dyn FnMut(&mut RenderContext, &mut Resources),
     ) {
-        if !state.alpha.is_finite() || state.alpha <= 0.0 && state.composite == Composite::SourceOver {
+        if !state.alpha.is_finite() {
             return;
         }
-        let Some((w, h)) = self.reserve() else { return };
         let shadow = state.visible_shadow();
         let filter = state.filter.filter(|_| FILTER_RENDERER.get().is_some());
-        if state.composite == Composite::SourceOver && shadow.is_none() && filter.is_none() {
-            let full = self.batch.as_ref().is_some_and(|b| b.ops >= MAX_BATCH);
-            if full {
-                self.flush();
+        if shadow.is_none() && filter.is_none() {
+            if state.composite == Composite::Destination {
+                return;
             }
-            let batch = self.batch.get_or_insert_with(|| {
-                Box::new(Batch { ctx: settings(w, h), resources: Resources::new(), ops: 0, active_clips: Vec::new() })
-            });
-            sync_batch_clips(batch, state.clip, w, h);
-            emit(
-                &mut batch.ctx,
-                &mut batch.resources,
-                paint,
-                state,
-                geometry,
-                state.alpha,
-                &[],
-                (w, h),
-                clip_pattern_band,
-                draw,
-            );
-            batch.ops += 1;
-            self.changed();
-            return;
+            if state.alpha <= 0.0 && composite::bounded(state.composite) {
+                return;
+            }
+        }
+        let Some((w, h)) = self.reserve() else { return };
+        if shadow.is_none() && filter.is_none() {
+            if let Some(blend_mode) = batchable_blend_mode(state.composite, &paint, state.alpha) {
+                let is_src_over = state.composite == Composite::SourceOver;
+                let full = self.batch.as_ref().is_some_and(|b| b.ops >= MAX_BATCH);
+                if full {
+                    self.flush();
+                }
+                if !is_src_over {
+                    let opaque = self.opaque && self.layers.is_empty();
+                    let already_transparent_base = (self.clean && !opaque)
+                        || self.batch.as_ref().is_some_and(|b| b.target_transparent);
+                    if !already_transparent_base {
+                        if self.clean && opaque && self.batch.as_ref().is_none_or(|b| b.ops == 0) {
+                            let batch = self.batch.get_or_insert_with(|| Batch::new(batch_settings(w, h)));
+                            batch.ctx.reset_transform();
+                            batch.ctx.reset_paint_transform();
+                            batch.ctx.set_blend_mode(peniko::BlendMode::default());
+                            batch.blend_mode = peniko::BlendMode::default();
+                            batch.ctx.set_paint(Color::BLACK);
+                            batch.ctx.fill_rect(&Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
+                            batch.ops += 1;
+                            batch.target_transparent = true;
+                        } else {
+                            self.flush();
+                            self.materialize_clean();
+                            self.materialize_opaque();
+                            if let Some(existing) = self.pixmap.as_ref() {
+                                let batch = self.batch.get_or_insert_with(|| Batch::new(batch_settings(w, h)));
+                                let seed = Image {
+                                    image: ImageSource::Pixmap(existing.pixmap().clone()),
+                                    sampler: ImageSampler {
+                                        x_extend: Extend::Pad,
+                                        y_extend: Extend::Pad,
+                                        quality: ImageQuality::Low,
+                                        alpha: 1.0,
+                                    },
+                                };
+                                batch.ctx.reset_transform();
+                                batch.ctx.reset_paint_transform();
+                                batch.ctx.set_blend_mode(peniko::BlendMode::default());
+                                batch.blend_mode = peniko::BlendMode::default();
+                                batch.ctx.set_paint(PaintType::Image(seed));
+                                batch.ctx.fill_rect(&Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
+                                batch.ops += 1;
+                                batch.target_transparent = true;
+                                batch.seeded_pixmap = true;
+                            }
+                        }
+                    }
+                }
+                let batch = self.batch.get_or_insert_with(|| Batch::new(batch_settings(w, h)));
+                if !is_src_over {
+                    batch.has_non_src_over = true;
+                }
+                sync_batch_clips(batch, state.clip, w, h);
+                if batch.blend_mode != blend_mode {
+                    batch.ctx.set_blend_mode(blend_mode);
+                    batch.blend_mode = blend_mode;
+                }
+                emit(
+                    &mut batch.ctx,
+                    &mut batch.resources,
+                    paint,
+                    state,
+                    geometry,
+                    state.alpha,
+                    &[],
+                    (w, h),
+                    clip_pattern_band,
+                    draw,
+                );
+                batch.ops += 1;
+                self.changed();
+                return;
+            }
         }
         self.flush();
         let int_clip = integer_clip_rect(state.clip, self.width, self.height);
@@ -2016,6 +2197,48 @@ impl Surface {
             return;
         };
         if let Some(shadow) = shadow {
+            if let Some(ShadowSource::ReuseSrc(rx0, ry0)) = shadow_source {
+                if shadow.blur == 0.0
+                    && int_clip.is_none()
+                    && mask.is_none()
+                    && op == Composite::SourceOver
+                {
+                    composite::apply_unblurred_shadow_source_over(
+                        pixmap.data_as_u8_slice_mut(),
+                        src_bytes,
+                        src_stride,
+                        src_h,
+                        (rx0, ry0),
+                        uw,
+                        uh,
+                        composite_alpha,
+                        &shadow,
+                    );
+                    composite::apply_subrect_clipped(
+                        pixmap.data_as_u8_slice_mut(),
+                        src_bytes,
+                        src_origin,
+                        src_stride,
+                        uw,
+                        uh,
+                        dirty_bounds,
+                        None,
+                        composite_alpha,
+                        op,
+                        None,
+                    );
+                    self.force_opaque_in(None);
+                    self.changed();
+                    if let Some(source) = source_opt {
+                        if use_subrect {
+                            self.scratch_sub_pixmap = Some(source);
+                        } else {
+                            self.scratch_pixmap = Some(source);
+                        }
+                    }
+                    return;
+                }
+            }
             let shadow = match shadow_source {
                 Some(ShadowSource::Empty) => composite::ShadowSubrect { pixels: Vec::new(), x0: 0, y0: 0, w: 0, h: 0 },
                 Some(ShadowSource::ReuseSrc(rx0, ry0)) => {
@@ -2257,13 +2480,11 @@ fn device_bounds_in(bounds: Option<Rect>, w: usize, h: usize) -> (usize, usize, 
 fn take_scratch_ctx(slot: &mut Option<Box<Batch>>, w: u16, h: u16) -> Box<Batch> {
     if let Some(mut b) = slot.take() {
         if b.ctx.width() == w && b.ctx.height() == h {
-            b.ctx.reset();
-            b.ops = 0;
-            b.active_clips.clear();
+            b.reset();
             return b;
         }
     }
-    Box::new(Batch { ctx: settings(w, h), resources: Resources::new(), ops: 0, active_clips: Vec::new() })
+    Batch::new(settings(w, h))
 }
 
 fn take_scratch_pixmap(slot: &mut Option<Pixmap>, w: u16, h: u16) -> Pixmap {
@@ -2854,6 +3075,44 @@ fn control_length(path: &BezPath) -> f64 {
 fn invertible(t: Affine) -> bool {
     let det = t.determinant();
     det != 0.0 && det.is_finite() && t.as_coeffs().iter().all(|v| v.is_finite())
+}
+
+fn batchable_blend_mode(op: Composite, paint: &PaintRef<'_>, alpha: f32) -> Option<peniko::BlendMode> {
+    use peniko::{BlendMode, Compose, Mix};
+    if op != Composite::SourceOver && matches!(paint, PaintRef::Pattern { .. }) && (alpha - 1.0).abs() > 1e-6 {
+        return None;
+    }
+    let mode = match op {
+        Composite::SourceOver => BlendMode::new(Mix::Normal, Compose::SrcOver),
+        Composite::DestinationOver => BlendMode::new(Mix::Normal, Compose::DestOver),
+        Composite::DestinationOut => BlendMode::new(Mix::Normal, Compose::DestOut),
+        Composite::SourceAtop => BlendMode::new(Mix::Normal, Compose::SrcAtop),
+        Composite::Lighter | Composite::PlusLighter => BlendMode::new(Mix::Normal, Compose::Plus),
+        Composite::Clear => {
+            if alpha > 0.0 && matches!(paint, PaintRef::Color(c) if c.components[3] > 0.0) {
+                BlendMode::new(Mix::Normal, Compose::Clear)
+            } else {
+                return None;
+            }
+        }
+        Composite::Multiply => BlendMode::new(Mix::Multiply, Compose::SrcOver),
+        Composite::Screen => BlendMode::new(Mix::Screen, Compose::SrcOver),
+        Composite::Overlay => BlendMode::new(Mix::Overlay, Compose::SrcOver),
+        Composite::Darken => BlendMode::new(Mix::Darken, Compose::SrcOver),
+        Composite::Lighten => BlendMode::new(Mix::Lighten, Compose::SrcOver),
+        Composite::ColorDodge => BlendMode::new(Mix::ColorDodge, Compose::SrcOver),
+        Composite::ColorBurn => BlendMode::new(Mix::ColorBurn, Compose::SrcOver),
+        Composite::HardLight => BlendMode::new(Mix::HardLight, Compose::SrcOver),
+        Composite::SoftLight => BlendMode::new(Mix::SoftLight, Compose::SrcOver),
+        Composite::Difference => BlendMode::new(Mix::Difference, Compose::SrcOver),
+        Composite::Exclusion => BlendMode::new(Mix::Exclusion, Compose::SrcOver),
+        Composite::Hue => BlendMode::new(Mix::Hue, Compose::SrcOver),
+        Composite::Saturation => BlendMode::new(Mix::Saturation, Compose::SrcOver),
+        Composite::Color => BlendMode::new(Mix::Color, Compose::SrcOver),
+        Composite::Luminosity => BlendMode::new(Mix::Luminosity, Compose::SrcOver),
+        _ => return None,
+    };
+    Some(mode)
 }
 
 /// Sets the paint for one draw and issues it, inside the clipping region.
@@ -3501,6 +3760,16 @@ fn replay_layer_ops(w: u32, h: u32, ops: &[LayerOp], offset: Vec2) -> Option<Bit
                 p.apply_affine(tr);
                 let ds = state.shifted(offset, &mut clip_buf);
                 s.fill(&p, *evenodd, paint, &ds);
+            }
+            LayerOp::FillRect { rect, paint, state } => {
+                let r = Rect::new(
+                    rect.x0 + offset.x,
+                    rect.y0 + offset.y,
+                    rect.x1 + offset.x,
+                    rect.y1 + offset.y,
+                );
+                let ds = state.shifted(offset, &mut clip_buf);
+                s.fill_rect(r, paint, &ds);
             }
             LayerOp::Stroke { path, stroke, paint, state } => {
                 let mut p = path.clone();
