@@ -420,7 +420,12 @@ impl Descent<'_> {
             let may_hit_text = (w == 0.0 || h == 0.0) && (node.flags.is_inline_root() || !node.anonymous_blocks.is_empty());
             (candidate || (may_hit_text && cull.is_none_or(|r| self.contains_any(&r, shift))), cull)
         } else if is_table_part {
-            match self.rows.get(&id).copied() {
+            let cached_row = if !self.multicol {
+                self.g.hit_table_cache.borrow().rows.get(&id).copied()
+            } else {
+                self.rows.get(&id).copied()
+            };
+            match cached_row {
                 // Both fixed states: the row's box takes its table's.
                 Some(r) => (self.contains_any(&r, shift), Some(r)),
                 // A row the table's grid does not know: nothing is culled.
@@ -656,14 +661,23 @@ impl Descent<'_> {
         if !node.flags.is_table_root() {
             return;
         }
-        let Some(SpecialElementData::TableRoot(ctx)) = node.element_data().map(|e| &e.special_data) else { return };
-        let ctx = std::sync::Arc::clone(ctx);
-        let Some((t, _, projective)) = self.transform_and_planes(id) else { return };
         // pyro: a table in a multi-column container's strip may be cut across columns, its rows
         // shown in other columns than its origin's: they keep no bound (nothing is culled).
         if self.multicol && self.columns.contains(&id) {
             return;
         }
+        if !self.multicol {
+            let gen = self.doc.root_node().tree().geometry_generation();
+            let scale_bits = self.scale.to_bits();
+            let mut cache = self.g.hit_table_cache.borrow_mut();
+            cache.reset_if_stale(gen, scale_bits);
+            if cache.entered.contains(&id) {
+                return;
+            }
+        }
+        let Some(SpecialElementData::TableRoot(ctx)) = node.element_data().map(|e| &e.special_data) else { return };
+        let ctx = std::sync::Arc::clone(ctx);
+        let Some((t, _, projective)) = self.transform_and_planes(id) else { return };
         let doc = self.doc;
         let scale = self.scale;
         let mut extents: Vec<Rect> =
@@ -685,11 +699,12 @@ impl Descent<'_> {
                 }
             }
         }
-        let base = geometry::table_gutter_base(doc, id);
+        let base = self.g.table_gutter_base_cached(doc, id);
         let mut groups: FxHashMap<NodeId, Rect> = FxHashMap::default();
+        let mut row_entries: Vec<(NodeId, Rect)> = Vec::with_capacity(ctx.rows.len());
         for (row, extent) in ctx.rows.iter().zip(extents) {
             if extent.width() <= 0.0 && extent.height() <= 0.0 {
-                self.rows.insert(row.node_id, Rect::ZERO);
+                row_entries.push((row.node_id, Rect::ZERO));
                 continue;
             }
             let (gx, top, bottom) =
@@ -702,11 +717,19 @@ impl Descent<'_> {
                 placed = placed.union(self.placed_with(id, &t, true, local));
             }
             let r = self.grown(placed, &t);
-            self.rows.insert(row.node_id, r);
+            row_entries.push((row.node_id, r));
             if let Some(g) = row.group {
                 groups.entry(g).and_modify(|u| *u = u.union(r)).or_insert(r);
             }
         }
-        self.rows.extend(groups);
+        if !self.multicol {
+            let mut cache = self.g.hit_table_cache.borrow_mut();
+            cache.entered.insert(id);
+            cache.rows.extend(row_entries);
+            cache.rows.extend(groups);
+        } else {
+            self.rows.extend(row_entries);
+            self.rows.extend(groups);
+        }
     }
 }

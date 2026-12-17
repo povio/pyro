@@ -455,12 +455,33 @@ impl BoxCache {
 }
 
 #[derive(Default)]
+pub(crate) struct HitTableCache {
+    pub(crate) generation: u64,
+    pub(crate) scale_bits: u64,
+    pub(crate) entered: rustc_hash::FxHashSet<NodeId>,
+    pub(crate) rows: FxHashMap<NodeId, Rect>,
+}
+
+impl HitTableCache {
+    #[inline]
+    pub(crate) fn reset_if_stale(&mut self, generation: u64, scale_bits: u64) {
+        if self.generation != generation || self.scale_bits != scale_bits {
+            self.generation = generation;
+            self.scale_bits = scale_bits;
+            self.entered.clear();
+            self.rows.clear();
+        }
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct Geometry {
     inline_cache: std::cell::RefCell<InlineCache>,
     transform_cache: std::cell::RefCell<TransformCache>,
     box_cache: std::cell::RefCell<BoxCache>,
     ancestor_flags: std::cell::RefCell<AncestorFlagsCache>,
     table_row_cache: std::cell::RefCell<TableRowCache>,
+    pub(crate) hit_table_cache: std::cell::RefCell<HitTableCache>,
 }
 
 #[derive(Default)]
@@ -581,6 +602,11 @@ impl Geometry {
     /// the CSS transforms on it (scroll offsets and column shifts kept), when one has a
     /// transform. `None` when none has.
     fn untransformed_origin(&self, doc: &BaseDocument, id: NodeId) -> Option<[f64; 2]> {
+        // O(1) fast path: if `TransformCache` already proved no ancestor on the containing-block
+        // chain has a transform/3D plane, skip walking and allocating `chain`.
+        if !self.has_transform_on_chain(doc, id) {
+            return None;
+        }
         let mut chain = Vec::new();
         let mut cur = Some(id);
         while let Some(i) = cur {
@@ -796,7 +822,7 @@ impl Geometry {
     }
 
     #[inline]
-    fn table_gutter_base_cached(&self, doc: &BaseDocument, table: NodeId) -> Option<(f64, f64)> {
+    pub(crate) fn table_gutter_base_cached(&self, doc: &BaseDocument, table: NodeId) -> Option<(f64, f64)> {
         let generation = doc.root_node().tree().geometry_generation();
         self.table_row_cache.borrow_mut().gutter_base(generation, doc, table)
     }

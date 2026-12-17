@@ -72,6 +72,9 @@ struct DiffScratch {
     visit_last_child: Vec<u32>,
     visit_next_sibling: Vec<u32>,
     visit_kids_buf: Vec<u64>,
+    visit_kinds: Vec<Option<TreeKind>>,
+    visit_top: Vec<u64>,
+    visit_links: Vec<(u64, String, String)>,
 }
 
 const NO_CHILD: u32 = u32::MAX;
@@ -1432,7 +1435,9 @@ impl Mirror {
             }
         }
         drop(m);
-        self.sheets.clone_from(sheets);
+        if !changed_sheets.is_empty() || self.sheets.len() != sheets.len() {
+            self.sheets.clone_from(sheets);
+        }
         self.tree = (tree.nodes.len() <= 256).then(|| tree.clone());
         *self.hit_special_nodes.borrow_mut() = None;
         self.debug_check_keys();
@@ -1451,9 +1456,6 @@ impl Mirror {
         let Mirror { doc, keys, dom_slots, extra_nodes, top: old_top, scratch, .. } = self;
 
         let nonce = doc.snapshot_nonce().to_owned();
-        let mut kinds: Vec<Option<TreeKind>> = Vec::new();
-        let mut top: Vec<u64> = Vec::new();
-        let mut links: Vec<(u64, String, String)> = Vec::new();
         let mut has_textarea = false;
         let mut malformed = false;
 
@@ -1466,6 +1468,9 @@ impl Mirror {
         scratch.visit_first_child.clear();
         scratch.visit_last_child.clear();
         scratch.visit_next_sibling.clear();
+        scratch.visit_kinds.clear();
+        scratch.visit_top.clear();
+        scratch.visit_links.clear();
 
         let sheets = visit_fn(&mut |vn| {
             if malformed {
@@ -1486,7 +1491,7 @@ impl Mirror {
             scratch.visit_last_child.push(NO_CHILD);
             scratch.visit_next_sibling.push(NO_CHILD);
             match parent {
-                TOP => top.push(key),
+                TOP => scratch.visit_top.push(key),
                 p => {
                     let p = p as usize;
                     let idx_u = idx as u32;
@@ -1516,7 +1521,7 @@ impl Mirror {
                         .find(|a| a.name.local == blitz_dom::local_name!("href"))
                         .map(|a| a.value.as_ref());
                     if let (Some(s), Some(u)) = (sheet, url) {
-                        links.push((key, s.to_owned(), u.to_owned()));
+                        scratch.visit_links.push((key, s.to_owned(), u.to_owned()));
                     }
                 } else if name.local == blitz_dom::local_name!("input") {
                     if let Some(id) = existing {
@@ -1545,7 +1550,7 @@ impl Mirror {
                 _ => (true, true),
             };
             scratch.content_dirty.push(dirty);
-            kinds.push(need_kind.then(|| visit_to_tree_kind(&vn)));
+            scratch.visit_kinds.push(need_kind.then(|| visit_to_tree_kind(&vn)));
         });
 
         if malformed {
@@ -1571,7 +1576,7 @@ impl Mirror {
                 Some(&i) => {
                     // If `kinds[i]` is `Some` only because `same_kind_visit` was false (or new/dirty),
                     // check `same_kind` when `kinds[i]` is `Some` and `!content_dirty[i]` wasn't verified.
-                    match &kinds[i] {
+                    match &scratch.visit_kinds[i] {
                         Some(k) => !same_kind(doc, id, k),
                         None => false, // `None` guarantees `same_kind_visit` was true.
                     }
@@ -1688,14 +1693,14 @@ impl Mirror {
             match lookup_node(dom_slots, extra_nodes, key) {
                 None => {
                     scratch.created.insert(key);
-                    let kind = kinds[i].as_ref().expect("created node has kind");
+                    let kind = scratch.visit_kinds[i].as_ref().expect("created node has kind");
                     let id = create_with_key(&mut m, key, kind);
                     set_key(keys, dom_slots, extra_nodes, id, Some(key));
                     mutations += 1;
                 }
                 Some(id) => {
                     if scratch.content_dirty[i] {
-                        let kind = kinds[i].as_ref().expect("dirty node has kind");
+                        let kind = scratch.visit_kinds[i].as_ref().expect("dirty node has kind");
                         update_known_dirty(&mut m, id, kind);
                         mutations += 1;
                     }
@@ -1706,9 +1711,11 @@ impl Mirror {
         // 3. Children in order, parents first.
         let root = m.doc.root_node().id;
         let has_created = !scratch.created.is_empty();
-        if *old_top != top || (has_created && top.iter().any(|k| scratch.created.contains(k))) {
-            mutations += reorder(&mut m, root, &top, keys, dom_slots, extra_nodes);
-            *old_top = top;
+        if *old_top != scratch.visit_top
+            || (has_created && scratch.visit_top.iter().any(|k| scratch.created.contains(k)))
+        {
+            mutations += reorder(&mut m, root, &scratch.visit_top, keys, dom_slots, extra_nodes);
+            old_top.clone_from(&scratch.visit_top);
         }
         for i in 0..scratch.visit_keys.len() {
             let key = scratch.visit_keys[i];
@@ -1747,17 +1754,19 @@ impl Mirror {
         // 4. Linked sheets whose text changed.
         if !changed_sheets.is_empty() {
             let href = QualName::new(None, blitz_dom::ns!(), blitz_dom::local_name!("href"));
-            for (key, sheet, url) in links {
-                if changed_sheets.iter().any(|s| s == &sheet) {
-                    if let Some(id) = lookup_node(dom_slots, extra_nodes, key) {
-                        m.set_attribute(id, href.clone(), &url);
+            for (key, sheet, url) in &scratch.visit_links {
+                if changed_sheets.iter().any(|s| s == sheet) {
+                    if let Some(id) = lookup_node(dom_slots, extra_nodes, *key) {
+                        m.set_attribute(id, href.clone(), url);
                         mutations += 1;
                     }
                 }
             }
         }
         drop(m);
-        self.sheets = sheets;
+        if !changed_sheets.is_empty() || self.sheets.len() != sheets.len() {
+            self.sheets = sheets;
+        }
         self.tree = None;
         *self.hit_special_nodes.borrow_mut() = None;
         self.debug_check_keys();
