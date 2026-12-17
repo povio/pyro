@@ -53,6 +53,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(pyro_jsc_named_properties_chain)");
     println!("cargo::rustc-check-cfg=cfg(pyro_jsc_refuse_delete)");
     println!("cargo::rustc-check-cfg=cfg(pyro_jsc_immutable_prototype_wrappers)");
+    println!("cargo::rustc-check-cfg=cfg(pyro_jsc_module_phases)");
 
     if target_os == "windows" {
         let Some(dir) = source_jsc(&inputs, &["JavaScriptCore.lib"], &windows_cache, false) else {
@@ -159,6 +160,7 @@ fn source_shim(lib: &Path) {
     }
     if lib.parent().is_some_and(|dir| dir.join("inputs/patches/0037-module-graph-phases.patch").is_file()) {
         build.define("PYRO_JSC_MODULE_PHASES", None);
+        println!("cargo:rustc-cfg=pyro_jsc_module_phases");
     }
     // Patch 0038: inline module scripts' registered base URLs.
     if lib.parent().is_some_and(|dir| dir.join("inputs/patches/0038-inline-module-bases.patch").is_file()) {
