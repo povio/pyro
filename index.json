@@ -32,5 +32,22 @@
       "mutate2k": 2.76,
       "pdfAvoid": 4.4745
     }
+  },
+  {
+    "sha": "90822e9a0d51e9089b64f796e10784a9d18f6e29",
+    "shortSha": "90822e9a0",
+    "date": "2026-12-17T17:57:13+01:00",
+    "subject": "perf: additive webapi, dom, and cdp-protocol runtime speedups (#566)",
+    "host": "Ubuntu 24.04.5 LTS x64 (4 CPUs, Intel(R) Xeon(R) 6975P-C)",
+    "event": "push",
+    "runId": "50107442398",
+    "keyMetrics": {
+      "dom2k": 7.9828,
+      "targetLifecycle": 0.6209,
+      "pwFlow": 21.0318,
+      "getByRole": 0.07,
+      "mutate2k": 1.55,
+      "pdfAvoid": 3.6661
+    }
   }
 ]
