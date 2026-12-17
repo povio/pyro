@@ -67,6 +67,7 @@ type IndexedFn = unsafe fn(&Scope<'_>, *mut Header, u32) -> JsResult<Option<sys:
 type NamedFn = unsafe fn(&Scope<'_>, *mut Header, sys::JSStringRef) -> JsResult<Option<sys::JSValueRef>>;
 type NamedSetFn = unsafe fn(&Scope<'_>, *mut Header, sys::JSStringRef, sys::JSValueRef) -> JsResult<bool>;
 type NamedDeleteFn = unsafe fn(&Scope<'_>, *mut Header, sys::JSStringRef) -> JsResult<bool>;
+type NamedFilterFn = unsafe fn(*mut Header, crate::realm::NameUnits<'_>) -> bool;
 type NamesFn = unsafe fn(&Scope<'_>, *mut Header) -> JsResult<Vec<JsString>>;
 
 pub(crate) struct MethodSpec {
@@ -176,6 +177,9 @@ pub(crate) type ClosureCallFn =
 pub(crate) struct PropertyHooks {
     pub indexed: Option<IndexedFn>,
     pub named: Option<NamedFn>,
+    /// Optional cheap pre-filter run before `guard_in` and prototype checks:
+    /// returning `false` means the named getter cannot answer this name.
+    pub named_filter: Option<NamedFilterFn>,
     /// `[LegacyOverrideBuiltIns]`: named properties shadow prototype members.
     pub override_builtins: bool,
     pub named_set: Option<NamedSetFn>,
@@ -203,6 +207,7 @@ impl PropertyHooks {
         PropertyHooks {
             indexed: self.indexed.or(parent.indexed),
             named: self.named.or(parent.named),
+            named_filter: if named_own { self.named_filter } else { self.named_filter.or(parent.named_filter) },
             override_builtins: if named_own { self.override_builtins } else { parent.override_builtins },
             named_set: self.named_set.or(parent.named_set),
             set_all_names: if self.named_set.is_some() { self.set_all_names } else { parent.set_all_names },
@@ -957,6 +962,19 @@ impl<C: JsClass> ClassDef<C> {
         self
     }
 
+    /// Cheap pre-filter for [`ClassDef::named`] / [`ClassDef::named_utf16`]:
+    /// runs before entering the full callback guard and before the prototype
+    /// chain check. Returning `false` skips `guard_in`, `on_prototype_chain`,
+    /// and the named getter. Must be cheap and must not call into JavaScriptCore.
+    pub fn named_filter<F>(&mut self, _f: F) -> &mut Self
+    where
+        F: Fn(&C::Data, crate::realm::NameUnits<'_>) -> bool + Copy + 'static,
+    {
+        assert_zst::<F>();
+        self.hooks.named_filter = Some(named_filter_erased::<C, F>);
+        self
+    }
+
     /// Named property setter; return `false` to fall back to an ordinary own
     /// property. Per WebIDL `[[Set]]` it runs for every string name on the
     /// receiver itself, prototype members included (`storage.length = 1`
@@ -1483,8 +1501,13 @@ fn shared_class<C: JsClass>(parent: Option<&'static ClassDefErased>) -> &'static
     jsdef.className = cname.as_ptr();
     jsdef.attributes = sys::kJSClassAttributeNoAutomaticPrototype | sys::kJSClassAttributeImmortal;
     if def.announced_names && sys::spi::get().add_impure_property.is_some() {
-        debug_assert!(!def.hooks.override_builtins && def.hooks.indexed.is_none(), "announced names need named(false)");
-        jsdef.attributes |= sys::kJSClassAttributeImpureNamedProperties;
+        debug_assert!(
+            !def.hooks.override_builtins && (def.hooks.indexed.is_none() || indexed_callbacks.is_some()),
+            "announced names need named(false) and either no indexed hook or patched indexed callbacks"
+        );
+        if !def.hooks.override_builtins && (def.hooks.indexed.is_none() || indexed_callbacks.is_some()) {
+            jsdef.attributes |= sys::kJSClassAttributeImpureNamedProperties;
+        }
     }
     if def.immutable_prototype {
         jsdef.attributes |= sys::kJSClassAttributeImmutablePrototype;
@@ -1923,24 +1946,21 @@ pub(crate) fn drain_tracked(engine: &EngineInner, all: bool) -> usize {
 // ---------------------------------------------------------------------------
 // Trampolines
 
-/// Result shapes used by JSC native callbacks. A raw value needs an explicit
-/// temporary root before the scheduling hook can allocate or collect garbage.
+/// Result shapes used by JSC native callbacks. A raw value is kept live on the
+/// native stack across the post-callback scheduling hook (which may GC), using
+/// JSC's conservative stack scanner instead of `JSValueProtect`/`Unprotect`.
 pub(crate) trait CallbackResult {
-    fn root(&self, _scope: &Scope<'_>) -> Option<crate::Persistent> {
-        None
+    #[inline]
+    fn stack_root(&self) -> sys::JSValueRef {
+        ptr::null()
     }
 }
 impl CallbackResult for bool {}
 impl CallbackResult for () {}
 impl CallbackResult for sys::JSValueRef {
     #[inline]
-    fn root(&self, scope: &Scope<'_>) -> Option<crate::Persistent> {
-        if self.is_null() || crate::value::is_non_cell(*self) {
-            None
-        } else {
-            // SAFETY: this is the value just returned by the native callback.
-            Some(crate::Persistent::new(scope, unsafe { Value::from_raw(scope.ctx, *self) }))
-        }
+    fn stack_root(&self) -> sys::JSValueRef {
+        *self
     }
 }
 
@@ -2058,12 +2078,11 @@ fn guard_run_hook<R: CallbackResult>(
     result: &JsResult<R>,
 ) {
     // Error::Thrown already owns a Persistent. Other errors materialize only
-    // after the hook. Keep successful JS results protected until returning.
-    let _return_root = match result {
-        Ok(v) => v.root(scope),
-        Err(_) => None,
-    };
+    // after the hook. Keep any returned JSValueRef live on the native stack
+    // across the hook (which may trigger GC) via JSC's conservative stack scan.
+    let return_root = result.as_ref().ok().map(CallbackResult::stack_root).unwrap_or(ptr::null());
     realm.run_native_callback_hook(scope, hook);
+    std::hint::black_box(return_root);
 }
 
 #[cold]
@@ -2200,12 +2219,10 @@ fn in_receiver_realm<R: CallbackResult>(
     let receiver = Scope::new(ctx, &inner);
     let result = body(&receiver);
     let hook = if crate::engine::callback_tls().terminating.get() { None } else { inner.native_callback_hook() };
-    let _return_root = match (&hook, &result) {
-        (Some(_), Ok(v)) => v.root(&receiver),
-        _ => None,
-    };
     if let Some(hook) = hook {
+        let return_root = result.as_ref().ok().map(CallbackResult::stack_root).unwrap_or(ptr::null());
         inner.run_native_callback_hook(&receiver, hook);
+        std::hint::black_box(return_root);
     }
     result.map_err(|e| match e {
         JsError::Thrown(_) | JsError::Terminated | JsError::ContextDestroyed => e,
@@ -2913,6 +2930,16 @@ where
     Ok(f(scope, data, index)?.map(|v| v.raw))
 }
 
+unsafe fn named_filter_erased<C, F>(h: *mut Header, name: crate::realm::NameUnits<'_>) -> bool
+where
+    C: JsClass,
+    F: Fn(&C::Data, crate::realm::NameUnits<'_>) -> bool + Copy + 'static,
+{
+    let Some(data) = (unsafe { data_of_header::<C>(h) }) else { return true };
+    let f = unsafe { conjure::<F>() };
+    f(data, name)
+}
+
 unsafe fn named_erased<C, F>(
     scope: &Scope<'_>,
     h: *mut Header,
@@ -3337,6 +3364,29 @@ unsafe extern "C" fn get_property_hook(
     let Some(h) = (unsafe { hook_wrapper_header(object) }) else {
         return ptr::null();
     };
+    if unsafe { (*(*(*h).info).hook_state).placeholders.get() == 0 } {
+        let hooks = unsafe { &(*(*h).info).def.hooks };
+        if let Some(filter) = hooks.named_filter {
+            let units = match unsafe { crate::string::stored_units(name) } {
+                Some(u) => u,
+                None => crate::StringUnits::Utf16(unsafe { utf16_of(name) }),
+            };
+            let is_index = hooks.indexed.is_some()
+                && match units {
+                    crate::StringUnits::Latin1(b) => array_index_bytes(b).is_some(),
+                    crate::StringUnits::Utf16(u) => array_index(u).is_some(),
+                };
+            if !is_index {
+                let nu = match units {
+                    crate::StringUnits::Latin1(b) => crate::realm::NameUnits::Latin1(b),
+                    crate::StringUnits::Utf16(u) => crate::realm::NameUnits::Utf16(u),
+                };
+                if !unsafe { filter(h, nu) } {
+                    return ptr::null();
+                }
+            }
+        }
+    }
     unsafe {
         guard_in(ctx, Some(&(*h).realm_ref), exc, ptr::null(), |scope| {
             let Some(hc) = hook_ctx_from_header(scope, h) else { return Ok(ptr::null()) };

@@ -4,37 +4,38 @@ use crate::engine::{self, EngineInner};
 use crate::realm::Scope;
 use crate::value::Value;
 use pyro_jsc_sys as sys;
-use std::ptr;
 use std::rc::{Rc, Weak};
 
-/// A strong, GC-protected reference to a JavaScript value (`JSValueProtect`).
+const UNROOTED: u32 = u32::MAX;
+
+/// A strong, GC-protected reference to a JavaScript value.
+///
+/// Backed by the engine's single protected [`HeldValues`] array: each handle
+/// owns one 8-byte slot in that array (no per-handle entry in JSC's global
+/// protect hash table, so eden GCs don't walk all live handles as roots, and
+/// create/drop avoid hash-table churn). Primitives/immediates (`is_non_cell`)
+/// need no slot at all.
 ///
 /// Safe to drop at any time: after engine shutdown (which destroys the VM even
-/// if `Persistent`s remain, e.g. inside closure payloads) it is inert. Clone re-protects
-/// (JSC protection is counted). `!Send`: it may only be used and dropped on the
-/// engine thread. Reachability through a `Persistent` is invisible to the GC's
-/// cycle detection: do not let a value protected by a native object reference
-/// that native object's wrapper, or both leak; use hidden properties for
-/// wrapper-owned JS state instead.
+/// if `Persistent`s remain, e.g. inside closure payloads) it is inert. Clone
+/// allocates its own slot (or copies the raw bits for an immediate). `!Send`:
+/// it may only be used and dropped on the engine thread. Reachability through
+/// a `Persistent` is invisible to the GC's cycle detection: do not let a value
+/// protected by a native object reference that native object's wrapper, or
+/// both leak; use hidden properties for wrapper-owned JS state instead.
 pub struct Persistent {
     raw: sys::JSValueRef,
+    /// Slot index in `engine.held`, or [`UNROOTED`] for an immediate / unrooted handle.
+    index: u32,
     /// Weak: a Persistent (e.g. captured by a closure payload) must not keep
     /// the engine, and so the VM it lives in, alive.
     engine: Weak<EngineInner>,
-    root: sys::JSContextRef,
 }
 
 impl Persistent {
     #[inline]
     pub fn new(scope: &Scope<'_>, value: Value<'_>) -> Persistent {
-        let engine = scope.engine_inner();
-        if crate::value::is_non_cell(value.raw) {
-            return Persistent { raw: value.raw, engine: Rc::downgrade(engine), root: ptr::null() };
-        }
-        let root = engine.root_ctx();
-        // SAFETY: value is live in this scope; root ctx belongs to the same VM.
-        unsafe { sys::JSValueProtect(root, value.raw) };
-        Persistent { raw: value.raw, engine: Rc::downgrade(engine), root }
+        Self::new_in(scope.engine_inner(), value.raw)
     }
 
     /// Protects a raw value using this thread's engine; `None` without one.
@@ -43,15 +44,20 @@ impl Persistent {
     /// `raw` must be a live value of this thread's engine.
     pub(crate) unsafe fn from_raw(ctx: sys::JSContextRef, raw: sys::JSValueRef) -> Option<Persistent> {
         let engine = engine::engine_for_ctx(ctx)?;
+        Some(Self::new_in(&engine, raw))
+    }
+
+    #[inline]
+    fn new_in(engine: &Rc<EngineInner>, raw: sys::JSValueRef) -> Persistent {
         if crate::value::is_non_cell(raw) {
-            return Some(Persistent { raw, engine: Rc::downgrade(&engine), root: ptr::null() });
+            return Persistent { raw, index: UNROOTED, engine: Rc::downgrade(engine) };
         }
-        let root = engine.root_ctx();
-        unsafe { sys::JSValueProtect(root, raw) };
-        Some(Persistent { raw, engine: Rc::downgrade(&engine), root })
+        let index = engine.held.borrow_mut().insert(engine.root_ctx(), raw);
+        Persistent { raw, index, engine: Rc::downgrade(engine) }
     }
 
     /// The value, usable within `scope`.
+    #[inline]
     pub fn get<'s>(&self, scope: &Scope<'s>) -> Value<'s> {
         debug_assert!(
             std::ptr::eq(self.engine.as_ptr(), Rc::as_ptr(scope.engine_inner())),
@@ -61,11 +67,13 @@ impl Persistent {
         unsafe { Value::from_raw(scope.ctx, self.raw) }
     }
 
+    #[inline]
     pub fn as_raw(&self) -> sys::JSValueRef {
         self.raw
     }
 
     /// Identity comparison (same JS value bits, e.g. same object).
+    #[inline]
     pub fn ptr_eq(&self, other: &Persistent) -> bool {
         self.raw == other.raw
     }
@@ -74,28 +82,29 @@ impl Persistent {
 impl Clone for Persistent {
     fn clone(&self) -> Self {
         if crate::value::is_non_cell(self.raw) {
-            return Persistent { raw: self.raw, engine: self.engine.clone(), root: ptr::null() };
+            return Persistent { raw: self.raw, index: UNROOTED, engine: self.engine.clone() };
         }
         // An unrooted handle (`unroot`) clones into a rooted one.
-        let root = match self.root {
-            r if r.is_null() => self.engine.upgrade().map_or(ptr::null(), |e| e.root_ctx()),
-            r => r,
+        let index = match self.engine.upgrade().filter(|e| !e.is_shut_down()) {
+            Some(e) => e.held.borrow_mut().insert(e.root_ctx(), self.raw),
+            None => UNROOTED,
         };
-        if self.vm_alive() && !root.is_null() {
-            unsafe { sys::JSValueProtect(root, self.raw) };
-        }
-        Persistent { raw: self.raw, engine: self.engine.clone(), root }
+        Persistent { raw: self.raw, index, engine: self.engine.clone() }
     }
 }
 
 impl Drop for Persistent {
     fn drop(&mut self) {
         // Never called from inside a JSC finalizer: wrapper payloads are dropped
-        // at safe points (see class::drain_finalized), so unprotect is legal
-        // here. After engine shutdown the VM is gone and nothing is protected.
-        if !self.root.is_null() && self.vm_alive() {
-            unsafe { sys::JSValueUnprotect(self.root, self.raw) };
+        // at safe points (see class::drain_finalized). After engine shutdown the
+        // VM is gone and nothing is protected.
+        if self.index == UNROOTED {
+            return;
         }
+        let Some(engine) = self.engine.upgrade().filter(|e| !e.is_shut_down()) else { return };
+        if let Ok(mut held) = engine.held.try_borrow_mut() {
+            held.remove(engine.root_ctx(), self.index);
+        };
     }
 }
 
@@ -103,16 +112,17 @@ impl Persistent {
     /// Gives up the handle's root: from now on something else must keep the
     /// value alive (a lingering realm's global object, which holds its
     /// former roots in a hidden array, `Realm::linger`). The handle then
-    /// reads the value while that holds and never unprotects it.
+    /// reads the value while that holds and never unroots it.
     pub(crate) fn unroot(&mut self) {
-        if !self.root.is_null() && self.vm_alive() {
-            unsafe { sys::JSValueUnprotect(self.root, self.raw) };
+        if self.index != UNROOTED {
+            let idx = self.index;
+            self.index = UNROOTED;
+            if let Some(engine) = self.engine.upgrade().filter(|e| !e.is_shut_down()) {
+                if let Ok(mut held) = engine.held.try_borrow_mut() {
+                    held.remove(engine.root_ctx(), idx);
+                }
+            }
         }
-        self.root = ptr::null();
-    }
-
-    fn vm_alive(&self) -> bool {
-        self.engine.upgrade().is_some_and(|e| !e.is_shut_down())
     }
 }
 
@@ -123,28 +133,14 @@ impl std::fmt::Debug for Persistent {
 }
 
 /// A value kept alive, like a [`Persistent`], for as long as the handle
-/// lives, but without a root of its own: the engine keeps every such value
-/// in one JavaScript array (protected once) at the handle's index, and the
-/// handle holds the value's bits for reads that never enter JSC.
-///
-/// For many small values that live as long as host objects do (a string
-/// beside each of 100k wrappers): a `Persistent` is an entry in JSC's
-/// protect table, which every collection, eden ones included, walks as
-/// roots, and which with its handle costs a few hundred bytes per value.
-/// The array is one old object: an eden collection visits it only after it
-/// was written, and a value costs its 8-byte slot. A freed slot is reused
-/// by the next handle; the array never shrinks.
-///
-/// The values must not refer back to whatever owns the handle (a wrapper's
-/// payload): as with a `Persistent`, the collector cannot see that cycle.
-/// Strings cannot.
+/// lives, backed by the engine's single protected [`HeldValues`] array.
 pub struct HeldValue {
     raw: sys::JSValueRef,
     index: u32,
     engine: Weak<EngineInner>,
 }
 
-/// The engine's array of [`HeldValue`]s and its free slots.
+/// The engine's array of [`HeldValue`]s / [`Persistent`]s and its free slots.
 #[derive(Default)]
 pub(crate) struct HeldValues {
     array: Option<sys::JSObjectRef>,
@@ -153,6 +149,42 @@ pub(crate) struct HeldValues {
 }
 
 impl HeldValues {
+    #[inline]
+    pub(crate) fn insert(&mut self, root: sys::JSContextRef, raw: sys::JSValueRef) -> u32 {
+        // SAFETY: the root context is live; the array is created in it (whose
+        // prototypes no page script can reach, so the store below runs no
+        // script) and protected for the engine's lifetime.
+        let array = *self.array.get_or_insert_with(|| unsafe {
+            let array = sys::JSObjectMakeArray(root, 0, std::ptr::null(), std::ptr::null_mut());
+            sys::JSValueProtect(root, array as sys::JSValueRef);
+            array
+        });
+        let index = self.free.pop().unwrap_or_else(|| {
+            let i = self.len;
+            self.len += 1;
+            i
+        });
+        // SAFETY: as above; `raw` is a live value of the same VM.
+        unsafe { sys::JSObjectSetPropertyAtIndex(root, array, index, raw, std::ptr::null_mut()) };
+        index
+    }
+
+    #[inline]
+    pub(crate) fn remove(&mut self, root: sys::JSContextRef, index: u32) {
+        let Some(array) = self.array else { return };
+        // SAFETY: the engine's live array; undefined keeps it dense.
+        unsafe {
+            sys::JSObjectSetPropertyAtIndex(
+                root,
+                array,
+                index,
+                crate::value::undefined_raw(root),
+                std::ptr::null_mut(),
+            )
+        };
+        self.free.push(index);
+    }
+
     /// With no value held: drops the array and its protection, as before the
     /// first value. `false`, changing nothing, while one is held.
     pub(crate) fn reset(&mut self, root: sys::JSContextRef) -> bool {
@@ -174,24 +206,9 @@ impl HeldValue {
     pub fn new(scope: &Scope<'_>, value: Value<'_>) -> HeldValue {
         let engine = scope.engine_inner();
         if crate::value::is_non_cell(value.raw) {
-            return HeldValue { raw: value.raw, index: u32::MAX, engine: Rc::downgrade(engine) };
+            return HeldValue { raw: value.raw, index: UNROOTED, engine: Rc::downgrade(engine) };
         }
-        let root = engine.root_ctx();
-        let mut held = engine.held.borrow_mut();
-        // SAFETY: the root context is live; the array is created in it (whose
-        // prototypes no page script can reach, so the store below runs no
-        // script) and protected for the engine's lifetime.
-        let array = *held.array.get_or_insert_with(|| unsafe {
-            let array = sys::JSObjectMakeArray(root, 0, std::ptr::null(), std::ptr::null_mut());
-            sys::JSValueProtect(root, array as sys::JSValueRef);
-            array
-        });
-        let index = held.free.pop().unwrap_or_else(|| {
-            held.len += 1;
-            held.len - 1
-        });
-        // SAFETY: as above; `value` is live in this scope, of the same VM.
-        unsafe { sys::JSObjectSetPropertyAtIndex(root, array, index, value.raw, std::ptr::null_mut()) };
+        let index = engine.held.borrow_mut().insert(engine.root_ctx(), value.raw);
         HeldValue { raw: value.raw, index, engine: Rc::downgrade(engine) }
     }
 
@@ -209,26 +226,15 @@ impl HeldValue {
 
 impl Drop for HeldValue {
     fn drop(&mut self) {
-        if self.index == u32::MAX {
+        if self.index == UNROOTED {
             return;
         }
         // Dropped at safe points, as `Persistent`s are; after engine shutdown
         // the VM is gone and nothing is held.
         let Some(engine) = self.engine.upgrade().filter(|e| !e.is_shut_down()) else { return };
-        let Ok(mut held) = engine.held.try_borrow_mut() else { return };
-        let Some(array) = held.array else { return };
-        let root = engine.root_ctx();
-        // SAFETY: the engine's live array; undefined keeps it dense.
-        unsafe {
-            sys::JSObjectSetPropertyAtIndex(
-                root,
-                array,
-                self.index,
-                crate::value::undefined_raw(root),
-                std::ptr::null_mut(),
-            )
+        if let Ok(mut held) = engine.held.try_borrow_mut() {
+            held.remove(engine.root_ctx(), self.index);
         };
-        held.free.push(self.index);
     }
 }
 
