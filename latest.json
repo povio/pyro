@@ -1,290 +1,290 @@
 {
   "schema": "pyro-bench-results/1",
   "meta": {
-    "sha": "7147dbc43be813b6fc094b2ac7528b206b52cb0c",
-    "shortSha": "7147dbc43",
-    "date": "2026-12-17T20:42:32+01:00",
+    "sha": "e5c39ede927604f6328574ec029a33308f0662a0",
+    "shortSha": "e5c39ede9",
+    "date": "2026-12-17T22:49:50+01:00",
     "dateShort": "2026-12-17",
-    "subject": "fix(cdp): stabilize drag source target before press and defer drop-target reveal (#560)",
-    "binarySha": "b9a31ddc76a7",
-    "host": "Ubuntu 24.04.5 LTS x64 (4 CPUs, AMD EPYC 9V45 96-Core Processor)",
+    "subject": "perf: additive pyro-js, pyro-net, and pyro-webapi runtime speedups (#569)",
+    "binarySha": "8e8bbbbc52ee",
+    "host": "Ubuntu 24.04.5 LTS x64 (4 CPUs, Intel(R) Xeon(R) 6975P-C)",
     "lightpandaVersion": "1.1.0-nightly.13395+89cfd3ca6",
     "chromeVersion": "Google Chrome for Testing 147.0.7727.15",
     "pyroVersion": "pyro 0.0.17",
-    "runId": "50141298378",
-    "runUrl": "https://github.com/povio/pyro/actions/runs/50141298378",
+    "runId": "50165967524",
+    "runUrl": "https://github.com/povio/pyro/actions/runs/50165967524",
     "event": "push"
   },
   "cdp": {
     "connect.ws+getVersion": {
       "group": "connection",
-      "pyro": 0.1898,
-      "lightpanda": 1.7694,
-      "chrome": 0.3373
+      "pyro": 0.1384,
+      "lightpanda": 1.7464,
+      "chrome": 0.2512
     },
     "rtt.Browser.getVersion": {
       "group": "protocol",
-      "pyro": 0.0243,
-      "lightpanda": 0.0338,
-      "chrome": 0.0476
+      "pyro": 0.0356,
+      "lightpanda": 0.0385,
+      "chrome": 0.0227
     },
     "rtt.Runtime.evaluate": {
       "group": "protocol",
-      "pyro": 0.0295,
-      "lightpanda": 0.0379,
-      "chrome": 0.1112
+      "pyro": 0.0367,
+      "lightpanda": 0.0445,
+      "chrome": 0.1596
     },
     "throughput.evaluate.pipelined256": {
       "group": "protocol",
-      "pyro": 1.5863,
-      "lightpanda": 3.5433,
-      "chrome": 4.6341
+      "pyro": 0.9023,
+      "lightpanda": 2.1498,
+      "chrome": 3.8277
     },
     "runtime.evaluate.largeValue": {
       "group": "runtime",
-      "pyro": 0.4043,
-      "lightpanda": 1.224,
-      "chrome": 1.5634
+      "pyro": 0.4653,
+      "lightpanda": 1.4192,
+      "chrome": 1.8409
     },
     "runtime.callFunctionOn.small": {
       "group": "runtime",
-      "pyro": 0.0279,
-      "lightpanda": 0.0427,
-      "chrome": 0.1299
+      "pyro": 0.0367,
+      "lightpanda": 0.0497,
+      "chrome": 0.1641
     },
     "runtime.callFunctionOn.38KB": {
       "group": "runtime",
-      "pyro": 0.0842,
-      "lightpanda": 0.2428,
-      "chrome": 0.3506
+      "pyro": 0.1085,
+      "lightpanda": 0.3258,
+      "chrome": 0.5483
     },
     "runtime.handle+release": {
       "group": "runtime",
-      "pyro": 0.0545,
-      "lightpanda": 0.0796,
-      "chrome": 0.2447
+      "pyro": 0.03,
+      "lightpanda": 0.0945,
+      "chrome": 0.3193
     },
     "dom.querySelectorAll.2k": {
       "group": "dom",
-      "pyro": 0.0967,
-      "lightpanda": 0.1319,
-      "chrome": 0.2423
+      "pyro": 0.104,
+      "lightpanda": 0.183,
+      "chrome": 0.3571
     },
     "dom.textContent.2k": {
       "group": "dom",
-      "pyro": 0.0778,
-      "lightpanda": 0.087,
-      "chrome": 0.1675
+      "pyro": 0.1056,
+      "lightpanda": 0.1097,
+      "chrome": 0.308
     },
     "dom.mutate.1k": {
       "group": "dom",
-      "pyro": 0.5261,
-      "lightpanda": 1.063,
-      "chrome": 0.7023
+      "pyro": 0.5866,
+      "lightpanda": 1.0139,
+      "chrome": 0.8173
     },
     "dom.handle.describe+quads": {
       "group": "dom",
-      "pyro": 0.1133,
-      "lightpanda": 0.1641,
-      "chrome": 0.5242
+      "pyro": 0.1593,
+      "lightpanda": 0.1841,
+      "chrome": 0.6715
     },
     "page.navigate.about:blank": {
       "group": "navigation",
-      "pyro": 0.3689,
-      "lightpanda": 1.5887,
-      "chrome": 2.783
+      "pyro": 0.4092,
+      "lightpanda": 2.0208,
+      "chrome": 2.8034
     },
     "page.navigate.simple": {
       "group": "navigation",
-      "pyro": 0.5797,
-      "lightpanda": 1.7559,
-      "chrome": 5.2742
+      "pyro": 0.6905,
+      "lightpanda": 2.183,
+      "chrome": 4.7703
     },
     "page.navigate.scripts": {
       "group": "navigation",
-      "pyro": 5.8632,
-      "lightpanda": 3.201,
-      "chrome": 20.9115
+      "pyro": 5.4985,
+      "lightpanda": 3.7474,
+      "chrome": 15.5803
     },
     "page.navigate.dom2k": {
       "group": "navigation",
-      "pyro": 8.1323,
-      "lightpanda": 9.2687,
-      "chrome": 39.5393
+      "pyro": 8.1219,
+      "lightpanda": 10.6995,
+      "chrome": 37.8271
     },
     "target.lifecycle": {
       "group": "targets",
-      "pyro": 0.6283,
-      "lightpanda": 1.7762,
-      "chrome": 20.8762
+      "pyro": 0.6,
+      "lightpanda": 2.0798,
+      "chrome": 15.4112
     },
     "network.fetch20": {
       "group": "network",
-      "pyro": 0.8408,
-      "lightpanda": 1.3383,
-      "chrome": 20.9594
+      "pyro": 0.67,
+      "lightpanda": 1.1046,
+      "chrome": 16.3362
     },
     "fetch.intercept.fulfill": {
       "group": "network",
-      "pyro": 0.151,
-      "lightpanda": 0.117,
-      "chrome": 0.8328
+      "pyro": 0.1396,
+      "lightpanda": 0.1297,
+      "chrome": 0.9817
     },
     "input.mouse.click": {
       "group": "input",
-      "pyro": 0.0826,
-      "lightpanda": 0.0751,
-      "chrome": 0.3562
+      "pyro": 0.1045,
+      "lightpanda": 0.0841,
+      "chrome": 0.4366
     },
     "input.key.type": {
       "group": "input",
-      "pyro": 0.1464,
-      "lightpanda": 0.0689,
-      "chrome": 0.3742
+      "pyro": 0.1937,
+      "lightpanda": 0.0804,
+      "chrome": 0.4435
     },
     "pw.connectOverCDP": {
       "group": "playwright",
-      "pyro": 0.9272,
-      "lightpanda": 4.0862,
-      "chrome": 4.761
+      "pyro": 1.0482,
+      "lightpanda": 3.1249,
+      "chrome": 3.5982
     },
     "pw.newContext+newPage+close": {
       "group": "playwright",
-      "pyro": 1.4018,
-      "lightpanda": 3.6499,
-      "chrome": 26.5039
+      "pyro": 1.6526,
+      "lightpanda": 3.7898,
+      "chrome": 17.6192
     },
     "pw.goto.simple": {
       "group": "playwright",
-      "pyro": 0.9493,
-      "lightpanda": 2.9579,
-      "chrome": 7.4567
+      "pyro": 1.0264,
+      "lightpanda": 3.7081,
+      "chrome": 6.2435
     },
     "pw.goto.scripts": {
       "group": "playwright",
-      "pyro": 5.9147,
-      "lightpanda": 4.9746,
-      "chrome": 25.619
+      "pyro": 5.9166,
+      "lightpanda": 5.638,
+      "chrome": 18.8833
     },
     "pw.evaluate": {
       "group": "playwright",
-      "pyro": 0.0861,
-      "lightpanda": 0.111,
-      "chrome": 0.3149
+      "pyro": 0.0864,
+      "lightpanda": 0.1061,
+      "chrome": 0.3949
     },
     "pw.locator.textContent.2k": {
       "group": "playwright",
-      "pyro": 2.7845,
-      "lightpanda": 3.375,
-      "chrome": 2.3842
+      "pyro": 3.4428,
+      "lightpanda": 4.1544,
+      "chrome": 2.9596
     },
     "pw.locator.textContent.mixed": {
       "group": "playwright",
-      "pyro": 3.0015,
-      "lightpanda": 3.552,
-      "chrome": 2.4521
+      "pyro": 3.3966,
+      "lightpanda": 4.2658,
+      "chrome": 3.0413
     },
     "pw.fill+click+response": {
       "group": "playwright",
-      "pyro": 3.5623,
-      "lightpanda": 13.7993,
-      "chrome": 49.9846
+      "pyro": 4.0582,
+      "lightpanda": 14.3943,
+      "chrome": 49.9797
     },
     "pw.route.fulfill": {
       "group": "playwright",
-      "pyro": 2.3779,
-      "lightpanda": 12.7045,
-      "chrome": 50.0033
+      "pyro": 2.7786,
+      "lightpanda": 13.5064,
+      "chrome": 50.0171
     },
     "pw.flow.e2e": {
       "group": "playwright",
-      "pyro": 27.5079,
-      "lightpanda": 31.4724,
-      "chrome": 101.5211
+      "pyro": 22.76,
+      "lightpanda": 32.6665,
+      "chrome": 100.0551
     }
   },
   "pdf": {
     "pdf.paginate.text": {
       "group": "pdf",
-      "pyro": 11.6675,
-      "chrome": 14.4987
+      "pyro": 14.2561,
+      "chrome": 15.616
     },
     "pdf.paginate.avoid": {
       "group": "pdf",
-      "pyro": 2.8842,
-      "chrome": 8.2682
+      "pyro": 3.8131,
+      "chrome": 8.5824
     },
     "pdf.paginate.shrink": {
       "group": "pdf",
-      "pyro": 20.6652,
-      "chrome": 28.9372
+      "pyro": 24.6403,
+      "chrome": 30.5574
     }
   },
   "locators": {
     "locator.getByRole.2k": {
       "pyro": 0.05,
-      "lightpanda": 41.67,
-      "chrome": 39.13
+      "lightpanda": 44.76,
+      "chrome": 37.58
     },
     "locator.getByLabel.500": {
       "pyro": 0.05,
-      "lightpanda": 25.86,
-      "chrome": 8.08
+      "lightpanda": 47.52,
+      "chrome": 6.85
     },
     "locator.getByTestId": {
-      "pyro": 0.05,
-      "lightpanda": 4.19,
-      "chrome": 2.97
+      "pyro": 0.04,
+      "lightpanda": 4.67,
+      "chrome": 4.22
     },
     "locator.getByPlaceholder_title": {
-      "pyro": 0.03,
-      "lightpanda": 3.17,
-      "chrome": 2.14
+      "pyro": 0.02,
+      "lightpanda": 3.45,
+      "chrome": 3.06
     },
     "locator.text_filter_or": {
       "pyro": 0.06,
-      "lightpanda": 3.48,
-      "chrome": 2.7
+      "lightpanda": 4.32,
+      "chrome": 3.71
     },
     "locator.xpath": {
-      "pyro": 0.03,
-      "lightpanda": 2.03,
-      "chrome": 2.38
+      "pyro": 0.02,
+      "lightpanda": 2.3,
+      "chrome": 3.06
     },
     "locator.combinators": {
-      "pyro": 0.07,
-      "lightpanda": 3.28,
-      "chrome": 2.51
+      "pyro": 0.08,
+      "lightpanda": 4.01,
+      "chrome": 3.31
     },
     "locator.click": {
-      "pyro": 2.05,
+      "pyro": 2.15,
       "lightpanda": null,
-      "chrome": 32.95
+      "chrome": 33.3
     },
     "locator.fill_reads": {
-      "pyro": 0.2,
-      "lightpanda": 5.93,
-      "chrome": 13.18
+      "pyro": 0.33,
+      "lightpanda": 7.37,
+      "chrome": 11.46
     },
     "locator.aria_snapshot": {
       "pyro": 0.05,
-      "lightpanda": 3.42,
-      "chrome": 3.11
+      "lightpanda": 3.84,
+      "chrome": 3.94
     },
     "dom.querySelectorAll.2k": {
       "pyro": 0.09,
-      "lightpanda": 0.36,
-      "chrome": 0.59
+      "lightpanda": 0.52,
+      "chrome": 0.76
     },
     "dom.mutate.1k": {
-      "pyro": 0.63,
-      "lightpanda": 1.2,
-      "chrome": 6.33
+      "pyro": 0.81,
+      "lightpanda": 1.3,
+      "chrome": 9.83
     },
     "dom.mutate.2k": {
-      "pyro": 1.23,
-      "lightpanda": 2.56,
-      "chrome": 11.02
+      "pyro": 1.57,
+      "lightpanda": 2.3,
+      "chrome": 17.81
     }
   }
 }

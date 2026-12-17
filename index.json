@@ -66,5 +66,22 @@
       "mutate2k": 1.23,
       "pdfAvoid": 2.8842
     }
+  },
+  {
+    "sha": "e5c39ede927604f6328574ec029a33308f0662a0",
+    "shortSha": "e5c39ede9",
+    "date": "2026-12-17T22:49:50+01:00",
+    "subject": "perf: additive pyro-js, pyro-net, and pyro-webapi runtime speedups (#569)",
+    "host": "Ubuntu 24.04.5 LTS x64 (4 CPUs, Intel(R) Xeon(R) 6975P-C)",
+    "event": "push",
+    "runId": "50165967524",
+    "keyMetrics": {
+      "dom2k": 8.1219,
+      "targetLifecycle": 0.6,
+      "pwFlow": 22.76,
+      "getByRole": 0.05,
+      "mutate2k": 1.57,
+      "pdfAvoid": 3.8131
+    }
   }
 ]
