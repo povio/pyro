@@ -1005,10 +1005,14 @@ pub(crate) fn update_frame_documents_of(frames: &frames::FrameHost, main: Option
     let mut keys: Vec<(usize, frames::FrameKey)> =
         frames.keys().into_iter().filter(|k| k.child.is_some()).map(|k| (depth(k), k)).collect();
     keys.sort_by(|a, b| b.0.cmp(&a.0));
-    let mut documents = Vec::new();
+    let mut updated_frames: rustc_hash::FxHashSet<frames::FrameKey> = Default::default();
+    let mut current_owners: Vec<pyro_dom::NodeId> = Vec::with_capacity(keys.len());
+    // Deferred per-frame metadata for animations/cues (cheap Arc/Vec clones) and only clone
+    // cached `FrameDocument`s if we actually need a full `dom.set_frame_documents` sync.
+    let mut synced_entries: Vec<(pyro_dom::NodeId, frames::FrameKey, Option<pyro_dom::FrameDocument>)> =
+        Vec::with_capacity(keys.len());
     let mut frame_animations = Vec::new();
     let mut frame_video_cues = Vec::new();
-    let mut updated_frames: rustc_hash::FxHashSet<frames::FrameKey> = Default::default();
     for (_, key) in keys {
         if only.is_some_and(|only| !only.contains(&key)) {
             continue;
@@ -1020,6 +1024,7 @@ pub(crate) fn update_frame_documents_of(frames: &frames::FrameHost, main: Option
             continue;
         };
         let (Some(owner), Some(page_dom)) = (owner, page_dom) else { continue };
+        current_owners.push(owner);
         // Each frame's HTML is taken after its own frames' documents are set (deeper first).
         // (Its animated elements keyed, its animations kept for the renderer.)
         // pyro: at the frame document's own base (its `<base href>`), as the top document's
@@ -1036,14 +1041,20 @@ pub(crate) fn update_frame_documents_of(frames: &frames::FrameHost, main: Option
         } else {
             None
         };
-        let cached = stamp.and_then(|stamp| {
+        let cache_hit = stamp.and_then(|stamp| {
             let cache = frames.snapshot_cache.borrow();
             let entry = cache.get(&key)?;
             (entry.stamp == stamp && entry.client == client && entry.base == base && entry.url == url)
-                .then(|| entry.clone())
+                .then(|| (entry.document.client.clone(), entry.animations.clone(), entry.cues.clone()))
         });
-        let (document, animations, cues) = if let Some(cached) = cached {
-            (cached.document, cached.animations, cached.cues)
+        if let Some((doc_client, animations, cues)) = cache_hit {
+            if !cues.is_empty() {
+                frame_video_cues.push((doc_client.clone(), cues));
+            }
+            if let Some(animations) = animations {
+                frame_animations.push((doc_client, animations));
+            }
+            synced_entries.push((owner, key, None));
         } else {
             updated_frames.insert(key);
             let (snapshot, animations, cues) = page_dom.render_snapshot_frame(&base, &transitions[start..]);
@@ -1064,6 +1075,7 @@ pub(crate) fn update_frame_documents_of(frames: &frames::FrameHost, main: Option
                 dom.set_frame_document(owner, Some(document.clone()));
             }
             let animations = animations.map(std::sync::Arc::new);
+            let doc_client = document.client.clone();
             if let Some(stamp) = stamp {
                 frames.snapshot_cache.borrow_mut().insert(
                     key,
@@ -1072,32 +1084,62 @@ pub(crate) fn update_frame_documents_of(frames: &frames::FrameHost, main: Option
                         client,
                         base,
                         url,
-                        document: document.clone(),
+                        document,
                         animations: animations.clone(),
                         cues: cues.clone(),
                     },
                 );
+                synced_entries.push((owner, key, None));
+            } else {
+                synced_entries.push((owner, key, Some(document)));
             }
-            (document, animations, cues)
-        };
-        if !cues.is_empty() {
-            frame_video_cues.push((document.client.clone(), cues));
+            if !cues.is_empty() {
+                frame_video_cues.push((doc_client.clone(), cues));
+            }
+            if let Some(animations) = animations {
+                frame_animations.push((doc_client, animations));
+            }
         }
-        if let Some(animations) = animations {
-            frame_animations.push((document.client.clone(), animations));
-        }
-        documents.push((owner, document));
     }
+    let main_doc_id = main.map(|p| p.document());
     let store = main.map(|p| p.dom.clone());
     if let Some(store) = store {
-        if let Ok(mut dom) = store.try_borrow_mut() {
-            if only.is_some() {
+        if only.is_some() {
+            *frames.last_frame_docs_sync.borrow_mut() = None;
+            if let Ok(mut dom) = store.try_borrow_mut() {
                 // (Each frame's document is set above; those of the frames left out stay.)
                 dom.frame_animations = frame_animations.into_iter().collect();
                 dom.frame_video_cues = frame_video_cues.into_iter().collect();
-                return transitions;
             }
-            dom.set_frame_documents(&frame_tree_documents_of(frames, main), documents);
+            return transitions;
+        }
+        let owners_unchanged = main_doc_id.is_some_and(|md| {
+            frames
+                .last_frame_docs_sync
+                .borrow()
+                .as_ref()
+                .is_some_and(|(prev_md, prev_owners)| *prev_md == md && *prev_owners == current_owners)
+        });
+        if owners_unchanged && updated_frames.is_empty() {
+            return transitions;
+        }
+        if let Ok(mut dom) = store.try_borrow_mut() {
+            if !owners_unchanged {
+                let cache = frames.snapshot_cache.borrow();
+                let mut documents = Vec::with_capacity(synced_entries.len());
+                for (owner, key, uncached) in synced_entries {
+                    if let Some(doc) = uncached {
+                        documents.push((owner, doc));
+                    } else if let Some(entry) = cache.get(&key) {
+                        documents.push((owner, entry.document.clone()));
+                    }
+                }
+                drop(cache);
+                dom.set_frame_documents(&frame_tree_documents_of(frames, main), documents);
+                if let Some(md) = main_doc_id {
+                    *frames.last_frame_docs_sync.borrow_mut() = Some((md, current_owners));
+                }
+            }
             dom.frame_animations = frame_animations.into_iter().collect();
             dom.frame_video_cues = frame_video_cues.into_iter().collect();
         }
@@ -1427,7 +1469,7 @@ impl Browser {
             return false;
         }
         if p.frames.has_children() {
-            let children = p.frames.children.borrow();
+            let Ok(children) = p.frames.children.try_borrow() else { return false };
             for d in children.values() {
                 if !d.main_frame.loaded
                     || d.nav.has_pending_frame_url()
@@ -4221,8 +4263,8 @@ impl Browser {
         // left to the next release or JavaScriptCore's own collections.)
         drop(old_dom);
         match replaced {
-            Replaced::Loaded => self.engine.release_closed(),
-            Replaced::FilledBlank => self.engine.defer_release_if_due(),
+            Replaced::Loaded if page.child.is_none() => self.engine.release_closed(),
+            Replaced::Loaded | Replaced::FilledBlank => self.engine.defer_release_if_due(),
             Replaced::Nothing => self.engine.note_release_point(),
         }
         // Worlds: main plus every world named by an init script.
