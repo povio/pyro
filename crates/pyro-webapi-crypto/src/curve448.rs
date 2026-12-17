@@ -463,9 +463,27 @@ pub(super) fn x448(k: &[u8; 56], u: &[u8; 56]) -> [u8; 56] {
 
 pub(super) fn x448_public_of(private: &[u8]) -> JsResult<Vec<u8>> {
     let secret: [u8; 56] = private.try_into().map_err(|_| data_error("Invalid X448 private key"))?;
-    let mut base = [0u8; 56];
-    base[0] = 5;
-    Ok(x448(&secret, &base).to_vec())
+    let clamped = clamp_x448(&secret);
+    let mut scalar = [0u8; 57];
+    scalar[..56].copy_from_slice(&clamped);
+    // Use a precomputed Ed448-isogenous basepoint table for u = 5 and map back via u = y^2 / x^2.
+    static X448_TABLE: OnceLock<Box<[[AffinePoint; 8]; 114]>> = OnceLock::new();
+    let table = X448_TABLE.get_or_init(|| {
+        // Find Ed448 point P0 with 2-isogeny image u = y^2 / x^2 = 5:
+        // d*5*x^4 - 6*x^2 + 1 = 0 => x^2 = (6 - sqrt(36 - 20*d)) / (10*d) (the quadratic residue root).
+        let u = Fe([5, 0, 0, 0, 0, 0, 0, 0]);
+        let disc = Fe([36 + 20 * 39081, 0, 0, 0, 0, 0, 0, 0]); // 36 - 20*(-39081) = 781656
+        let sqrt_disc = Fe::sqrt_ratio(&disc, &Fe::ONE);
+        let num = Fe([6, 0, 0, 0, 0, 0, 0, 0]).sub(&sqrt_disc);
+        let den = Fe([10 * 39081, 0, 0, 0, 0, 0, 0, 0]).neg();
+        let x2 = num.mul(&den.inv());
+        let x = Fe::sqrt_ratio(&x2, &Fe::ONE);
+        let y = Fe::sqrt_ratio(&u.mul(&x2), &Fe::ONE);
+        build_affine_base_table(Point { x, y, z: Fe::ONE })
+    });
+    let pt = Point::base_scalar_mul_table_ct(&scalar, table);
+    let u = pt.y.sq().mul(&pt.x.sq().inv());
+    Ok(u.to_bytes().to_vec())
 }
 
 pub(super) fn x448_derive(private: &[u8], public: &[u8]) -> JsResult<Vec<u8>> {
@@ -485,6 +503,51 @@ struct Point {
     x: Fe,
     y: Fe,
     z: Fe,
+}
+
+#[derive(Clone, Copy)]
+struct AffinePoint {
+    x: Fe,
+    y: Fe,
+}
+
+impl AffinePoint {
+    const IDENTITY: AffinePoint = AffinePoint { x: Fe::ZERO, y: Fe::ONE };
+
+    #[inline(always)]
+    fn ct_select(a: Self, b: Self, choice: u8) -> Self {
+        Self { x: Fe::ct_select(a.x, b.x, choice), y: Fe::ct_select(a.y, b.y, choice) }
+    }
+}
+
+/// Batch-convert 114x8 projective multiples of `base` to affine using Montgomery's trick (1 inversion total).
+fn build_affine_base_table(mut base: Point) -> Box<[[AffinePoint; 8]; 114]> {
+    let mut proj = vec![[Point::IDENTITY; 8]; 114];
+    for row in &mut proj {
+        row[0] = base;
+        for j in 1..8 {
+            row[j] = if (j + 1) % 2 == 0 { row[(j + 1) / 2 - 1].double() } else { row[j - 1].add(&base) };
+        }
+        base = row[7].double(); // 16 * base
+    }
+
+    const TOTAL: usize = 114 * 8;
+    let mut prefix = vec![Fe::ONE; TOTAL];
+    let mut acc = Fe::ONE;
+    for i in 0..TOTAL {
+        let p = &proj[i / 8][i % 8];
+        acc = acc.mul(&p.z);
+        prefix[i] = acc;
+    }
+    let mut inv_acc = acc.inv();
+    let mut out = Box::new([[AffinePoint::IDENTITY; 8]; 114]);
+    for i in (0..TOTAL).rev() {
+        let p = &proj[i / 8][i % 8];
+        let z_inv = if i > 0 { inv_acc.mul(&prefix[i - 1]) } else { inv_acc };
+        inv_acc = inv_acc.mul(&p.z);
+        out[i / 8][i % 8] = AffinePoint { x: p.x.mul(&z_inv), y: p.y.mul(&z_inv) };
+    }
+    out
 }
 
 impl Point {
@@ -519,9 +582,9 @@ impl Point {
         let b = a.sq();
         let c = self.x.mul(&other.x);
         let d = self.y.mul(&other.y);
-        let e = c.mul(&d).mul_small(39081).neg();
-        let f = b.sub(&e);
-        let g = b.add(&e);
+        let e_pos = c.mul(&d).mul_small(39081);
+        let f = b.add(&e_pos);
+        let g = b.sub(&e_pos);
         let h = self.x.add(&self.y).mul(&other.x.add(&other.y));
         Point {
             x: a.mul(&f).mul(&h.sub(&c).sub(&d)),
@@ -538,10 +601,10 @@ impl Point {
         let b = a.sq();
         let c = self.x.mul(ox);
         let d = self.y.mul(oy);
-        // e = d_curve * c * d where d_curve = -39081 mod p, so e = -39081 * (c * d)
-        let e = c.mul(&d).mul_small(39081).neg();
-        let f = b.sub(&e);
-        let g = b.add(&e);
+        // e = d_curve * c * d where d_curve = -39081 mod p, so e_pos = 39081 * (c * d) = -e
+        let e_pos = c.mul(&d).mul_small(39081);
+        let f = b.add(&e_pos);
+        let g = b.sub(&e_pos);
         let h = self.x.add(&self.y).mul(ox_plus_oy);
         Point {
             x: a.mul(&f).mul(&h.sub(&c).sub(&d)),
@@ -553,6 +616,38 @@ impl Point {
     #[inline(always)]
     fn add_affine(&self, ox: &Fe, oy: &Fe) -> Point {
         self.add_affine_precomp(ox, oy, &ox.add(oy))
+    }
+
+    /// Constant-time fixed-base scalar multiplication via signed radix-16 digits in `[-8, 8]`
+    /// over a precomputed affine table (zero secret-dependent branches; mixed addition).
+    fn base_scalar_mul_table_ct(scalar_le: &[u8; 57], table: &[[AffinePoint; 8]; 114]) -> Point {
+        let mut digits = [0i8; 114];
+        let mut carry = 0i8;
+        for i in 0..57 {
+            let lo = (scalar_le[i] & 0x0f) as i8 + carry;
+            let lo_ge8 = (lo >= 8) as i8;
+            digits[i * 2] = lo - (lo_ge8 << 4);
+            carry = lo_ge8;
+
+            let hi = (scalar_le[i] >> 4) as i8 + carry;
+            let hi_ge8 = (hi >= 8) as i8;
+            digits[i * 2 + 1] = hi - (hi_ge8 << 4);
+            carry = hi_ge8;
+        }
+
+        let mut acc = Point::IDENTITY;
+        for (row, &d) in table.iter().zip(digits.iter()) {
+            let neg = ((d as u8) >> 7) & 1;
+            let abs = d.unsigned_abs();
+            let mut chosen = AffinePoint::IDENTITY;
+            for (j, &cand) in row.iter().enumerate() {
+                let eq = (abs == (j as u8) + 1) as u8;
+                chosen = AffinePoint::ct_select(chosen, cand, eq);
+            }
+            chosen.x = Fe::ct_select(chosen.x, chosen.x.neg(), neg);
+            acc = acc.add_affine(&chosen.x, &chosen.y);
+        }
+        acc
     }
 
     /// Build 8-chunk (56-bit each) 4-bit wNAF affine table `[Q_q, 3 Q_q, 5 Q_q, 7 Q_q]`

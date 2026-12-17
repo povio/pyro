@@ -134,6 +134,32 @@ const fn compute_zetas_mont() -> [i32; N] {
 
 const ZETAS_MONT: [i32; N] = compute_zetas_mont();
 const INV_N_MONT: i32 = ((INV_N << 32) % Q_I64) as i32;
+#[cfg(target_arch = "aarch64")]
+const fn compute_zetas_qinv() -> [i32; N] {
+    let mut out = [0i32; N];
+    let mut i = 0usize;
+    while i < N {
+        out[i] = ZETAS_MONT[i].wrapping_mul(Q_INV);
+        i += 1;
+    }
+    out
+}
+#[cfg(target_arch = "aarch64")]
+const fn compute_inv_zetas_qinv() -> [i32; N] {
+    let mut out = [0i32; N];
+    let mut i = 0usize;
+    while i < N {
+        out[i] = (Q - ZETAS_MONT[i]).wrapping_mul(Q_INV);
+        i += 1;
+    }
+    out
+}
+#[cfg(target_arch = "aarch64")]
+const ZETAS_QINV: [i32; N] = compute_zetas_qinv();
+#[cfg(target_arch = "aarch64")]
+const INV_ZETAS_QINV: [i32; N] = compute_inv_zetas_qinv();
+#[cfg(target_arch = "aarch64")]
+const INV_N_QINV: i32 = INV_N_MONT.wrapping_mul(Q_INV);
 
 #[inline(always)]
 fn mont_reduce(a: i64) -> i32 {
@@ -198,12 +224,27 @@ mod neon {
         }
     }
 
+    /// 4-instruction lazy signed Montgomery multiplication via Seiler's `SQDMULH + SHSUB` trick
+    /// with precomputed `b_qinv = b_mont.wrapping_mul(Q_INV)`:
+    /// returns `r ≡ a * b_mont * 2^-32 (mod Q)` with `|r| < Q` for any `a: i32` and `0 <= b_mont < Q`.
     #[inline(always)]
-    unsafe fn mul_mont_lazy_x4(a: int32x4_t, b_mont: int32x4_t) -> int32x4_t {
+    unsafe fn mul_mont_lazy_x4_precomp(a: int32x4_t, b_mont: int32x4_t, b_qinv: int32x4_t) -> int32x4_t {
         unsafe {
-            let lo = vmull_s32(vget_low_s32(a), vget_low_s32(b_mont));
-            let hi = vmull_high_s32(a, b_mont);
-            mont_reduce_lazy_x4(lo, hi)
+            let q_vec = vdupq_n_s32(Q);
+            let t = vmulq_s32(a, b_qinv);
+            let hi_ab = vqdmulhq_s32(a, b_mont);
+            let hi_tq = vqdmulhq_s32(t, q_vec);
+            vhsubq_s32(hi_ab, hi_tq)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn mul_mod_mont_x4_precomp(a: int32x4_t, b_mont: int32x4_t, b_qinv: int32x4_t) -> int32x4_t {
+        unsafe {
+            let q_vec = vdupq_n_s32(Q);
+            let r = mul_mont_lazy_x4_precomp(a, b_mont, b_qinv);
+            let mask = vreinterpretq_s32_u32(vcltzq_s32(r));
+            vaddq_s32(r, vandq_s32(mask, q_vec))
         }
     }
 
@@ -220,9 +261,8 @@ mod neon {
     #[inline(always)]
     unsafe fn mul_mod_mont_x4(a: int32x4_t, b_mont: int32x4_t) -> int32x4_t {
         unsafe {
-            let lo = vmull_s32(vget_low_s32(a), vget_low_s32(b_mont));
-            let hi = vmull_high_s32(a, b_mont);
-            mont_reduce_x4(lo, hi)
+            let b_qinv = vmulq_s32(b_mont, vdupq_n_s32(Q_INV));
+            mul_mod_mont_x4_precomp(a, b_mont, b_qinv)
         }
     }
 
@@ -254,12 +294,13 @@ mod neon {
                 while start < N {
                     m += 1;
                     let z_vec = vdupq_n_s32(super::ZETAS_MONT[m]);
+                    let zq_vec = vdupq_n_s32(super::ZETAS_QINV[m]);
                     let mut j = start;
                     let end = start + len;
                     while j < end {
                         let wj = vld1q_s32(w.as_ptr().add(j));
                         let wjl = vld1q_s32(w.as_ptr().add(j + len));
-                        let t = mul_mont_lazy_x4(wjl, z_vec);
+                        let t = mul_mont_lazy_x4_precomp(wjl, z_vec, zq_vec);
                         vst1q_s32(w.as_mut_ptr().add(j + len), vsubq_s32(wj, t));
                         vst1q_s32(w.as_mut_ptr().add(j), vaddq_s32(wj, t));
                         j += 4;
@@ -274,14 +315,18 @@ mod neon {
                 while start < N {
                     let z0 = super::ZETAS_MONT[m + 1];
                     let z1 = super::ZETAS_MONT[m + 2];
+                    let zq0 = super::ZETAS_QINV[m + 1];
+                    let zq1 = super::ZETAS_QINV[m + 2];
                     m += 2;
                     let z_arr = [z0, z0, z1, z1];
+                    let zq_arr = [zq0, zq0, zq1, zq1];
                     let z_vec = vld1q_s32(z_arr.as_ptr());
+                    let zq_vec = vld1q_s32(zq_arr.as_ptr());
                     let v0 = vld1q_s32(w.as_ptr().add(start));
                     let v1 = vld1q_s32(w.as_ptr().add(start + 4));
                     let a = vcombine_s32(vget_low_s32(v0), vget_low_s32(v1));
                     let b = vcombine_s32(vget_high_s32(v0), vget_high_s32(v1));
-                    let t = mul_mont_lazy_x4(b, z_vec);
+                    let t = mul_mont_lazy_x4_precomp(b, z_vec, zq_vec);
                     let hi = vaddq_s32(a, t);
                     let lo = vsubq_s32(a, t);
                     vst1q_s32(w.as_mut_ptr().add(start), vcombine_s32(vget_low_s32(hi), vget_low_s32(lo)));
@@ -294,12 +339,13 @@ mod neon {
                 let mut start = 0usize;
                 while start < N {
                     let z_vec = vld1q_s32(super::ZETAS_MONT.as_ptr().add(m + 1));
+                    let zq_vec = vld1q_s32(super::ZETAS_QINV.as_ptr().add(m + 1));
                     m += 4;
                     let v0 = vld1q_s32(w.as_ptr().add(start));
                     let v1 = vld1q_s32(w.as_ptr().add(start + 4));
                     let a = vuzp1q_s32(v0, v1);
                     let b = vuzp2q_s32(v0, v1);
-                    let t = mul_mont_lazy_x4(b, z_vec);
+                    let t = mul_mont_lazy_x4_precomp(b, z_vec, zq_vec);
                     let hi = caddq_barrett_x4(vaddq_s32(a, t));
                     let lo = caddq_barrett_x4(vsubq_s32(a, t));
                     vst1q_s32(w.as_mut_ptr().add(start), vzip1q_s32(hi, lo));
@@ -335,14 +381,21 @@ mod neon {
                         Q - super::ZETAS_MONT[m - 3],
                         Q - super::ZETAS_MONT[m - 4],
                     ];
+                    let zq_arr = [
+                        super::INV_ZETAS_QINV[m - 1],
+                        super::INV_ZETAS_QINV[m - 2],
+                        super::INV_ZETAS_QINV[m - 3],
+                        super::INV_ZETAS_QINV[m - 4],
+                    ];
                     m -= 4;
                     let z_vec = vld1q_s32(z_arr.as_ptr());
+                    let zq_vec = vld1q_s32(zq_arr.as_ptr());
                     let v0 = vld1q_s32(w.as_ptr().add(start));
                     let v1 = vld1q_s32(w.as_ptr().add(start + 4));
                     let a = vuzp1q_s32(v0, v1);
                     let b = vuzp2q_s32(v0, v1);
                     let sum = vaddq_s32(a, b);
-                    let diff = mul_mont_lazy_x4(vsubq_s32(a, b), z_vec);
+                    let diff = mul_mont_lazy_x4_precomp(vsubq_s32(a, b), z_vec, zq_vec);
                     vst1q_s32(w.as_mut_ptr().add(start), vzip1q_s32(sum, diff));
                     vst1q_s32(w.as_mut_ptr().add(start + 4), vzip2q_s32(sum, diff));
                     start += 8;
@@ -354,15 +407,19 @@ mod neon {
                 while start < N {
                     let z0 = Q - super::ZETAS_MONT[m - 1];
                     let z1 = Q - super::ZETAS_MONT[m - 2];
+                    let zq0 = super::INV_ZETAS_QINV[m - 1];
+                    let zq1 = super::INV_ZETAS_QINV[m - 2];
                     m -= 2;
                     let z_arr = [z0, z0, z1, z1];
+                    let zq_arr = [zq0, zq0, zq1, zq1];
                     let z_vec = vld1q_s32(z_arr.as_ptr());
+                    let zq_vec = vld1q_s32(zq_arr.as_ptr());
                     let v0 = vld1q_s32(w.as_ptr().add(start));
                     let v1 = vld1q_s32(w.as_ptr().add(start + 4));
                     let a = vcombine_s32(vget_low_s32(v0), vget_low_s32(v1));
                     let b = vcombine_s32(vget_high_s32(v0), vget_high_s32(v1));
                     let sum = vaddq_s32(a, b);
-                    let diff = mul_mont_lazy_x4(vsubq_s32(a, b), z_vec);
+                    let diff = mul_mont_lazy_x4_precomp(vsubq_s32(a, b), z_vec, zq_vec);
                     vst1q_s32(w.as_mut_ptr().add(start), vcombine_s32(vget_low_s32(sum), vget_low_s32(diff)));
                     vst1q_s32(w.as_mut_ptr().add(start + 4), vcombine_s32(vget_high_s32(sum), vget_high_s32(diff)));
                     start += 8;
@@ -374,13 +431,14 @@ mod neon {
                 while start < N {
                     m -= 1;
                     let z_vec = vdupq_n_s32(Q - super::ZETAS_MONT[m]);
+                    let zq_vec = vdupq_n_s32(super::INV_ZETAS_QINV[m]);
                     let mut j = start;
                     let end = start + len;
                     while j < end {
                         let wj = vld1q_s32(w.as_ptr().add(j));
                         let wjl = vld1q_s32(w.as_ptr().add(j + len));
                         vst1q_s32(w.as_mut_ptr().add(j), vaddq_s32(wj, wjl));
-                        vst1q_s32(w.as_mut_ptr().add(j + len), mul_mont_lazy_x4(vsubq_s32(wj, wjl), z_vec));
+                        vst1q_s32(w.as_mut_ptr().add(j + len), mul_mont_lazy_x4_precomp(vsubq_s32(wj, wjl), z_vec, zq_vec));
                         j += 4;
                     }
                     start += 2 * len;
@@ -388,14 +446,12 @@ mod neon {
                 len <<= 1;
             }
             // Final scale by INV_N_MONT and canonicalize into [0, Q).
-            // Since `|w[i]| <= 256 * Q`, `|w[i] * INV_N_MONT| < 256 * Q^2 < 2^31 * Q`? Wait:
-            // `256 * Q = 2.145e9 < 2^31` and `INV_N_MONT < Q`, so `|w[i] * INV_N_MONT| < 2^31 * Q`.
-            // After `mont_reduce_lazy`, `r in (-Q, Q)` (actually `|r| < Q`), so one conditional `+Q` gives `[0, Q)`!
             let inv_n = vdupq_n_s32(super::INV_N_MONT);
+            let inv_nq = vdupq_n_s32(super::INV_N_QINV);
             let mut i = 0usize;
             while i < N {
                 let v = vld1q_s32(w.as_ptr().add(i));
-                vst1q_s32(w.as_mut_ptr().add(i), mul_mod_mont_x4(v, inv_n));
+                vst1q_s32(w.as_mut_ptr().add(i), mul_mod_mont_x4_precomp(v, inv_n, inv_nq));
                 i += 4;
             }
             w
