@@ -77,6 +77,10 @@ pub struct CommandRequest {
     /// Working directory of the CLI caller (for relative output/upload paths).
     #[serde(default)]
     pub cwd: Option<String>,
+    /// When true (non-`--json` CLI invocations), the daemon may omit `CommandResponse::data`
+    /// to avoid duplicating large text/snapshot/ref payloads across the Unix socket.
+    #[serde(default)]
+    pub omit_data: bool,
 }
 
 /// Daemon response to a [`CommandRequest`].

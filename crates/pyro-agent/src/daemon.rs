@@ -6,15 +6,11 @@
 //! or the idle timeout expires.
 
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use pyro_cdp::engine::BrowserProfile;
-use pyro_cdp::serve::{EngineReuse, ThreadPerConnection};
-use pyro_cdp::server::{Server, ServerConfig};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
@@ -85,26 +81,12 @@ async fn run_daemon(init: SessionInitConfig) -> Result<(), String> {
     let cwd = std::env::current_dir().ok();
     let guard = SecurityGuard::new(init.security.clone(), cwd.as_deref())?;
 
-    // Start in-process pyro-cdp server on 127.0.0.1:0 unless --ws was provided.
-    let ws_url = if let Some(ref ws) = init.ws {
-        ws.clone()
+    // Connect directly to an in-process Browser<EngineHost> unless --ws was provided.
+    let mut session = if let Some(ref ws) = init.ws {
+        AgentSession::connect(ws, init.clone(), guard).await?
     } else {
-        let profile = BrowserProfile::default();
-        let factory = ThreadPerConnection::without_spare(profile).reuse(EngineReuse::Off);
-        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-        let server = Server::bind(addr, ServerConfig::default(), factory)
-            .await
-            .map_err(|e| format!("bind internal CDP server: {e}"))?;
-        let local = server
-            .local_addr()
-            .map_err(|e| format!("internal CDP local_addr: {e}"))?;
-        tokio::spawn(async move {
-            let _ = server.run().await;
-        });
-        format!("ws://{local}/")
+        AgentSession::connect_local(init.clone(), guard).await?
     };
-
-    let mut session = AgentSession::connect(&ws_url, init.clone(), guard).await?;
 
     let listener = UnixListener::bind(&sock)
         .map_err(|e| format!("bind socket '{}': {e}", sock.display()))?;
@@ -173,13 +155,14 @@ async fn run_daemon(init: SessionInitConfig) -> Result<(), String> {
                 }
                 Err(e) => CommandResponse::err(0, 2, format!("invalid request JSON: {e}")),
             };
-            let out = serde_json::to_string(&resp).unwrap_or_else(|_| {
+            let mut out = serde_json::to_vec(&resp).unwrap_or_else(|_| {
                 format!(
                     "{{\"v\":{PROTOCOL_VERSION},\"id\":0,\"ok\":false,\"exitCode\":1,\"error\":\"serialize failed\"}}"
                 )
+                .into_bytes()
             });
-            let _ = w.write_all(out.as_bytes()).await;
-            let _ = w.write_all(b"\n").await;
+            out.push(b'\n');
+            let _ = w.write_all(&out).await;
             let _ = w.flush().await;
 
             let cur_url = session.active_url();
@@ -235,6 +218,7 @@ async fn handle_request(
                 args: item.get("args").cloned().unwrap_or(Value::Null),
                 explicit_security: None,
                 cwd: req.cwd.clone(),
+                omit_data: req.omit_data,
             };
             let r = if sub_req.cmd == "close" {
                 *should_exit = true;

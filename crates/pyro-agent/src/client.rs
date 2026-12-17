@@ -107,7 +107,27 @@ pub fn run_command(
         args,
         explicit_security,
         cwd,
+        omit_data: !out_opts.json,
     };
+
+    if out_opts.json {
+        return match send_request_raw(stream, &req) {
+            Ok(line) => {
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct ExitOnly {
+                    #[serde(default)]
+                    exit_code: u8,
+                }
+                let code = serde_json::from_str::<ExitOnly>(&line)
+                    .map(|e| e.exit_code)
+                    .unwrap_or(0);
+                println!("{line}");
+                ExitCode::from(code)
+            }
+            Err(e) => print_client_error(&e, out_opts, 1),
+        };
+    }
 
     match send_request(stream, &req) {
         Ok(resp) => render_response(&resp, out_opts),
@@ -218,6 +238,7 @@ fn close_one(session_name: &str) -> Result<String, String> {
                 args: Value::Null,
                 explicit_security: None,
                 cwd: None,
+                omit_data: true,
             };
             let _ = send_request(stream, &req);
             // Wait briefly for the socket to disappear.
@@ -309,7 +330,7 @@ fn connect_or_spawn(init: &SessionInitConfig) -> Result<UnixStream, String> {
             break Err("timed out waiting for pyro daemon to start".into());
         }
         std::thread::sleep(Duration::from_millis(delay_ms));
-        delay_ms = (delay_ms * 2).min(15);
+        delay_ms = (delay_ms * 2).min(4);
     };
 
     unsafe {
@@ -318,11 +339,11 @@ fn connect_or_spawn(init: &SessionInitConfig) -> Result<UnixStream, String> {
     result
 }
 
-fn send_request(mut stream: UnixStream, req: &CommandRequest) -> Result<CommandResponse, String> {
-    let raw = serde_json::to_string(req).map_err(|e| format!("serialize request: {e}"))?;
+fn send_request_raw(mut stream: UnixStream, req: &CommandRequest) -> Result<String, String> {
+    let mut raw = serde_json::to_vec(req).map_err(|e| format!("serialize request: {e}"))?;
+    raw.push(b'\n');
     stream
-        .write_all(raw.as_bytes())
-        .and_then(|_| stream.write_all(b"\n"))
+        .write_all(&raw)
         .and_then(|_| stream.flush())
         .map_err(|e| format!("write to daemon: {e}"))?;
 
@@ -334,7 +355,15 @@ fn send_request(mut stream: UnixStream, req: &CommandRequest) -> Result<CommandR
     if n == 0 {
         return Err("daemon closed connection without replying".into());
     }
-    serde_json::from_str::<CommandResponse>(line.trim())
+    while line.ends_with('\n') || line.ends_with('\r') {
+        line.pop();
+    }
+    Ok(line)
+}
+
+fn send_request(stream: UnixStream, req: &CommandRequest) -> Result<CommandResponse, String> {
+    let line = send_request_raw(stream, req)?;
+    serde_json::from_str::<CommandResponse>(&line)
         .map_err(|e| format!("invalid response from daemon: {e}"))
 }
 

@@ -4,9 +4,32 @@
 //! - Output directory & file root containment (no `..` or escaping symlinks).
 //! - Untrusted page content fencing (`--fence` / `PYRO_FENCE=1`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::path::{Component, Path, PathBuf};
+
+#[derive(Default)]
+struct IdentityHasher(u64);
+
+impl Hasher for IdentityHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x100000001b3) ^ (b as u64);
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+}
+
+type U64Map<V> = HashMap<u64, V, BuildHasherDefault<IdentityHasher>>;
 
 use url::Url;
 
@@ -79,59 +102,211 @@ fn default_port_for_scheme(scheme: &str) -> Option<u16> {
     }
 }
 
-/// Zero-allocation fast path for standard ASCII `scheme://host[:port]/...` URLs.
+/// Zero-allocation single-pass fast path for standard ASCII `scheme://host[:port]/...` URLs.
 /// Returns `None` for edge cases (IPv6, userinfo, non-ASCII, `file:`, or malformed URLs)
 /// so the caller can fall back to `Url::parse`.
 #[inline]
 fn parse_ascii_origin(trimmed: &str) -> Option<(&str, &str, Option<u16>)> {
-    if !trimmed.is_ascii() {
-        return None;
-    }
-    let scheme_end = trimmed.find("://")?;
-    let scheme = &trimmed[..scheme_end];
-    let sb = scheme.as_bytes();
-    if sb.is_empty()
-        || !sb[0].is_ascii_alphabetic()
-        || !sb.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-        || scheme.eq_ignore_ascii_case("file")
+    let bytes = trimmed.as_bytes();
+    // Fast-path the 99.9% cases (`https://` and `http://`) without scanning for `://`.
+    let (scheme, default_port, rest_start) = if bytes.len() >= 8
+        && bytes[..8].eq_ignore_ascii_case(b"https://")
     {
-        return None;
-    }
-    let rest = &trimmed[scheme_end + 3..];
-    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let auth = &rest[..auth_end];
-    if auth.is_empty() {
-        return None;
-    }
-    let (host, port) = match auth.split_once(':') {
-        Some((h, p)) => {
-            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+        (&trimmed[..5], Some(443u16), 8)
+    } else if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+        (&trimmed[..4], Some(80u16), 7)
+    } else {
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b':' {
+                break;
+            }
+            if i == 0 {
+                if !b.is_ascii_alphabetic() {
+                    return None;
+                }
+            } else if !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
                 return None;
             }
-            let port_num = p.parse::<u16>().ok()?;
-            (h, Some(port_num))
+            i += 1;
         }
-        None => (auth, default_port_for_scheme(scheme)),
+        if i == 0 || i + 2 >= bytes.len() || bytes[i + 1] != b'/' || bytes[i + 2] != b'/' {
+            return None;
+        }
+        let scheme = &trimmed[..i];
+        if scheme.eq_ignore_ascii_case("file") {
+            return None;
+        }
+        (scheme, default_port_for_scheme(scheme), i + 3)
     };
-    if host.is_empty()
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
-    {
+
+    // Single pass over authority: validate host chars and parse optional `:port`.
+    let mut i = rest_start;
+    let mut colon_pos: Option<usize> = None;
+    let mut port_acc: u32 = 0;
+    let mut port_digits = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' || b == b'?' || b == b'#' {
+            break;
+        }
+        if let Some(_) = colon_pos {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            port_acc = port_acc * 10 + (b - b'0') as u32;
+            if port_acc > u16::MAX as u32 {
+                return None;
+            }
+            port_digits += 1;
+        } else if b == b':' {
+            colon_pos = Some(i);
+        } else if !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')) {
+            return None;
+        }
+        i += 1;
+    }
+
+    let host_end = colon_pos.unwrap_or(i);
+    if host_end == rest_start {
         return None;
     }
-    // Ensure the remainder has no ASCII control chars or backslashes that Url::parse treats specially.
-    if rest[auth_end..].bytes().any(|b| b < 0x20 || b == 0x7F || b == b'\\') {
-        return None;
+    let port = if colon_pos.is_some() {
+        if port_digits == 0 {
+            return None;
+        }
+        Some(port_acc as u16)
+    } else {
+        default_port
+    };
+    let host = &trimmed[rest_start..host_end];
+
+    // Single pass over remainder to reject non-ASCII, control chars, or backslashes.
+    for &b in &bytes[i..] {
+        if b >= 0x80 || b < 0x20 || b == 0x7F || b == b'\\' {
+            return None;
+        }
     }
     Some((scheme, host, port))
+}
+
+#[inline]
+fn hash_ascii_lower(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in s.as_bytes() {
+        let lb = b.to_ascii_lowercase();
+        h ^= lb as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+#[inline]
+fn hash_origin_key(scheme: &str, host_hash: u64, port: Option<u16>) -> u64 {
+    let mut h = hash_ascii_lower(scheme);
+    h ^= host_hash;
+    h = h.wrapping_mul(0x100000001b3);
+    h ^= port.map_or(0xFFFF_FFFFu64, u64::from);
+    h.wrapping_mul(0x100000001b3)
+}
+
+#[derive(Debug, Clone, Default)]
+struct RuleIndex {
+    exact_origins: U64Map<Vec<usize>>,
+    exact_hosts: U64Map<Vec<usize>>,
+    wildcards: U64Map<Vec<usize>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RuleSet {
+    rules: Vec<OriginRule>,
+    index: Option<RuleIndex>,
+}
+
+impl RuleSet {
+    fn from_rules(rules: Vec<OriginRule>) -> Self {
+        const INDEX_THRESHOLD: usize = 4;
+        if rules.len() <= INDEX_THRESHOLD {
+            return Self { rules, index: None };
+        }
+        let mut idx = RuleIndex::default();
+        for (i, r) in rules.iter().enumerate() {
+            match r {
+                OriginRule::ExactOrigin { scheme, host, port } => {
+                    let h = hash_origin_key(scheme, hash_ascii_lower(host), *port);
+                    idx.exact_origins.entry(h).or_default().push(i);
+                }
+                OriginRule::ExactHost { host } => {
+                    let h = hash_ascii_lower(host);
+                    idx.exact_hosts.entry(h).or_default().push(i);
+                }
+                OriginRule::WildcardHost { suffix } => {
+                    let h = hash_ascii_lower(suffix);
+                    idx.wildcards.entry(h).or_default().push(i);
+                }
+            }
+        }
+        Self { rules, index: Some(idx) }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    #[inline]
+    fn matches(&self, scheme: &str, host: &str, port: Option<u16>) -> bool {
+        let Some(ref idx) = self.index else {
+            return self.rules.iter().any(|r| r.matches_parts(scheme, host, port));
+        };
+        let host_hash = hash_ascii_lower(host);
+        if !idx.exact_hosts.is_empty() {
+            if let Some(bucket) = idx.exact_hosts.get(&host_hash) {
+                if bucket.iter().any(|&i| self.rules[i].matches_parts(scheme, host, port)) {
+                    return true;
+                }
+            }
+        }
+        if !idx.exact_origins.is_empty() {
+            let oh = hash_origin_key(scheme, host_hash, port);
+            if let Some(bucket) = idx.exact_origins.get(&oh) {
+                if bucket.iter().any(|&i| self.rules[i].matches_parts(scheme, host, port)) {
+                    return true;
+                }
+            }
+        }
+        if !idx.wildcards.is_empty() {
+            // Check full host first, then each dot-separated parent suffix.
+            if let Some(bucket) = idx.wildcards.get(&host_hash) {
+                if bucket.iter().any(|&i| self.rules[i].matches_parts(scheme, host, port)) {
+                    return true;
+                }
+            }
+            let hb = host.as_bytes();
+            let mut pos = 0;
+            while pos < hb.len() {
+                if hb[pos] == b'.' && pos + 1 < hb.len() {
+                    let suf = &host[pos + 1..];
+                    let sh = hash_ascii_lower(suf);
+                    if let Some(bucket) = idx.wildcards.get(&sh) {
+                        if bucket.iter().any(|&i| self.rules[i].matches_parts(scheme, host, port)) {
+                            return true;
+                        }
+                    }
+                }
+                pos += 1;
+            }
+        }
+        false
+    }
 }
 
 /// Origin allowlist/blocklist policy.
 #[derive(Debug, Clone, Default)]
 pub struct OriginPolicy {
-    allowed: Vec<OriginRule>,
-    blocked: Vec<OriginRule>,
+    allowed: RuleSet,
+    blocked: RuleSet,
 }
 
 impl OriginPolicy {
@@ -148,29 +323,77 @@ impl OriginPolicy {
                 b.push(OriginRule::parse(s)?);
             }
         }
-        Ok(Self { allowed: a, blocked: b })
+        Ok(Self {
+            allowed: RuleSet::from_rules(a),
+            blocked: RuleSet::from_rules(b),
+        })
     }
 
     pub fn is_active(&self) -> bool {
         !self.allowed.is_empty() || !self.blocked.is_empty()
     }
 
+    /// Zero-allocation boolean check: returns `true` if `raw_url` is permitted.
+    #[inline]
+    pub fn is_allowed(&self, raw_url: &str) -> bool {
+        let trimmed = raw_url.trim();
+        let tb = trimmed.as_bytes();
+        if tb.len() >= 11 && tb[..11].eq_ignore_ascii_case(b"javascript:") {
+            return false;
+        }
+        if trimmed.eq_ignore_ascii_case("about:blank")
+            || (tb.len() >= 5
+                && (tb[..5].eq_ignore_ascii_case(b"data:") || tb[..5].eq_ignore_ascii_case(b"blob:")))
+        {
+            return true;
+        }
+        if let Some((scheme, host, port)) = parse_ascii_origin(trimmed) {
+            if self.blocked.matches(scheme, host, port) {
+                return false;
+            }
+            if !self.allowed.is_empty() && !self.allowed.matches(scheme, host, port) {
+                return false;
+            }
+            return true;
+        }
+        let Ok(u) = Url::parse(raw_url) else {
+            return false;
+        };
+        if u.scheme() == "file" {
+            return true;
+        }
+        let Some(host) = u.host_str() else {
+            return self.allowed.is_empty();
+        };
+        let scheme = u.scheme();
+        let port = u.port_or_known_default();
+        if self.blocked.matches(scheme, host, port) {
+            return false;
+        }
+        if !self.allowed.is_empty() && !self.allowed.matches(scheme, host, port) {
+            return false;
+        }
+        true
+    }
+
     /// Returns `Ok(())` if `raw_url` is permitted, else `Err(reason)`.
     pub fn check(&self, raw_url: &str) -> Result<(), String> {
         let trimmed = raw_url.trim();
-        if trimmed.get(..11).is_some_and(|p| p.eq_ignore_ascii_case("javascript:")) {
+        let tb = trimmed.as_bytes();
+        if tb.len() >= 11 && tb[..11].eq_ignore_ascii_case(b"javascript:") {
             return Err("javascript: URLs are not permitted".into());
         }
         if trimmed.eq_ignore_ascii_case("about:blank")
-            || trimmed.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:") || p.eq_ignore_ascii_case("blob:"))
+            || (tb.len() >= 5
+                && (tb[..5].eq_ignore_ascii_case(b"data:") || tb[..5].eq_ignore_ascii_case(b"blob:")))
         {
             return Ok(());
         }
         if let Some((scheme, host, port)) = parse_ascii_origin(trimmed) {
-            if self.blocked.iter().any(|r| r.matches_parts(scheme, host, port)) {
+            if self.blocked.matches(scheme, host, port) {
                 return Err(format!("origin blocked by policy: {raw_url}"));
             }
-            if !self.allowed.is_empty() && !self.allowed.iter().any(|r| r.matches_parts(scheme, host, port)) {
+            if !self.allowed.is_empty() && !self.allowed.matches(scheme, host, port) {
                 return Err(format!("origin not in allowed list: {raw_url}"));
             }
             return Ok(());
@@ -189,10 +412,10 @@ impl OriginPolicy {
         };
         let scheme = u.scheme();
         let port = u.port_or_known_default();
-        if self.blocked.iter().any(|r| r.matches_parts(scheme, host, port)) {
+        if self.blocked.matches(scheme, host, port) {
             return Err(format!("origin blocked by policy: {raw_url}"));
         }
-        if !self.allowed.is_empty() && !self.allowed.iter().any(|r| r.matches_parts(scheme, host, port)) {
+        if !self.allowed.is_empty() && !self.allowed.matches(scheme, host, port) {
             return Err(format!("origin not in allowed list: {raw_url}"));
         }
         Ok(())
@@ -428,6 +651,29 @@ mod tests {
         assert!(p.check("https://evil.trusted.org/a").is_err());
         assert!(p.check("https://other.com/").is_err());
         assert!(p.check("javascript:alert(1)").is_err());
+    }
+
+    #[test]
+    fn origin_policy_indexed_large_lists_match_linear() {
+        let allowed: Vec<String> = (0..20)
+            .map(|i| format!("https://svc{i}.example.com"))
+            .chain((0..20).map(|i| format!("*.partner{i}.org")))
+            .chain(std::iter::once("exact-host.internal".to_string()))
+            .collect();
+        let blocked: Vec<String> = (0..20)
+            .map(|i| format!("bad{i}.tracker.net"))
+            .chain(std::iter::once("evil.partner5.org".to_string()))
+            .collect();
+        let p = OriginPolicy::from_lists(&allowed, &blocked).unwrap();
+        assert!(p.is_allowed("https://svc19.example.com/path?a=1"));
+        assert!(!p.is_allowed("http://svc19.example.com/path"));
+        assert!(p.is_allowed("https://a.b.partner5.org/"));
+        assert!(!p.is_allowed("https://evil.partner5.org/"));
+        assert!(p.is_allowed("http://exact-host.internal:8080/x"));
+        assert!(!p.is_allowed("https://unknown.example.net/"));
+        assert!(!p.is_allowed("javascript:void(0)"));
+        assert!(p.is_allowed("about:blank"));
+        assert!(p.is_allowed("data:text/plain,hi"));
     }
 
     #[test]

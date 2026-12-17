@@ -1,8 +1,10 @@
 use std::time::Instant;
 
-use pyro_agent::annotate::{annotate_png, AnnotationBox};
+use pyro_agent::annotate::{annotate_png, annotate_rgba, AnnotationBox};
 use pyro_agent::cdp_client::CdpClient;
-use pyro_agent::security::OriginPolicy;
+use pyro_agent::protocol::{CommandRequest, SecurityConfig, SessionInitConfig, PROTOCOL_VERSION};
+use pyro_agent::security::{OriginPolicy, SecurityGuard};
+use pyro_agent::session::AgentSession;
 use pyro_agent::snapshot::{diff_snapshots, render_snapshot, SnapshotOptions};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -216,8 +218,18 @@ fn bench_hotpaths() {
     }
     let dt_diff = t0.elapsed();
 
-    // 3. annotate_png (1280x720, 64 boxes)
+    // 3. annotate_png & annotate_rgba (1280x720, 64 boxes)
     let png_bytes = make_test_png(1280, 720);
+    let mut raw_rgba = vec![0u8; 1280 * 720 * 4];
+    for y in 0..720u32 {
+        for x in 0..1280u32 {
+            let idx = ((y * 1280 + x) * 4) as usize;
+            raw_rgba[idx] = (x & 0xFF) as u8;
+            raw_rgba[idx + 1] = (y & 0xFF) as u8;
+            raw_rgba[idx + 2] = ((x ^ y) & 0xFF) as u8;
+            raw_rgba[idx + 3] = 255;
+        }
+    }
     let boxes: Vec<AnnotationBox> = (0..64)
         .map(|i| AnnotationBox {
             label: format!("@e{}", i + 1),
@@ -234,7 +246,15 @@ fn bench_hotpaths() {
     }
     let dt_annotate = t0.elapsed();
 
-    // 4. OriginPolicy::check
+    let t0 = Instant::now();
+    for _ in 0..10 {
+        let mut buf = raw_rgba.clone();
+        let out = annotate_rgba(&mut buf, 1280, 720, &boxes).unwrap();
+        std::hint::black_box(out);
+    }
+    let dt_annotate_rgba = t0.elapsed();
+
+    // 4. OriginPolicy::check (3 rules & 100 rules)
     let policy = OriginPolicy::from_lists(
         &["https://app.example.com".into(), "*.trusted.org".into()],
         &["evil.trusted.org".into()],
@@ -252,6 +272,30 @@ fn bench_hotpaths() {
         let _ = std::hint::black_box(policy.check(urls[i % urls.len()]));
     }
     let dt_origin = t0.elapsed();
+
+    let allowed_100: Vec<String> = (0..50)
+        .map(|i| format!("https://svc{i}.example.com"))
+        .chain((0..49).map(|i| format!("*.partner{i}.org")))
+        .chain(std::iter::once("*.trusted.org".to_string()))
+        .collect();
+    let blocked_100: Vec<String> = (0..50)
+        .map(|i| format!("ads{i}.tracker.net"))
+        .chain((0..49).map(|i| format!("*.bad{i}.io")))
+        .chain(std::iter::once("evil.trusted.org".to_string()))
+        .collect();
+    let policy_100 = OriginPolicy::from_lists(&allowed_100, &blocked_100).unwrap();
+    let urls_100 = [
+        "https://svc49.example.com/api/v1/users?foo=bar&baz=1234567890",
+        "https://cdn.trusted.org/assets/main.js?v=999",
+        "https://evil.trusted.org/tracker.js",
+        "https://unknown.example.net/index.html",
+        "https://sub.partner48.org/dashboard",
+    ];
+    let t0 = Instant::now();
+    for i in 0..100_000 {
+        let _ = std::hint::black_box(policy_100.check(urls_100[i % urls_100.len()]));
+    }
+    let dt_origin_100 = t0.elapsed();
 
     // 5. CdpClient::send round-trips (2000 messages with ~1KB payload)
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -279,7 +323,7 @@ fn bench_hotpaths() {
     });
 
     println!(
-        "BENCHMARK RESULTS:\n  render_snapshot_full ({iters}x): {:?} ({:.3} ms/iter)\n  render_snapshot_inter ({iters}x): {:?} ({:.3} ms/iter)\n  diff_snapshots (200x, 400 lines): {:?} ({:.3} ms/iter)\n  annotate_png (10x, 1280x720, 64 boxes): {:?} ({:.3} ms/iter)\n  origin_policy_check (100000x): {:?}\n  cdp_client_send (2000x, 1KB): {:?} ({:.3} ms/iter)",
+        "BENCHMARK RESULTS:\n  render_snapshot_full ({iters}x): {:?} ({:.3} ms/iter)\n  render_snapshot_inter ({iters}x): {:?} ({:.3} ms/iter)\n  diff_snapshots (200x, 400 lines): {:?} ({:.3} ms/iter)\n  annotate_png (10x, 1280x720, 64 boxes): {:?} ({:.3} ms/iter)\n  annotate_rgba (10x, 1280x720, 64 boxes): {:?} ({:.3} ms/iter)\n  origin_policy_check_3 (100000x): {:?}\n  origin_policy_check_100 (100000x): {:?}\n  cdp_client_send_ws (2000x, 1KB): {:?} ({:.3} ms/iter)",
         dt_full,
         dt_full.as_secs_f64() * 1000.0 / iters as f64,
         dt_inter,
@@ -288,8 +332,149 @@ fn bench_hotpaths() {
         dt_diff.as_secs_f64() * 1000.0 / 200.0,
         dt_annotate,
         dt_annotate.as_secs_f64() * 1000.0 / 10.0,
+        dt_annotate_rgba,
+        dt_annotate_rgba.as_secs_f64() * 1000.0 / 10.0,
         dt_origin,
+        dt_origin_100,
         dt_cdp,
         dt_cdp.as_secs_f64() * 1000.0 / 2000.0,
     );
+}
+
+#[test]
+fn bench_session_e2e() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let out_dir = std::env::temp_dir().join(format!("pyro-agent-bench-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&out_dir);
+
+        // Start local in-process session (optimized: direct Browser<EngineHost>)
+        let t_start = Instant::now();
+        let init = SessionInitConfig {
+            session: "bench".into(),
+            ..Default::default()
+        };
+        let guard = SecurityGuard::new(SecurityConfig::default(), Some(&out_dir)).unwrap();
+        let mut session = AgentSession::connect_local(init, guard).await.unwrap();
+        let dt_connect = t_start.elapsed();
+
+        // Load a rich HTML page via data: URL with 60 interactive controls
+        let mut body = String::from("<html><body style='font-family:sans-serif'><h1>Bench</h1>");
+        for i in 0..60 {
+            body.push_str(&format!(
+                "<div><button id='b{i}'>Action {i}</button><a href='#{i}'>Link {i}</a></div>"
+            ));
+        }
+        body.push_str("</body></html>");
+        let open_req = CommandRequest {
+            v: PROTOCOL_VERSION,
+            id: 1,
+            cmd: "open".into(),
+            args: json!({ "url": format!("data:text/html,{body}") }),
+            explicit_security: None,
+            cwd: Some(out_dir.to_string_lossy().to_string()),
+            omit_data: true,
+        };
+        let r = session.execute(&open_req).await;
+        assert!(r.ok, "open failed: {:?}", r.error);
+
+        // 1. 200x eval round-trips
+        let eval_req = CommandRequest {
+            v: PROTOCOL_VERSION,
+            id: 2,
+            cmd: "eval".into(),
+            args: json!({ "expression": "1 + 1" }),
+            explicit_security: None,
+            cwd: None,
+            omit_data: true,
+        };
+        let _ = session.execute(&eval_req).await;
+        let t0 = Instant::now();
+        for _ in 0..200 {
+            let resp = session.execute(&eval_req).await;
+            assert!(resp.ok);
+            std::hint::black_box(resp);
+        }
+        let dt_eval = t0.elapsed();
+
+        // 2. 50x snapshot -i (serialized CommandResponse IPC size + time)
+        let snap_req = CommandRequest {
+            v: PROTOCOL_VERSION,
+            id: 3,
+            cmd: "snapshot".into(),
+            args: json!({ "interactive": true }),
+            explicit_security: None,
+            cwd: None,
+            omit_data: true,
+        };
+        let _ = session.execute(&snap_req).await;
+        let mut snap_ipc_bytes = 0usize;
+        let t0 = Instant::now();
+        for _ in 0..50 {
+            let resp = session.execute(&snap_req).await;
+            assert!(resp.ok);
+            let wire = serde_json::to_vec(&resp).unwrap();
+            snap_ipc_bytes = wire.len();
+            std::hint::black_box(wire);
+        }
+        let dt_snap = t0.elapsed();
+
+        // 3. 5x plain screenshot
+        let shot_req = CommandRequest {
+            v: PROTOCOL_VERSION,
+            id: 4,
+            cmd: "screenshot".into(),
+            args: json!({ "path": "plain.png" }),
+            explicit_security: None,
+            cwd: Some(out_dir.to_string_lossy().to_string()),
+            omit_data: true,
+        };
+        let _ = session.execute(&shot_req).await; // warmup renderer
+        let t0 = Instant::now();
+        for _ in 0..5 {
+            let resp = session.execute(&shot_req).await;
+            assert!(resp.ok, "shot failed: {:?}", resp.error);
+            std::hint::black_box(resp);
+        }
+        let dt_shot = t0.elapsed();
+
+        // 4. 5x annotated screenshot
+        let ann_req = CommandRequest {
+            v: PROTOCOL_VERSION,
+            id: 5,
+            cmd: "screenshot".into(),
+            args: json!({ "path": "ann.png", "annotate": true }),
+            explicit_security: None,
+            cwd: Some(out_dir.to_string_lossy().to_string()),
+            omit_data: true,
+        };
+        let t0 = Instant::now();
+        for _ in 0..5 {
+            let resp = session.execute(&ann_req).await;
+            assert!(resp.ok, "ann shot failed: {:?}", resp.error);
+            std::hint::black_box(resp);
+        }
+        let dt_ann = t0.elapsed();
+
+        let _ = std::fs::remove_dir_all(&out_dir);
+
+        println!(
+            "E2E SESSION BENCH:\n  local_connect: {:?}\n  eval_200x: {:?} ({:.3} ms/iter)\n  snapshot_i_50x: {:?} ({:.3} ms/iter, wire={} bytes)\n  screenshot_plain_5x: {:?} ({:.3} ms/iter)\n  screenshot_annotate_5x: {:?} ({:.3} ms/iter)",
+            dt_connect,
+            dt_eval,
+            dt_eval.as_secs_f64() * 1000.0 / 200.0,
+            dt_snap,
+            dt_snap.as_secs_f64() * 1000.0 / 50.0,
+            snap_ipc_bytes,
+            dt_shot,
+            dt_shot.as_secs_f64() * 1000.0 / 5.0,
+            dt_ann,
+            dt_ann.as_secs_f64() * 1000.0 / 5.0,
+        );
+    });
 }

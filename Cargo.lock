@@ -2980,6 +2980,8 @@ dependencies = [
  "png",
  "pyro-browser",
  "pyro-cdp",
+ "pyro-render",
+ "pyro-runtime",
  "pyro-webapi",
  "regress",
  "serde",

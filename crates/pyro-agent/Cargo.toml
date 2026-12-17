@@ -9,14 +9,16 @@ rust-version.workspace = true
 
 [features]
 default = ["render"]
-render = ["pyro-cdp/render"]
+render = ["pyro-cdp/render", "dep:pyro-render"]
 
 [dependencies]
 pyro-cdp.workspace = true
 pyro-browser.workspace = true
+pyro-runtime.workspace = true
 pyro-webapi.workspace = true
+pyro-render = { workspace = true, optional = true }
 serde = { version = "1", features = ["derive"] }
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "macros", "time", "signal"] }
 url = "2"
 libc = "0.2"
