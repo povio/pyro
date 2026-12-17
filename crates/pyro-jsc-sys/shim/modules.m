@@ -64,15 +64,18 @@ static Class pyro_js_script_class(void) {
 
 // Capability probe: 1 when this JavaScriptCore has the module SPI the shim uses.
 int pyro_jsc_modules_available(void) {
-    @autoreleasepool {
-        Class script = pyro_js_script_class();
-        if (!script) return 0;
-        if (![script respondsToSelector:@selector(scriptOfType:withSource:andSourceURL:andBytecodeCache:inVirtualMachine:error:)])
-            return 0;
-        if (![JSContext instancesRespondToSelector:@selector(setModuleLoaderDelegate:)]) return 0;
-        if (![JSContext instancesRespondToSelector:@selector(evaluateJSScript:)]) return 0;
-        return 1;
-    }
+    static int available;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        @autoreleasepool {
+            Class script = pyro_js_script_class();
+            available = script
+                && [script respondsToSelector:@selector(scriptOfType:withSource:andSourceURL:andBytecodeCache:inVirtualMachine:error:)]
+                && [JSContext instancesRespondToSelector:@selector(setModuleLoaderDelegate:)]
+                && [JSContext instancesRespondToSelector:@selector(evaluateJSScript:)];
+        }
+    });
+    return available;
 }
 
 // Import maps need the resolve hook of the source-built JavaScriptCore; the system

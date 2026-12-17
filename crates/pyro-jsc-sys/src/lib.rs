@@ -1176,19 +1176,41 @@ pub mod spi {
 
     impl Spi {
         /// Weak references (wrapper identity maps) need all three entry points.
-        pub fn weak(&self) -> Option<(JSWeakCreateFn, JSWeakReleaseFn, JSWeakGetObjectFn)> {
-            Some((self.weak_create?, self.weak_release?, self.weak_get_object?))
+        #[inline]
+        pub const fn weak(&self) -> Option<(JSWeakCreateFn, JSWeakReleaseFn, JSWeakGetObjectFn)> {
+            let (Some(create), Some(release), Some(get)) = (self.weak_create, self.weak_release, self.weak_get_object)
+            else {
+                return None;
+            };
+            Some((create, release, get))
         }
 
         /// Tracked wrappers (patch 0029), all or nothing.
-        pub fn tracked(&self) -> Option<TrackedWrappers> {
-            Some(TrackedWrappers {
-                make: self.object_make_tracked_wrapper?,
-                dead_counter: self.dead_tracked_wrapper_counter?,
-                take_dead: self.take_dead_tracked_wrappers?,
-                take_all: self.take_all_tracked_wrappers?,
-                release: self.release_tracked_wrappers?,
-            })
+        #[inline]
+        pub const fn tracked(&self) -> Option<TrackedWrappers> {
+            #[cfg(not(pyro_jsc_source))]
+            {
+                None
+            }
+            #[cfg(pyro_jsc_source)]
+            {
+                let (Some(make), Some(dead_counter), Some(take_dead), Some(take_all), Some(release)) = (
+                    self.object_make_tracked_wrapper,
+                    self.dead_tracked_wrapper_counter,
+                    self.take_dead_tracked_wrappers,
+                    self.take_all_tracked_wrappers,
+                    self.release_tracked_wrappers,
+                ) else {
+                    return None;
+                };
+                Some(TrackedWrappers {
+                    make,
+                    dead_counter,
+                    take_dead,
+                    take_all,
+                    release,
+                })
+            }
         }
 
         /// Strings to and from host characters without a `JSStringRef` in
@@ -1197,42 +1219,102 @@ pub mod spi {
         /// no lock and no exception check, and a rope is resolved under the API
         /// lock, taken when the caller does not hold it; a failure there (out of
         /// memory) leaves no exception pending.
-        pub fn direct_strings(&self) -> Option<DirectStrings> {
-            self.value_string_characters?;
-            Some(DirectStrings {
-                make_latin1: self.make_string_latin1?,
-                make_utf16: self.make_string_utf16?,
-                create_latin1: self.string_create_latin1?,
-                stored_characters: self.string_stored_characters?,
-            })
+        #[inline]
+        pub const fn direct_strings(&self) -> Option<DirectStrings> {
+            #[cfg(not(pyro_jsc_source))]
+            {
+                None
+            }
+            #[cfg(pyro_jsc_source)]
+            {
+                let (Some(_), Some(make_latin1), Some(make_utf16), Some(create_latin1), Some(stored_characters)) = (
+                    self.value_string_characters,
+                    self.make_string_latin1,
+                    self.make_string_utf16,
+                    self.string_create_latin1,
+                    self.string_stored_characters,
+                ) else {
+                    return None;
+                };
+                Some(DirectStrings {
+                    make_latin1,
+                    make_utf16,
+                    create_latin1,
+                    stored_characters,
+                })
+            }
         }
 
         /// Block coverage (patch 0019) needs all three entry points.
-        pub fn coverage(
+        #[inline]
+        pub const fn coverage(
             &self,
         ) -> Option<(
             JSContextGroupSetCoverageEnabledFn,
             JSContextGroupCoverageNewSourcesFn,
             JSContextGroupTakeCoverageFn,
         )> {
-            Some((self.set_coverage_enabled?, self.coverage_new_sources?, self.take_coverage?))
+            #[cfg(not(pyro_jsc_source))]
+            {
+                None
+            }
+            #[cfg(pyro_jsc_source)]
+            {
+                let (Some(set), Some(new_sources), Some(take)) =
+                    (self.set_coverage_enabled, self.coverage_new_sources, self.take_coverage)
+                else {
+                    return None;
+                };
+                Some((set, new_sources, take))
+            }
         }
 
         /// The bytecode cache (patch 0031), all or nothing.
-        pub fn bytecode_cache(&self) -> Option<BytecodeCacheSpi> {
-            Some(BytecodeCacheSpi {
-                version: self.bytecode_cache_version?,
-                evaluate: self.evaluate_script_cached?,
-                module_source: self.module_source_create_cached?,
-                precompile: self.module_source_precompile_cached?,
-                generate: self.bytecode_cache_generate?,
-                stats: self.bytecode_cache_stats?,
-            })
+        #[inline]
+        pub const fn bytecode_cache(&self) -> Option<BytecodeCacheSpi> {
+            #[cfg(not(pyro_jsc_source))]
+            {
+                None
+            }
+            #[cfg(pyro_jsc_source)]
+            {
+                let (Some(version), Some(evaluate), Some(module_source), Some(precompile), Some(generate), Some(stats)) = (
+                    self.bytecode_cache_version,
+                    self.evaluate_script_cached,
+                    self.module_source_create_cached,
+                    self.module_source_precompile_cached,
+                    self.bytecode_cache_generate,
+                    self.bytecode_cache_stats,
+                ) else {
+                    return None;
+                };
+                Some(BytecodeCacheSpi {
+                    version,
+                    evaluate,
+                    module_source,
+                    precompile,
+                    generate,
+                    stats,
+                })
+            }
         }
 
         /// fork() support needs all three entry points.
-        pub fn fork(&self) -> Option<(JSPrepareForForkFn, JSDidForkFn, JSGlobalContextReseedRandomFn)> {
-            Some((self.prepare_for_fork?, self.did_fork?, self.reseed_random?))
+        #[inline]
+        pub const fn fork(&self) -> Option<(JSPrepareForForkFn, JSDidForkFn, JSGlobalContextReseedRandomFn)> {
+            #[cfg(not(pyro_jsc_source))]
+            {
+                None
+            }
+            #[cfg(pyro_jsc_source)]
+            {
+                let (Some(prepare), Some(did_fork), Some(reseed)) =
+                    (self.prepare_for_fork, self.did_fork, self.reseed_random)
+                else {
+                    return None;
+                };
+                Some((prepare, did_fork, reseed))
+            }
         }
     }
 
@@ -1247,15 +1329,23 @@ pub mod spi {
 
     /// [`Spi::direct_strings`], resolved once per process: one load on the
     /// paths that make every string. Under `pyro_jsc_static`, all symbols are
-    /// statically linked so this returns a compile-time constant.
+    /// statically linked so this returns a compile-time constant; under the
+    /// system framework (`not(pyro_jsc_source)`), patch 0016 is absent so this
+    /// is a compile-time `None`.
     #[cfg(pyro_jsc_static)]
     #[inline(always)]
     pub const fn direct_strings() -> Option<&'static DirectStrings> {
-        const DIRECT: Option<DirectStrings> = get().direct_strings_const();
+        const DIRECT: Option<DirectStrings> = get().direct_strings();
         DIRECT.as_ref()
     }
 
-    #[cfg(not(pyro_jsc_static))]
+    #[cfg(not(pyro_jsc_source))]
+    #[inline(always)]
+    pub const fn direct_strings() -> Option<&'static DirectStrings> {
+        None
+    }
+
+    #[cfg(all(pyro_jsc_source, not(pyro_jsc_static)))]
     #[inline]
     pub fn direct_strings() -> Option<&'static DirectStrings> {
         static DIRECT: OnceLock<Option<DirectStrings>> = OnceLock::new();
@@ -1263,13 +1353,51 @@ pub mod spi {
     }
 
     #[cfg(not(pyro_jsc_static))]
+    #[repr(C)]
+    struct DlInfo {
+        dli_fname: *const c_char,
+        dli_fbase: *mut c_void,
+        dli_sname: *const c_char,
+        dli_saddr: *mut c_void,
+    }
+
+    #[cfg(not(pyro_jsc_static))]
     unsafe extern "C" {
+        fn dladdr(addr: *const c_void, info: *mut DlInfo) -> c_int;
+        fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     }
     #[cfg(all(not(pyro_jsc_static), target_vendor = "apple"))]
     const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
     #[cfg(all(not(pyro_jsc_static), not(target_vendor = "apple")))]
     const RTLD_DEFAULT: *mut c_void = std::ptr::null_mut();
+    #[cfg(all(not(pyro_jsc_static), target_vendor = "apple"))]
+    const RTLD_NOLOAD_LAZY: c_int = 0x10 | 0x1;
+    #[cfg(all(not(pyro_jsc_static), not(target_vendor = "apple")))]
+    const RTLD_NOLOAD_LAZY: c_int = 0x4 | 0x1;
+
+    /// Returns a handle to the already-loaded JavaScriptCore image so `dlsym`
+    /// searches only JavaScriptCore instead of scanning every loaded library
+    /// in the process via `RTLD_DEFAULT`. Returns `(handle, should_close)`.
+    #[cfg(not(pyro_jsc_static))]
+    #[cold]
+    fn jsc_dl_handle() -> (*mut c_void, bool) {
+        let mut info = DlInfo {
+            dli_fname: core::ptr::null(),
+            dli_fbase: core::ptr::null_mut(),
+            dli_sname: core::ptr::null(),
+            dli_saddr: core::ptr::null_mut(),
+        };
+        let ok = unsafe { dladdr(JSContextGroupCreate as *const c_void, &mut info) };
+        if ok != 0 && !info.dli_fname.is_null() {
+            let handle = unsafe { dlopen(info.dli_fname, RTLD_NOLOAD_LAZY) };
+            if !handle.is_null() {
+                return (handle, true);
+            }
+        }
+        (RTLD_DEFAULT, false)
+    }
 
     // JavaScriptCore linked into the executable: the names are not in a
     // dynamic symbol table to look up, and the archive is this checkout's
@@ -1277,7 +1405,8 @@ pub mod spi {
     // archive lacks fails the link instead of reporting `None` at run time.
     #[cfg(pyro_jsc_static)]
     macro_rules! resolve {
-        ($name:literal) => {{
+        ($handle:expr, $name:literal) => {{
+            let _ = $handle;
             unsafe extern "C" {
                 #[link_name = $name]
                 fn entry();
@@ -1290,16 +1419,35 @@ pub mod spi {
 
     #[cfg(not(pyro_jsc_static))]
     macro_rules! resolve {
-        ($name:literal) => {{
-            // SAFETY: dlsym with RTLD_DEFAULT and a NUL-terminated name; the
-            // result is either null or the address of the named exported
-            // function, whose signature is declared by the target fn type.
-            let p = unsafe { dlsym(RTLD_DEFAULT, concat!($name, "\0").as_ptr().cast()) };
+        ($handle:expr, $name:literal) => {{
+            // SAFETY: dlsym with the JavaScriptCore handle (or RTLD_DEFAULT)
+            // and a NUL-terminated name; the result is either null or the
+            // address of the named exported function, whose signature is
+            // declared by the target fn type.
+            let p = unsafe { dlsym($handle, concat!($name, "\0").as_ptr().cast()) };
             if p.is_null() {
                 None
             } else {
                 Some(unsafe { core::mem::transmute::<*mut c_void, _>(p) })
             }
+        }};
+    }
+
+    // Symbols added exclusively by Pyro's WebKit patches (`webkit/patches/`):
+    // under the unpatched system framework (`not(pyro_jsc_source)`), skip
+    // `dlsym` entirely and evaluate directly to `None`.
+    #[cfg(pyro_jsc_source)]
+    macro_rules! resolve_patched {
+        ($handle:expr, $name:literal) => {
+            resolve!($handle, $name)
+        };
+    }
+
+    #[cfg(not(pyro_jsc_source))]
+    macro_rules! resolve_patched {
+        ($handle:expr, $name:literal) => {{
+            let _ = $handle;
+            None
         }};
     }
 
@@ -1315,6 +1463,7 @@ pub mod spi {
     }
 
     #[cfg(not(pyro_jsc_static))]
+    #[inline]
     #[allow(clippy::missing_transmute_annotations)]
     pub fn get() -> &'static Spi {
         static SPI: OnceLock<Spi> = OnceLock::new();
@@ -1323,156 +1472,148 @@ pub mod spi {
 
     #[cfg(pyro_jsc_static)]
     const fn build_spi() -> Spi {
-        build_spi_inner()
+        build_spi_inner(core::ptr::null_mut())
     }
 
     #[cfg(not(pyro_jsc_static))]
+    #[cold]
+    #[inline(never)]
     fn build_spi() -> Spi {
-        build_spi_inner()
-    }
-
-    #[cfg(pyro_jsc_static)]
-    impl Spi {
-        const fn direct_strings_const(&self) -> Option<DirectStrings> {
-            let (Some(make_latin1), Some(make_utf16), Some(create_latin1), Some(stored_characters)) = (
-                self.make_string_latin1,
-                self.make_string_utf16,
-                self.string_create_latin1,
-                self.string_stored_characters,
-            ) else {
-                return None;
-            };
-            if self.value_string_characters.is_none() {
-                return None;
-            }
-            Some(DirectStrings {
-                make_latin1,
-                make_utf16,
-                create_latin1,
-                stored_characters,
-            })
+        let (handle, should_close) = jsc_dl_handle();
+        let spi = build_spi_inner(handle);
+        if should_close {
+            unsafe { dlclose(handle) };
         }
+        spi
     }
 
     macro_rules! define_build_spi {
         ($($qual:tt)*) => {
-            #[allow(clippy::missing_transmute_annotations)]
-            $($qual)* fn build_spi_inner() -> Spi {
+            #[allow(clippy::missing_transmute_annotations, clippy::useless_transmute)]
+            $($qual)* fn build_spi_inner(handle: *mut c_void) -> Spi {
                 Spi {
-            weak_create: resolve!("JSWeakCreate"),
-            weak_create_kept_while: resolve!("JSWeakCreateKeptWhile"),
-            weak_release: resolve!("JSWeakRelease"),
-            weak_release_many: resolve!("JSWeakReleaseMany"),
-            weak_get_object: resolve!("JSWeakGetObject"),
-            wrapper_shape_create: resolve!("JSWrapperShapeCreate"),
-            wrapper_shape_release: resolve!("JSWrapperShapeRelease"),
-            object_make_wrapper: resolve!("JSObjectMakeWrapper"),
-            object_make_tracked_wrapper: resolve!("JSObjectMakeTrackedWrapper"),
-            dead_tracked_wrapper_counter: resolve!("JSContextGroupDeadTrackedWrapperCounter"),
-            take_dead_tracked_wrappers: resolve!("JSContextGroupTakeDeadTrackedWrappers"),
-            take_all_tracked_wrappers: resolve!("JSContextGroupTakeAllTrackedWrappers"),
-            release_tracked_wrappers: resolve!("JSContextReleaseTrackedWrappers"),
-            set_unhandled_rejection_callback: resolve!("JSGlobalContextSetUnhandledRejectionCallback"),
-            set_execution_time_limit: resolve!("JSContextGroupSetExecutionTimeLimit"),
-            clear_execution_time_limit: resolve!("JSContextGroupClearExecutionTimeLimit"),
-            set_private_property: resolve!("JSObjectSetPrivateProperty"),
-            get_private_property: resolve!("JSObjectGetPrivateProperty"),
-            delete_private_property: resolve!("JSObjectDeletePrivateProperty"),
-            report_extra_memory_cost: resolve!("JSReportExtraMemoryCost"),
-            synchronous_gc_for_debugging: resolve!("JSSynchronousGarbageCollectForDebugging"),
-            get_proxy_target: resolve!("JSObjectGetProxyTarget"),
-            get_object_global_context: resolve!("JSObjectGetGlobalContext"),
-            prepare_for_fork: resolve!("JSPrepareForFork"),
-            did_fork: resolve!("JSDidFork"),
-            reseed_random: resolve!("JSGlobalContextReseedRandom"),
-            complete_jit_plans: resolve!("JSCompleteJITPlans"),
-            prepare_time_zones: resolve!("JSPrepareTimeZones"),
-            set_time_zone: resolve!("JSContextGroupSetTimeZone"),
-            set_wrapper_property_added: resolve!("JSSetWrapperPropertyAddedCallback"),
-            install_named_properties: resolve!("JSGlobalContextInstallNamedProperties"),
+            weak_create: resolve!(handle, "JSWeakCreate"),
+            weak_create_kept_while: resolve_patched!(handle, "JSWeakCreateKeptWhile"),
+            weak_release: resolve!(handle, "JSWeakRelease"),
+            weak_release_many: resolve_patched!(handle, "JSWeakReleaseMany"),
+            weak_get_object: resolve!(handle, "JSWeakGetObject"),
+            wrapper_shape_create: resolve_patched!(handle, "JSWrapperShapeCreate"),
+            wrapper_shape_release: resolve_patched!(handle, "JSWrapperShapeRelease"),
+            object_make_wrapper: resolve_patched!(handle, "JSObjectMakeWrapper"),
+            object_make_tracked_wrapper: resolve_patched!(handle, "JSObjectMakeTrackedWrapper"),
+            dead_tracked_wrapper_counter: resolve_patched!(handle, "JSContextGroupDeadTrackedWrapperCounter"),
+            take_dead_tracked_wrappers: resolve_patched!(handle, "JSContextGroupTakeDeadTrackedWrappers"),
+            take_all_tracked_wrappers: resolve_patched!(handle, "JSContextGroupTakeAllTrackedWrappers"),
+            release_tracked_wrappers: resolve_patched!(handle, "JSContextReleaseTrackedWrappers"),
+            set_unhandled_rejection_callback: resolve!(handle, "JSGlobalContextSetUnhandledRejectionCallback"),
+            set_execution_time_limit: resolve!(handle, "JSContextGroupSetExecutionTimeLimit"),
+            clear_execution_time_limit: resolve!(handle, "JSContextGroupClearExecutionTimeLimit"),
+            set_private_property: resolve!(handle, "JSObjectSetPrivateProperty"),
+            get_private_property: resolve!(handle, "JSObjectGetPrivateProperty"),
+            delete_private_property: resolve!(handle, "JSObjectDeletePrivateProperty"),
+            report_extra_memory_cost: resolve!(handle, "JSReportExtraMemoryCost"),
+            synchronous_gc_for_debugging: resolve!(handle, "JSSynchronousGarbageCollectForDebugging"),
+            get_proxy_target: resolve!(handle, "JSObjectGetProxyTarget"),
+            get_object_global_context: resolve!(handle, "JSObjectGetGlobalContext"),
+            prepare_for_fork: resolve_patched!(handle, "JSPrepareForFork"),
+            did_fork: resolve_patched!(handle, "JSDidFork"),
+            reseed_random: resolve_patched!(handle, "JSGlobalContextReseedRandom"),
+            complete_jit_plans: resolve_patched!(handle, "JSCompleteJITPlans"),
+            prepare_time_zones: resolve_patched!(handle, "JSPrepareTimeZones"),
+            set_time_zone: resolve_patched!(handle, "JSContextGroupSetTimeZone"),
+            set_wrapper_property_added: resolve_patched!(handle, "JSSetWrapperPropertyAddedCallback"),
+            install_named_properties: resolve_patched!(handle, "JSGlobalContextInstallNamedProperties"),
             #[cfg(any(pyro_jsc_named_properties_chain, not(pyro_jsc_static)))]
-            set_named_properties_chain: resolve!("JSGlobalContextSetNamedPropertiesChain"),
+            set_named_properties_chain: resolve_patched!(handle, "JSGlobalContextSetNamedPropertiesChain"),
             #[cfg(not(any(pyro_jsc_named_properties_chain, not(pyro_jsc_static))))]
             set_named_properties_chain: None,
             #[cfg(any(pyro_jsc_immutable_prototype_wrappers, not(pyro_jsc_static)))]
-            set_global_proxy_refuses_prevent_extensions: resolve!(
+            set_global_proxy_refuses_prevent_extensions: resolve_patched!(
+                handle,
                 "JSGlobalContextSetGlobalProxyRefusesPreventExtensions"
             ),
             #[cfg(not(any(pyro_jsc_immutable_prototype_wrappers, not(pyro_jsc_static))))]
             set_global_proxy_refuses_prevent_extensions: None,
             #[cfg(any(pyro_jsc_adopt_global_proxy, not(pyro_jsc_static)))]
-            adopt_global_proxy: resolve!("JSGlobalContextAdoptGlobalProxy"),
+            adopt_global_proxy: resolve_patched!(handle, "JSGlobalContextAdoptGlobalProxy"),
             #[cfg(not(any(pyro_jsc_adopt_global_proxy, not(pyro_jsc_static))))]
             adopt_global_proxy: None,
-            add_impure_property: resolve!("JSAddImpureProperty"),
-            set_custom_accessor: resolve!("JSObjectSetCustomAccessor"),
+            add_impure_property: resolve_patched!(handle, "JSAddImpureProperty"),
+            set_custom_accessor: resolve_patched!(handle, "JSObjectSetCustomAccessor"),
             #[cfg(any(pyro_jsc_custom_value, not(pyro_jsc_static)))]
-            set_custom_value: resolve!("JSObjectSetCustomValue"),
+            set_custom_value: resolve_patched!(handle, "JSObjectSetCustomValue"),
             #[cfg(not(any(pyro_jsc_custom_value, not(pyro_jsc_static))))]
             set_custom_value: None,
             #[cfg(any(pyro_jsc_compile_strings, not(pyro_jsc_static)))]
-            set_compile_strings_callbacks: resolve!("JSGlobalContextSetCompileStringsCallbacks"),
+            set_compile_strings_callbacks: resolve_patched!(handle, "JSGlobalContextSetCompileStringsCallbacks"),
             #[cfg(not(any(pyro_jsc_compile_strings, not(pyro_jsc_static))))]
             set_compile_strings_callbacks: None,
             #[cfg(any(pyro_jsc_compile_strings, not(pyro_jsc_static)))]
-            set_trusted_types_enforcement: resolve!("JSGlobalContextSetTrustedTypesEnforcement"),
+            set_trusted_types_enforcement: resolve_patched!(handle, "JSGlobalContextSetTrustedTypesEnforcement"),
             #[cfg(not(any(pyro_jsc_compile_strings, not(pyro_jsc_static))))]
             set_trusted_types_enforcement: None,
             #[cfg(any(pyro_jsc_rejection_tracker, not(pyro_jsc_static)))]
-            set_promise_rejection_tracker: resolve!("JSGlobalContextSetPromiseRejectionTracker"),
+            set_promise_rejection_tracker: resolve_patched!(handle, "JSGlobalContextSetPromiseRejectionTracker"),
             #[cfg(not(any(pyro_jsc_rejection_tracker, not(pyro_jsc_static))))]
             set_promise_rejection_tracker: None,
             #[cfg(any(pyro_jsc_deferred_work, not(pyro_jsc_static)))]
-            set_deferred_work_callback: resolve!("JSContextGroupSetDeferredWorkCallback"),
+            set_deferred_work_callback: resolve_patched!(handle, "JSContextGroupSetDeferredWorkCallback"),
             #[cfg(not(any(pyro_jsc_deferred_work, not(pyro_jsc_static))))]
             set_deferred_work_callback: None,
             #[cfg(any(pyro_jsc_deferred_work, not(pyro_jsc_static)))]
-            run_deferred_work: resolve!("JSContextGroupRunDeferredWork"),
+            run_deferred_work: resolve_patched!(handle, "JSContextGroupRunDeferredWork"),
             #[cfg(not(any(pyro_jsc_deferred_work, not(pyro_jsc_static))))]
             run_deferred_work: None,
             #[cfg(any(pyro_jsc_refuse_delete, not(pyro_jsc_static)))]
-            refuse_delete_property: resolve!("JSObjectRefuseDeleteProperty"),
-            refuse_private_elements: resolve!("JSObjectRefusePrivateElements"),
-            class_set_define_own_property: resolve!("JSClassSetDefineOwnPropertyCallback"),
-            class_set_indexed_writable: resolve!("JSClassSetIndexedWritable"),
-            class_set_non_enumerable_property_names: resolve!("JSClassSetNonEnumerablePropertyNamesCallback"),
-            copy_shared_array_buffer_contents: resolve!("JSObjectCopySharedArrayBufferContents"),
-            release_shared_array_buffer_contents: resolve!("JSReleaseSharedArrayBufferContents"),
-            make_shared_array_buffer_with_contents: resolve!("JSObjectMakeSharedArrayBufferWithContents"),
-            set_cross_origin_global_proxy_delegate_callback: resolve!(
+            refuse_delete_property: resolve_patched!(handle, "JSObjectRefuseDeleteProperty"),
+            refuse_private_elements: resolve_patched!(handle, "JSObjectRefusePrivateElements"),
+            class_set_define_own_property: resolve_patched!(handle, "JSClassSetDefineOwnPropertyCallback"),
+            class_set_indexed_writable: resolve_patched!(handle, "JSClassSetIndexedWritable"),
+            class_set_non_enumerable_property_names: resolve_patched!(
+                handle,
+                "JSClassSetNonEnumerablePropertyNamesCallback"
+            ),
+            copy_shared_array_buffer_contents: resolve_patched!(handle, "JSObjectCopySharedArrayBufferContents"),
+            release_shared_array_buffer_contents: resolve_patched!(handle, "JSReleaseSharedArrayBufferContents"),
+            make_shared_array_buffer_with_contents: resolve_patched!(
+                handle,
+                "JSObjectMakeSharedArrayBufferWithContents"
+            ),
+            set_cross_origin_global_proxy_delegate_callback: resolve_patched!(
+                handle,
                 "JSContextGroupSetCrossOriginGlobalProxyDelegateCallback"
             ),
-            set_global_may_be_cross_origin: resolve!("JSGlobalContextSetMayBeCrossOrigin"),
+            set_global_may_be_cross_origin: resolve_patched!(handle, "JSGlobalContextSetMayBeCrossOrigin"),
             #[cfg(not(any(pyro_jsc_refuse_delete, not(pyro_jsc_static))))]
             refuse_delete_property: None,
-            set_fast_getter: resolve!("JSObjectSetFastGetter"),
-            set_constant_accessor: resolve!("JSObjectSetConstantAccessor"),
-            set_lazy_constant_accessor: resolve!("JSObjectSetLazyConstantAccessor"),
-            set_constant_accessor_initializer: resolve!("JSSetConstantAccessorInitializer"),
-            clear_constant_accessors: resolve!("JSObjectClearConstantAccessors"),
-            throw_exception: resolve!("JSContextThrowException"),
-            class_set_indexed_callbacks: resolve!("JSClassSetIndexedCallbacks"),
-            class_set_own_property_names: resolve!("JSClassSetOwnPropertyNames"),
-            make_function_with_data: resolve!("JSObjectMakeFunctionWithCallbackAndData"),
-            get_function_data: resolve!("JSObjectGetFunctionData"),
-            release_free_memory: resolve!("JSContextGroupReleaseFreeMemory"),
-            delete_all_code: resolve!("JSContextGroupDeleteAllCode"),
-            memory_usage_statistics: resolve!("JSGetMemoryUsageStatistics"),
-            set_decommit_replaces_pages: resolve!("JSSetDecommitReplacesPages"),
-            value_string_characters: resolve!("JSValueGetStringCharacters"),
-            make_string_latin1: resolve!("JSValueMakeStringLatin1"),
-            make_string_utf16: resolve!("JSValueMakeStringUTF16"),
-            string_create_latin1: resolve!("JSStringCreateWithLatin1Characters"),
-            string_stored_characters: resolve!("JSStringGetStoredCharacters"),
-            set_coverage_enabled: resolve!("JSContextGroupSetCoverageEnabled"),
-            coverage_new_sources: resolve!("JSContextGroupCoverageNewSources"),
-            take_coverage: resolve!("JSContextGroupTakeCoverage"),
-            bytecode_cache_version: resolve!("JSBytecodeCacheVersion"),
-            evaluate_script_cached: resolve!("JSEvaluateScriptCached"),
-            module_source_create_cached: resolve!("JSModuleSourceCreateCached"),
-            module_source_precompile_cached: resolve!("JSModuleSourcePrecompileCached"),
-            bytecode_cache_generate: resolve!("JSBytecodeCacheGenerate"),
-                bytecode_cache_stats: resolve!("JSContextGroupGetBytecodeCacheStats"),
+            set_fast_getter: resolve_patched!(handle, "JSObjectSetFastGetter"),
+            set_constant_accessor: resolve_patched!(handle, "JSObjectSetConstantAccessor"),
+            set_lazy_constant_accessor: resolve_patched!(handle, "JSObjectSetLazyConstantAccessor"),
+            set_constant_accessor_initializer: resolve_patched!(handle, "JSSetConstantAccessorInitializer"),
+            clear_constant_accessors: resolve_patched!(handle, "JSObjectClearConstantAccessors"),
+            throw_exception: resolve_patched!(handle, "JSContextThrowException"),
+            class_set_indexed_callbacks: resolve_patched!(handle, "JSClassSetIndexedCallbacks"),
+            class_set_own_property_names: resolve_patched!(handle, "JSClassSetOwnPropertyNames"),
+            make_function_with_data: resolve_patched!(handle, "JSObjectMakeFunctionWithCallbackAndData"),
+            get_function_data: resolve_patched!(handle, "JSObjectGetFunctionData"),
+            release_free_memory: resolve_patched!(handle, "JSContextGroupReleaseFreeMemory"),
+            delete_all_code: resolve_patched!(handle, "JSContextGroupDeleteAllCode"),
+            memory_usage_statistics: resolve!(handle, "JSGetMemoryUsageStatistics"),
+            set_decommit_replaces_pages: resolve_patched!(handle, "JSSetDecommitReplacesPages"),
+            value_string_characters: resolve_patched!(handle, "JSValueGetStringCharacters"),
+            make_string_latin1: resolve_patched!(handle, "JSValueMakeStringLatin1"),
+            make_string_utf16: resolve_patched!(handle, "JSValueMakeStringUTF16"),
+            string_create_latin1: resolve_patched!(handle, "JSStringCreateWithLatin1Characters"),
+            string_stored_characters: resolve_patched!(handle, "JSStringGetStoredCharacters"),
+            set_coverage_enabled: resolve_patched!(handle, "JSContextGroupSetCoverageEnabled"),
+            coverage_new_sources: resolve_patched!(handle, "JSContextGroupCoverageNewSources"),
+            take_coverage: resolve_patched!(handle, "JSContextGroupTakeCoverage"),
+            bytecode_cache_version: resolve_patched!(handle, "JSBytecodeCacheVersion"),
+            evaluate_script_cached: resolve_patched!(handle, "JSEvaluateScriptCached"),
+            module_source_create_cached: resolve_patched!(handle, "JSModuleSourceCreateCached"),
+            module_source_precompile_cached: resolve_patched!(handle, "JSModuleSourcePrecompileCached"),
+            bytecode_cache_generate: resolve_patched!(handle, "JSBytecodeCacheGenerate"),
+            bytecode_cache_stats: resolve_patched!(handle, "JSContextGroupGetBytecodeCacheStats"),
                 }
             }
         };
@@ -1530,9 +1671,82 @@ pub mod modules {
         pub function_compiles: usize,
     }
 
+    /// 1 when the module SPI is present (always check before other calls).
+    ///
+    /// # Safety
+    /// Kept `unsafe` for signature compatibility with the underlying C shim.
+    #[cfg(pyro_jsc_source)]
+    #[inline(always)]
+    pub const unsafe fn pyro_jsc_modules_available() -> c_int {
+        1
+    }
+
+    /// 1 when the module SPI is present (always check before other calls).
+    ///
+    /// # Safety
+    /// Kept `unsafe` for signature compatibility with the underlying C shim.
+    #[cfg(not(pyro_jsc_source))]
+    #[inline]
+    pub unsafe fn pyro_jsc_modules_available() -> c_int {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static CACHED: AtomicU8 = AtomicU8::new(0);
+        let v = CACHED.load(Ordering::Relaxed);
+        if v != 0 {
+            return (v - 1) as c_int;
+        }
+        #[cold]
+        #[inline(never)]
+        fn probe() -> c_int {
+            unsafe extern "C" {
+                #[link_name = "pyro_jsc_modules_available"]
+                fn raw() -> c_int;
+            }
+            let r = unsafe { raw() };
+            CACHED.store((r != 0) as u8 + 1, Ordering::Relaxed);
+            r
+        }
+        probe()
+    }
+
+    /// 1 when `pyro_jsc_import_map_add` works (source-built JavaScriptCore).
+    ///
+    /// # Safety
+    /// Kept `unsafe` for signature compatibility with the underlying C shim.
+    #[inline(always)]
+    pub const unsafe fn pyro_jsc_import_maps_available() -> c_int {
+        if cfg!(pyro_jsc_source) { 1 } else { 0 }
+    }
+
+    /// 1 when fetch callbacks see the `type` import attribute and JSON
+    /// and CSS module scripts can load (source-built JavaScriptCore).
+    ///
+    /// # Safety
+    /// Kept `unsafe` for signature compatibility with the underlying C shim.
+    #[inline(always)]
+    pub const unsafe fn pyro_jsc_typed_modules_available() -> c_int {
+        if cfg!(pyro_jsc_source) { 1 } else { 0 }
+    }
+
+    /// 1 when `pyro_jsc_module_load` and `pyro_jsc_module_link_evaluate`
+    /// work (source-built JavaScriptCore with patch 0037).
+    ///
+    /// # Safety
+    /// Kept `unsafe` for signature compatibility with the underlying C shim.
+    #[inline(always)]
+    pub const unsafe fn pyro_jsc_module_phases_available() -> c_int {
+        if cfg!(pyro_jsc_module_phases) { 1 } else { 0 }
+    }
+
+    /// 1 when `pyro_jsc_module_precompile` works (source-built JavaScriptCore).
+    ///
+    /// # Safety
+    /// Kept `unsafe` for signature compatibility with the underlying C shim.
+    #[inline(always)]
+    pub const unsafe fn pyro_jsc_module_precompile_available() -> c_int {
+        if cfg!(pyro_jsc_source) { 1 } else { 0 }
+    }
+
     unsafe extern "C" {
-        /// 1 when the module SPI is present (always check before other calls).
-        pub fn pyro_jsc_modules_available() -> c_int;
         pub fn pyro_jsc_module_loader_install(
             ctx: JSGlobalContextRef,
             cb: pyro_module_fetch_cb,
@@ -1540,11 +1754,6 @@ pub mod modules {
             userdata: *mut c_void,
         ) -> *mut c_void;
         pub fn pyro_jsc_module_loader_release(handle: *mut c_void);
-        /// 1 when `pyro_jsc_import_map_add` works (source-built JavaScriptCore).
-        pub fn pyro_jsc_import_maps_available() -> c_int;
-        /// 1 when fetch callbacks see the `type` import attribute and JSON
-        /// and CSS module scripts can load (source-built JavaScriptCore).
-        pub fn pyro_jsc_typed_modules_available() -> c_int;
         /// Registers `id` as an inline module script's registry identity
         /// whose specifiers resolve against `base` (patch 0038); loading `id`
         /// keeps it as it is. 1 when registered, 0 without the patch.
@@ -1586,9 +1795,6 @@ pub mod modules {
             url_len: usize,
             error: *mut JSStringRef,
         ) -> JSValueRef;
-        /// 1 when `pyro_jsc_module_load` and `pyro_jsc_module_link_evaluate`
-        /// work (source-built JavaScriptCore with patch 0037).
-        pub fn pyro_jsc_module_phases_available() -> c_int;
         /// Fetches the graph of the top-level module `url` (its source
         /// registered as for `pyro_jsc_module_evaluate`): a promise that
         /// fulfills once the graph is fetched and parsed and rejects with the
@@ -1607,8 +1813,6 @@ pub mod modules {
             url_len: usize,
             exception: *mut JSValueRef,
         ) -> JSValueRef;
-        /// 1 when `pyro_jsc_module_precompile` works (source-built JavaScriptCore).
-        pub fn pyro_jsc_module_precompile_available() -> c_int;
         /// Parses and compiles, ahead of its first load, the JavaScript module
         /// source that `pyro_jsc_module_script_create` makes for the same `src`
         /// and `url` (the code of every function in it too when `functions`
@@ -1668,6 +1872,35 @@ mod tests {
             release(group, weak);
             JSGlobalContextRelease(ctx);
             JSContextGroupRelease(group);
+        }
+    }
+
+    #[test]
+    fn spi_and_module_capabilities_are_consistent() {
+        let s = spi::get();
+        assert!(s.weak().is_some());
+        assert!(s.set_private_property.is_some());
+        assert!(s.get_private_property.is_some());
+        assert!(s.delete_private_property.is_some());
+        assert!(s.set_execution_time_limit.is_some());
+        assert!(s.clear_execution_time_limit.is_some());
+        assert!(s.get_proxy_target.is_some());
+        assert!(s.get_object_global_context.is_some());
+        if !SOURCE_BUILD {
+            assert!(spi::direct_strings().is_none());
+            assert!(s.direct_strings().is_none());
+            assert!(s.tracked().is_none());
+            assert!(s.coverage().is_none());
+            assert!(s.bytecode_cache().is_none());
+            assert!(s.fork().is_none());
+        }
+        unsafe {
+            let a = modules::pyro_jsc_modules_available();
+            let b = modules::pyro_jsc_modules_available();
+            assert_eq!(a, b);
+            assert_eq!(modules::pyro_jsc_import_maps_available() == 1, SOURCE_BUILD);
+            assert_eq!(modules::pyro_jsc_typed_modules_available() == 1, SOURCE_BUILD);
+            assert_eq!(modules::pyro_jsc_module_precompile_available() == 1, SOURCE_BUILD);
         }
     }
 }

@@ -4,8 +4,63 @@ use std::time::Instant;
 
 fn main() {
     unsafe {
+        // 0. Cold first-call spi::get() (startup symbol resolution)
+        let t_init = Instant::now();
+        let spi_init = black_box(spi::get());
+        let d_init = t_init.elapsed();
+        println!(
+            "spi::get() cold init: {:?} ({:.1} us) [weak={}]",
+            d_init,
+            d_init.as_secs_f64() * 1e6,
+            spi_init.weak().is_some(),
+        );
+
         let group = JSContextGroupCreate();
         let ctx = JSGlobalContextCreateInGroup(group, core::ptr::null());
+
+        // 0b. pyro_jsc_modules_available() probe
+        let n_avail = 2_000_000usize;
+        let t_avail = Instant::now();
+        for _ in 0..n_avail {
+            black_box(modules::pyro_jsc_modules_available());
+        }
+        let d_avail = t_avail.elapsed();
+        println!(
+            "pyro_jsc_modules_available ({n_avail} iters): {:?} ({:.2} ns/iter)",
+            d_avail,
+            d_avail.as_secs_f64() * 1e9 / n_avail as f64
+        );
+
+        // 0c. spi::direct_strings() lookup loop (hot string check)
+        let n_ds = 20_000_000usize;
+        let t_ds = Instant::now();
+        for _ in 0..n_ds {
+            black_box(spi::direct_strings().is_some());
+        }
+        let d_ds = t_ds.elapsed();
+        println!(
+            "spi::direct_strings().is_some() ({n_ds} iters): {:?} ({:.2} ns/iter)",
+            d_ds,
+            d_ds.as_secs_f64() * 1e9 / n_ds as f64
+        );
+
+        // 0d. modules::pyro_jsc_*_available() probes
+        let n_cap = 20_000_000usize;
+        let t_cap = Instant::now();
+        for _ in 0..n_cap {
+            black_box(
+                modules::pyro_jsc_import_maps_available()
+                    + modules::pyro_jsc_typed_modules_available()
+                    + modules::pyro_jsc_module_precompile_available()
+                    + modules::pyro_jsc_module_phases_available(),
+            );
+        }
+        let d_cap = t_cap.elapsed();
+        println!(
+            "pyro_jsc_*_available x4 ({n_cap} iters): {:?} ({:.2} ns/iter)",
+            d_cap,
+            d_cap.as_secs_f64() * 1e9 / n_cap as f64
+        );
 
         // 1. spi::get() + capability check + weak roundtrip
         let obj = JSObjectMake(ctx, core::ptr::null(), core::ptr::null_mut());
