@@ -686,10 +686,10 @@ impl super::Shared {
     /// which sees fetch, XHR and the like but not a QUIC session, so a page it confines would otherwise reach the hosts
     /// it blocks. The sessions fail closed instead; WebSockets are not affected by this (they ignore interception).
     pub(super) fn webtransport_refusal(&self) -> Option<&'static str> {
-        if self.settings.lock().unwrap_or_else(|e| e.into_inner()).offline {
+        if self.offline.load(std::sync::atomic::Ordering::Acquire) {
             return Some("net::ERR_INTERNET_DISCONNECTED");
         }
-        if self.interceptor.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        if self.has_interceptor.load(std::sync::atomic::Ordering::Acquire) {
             return Some("net::ERR_BLOCKED_BY_CLIENT");
         }
         None

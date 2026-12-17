@@ -49,10 +49,15 @@ impl NoVarySearch {
     pub fn from_headers(headers: &HeaderMap) -> NoVarySearch {
         let mut lines = headers.get_all("no-vary-search").iter().map(|v| v.to_str().ok());
         let Some(first) = lines.next() else { return NoVarySearch::default() };
-        let mut joined = match first {
-            Some(s) => s.to_string(),
-            None => return NoVarySearch::default(),
+        let Some(first) = first else { return NoVarySearch::default() };
+        let Some(second) = lines.next() else {
+            return NoVarySearch::parse(first);
         };
+        let Some(second) = second else { return NoVarySearch::default() };
+        let mut joined = String::with_capacity(first.len() + second.len() + 2);
+        joined.push_str(first);
+        joined.push_str(", ");
+        joined.push_str(second);
         for line in lines {
             let Some(line) = line else { return NoVarySearch::default() };
             joined.push_str(", ");
@@ -65,7 +70,7 @@ impl NoVarySearch {
     pub fn parse(value: &str) -> NoVarySearch {
         let Some(dict) = parse_dictionary(value) else { return NoVarySearch::default() };
         let mut variance = NoVarySearch::default();
-        let member = |name: &str| dict.iter().find(|(k, _)| k == name).map(|(_, v)| v);
+        let member = |name: &str| dict.iter().find(|(k, _)| *k == name).map(|(_, v)| v);
         // key-order: a boolean `true` means the order does not matter.
         if let Some(v) = member("key-order") {
             match v {
@@ -116,7 +121,21 @@ impl NoVarySearch {
         if a.query().unwrap_or("") == b.query().unwrap_or("") {
             return true;
         }
-        // 3-5. Parse, filter, optionally sort by key (UTF-16 code units, stable), compare pairwise.
+        // Fast path: `params` with no `except` ignores every query parameter.
+        if matches!(&self.params, Params::OnlyThese(keep) if keep.is_empty()) {
+            return true;
+        }
+        // Fast path: order-sensitive comparison needs no Vec or String allocations.
+        if self.vary_on_key_order {
+            let keep = |k: &str| match &self.params {
+                Params::Ignore(skip) => !skip.iter().any(|s| s.as_str() == k),
+                Params::OnlyThese(keep) => keep.iter().any(|s| s.as_str() == k),
+            };
+            let ia = a.query_pairs().filter(|(k, _)| keep(k));
+            let ib = b.query_pairs().filter(|(k, _)| keep(k));
+            return ia.eq(ib);
+        }
+        // 3-5. Parse, filter, sort by key (UTF-16 code units, stable), compare pairwise.
         let la = self.prepared(a);
         let lb = self.prepared(b);
         la == lb
@@ -204,11 +223,11 @@ struct Parser<'a> {
 }
 
 /// `None` = parsing failed (the whole field is ignored).
-fn parse_dictionary(input: &str) -> Option<Vec<(String, Member)>> {
+fn parse_dictionary(input: &str) -> Option<Vec<(&str, Member)>> {
     // Leading and trailing SP are discarded; other whitespace is not allowed.
     let trimmed = input.trim_matches(' ');
     let mut p = Parser { s: trimmed.as_bytes(), i: 0 };
-    let mut out: Vec<(String, Member)> = Vec::new();
+    let mut out: Vec<(&str, Member)> = Vec::new();
     while p.i < p.s.len() {
         let key = p.key()?;
         let member = if p.peek() == Some(b'=') {
@@ -240,7 +259,7 @@ fn parse_dictionary(input: &str) -> Option<Vec<(String, Member)>> {
     Some(out)
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
     fn peek(&self) -> Option<u8> {
         self.s.get(self.i).copied()
     }
@@ -257,7 +276,7 @@ impl Parser<'_> {
         }
     }
 
-    fn key(&mut self) -> Option<String> {
+    fn key(&mut self) -> Option<&'a str> {
         let start = self.i;
         match self.peek() {
             Some(c) if c.is_ascii_lowercase() || c == b'*' => self.i += 1,
@@ -266,7 +285,8 @@ impl Parser<'_> {
         while matches!(self.peek(), Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-' | b'.' | b'*')) {
             self.i += 1;
         }
-        Some(String::from_utf8_lossy(&self.s[start..self.i]).into_owned())
+        // SAFETY: all bytes matched above are ASCII.
+        Some(unsafe { std::str::from_utf8_unchecked(&self.s[start..self.i]) })
     }
 
     fn parameters(&mut self) -> Option<()> {

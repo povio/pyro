@@ -62,3 +62,6 @@ pub use secure_context::{
 };
 pub use static_files::{StaticFile, StaticFiles, StaticHit, StaticMemoryHit};
 pub use url::Url;
+
+#[cfg(test)]
+mod perf_bench;

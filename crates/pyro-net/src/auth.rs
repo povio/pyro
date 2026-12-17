@@ -1,16 +1,17 @@
 //! Challenge parsing for 401/407 responses, and the session's Basic credentials.
-use std::collections::HashMap;
-
 use http::{HeaderMap, HeaderName, HeaderValue};
+use rustc_hash::FxHashMap;
 use url::Url;
+
+use crate::client::{origin_key_ref, OriginKey, OriginKeyLike};
 
 /// The HTTP authentication cache of a context's session (Chrome `HttpAuthCache`, Basic only):
 /// the `Authorization` value a server's realm accepted, found again for the same origin and
 /// realm on a challenge, and for a path under the directory it was accepted at, preemptively.
 #[derive(Default)]
 pub(crate) struct BasicSessions {
-    /// Per origin (`scheme://host:port`): (realm, directory path, `Authorization` value).
-    entries: HashMap<String, Vec<(String, String, HeaderValue)>>,
+    /// Per origin: (realm, directory path, `Authorization` value).
+    entries: FxHashMap<OriginKey, Vec<(String, String, HeaderValue)>>,
 }
 
 /// The directory of a URL path (up to and including its last `/`).
@@ -24,7 +25,8 @@ impl BasicSessions {
         if self.entries.is_empty() {
             return false;
         }
-        self.entries.contains_key(&url.origin().ascii_serialization())
+        let kr = origin_key_ref(url);
+        self.entries.contains_key(&kr as &dyn OriginKeyLike)
     }
 
     /// The credentials for a request to `url` sent before any challenge: those of the entry whose
@@ -34,8 +36,9 @@ impl BasicSessions {
             return None;
         }
         let path = url.path();
+        let kr = origin_key_ref(url);
         self.entries
-            .get(&url.origin().ascii_serialization())?
+            .get(&kr as &dyn OriginKeyLike)?
             .iter()
             .filter(|(_, dir, _)| path.starts_with(dir.as_str()))
             .max_by_key(|(_, dir, _)| dir.len())
@@ -44,8 +47,9 @@ impl BasicSessions {
 
     /// The credentials of `realm` at the origin of `url`, for answering its challenge.
     pub(crate) fn for_realm(&self, url: &Url, realm: &str) -> Option<HeaderValue> {
+        let kr = origin_key_ref(url);
         self.entries
-            .get(&url.origin().ascii_serialization())?
+            .get(&kr as &dyn OriginKeyLike)?
             .iter()
             .find(|(r, _, _)| r == realm)
             .map(|(_, _, value)| value.clone())
@@ -55,7 +59,12 @@ impl BasicSessions {
     /// directory is the shorter of the two when the realm is already known).
     pub(crate) fn store(&mut self, url: &Url, realm: &str, value: HeaderValue) {
         let mut dir = directory(url.path()).to_owned();
-        let list = self.entries.entry(url.origin().ascii_serialization()).or_default();
+        let kr = origin_key_ref(url);
+        let list = if self.entries.contains_key(&kr as &dyn OriginKeyLike) {
+            self.entries.get_mut(&kr as &dyn OriginKeyLike).unwrap()
+        } else {
+            self.entries.entry(OriginKey::from_url(url)).or_default()
+        };
         if let Some(i) = list.iter().position(|(r, _, _)| r == realm) {
             let old = list.remove(i).1;
             if old.len() < dir.len() && dir.starts_with(&old) {
@@ -67,7 +76,8 @@ impl BasicSessions {
 
     /// Forgets what `value` was stored as at the origin of `url` (a server refused it).
     pub(crate) fn evict(&mut self, url: &Url, value: &HeaderValue) {
-        if let Some(list) = self.entries.get_mut(&url.origin().ascii_serialization()) {
+        let kr = origin_key_ref(url);
+        if let Some(list) = self.entries.get_mut(&kr as &dyn OriginKeyLike) {
             list.retain(|(_, _, v)| v != value);
         }
     }

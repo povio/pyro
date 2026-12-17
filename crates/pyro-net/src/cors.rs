@@ -88,8 +88,10 @@ pub fn corp_blocks_under(req: &Request, url: &Url, headers: &HeaderMap, embedder
 
 fn safelisted_content_type(v: &[u8]) -> bool {
     let Ok(s) = std::str::from_utf8(v) else { return false };
-    let essence = s.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    matches!(&*essence, "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain")
+    let essence = s.split(';').next().unwrap_or("").trim();
+    essence.eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        || essence.eq_ignore_ascii_case("multipart/form-data")
+        || essence.eq_ignore_ascii_case("text/plain")
 }
 
 fn has_unsafe_byte(v: &[u8]) -> bool {
@@ -215,16 +217,35 @@ pub fn is_cors_request(req: &Request, _origin_url: Option<&Url>) -> bool {
 }
 
 pub fn needs_preflight(req: &Request) -> bool {
-    let simple_method = matches!(req.method, Method::GET | Method::HEAD | Method::POST);
-    if !simple_method {
+    if !matches!(req.method, Method::GET | Method::HEAD | Method::POST) {
         return true;
     }
     // Script cannot add a header to an EventSource request. Of what its list holds, `Last-Event-ID` (set
     // from the stream's own `id` fields on a reconnection) and `Cache-Control` (a client that still puts it
     // there) are the user agent's own, not author request headers that call for a preflight; Chrome sends
     // none for them. Only these two names are exempt: any other unsafe header still makes one.
-    let own = |name: &str| req.destination == Destination::EventSource && matches!(name, "last-event-id" | "cache-control");
-    cors_unsafe_header_names(&req.headers).iter().any(|name| !own(name))
+    let is_event_source = req.destination == Destination::EventSource;
+    let mut safelisted_bytes = 0usize;
+    for (n, v) in &req.headers {
+        let name = n.as_str();
+        if is_sri_accept_signature(name, v) || name.eq_ignore_ascii_case("sec-purpose") {
+            continue;
+        }
+        if is_cors_safelisted_header(name, v) {
+            safelisted_bytes = safelisted_bytes.saturating_add(v.len());
+        } else if !(is_event_source && matches!(name, "last-event-id" | "cache-control")) {
+            return true;
+        }
+    }
+    if safelisted_bytes > MAX_SAFELISTED_BYTES {
+        return req.headers.iter().any(|(n, v)| {
+            let name = n.as_str();
+            is_cors_safelisted_header(name, v)
+                && !is_sri_accept_signature(name, v)
+                && !(is_event_source && matches!(name, "last-event-id" | "cache-control"))
+        });
+    }
+    false
 }
 
 pub fn preflight_request_headers(req: &Request, origin: &str) -> HeaderMap {
@@ -358,42 +379,144 @@ fn validate_preflight(status: u16, resp: &HeaderMap, req: &Request, origin: &str
     })
 }
 
+#[derive(Eq)]
+struct PreflightKey {
+    origin: String,
+    url: String,
+    credentials: bool,
+    partition: Option<String>,
+    cross_site_ancestor: bool,
+}
+
+trait PreflightKeyLike {
+    fn parts(&self) -> (&str, &str, bool, Option<&str>, bool);
+}
+
+impl PreflightKeyLike for PreflightKey {
+    #[inline]
+    fn parts(&self) -> (&str, &str, bool, Option<&str>, bool) {
+        (&self.origin, &self.url, self.credentials, self.partition.as_deref(), self.cross_site_ancestor)
+    }
+}
+
+struct PreflightKeyRef<'a>(&'a str, &'a str, bool, Option<&'a str>, bool);
+
+impl PreflightKeyLike for PreflightKeyRef<'_> {
+    #[inline]
+    fn parts(&self) -> (&str, &str, bool, Option<&str>, bool) {
+        (self.0, self.1, self.2, self.3, self.4)
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn PreflightKeyLike + 'a> for PreflightKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn PreflightKeyLike + 'a) {
+        self
+    }
+}
+
+impl PartialEq for PreflightKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl std::hash::Hash for PreflightKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl PartialEq for dyn PreflightKeyLike + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn PreflightKeyLike + '_ {}
+
+impl std::hash::Hash for dyn PreflightKeyLike + '_ {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
 /// Preflight cache keyed by `(origin, url, credentials, partition_key, cross_site_ancestor)`
 /// (Fetch § 4.5.3 CORS-preflight cache).
 #[derive(Default)]
 pub struct PreflightCache {
-    map: FxHashMap<(String, String, bool, Option<String>, bool), PreflightEntry>,
+    map: FxHashMap<PreflightKey, PreflightEntry>,
 }
 
 const PREFLIGHT_CACHE_CAP: usize = 1024;
 
 impl PreflightCache {
-    fn key(req: &Request, origin: &str) -> (String, String, bool, Option<String>, bool) {
+    fn key(req: &Request, origin: &str) -> PreflightKey {
         let partition = req.pool_partition.clone().or_else(|| req.top_level_site.clone());
-        (
-            origin.to_owned(),
-            req.url.as_str().to_owned(),
+        PreflightKey {
+            origin: origin.to_owned(),
+            url: req.url.as_str().to_owned(),
+            credentials: req.credentials == Credentials::Include,
+            partition,
+            cross_site_ancestor: req.cross_site_ancestor,
+        }
+    }
+
+    #[inline]
+    fn key_ref<'a>(req: &'a Request, origin: &'a str) -> PreflightKeyRef<'a> {
+        let partition = req.pool_partition.as_deref().or(req.top_level_site.as_deref());
+        PreflightKeyRef(
+            origin,
+            req.url.as_str(),
             req.credentials == Credentials::Include,
             partition,
             req.cross_site_ancestor,
         )
     }
+
     /// True if a fresh cache entry covers the request's method and headers.
     pub fn covers(&mut self, req: &Request, origin: &str) -> bool {
-        let k = Self::key(req, origin);
-        let Some(e) = self.map.get(&k) else { return false };
+        if self.map.is_empty() {
+            return false;
+        }
+        let kr = Self::key_ref(req, origin);
+        let lookup: &dyn PreflightKeyLike = &kr;
+        let Some(e) = self.map.get(lookup) else { return false };
         if e.expires <= Instant::now() {
-            self.map.remove(&k);
+            self.map.remove(lookup);
             return false;
         }
         let m = req.method.as_str();
         let method_ok = matches!(req.method, Method::GET | Method::HEAD | Method::POST)
             || e.any_method
             || e.methods.iter().any(|x| x == m);
-        method_ok
-            && cors_unsafe_header_names(&req.headers)
-                .iter()
-                .all(|h| (e.any_header && h != "authorization") || e.headers.contains(h))
+        if !method_ok {
+            return false;
+        }
+        let header_allowed = |name: &str| (e.any_header && name != "authorization") || e.headers.iter().any(|h| h == name);
+        let mut safelisted_bytes = 0usize;
+        for (n, v) in &req.headers {
+            let name = n.as_str();
+            if is_sri_accept_signature(name, v) || name.eq_ignore_ascii_case("sec-purpose") {
+                continue;
+            }
+            if is_cors_safelisted_header(name, v) {
+                safelisted_bytes = safelisted_bytes.saturating_add(v.len());
+            } else if !header_allowed(name) {
+                return false;
+            }
+        }
+        if safelisted_bytes > MAX_SAFELISTED_BYTES {
+            return req.headers.iter().all(|(n, v)| {
+                let name = n.as_str();
+                !is_cors_safelisted_header(name, v) || is_sri_accept_signature(name, v) || header_allowed(name)
+            });
+        }
+        true
     }
     pub fn record(&mut self, status: u16, resp: &HeaderMap, req: &Request, origin: &str) -> Result<(), String> {
         let entry = validate_preflight(status, resp, req, origin)?;
@@ -409,7 +532,11 @@ impl PreflightCache {
     }
     /// Removes the cached entry matching `(origin, url, credentials)` (Fetch "clear" on network error).
     pub fn clear(&mut self, req: &Request, origin: &str) {
-        self.map.remove(&Self::key(req, origin));
+        if self.map.is_empty() {
+            return;
+        }
+        let kr = Self::key_ref(req, origin);
+        self.map.remove(&kr as &dyn PreflightKeyLike);
     }
 }
 
