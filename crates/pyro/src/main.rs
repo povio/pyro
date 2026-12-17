@@ -126,12 +126,21 @@ mod allocator_region {
         unsafe { map(start, size, libc::MAP_FIXED) == start }
     }
 
-    extern "C" fn set_up_heap() {
+    extern "C" fn set_up_heap(argc: c_int, argv: *const *const std::ffi::c_char) {
         // SAFETY: mimalloc's public API and libc; nothing else runs yet.
         unsafe {
             mi_option_set(MI_OPTION_OS_TAG, c_long::from(VM_MEMORY_APPLICATION_SPECIFIC_1));
             let off = getenv(c"PYRO_HEAP_ARENA".as_ptr());
             if !off.is_null() && *off == b'0' as std::ffi::c_char {
+                return;
+            }
+            // Only reserve the 2 GiB custom purge arena for long-lived server
+            // processes (`serve`, `__daemon`) or when explicitly forced with
+            // `PYRO_HEAP_ARENA=1`: short-lived CLI commands (`run-js`, `fetch`,
+            // `pyro <agent-cmd>`) exit before purging matters and would
+            // otherwise touch ~256 KiB of mimalloc arena bitmaps on every call.
+            let forced = !off.is_null() && *off == b'1' as std::ffi::c_char;
+            if !forced && !needs_purge_arena(argc, argv) {
                 return;
             }
             let start = map(std::ptr::null_mut(), RESERVE, 0);
@@ -155,12 +164,26 @@ mod allocator_region {
         }
     }
 
+    unsafe fn needs_purge_arena(argc: c_int, argv: *const *const std::ffi::c_char) -> bool {
+        if argc < 2 || argv.is_null() {
+            return false;
+        }
+        // SAFETY: macOS dyld passes `(argc, argv)` to `__mod_init_func`
+        // initializers; `argv[1]` is a NUL-terminated C string when `argc >= 2`.
+        let arg1 = unsafe { *argv.add(1) };
+        if arg1.is_null() {
+            return false;
+        }
+        let bytes = unsafe { std::ffi::CStr::from_ptr(arg1) }.to_bytes();
+        bytes == b"serve" || bytes == b"__daemon"
+    }
+
     /// Runs before `main`, so before the first Rust allocation: mimalloc
     /// makes its first arena at the first allocation and would serve the
     /// heap from that one.
     #[used]
     #[link_section = "__DATA,__mod_init_func"]
-    static HEAP_BEFORE_MAIN: extern "C" fn() = set_up_heap;
+    static HEAP_BEFORE_MAIN: extern "C" fn(c_int, *const *const std::ffi::c_char) = set_up_heap;
 }
 
 /// Returns mimalloc's free pages to the system now: the browser thread's on
@@ -236,8 +259,7 @@ fn raise_fd_limit() {
     }
 }
 
-fn main() -> ExitCode {
-    panic_info::install();
+fn init_browser_process() {
     #[cfg(unix)]
     raise_fd_limit();
     #[cfg(all(pyro_pgo_training, unix))]
@@ -249,34 +271,40 @@ fn main() -> ExitCode {
     pyro_net::set_idle_release(release_allocator);
     #[cfg(feature = "render")]
     pyro_render::worker::set_idle_release(release_allocator);
+    pyro_js::configure_process();
+}
+
+fn main() -> ExitCode {
+    panic_info::install();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // The agent-browser commands (`pyro open`, `click`, `snapshot`, ...) only
     // talk to their session's daemon over its socket and never start
-    // JavaScriptCore: they skip its process setup, which on a system
-    // JavaScriptCore looks up the SPI table's ~75 symbols in every loaded
-    // image. The daemon (`__daemon`) and the commands below set it up (still
-    // before any thread exists: it sets environment variables).
+    // JavaScriptCore: they skip browser process setup, including JSC's
+    // configuration which on a system JavaScriptCore looks up the SPI table's
+    // ~75 symbols in every loaded image. The daemon (`__daemon`) and the
+    // commands below set it up (still before any thread exists).
     if args.first().map(String::as_str) == Some("__daemon") {
-        pyro_js::configure_process();
+        init_browser_process();
+        return pyro_agent::try_run(&args).unwrap_or(ExitCode::FAILURE);
     }
     if let Some(code) = pyro_agent::try_run(&args) {
         return code;
     }
     match args.first().map(String::as_str) {
         Some("version") | Some("--version") => {
-            pyro_js::configure_process();
+            init_browser_process();
             version()
         }
         Some("run-js") => {
-            pyro_js::configure_process();
+            init_browser_process();
             eval(&args[1..])
         }
         Some("serve") => {
-            pyro_js::configure_process();
+            init_browser_process();
             pyro_cdp::serve_main(&args[1..])
         }
         Some("fetch") => {
-            pyro_js::configure_process();
+            init_browser_process();
             fetch(&args[1..])
         }
         Some("help") | Some("--help") | Some("-h") | None => {
@@ -297,25 +325,67 @@ fn version() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Buffer threshold for piped (non-TTY) console output before flushing to the OS.
+const CONSOLE_FLUSH_THRESHOLD: usize = 32 * 1024;
+
+#[cfg(unix)]
+fn stream_is_tty(stream: Stream) -> bool {
+    let fd = match stream {
+        Stream::Stdout => libc::STDOUT_FILENO,
+        Stream::Stderr => libc::STDERR_FILENO,
+    };
+    // SAFETY: `isatty` is a plain fd query with no preconditions.
+    unsafe { libc::isatty(fd) != 0 }
+}
+
+#[cfg(not(unix))]
+fn stream_is_tty(_stream: Stream) -> bool {
+    true
+}
+
 struct CliHooks {
     failed: Cell<bool>,
-    console_buf: std::cell::RefCell<String>,
+    stdout_tty: bool,
+    stderr_tty: bool,
+    stdout_buf: std::cell::RefCell<String>,
+    stderr_buf: std::cell::RefCell<String>,
 }
 
 impl CliHooks {
     fn new() -> Self {
-        Self { failed: Cell::new(false), console_buf: std::cell::RefCell::new(String::new()) }
+        Self {
+            failed: Cell::new(false),
+            stdout_tty: stream_is_tty(Stream::Stdout),
+            stderr_tty: stream_is_tty(Stream::Stderr),
+            stdout_buf: std::cell::RefCell::new(String::new()),
+            stderr_buf: std::cell::RefCell::new(String::new()),
+        }
+    }
+
+    fn flush_stream(&self, stream: Stream) {
+        let mut buf = match stream {
+            Stream::Stdout => self.stdout_buf.borrow_mut(),
+            Stream::Stderr => self.stderr_buf.borrow_mut(),
+        };
+        if !buf.is_empty() {
+            write_bytes(stream, buf.as_bytes());
+            buf.clear();
+        }
+    }
+
+    fn flush_all(&self) {
+        self.flush_stream(Stream::Stdout);
+        self.flush_stream(Stream::Stderr);
     }
 }
 
-/// `console` arguments as the line they print: strings as they are, objects
-/// (not functions) as JSON, the rest as `String(value)`. The common types are
-/// written straight into `out`: a string's characters without a `String` of
-/// their own, `undefined`, `null`, booleans and integral numbers without a
-/// conversion through JavaScriptCore.
-fn render_into(args: &[Value<'_>], out: &mut String) {
+/// Appends `console` arguments as the line they print: strings as they are,
+/// objects (not functions) as JSON, the rest as `String(value)`. The common
+/// types are written straight into `out`: a string's characters without a
+/// `String` of their own, `undefined`, `null`, booleans and integral numbers
+/// without a conversion through JavaScriptCore.
+fn render_append(args: &[Value<'_>], out: &mut String) {
     use std::fmt::Write;
-    out.clear();
     for (i, a) in args.iter().enumerate() {
         if i > 0 {
             out.push(' ');
@@ -360,18 +430,23 @@ fn render_into(args: &[Value<'_>], out: &mut String) {
 
 impl EngineHooks for CliHooks {
     fn console_api(&self, _realm: &Realm, level: ConsoleLevel, args: &[Value<'_>]) {
-        let mut buf = self.console_buf.borrow_mut();
-        render_into(args, &mut buf);
-        buf.push('\n');
-        match level {
+        let (stream, is_tty, cell) = match level {
             ConsoleLevel::Error | ConsoleLevel::Warning | ConsoleLevel::Assert => {
-                write_bytes(Stream::Stderr, buf.as_bytes());
+                (Stream::Stderr, self.stderr_tty, &self.stderr_buf)
             }
-            _ => write_bytes(Stream::Stdout, buf.as_bytes()),
+            _ => (Stream::Stdout, self.stdout_tty, &self.stdout_buf),
+        };
+        let mut buf = cell.borrow_mut();
+        render_append(args, &mut buf);
+        buf.push('\n');
+        if is_tty || buf.len() >= CONSOLE_FLUSH_THRESHOLD {
+            write_bytes(stream, buf.as_bytes());
+            buf.clear();
         }
     }
     fn exception_thrown(&self, _realm: &Realm, e: &JsException) {
         self.failed.set(true);
+        self.flush_all();
         write_line(Stream::Stderr, format_args!("Uncaught {}", e.text()));
         if let Some(stack) = &e.stack {
             write_line(Stream::Stderr, stack);
@@ -379,6 +454,7 @@ impl EngineHooks for CliHooks {
     }
     fn unhandled_rejection(&self, _realm: &Realm, e: &JsException) {
         self.failed.set(true);
+        self.flush_all();
         write_line(Stream::Stderr, format_args!("Unhandled promise rejection: {}", e.text()));
     }
 }
@@ -460,6 +536,8 @@ fn finish(mut thread: BrowserThread, code: u8) -> ExitCode {
         // other thread holds anything that must be written out.
         unsafe { libc::_exit(i32::from(code)) }
     }
+    thread.browser.engine.set_interrupt_check(None);
+    thread.browser.engine.clear_termination();
     thread.browser.close_all();
     drop(thread);
     ExitCode::from(code)
@@ -528,10 +606,10 @@ fn eval(args: &[String]) -> ExitCode {
         }
     };
     let realm = thread.browser.page(page).and_then(|p| p.main_frame.main_realm()).cloned().expect("main realm");
-    // The deadline covers the initial evaluation too: a watchdog thread asks
-    // the engine to terminate running JavaScript once it passes.
+    // The deadline covers the initial evaluation too: the engine's watchdog
+    // callback polls this closure without spawning a separate OS thread.
     let deadline = Instant::now() + timeout;
-    let watchdog = Watchdog::start(&thread.browser.engine, deadline);
+    thread.browser.engine.set_interrupt_check(Some(Rc::new(move || Instant::now() >= deadline)));
     let mut timed_out = false;
     {
         let scope = realm.scope().expect("live realm");
@@ -541,53 +619,18 @@ fn eval(args: &[String]) -> ExitCode {
             Err(e) => scope.report_exception(&e),
         }
     }
+    hooks.flush_all();
     if !timed_out {
         timed_out =
             run_until_settled(&mut thread, page, deadline) == RunOutcome::TimedOut || Instant::now() >= deadline;
     }
-    drop(watchdog);
-    thread.browser.engine.clear_termination();
+    hooks.flush_all();
     drop(realm);
     if timed_out {
         eprintln!("pyro: timed out after {} ms", timeout.as_millis());
         return finish(thread, 124);
     }
     finish(thread, u8::from(hooks.failed.get()))
-}
-
-/// Interrupts JavaScript at the command deadline, including inside task callbacks.
-/// Drop always stops and joins the thread before the engine is torn down.
-struct Watchdog {
-    stop: std::sync::mpsc::Sender<()>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-impl Watchdog {
-    fn start(engine: &pyro_js::Engine, deadline: Instant) -> Option<Self> {
-        let handle = engine.terminate_handle().ok()?;
-        let (stop, rx) = std::sync::mpsc::channel();
-        let thread = std::thread::spawn(move || {
-            if rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-            {
-                loop {
-                    handle.terminate();
-                    // A caught termination inside a native frame may need another request.
-                    if rx.recv_timeout(Duration::from_millis(50)) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-                        break;
-                    }
-                }
-            }
-        });
-        Some(Self { stop, thread: Some(thread) })
-    }
-}
-impl Drop for Watchdog {
-    fn drop(&mut self) {
-        let _ = self.stop.send(());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
 }
 
 /// Whether nothing is left that can still change `page`: the page quiet as
@@ -686,7 +729,7 @@ fn fetch(args: &[String]) -> ExitCode {
     }
     let hooks = Rc::new(CliHooks::new());
     let watcher = Rc::new(LoadWatcher::default());
-    thread.browser.set_engine_hooks(Some(hooks));
+    thread.browser.set_engine_hooks(Some(hooks.clone()));
     thread.browser.set_observer(Some(watcher.clone()));
     let page = match thread.browser.create_page() {
         Ok(p) => p,
@@ -698,54 +741,51 @@ fn fetch(args: &[String]) -> ExitCode {
     // The initial about:blank load already fired; wait for the real one.
     watcher.loaded.set(false);
     let deadline = Instant::now() + timeout;
-    let watchdog = Watchdog::start(&thread.browser.engine, deadline);
+    thread.browser.engine.set_interrupt_check(Some(Rc::new(move || Instant::now() >= deadline)));
     if let Err(e) = thread.browser.navigate(page, pyro_browser::NavigateOpts::address_bar(url.clone())) {
         eprintln!("pyro: navigation failed: {e}");
-        return ExitCode::FAILURE;
+        return finish(thread, 1);
     }
     let w = watcher.clone();
     let outcome = thread.run_until(Some(deadline), move |_| w.loaded.get() || w.failed.borrow().is_some());
+    hooks.flush_all();
     let failed = watcher.failed.borrow().clone();
     if let Some(err) = failed {
         eprintln!("pyro: {url}: {err}");
-        drop(watchdog);
         return finish(thread, 1);
     }
     if outcome == RunOutcome::TimedOut || Instant::now() >= deadline {
-        drop(watchdog);
-        thread.browser.engine.clear_termination();
         eprintln!("pyro: timed out waiting for load of {url}");
         return finish(thread, 124);
     }
     // A page that never settles (polling) is dumped as it is after `wait`.
     if !wait.is_zero() {
         run_until_settled(&mut thread, page, (Instant::now() + wait).min(deadline));
+        hooks.flush_all();
     }
-    drop(watchdog);
-    thread.browser.engine.clear_termination();
     if Instant::now() >= deadline {
         eprintln!("pyro: timed out after {} ms", timeout.as_millis());
         return finish(thread, 124);
     }
     if dump_html {
-        let html = thread.browser.page(page).and_then(|p| {
+        let dumped = thread.browser.page(page).and_then(|p| {
             let dom = p.main_frame.dom.as_ref()?;
             let doc = p.main_frame.document?;
             let d = dom.borrow();
             let has_doctype = d.doctype(doc).ok().flatten().is_some();
             let root = d.document_element(doc).ok().flatten()?;
-            let mut body = d.outer_html(root).ok()?;
-            body.push('\n');
-            Some((has_doctype, body))
-        });
-        match html {
-            Some((has_doctype, body)) => {
-                if has_doctype {
-                    write_bytes(Stream::Stdout, b"<!DOCTYPE html>\n");
-                }
-                write_bytes(Stream::Stdout, body.as_bytes());
+            let scripting = d.document_scripting(doc).unwrap_or(false);
+            let mut out = std::io::BufWriter::with_capacity(64 * 1024, std::io::stdout().lock());
+            if has_doctype {
+                handle_write_result(Stream::Stdout, std::io::Write::write_all(&mut out, b"<!DOCTYPE html>\n"));
             }
-            None => eprintln!("pyro: no document to dump"),
+            stream_outer_html(&d, root, scripting, &mut out);
+            handle_write_result(Stream::Stdout, std::io::Write::write_all(&mut out, b"\n"));
+            handle_write_result(Stream::Stdout, std::io::Write::flush(&mut out));
+            Some(())
+        });
+        if dumped.is_none() {
+            eprintln!("pyro: no document to dump");
         }
     }
     // What the page compiled is written for the next run before the process
@@ -757,6 +797,187 @@ fn fetch(args: &[String]) -> ExitCode {
         cache.flush(Duration::from_secs(60));
     }
     finish(thread, 0)
+}
+
+/// Streams HTML serialization of `root` directly into `out` (a `BufWriter`),
+/// avoiding building a single multi-MB `String` in memory before writing.
+fn stream_outer_html<W: std::io::Write>(
+    dom: &pyro_dom::Dom,
+    root: pyro_dom::NodeId,
+    scripting: bool,
+    out: &mut W,
+) {
+    use pyro_dom::{NodeId, NodeKind};
+
+    const NS_XML: &str = "http://www.w3.org/XML/1998/namespace";
+    const NS_XMLNS: &str = "http://www.w3.org/2000/xmlns/";
+    const NS_XLINK: &str = "http://www.w3.org/1999/xlink";
+    const NS_SVG: &str = "http://www.w3.org/2000/svg";
+    const NS_MATHML: &str = "http://www.w3.org/1998/Math/MathML";
+
+    #[inline]
+    fn put<W: std::io::Write>(out: &mut W, bytes: &[u8]) {
+        handle_write_result(Stream::Stdout, out.write_all(bytes));
+    }
+
+    fn write_escaped<W: std::io::Write>(out: &mut W, s: &str, attr: bool) {
+        let bytes = s.as_bytes();
+        let mut last = 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            let (rep, step) = match b {
+                b'&' => (b"&amp;" as &[u8], 1),
+                b'"' if attr => (b"&quot;" as &[u8], 1),
+                b'<' => (b"&lt;" as &[u8], 1),
+                b'>' => (b"&gt;" as &[u8], 1),
+                // U+00A0 NO-BREAK SPACE is UTF-8 0xC2 0xA0.
+                0xC2 if i + 1 < bytes.len() && bytes[i + 1] == 0xA0 => (b"&nbsp;" as &[u8], 2),
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            if i > last {
+                put(out, &bytes[last..i]);
+            }
+            put(out, rep);
+            i += step;
+            last = i;
+        }
+        if last < bytes.len() {
+            put(out, &bytes[last..]);
+        }
+    }
+
+    fn write_tag<W: std::io::Write>(out: &mut W, e: &pyro_dom::node::ElementData) {
+        let ns: &str = &e.name.ns;
+        if e.is_html() || ns == NS_SVG || ns == NS_MATHML {
+            put(out, e.name.local.as_bytes());
+        } else {
+            if let Some(p) = &e.name.prefix {
+                if !p.is_empty() {
+                    put(out, p.as_bytes());
+                    put(out, b":");
+                }
+            }
+            put(out, e.name.local.as_bytes());
+        }
+    }
+
+    enum Step {
+        Enter(NodeId),
+        Close(NodeId),
+    }
+
+    let mut stack = Vec::with_capacity(64);
+    stack.push(Step::Enter(root));
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Close(id) => {
+                if let Ok(e) = dom.element(id) {
+                    put(out, b"</");
+                    write_tag(out, e);
+                    put(out, b">");
+                }
+            }
+            Step::Enter(id) => {
+                let Ok(node) = dom.node(id) else { continue };
+                match &node.kind {
+                    NodeKind::Element(e) => {
+                        put(out, b"<");
+                        write_tag(out, e);
+                        if let Some(is) = &e.is_value {
+                            if !e.attrs.iter().any(|a| a.name.ns.is_empty() && &*a.name.local == "is") {
+                                put(out, b" is=\"");
+                                write_escaped(out, is, true);
+                                put(out, b"\"");
+                            }
+                        }
+                        for a in &e.attrs {
+                            put(out, b" ");
+                            let ns: &str = &a.name.ns;
+                            if ns.is_empty() {
+                                put(out, a.name.local.as_bytes());
+                            } else if ns == NS_XML {
+                                put(out, b"xml:");
+                                put(out, a.name.local.as_bytes());
+                            } else if ns == NS_XMLNS {
+                                if &*a.name.local != "xmlns" {
+                                    put(out, b"xmlns:");
+                                }
+                                put(out, a.name.local.as_bytes());
+                            } else if ns == NS_XLINK {
+                                put(out, b"xlink:");
+                                put(out, a.name.local.as_bytes());
+                            } else {
+                                put(out, a.qualified_name().as_bytes());
+                            }
+                            put(out, b"=\"");
+                            write_escaped(out, &a.value, true);
+                            put(out, b"\"");
+                        }
+                        put(out, b">");
+                        if e.is_html() && pyro_dom::serialize::is_void(&e.name.local) {
+                            continue;
+                        }
+                        stack.push(Step::Close(id));
+                        let src = dom.template_contents(id).ok().flatten().unwrap_or(id);
+                        let mut child = dom.last_child(src).ok().flatten();
+                        while let Some(k) = child {
+                            stack.push(Step::Enter(k));
+                            child = dom.prev_sibling(k).ok().flatten();
+                        }
+                    }
+                    NodeKind::Text(s) | NodeKind::CData(s) => {
+                        let raw = dom
+                            .parent_element(id)
+                            .ok()
+                            .flatten()
+                            .and_then(|p| dom.element(p).ok())
+                            .is_some_and(|e| {
+                                e.is_html()
+                                    && match &*e.name.local {
+                                        "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext" => true,
+                                        "noscript" => scripting,
+                                        _ => false,
+                                    }
+                            });
+                        if raw {
+                            put(out, s.as_bytes());
+                        } else {
+                            write_escaped(out, s, false);
+                        }
+                    }
+                    NodeKind::Comment(s) => {
+                        put(out, b"<!--");
+                        put(out, s.as_bytes());
+                        put(out, b"-->");
+                    }
+                    NodeKind::ProcessingInstruction(pi) => {
+                        put(out, b"<?");
+                        put(out, pi.target.as_bytes());
+                        put(out, b" ");
+                        put(out, pi.data.as_bytes());
+                        put(out, b"?>");
+                    }
+                    NodeKind::Attr(_) => {}
+                    NodeKind::Doctype(d) => {
+                        put(out, b"<!DOCTYPE ");
+                        put(out, d.name.as_bytes());
+                        put(out, b">");
+                    }
+                    NodeKind::Document(_) | NodeKind::Fragment(_) => {
+                        let mut child = dom.last_child(id).ok().flatten();
+                        while let Some(k) = child {
+                            stack.push(Step::Enter(k));
+                            child = dom.prev_sibling(k).ok().flatten();
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

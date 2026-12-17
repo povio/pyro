@@ -30,11 +30,11 @@
 //! Allocations made before `main` and by the profiler itself are not counted;
 //! JavaScriptCore's own heap is not Rust's and is not seen at all.
 
+use rustc_hash::FxHashMap;
 use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// Lock-free counting filter of the live samples, so that `freed()` skips
@@ -44,12 +44,26 @@ use std::sync::Mutex;
 /// goes back to zero once its samples are freed. A plain bitset only ever
 /// gained bits: after a few million samples every bit was set and every
 /// free in the process took the lock.
-const FILTER_SLOTS: usize = 1 << 16; // 256 KiB, untouched until used
-static SAMPLED_FILTER: [AtomicU32; FILTER_SLOTS] = [const { AtomicU32::new(0) }; FILTER_SLOTS];
+const FILTER_SLOTS: usize = 1 << 16; // 128 KiB (2 bytes per slot), untouched until used
+static SAMPLED_FILTER: [AtomicU16; FILTER_SLOTS] = [const { AtomicU16::new(0) }; FILTER_SLOTS];
 
 #[inline]
 fn filter_slot(addr: usize) -> usize {
     (addr.wrapping_mul(0x9e37_79b9_7f4a_7c15_u64 as usize) >> 20) & (FILTER_SLOTS - 1)
+}
+
+#[inline]
+fn filter_inc(slot: usize) {
+    // Saturate at u16::MAX rather than wrapping back to 0.
+    let _ = SAMPLED_FILTER[slot].try_update(Ordering::Release, Ordering::Relaxed, |v| v.checked_add(1));
+}
+
+#[inline]
+fn filter_dec(slot: usize) {
+    // Leave saturated slots pinned at u16::MAX so live entries are never hidden.
+    let _ = SAMPLED_FILTER[slot].try_update(Ordering::Release, Ordering::Relaxed, |v| {
+        if v == 0 || v == u16::MAX { None } else { Some(v - 1) }
+    });
 }
 
 /// The global allocator of a `heap-profile` build: mimalloc, watched.
@@ -96,8 +110,8 @@ struct State {
     prefix: String,
     dumps: u32,
     /// Sampled live block → (call stack, bytes it stands for).
-    live: HashMap<usize, (u32, u32)>,
-    stacks: HashMap<Box<[usize]>, u32>,
+    live: FxHashMap<usize, (u32, u32)>,
+    stacks: FxHashMap<Box<[usize]>, u32>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -109,7 +123,7 @@ pub fn init() {
         INTERVAL.store(interval, Ordering::Relaxed);
     }
     *STATE.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some(State { prefix, dumps: 0, live: HashMap::new(), stacks: HashMap::new() });
+        Some(State { prefix, dumps: 0, live: FxHashMap::default(), stacks: FxHashMap::default() });
     extern "C" fn request_dump(_signal: libc::c_int) {
         DUMP_REQUESTED.store(true, Ordering::Relaxed);
     }
@@ -132,6 +146,9 @@ fn allocated(ptr: *mut u8, size: usize) {
         return;
     }
     let _ = TLS.try_with(|tls| {
+        if tls.busy.get() {
+            return;
+        }
         let since = tls.since.get() + size;
         tls.since.set(since);
         let mut gap = tls.gap.get();
@@ -165,6 +182,7 @@ fn allocated(ptr: *mut u8, size: usize) {
 /// is always this function's own and the only one dropped; the allocator's
 /// frames after it (`pyro::heap_profile`, `__rust_alloc`, ...) are kept, and
 /// `bench/scripts/heap-profile.mjs` passes over them.
+#[cold]
 #[inline(never)]
 fn record(addr: usize, bytes: usize) {
     const KEPT: usize = DEPTH + 3;
@@ -191,7 +209,7 @@ fn record(addr: usize, bytes: usize) {
     // A block freed while the profiler ran on its thread kept its entry: its
     // address, sampled again, replaces it and is counted once.
     if state.live.insert(addr, (id, bytes.min(u32::MAX as usize) as u32)).is_none() {
-        SAMPLED_FILTER[filter_slot(addr)].fetch_add(1, Ordering::Release);
+        filter_inc(filter_slot(addr));
     }
 }
 
@@ -209,7 +227,7 @@ fn freed(ptr: *mut u8) {
         guarded(tls, || {
             if let Some(state) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                 if state.live.remove(&addr).is_some() {
-                    SAMPLED_FILTER[slot].fetch_sub(1, Ordering::Release);
+                    filter_dec(slot);
                 }
             }
         });
@@ -234,7 +252,7 @@ fn load_address() -> usize {
 fn dump() {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(state) = state.as_mut() else { return };
-    let mut by_stack: HashMap<u32, (u64, u64)> = HashMap::new();
+    let mut by_stack: FxHashMap<u32, (u64, u64)> = FxHashMap::default();
     for (id, bytes) in state.live.values() {
         let entry = by_stack.entry(*id).or_default();
         entry.0 += u64::from(*bytes);
@@ -251,7 +269,7 @@ fn dump() {
     // than half of its committed bytes in use: who keeps the allocator's
     // mostly free pages. A second profile in the same format.
     pages.sort_unstable_by_key(|row| row[5]);
-    let mut sparse: HashMap<u32, (u64, u64)> = HashMap::new();
+    let mut sparse: FxHashMap<u32, (u64, u64)> = FxHashMap::default();
     for (at, (id, bytes)) in &state.live {
         let next = pages.partition_point(|row| row[5] <= *at);
         let Some(&[size, reserved, committed, used, _, start]) = next.checked_sub(1).map(|i| &pages[i]) else { continue };
