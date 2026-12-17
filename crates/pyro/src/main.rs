@@ -5,7 +5,7 @@
 //! network, run its scripts, dump the resulting DOM).
 
 use pyro_browser::{Browser, BrowserThread, PageEvent, PageId, PageObserver};
-use pyro_js::{ConsoleLevel, EngineHooks, JsException, Realm, Value};
+use pyro_js::{ConsoleLevel, EngineHooks, JsException, JsType, Realm, Value};
 use pyro_runtime::RunOutcome;
 use std::cell::Cell;
 use std::process::ExitCode;
@@ -249,16 +249,36 @@ fn main() -> ExitCode {
     pyro_net::set_idle_release(release_allocator);
     #[cfg(feature = "render")]
     pyro_render::worker::set_idle_release(release_allocator);
-    pyro_js::configure_process();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The agent-browser commands (`pyro open`, `click`, `snapshot`, ...) only
+    // talk to their session's daemon over its socket and never start
+    // JavaScriptCore: they skip its process setup, which on a system
+    // JavaScriptCore looks up the SPI table's ~75 symbols in every loaded
+    // image. The daemon (`__daemon`) and the commands below set it up (still
+    // before any thread exists: it sets environment variables).
+    if args.first().map(String::as_str) == Some("__daemon") {
+        pyro_js::configure_process();
+    }
     if let Some(code) = pyro_agent::try_run(&args) {
         return code;
     }
     match args.first().map(String::as_str) {
-        Some("version") | Some("--version") => version(),
-        Some("run-js") => eval(&args[1..]),
-        Some("serve") => pyro_cdp::serve_main(&args[1..]),
-        Some("fetch") => fetch(&args[1..]),
+        Some("version") | Some("--version") => {
+            pyro_js::configure_process();
+            version()
+        }
+        Some("run-js") => {
+            pyro_js::configure_process();
+            eval(&args[1..])
+        }
+        Some("serve") => {
+            pyro_js::configure_process();
+            pyro_cdp::serve_main(&args[1..])
+        }
+        Some("fetch") => {
+            pyro_js::configure_process();
+            fetch(&args[1..])
+        }
         Some("help") | Some("--help") | Some("-h") | None => {
             print!("{USAGE}\n{}", pyro_agent::AGENT_COMMANDS_HELP);
             ExitCode::SUCCESS
@@ -288,24 +308,52 @@ impl CliHooks {
     }
 }
 
+/// `console` arguments as the line they print: strings as they are, objects
+/// (not functions) as JSON, the rest as `String(value)`. The common types are
+/// written straight into `out`: a string's characters without a `String` of
+/// their own, `undefined`, `null`, booleans and integral numbers without a
+/// conversion through JavaScriptCore.
 fn render_into(args: &[Value<'_>], out: &mut String) {
+    use std::fmt::Write;
     out.clear();
     for (i, a) in args.iter().enumerate() {
         if i > 0 {
             out.push(' ');
         }
-        if a.is_string() {
-            if let Ok(s) = a.to_string() {
-                out.push_str(&s);
+        match a.ty() {
+            JsType::String => {
+                let _ = a.with_known_str(|s| {
+                    out.push_str(s);
+                    Ok(())
+                });
             }
-        } else if a.is_object() && !a.is_function() {
-            if let Ok(Some(s)) = a.to_json(0) {
-                out.push_str(&s);
-            } else if let Ok(s) = a.to_string() {
-                out.push_str(&s);
+            JsType::Undefined => out.push_str("undefined"),
+            JsType::Null => out.push_str("null"),
+            JsType::Boolean => out.push_str(if a.to_bool() { "true" } else { "false" }),
+            JsType::Number => match a.to_number() {
+                // `String(n)` of an integer below 2^53 is its decimal digits
+                // (-0 prints as 0); other numbers take the engine's format.
+                Ok(n) if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 => {
+                    let _ = write!(out, "{}", n as i64);
+                }
+                _ => {
+                    if let Ok(s) = a.to_string() {
+                        out.push_str(&s);
+                    }
+                }
+            },
+            JsType::Object if !a.is_function() => {
+                if let Ok(Some(s)) = a.to_json(0) {
+                    out.push_str(&s);
+                } else if let Ok(s) = a.to_string() {
+                    out.push_str(&s);
+                }
             }
-        } else if let Ok(s) = a.to_string() {
-            out.push_str(&s);
+            _ => {
+                if let Ok(s) = a.to_string() {
+                    out.push_str(&s);
+                }
+            }
         }
     }
 }
@@ -392,6 +440,31 @@ fn handle_write_result(stream: Stream, written: std::io::Result<()>) {
     std::process::exit(code)
 }
 
+/// Ends a one-shot command (`run-js`, `fetch`) with status `code` once its
+/// output is written. Its page, engine and network client are left to the
+/// exit: closing the page collected the engine's heap and returned the
+/// allocator's free pages, and dropping the thread then disposed every realm,
+/// the VM and the I/O thread, all in a process about to end. Nothing of them
+/// outlives it: no script runs on close, and the bytecode cache is flushed
+/// before this. `PYRO_FAST_EXIT=0` tears down as before (leak checks); PGO
+/// training builds always do, so that the profile runtime's exit hook runs.
+fn finish(mut thread: BrowserThread, code: u8) -> ExitCode {
+    #[cfg(all(unix, not(pyro_pgo_training)))]
+    if std::env::var_os("PYRO_FAST_EXIT").is_none_or(|v| v != "0") {
+        use std::io::Write;
+        std::mem::forget(thread);
+        // What `std::process::exit` writes out before it ends the process.
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        // SAFETY: ends the process at once; its files close with it. No
+        // other thread holds anything that must be written out.
+        unsafe { libc::_exit(i32::from(code)) }
+    }
+    thread.browser.close_all();
+    drop(thread);
+    ExitCode::from(code)
+}
+
 struct NoopObserver;
 impl PageObserver for NoopObserver {
     fn on_page_event(&self, _page: PageId, _event: &PageEvent) {}
@@ -475,16 +548,11 @@ fn eval(args: &[String]) -> ExitCode {
     drop(watchdog);
     thread.browser.engine.clear_termination();
     drop(realm);
-    thread.browser.close_all();
     if timed_out {
         eprintln!("pyro: timed out after {} ms", timeout.as_millis());
-        return ExitCode::from(124);
+        return finish(thread, 124);
     }
-    if hooks.failed.get() {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    }
+    finish(thread, u8::from(hooks.failed.get()))
 }
 
 /// Interrupts JavaScript at the command deadline, including inside task callbacks.
@@ -637,17 +705,17 @@ fn fetch(args: &[String]) -> ExitCode {
     }
     let w = watcher.clone();
     let outcome = thread.run_until(Some(deadline), move |_| w.loaded.get() || w.failed.borrow().is_some());
-    if let Some(err) = watcher.failed.borrow().clone() {
+    let failed = watcher.failed.borrow().clone();
+    if let Some(err) = failed {
         eprintln!("pyro: {url}: {err}");
-        thread.browser.close_all();
-        return ExitCode::FAILURE;
+        drop(watchdog);
+        return finish(thread, 1);
     }
     if outcome == RunOutcome::TimedOut || Instant::now() >= deadline {
         drop(watchdog);
         thread.browser.engine.clear_termination();
         eprintln!("pyro: timed out waiting for load of {url}");
-        thread.browser.close_all();
-        return ExitCode::from(124);
+        return finish(thread, 124);
     }
     // A page that never settles (polling) is dumped as it is after `wait`.
     if !wait.is_zero() {
@@ -657,8 +725,7 @@ fn fetch(args: &[String]) -> ExitCode {
     thread.browser.engine.clear_termination();
     if Instant::now() >= deadline {
         eprintln!("pyro: timed out after {} ms", timeout.as_millis());
-        thread.browser.close_all();
-        return ExitCode::from(124);
+        return finish(thread, 124);
     }
     if dump_html {
         let html = thread.browser.page(page).and_then(|p| {
@@ -681,15 +748,15 @@ fn fetch(args: &[String]) -> ExitCode {
             None => eprintln!("pyro: no document to dump"),
         }
     }
-    thread.browser.close_all();
-    // The page is out; what it compiled is written for the next run before
-    // the process goes (the first run with a directory pays for this).
+    // What the page compiled is written for the next run before the process
+    // goes (the first run with a directory pays for this). Its entries are
+    // submitted as scripts run, none on close.
     if let Some(cache) = cache {
         use std::io::Write;
         let _ = std::io::stdout().flush();
         cache.flush(Duration::from_secs(60));
     }
-    ExitCode::SUCCESS
+    finish(thread, 0)
 }
 
 #[cfg(test)]
