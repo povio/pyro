@@ -47,27 +47,25 @@ impl TimerHeap {
             return Some(last);
         }
         let top = self.v[0];
-        // Bottom-up: walk the hole down along the smallest children to a
-        // leaf (no comparison with `last` on the way: it came from the
-        // bottom and nearly always belongs there), then sift `last` up.
-        let n = self.v.len();
+        // Bottom-up: walk the hole down along the smaller child to a leaf
+        // (no comparison with `last` on the way: it came from the bottom and
+        // nearly always belongs there), then sift `last` up.
+        let slice = self.v.as_mut_slice();
+        let n = slice.len();
         let mut hole = 0;
-        loop {
-            let first = ARITY * hole + 1;
-            if first >= n {
-                break;
-            }
-            let end = (first + ARITY).min(n);
-            let mut m = first;
-            for c in first + 1..end {
-                if less(&self.v[c], &self.v[m]) {
-                    m = c;
-                }
-            }
-            self.v[hole] = self.v[m];
+        while 2 * hole + 2 < n {
+            let left = 2 * hole + 1;
+            let right = left + 1;
+            let m = left + usize::from(less(&slice[right], &slice[left]));
+            slice[hole] = slice[m];
             hole = m;
         }
-        self.v[hole] = last;
+        let left = 2 * hole + 1;
+        if left < n {
+            slice[hole] = slice[left];
+            hole = left;
+        }
+        slice[hole] = last;
         self.sift_up(hole);
         Some(top)
     }
@@ -131,27 +129,26 @@ impl TimerHeap {
 
     #[inline]
     fn sift_down(&mut self, mut i: usize) {
-        let n = self.v.len();
-        let d = self.v[i];
-        loop {
-            let first = ARITY * i + 1;
-            if first >= n {
-                break;
+        let slice = self.v.as_mut_slice();
+        let n = slice.len();
+        let d = slice[i];
+        while 2 * i + 2 < n {
+            let left = 2 * i + 1;
+            let right = left + 1;
+            let m = left + usize::from(less(&slice[right], &slice[left]));
+            if !less(&slice[m], &d) {
+                slice[i] = d;
+                return;
             }
-            let end = (first + ARITY).min(n);
-            let mut m = first;
-            for c in first + 1..end {
-                if less(&self.v[c], &self.v[m]) {
-                    m = c;
-                }
-            }
-            if !less(&self.v[m], &d) {
-                break;
-            }
-            self.v[i] = self.v[m];
+            slice[i] = slice[m];
             i = m;
         }
-        self.v[i] = d;
+        let left = 2 * i + 1;
+        if left < n && less(&slice[left], &d) {
+            slice[i] = slice[left];
+            i = left;
+        }
+        slice[i] = d;
     }
 }
 

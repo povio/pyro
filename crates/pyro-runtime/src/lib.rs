@@ -26,7 +26,7 @@ pub use web_scheduling::{WebPrioritySource, WebTaskPriority};
 
 use remote::Stamped;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -142,12 +142,19 @@ pub trait LoopState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TimerId(pub u32);
 
+enum TimerTask<S> {
+    OneShot(Box<dyn FnOnce(&mut S)>),
+    Repeating(Rc<dyn Fn(&mut S)>),
+}
+
 struct Timer<S> {
-    task: Rc<dyn Fn(&mut S)>,
+    task: TimerTask<S>,
     interval: Option<Duration>,
     ambient: u64,
     /// Task-source bookkeeping for `blocks_completion` style queries.
     keeps_alive: bool,
+    /// Frame timer (`Scheduler::set_frame_timer`); avoids scanning `frames` on fire.
+    is_frame: bool,
 }
 
 struct TimerSlot<S> {
@@ -156,7 +163,7 @@ struct TimerSlot<S> {
 }
 
 enum FiredTimer<S> {
-    OneShot { task: Rc<dyn Fn(&mut S)>, ambient: u64 },
+    OneShot { task: Box<dyn FnOnce(&mut S)>, ambient: u64, is_frame: bool },
     Repeating { task: Rc<dyn Fn(&mut S)>, ambient: u64, interval: Duration },
 }
 
@@ -239,7 +246,8 @@ impl<S> TimerSlab<S> {
         }
         let entry = slot.entry.as_ref()?;
         if let Some(interval) = entry.interval {
-            let fired = FiredTimer::Repeating { task: entry.task.clone(), ambient: entry.ambient, interval };
+            let TimerTask::Repeating(ref task) = entry.task else { unreachable!("repeating timer holds Rc") };
+            let fired = FiredTimer::Repeating { task: task.clone(), ambient: entry.ambient, interval };
             Some((fired, false))
         } else {
             let timer = slot.entry.take()?;
@@ -247,7 +255,8 @@ impl<S> TimerSlab<S> {
             self.free.push(idx as u32);
             self.live_len -= 1;
             let keeps_alive = timer.keeps_alive;
-            Some((FiredTimer::OneShot { task: timer.task, ambient: timer.ambient }, keeps_alive))
+            let TimerTask::OneShot(task) = timer.task else { unreachable!("one-shot timer holds Box") };
+            Some((FiredTimer::OneShot { task, ambient: timer.ambient, is_frame: timer.is_frame }, keeps_alive))
         }
     }
 
@@ -257,12 +266,18 @@ impl<S> TimerSlab<S> {
     }
 }
 
+type LocalTask<S> = (u64, Instant, TaskSource, Task<S>);
+
 struct Inner<S> {
     /// Local tasks with their ambient attribution and readiness time.
-    tasks: RefCell<VecDeque<(u64, Instant, TaskSource, Task<S>)>>,
+    tasks: RefCell<VecDeque<LocalTask<S>>>,
     web: RefCell<web_scheduling::WebQueues<S>>,
     web_len: Cell<usize>,
     heap: RefCell<TimerHeap>,
+    /// Conservative lower bound on the earliest deadline in `heap` (`None`
+    /// when `heap` is empty): skips borrowing `heap`/`timers` in `run_one_at`
+    /// while no timer is due.
+    heap_top_at: Cell<Option<Instant>>,
     timers: RefCell<TimerSlab<S>>,
     seq: Cell<u64>,
     /// Tasks posted from this thread and timers set, ever ([`Scheduler::scheduled`]).
@@ -286,6 +301,7 @@ struct Inner<S> {
     /// also has its heap entry; entries of timers that ran or were cleared
     /// are dropped when the list is next looked at.
     frames: RefCell<Vec<(Instant, TimerId, Duration)>>,
+    frames_len: Cell<usize>,
     /// When the last frame timer finished and how long it ran.
     frame_ran: Cell<Option<(Instant, Duration)>>,
     /// The latest instant this loop read from the clock: the start of the
@@ -332,6 +348,7 @@ impl<S> Inner<S> {
         {
             let timers = self.timers.borrow();
             frames.retain(|(_, id, _)| timers.is_live(*id));
+            self.frames_len.set(frames.len());
         }
         if self.virtual_now.get().is_some() {
             return None;
@@ -342,13 +359,9 @@ impl<S> Inner<S> {
             .enumerate()
             .filter(|(_, (at, _, gap))| *at <= now && last.is_none_or(|(end, ran)| now >= end + ran.max(*gap)))
             .min_by_key(|(_, (at, _, _))| *at)?;
-        Some(frames.swap_remove(i).1)
-    }
-
-    /// Whether `id` is a frame timer that has not run yet.
-    fn is_frame(&self, id: TimerId) -> bool {
-        let frames = self.frames.borrow();
-        !frames.is_empty() && frames.iter().any(|(_, f, _)| *f == id)
+        let id = frames.swap_remove(i).1;
+        self.frames_len.set(frames.len());
+        Some(id)
     }
 
     fn insert_timer(&self, timer: Timer<S>) -> TimerId {
@@ -377,10 +390,12 @@ impl<S> Inner<S> {
         let mut heap = self.heap.borrow_mut();
         while let Some(&(at, _, id)) = heap.peek() {
             if timers.is_live(id) {
+                self.heap_top_at.set(Some(at));
                 return Some(at);
             }
             heap.pop();
         }
+        self.heap_top_at.set(None);
         None
     }
 
@@ -390,7 +405,9 @@ impl<S> Inner<S> {
         let live = self.timers.borrow().len();
         if self.heap.borrow().len() > 2 * live + 64 {
             let timers = self.timers.borrow();
-            self.heap.borrow_mut().retain(|&(_, _, id)| timers.is_live(id));
+            let mut heap = self.heap.borrow_mut();
+            heap.retain(|&(_, _, id)| timers.is_live(id));
+            self.heap_top_at.set(heap.peek().map(|d| d.0));
         }
     }
 }
@@ -431,7 +448,7 @@ impl<S: 'static> Scheduler<S> {
         keeps_alive: bool,
         task: impl Fn(&mut S) + 'static,
     ) -> TimerId {
-        self.set_timer_at(delay, repeat, keeps_alive, true, task).0
+        self.set_timer_at(delay, repeat, keeps_alive, true, false, task).0
     }
 
     /// A one-shot timer for a rendering opportunity (an animation frame).
@@ -447,26 +464,31 @@ impl<S: 'static> Scheduler<S> {
     pub fn set_frame_timer(&self, delay: Duration, keeps_alive: bool, task: impl Fn(&mut S) + 'static) -> TimerId {
         // (A frame timer is no task of whoever asked for the frame: the callbacks it runs carry their own
         // attribution, see `ambient`.)
-        let (id, at) = self.set_timer_at(delay, false, keeps_alive, false, task);
-        self.inner.frames.borrow_mut().push((at, id, delay));
+        let (id, at) = self.set_timer_at(delay, false, keeps_alive, false, true, task);
+        let mut frames = self.inner.frames.borrow_mut();
+        frames.push((at, id, delay));
+        self.inner.frames_len.set(frames.len());
         id
     }
 
-    fn set_timer_at(
+    pub(crate) fn set_timer_at(
         &self,
         delay: Duration,
         repeat: bool,
         keeps_alive: bool,
         attributed: bool,
+        is_frame: bool,
         task: impl Fn(&mut S) + 'static,
     ) -> (TimerId, Instant) {
         self.inner.scheduled.set(self.inner.scheduled.get() + 1);
         let ambient = if attributed { ambient() } else { 0 };
+        let timer_task = if repeat { TimerTask::Repeating(Rc::new(task)) } else { TimerTask::OneShot(Box::new(task)) };
         let id = self.inner.insert_timer(Timer {
-            task: Rc::new(task),
+            task: timer_task,
             interval: repeat.then_some(delay),
             ambient,
             keeps_alive,
+            is_frame,
         });
         let base = match self.inner.virtual_now.get() {
             Some(now) if repeat || !delay.is_zero() => now,
@@ -487,7 +509,13 @@ impl<S: 'static> Scheduler<S> {
     /// cancels one like any timer.
     pub fn set_idle_timer(&self, keeps_alive: bool, task: impl Fn(&mut S) + 'static) -> TimerId {
         self.inner.scheduled.set(self.inner.scheduled.get() + 1);
-        let id = self.inner.insert_timer(Timer { task: Rc::new(task), interval: None, ambient: 0, keeps_alive });
+        let id = self.inner.insert_timer(Timer {
+            task: TimerTask::OneShot(Box::new(task)),
+            interval: None,
+            ambient: 0,
+            keeps_alive,
+            is_frame: false,
+        });
         self.inner.idle.borrow_mut().push_back(id);
         id
     }
@@ -505,6 +533,9 @@ impl<S: 'static> Scheduler<S> {
         let seq = self.inner.seq.get();
         self.inner.seq.set(seq + 1);
         self.inner.heap.borrow_mut().push((at, seq, id));
+        if self.inner.heap_top_at.get().is_none_or(|cur| at < cur) {
+            self.inner.heap_top_at.set(Some(at));
+        }
     }
 
     /// Deadline of the earliest live timer, due or not.
@@ -515,7 +546,10 @@ impl<S: 'static> Scheduler<S> {
     /// Makes every pending timer due `by` sooner, as if that much time had
     /// passed; their order is kept. For virtual time (pyro-browser's `clock`).
     pub fn advance_timers(&self, by: Duration) {
-        self.inner.heap.borrow_mut().advance(by);
+        let mut heap = self.inner.heap.borrow_mut();
+        heap.advance(by);
+        self.inner.heap_top_at.set(heap.peek().map(|d| d.0));
+        drop(heap);
         for frame in self.inner.frames.borrow_mut().iter_mut() {
             frame.0 = frame.0.checked_sub(by).unwrap_or(frame.0);
         }
@@ -523,7 +557,10 @@ impl<S: 'static> Scheduler<S> {
 
     /// Makes every pending timer due `by` later; their order is kept.
     pub fn delay_timers(&self, by: Duration) {
-        self.inner.heap.borrow_mut().delay(by);
+        let mut heap = self.inner.heap.borrow_mut();
+        heap.delay(by);
+        self.inner.heap_top_at.set(heap.peek().map(|d| d.0));
+        drop(heap);
         for frame in self.inner.frames.borrow_mut().iter_mut() {
             frame.0 += by;
         }
@@ -739,6 +776,7 @@ impl<S: LoopState + 'static> EventLoop<S> {
                     web: RefCell::default(),
                     web_len: Cell::new(0),
                     heap: RefCell::default(),
+                    heap_top_at: Cell::new(None),
                     timers: RefCell::new(TimerSlab::default()),
                     seq: Cell::new(0),
                     scheduled: Cell::new(0),
@@ -749,6 +787,7 @@ impl<S: LoopState + 'static> EventLoop<S> {
                     remote_started: Cell::new(0),
                     virtual_now: Cell::new(None),
                     frames: RefCell::new(Vec::new()),
+                    frames_len: Cell::new(0),
                     frame_ran: Cell::new(None),
                     last_now: Cell::new(clock::now()),
                     in_task: Cell::new(0),
@@ -866,19 +905,31 @@ impl<S: LoopState + 'static> EventLoop<S> {
         self.sched.inner.last_now.set(now);
         // A due frame timer first (see `Scheduler::set_frame_timer`). Its heap
         // entry goes stale and is skipped like a cleared timer's.
-        if !self.sched.inner.frames.borrow().is_empty() {
+        if self.sched.inner.frames_len.get() != 0 {
             if let Some(id) = self.sched.inner.due_frame(now) {
                 let timer = self.sched.inner.timers.borrow_mut().remove(id);
                 if let Some(t) = timer {
                     if t.keeps_alive {
                         self.sched.inner.keepalive.set(self.sched.inner.keepalive.get() - 1);
                     }
-                    let task = t.task;
-                    let end = self.execute_task(state, now, t.ambient, move |s| task(s));
+                    let TimerTask::OneShot(task) = t.task else { unreachable!("frame timer is one-shot") };
+                    let end = self.execute_task(state, now, t.ambient, task);
                     self.sched.inner.frame_ran.set(Some((end, end.saturating_duration_since(now))));
                     return Some(end);
                 }
             }
+        }
+        // Fast path: no remote tasks, no web-scheduled tasks, and no timer due
+        // at `now` (covers empty heap and far polling timers in one Cell read).
+        if self.remote.is_empty()
+            && self.sched.inner.web_len.get() == 0
+            && self.sched.inner.heap_top_at.get().is_none_or(|at| at > now)
+        {
+            let next = self.sched.inner.tasks.borrow_mut().pop_front();
+            if let Some((ambient, _, _, task)) = next {
+                return Some(self.execute_task(state, now, ambient, task));
+            }
+            return self.run_idle_timer_at(state, now);
         }
         // Remote tasks (posted from other threads: network completions, CDP
         // deliveries), local tasks and due timers run in readiness order:
@@ -942,8 +993,8 @@ impl<S: LoopState + 'static> EventLoop<S> {
             if t.keeps_alive {
                 self.sched.inner.keepalive.set(self.sched.inner.keepalive.get() - 1);
             }
-            let task = t.task;
-            return Some(self.execute_task(state, now, t.ambient, move |s| task(s)));
+            let TimerTask::OneShot(task) = t.task else { unreachable!("idle timer is one-shot") };
+            return Some(self.execute_task(state, now, t.ambient, task));
         }
     }
 
@@ -958,7 +1009,11 @@ impl<S: LoopState + 'static> EventLoop<S> {
     }
 
     /// Deadline of the earliest live timer if it is already due at `now`.
+    #[inline]
     fn next_due_timer_at(&self, now: Instant) -> Option<Instant> {
+        if self.sched.inner.heap_top_at.get().is_none_or(|at| at > now) {
+            return None;
+        }
         let at = self.sched.inner.clean_heap_top()?;
         (at <= now).then_some(at)
     }
@@ -977,9 +1032,11 @@ impl<S: LoopState + 'static> EventLoop<S> {
                 let mut heap = self.sched.inner.heap.borrow_mut();
                 let top = *heap.peek()?;
                 if top.0 > now {
+                    self.sched.inner.heap_top_at.set(Some(top.0));
                     return None;
                 }
                 heap.pop();
+                self.sched.inner.heap_top_at.set(heap.peek().map(|d| d.0));
                 top
             };
             let taken = self.sched.inner.timers.borrow_mut().take_for_fire(id);
@@ -987,15 +1044,15 @@ impl<S: LoopState + 'static> EventLoop<S> {
             if dec_keepalive {
                 self.sched.inner.keepalive.set(self.sched.inner.keepalive.get() - 1);
             }
-            let frame = self.sched.inner.is_frame(id);
-            let (task, ambient) = match fired {
-                FiredTimer::OneShot { task, ambient } => (task, ambient),
+            let (end, frame) = match fired {
+                FiredTimer::OneShot { task, ambient, is_frame } => {
+                    (self.execute_task(state, now, ambient, task), is_frame)
+                }
                 FiredTimer::Repeating { task, ambient, interval } => {
                     self.sched.push_deadline(now + interval.max(Duration::from_millis(1)), id);
-                    (task, ambient)
+                    (self.execute_task(state, now, ambient, move |s| task(s)), false)
                 }
             };
-            let end = self.execute_task(state, now, ambient, move |s| task(s));
             if frame {
                 self.sched.inner.frame_ran.set(Some((end, end.saturating_duration_since(now))));
             }
@@ -1010,18 +1067,18 @@ impl<S: LoopState + 'static> EventLoop<S> {
         // Posters write to the wake pipe only while the loop is announced as
         // sleeping; a task posted before the announcement is caught here.
         let shared = &*self.sched.inner.remote;
-        if !shared.begin_sleep() {
+        if !shared.begin_sleep(&mut self.remote) {
             return true;
         }
         // No sender left: the sleeper still waits out `wait` (as before).
         let senders_left = self.sleeper.sleep(wait, self.fd_watch.as_deref());
-        shared.end_sleep();
+        shared.end_sleep_and_take(&mut self.remote);
         senders_left
     }
 
     #[cfg(not(unix))]
     fn sleep(&mut self, wait: Option<Duration>) -> bool {
-        self.sched.inner.remote.sleep(wait)
+        self.sched.inner.remote.sleep(wait, &mut self.remote)
     }
 
     fn next_deadline(&self) -> Option<Instant> {
@@ -1092,7 +1149,9 @@ impl<S: LoopState + 'static> EventLoop<S> {
             if self.service.is_some() {
                 self.service_if_due(state, clock::now());
             }
-            self.pull_remote();
+            if self.remote.is_empty() {
+                self.pull_remote();
+            }
             if !senders_left || !self.remote_open {
                 // Every sender is gone (including ours after close_remote).
                 self.remote_open = false;

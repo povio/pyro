@@ -2,7 +2,7 @@
 //! TaskSignal has a FIFO task queue and a FIFO continuation queue
 //! (`scheduler.yield()`) on the event loop. A continuation outranks tasks of
 //! its own priority and is outranked by tasks of a higher one.
-use super::{Cell, HashMap, Instant, Rc, RefCell, Scheduler, Task, VecDeque};
+use super::{Cell, Instant, Rc, RefCell, Scheduler, Task, VecDeque};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -139,7 +139,11 @@ pub(super) struct WebQueues<S> {
     free: Vec<u32>,
     live_count: usize,
     fixed: FixedQueues,
-    signals: HashMap<QueueKey, Queue>,
+    /// Active `TaskSignal` queues (typically 0–4 at a time): compact linear
+    /// scan avoids SipHash overhead on push/remove/take_ready.
+    signals: Vec<(QueueKey, Queue)>,
+    /// Recycled `VecDeque` buffer from the last emptied signal queue.
+    spare_signal_entries: Option<VecDeque<u32>>,
     next_order: u64,
 }
 
@@ -150,7 +154,8 @@ impl<S> Default for WebQueues<S> {
             free: Vec::new(),
             live_count: 0,
             fixed: FixedQueues::new(),
-            signals: HashMap::new(),
+            signals: Vec::new(),
+            spare_signal_entries: None,
             next_order: 0,
         }
     }
@@ -185,14 +190,14 @@ impl<S> WebQueues<S> {
             self.fixed.push(fixed_idx, slot_idx);
         } else {
             let key = (source.key(), continuation);
-            let q = self.signals.entry(key).or_insert_with(|| Queue {
-                source,
-                continuation,
-                entries: VecDeque::new(),
-                live_count: 0,
-            });
-            q.live_count += 1;
-            q.entries.push_back(slot_idx);
+            if let Some((_, q)) = self.signals.iter_mut().find(|(k, _)| *k == key) {
+                q.live_count += 1;
+                q.entries.push_back(slot_idx);
+            } else {
+                let mut entries = self.spare_signal_entries.take().unwrap_or_default();
+                entries.push_back(slot_idx);
+                self.signals.push((key, Queue { source, continuation, entries, live_count: 1 }));
+            }
         }
         (slot_idx, generation)
     }
@@ -215,10 +220,15 @@ impl<S> WebQueues<S> {
                 self.fixed.release((p as usize) * 2 + usize::from(key.1));
             }
             SourceKey::Signal(_) => {
-                if let Some(q) = self.signals.get_mut(&key) {
+                if let Some(pos) = self.signals.iter().position(|(k, _)| *k == key) {
+                    let q = &mut self.signals[pos].1;
                     q.live_count -= 1;
                     if q.live_count == 0 {
-                        self.signals.remove(&key);
+                        let (_, mut removed_q) = self.signals.swap_remove(pos);
+                        if self.spare_signal_entries.is_none() && removed_q.entries.capacity() <= 4096 {
+                            removed_q.entries.clear();
+                            self.spare_signal_entries = Some(removed_q.entries);
+                        }
                     }
                 }
             }
@@ -244,7 +254,7 @@ impl<S> WebQueues<S> {
         #[derive(Clone, Copy)]
         enum Best {
             Fixed(usize),
-            Signal(QueueKey),
+            Signal(usize),
         }
 
         let mut best_key: Option<(WebTaskPriority, bool, std::cmp::Reverse<u64>, Instant, Best)> = None;
@@ -258,7 +268,7 @@ impl<S> WebQueues<S> {
         }
 
         if !self.signals.is_empty() {
-            for (&key, q) in self.signals.iter_mut() {
+            for (pos, (_, q)) in self.signals.iter_mut().enumerate() {
                 let Some(front) = q.trim_front(&self.slots) else {
                     continue;
                 };
@@ -270,7 +280,7 @@ impl<S> WebQueues<S> {
                     Some((bp, bc, bo, _, _)) => (cand_prio, cand_cont, cand_order) > (bp, bc, bo),
                 };
                 if replace {
-                    best_key = Some((cand_prio, cand_cont, cand_order, front.ready, Best::Signal(key)));
+                    best_key = Some((cand_prio, cand_cont, cand_order, front.ready, Best::Signal(pos)));
                 }
             }
         }
@@ -287,12 +297,16 @@ impl<S> WebQueues<S> {
                 self.fixed.release(i);
                 idx
             }
-            Best::Signal(key) => {
-                let q = self.signals.get_mut(&key)?;
+            Best::Signal(pos) => {
+                let q = &mut self.signals[pos].1;
                 let idx = q.entries.pop_front()?;
                 q.live_count -= 1;
                 if q.live_count == 0 {
-                    self.signals.remove(&key);
+                    let (_, mut removed_q) = self.signals.swap_remove(pos);
+                    if self.spare_signal_entries.is_none() && removed_q.entries.capacity() <= 4096 {
+                        removed_q.entries.clear();
+                        self.spare_signal_entries = Some(removed_q.entries);
+                    }
                 }
                 idx
             }
@@ -359,7 +373,7 @@ impl<S: 'static> Scheduler<S> {
             let slot = Rc::new(Cell::new(None));
             let slot2 = slot.clone();
             let timer = self
-                .set_timer_at(delay, false, true, false, move |_| {
+                .set_timer_at(delay, false, true, false, false, move |_| {
                     if let (Some(inner), Some(task)) = (inner.upgrade(), task.take()) {
                         let mut web = inner.web.borrow_mut();
                         let s = web.push(source.clone(), continuation, ambient, task, inner.stamp());

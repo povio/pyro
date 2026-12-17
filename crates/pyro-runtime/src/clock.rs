@@ -32,9 +32,17 @@ mod imp {
     struct Base {
         instant: Instant,
         ticks: u64,
+        /// Fixed-point multiplier `floor((numer << SHIFT) / denom)`, or 0 if
+        /// `numer / denom >= 256` (falls back to u128 division).
+        mul: u64,
         numer: u64,
         denom: u64,
     }
+
+    /// Shift for fixed-point tick scaling: fits any `numer / denom < 256` in
+    /// `u64` (Apple Silicon is 125/3 ≈ 41.7, Intel is 1/1) with < 1 ns drift
+    /// over 10+ years of process uptime, and never rounds up past `Instant::now`.
+    const SHIFT: u32 = 56;
 
     static BASE: OnceLock<Base> = OnceLock::new();
 
@@ -44,12 +52,19 @@ mod imp {
         // SAFETY: valid out-pointer; the call only fills it.
         let ok = unsafe { mach_timebase_info(&mut tb) } == 0 && tb.numer != 0 && tb.denom != 0;
         let (numer, denom) = if ok { (u64::from(tb.numer), u64::from(tb.denom)) } else { (1, 1) };
+        let scaled = (u128::from(numer) << SHIFT) / u128::from(denom);
+        let mul = u64::try_from(scaled).unwrap_or(0);
         // The instant was read somewhere between the two tick readings: pair
         // it with the later one so `now()` never runs ahead of `Instant::now`.
         let instant = Instant::now();
         // SAFETY: no preconditions.
         let ticks = unsafe { mach_absolute_time() };
-        Base { instant, ticks, numer, denom }
+        Base { instant, ticks, mul, numer, denom }
+    }
+
+    #[cold]
+    fn scale_slow(delta: u64, base: &Base) -> u64 {
+        (u128::from(delta) * u128::from(base.numer) / u128::from(base.denom)) as u64
     }
 
     #[inline]
@@ -58,13 +73,10 @@ mod imp {
         // SAFETY: no preconditions.
         let ticks = unsafe { mach_absolute_time() };
         let delta = ticks.saturating_sub(base.ticks);
-        let nanos = if base.numer == base.denom {
-            delta
-        } else if let Some(scaled) = delta.checked_mul(base.numer) {
-            // 64-bit for the first ~190 years of uptime at a 125/3 timebase.
-            scaled / base.denom
+        let nanos = if base.mul != 0 && delta < (1u64 << SHIFT) {
+            ((u128::from(delta) * u128::from(base.mul)) >> SHIFT) as u64
         } else {
-            (u128::from(delta) * u128::from(base.numer) / u128::from(base.denom)) as u64
+            scale_slow(delta, base)
         };
         base.instant + Duration::from_nanos(nanos)
     }

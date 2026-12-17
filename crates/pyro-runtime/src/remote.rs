@@ -111,28 +111,47 @@ impl<S> Shared<S> {
         last
     }
 
-    /// The loop is about to sleep: `false` if a task is already queued.
+    /// The loop is about to sleep: returns `false` if tasks are already
+    /// queued (taking them into `local` under the same lock).
     /// Pairs with [`Shared::post`]: both look at the inbox under the lock,
     /// so either the poster sees `sleeping` or the loop sees the task.
     #[cfg(unix)]
-    pub(super) fn begin_sleep(&self) -> bool {
+    pub(super) fn begin_sleep(&self, local: &mut VecDeque<Stamped<S>>) -> bool {
         let mut inbox = self.lock();
         if !inbox.tasks.is_empty() {
+            if local.is_empty() {
+                std::mem::swap(local, &mut inbox.tasks);
+            } else {
+                local.append(&mut inbox.tasks);
+            }
+            self.queued.store(0, Ordering::Relaxed);
             return false;
         }
         inbox.sleeping = true;
         true
     }
 
+    /// Leaves the sleeping state and takes any queued tasks into `local`
+    /// under one lock acquisition.
     #[cfg(unix)]
-    pub(super) fn end_sleep(&self) {
-        self.lock().sleeping = false;
+    pub(super) fn end_sleep_and_take(&self, local: &mut VecDeque<Stamped<S>>) {
+        let mut inbox = self.lock();
+        inbox.sleeping = false;
+        if !inbox.tasks.is_empty() {
+            if local.is_empty() {
+                std::mem::swap(local, &mut inbox.tasks);
+            } else {
+                local.append(&mut inbox.tasks);
+            }
+            self.queued.store(0, Ordering::Relaxed);
+        }
     }
 
-    /// Waits until a post, the last sender's drop or `wait`; returns whether
-    /// a sender is left.
+    /// Waits until a post, the last sender's drop or `wait`, taking any
+    /// queued tasks into `local` under the same lock; returns whether a
+    /// sender is left.
     #[cfg(not(unix))]
-    pub(super) fn sleep(&self, wait: Option<std::time::Duration>) -> bool {
+    pub(super) fn sleep(&self, wait: Option<std::time::Duration>, local: &mut VecDeque<Stamped<S>>) -> bool {
         let mut inbox = self.lock();
         if inbox.tasks.is_empty() && self.senders.load(Ordering::Acquire) != 0 {
             inbox.sleeping = true;
@@ -141,6 +160,14 @@ impl<S> Shared<S> {
                 None => self.wake.wait(inbox).unwrap_or_else(|e| e.into_inner()),
             };
             inbox.sleeping = false;
+        }
+        if !inbox.tasks.is_empty() {
+            if local.is_empty() {
+                std::mem::swap(local, &mut inbox.tasks);
+            } else {
+                local.append(&mut inbox.tasks);
+            }
+            self.queued.store(0, Ordering::Relaxed);
         }
         drop(inbox);
         self.senders.load(Ordering::Acquire) != 0
