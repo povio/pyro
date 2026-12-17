@@ -635,7 +635,7 @@ impl JsClass for Window {
                 }
                 match (w.frames.upgrade(), w.frame) {
                     (Some(host), Some(key))
-                        if host.frame(key).is_some()
+                        if host.has_frame(key)
                             && !host.container_removed(key)
                             && host.page_dom(key).is_some_and(|d| Rc::ptr_eq(&d, &w.target.page)) =>
                     {
@@ -745,8 +745,8 @@ impl JsClass for Window {
 /// ancestor; an about:blank or about:srcdoc document counts as its parent).
 fn is_secure_context(w: &WindowData) -> bool {
     match (w.frames.upgrade(), w.frame) {
-        (Some(host), Some(key)) => frame_chain_secure(&host, key, &w.url()),
-        _ => trustworthy_url(&w.url()),
+        (Some(host), Some(key)) => w.nav.with_url(|url| frame_chain_secure(&host, key, url)),
+        _ => w.nav.with_url(trustworthy_url),
     }
 }
 
@@ -997,10 +997,10 @@ fn schedule<'s>(
         .is_none()
         .then(|| pyro_webapi::perf::script::capture_callback_location(&w.target.page, s))
         .flatten();
-    let timer = JsTimer { handle, cb, source_url, initiator_url, callback_loc, args, delay_ms, repeat };
+    let timer = Rc::new(JsTimer { handle, cb, source_url, initiator_url, callback_loc, args, delay_ms, repeat });
     let level = nesting.saturating_add(1);
     let delay = Duration::from_millis(delay_ms);
-    let id = arm_timer(s.realm().downgrade(), w, timer.clone(), level, delay);
+    let id = arm_timer(s.realm().downgrade(), w, Rc::clone(&timer), level, delay);
     let due = (!repeat).then(|| crate::clock::now() + delay);
     w.timers.borrow_mut().insert(handle, TimerEntry { id, due, timer, level });
     Ok(s.number(handle as f64))
@@ -1022,20 +1022,26 @@ struct JsTimer {
 struct TimerEntry {
     id: TimerId,
     due: Option<Instant>,
-    timer: JsTimer,
+    timer: Rc<JsTimer>,
     level: u32,
 }
 
 struct PausedTimer {
     handle: u32,
     remaining: Duration,
-    timer: JsTimer,
+    timer: Rc<JsTimer>,
     level: u32,
 }
 
 /// Sets the loop timer of `timer`, whose task runs at nesting level `level`
 /// (an interval's repetitions one deeper each).
-fn arm_timer(realm_weak: pyro_js::WeakRealm, w: &WindowData, timer: JsTimer, level: u32, initial_delay: Duration) -> TimerId {
+fn arm_timer(
+    realm_weak: pyro_js::WeakRealm,
+    w: &WindowData,
+    timer: Rc<JsTimer>,
+    level: u32,
+    initial_delay: Duration,
+) -> TimerId {
     let level = Cell::new(level);
     let (delay_ms, repeat) = (timer.delay_ms, timer.repeat);
     // Timers must not keep a disposed realm alive: hold it weakly.
@@ -1062,7 +1068,7 @@ fn arm_timer(realm_weak: pyro_js::WeakRealm, w: &WindowData, timer: JsTimer, lev
             let run_level = level.get();
             let outer = w.timer_nesting.replace(run_level);
             // Arguments are rooted by `args` (Persistent) while this call runs.
-            let vals: Vec<Value<'_>> = timer.args.iter().map(|p| p.get(&scope)).collect();
+            let vals: smallvec::SmallVec<[Value<'_>; 4]> = timer.args.iter().map(|p| p.get(&scope)).collect();
             // Long Animation Frames: the callback and its microtask checkpoint are one script entry.
             let span = pyro_webapi::perf::script::ScriptSpan::begin_with_location(
                 &w.target.page,
@@ -1082,7 +1088,8 @@ fn arm_timer(realm_weak: pyro_js::WeakRealm, w: &WindowData, timer: JsTimer, lev
                     if let Some(cb_realm) = scope.object_realm(f).filter(|r| !r.is_disposed() && r.id() != realm.id()) {
                         if let Ok(cb_scope) = cb_realm.scope() {
                             let cb_f = cb_scope.rehome_object(f);
-                            let cb_vals: Vec<Value<'_>> = vals.iter().map(|v| cb_scope.rehome(*v)).collect();
+                            let cb_vals: smallvec::SmallVec<[Value<'_>; 4]> =
+                                vals.iter().map(|v| cb_scope.rehome(*v)).collect();
                             cb_f.call(None, &cb_vals).map(|_| ())
                         } else {
                             f.call(None, &vals).map(|_| ())
@@ -1110,7 +1117,7 @@ fn arm_timer(realm_weak: pyro_js::WeakRealm, w: &WindowData, timer: JsTimer, lev
             let mut timers = w.timers.borrow_mut();
             if let Some(entry) = timers.get_mut(&handle) {
                 let old = entry.id;
-                let clamped = JsTimer {
+                let clamped = Rc::new(JsTimer {
                     handle,
                     cb: timer.cb.clone(),
                     source_url: timer.source_url.clone(),
@@ -1119,12 +1126,12 @@ fn arm_timer(realm_weak: pyro_js::WeakRealm, w: &WindowData, timer: JsTimer, lev
                     args: timer.args.clone(),
                     delay_ms: NESTED_TIMER_MIN_MS,
                     repeat: true,
-                };
+                });
                 let next_level = run_level.saturating_add(1);
                 entry.id = arm_timer(
                     realm.downgrade(),
                     w,
-                    clamped.clone(),
+                    Rc::clone(&clamped),
                     next_level,
                     Duration::from_millis(NESTED_TIMER_MIN_MS),
                 );
@@ -1204,7 +1211,7 @@ fn root_animation_realm(w: &WindowData) -> Option<Realm> {
     key.child?;
     let host = w.frame_host()?;
     let root = crate::FrameKey { page: key.page, child: None };
-    let realm = host.frame(root)?.realms.into_iter().find(|r| r.world.is_none())?.realm;
+    let realm = host.with_frame(root, |f| f.main_realm().cloned()).flatten()?;
     (!realm.is_deferred() && !realm.is_disposed()).then_some(realm)
 }
 
@@ -1213,7 +1220,7 @@ fn any_child_has_animation_callbacks(w: &WindowData) -> bool {
     let mut stack = vec![self_key];
     while let Some(key) = stack.pop() {
         if key != self_key {
-            if let Some(realm) = host.frame(key).and_then(|f| f.realms.into_iter().find(|r| r.world.is_none()).map(|r| r.realm)) {
+            if let Some(realm) = host.with_frame(key, |f| f.main_realm().cloned()).flatten() {
                 if !realm.is_deferred() && !realm.is_disposed() {
                     if let Ok(scope) = realm.scope() {
                         if let Some(cw) = scope.global_data::<Window>() {
@@ -1908,9 +1915,9 @@ pub(crate) fn resume_timers(realm: &Realm) {
         let mut timers = w.timers.borrow_mut();
         for mut p in paused {
             if !p.timer.repeat {
-                p.timer.delay_ms = p.remaining.as_millis() as u64;
+                Rc::make_mut(&mut p.timer).delay_ms = p.remaining.as_millis() as u64;
             }
-            let id = arm_timer(realm.downgrade(), w, p.timer.clone(), p.level, p.remaining);
+            let id = arm_timer(realm.downgrade(), w, Rc::clone(&p.timer), p.level, p.remaining);
             let due = (!p.timer.repeat).then(|| now + p.remaining);
             timers.insert(p.handle, TimerEntry { id, due, timer: p.timer, level: p.level });
         }

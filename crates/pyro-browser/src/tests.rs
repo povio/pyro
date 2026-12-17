@@ -2149,3 +2149,55 @@ fn spare_realm_preserved_across_initial_blank_and_consumed_on_navigation() {
     assert!(!crate::frames::has_spare_realm());
     assert!(!t.browser.page(page).unwrap().main_frame.main_realm().unwrap().is_deferred());
 }
+
+#[test]
+fn location_cached_url_getters_match_url_components() {
+    let (mut t, _rec, page) = setup();
+    let loader = Rc::new(StaticLoader::default());
+    let urls = [
+        (
+            "https://app.example.com:8443/users/42?tab=a&b=1#top",
+            "https://app.example.com:8443|https:|app.example.com:8443|app.example.com|8443|/users/42|?tab=a&b=1|#top",
+        ),
+        (
+            "http://example.com:80/path?#frag",
+            "http://example.com|http:|example.com|example.com||/path||#frag",
+        ),
+        (
+            "http://[::1]:8080/v6?q=1",
+            "http://[::1]:8080|http:|[::1]:8080|[::1]|8080|/v6|?q=1|",
+        ),
+    ];
+    for (url, _) in urls {
+        loader.insert(url, "text/html", "<p>loc</p>", Duration::ZERO);
+    }
+    t.browser.set_loader(Some(loader));
+    for (url, want) in urls {
+        goto(&mut t, page, url);
+        let got = eval_string(
+            &t,
+            page,
+            "[location.origin, location.protocol, location.host, location.hostname, location.port, location.pathname, location.search, location.hash].join('|')",
+        );
+        assert_eq!(got, want, "url={url}");
+    }
+    // Same-document pushState updates the cached parsed URL immediately.
+    eval(&t, page, "history.pushState(null, '', '/next?x=9#end')");
+    let after = eval_string(&t, page, "[location.pathname, location.search, location.hash].join('|')");
+    assert_eq!(after, "/next|?x=9|#end");
+}
+
+#[test]
+fn loaded_single_and_multi_iframe_pages_become_idle_after_checkpoint() {
+    let (mut t, _rec, page) = setup();
+    let loader = Rc::new(StaticLoader::default());
+    loader.insert("http://idle.test/page", "text/html", "<p>ok</p>", Duration::ZERO);
+    t.browser.set_loader(Some(loader));
+    goto(&mut t, page, "http://idle.test/page");
+    t.browser.checkpoint();
+    assert!(Browser::page_idle(t.browser.page(page).unwrap()), "loaded single-frame page should be idle");
+    eval(&t, page, "for (let i = 0; i < 4; i++) document.body.appendChild(document.createElement('iframe'));");
+    t.run_until_idle(Some(Instant::now() + Duration::from_secs(2)));
+    t.browser.checkpoint();
+    assert!(Browser::page_idle(t.browser.page(page).unwrap()), "loaded quiet multi-iframe page should be idle");
+}

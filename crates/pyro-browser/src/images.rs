@@ -59,6 +59,11 @@ fn resolve_image_url(dom: &pyro_dom::Dom, node: NodeId, base: &str, raw: &str) -
     if crate::loader::node_base_url(dom, node).is_some() {
         return url::Url::parse(&pyro_webapi::html::resolve_url(dom, node, raw)).ok();
     }
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        if let Ok(u) = url::Url::parse(raw) {
+            return Some(u);
+        }
+    }
     url::Url::parse(base).ok().and_then(|b| b.join(raw).ok()).or_else(|| url::Url::parse(raw).ok())
 }
 
@@ -109,12 +114,96 @@ impl Images {
 
     /// Tracks `node`'s request (`image.url`), replacing its previous one.
     fn track(&mut self, node: NodeId, image: Image) {
-        self.offers.retain(|(_, owner, ..)| *owner != node);
-        self.failures.retain(|(_, owner, _)| *owner != node);
+        if !self.offers.is_empty() {
+            self.offers.retain(|(_, owner, ..)| *owner != node);
+        }
+        if !self.failures.is_empty() {
+            self.failures.retain(|(_, owner, _)| *owner != node);
+        }
         if (!image.pending || !image.lazy) && self.requested.len() < 4096 {
             self.requested.insert(image.url.clone());
         }
-        self.entries.insert(node, image);
+        self.insert_entry(node, image);
+    }
+
+    fn insert_entry(&mut self, node: NodeId, image: Image) {
+        let new_blocking = image.pending && image.blocks_load;
+        let new_url = image.url.clone();
+        if let Some(old) = self.entries.insert(node, image) {
+            if old.pending && old.blocks_load {
+                self.blocking_count = self.blocking_count.saturating_sub(1);
+            }
+            if old.url != new_url {
+                self.remove_url_index(&old.url, node);
+                self.url_index.entry(new_url).or_default().push(node);
+            }
+        } else {
+            self.url_index.entry(new_url).or_default().push(node);
+        }
+        if new_blocking {
+            self.blocking_count += 1;
+        }
+    }
+
+    fn remove_entry(&mut self, node: NodeId) -> Option<Image> {
+        let old = self.entries.remove(&node)?;
+        if old.pending && old.blocks_load {
+            self.blocking_count = self.blocking_count.saturating_sub(1);
+        }
+        self.remove_url_index(&old.url, node);
+        Some(old)
+    }
+
+    fn remove_url_index(&mut self, url: &str, node: NodeId) {
+        if let Some(nodes) = self.url_index.get_mut(url) {
+            if let Some(pos) = nodes.iter().position(|&n| n == node) {
+                nodes.swap_remove(pos);
+            }
+            if nodes.is_empty() {
+                self.url_index.remove(url);
+            }
+        }
+    }
+
+    fn retain_live_entries(&mut self, dom: &pyro_dom::Dom) {
+        let mut removed: Vec<(NodeId, String)> = Vec::new();
+        self.entries.retain(|&id, i| {
+            let keep = i.pending || dom.is_alive(id);
+            if !keep {
+                if i.pending && i.blocks_load {
+                    self.blocking_count = self.blocking_count.saturating_sub(1);
+                }
+                removed.push((id, i.url.clone()));
+            }
+            keep
+        });
+        for (id, url) in removed {
+            self.remove_url_index(&url, id);
+        }
+    }
+
+    fn mark_entry_not_pending(entry: &mut Image, blocking_count: &mut usize) {
+        if entry.pending && entry.blocks_load {
+            *blocking_count = blocking_count.saturating_sub(1);
+        }
+        entry.pending = false;
+    }
+
+    #[inline]
+    pub(crate) fn has_offers_or_deferred(&self) -> bool {
+        !self.offers.is_empty() || !self.deferred.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn has_responsive(&self) -> bool {
+        !self.responsive.is_empty()
+    }
+
+    /// Whether this document has any offers, deferred lazy images, or responsive images that
+    /// require per-checkpoint attention.
+    #[inline]
+    pub(crate) fn has_checkpoint_work(&self) -> bool {
+        self.has_offers_or_deferred() || self.has_responsive()
     }
 }
 
@@ -148,6 +237,10 @@ pub(crate) struct Images {
     /// `fetch` event of the worker; it is answered with the element's failure instead.
     failures: VecDeque<(Shape, NodeId, String)>,
     entries: HashMap<NodeId, Image>,
+    /// O(1) secondary index from image URL to entry `NodeId`s (eliminates O(N²) scans on image-heavy pages).
+    url_index: HashMap<String, smallvec::SmallVec<[NodeId; 2]>, rustc_hash::FxBuildHasher>,
+    /// Maintained count of entries with `pending && blocks_load` for O(1) `blocking_load()`.
+    blocking_count: usize,
     /// Shared per-document `<svg><use href="...">` fetches keyed by fragment-stripped URL so
     /// thousands of `<use href="sprite.svg#...">` icons trigger one network request.
     svg_use_urls: HashMap<String, SvgUseFetch, rustc_hash::FxBuildHasher>,
@@ -185,8 +278,9 @@ pub(crate) struct Images {
 
 impl Images {
     /// Pending images that started before the window `load` event.
+    #[inline]
     pub(crate) fn blocking_load(&self) -> usize {
-        self.entries.values().filter(|i| i.pending && i.blocks_load).count()
+        self.blocking_count
     }
 
     /// Cancels all in-flight and deferred image fetches (HTML "abort a document" / `document.open()`).
@@ -195,6 +289,7 @@ impl Images {
         self.deferred.clear();
         self.approved.clear();
         self.svg_use_urls.clear();
+        self.blocking_count = 0;
         for image in self.entries.values_mut() {
             if image.pending {
                 image.pending = false;
@@ -288,9 +383,10 @@ impl Browser {
         // srcset/avoid-reload-on-resize).
         if layout && matches!(request.initiator, Some(pyro_webapi::resource_timing::Initiator::Css)) {
             let of_element = self.doc(frame).is_some_and(|state| {
+                let Some(nodes) = state.images.url_index.get(&request.url) else { return false };
                 let Some(page) = state.main_frame.page_dom.clone() else { return false };
                 let dom = page.dom.borrow();
-                state.images.entries.iter().any(|(node, i)| i.url == request.url && dom.is_alive(*node) && dom.is_connected(*node) == Ok(true))
+                nodes.iter().any(|&node| dom.is_alive(node) && dom.is_connected(node) == Ok(true))
             });
             if of_element {
                 request.initiator = None;
@@ -370,10 +466,12 @@ impl Browser {
                 let page = state.main_frame.page_dom.clone()?;
                 if page.is_image_document_url(&request.url) { return None; }
                 let dom = page.dom.borrow();
-                let is_imageset = state.images.entries.iter().find_map(|(node, i)| {
-                    (i.url == request.url && dom.is_alive(*node) && dom.is_connected(*node) == Ok(true)).then(|| {
-                        pyro_webapi::resource_timing::element_initiator(&dom, *node, pyro_webapi::resource_timing::Initiator::Img)
-                            == pyro_webapi::resource_timing::Initiator::Imageset
+                let is_imageset = state.images.url_index.get(&request.url).and_then(|nodes| {
+                    nodes.iter().find_map(|&node| {
+                        (dom.is_alive(node) && dom.is_connected(node) == Ok(true)).then(|| {
+                            pyro_webapi::resource_timing::element_initiator(&dom, node, pyro_webapi::resource_timing::Initiator::Img)
+                                == pyro_webapi::resource_timing::Initiator::Imageset
+                        })
                     })
                 });
                 drop(dom);
@@ -626,7 +724,11 @@ impl Browser {
                                 .unwrap_or_else(|| bindings.referrer_policy());
                             let cors = image_cors(&dom, node);
                             bindings.available_html_image(u.as_str(), cors, policy, url::Url::parse(&base).ok()).is_some()
-                                || state.images.entries.iter().any(|(&id, e)| id != node && e.url == u.as_str() && e.outcome != Some(false))
+                                || state.images.url_index.get(u.as_str()).is_some_and(|nodes| {
+                                    nodes.iter().any(|&id| {
+                                        id != node && state.images.entries.get(&id).is_some_and(|e| e.outcome != Some(false))
+                                    })
+                                })
                         });
                 !cached
             } else {
@@ -685,7 +787,11 @@ impl Browser {
                                 .unwrap_or_else(|| bindings.referrer_policy());
                             let cors = image_cors(&dom, node);
                             bindings.available_html_image(u.as_str(), cors, policy, url::Url::parse(&base).ok()).is_some()
-                                || state.images.entries.iter().any(|(&id, e)| id != node && e.url == u.as_str() && e.outcome != Some(false))
+                                || state.images.url_index.get(u.as_str()).is_some_and(|nodes| {
+                                    nodes.iter().any(|&id| {
+                                        id != node && state.images.entries.get(&id).is_some_and(|e| e.outcome != Some(false))
+                                    })
+                                })
                         });
                 (in_picture, cached)
             };
@@ -730,15 +836,17 @@ impl Browser {
                     || dom.parent(node).ok().flatten().is_some_and(|p| dom.element(p).is_ok_and(|e| e.is_html() && &*e.name.local == "picture"))
             };
             let viewport = responsive.then(|| bindings.viewport());
-            if let Some(mut p) = self.doc_mut(page) {
-                if let Some(viewport) = viewport {
+            if let Some(viewport) = viewport {
+                if let Some(mut p) = self.doc_mut(page) {
                     // Removed images leave the set as it doubles (and when the viewport changes).
                     if p.images.responsive.len().is_power_of_two() {
                         let dom = bindings.dom.borrow();
                         p.images.responsive.retain(|n, _| *n == node || dom.is_alive(*n));
                     }
                     p.images.responsive.insert(node, viewport);
-                } else {
+                }
+            } else if self.doc(page).is_some_and(|p| p.images.responsive.contains_key(&node)) {
+                if let Some(mut p) = self.doc_mut(page) {
                     p.images.responsive.remove(&node);
                 }
             }
@@ -1034,9 +1142,13 @@ impl Browser {
                     }
                 }
                 let mut state = self.doc_mut(page).expect("page");
-                state.images.entries.remove(&node);
-                state.images.offers.retain(|(_, owner, ..)| *owner != node);
-                state.images.failures.retain(|(_, owner, _)| *owner != node);
+                state.images.remove_entry(node);
+                if !state.images.offers.is_empty() {
+                    state.images.offers.retain(|(_, owner, ..)| *owner != node);
+                }
+                if !state.images.failures.is_empty() {
+                    state.images.failures.retain(|(_, owner, _)| *owner != node);
+                }
                 drop(state);
                 // A source that does not parse is a broken current request: `complete` (it stays
                 // false until these steps ran, as HTML's await a stable state).
@@ -1066,7 +1178,7 @@ impl Browser {
             let generation = images.generation;
             if images.entries.len() >= images.sweep_at {
                 let dom = bindings.dom.borrow();
-                images.entries.retain(|id, i| i.pending || dom.is_alive(*id));
+                images.retain_live_entries(&dom);
                 images.sweep_at = (images.entries.len() * 2).max(64);
             }
             // Replacing an entry drops its cancellation, stopping the old request.
@@ -1250,21 +1362,24 @@ impl Browser {
         // A src change queued in this task supersedes this result.
         self.drain_dom_resources(page);
         let Some(mut state) = self.doc_mut(page).filter(|p| &p.main_frame.loader_id == loader) else { return };
-        let Some(image) = state.images.entries.get_mut(&node).filter(|i| i.generation == generation && i.pending)
-        else {
-            return;
+        let (src, request_url, cors_state, density, cors, hold) = {
+            let images = &mut state.images;
+            let Some(image) = images.entries.get_mut(&node).filter(|i| i.generation == generation && i.pending) else {
+                return;
+            };
+            if let Some(cancel) = image.cancel.take() {
+                cancel.disarm();
+            }
+            Images::mark_entry_not_pending(image, &mut images.blocking_count);
+            let src = image.src.clone();
+            let request_url = image.url.clone();
+            let cors_state = image.request_state.0;
+            let density = result.as_ref().ok().and_then(|r| r.content_dpr).unwrap_or(image.density);
+            let cors = image.request_state.0 != 0;
+            // Nothing needs the element pinned once its request completed.
+            let hold = image._node.take();
+            (src, request_url, cors_state, density, cors, hold)
         };
-        if let Some(cancel) = image.cancel.take() {
-            cancel.disarm();
-        }
-        image.pending = false;
-        let src = image.src.clone();
-        let request_url = image.url.clone();
-        let cors_state = image.request_state.0;
-        let density = result.as_ref().ok().and_then(|r| r.content_dpr).unwrap_or(image.density);
-        let cors = image.request_state.0 != 0;
-        // Nothing needs the element pinned once its request completed.
-        let hold = image._node.take();
         if state.images.requested.len() < 4096 {
             state.images.requested.insert(request_url.clone());
         }
@@ -1578,6 +1693,14 @@ impl Browser {
     /// The deferred lazy images of `page` that are rendered now run their steps again (select
     /// with their layout, then fetch).
     pub(crate) fn fetch_rendered_images(&mut self, page: FrameKey) {
+        let Some((has_offers, has_deferred)) =
+            self.doc(page).map(|s| (!s.images.offers.is_empty(), !s.images.deferred.is_empty()))
+        else {
+            return;
+        };
+        if !has_offers && !has_deferred {
+            return;
+        }
         let Some(mut state) = self.doc_mut(page) else { return };
         if let Some(bindings) = state.main_frame.page_dom.as_ref().filter(|_| !state.images.offers.is_empty()).cloned() {
             let dom = bindings.dom.borrow();
@@ -1933,7 +2056,7 @@ impl Browser {
             Target::Local => {
                 drop(state);
                 if let Some(mut doc) = self.doc_mut(page) {
-                    doc.images.entries.remove(&node);
+                    doc.images.remove_entry(node);
                 }
                 return;
             }
@@ -1947,7 +2070,7 @@ impl Browser {
         let Some(mut doc) = self.doc_mut(page) else { return };
         doc.images.svg_use_seq = doc.images.svg_use_seq.wrapping_add(1);
         let next_gen = doc.images.svg_use_seq;
-        doc.images.entries.insert(
+        doc.images.insert_entry(
             node,
             Image {
                 _node: None,
@@ -2124,11 +2247,11 @@ impl Browser {
             Source::Url(url) if current.as_ref() == Some(&(url.clone(), cors)) => return,
             Source::Url(url) => url,
             Source::None => {
-                self.doc_mut(page).expect("page").images.entries.remove(&node);
+                self.doc_mut(page).expect("page").images.remove_entry(node);
                 return;
             }
             Source::Invalid => {
-                self.doc_mut(page).expect("page").images.entries.remove(&node);
+                self.doc_mut(page).expect("page").images.remove_entry(node);
                 self.image_error_task(page, loader, &bindings, node);
                 return;
             }
@@ -2240,18 +2363,17 @@ impl Browser {
     ) {
         self.drain_dom_resources(page);
         let Some(mut state) = self.doc_mut(page).filter(|p| &p.main_frame.loader_id == loader) else { return };
-        let Some(entry) = state.images.entries.get_mut(&node).filter(|i| i.generation == generation && i.pending)
-        else {
-            return;
+        let (hold, url, cors, raw_src) = {
+            let images = &mut state.images;
+            let Some(entry) = images.entries.get_mut(&node).filter(|i| i.generation == generation && i.pending) else {
+                return;
+            };
+            if let Some(cancel) = entry.cancel.take() {
+                cancel.disarm();
+            }
+            Images::mark_entry_not_pending(entry, &mut images.blocking_count);
+            (entry._node.take(), entry.url.clone(), entry.request_state.0, entry.src.clone())
         };
-        if let Some(cancel) = entry.cancel.take() {
-            cancel.disarm();
-        }
-        entry.pending = false;
-        let hold = entry._node.take();
-        let url = entry.url.clone();
-        let cors = entry.request_state.0;
-        let raw_src = entry.src.clone();
         drop(state);
         // pyro: an SVG `<image>`'s raster goes into the list of available images (a canvas draws
         // it from there), clean only for a CORS response or a non-opaque one of the document's
@@ -2345,7 +2467,7 @@ impl Browser {
                 if document {
                     // A later fetch of the same URL (after a `type` change) runs again.
                     if let Some(mut state) = self.doc_mut(page) {
-                        state.images.entries.remove(&node);
+                        state.images.remove_entry(node);
                     }
                     bindings.dom.borrow_mut().set_object_document(node);
                     drop(hold);

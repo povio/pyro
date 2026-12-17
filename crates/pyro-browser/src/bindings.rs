@@ -222,14 +222,13 @@ impl PageHooks for Hooks {
             key = parent;
         }
         // Descendants of the same origin as this document.
-        let Some(me) = host.frame(self.page) else { return out };
-        let same = |f: &crate::Frame| f.origin == me.origin && (f.origin != "null" || f.opaque_origin == me.opaque_origin);
+        if !host.has_frame(self.page) {
+            return out;
+        }
         let mut stack: Vec<FrameKey> = host.child_keys(self.page).into_iter().collect();
         while let Some(child) = stack.pop() {
-            if let Some(f) = host.frame(child) {
-                if same(&f) {
-                    out.extend(f.page_dom.clone());
-                }
+            if host.same_origin(self.page, child) {
+                out.extend(host.page_dom(child));
             }
             stack.extend(host.child_keys(child));
         }
@@ -259,10 +258,9 @@ impl PageHooks for Hooks {
         if !host.matches(self.page, &self.loader) {
             return ScriptWindowRelation::Other;
         }
-        let Some(me) = host.frame(self.page) else { return ScriptWindowRelation::Other };
-        let same = |f: &crate::Frame| {
-            f.origin == me.origin && (f.origin != "null" || f.opaque_origin == me.opaque_origin)
-        };
+        if !host.has_frame(self.page) {
+            return ScriptWindowRelation::Other;
+        }
         // Check within this frame tree first (`self`, `descendant`, `ancestor`, `same-page`).
         let mut target_key = None;
         for k in host.keys() {
@@ -277,8 +275,7 @@ impl PageHooks for Hooks {
             }
         }
         if let Some(target) = target_key {
-            let Some(tf) = host.frame(target) else { return ScriptWindowRelation::Other };
-            if !same(&tf) {
+            if !host.same_origin(self.page, target) {
                 return ScriptWindowRelation::Other;
             }
             if target == self.page {
@@ -309,12 +306,15 @@ impl PageHooks for Hooks {
             return ScriptWindowRelation::SamePage;
         }
         // Fallback: same-origin page elsewhere in the browsing context group (e.g. opener/popup).
-        for peer in self.browsing_context_group_pages() {
-            if peer.id() == source_page_id && !peer.is_disposed() && !peer.is_frame_detached() {
-                let peer_origin = peer.origin_key();
-                let my_origin = me.origin.as_str();
-                if peer_origin == my_origin && my_origin != "null" {
-                    return ScriptWindowRelation::SamePage;
+        let Some(my_origin) = host.with_frame(self.page, |f| f.origin.clone()) else {
+            return ScriptWindowRelation::Other;
+        };
+        if my_origin != "null" {
+            for peer in self.browsing_context_group_pages() {
+                if peer.id() == source_page_id && !peer.is_disposed() && !peer.is_frame_detached() {
+                    if peer.origin_key() == my_origin {
+                        return ScriptWindowRelation::SamePage;
+                    }
                 }
             }
         }
@@ -327,21 +327,16 @@ impl PageHooks for Hooks {
         target_page_id: u64,
     ) -> Option<pyro_js::Value<'s>> {
         let host = self.frames.upgrade()?;
-        if !host.matches(self.page, &self.loader) {
+        if !host.matches(self.page, &self.loader) || !host.has_frame(self.page) {
             return None;
         }
-        let me = host.frame(self.page)?;
-        let same = |f: &crate::Frame| {
-            f.origin == me.origin && (f.origin != "null" || f.opaque_origin == me.opaque_origin)
-        };
         for k in host.keys() {
             let Some(dom) = host.page_dom(k) else { continue };
             if dom.id() == target_page_id {
                 if dom.is_disposed() || dom.is_detached() || host.container_removed(k) {
                     return None;
                 }
-                let tf = host.frame(k)?;
-                if !same(&tf) {
+                if !host.same_origin(self.page, k) {
                     return None;
                 }
                 return host.window_value(scope, self.page, k).ok();
@@ -352,8 +347,8 @@ impl PageHooks for Hooks {
 
     fn is_secure_context(&self) -> Option<bool> {
         let host = self.frames.upgrade()?;
-        let url = host.nav(self.page)?.url();
-        Some(crate::window::frame_chain_secure(&host, self.page, &url))
+        let nav = host.nav(self.page)?;
+        Some(nav.with_url(|url| crate::window::frame_chain_secure(&host, self.page, url)))
     }
 
     fn embedder_trustworthy(&self) -> Option<bool> {
@@ -993,7 +988,7 @@ impl PageHooks for Hooks {
     fn request_animation_frame(&self) {
         if let Some(host) = self.frames.upgrade() {
             if host.matches(self.page, &self.loader) {
-                if let Some(realm) = host.frame(self.page).and_then(|f| f.main_realm().cloned()) {
+                if let Some(realm) = host.with_frame(self.page, |f| f.main_realm().cloned()).flatten() {
                     crate::window::request_frame(&realm);
                 }
             }
@@ -1005,14 +1000,14 @@ impl PageHooks for Hooks {
         if !host.matches(self.page, &self.loader) {
             return false;
         }
-        let Some(realm) = host.frame(self.page).and_then(|f| f.main_realm().cloned()) else { return false };
+        let Some(realm) = host.with_frame(self.page, |f| f.main_realm().cloned()).flatten() else { return false };
         crate::window::animation_frame_pending(&realm)
     }
 
     fn request_rendering_frame(&self) {
         if let Some(host) = self.frames.upgrade() {
             if host.matches(self.page, &self.loader) {
-                if let Some(realm) = host.frame(self.page).and_then(|f| f.main_realm().cloned()) {
+                if let Some(realm) = host.with_frame(self.page, |f| f.main_realm().cloned()).flatten() {
                     crate::window::request_rendering_frame(&realm);
                 }
             }
@@ -1022,7 +1017,7 @@ impl PageHooks for Hooks {
     fn iframe_connected(&self, node: pyro_dom::NodeId) {
         if let Some(host) = self.frames.upgrade() {
             if let Err(e) = host.connected(self.page, &self.loader, node) {
-                if let Some(realm) = host.frame(self.page).and_then(|f| f.main_realm().cloned()) {
+                if let Some(realm) = host.with_frame(self.page, |f| f.main_realm().cloned()).flatten() {
                     if let Ok(scope) = realm.scope() {
                         scope.report_exception(&e);
                     }
@@ -1043,12 +1038,12 @@ impl PageHooks for Hooks {
         let Some(host) = self.frames.upgrade() else { return };
         let mut key = self.page;
         while key.child.is_some() {
-            let owner = host.frame(key).and_then(|f| f.owner);
+            let owner = host.with_frame(key, |f| f.owner).flatten();
             let parent = host.parent_key(key);
             if parent == key {
                 break;
             }
-            if let (Some(owner), Some(parent_dom)) = (owner, host.frame(parent).and_then(|f| f.page_dom)) {
+            if let (Some(owner), Some(parent_dom)) = (owner, host.page_dom(parent)) {
                 pyro_webapi::layout_api::scroll_element_into_view(&parent_dom, owner);
             }
             key = parent;
@@ -1455,20 +1450,37 @@ impl Browser {
         self.fetch_rendered_objects(&host);
         self.resume_lazy_frames(&host);
         host.refresh_media_visibility();
-        let keys = host.keys();
         let peers = host.dom_group();
-        // Every frame's lazy images: the checkpoint drains a page once, with its top-level key,
-        // and peer windows in the same DOM-store group (e.g. a popup that adopted a lazy `<img>`).
-        for &key in &keys {
-            self.fetch_rendered_images(key);
+        // Every frame's lazy and responsive images: check root directly and scan children once
+        // so frames without deferred/offer/responsive images pay no per-frame doc lookup.
+        self.fetch_rendered_images(page);
+        self.reselect_responsive_images(page);
+        if host.has_children() {
+            let mut deferred_or_offer: crate::frames::FrameKeys = Default::default();
+            let mut responsive: crate::frames::FrameKeys = Default::default();
+            {
+                let children = host.children.borrow();
+                for (&id, d) in children.iter() {
+                    let k = FrameKey { page: page.page, child: Some(id) };
+                    if d.images.has_offers_or_deferred() {
+                        deferred_or_offer.push(k);
+                    }
+                    if d.images.has_responsive() {
+                        responsive.push(k);
+                    }
+                }
+            }
+            for k in deferred_or_offer {
+                self.fetch_rendered_images(k);
+            }
+            for k in responsive {
+                self.reselect_responsive_images(k);
+            }
         }
         for peer in &peers {
             for key in peer.keys() {
                 self.fetch_rendered_images(key);
             }
-        }
-        for &key in &keys {
-            self.reselect_responsive_images(key);
         }
         // Runs at every checkpoint: leave early when nothing is queued.
         let (iframe_events, resource_events) = {
@@ -1480,7 +1492,7 @@ impl Browser {
         }
         // Parser mutations have no native-callback boundary: flush before scripts.
         if iframe_events {
-            for &key in &keys {
+            for key in host.keys() {
                 self.apply_same_document_url(key);
                 if let Some(bindings) = host.page_dom(key) {
                     bindings.flush_iframe_events();
