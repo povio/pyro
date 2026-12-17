@@ -22,8 +22,10 @@ Files are cached in memory up to 512 MB per process (larger/newer files read fro
 | Flag / Env var | Default | Description |
 | --- | --- | --- |
 | `--static ORIGIN=DIR` (`PYRO_STATIC`, `;`-separated) | — | Repeatable; maps multiple origins (e.g. micro-frontends or CDNs) to directories |
-| `--static-fallback spa \| network` | `spa` | `network` forwards missing navigation paths to the origin server instead of `index.html` (no env var) |
-| `--local-storage <file>` (`PYRO_LOCAL_STORAGE`) | — | Seeds `localStorage` per origin for every context (`{ "http://localhost:3000": { "token": "x" } }`; non-strings JSON-encoded; profile `localStorage` overwrites same keys) |
+| `--static-fallback spa \| network` | `spa` | `network` forwards missing navigations to origin instead of `index.html` (no env var) |
+| `--local-storage <file>` (`PYRO_LOCAL_STORAGE`) | — | Seeds `localStorage` from per-origin JSON; profile `localStorage` overwrites keys |
+
+`--local-storage` expects `{ "http://localhost:3000": { "token": "x" } }` (non-strings are JSON-encoded; profile `localStorage` overwrites matching keys).
 
 ## Usage examples
 

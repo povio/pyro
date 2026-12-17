@@ -43,10 +43,13 @@ When `Pyro.capabilities` reports `{ fork: true, sharedProfiles: true }`:
 
 | Call | Behavior on a shared server |
 | --- | --- |
-| `pyro.profile(name, def)` | Boots if unused; adopts without rebooting if another client holds the **exact same definition** (`url`, `localStorage`/`initScripts`, `viewport`, `setup`, `base`, `userAgent`, `proxyServer`, `proxyBypassList`; `pool` ignored); rejects with `Pyro.registerPreparedPage: profile <name> is registered with a different definition (release it first)` otherwise |
-| `pyro.adopt(name)` | Acquires a hold on an existing server profile without redeclaring (throws `no profile <name> on this server` or its `ProfileSetupError`) |
+| `pyro.profile(name, def)` | Boots if unused, adopts if identical, or rejects on mismatch |
+| `pyro.adopt(name)` | Holds an existing server profile without redeclaring it |
 | `pyro.page({ as: name })` / `base: name` | Uses or auto-adopts `name` from the server |
 | `pyro.releaseProfile(name)` | Drops this client's hold |
+
+- **Definition matching:** Compares `url`, `localStorage`/`initScripts`, `viewport`, `setup`, `base`, `userAgent`, `proxyServer`, and `proxyBypassList` (`pool` is ignored). Mismatches reject with `Pyro.registerPreparedPage: profile <name> is registered with a different definition (release it first)`.
+- **`adopt()` errors:** Throws `no profile <name> on this server` if missing, or the profile's `ProfileSetupError` if its setup failed.
 
 Give per-worker derived profiles unique names (e.g. including `process.pid`). A failed setup stays registered until released and returns `ProfileSetupError` to callers; redeclaring the same definition retries setup.
 

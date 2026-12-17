@@ -38,7 +38,7 @@ Unsupported platforms fail with `pyro: Pyro has no bundled browser for <platform
 | Code | Native commands | `run`, `e2e`, `mcp`, `profile` |
 | --- | --- | --- |
 | `0` | Success (including `help`) | All tests passed / success (`run` empty shard exits `0`) |
-| `1` | Runtime error, uncaught JS error/rejection (`run-js`), failed navigation (`fetch`), bind/template start error (`serve`) | Any test/hook/load failure (`run`, `e2e`), no tests found, or failed `profile` action |
+| `1` | Runtime/JS error (`run-js`), failed nav (`fetch`), or start error (`serve`) | Test/hook/load failure (`run`, `e2e`), no tests, or failed `profile` action |
 | `2` | Usage error, bad option, unreadable file, `--fork` on non-fork build | Usage error (`pyro <cmd>: ...`) |
 | `124` | `--timeout-ms` exceeded (`run-js`, `fetch`) | — |
 | `128+sig` | Forwarded signal | `e2e` interrupted by signal (`130` for `SIGINT`) |
@@ -68,7 +68,7 @@ pyro run-js [--timeout-ms N] (-e CODE | FILE | -)
 | --- | --- | --- |
 | `--timeout-ms N` | `30000` | Overall watchdog deadline in ms (terminates loops; exits `124`). |
 | `-e CODE` | — | Inline JS source (reported as `eval.js`). |
-| `FILE` | — | Read source from file path (if multiple sources given, last wins; unknown flags are treated as file paths). |
+| `FILE` | — | Read JS from file (last source wins; unknown flags treated as file paths). |
 | `-` | — | Read source from stdin (reported as `stdin.js`). |
 
 `console.log`/`info`/`debug` write to stdout; `console.error`/`warn`/`assert`, uncaught exceptions, and unhandled rejections write to stderr and set exit code `1` (execution still runs until idle).
@@ -101,9 +101,9 @@ pyro fetch [--dump html|none] [--wait-ms N] [--timeout-ms N] [--bytecode-cache D
 | --- | --- | --- |
 | `URL` | required | `http:`, `https:`, `data:`, or `file:` URL. Failed navigation prints `pyro: <url>: <error>` and exits `1`. |
 | `--dump html\|none` | `html` | `html`: print doctype + root `outerHTML`; `none`: exit code only. |
-| `--wait-ms N` | `0` | Wait after `load` until idle (no tasks, timers, or in-flight requests) or `N` ms (bounded by `--timeout-ms`). |
+| `--wait-ms N` | `0` | Wait after `load` until idle or `N` ms (capped by `--timeout-ms`). |
 | `--timeout-ms N` | `30000` | Overall deadline in ms (exits `124` if exceeded). |
-| `--bytecode-cache DIR` | `$PYRO_BYTECODE_CACHE`, else off | Persist compiled script/module bytecode in `DIR` across runs (newer than 0.0.33; see [`serve --bytecode-cache`](/reference/serve#bytecode-cache)). |
+| `--bytecode-cache DIR` | `$PYRO_BYTECODE_CACHE`, else off | Persist compiled bytecode in `DIR` across runs (>0.0.33; [`--bytecode-cache`](/reference/serve#bytecode-cache)). |
 
 Exits `0` immediately if stdout closes early (`pyro fetch URL | head -1`).
 
@@ -128,15 +128,15 @@ pyro profile delete <name> [--all]
 
 | Subcommand / Option | Default | Description |
 | --- | --- | --- |
-| `login <name> --url <url>` | — | Reads sign-in link (no echo/stdin), opens in headless context, verifies in fresh context, writes `<dir>/<name>.json` (`0600`). |
+| `login <name> --url <url>` | — | Opens sign-in link headless, verifies session, saves `<dir>/<name>.json` (`0600`). |
 | `list` / `show <name>` | — | Show stored identities, origins, cookie counts, and expiries without secrets. |
 | `delete <name> [--all]` | — | Delete saved session; `--all` also deletes `<name>.identity.json`. |
 | `--profile-dir <dir>` | `~/.pyro/profiles` | Directory storing session and identity files. |
 | `--json` | off | Output JSON for `list` and `show` (secrets omitted). |
 | `--url <url>` | required (`login`) | App start URL opened post-login to save `localStorage` and validate session. |
-| `--identity <file>` | `<name>.identity.json` | Identity JSON (`userAgent`, `proxy`, `locale`, `timezoneId`, `viewport`, `deviceScaleFactor`, …); saved into profile dir. |
+| `--identity <file>` | `<name>.identity.json` | Identity JSON (`userAgent`, `proxy`, `locale`, `timezoneId`, `viewport`, `deviceScaleFactor`). |
 | `--wait-for-url <pattern>` | — | `login`: finish when URL matches glob or `/regex/`. |
-| `--wait-for-selector <css>` | — | `login`: finish when selector appears (without either wait option, waits for navigation off link + network idle). |
+| `--wait-for-selector <css>` | — | `login`: finish on selector (default: navigation off link + network idle). |
 | `--timeout <ms>` | `60000` | `login` timeout in ms. |
 | `--ws <url>` | launch browser | `login`: connect to an existing `pyro serve`. |
 

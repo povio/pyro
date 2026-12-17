@@ -50,15 +50,17 @@ Requires **exactly one** base field (`css`, `xpath`, `testId`, `text`, `role`, `
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `css` / `xpath` / `testId` | `string` | *Base.* CSS selector, XPath (relative to `within`), or test-id value (`testIdAttribute` defaults `data-testid`). |
-| `text` / `label` / `placeholder` | [pattern](#pattern) | *Base.* Text, form label, or input placeholder (`exact` for whole normalized match; `legacyText` for legacy `text="…"`). |
-| `role` + `name?` | `string`, pattern | *Base.* ARIA role + accessible name (`checked`/`pressed`: `bool\|"mixed"`; `disabled`/`expanded`/`selected`: `bool`; `level`: `int`; `includeHidden`: `bool`). |
+| `css` / `xpath` / `testId` | `string` | *Base.* CSS selector, XPath (`within`-relative), or `data-testid` value. |
+| `text` / `label` / `placeholder` | [pattern](#pattern) | *Base.* Text, label, or placeholder (`exact` for whole match; `legacyText` for `text="…"`). |
+| `role` + `name?` | `string`, pattern | *Base.* ARIA role + accessible name (accepts role state filters below). |
 | `ariaRef` | `string` | *Base.* Snapshot ref (`e5`, or `f1e5` in child frame). |
 | `of` | `locator` | *Base.* Another locator's matches (lets `filter`/`nth` follow `nth`). |
 | `within` / `frame` | `locator` | Scope inside parent matches / `<iframe>` document. |
 | `or` / `and` | `locator[]` | Union (document order) / intersection. |
 | `filter` | `object` | `{ visible?, hasText?, hasNotText?, has?, hasNot? }`. |
 | `nth` | `integer` | Zero-based index (negative from end), applied after `filter`. |
+
+- **Role state filters:** `checked` / `pressed` (`bool | "mixed"`), `disabled` / `expanded` / `selected` (`bool`), `level` (`int`), `includeHidden` (`bool`).
 
 ### Pattern {#pattern}
 
@@ -117,9 +119,12 @@ All steps accept optional `timeout` (ms) unless noted.
 
 | Step | Body | Result |
 | --- | --- | --- |
-| `viewport` / `media` | `{ width, height }` / `{ colorScheme, reducedMotion?, media? }` | `{ width, height }` / `{}` (both settle; omitted `media` fields reset) |
-| `download` / `downloadCount` | `{ saveTo?, as?, timeout? }` / `{ as? }` | `{ url, filename, size?, text? (≤64 KiB UTF-8), path?, error? }` / integer |
-| `popup` / `page` | `{ as?, timeout? }` / `{ target: string }` (`"main"`, `as`, or `targetId`) | `{ targetId, url }` / `{ targetId, url }` (switches target for subsequent steps) |
+| `viewport` | `{ width, height }` | `{ width, height }` (settles) |
+| `media` | `{ colorScheme, reducedMotion?, media? }` | `{}` (settles; omitted fields reset) |
+| `download` | `{ saveTo?, as?, timeout? }` | `{ url, filename, size?, text?, path?, error? }` |
+| `downloadCount` | `{ as? }` | Integer count of started downloads |
+| `popup` | `{ as?, timeout? }` | `{ targetId, url }` |
+| `page` | `{ target: string }` (`"main"`, `as`, `targetId`) | `{ targetId, url }` (switches active target) |
 
 ### matchScreenshot {#match-screenshot}
 

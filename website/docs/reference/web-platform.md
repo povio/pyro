@@ -10,13 +10,18 @@ Pyro runs all 7 automatable [WPT](https://github.com/web-platform-tests/wpt) sui
 
 Historical 10-directory baseline (`bench/wpt/baseline.json`, WPT `a421f2fe`, `2026-11-10`, patched JSC):
 
-| Directory | Pages | Subtests passing | Directory | Pages | Subtests passing |
-| --- | --- | --- | --- | --- | --- |
-| `dom` | 625 | 59,689 / 60,737 (98.3%) | `url` | 48 | 9,990 / 9,999 (99.9%) |
-| `html/dom` | 246 | 64,067 / 65,412 (97.9%) | `xhr` | 146 | 429 / 469 (91.5%) |
-| `css/selectors` | 228 | 5,158 / 5,803 (88.9%) | `fetch/api/basic` | 9 | 90 / 96 (93.8%) |
-| `shadow-dom` | 185 | 8,700 / 8,877 (98.0%) | `uievents` | 17 | 115 / 116 (99.1%) |
-| `encoding` | 1,258 | 1,139,158 / 1,139,218 (100.0%) | `webstorage` | 51 | 1,271 / 1,288 (98.7%) |
+| Directory | Pages | Subtests passing |
+| --- | --- | --- |
+| `dom` | 625 | 59,689 / 60,737 (98.3%) |
+| `html/dom` | 246 | 64,067 / 65,412 (97.9%) |
+| `css/selectors` | 228 | 5,158 / 5,803 (88.9%) |
+| `shadow-dom` | 185 | 8,700 / 8,877 (98.0%) |
+| `encoding` | 1,258 | 1,139,158 / 1,139,218 (100.0%) |
+| `url` | 48 | 9,990 / 9,999 (99.9%) |
+| `xhr` | 146 | 429 / 469 (91.5%) |
+| `fetch/api/basic` | 9 | 90 / 96 (93.8%) |
+| `uievents` | 17 | 115 / 116 (99.1%) |
+| `webstorage` | 51 | 1,271 / 1,288 (98.7%) |
 
 ## JavaScript engine {#javascript}
 
@@ -24,21 +29,22 @@ Runs on JavaScriptCore (ES2025+, `Intl`, `Temporal`, `WebAssembly`, `WeakRef`/`F
 
 | Feature | Status | Notes |
 | --- | --- | --- |
-| ES modules | Yes | Static/dynamic `import`, top-level await, `import.meta.url`, `modulepreload`, SRI. Requires JS/JSON/CSS MIME type. |
-| Import maps | Partial (patched) | `imports`, `scopes`, trailing-slash, merging, `import.meta.resolve`. Inline parser-inserted maps only; no `integrity` enforcement or error events; system JSC ignores with warning. |
-| JSON & CSS modules | Yes (patched) | `with { type: "json" }` and `with { type: "css" }` (`url()` resolves against document); system JSC throws `TypeError`. |
-| Timers & `unhandledrejection` | Yes | `setTimeout`/`setInterval` (4 ms HTML clamp in windows, unclamped in workers), `queueMicrotask`, `rAF`, `requestIdleCallback`, `unhandledrejection`. |
-| Console / `toString` / Inspector | Partial / Differs / No | Console ignores `%s` formatters; interface `toString()` prints `function () { [native code] }`; `Debugger`/`Profiler` unavailable. |
+| ES modules | Yes | Static/dynamic `import`, TLA, `import.meta.url`, `modulepreload`, SRI (needs JS/JSON/CSS MIME). |
+| Import maps | Partial (patched) | Inline parser-inserted maps (`imports`, `scopes`, `resolve`); no `integrity` or error events. |
+| JSON & CSS modules | Yes (patched) | `with { type: "json" \| "css" }` (`url()` uses document base; system JSC throws `TypeError`). |
+| Timers & microtasks | Yes | `setTimeout`/`Interval` (4 ms window clamp), `queueMicrotask`, `rAF`, `requestIdleCallback`. |
+| `unhandledrejection` & Console | Partial | Unhandled rejections work; `console` ignores `%s`; interface `toString()` prints native code. |
+| Inspector | No | `Debugger` and `Profiler` domains unavailable. |
 
 ### Runtime deviations {#runtime-deviations}
 
 | Deviation | Behavior |
 | --- | --- |
-| Window global | `window` is JSC's global (`Object.getPrototypeOf(window) === Object.prototype`, `window instanceof Window` is true). Patching `EventTarget.prototype.addEventListener` does not affect `window.addEventListener`. |
-| Proxy interfaces | Interface objects (`Node`, `HTMLElement`, …) are lazy Proxies; `instanceof`/property ops pay proxy-trap overhead. |
-| Termination | Code catching `Runtime.terminateExecution` inside native frames is re-terminated within ~50 ms. |
-| Module URLs & timing | Inline modules use `<doc>#inline-module-N`; `DOMContentLoaded` awaits deferred module evaluation (including top-level await); system JSC reports `import "/x.js"` `import.meta.url` as `file:///x.js`. |
-| Named window props | `window.foo` resolves `id`/`name` (patched JSC only), omitted from `Object.getOwnPropertyNames`. |
+| Window global | `window` is JSC's global (`window instanceof Window`); `EventTarget` patches skip `window`. |
+| Proxy interfaces | DOM constructors (`Node`, `HTMLElement`, …) are lazy Proxies with trap overhead. |
+| Termination | Code catching `Runtime.terminateExecution` in native frames re-terminates within ~50 ms. |
+| Module URLs & timing | Inline modules use `<doc>#inline-module-N`; `DOMContentLoaded` awaits TLA; system JSC uses `file:///x.js`. |
+| Named window props | `window.foo` resolves `id`/`name` (patched JSC only), omitted from `getOwnPropertyNames`. |
 
 ## DOM, HTML, events, and forms {#dom}
 
@@ -46,13 +52,20 @@ Runs on JavaScriptCore (ES2025+, `Intl`, `Temporal`, `WebAssembly`, `WeakRef`/`F
 
 | Area | Status | Notes |
 | --- | --- | --- |
-| DOM, HTML parser, Selectors | Yes | UTF-8 character data (lone surrogates not preserved); html5ever (`document.write` in parser scripts only); Stylo selectors (`:has()`, `:state()`, `:focus-visible`, `:user-valid`/`:user-invalid`). |
-| Custom elements & Shadow DOM | Partial / Yes | `define`, lifecycle callbacks, `ElementInternals`, `CustomStateSet` (no `is=`, no `formStateRestoreCallback`). Declarative shadow DOM, `getHTML`, `setHTMLUnsafe`, `parseHTMLUnsafe`, slots, `delegatesFocus`. |
-| Range, Selection, Iterators, Collections | Partial / Yes | `Range`, `StaticRange`, `NodeIterator`, `TreeWalker` (`AbstractRange` missing; `Selection` not live-Range-backed; collection index `enumerable: false`). |
-| Reflection, `moveBefore`, Tables, XPath | Yes / Partial | Full HTML attribute reflection (`<track>`/`<frame>` load nothing); `Node.moveBefore`; `insertRow`/`Cell` (no `caption`/`tHead`/`tFoot` setters); XPath 1.0 (32-level cap). |
-| `DOMParser`, `XMLSerializer`, XML, XSLT | Partial / No | HTML and bounded XML 1.0 w/ namespaces (DTDs/XML 1.1 return `parsererror`; XML docs pause at scripts); `XSLTProcessor` undefined. |
-| Events, input, focus, clipboard | Yes / Partial | Shadow retargeting, `window.event`, `on*` attributes, Pointer/Mouse/Key/Touch/Drag events, tab order + `delegatesFocus`. Editing/clipboard (`ClipboardEvent`, `execCommand`, undo/redo, per-context `navigator.clipboard`; logical lines only, no `execCommand('paste')`). |
-| Forms & file inputs | Yes / Partial | Sanitization, `valueAsNumber`/`Date`, `stepUp`/`Down`, full `ValidityState`, `FormData`, `method=dialog`, `accept-charset` (POST to new window fails). Keyboard defaults for controls (no UI pickers/multi-char typeahead). File inputs via CDP/SDK. |
+| DOM & HTML parser | Yes | UTF-8 strings (no lone surrogates); html5ever (`document.write` in parser scripts only). |
+| Selectors | Yes | Stylo selectors (`:has()`, `:state()`, `:focus-visible`, `:user-valid`/`:user-invalid`). |
+| Custom elements | Partial | `define`, lifecycle callbacks, `ElementInternals`, `CustomStateSet` (no `is=` or restore). |
+| Shadow DOM | Yes | Declarative shadow DOM, `getHTML`, `setHTMLUnsafe`, `parseHTMLUnsafe`, slots, `delegatesFocus`. |
+| Range & iterators | Partial | `Range`, `StaticRange`, `NodeIterator`, `TreeWalker` (`AbstractRange` missing). |
+| Selection & collections | Partial | `Selection` not live-Range-backed; collection indices have `enumerable: false`. |
+| Reflection & `moveBefore` | Yes | Full HTML attribute reflection (`<track>`/`<frame>` idle); `Node.moveBefore`. |
+| Tables & XPath | Partial | `insertRow`/`Cell` (no `caption`/`tHead`/`tFoot` setters); XPath 1.0 (32-level cap). |
+| `DOMParser` & XML | Partial | HTML and bounded XML 1.0 + namespaces (no DTDs/XML 1.1; XML pauses at scripts). |
+| XSLT | No | `XSLTProcessor` undefined. |
+| Events & focus | Yes | Shadow retargeting, `window.event`, `on*`, Pointer/Mouse/Key/Touch/Drag, tab order. |
+| Editing & clipboard | Partial | `ClipboardEvent`, `execCommand`, undo/redo, `navigator.clipboard` (no `execCommand('paste')`). |
+| Forms & validation | Yes | Sanitization, `valueAs*`, `stepUp`/`Down`, `ValidityState`, `FormData`, `method=dialog`. |
+| Form controls | Partial | Keyboard defaults (no UI pickers/multi-char typeahead); file inputs via CDP/SDK. |
 
 ## CSS, layout, and rendering {#css}
 
@@ -60,9 +73,12 @@ Stylo cascade + Blitz/Taffy layout (block, inline, flex, grid, tables) + CPU pai
 
 | Area | Status | Notes |
 | --- | --- | --- |
-| Cascade, geometry, `innerText`, top layer | Yes | `getComputedStyle` (incl. pseudo-elements), `matchMedia`, `CSS.supports`, `getBoundingClientRect`, `scrollIntoView`, `::backdrop` dialogs/popovers. |
-| CSSOM & linked/`<style>` sheets | Partial / Yes | `cssRules` is a live array (`media`/`disabled` APIs missing); `adoptedStyleSheets` works. Linked sheets cap: 128/doc, 4 MiB/response, 16 MiB total; `<style>` `load`/`error` events (>0.0.33). |
-| Web fonts, Web Animations, `visualViewport` | Partial / Yes | `@font-face` + `unicode-range` (`FontFace`/`FontFaceSet` ctors missing; `document.fonts` exists). `Element.animate`/`KeyframeEffect`. `visualViewport` (>0.0.33: mobile scale, `resize` + `MediaQueryList` `change`, `screen.orientation`; no pinch zoom). |
+| Cascade & geometry | Yes | `getComputedStyle` (with pseudos), `matchMedia`, `CSS.supports`, `getBoundingClientRect`. |
+| Top layer | Yes | `scrollIntoView` and `::backdrop` for modal dialogs and popovers. |
+| CSSOM & sheets | Partial | Live `cssRules` array, `adoptedStyleSheets` (`media`/`disabled` APIs missing). |
+| Sheet limits & `<style>` | Yes | Linked sheets cap: 128/doc, 4 MiB/resp, 16 MiB total; `<style>` `load`/`error` (>0.0.33). |
+| Web fonts & animations | Partial | `@font-face` + `unicode-range` (no `FontFace`/`FontFaceSet` ctors); `Element.animate`. |
+| `visualViewport` | Yes | (>0.0.33) Mobile scale, `resize` + `MediaQueryList` `change`, `screen.orientation` (no pinch). |
 
 ## Networking and storage {#networking}
 
@@ -72,10 +88,14 @@ All storage (`localStorage`, `sessionStorage`, IndexedDB, Cache Storage, cookies
 
 | Area | Status | Notes |
 | --- | --- | --- |
-| HTTP/1.1, HTTP/2, `fetch`, XHR, WS, SSE | Yes | rustls + Mozilla roots; HTTP/2 ALPN (100 streams/conn; no H3/h2c/push; empty `statusText` on H2). Sync XHR skips Fetch interception. WebSocket over H1/H2 (RFC 8441), `EventSource`, `sendBeacon`. |
-| Cookies, CORS, cache, auth, proxy | Yes / Partial | RFC 6265bis + PSL (no `CookieStore`), CORS + preflight, Referrer Policy, `Sec-Fetch-*`, per-context HTTP cache, opt-in Basic auth, HTTP forward proxy (no SOCKS/`https://`). |
-| URLs, encoding, downloads, CSP | Yes / Partial | `file:` (unless `PYRO_FILE_URLS=0`), `blob:`, `data:`, WHATWG `URL`/`URLSearchParams` (no `URLPattern`), `TextEncoder`/`Decoder`, downloads via `Browser.setDownloadBehavior`, CSP hides `nonce` only, `crossOriginIsolated` always `false`. |
-| Web Storage, IndexedDB, Cache, `storage` | Yes / Partial / No | `localStorage`/`sessionStorage` (no cross-doc `storage` events), IndexedDB 3.0 (no Blob/File clone), Cache Storage, `navigator.storage.estimate()` (10 GiB; no `getDirectory()`). `navigator.locks` & File System Access missing. |
+| HTTP/1.1 & HTTP/2 | Yes | rustls + Mozilla roots; H2 ALPN 100 streams/conn (no H3/h2c/push or H2 `statusText`). |
+| `fetch`, XHR, WS, SSE | Yes | WebSocket H1/H2 (RFC 8441), `EventSource`, `sendBeacon` (sync XHR skips Fetch). |
+| Cookies & CORS | Partial | RFC 6265bis + PSL (no `CookieStore`); CORS, Referrer Policy, `Sec-Fetch-*`. |
+| Cache, auth, proxy | Partial | Per-context HTTP cache, opt-in Basic auth, HTTP proxy (no SOCKS or `https://`). |
+| URLs & encoding | Partial | `file:` (unless `PYRO_FILE_URLS=0`), `blob:`, `data:`, WHATWG `URL` (no `URLPattern`). |
+| Downloads & CSP | Partial | `Browser.setDownloadBehavior`, CSP `nonce` hiding; `crossOriginIsolated` always `false`. |
+| Web Storage & Cache | Partial | `localStorage`/`sessionStorage` (no cross-doc `storage` events), Cache Storage. |
+| IndexedDB & quota | Partial | IndexedDB 3.0 (no Blob/File clone), `storage.estimate()` 10 GiB (no OPFS/locks). |
 
 ## Workers, crypto, and media {#workers}
 
@@ -83,9 +103,13 @@ All storage (`localStorage`, `sessionStorage`, IndexedDB, Cache Storage, cookies
 
 | Area | Status | Notes |
 | --- | --- | --- |
-| Dedicated & Service workers | Yes / Partial | Dedicated workers (own thread/VM, IndexedDB, WS, OffscreenCanvas, CDP targets; module workers need patched JSC; unclamped timers). Service workers: in-memory, `fetch` for pages/navs/XHR/subresources, Cache API, MSW 2.x (no nested worker fetches, nav preload, or Push/Sync). `SharedWorker` missing. |
-| Messaging, streams, `crypto` | Yes | `MessageChannel`/`postMessage` (no port `close`), `BroadcastChannel`, `structuredClone`, Streams + compression (`gzip`/`deflate`), `crypto.getRandomValues`/`randomUUID`/`subtle` (no Ed448/X448; available in insecure contexts). |
-| Canvas 2D, images, audio/video | Yes / Partial / No | Canvas 2D + `OffscreenCanvas` + `ImageBitmap` (no `filter`/SVG sources; `WebGL` missing). `<img>` + `decode()`. `<audio>`/`<video>`: metadata + AV1/H.264 frame decode for screenshots/`drawImage` (no VP8/VP9/HEVC, no audio out, `MediaSource.isTypeSupported` false). `OfflineAudioContext` basic nodes + `decodeAudioData`. `MediaRecorder`/WebRTC/speech missing. |
+| Dedicated workers | Yes | Own thread/VM, IDB, WS, OffscreenCanvas, CDP targets; module needs patched JSC. |
+| Service workers | Partial | In-memory `fetch`, Cache API, MSW 2.x (no nested fetches, nav preload, or Push/Sync). |
+| `SharedWorker` | No | Undefined. |
+| Messaging & Streams | Yes | `MessageChannel` (no port `close`), `BroadcastChannel`, `structuredClone`, Streams. |
+| Web Crypto | Partial | `getRandomValues`, `randomUUID`, `subtle` (no Ed448/X448; available in insecure ctx). |
+| Canvas 2D & images | Partial | Canvas 2D, `OffscreenCanvas`, `ImageBitmap` (no `filter`/SVG); `<img>` `decode()`; no WebGL. |
+| Audio & video | Partial | AV1/H.264 frame decode for screenshots; `OfflineAudioContext` (no audio out/WebRTC). |
 
 ## Observers, navigation, and identity {#observers}
 
@@ -93,10 +117,12 @@ All storage (`localStorage`, `sessionStorage`, IndexedDB, Cache Storage, cookies
 
 | Area | Status / Default | Notes |
 | --- | --- | --- |
-| Observers & Performance | Yes / Partial | `MutationObserver`, `IntersectionObserver` (some options throw `NotSupportedError`), `ResizeObserver` (`box` option ignored), `PerformanceObserver` (User/Paint/Resource/Navigation Timing). |
-| Navigation, iframes, popups, dialogs | Yes / Partial | Location/History, Navigation API, lifecycle events, same-process iframes (max 128 frames, 32 deep; no `loading=lazy`/joint history), `window.open` popups, dialogs, `<dialog>`/popovers/`commandfor`/`<details>`. |
-| User agent & viewport | `Mozilla/5.0 (compatible; pyro/<v>)` / `1920×1080` | `1280×720` default in Wright; override via CDP `Emulation.setUserAgentOverride` / `setDeviceMetricsOverride` or profile options. |
-| Locale, timezone, permissions, context | Process locale/tz / `Prompt` | Locale overrides `navigator.language(s)`/`Accept-Language` only; timezone is connection-wide; permissions per context via `Browser.grantPermissions`; `https:`, `localhost`, loopback, `file:`, `about:blank`, `data:` are secure contexts. |
+| Observers | Partial | `Mutation`, `Intersection` (partial options), `Resize` (no `box`), `PerformanceObserver`. |
+| Navigation & dialogs | Yes | Location/History, Navigation API, popups, dialogs, `<dialog>`, popovers, `<details>`. |
+| Iframes | Partial | Same-process (max 128 frames, 32 deep; no `loading=lazy` or joint history). |
+| User agent & viewport | `pyro/<v>` / `1920×1080` | `1280×720` in Wright; override via `Emulation.*` or profile options. |
+| Locale & timezone | Process locale / tz | Locale sets `navigator`/`Accept-Language` only; timezone is connection-wide. |
+| Permissions & context | `Prompt` | Per-context grants; `https:`, `localhost`, loopback, `file:`, `about:blank`, `data:` secure. |
 
 ## Not available {#not-available}
 

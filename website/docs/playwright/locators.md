@@ -12,15 +12,15 @@ await expect(row.getByRole('cell').nth(2)).toHaveText('Paid');
 
 | Method | Options / Limits |
 | --- | --- |
-| `getByRole(role, opts)` | `name` (string or RegExp), `exact`, `checked`, `pressed`, `disabled`, `expanded`, `selected`, `level`, `includeHidden`. Unknown options throw. |
+| `getByRole(role, opts)` | Matches ARIA role; supports `name`, `exact`, and state flags (below). |
 | `getByText(text, { exact })` | Case-insensitive substring by default; string or RegExp. |
 | `getByLabel(text, { exact })` | Matches `<label>` or `aria-label`; string or RegExp. |
 | `getByPlaceholder(text, { exact })` | String or RegExp. |
 | `getByAltText(text, { exact })` | String only (RegExp throws `"not supported yet"`). |
 | `getByTitle(text, { exact })` | String only (RegExp throws `"not supported yet"`). |
-| `getByTestId(id)` | String only (RegExp throws `"not supported yet"`). Attribute comes from `use.testIdAttribute` (default `data-testid`); `selectors.setTestIdAttribute()` is a no-op. |
+| `getByTestId(id)` | String only (RegExp throws); reads `use.testIdAttribute` (`data-testid`). |
 
-Roles and accessible names use the browser's own computation (shared with `ariaSnapshot()`).
+`getByRole` accepts `name` (string or RegExp), `exact`, `checked`, `pressed`, `disabled`, `expanded`, `selected`, `level`, and `includeHidden` (unknown options throw). `selectors.setTestIdAttribute()` is a no-op; configure `use.testIdAttribute` instead. Roles and accessible names use the browser's own computation (shared with `ariaSnapshot()`).
 
 ## Narrowing and combining
 
@@ -50,12 +50,18 @@ await page.frame({ name: 'payment' })?.getByLabel('Card number').fill('4242...')
 
 | Kind | Syntax / Example |
 | --- | --- |
-| CSS | `button.primary`, `css=button.primary` (standard `:has()`, `:is()`, `:not()` supported) |
-| Text / Id / Test id | `text=Sign in`, `"Sign in"`, `id=main`, `data-testid=save`, `data-test-id=save`, `data-test=save` |
-| Role | `role=button[name="Buy"]` (`[checked]`, `[pressed]`, `[disabled]`, `[expanded]`, `[selected]`, `[level=2]`, `[include-hidden]`) |
-| XPath / Chains / `aria-ref` | `xpath=//li` (`//`, `..`, `(//`), `#list >> li >> nth=-1`, `li >> visible=true`, `aria-ref=e5` |
-| Playwright pseudo-classes | `:has-text("t")`, `:text("t")`, `:text-is("t")`, `:text-matches("re", "flags")`, `:visible`, `:nth-match(sel, n)` (standalone), `:light(sel)` |
-| Playwright `internal:` | `internal:role`, `internal:text`, `internal:label`, `internal:attr`, `internal:testid`, `internal:has`, `internal:has-not`, `internal:has-text`, `internal:has-not-text`, `internal:and`, `internal:or`, `internal:chain`, `internal:control=enter-frame` |
+| CSS | `button.primary`, `css=button.primary` (`:has()`, `:is()`, `:not()`) |
+| Text | `text=Sign in`, `"Sign in"` |
+| ID & test ID | `id=main`, `data-testid=save`, `data-test-id=save`, `data-test=save` |
+| Role | `role=button[name="Buy"]` (plus `checked`, `pressed`, `disabled`, `level`, etc.) |
+| XPath & chains | `xpath=//li` (`//`, `..`, `(//`), `#list >> li >> nth=-1`, `li >> visible=true` |
+| ARIA ref | `aria-ref=e5` |
+| Pseudo-classes | `:has-text("t")`, `:text("t")`, `:text-is("t")`, `:text-matches("re", "f")` |
+| Visibility & match | `:visible`, `:nth-match(sel, n)` (standalone), `:light(sel)` |
+| Internal engines | `internal:role`, `internal:text`, `internal:label`, `internal:has` (full list below) |
+
+- **`role=` attributes:** `[checked]`, `[pressed]`, `[disabled]`, `[expanded]`, `[selected]`, `[level=2]`, `[include-hidden]`.
+- **Supported `internal:` engines:** `internal:role`, `internal:text`, `internal:label`, `internal:attr`, `internal:testid`, `internal:has`, `internal:has-not`, `internal:has-text`, `internal:has-not-text`, `internal:and`, `internal:or`, `internal:chain`, `internal:control=enter-frame`.
 
 **Unsupported selectors** (all throw): deprecated layout pseudo-classes (`:left-of()`, `:right-of()`, `:above()`, `:below()`, `:near()`), `+` / `~` directly after a Playwright pseudo-class (`li:has-text("A") + li`), `selectors.register()`, unknown `internal:` engines, and RegExp in `getByTestId`/`getByAltText`/`getByTitle`.
 

@@ -114,10 +114,8 @@ for (const f of (await readdir(dir)).sort()) {
 }
 ```
 
-| Task | Action |
-| --- | --- |
-| Rotate keys | Set `PROFILE_KEYS="k2:$NEW,k1:$OLD"`, run `bun profiles-cli.ts rotate profiles`, then drop `k1` on all hosts (`PROFILE_KEYS="k2:$NEW"`). |
-| Revoke leaked profile | Key rotation only protects future files. End the session **at the site** (sign out all sessions / reset password / revoke token), then delete `.sealed`. |
-| Alternatives | Decrypt `age`/`sops` output into memory for `newContext({ storageState })`, use an encrypted volume, or keep sessions in memory via [Fork-mode signed-in jobs](/recipes/scraping-fork-signed-in-jobs). |
+- **Rotate keys:** Set `PROFILE_KEYS="k2:$NEW,k1:$OLD"`, run `bun profiles-cli.ts rotate profiles`, then drop `k1` on all hosts (`PROFILE_KEYS="k2:$NEW"`).
+- **Revoke a leaked profile:** Key rotation only protects future files. End the session **at the site** (sign out all sessions, reset password, or revoke token), then delete `.sealed`.
+- **Alternatives:** Decrypt `age`/`sops` output into memory for `newContext({ storageState })`, use an encrypted volume, or keep sessions in memory via [Fork-mode signed-in jobs](/recipes/scraping-fork-signed-in-jobs).
 
 Next: [A pool of signed-in identities](/recipes/scraping-identity-pool) · [Stored profiles](/scraping/profiles#what-a-profile-file-holds)

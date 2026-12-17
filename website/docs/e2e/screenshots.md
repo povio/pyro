@@ -25,7 +25,8 @@ Names allow letters, digits, `.`, `-`, `_`, `@`, `/` (no `..`).
 | --- | --- | --- |
 | `threshold` | `0` | Per-channel tolerance (`0`–`1`) |
 | `maxDiffPixels` / `maxDiffPixelRatio` | `0` / — | Allowed differing pixel count or fraction (`0`–`1`) |
-| `clip` / `fullPage` | — / `false` | Document CSS-px rect `{ x, y, width, height }` or full document (mutually exclusive with each other and element screenshots) |
+| `clip` | — | Document CSS-px rect `{ x, y, width, height }` (exclusive with `fullPage`/element) |
+| `fullPage` | `false` | Capture full document height (exclusive with `clip`/element) |
 | `dir` | `__screenshots__` beside test file | Baseline directory (resolved from call stack) |
 | `timeout` | step default | Render timeout in ms |
 
@@ -34,7 +35,7 @@ Names allow letters, digits, `.`, `-`, `_`, `@`, `/` (no `..`).
 | Artifact | Purpose |
 | --- | --- |
 | `<dir>/<name>.png` & `<name>.json` | Baseline PNG and `{ sceneHash, width, height }`; commit both |
-| `<dir>/<name>.actual.png` & `<name>.diff.png` | Written on mismatch (red diff); auto-removed on pass—add `*.actual.png` / `*.diff.png` to `.gitignore` |
+| `<dir>/<name>.actual.png` & `<name>.diff.png` | Written on mismatch (red diff); auto-removed on pass (gitignore `*.actual.png` / `*.diff.png`) |
 
 - **Missing baseline:** Writes the first missing PNG/JSON and **fails** the test (`the baseline did not exist; wrote ...`).
 - **Update mode:** Rewrites all reached baselines via `PYRO_UPDATE_SNAPSHOTS=1` (`true`\|`all`\|`changed`), `bun test -u` (`--update-snapshots`), or `pyro e2e -u`.

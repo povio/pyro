@@ -15,13 +15,13 @@ npx pyro run    # or: bunx pyro run (requires Bun on PATH)
 
 | Area | Included | Details |
 | --- | --- | --- |
-| Test runner & fixtures | `test`, `test.describe` modes, hooks, `test.extend`, `test.use`, `test.step`, `test.info()`, retries, timeouts | [Fixtures, hooks and steps](/playwright/fixtures) |
-| Config & CLI | `pyro.config.*` / `playwright.config.*`, `projects`, `dependencies`, `teardown`, `webServer`, `globalSetup`, `--shard`, `-u` | [Config and the test runner](/playwright/runner) |
-| Assertions | Web-first `expect` on locators, pages, and `APIResponse`, plus `.not`, `.soft`, `.poll`, `.configure`, `.extend`, `toPass` | [Assertions](/playwright/assertions) |
-| Library & locators | `chromium.launch()`, `Browser`, `BrowserContext`, `Page`, `Frame`, `Locator`, `FrameLocator`, handles, `devices`, `request` | [Locators](/playwright/locators), [API coverage](/playwright/api-coverage) |
-| Network & HAR | `page.route()`, `context.route()`, `routeFromHAR`, `recordHar`, `waitForRequest` / `waitForResponse`, WebSocket events | [Network, routes and HAR](/playwright/network) |
-| Visual & media | `toHaveScreenshot`, `toMatchSnapshot`, `toMatchAriaSnapshot`, `screenshot`, `video` / `recordVideo` | [Screenshots and snapshots](/playwright/snapshots) |
-| Advanced APIs | `clock`, `coverage`, `ariaSnapshot({ mode: 'ai' })`, `aria-ref=`, CDP sessions, downloads, popups, dialogs | [Clock, coverage, ARIA](/playwright/advanced) |
+| Test runner & fixtures | `test`, `describe` modes, hooks, `extend`, `use`, `step`, `info()`, retries | [Fixtures, hooks and steps](/playwright/fixtures) |
+| Config & CLI | `pyro`/`playwright.config.*`, `projects`, `webServer`, `--shard`, `-u` | [Config and the test runner](/playwright/runner) |
+| Assertions | Web-first `expect`, `.not`, `.soft`, `.poll`, `.configure`, `toPass` | [Assertions](/playwright/assertions) |
+| Library & locators | `chromium`, `Browser`, `Context`, `Page`, `Frame`, `Locator`, `devices` | [Locators](/playwright/locators), [API coverage](/playwright/api-coverage) |
+| Network & HAR | `route()`, `routeFromHAR`, `recordHar`, `waitForRequest`/`Response`, WS | [Network, routes and HAR](/playwright/network) |
+| Visual & media | `toHaveScreenshot`, `toMatchSnapshot`, `toMatchAriaSnapshot`, `video` | [Screenshots and snapshots](/playwright/snapshots) |
+| Advanced APIs | `clock`, `coverage`, `ariaSnapshot`, `aria-ref=`, CDP, dialogs, downloads | [Clock, coverage, ARIA](/playwright/advanced) |
 
 ## Key changes
 
@@ -48,7 +48,7 @@ Pre-booting pages with `use.pyro.boot` turns a test's first `goto` into an in-ap
 
 | Playwright feature | Status |
 | --- | --- |
-| HTML / JUnit / JSON / blob reporters, `merge-reports` | Not available. Reporters are `list`, `line`, `dot`; `reporter` config is ignored. Exit status is `1` on failure. |
+| HTML / JUnit / JSON / blob reporters, `merge-reports` | Unavailable (`list`/`line`/`dot` only; `reporter` ignored; exit `1` on fail). |
 | Trace viewer, `trace` option | Not available. `use.trace` and `context.tracing` methods are no-ops. |
 | UI mode, `--headed`, `--debug` | Print a warning and have no effect; Pyro is headless. |
 | Codegen, inspector, `page.pause()` | Not available; `page.pause()` returns immediately. |

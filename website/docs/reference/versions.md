@@ -81,13 +81,17 @@ Releases ≤ `0.0.33` shipped as `@povio/lightning-panda` (notes use current nam
 
 | Version | Date | Highlights |
 | --- | --- | --- |
-| `0.0.33` | 2026-11-11 | Fork template precompiles static ES modules once (#301); fork timer thread & per-child watchdogs (#300). |
+| `0.0.33` | 2026-11-11 | Fork template precompiles static ES modules (#301); fork watchdogs (#300). |
 | `0.0.32` | 2026-11-11 | `serve --hyphen-digit-breaks` (`PYRO_HYPHEN_DIGIT_BREAKS`) (#299). |
-| `0.0.31` | 2026-11-10 | PDF variable font weights & OpenType text extraction (#292, #294); `@font-face` `unicode-range` (#293); XML script stops (#296); PR WPT gate (#276, #295). |
-| `0.0.30` | 2026-11-10 | `pyro e2e` runner & shared fork profiles (#289); fork CPU optimizations (fast exit, 32 MB JIT, JSC heap growth) (#291). |
+| `0.0.31` | 2026-11-10 | PDF variable fonts & text (#292, #294); `unicode-range` (#293); XML scripts (#296). |
+| `0.0.30` | 2026-11-10 | `pyro e2e` & shared fork profiles (#289); fork CPU optimizations (#291). |
 | `0.0.29` | 2026-11-10 | Exact float round-trip over CDP (#290). |
-| `0.0.27–0.0.28` | 2026-11-10 | Linux x64/arm64 builds (#288, on npm in `0.0.28`); unstyled node viewport invalidation fix. |
-| `0.0.23–0.0.26` | 2026-11-09 | Shared module fetches & SW ownership (`0.0.26`); fork IPC EINTR retry (`0.0.25`); click stability frames (`0.0.24`, #287); cached resource burst fix (`0.0.23`). |
-| `0.0.22` | 2026-11-08 | Playwright drop-in (#278); WPT parity fixes; fast PDF pagination (#282); incremental tables & Blitz/Taffy/Stylo update (#279, #283–#286). |
-| `0.0.17–0.0.21` | 2026-11-02–06 | Mutation-time DOM/CDP sync & masked passwords (`0.0.21`, #272, #274); CI fix (`0.0.20`); fork-capable arm64 npm build (`0.0.19`, #270, #271); JIT DOM & lazy startup (`0.0.18`, #268, #269); first npm release (`0.0.17`). |
+| `0.0.27–0.0.28` | 2026-11-10 | Linux x64/arm64 builds (#288, on npm in `0.0.28`); viewport invalidation fix. |
+| `0.0.26` | 2026-11-09 | Shared module fetches & service worker ownership. |
+| `0.0.24–0.0.25` | 2026-11-09 | Fork IPC EINTR retry (`0.0.25`); click stability frames (`0.0.24`, #287). |
+| `0.0.23` | 2026-11-09 | Cached resource burst fix. |
+| `0.0.22` | 2026-11-08 | Playwright drop-in (#278); fast PDF pagination (#282); Blitz/Stylo update (#279). |
+| `0.0.21` | 2026-11-06 | Mutation-time DOM/CDP sync & masked passwords (#272, #274). |
+| `0.0.19–0.0.20` | 2026-11-04 | Fork-capable arm64 npm build (`0.0.19`, #270, #271); CI fix (`0.0.20`). |
+| `0.0.17–0.0.18` | 2026-11-02 | First npm release (`0.0.17`); JIT DOM & lazy startup (`0.0.18`, #268, #269). |
 | `0.0.1–0.0.16` | 2026-10-20–11-02 | GitHub releases only. |

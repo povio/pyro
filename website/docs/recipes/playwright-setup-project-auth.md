@@ -48,7 +48,7 @@ setup('sign in', async ({ page }) => {
 | `bunx pyro run --project app --no-deps` | Runs `app` only against an existing `storageState` file. |
 | `bunx pyro run todos` | Runs `setup` in full, then `app` files matching `todos` (filters/grep skip dependencies). |
 | `bunx pyro run --shard 1/3` | Runs `setup` in full on each shard, then one-third of `app`. |
-| `PYRO_CONFIG=playwright.config.ts bun test ./e2e/todos.spec.ts` | Runs that file only; dependencies are skipped (`storageState` must already exist and survive server restarts). |
+| `PYRO_CONFIG=playwright.config.ts bun test ./e2e/todos.spec.ts` | Runs that file only; skips dependencies (needs existing, persistent `storageState`). |
 
 ## Variant: `globalSetup`
 

@@ -12,24 +12,56 @@ If you only see `TimeoutError: test timed out after 5000 ms`, raise the test tim
 
 ### Waited until timeout
 
-| Category | Reason | Meaning / Fix |
-| --- | --- | --- |
-| **Locators** | `{...} matched no element` / `matched no frame` / `is not an iframe` / `the frame has no document yet` / `element is detached` | Wrong locator/frame or prior step never transitioned UI; `detached` retries until timeout |
-| **Actionability** | `element is not visible (box ... \| not rendered)` / `outside the viewport` / `<div> intercepts pointer events` / `element is disabled` / `not editable` / `not a checkbox or radio button` / `not an <input type=file>` / `drop target is not visible` / `unknown key` / `cannot type` / `malformed time value` | Fix UI overlay/state or locator (`force: true` skips cover/enabled checks); verify [Keys](/e2e/steps#files-keys) |
-| **Checks** | `expected Text "A", got "B"` / `expected Visible null, got false` / `url is http://…` | Assertion saw wrong text, hidden/missing element, or URL |
-| **Network** | `no matching request yet` / `still in flight` / `last match was {...}` / `N matching requests (M finished), want n` / `N matching requests started, want n` / `matching request status differs` / `context request history was truncated` / `the page has no request log` | Put `check.request` in the same `run` as the triggering action; verify exact path without query string |
-| **Holds/Pages** | `nothing is held under "name" yet` / `held response statuses [...]` / `no popup yet` / `no download yet` / `no page <id> in this context` / `page is gone` / `still on about:blank, its navigation pending` | Missing mock hold, popup/download, or `switchTo` target |
+| Symptom | Meaning / Fix |
+| --- | --- |
+| `{...} matched no element` | Wrong locator, or prior step never transitioned UI |
+| `matched no frame` / `is not an iframe` | Frame locator missed or matched a non-iframe |
+| `the frame has no document yet` | Iframe has no loaded document yet |
+| `element is detached` | Element re-rendered; retries until timeout |
+| `element is not visible (box ... \| not rendered)` | Element hidden or unrendered (`force` does not skip) |
+| `outside the viewport` | Element is outside scrollable viewport or zero-sized |
+| `<div> intercepts pointer events` | Overlay covers target; dismiss it or pass `force: true` |
+| `element is disabled` / `not editable` | Control disabled or readonly (`force` skips enabled) |
+| `not a checkbox or radio button` | `check`/`uncheck` targeted a non-checkable element |
+| `not an <input type=file>` | `upload` needs file input; use `dropFiles` otherwise |
+| `drop target is not visible` | `dropFiles` target is hidden or not rendered |
+| `unknown key` / `cannot type` | Unsupported key name; see [Keys](/e2e/steps#files-keys) |
+| `malformed time value` | Invalid value for `<input type=time>` |
+| `expected Text "A", got "B"` | Assertion saw wrong text within timeout |
+| `expected Visible null, got false` | Element missing (`null`) or hidden (`false`) |
+| `url is http://…` | `waitForUrl` did not observe the expected URL |
+| `no matching request yet` / `still in flight` | Put `check.request` in same `run`; omit query string |
+| `last match was {...}` / `status differs` | Path matched, but status, body, or headers differed |
+| `N matching requests ..., want n` | Wrong request count (check `.count` / `.state`) |
+| `context request history was truncated` | History >2,000 requests; use default `'batch'` scope |
+| `the page has no request log` | Page closed or request logging unavailable |
+| `nothing is held under "name" yet` | `release` ran before a matching request hit `hold` |
+| `held response statuses [...]` | Held passthrough statuses differed from `{ held }` |
+| `no popup yet` / `no download yet` | Action did not open a popup or start a download |
+| `no page <id> in this context` / `page is gone` | `switchTo` target missing or already closed |
+| `still on about:blank, its navigation pending` | Initial navigation never committed before timeout |
 
 ### Immediate failures (no wait)
 
 | Message | Cause |
 | --- | --- |
 | `strict mode violation: {...} matched N elements: ...` | Ambiguous locator; scope, filter, or pick ([Strict mode](/e2e/locators#strict-mode)) |
-| `rejected: <msg>` / `waiting for the promise to settle` | `evaluate` promise rejected or timed out |
-| `waiting for load` / `the navigation failed before its document loaded` / `route needs a document` | `goto`/`reload`/`loaded` failed, or `route` called on `about:blank` |
-| `invalid css selector` / `invalid xpath` / `invalid regex` / `unsupported regex flag` / `unknown variant` | Malformed selector, regex, or wire step |
-| `no profile X: declare it with pyro.profile()` / `no profile X on this server` / `adopting a profile needs pyro serve --fork` | Missing profile or `adopt()` without `--fork` |
-| `read(as, 'css', property) needs the property` / `screenshot name '...'` / `no booted page for X after N ms` / `pyro serve did not start` / `setup and base need serve --fork` / `pool must be between 1 and 8` | Builder, `warm()`, `launch()`, or profile validation error |
+| `rejected: <msg>` | `evaluate` promise rejected |
+| `waiting for the promise to settle` | `evaluate` promise timed out before resolving |
+| `waiting for load` / `the navigation failed before its document loaded` | `goto`, `reload`, or `loaded` navigation failed |
+| `route needs a document` | `route()` called on `about:blank`; use `goto()` first |
+| `invalid css selector` / `invalid xpath` | Malformed CSS or XPath selector |
+| `invalid regex` / `unsupported regex flag` | Malformed `RegExp` pattern or flag |
+| `unknown variant` | Unrecognized wire step object |
+| `no profile X: declare it with pyro.profile()` | Profile not registered on this `Pyro` instance |
+| `no profile X on this server` | Shared-server profile missing on `adopt()` |
+| `adopting a profile needs pyro serve --fork` | `adopt()` called without `--fork` |
+| `setup and base need serve --fork` | `setup` or `base` used without `--fork` |
+| `pool must be between 1 and 8` | Profile `pool` outside `1`–`8` |
+| `read(as, 'css', property) needs the property` | Missing 3rd `prop` arg for `read(..., 'css', prop)` |
+| `screenshot name '...'` | Invalid characters or `..` in `matchScreenshot` name |
+| `no booted page for X after N ms` | `warm()` timed out waiting for profile pages |
+| `pyro serve did not start` | `Pyro.launch()` failed to start or connect |
 
 ## Reading results and requests
 

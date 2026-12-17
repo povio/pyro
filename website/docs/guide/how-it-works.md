@@ -57,10 +57,10 @@ pyro serve --fork --port 9222   # template-forked server; or Pyro.launch() from 
 
 | Subsystem | Implementation |
 | --- | --- |
-| **Runtime & JS** | Rust (V8 forbidden in dependency graph) + JavaScriptCore (patched on Apple silicon & Linux; system framework on Intel Mac). |
+| **Runtime & JS** | Rust (no V8) + JavaScriptCore (patched on Apple silicon & Linux; system on Intel Mac). |
 | **DOM & Styles** | Rust arena DOM (`html5ever`) + Stylo CSS cascade (`getComputedStyle`, `:hover`, media queries). |
 | **Layout & Paint** | Blitz + Taffy (flex, grid, block) + Parley (text) + Vello CPU rasterizer + PDF writer ([Rendering](/guide/rendering)). |
-| **Network & Protocol** | Dedicated HTTP/2 network thread (cookies, CORS, proxies, mocks) + Playwright 1.59-compatible CDP + `Pyro.*`. |
+| **Network & Protocol** | HTTP/2 network thread (cookies, CORS, proxies, mocks) + Playwright 1.59 CDP + `Pyro.*`. |
 
 *(Full module contract: `docs/ARCHITECTURE.md` in the repository.)*
 

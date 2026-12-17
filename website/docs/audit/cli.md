@@ -32,8 +32,8 @@ If positional `[routes...]` are omitted, `pyro audit` starts at `<baseUrl>` and 
 | `--max-clicks <n>` | `15` | Maximum interactive probes per route during `explore`. |
 | `--route-tree <path>` | — | Path to TanStack Router `routeTree.gen.ts` to seed known routes. |
 | `--out <dir>` | — | Directory where `report.html`, `report.md`, `report.json`, and contact sheet PNGs are written. |
-| `--fail-on <severity>` | `serious` | Exit `1` if any deduplicated finding has severity `>=` threshold (`critical`, `serious`, `moderate`, `minor`, `none`). |
-| `--no-safe-mutations` | `false` | Allow `POST`/`PUT`/`PATCH`/`DELETE` requests during `explore` (by default mutating requests are stubbed and destructive button labels are skipped). |
+| `--fail-on <severity>` | `serious` | Exit `1` on findings `>=` severity (`critical`, `serious`, `moderate`, `minor`, `none`). |
+| `--no-safe-mutations` | `false` | Allow `POST`/`PUT`/`PATCH`/`DELETE` in `explore` (stubbed by default). |
 | `--no-screenshots` | `false` | Skip PNG contact sheet generation even when `--out` is set. |
 | `--timeout <ms>` | `25000` | Per-command timeout in milliseconds. |
 | `--json` | `false` | Print the full `AuditReport` JSON to stdout instead of the terminal summary. |

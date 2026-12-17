@@ -14,12 +14,14 @@ await expect(page.getByText('Nothing to do')).toBeVisible();
 
 | Method | Options |
 | --- | --- |
-| `route.fulfill()` | `status`, `headers`, `contentType`, `body` (string/Buffer), `json`, `path`, `response` |
-| `route.continue()` | `url`, `method`, `headers`, `postData` (string/Buffer/object) |
-| `route.abort(code?)` | `aborted`, `accessdenied`, `addressunreachable`, `blockedbyclient`, `blockedbyresponse`, `connectionaborted`, `connectionclosed`, `connectionfailed`, `connectionrefused`, `connectionreset`, `internetdisconnected`, `namenotresolved`, `timedout`, `failed` (default) |
-| `route.fallback()` | Same overrides as `continue()`; passes to next matching route or network |
-| `route.fetch()` | `url`, `method`, `headers`, `postData`, `maxRedirects` → `APIResponse`-like object (`status`, `headers`, `body`, `text`, `json`) |
+| `route.fulfill()` | `status`, `headers`, `contentType`, `body`, `json`, `path`, `response` |
+| `route.continue()` | `url`, `method`, `headers`, `postData` (string, Buffer, or object) |
+| `route.abort(code?)` | Optional error code (defaults to `failed`; see codes below) |
+| `route.fallback()` | Same overrides as `continue()`; passes to next route or network |
+| `route.fetch()` | `url`, `method`, `headers`, `postData`, `maxRedirects` → `APIResponse` |
 | `route.request()` | Intercepted `Request` |
+
+`route.abort()` error codes: `aborted`, `accessdenied`, `addressunreachable`, `blockedbyclient`, `blockedbyresponse`, `connectionaborted`, `connectionclosed`, `connectionfailed`, `connectionrefused`, `connectionreset`, `internetdisconnected`, `namenotresolved`, `timedout`, `failed`. `route.fulfill()` `body` accepts string or `Buffer`.
 
 ```ts
 await page.route('**/api/user', async (route) => {
@@ -57,11 +59,9 @@ Network tracking starts on the first listener, wait, or recorder (in-flight requ
 
 `request` fixture, `page.request`, `context.request`, and `playwright.request.newContext()` return an `APIRequestContext` running `fetch` in the test process with its own cookie jar (cookies are **not** shared with the browser context).
 
-| Method | Options / Notes |
-| --- | --- |
-| `get`, `post`, `put`, `patch`, `delete`, `head`, `fetch` | `params`, `headers`, `data`, `form`, `multipart`, `timeout` (30 s), `failOnStatusCode`, `ignoreHTTPSErrors`, `maxRedirects` (`0` disables; others follow). `maxRetries` ignored. |
-| `newContext(opts)` | `baseURL`, `extraHTTPHeaders`, `storageState` (cookies), `timeout`, `failOnStatusCode`, `ignoreHTTPSErrors`, `userAgent`, `httpCredentials` (`origin`, `send: 'always'`). `proxy` and client certs unsupported. |
-| `storageState({ path })`, `dispose()` | Saves cookies only. |
+- **`get`, `post`, `put`, `patch`, `delete`, `head`, `fetch`:** accept `params`, `headers`, `data`, `form`, `multipart`, `timeout` (30 s), `failOnStatusCode`, `ignoreHTTPSErrors`, and `maxRedirects` (`0` disables; others follow). `maxRetries` is ignored.
+- **`newContext(opts)`:** accepts `baseURL`, `extraHTTPHeaders`, `storageState` (cookies), `timeout`, `failOnStatusCode`, `ignoreHTTPSErrors`, `userAgent`, and `httpCredentials` (`origin`, `send: 'always'`). `proxy` and client certs are unsupported.
+- **`storageState({ path })`, `dispose()`:** saves cookies only.
 
 ## HAR replay and recording
 
@@ -82,10 +82,14 @@ Matches by method, URL, and (on ties) request body; `notFound` defaults to `'abo
 
 | Feature | Support |
 | --- | --- |
-| `extraHTTPHeaders`, `setExtraHTTPHeaders()`, `userAgent`, `offline`, `setOffline()`, `ignoreHTTPSErrors` | Supported (pages and `request` where applicable). |
-| `httpCredentials` | Basic auth once on 401 (scoped to `origin` if set); `request` also supports `send: 'always'`. |
-| `proxy` | HTTP only (`server`, `bypass`, `username`, `password`); SOCKS/HTTPS error; `request` bypasses it. Browser-wide proxy: `use: { pyro: { args: ['--proxy', ...] } }`. |
+| `extraHTTPHeaders`, `setExtraHTTPHeaders()` | Supported on pages and `request`. |
+| `userAgent`, `ignoreHTTPSErrors` | Supported on pages and `request`. |
+| `offline`, `setOffline()` | Supported on browser contexts. |
+| `httpCredentials` | Basic auth once on 401 (`origin` scoped); `request` supports `send: 'always'`. |
+| `proxy` | HTTP only (`server`, `bypass`, `username`, `password`); SOCKS/HTTPS error. |
 | `context.setHTTPCredentials()` | Not supported (deprecated). |
+
+`request` bypasses context `proxy`; for a browser-wide proxy, pass `use: { pyro: { args: ['--proxy', ...] } }`.
 
 ## `storageState` and cookies
 

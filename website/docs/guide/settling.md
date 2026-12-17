@@ -31,7 +31,7 @@ After actions (`click`, `dblclick`, `fill`, `press`, `type`, `check`, `uncheck`,
 | No started request | Finite request started by the action is still in flight |
 | No imminent timer | `setTimeout` due within **50 ms** |
 | No animation frame | Single or double `requestAnimationFrame` callback pending |
-| No observer/scroll work | Queued `ResizeObserver` work, pending `scroll` event, or scroll clamp (`> 0.0.33`; flushed immediately without waiting for frame clock) |
+| No observer/scroll work | Queued `ResizeObserver`, `scroll` event, or scroll clamp (`> 0.0.33`; flushed immediately) |
 | No active navigation | Frame navigation short of `DOMContentLoaded` |
 
 Microtasks always drain before a task ends. **Excluded from settling:** `setInterval`, `setTimeout > 50 ms`, pre-existing in-flight requests (long polls), SSE (`text/event-stream`), open WebSockets, `requestAnimationFrame` loops, paint-only animations (`opacity`, `transform`, colors, shadows, filters; size-changing animations within the limit still settle), and a paused `page.clock`.

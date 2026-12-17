@@ -11,7 +11,7 @@ const pyro = await Pyro.connect('ws://127.0.0.1:9222/', { connections: 4 });
 | Level | Scope | Limit |
 | --- | --- | --- |
 | Server | One `pyro serve` process | Run multiple on distinct ports |
-| Connection | One WebSocket client (`connectOverCDP`, `launch`, `Pyro.connect`, `puppeteer.connect`) = 1 thread + 1 JSC engine | `--cdp-max-connections` (default `16`); excess wait in kernel backlog (including `/json/version`) |
+| Connection | One WebSocket client = 1 OS thread + 1 JSC engine | `--cdp-max-connections` (default `16`; excess queue in backlog) |
 | Context | Isolated cookies, storage, cache, network client | `256` per connection |
 | Page | Tab inside a context (interleaved on its connection's thread) | `256` per connection |
 

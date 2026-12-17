@@ -57,20 +57,22 @@ bun test --timeout 10000 todos.test.ts
 
 | API | Purpose | Notes |
 | --- | --- | --- |
-| `Pyro.launch(opts?)` | Starts `pyro serve` and connects | Uses `opts.bin`, `$PYRO_BIN`, or bundled binary; passes `--parent-pid` so it exits with the test process. Pass `{ args: ['--fork'] }` or `{ connections: 4 }` for parallelism |
+| `Pyro.launch(opts?)` | Starts `pyro serve` and connects | Pass `{ args: ['--fork'] }` or `{ connections: 4 }` for parallelism |
 | `Pyro.connect(wsUrl, opts?)` | Connects to an existing server | Start server with `bunx pyro serve --port 9222` |
 | `pyro.profile(name, opts)` | Pre-boots pages with `localStorage` and viewport | See [Profiles and page pools](/e2e/profiles) |
-| `pyro.page({ as, route, url })` | Acquires a page (blank context if `as` omitted) | `route` uses `pushState` + `popstate` (no reboot); `url` performs a full navigation. Runs as step 0 of the first `run` |
-| `await using page` | Auto-closes the page and context | Required (`Symbol.asyncDispose`) so connections refill their pools; otherwise call `page.close()` in `finally` |
+| `pyro.page({ as, route, url })` | Acquires a page (blank context if `as` omitted) | `route` uses `pushState` (no reboot); `url` navigates at step 0 |
+| `await using page` | Auto-closes the page and context | Required (`Symbol.asyncDispose`) so pools refill; or close in `finally` |
 | `pyro.close()` | Stops the launched browser server | Call in `afterAll` |
+
+`Pyro.launch()` resolves `opts.bin`, `$PYRO_BIN`, or the bundled binary and passes `--parent-pid` so the browser exits with the test process.
 
 ## `page.run(steps)` return value
 
 | Field | Contents |
 | --- | --- |
-| `values` | Map of values captured by `read(as)`, `evaluate(expr, as)`, `download({ as })`, `downloadCount(as)`, and `popup(as)` |
+| `values` | Values captured by `read`, `evaluate`, `download`, `downloadCount`, and `popup` |
 | `results` | Per-step results (`{ actual }`, matched request, `{ settleMs }`, etc.) |
-| `requests` | Every request made during the run (`method`, `url`, `status`, `error`, `ms`, `requestHeaders`, `responseHeaders`, `postData`) |
+| `requests` | Requests made during the run (`method`, `url`, `status`, `error`, `ms`, headers, `postData`) |
 | `screenshots` | Results of `matchScreenshot` steps, keyed by name |
 | `ms` | Total execution time in the browser |
 

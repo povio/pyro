@@ -33,8 +33,8 @@ type TextMatch = string | RegExp;
 | Input | Behavior |
 | --- | --- |
 | `'Save'` | Case-insensitive substring match after whitespace normalization. |
-| `'Save', { exact: true }` | Case-sensitive whole-string match after normalization. For `text()`, matches only where no child also matches. |
-| `/^Save( all)?$/i` | ECMAScript RegExp (`i`, `m`, `s` sent; `g`, `y`, `u` dropped; other flags rejected; `exact` ignored). |
+| `'Save', { exact: true }` | Case-sensitive whole-string match (`text()` picks deepest match only). |
+| `/^Save( all)?$/i` | ECMAScript RegExp (`i`, `m`, `s` kept; `g`, `y`, `u` dropped; `exact` ignored). |
 
 ## Top-level locators {#locators}
 
@@ -43,10 +43,11 @@ type TextMatch = string | RegExp;
 | `css(selector)` | CSS selector |
 | `testId(id, attribute?)` | `[data-testid="id"]` or custom attribute |
 | `text(t, opts?)` | Elements by text (`{ exact?: boolean }`) |
-| `label(t, opts?)` / `placeholder(t, opts?)` | Form controls by `<label>`/`aria-label`/`aria-labelledby` or placeholder |
+| `label(t, opts?)` / `placeholder(t, opts?)` | Controls by `<label>`/`aria-label`/`aria-labelledby` or placeholder |
 | `role(role, name?, opts?)` | ARIA role with optional accessible name and `RoleOptions` |
-| `button`, `link`, `dialog`, `heading`, `textbox`, `checkbox`, `combobox`, `option`, `row`, `cell`, `tab`, `menuitem` | Shorthand `(name?, opts?)` for `role('<kind>', name, opts)` |
 | `inFrame(frame: Locator)` | [`FrameScope`](#frame-scope) inside matching `<iframe>` |
+
+- **Role shorthands** (call as `fn(name?, opts?)` for `role('<kind>', name, opts)`): `button`, `link`, `dialog`, `heading`, `textbox`, `checkbox`, `combobox`, `option`, `row`, `cell`, `tab`, `menuitem`.
 
 ```ts
 type RoleOptions = {
@@ -70,10 +71,12 @@ Immutable builder (`new Locator(spec)`): every method returns a new `Locator` or
 | `visible(v = true)` | Filter to visible (or hidden when `false`) matches. |
 | `hasText(t)` / `hasNotText(t)` | Filter by descendant text match (case-insensitive substring or regex). |
 | `has(inner)` / `hasNot(inner)` | Filter by presence/absence of `inner` match inside. |
-| `nth(i)` / `first()` / `last()` | Pick index (`-1` from end). Subsequent filters apply to the picked match (`of`). |
+| `nth(i)` / `first()` / `last()` | Pick index (`-1` from end); later filters apply to picked match (`of`). |
 | `or(other)` / `and(other)` | Union (document order) or intersection with `other`. |
-| `locator(css)` / `role` / `button` / `link` / `textbox` / `heading` / `text` / `label` / `placeholder` / `testId` | Search inside each match (`within`; `:scope` refers to scope element). |
-| `frame()` / `inFrame(frame)` | Scope inside matched `<iframe>` document (`FrameScope` supports inner selectors + nested `.frame(inner)`). |
+| `locator(css)` | Search inside each match (`within`; `:scope` refers to scope element). |
+| `frame()` / `inFrame(frame)` | Scope inside matched `<iframe>` (`FrameScope` supports inner `.frame()`). |
+
+- **Scoped child builders** (also on `Locator`): `role`, `button`, `link`, `textbox`, `heading`, `text`, `label`, `placeholder`, `testId`.
 
 ### Actions {#actions}
 
@@ -85,13 +88,13 @@ type UploadFile = { name: string; text?: string; base64?: string; mimeType?: str
 
 | Method | Behavior |
 | --- | --- |
-| `click(opts?)` / `dblclick(opts?)` / `hover(opts?)` | Pointer events (`position` relative to element top-left; `force` skips hit test & enabled check). |
-| `fill(value, opts?)` | Focuses editable element, selects all, inserts `value` (`Input.insertText`; `""` clears). |
+| `click(opts?)` / `dblclick(opts?)` / `hover(opts?)` | Pointer events (`position` from top-left; `force` skips hit test & enabled check). |
+| `fill(value, opts?)` | Focuses editable element, selects all, inserts `value` (`""` clears). |
 | `type(text, opts?)` | Focuses element and sends key presses per character. |
 | `press(key, opts?)` | Focuses element and presses key (`Enter`) or chord (`Shift+Tab`, `Control+a`). |
-| `check(opts?)` / `uncheck(opts?)` | Toggles checkbox/radio if needed (clicks visible label if native control is hidden). |
+| `check(opts?)` / `uncheck(opts?)` | Toggles checkbox/radio if needed (clicks label if hidden). |
 | `focus()` / `blur()` | Focuses or blurs element (does not settle). |
-| `upload(files, opts?)` / `dropFiles(files, opts?)` | Sets `<input type=file>` or dispatches drag-drop files (`UploadFile[]` or newline-separated browser-host paths; max 64 MiB/file). |
+| `upload(files, opts?)` / `dropFiles(files, opts?)` | Sets `<input type=file>` or drops files (`UploadFile[]` or paths; max 64 MiB). |
 | `drag(to: Locator, opts?)` | Native drag-and-drop if draggable, else pointer drag. |
 | `wheel(dx, dy, opts?)` | Moves pointer to element and scrolls nearest scrollable container. |
 | `matchScreenshot(name, opts?)` | Compares element box against baseline ([details](#matchscreenshot)). |
@@ -132,25 +135,25 @@ Action results return `{}` or `{ settleMs, settled?, pending? }`. Pointer action
 | Chained method | Effect |
 | --- | --- |
 | `.status(code \| codes[])` | Match HTTP status (e.g. `[200, 304]`). |
-| `.count(n)` | Wait for exactly `n` matches (returns `{ count }` instead of request entry). |
-| `.body(t)` / `.bodyKeys(keys)` | Match UTF-8 body (`TextMatch`) or exact top-level JSON object keys (wire also has `bodyJson`). |
+| `.count(n)` | Wait for exactly `n` matches (returns `{ count }`). |
+| `.body(t)` / `.bodyKeys(keys)` | Match UTF-8 body or exact top-level JSON keys (`bodyJson` on wire). |
 | `.headers(map)` | Match request headers (case-insensitive keys, `TextMatch` values). |
-| `.state('started' \| 'finished')` | `finished` (default) waits for response/error; `started` matches in-flight too. |
-| `.scope('batch' \| 'context')` | `batch` (default: current `run()`) or `context` (includes prior runs on page). |
-| `.responseBody(as?)` | Include `responseBody` (or base64 if `responseBodyBase64: true`) and store in `values[as]`. |
+| `.state('started' \| 'finished')` | `finished` (default) waits for response/error; `started` includes in-flight. |
+| `.scope('batch' \| 'context')` | `batch` (current `run()`, default) or `context` (prior runs too). |
+| `.responseBody(as?)` | Store `responseBody` (or base64 if `responseBodyBase64: true`) in `values[as]`. |
 | `.as(name)` / `.timeout(ms)` | Store matched request in `values[name]` / set step timeout. |
 
 ## Navigation, scripts, and idle {#navigation}
 
 | Step | Behavior |
 | --- | --- |
-| <span id="goto"></span>`goto(url, opts?)` | Full navigation waiting for `'load'` (default) or `'domcontentloaded'` (`opts`: event or `{ waitUntil?, timeout? }`). |
-| <span id="route"></span>`route(url, opts?: ActOptions)` | Same-document `history.pushState` + `popstate`; settles unless `settle: false`. |
+| <span id="goto"></span>`goto(url, opts?)` | Full navigation waiting for `'load'` (default) or `'domcontentloaded'`. |
+| <span id="route"></span>`route(url, opts?: ActOptions)` | Same-document `history.pushState` + `popstate`; settles by default. |
 | <span id="reload"></span>`reload(opts?)` | Reloads document and waits for `load`. |
-| <span id="loaded"></span>`loaded(opts?)` | Waits for current document `load` (skips initial `about:blank` on booting pool pages). |
+| <span id="loaded"></span>`loaded(opts?)` | Waits for current `load` (skips initial `about:blank` on pool pages). |
 | <span id="waitforurl"></span>`waitForUrl(url: TextMatch, opts?)` | Waits until URL matches; returns `{ url }`. |
-| <span id="idle"></span>`idle(opts?)` | Waits until quiet (same criteria as settle, including `scrolls` >0.0.33); never fails (`settled: false, pending` on timeout). |
-| <span id="evaluate"></span>`evaluate(expr, as?, opts?)` | Evaluates in main world, awaits returned promise, stores JSON in `values[as]` (wire supports `call`/`locator`/`all`/`arg`; [`eval`](/reference/pyro-run#eval)). |
+| <span id="idle"></span>`idle(opts?)` | Waits until quiet (`scrolls` >0.0.33); never fails (`settled: false` on cap). |
+| <span id="evaluate"></span>`evaluate(expr, as?, opts?)` | Evaluates in main world, awaits promise, stores JSON in `values[as]` ([`eval`](/reference/pyro-run#eval)). |
 
 ## Network mocks {#mocks}
 
@@ -163,9 +166,10 @@ Action results return `{}` or `{ settleMs, settled?, pending? }`. Pointer action
 | `MockOptions` field | Description |
 | --- | --- |
 | `method`, `status` | Filter HTTP method; response status (default `200`). |
-| `json` / `body` / `contentType` / `headers` | JSON (`application/json`) or text (`text/plain; charset=utf-8`) body (mutually exclusive), override type, headers. |
-| `delay`, `abort`, `times` | Delay ms; `Network.ErrorReason` (`Failed`, `ConnectionRefused`, …; no response fields); max uses (≥ 1). |
-| `passthrough`, `hold`, `patch` | Forward to network; park request/response under `hold`; rewrite `{ status?, headers?, json?, body? }` (`json` uses RFC 7396 merge patch on objects, implies `passthrough`). |
+| `json` / `body` | Mutually exclusive JSON (`application/json`) or text body. |
+| `contentType` / `headers` | Override `Content-Type` header and set response headers. |
+| `delay`, `abort`, `times` | Delay ms; `Network.ErrorReason` (`Failed`, …); max uses (≥ 1). |
+| `passthrough`, `hold`, `patch` | Forward, park under `hold`, or RFC 7396 merge-patch (`patch` implies `passthrough`). |
 
 ## Emulation, downloads, popups, and input {#emulation}
 
@@ -174,12 +178,13 @@ Action results return `{}` or `{ settleMs, settled?, pending? }`. Pointer action
 | Builder | Behavior |
 | --- | --- |
 | `viewport(width, height)` | Resizes viewport (CSS px), fires `resize`, settles (`{ width, height }`). |
-| `media({ colorScheme, reducedMotion?, media? })` | Replaces media emulation (omitted reset to `light`, `no-preference`, `screen`); settles. |
-| <span id="download"></span>`download({ saveTo?, as?, timeout? })` | Waits for next download (`values[as]`: `{ url, filename, size, text?, path?, error? }`; `text` if UTF-8 ≤ 64 KiB). |
+| `media({ colorScheme, reducedMotion?, media? })` | Replaces media emulation (omitted reset to `light`, `no-preference`, `screen`). |
+| <span id="download"></span>`download({ saveTo?, as?, timeout? })` | Waits for next download (`values[as]`: `url`, `filename`, `size`, `text?`, `path?`). |
 | <span id="downloadcount"></span>`downloadCount(as)` | Reads started download count without consuming records. |
-| <span id="popup"></span>`popup(as?, opts?)` / <span id="switchto"></span>`switchTo(target)` | Waits for popup (`{ targetId, url }`) / targets `'main'`, `as` name, or `targetId` for subsequent steps. |
-| <span id="mouse"></span>`mouse(action, opts?)` | Raw viewport mouse (`'click' \| 'dblclick' \| 'move' \| 'down' \| 'up' \| 'wheel'`, `{ x?, y?, button?, deltaX?, deltaY?, steps?, settle?, timeout? }`). `click`/`dblclick`/`move` require `x` and `y`; `steps` 1–1000. |
-| <span id="keyboard"></span>`keyboard.press(key, opts?)` / `.type(text, opts?)` | Dispatches to focused element (`{ modifiers?, settle?, timeout? }`; unknown key fails immediately). |
+| <span id="popup"></span>`popup(as?, opts?)` | Waits for popup (`{ targetId, url }`). |
+| <span id="switchto"></span>`switchTo(target)` | Targets `'main'`, `as` name, or `targetId` for subsequent steps. |
+| <span id="mouse"></span>`mouse(action, opts?)` | Raw viewport mouse (`click`/`dblclick`/`move`/`down`/`up`/`wheel`; `steps` 1–1000). |
+| <span id="keyboard"></span>`keyboard.press(key, opts?)` / `.type(text, opts?)` | Dispatches to focused element (`modifiers`, `settle`, `timeout`; bad key fails). |
 
 ## Screenshots and custom steps {#screenshots}
 
