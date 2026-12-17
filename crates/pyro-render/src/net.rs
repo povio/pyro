@@ -612,11 +612,15 @@ impl Bridge {
             if self.outstanding.load(Ordering::Acquire) == 0 {
                 // A resolve may refresh hover after clearing damage, leaving
                 // another style pass necessary. Only elide a truly clean pass.
+                // For `style_only`, `resolve_style` intentionally leaves layout
+                // damage (`damaged_descendants` / `damage`) intact for the next
+                // geometry query, so check style cleanliness only.
                 let clean = doc.try_root_element().is_some_and(|root| {
                     !root.has_dirty_descendants()
-                        && !root.has_damaged_descendants()
                         && !root.has_snapshot()
-                        && root.damage().is_some_and(|damage| damage.is_empty())
+                        && (style_only
+                            || (!root.has_damaged_descendants()
+                                && root.damage().is_some_and(|damage| damage.is_empty())))
                 });
                 return (waited, passes, clean);
             }

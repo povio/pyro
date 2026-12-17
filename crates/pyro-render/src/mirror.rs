@@ -61,12 +61,20 @@ pub struct MirrorStats {
 #[derive(Default)]
 struct DiffScratch {
     index: FxHashMap<u64, usize>,
-    kids: FxHashMap<u64, Vec<u64>>,
     removed: FxHashSet<u64>,
     replace: FxHashSet<u64>,
     created: FxHashSet<u64>,
     content_dirty: Vec<bool>,
+    visit_keys: Vec<u64>,
+    visit_parents: Vec<u32>,
+    visit_is_textarea: Vec<bool>,
+    visit_first_child: Vec<u32>,
+    visit_last_child: Vec<u32>,
+    visit_next_sibling: Vec<u32>,
+    visit_kids_buf: Vec<u64>,
 }
+
+const NO_CHILD: u32 = u32::MAX;
 
 /// Cache key for the last `Painted` scene hash computed on a `Mirror`.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -174,6 +182,11 @@ pub(crate) struct Mirror {
     /// preserves Stylo computed values, Taffy caches, and Parley inline layouts.
     parked: std::collections::VecDeque<(NodeId, usize)>,
     parked_count: usize,
+    /// Whether `scroll_directions` / `snapped` / `stuck` / `scroll_targets` need to be
+    /// re-pushed into `doc` on the next `apply_animations` (true on new mirror or structural add).
+    pub(crate) scroll_meta_dirty: bool,
+    has_popover_anchors: bool,
+    has_canvas_drawn_transforms: bool,
 }
 
 const PARK_CAP: usize = 8192;
@@ -374,9 +387,21 @@ fn same_kind(doc: &BaseDocument, id: NodeId, kind: &TreeKind) -> bool {
     }
 }
 
+#[inline]
 fn is_reserved_attr(nonce: &str, name: &QualName) -> bool {
-    if blitz_dom::engine_field(nonce, name).is_some() {
-        return true;
+    if name.ns == blitz_dom::ns!() {
+        if nonce == blitz_dom::REJECT_ALL_NONCE {
+            return false;
+        }
+        let local = &*name.local;
+        if !local.starts_with("data-pyro-") {
+            return false;
+        }
+        if nonce.is_empty() {
+            return blitz_dom::ENGINE_FIELDS.contains(&local);
+        }
+        let rest = &local["data-pyro-".len()..];
+        return rest.strip_prefix(nonce).is_some_and(|after| after.starts_with('-') && after.len() > 1);
     }
     if nonce.is_empty() {
         &*name.ns == blitz_dom::PYRO_STATE_NS
@@ -388,20 +413,24 @@ fn is_reserved_attr(nonce: &str, name: &QualName) -> bool {
     }
 }
 
-/// Keys of the children of each node, and of the top level, reusing `kids`.
-fn children_of_into(tree: &Tree, kids: &mut FxHashMap<u64, Vec<u64>>) -> Vec<u64> {
-    for v in kids.values_mut() {
-        v.clear();
-    }
-    let mut top = Vec::new();
-    for n in &tree.nodes {
-        if n.parent == TOP {
-            top.push(n.key);
-        } else {
-            kids.entry(tree.nodes[n.parent as usize].key).or_default().push(n.key);
+fn children_match_tree_linked(
+    doc: &BaseDocument,
+    keys: &[(NodeId, u64)],
+    id: NodeId,
+    first_child: u32,
+    next_sibling: &[u32],
+    nodes: &[TreeNode],
+) -> bool {
+    let Some(node) = doc.get_node(id) else { return false };
+    let mut c = first_child;
+    for &cid in &node.children {
+        let Some(k) = key_of_in(keys, cid) else { continue };
+        if c == NO_CHILD || nodes[c as usize].key != k {
+            return false;
         }
+        c = next_sibling[c as usize];
     }
-    top
+    c == NO_CHILD
 }
 
 #[inline]
@@ -432,6 +461,26 @@ fn children_match(doc: &BaseDocument, keys: &[(NodeId, u64)], id: NodeId, want: 
     let Some(node) = doc.get_node(id) else { return false };
     // Preserve unkeyed synthetic children created by blitz-dom (e.g. button `<input>` label text).
     node.children.iter().filter_map(|&cid| key_of_in(keys, cid)).eq(want.iter().copied())
+}
+
+fn children_match_linked(
+    doc: &BaseDocument,
+    keys: &[(NodeId, u64)],
+    id: NodeId,
+    first_child: u32,
+    next_sibling: &[u32],
+    visit_keys: &[u64],
+) -> bool {
+    let Some(node) = doc.get_node(id) else { return false };
+    let mut c = first_child;
+    for &cid in &node.children {
+        let Some(k) = key_of_in(keys, cid) else { continue };
+        if c == NO_CHILD || visit_keys[c as usize] != k {
+            return false;
+        }
+        c = next_sibling[c as usize];
+    }
+    c == NO_CHILD
 }
 
 impl Mirror {
@@ -468,10 +517,13 @@ impl Mirror {
         let mut extra_nodes: FxHashMap<u64, NodeId> = FxHashMap::default();
         {
             let mut m = doc.mutate();
-            let mut ids = Vec::with_capacity(tree.nodes.len());
+            let n_nodes = tree.nodes.len();
+            let mut ids = Vec::with_capacity(n_nodes);
             let mut top_ids: Vec<NodeId> = Vec::new();
-            let mut child_ids: Vec<Vec<NodeId>> = vec![Vec::new(); tree.nodes.len()];
-            for n in &tree.nodes {
+            let mut first_child = vec![NO_CHILD; n_nodes];
+            let mut last_child = vec![NO_CHILD; n_nodes];
+            let mut next_sibling = vec![NO_CHILD; n_nodes];
+            for (idx, n) in tree.nodes.iter().enumerate() {
                 if lookup_node(&dom_slots, &extra_nodes, n.key).is_some() {
                     return Err(Rebuild::Malformed);
                 }
@@ -479,16 +531,33 @@ impl Mirror {
                 ids.push(id);
                 match n.parent {
                     TOP => top_ids.push(id),
-                    p => child_ids[p as usize].push(id),
+                    p => {
+                        let p = p as usize;
+                        let idx_u = idx as u32;
+                        let prev = last_child[p];
+                        if prev == NO_CHILD {
+                            first_child[p] = idx_u;
+                        } else {
+                            next_sibling[prev as usize] = idx_u;
+                        }
+                        last_child[p] = idx_u;
+                    }
                 }
                 set_key(&mut keys, &mut dom_slots, &mut extra_nodes, id, Some(n.key));
             }
             if !top_ids.is_empty() {
                 m.append_children(root, &top_ids);
             }
-            for (i, cids) in child_ids.iter().enumerate() {
-                if !cids.is_empty() {
-                    m.append_children(ids[i], cids);
+            let mut buf: Vec<NodeId> = Vec::new();
+            for i in 0..n_nodes {
+                let mut c = first_child[i];
+                if c != NO_CHILD {
+                    buf.clear();
+                    while c != NO_CHILD {
+                        buf.push(ids[c as usize]);
+                        c = next_sibling[c as usize];
+                    }
+                    m.append_children(ids[i], &buf);
                 }
             }
         }
@@ -526,6 +595,9 @@ impl Mirror {
             hit_special_nodes: std::cell::RefCell::new(None),
             parked: std::collections::VecDeque::new(),
             parked_count: 0,
+            scroll_meta_dirty: true,
+            has_popover_anchors: false,
+            has_canvas_drawn_transforms: false,
         };
         mirror.debug_check_keys();
         Ok(mirror)
@@ -579,7 +651,9 @@ impl Mirror {
             let mut m = doc.mutate();
             let mut ids: Vec<NodeId> = Vec::new();
             let mut top_ids: Vec<NodeId> = Vec::new();
-            let mut child_ids: Vec<Vec<NodeId>> = Vec::new();
+            let mut first_child: Vec<u32> = Vec::new();
+            let mut last_child: Vec<u32> = Vec::new();
+            let mut next_sibling: Vec<u32> = Vec::new();
             let visited_sheets = visit_fn(&mut |vn| {
                 if malformed {
                     return;
@@ -613,15 +687,25 @@ impl Mirror {
                         (key, parent, id)
                     }
                 };
+                let idx = ids.len() as u32;
                 ids.push(id);
-                child_ids.push(Vec::new());
+                first_child.push(NO_CHILD);
+                last_child.push(NO_CHILD);
+                next_sibling.push(NO_CHILD);
                 match parent {
                     TOP => {
                         top.push(key);
                         top_ids.push(id);
                     }
                     p => {
-                        child_ids[p as usize].push(id);
+                        let p = p as usize;
+                        let prev = last_child[p];
+                        if prev == NO_CHILD {
+                            first_child[p] = idx;
+                        } else {
+                            next_sibling[prev as usize] = idx;
+                        }
+                        last_child[p] = idx;
                     }
                 }
                 set_key(&mut keys, &mut dom_slots, &mut extra_nodes, id, Some(key));
@@ -636,9 +720,16 @@ impl Mirror {
             if !top_ids.is_empty() {
                 m.append_children(root, &top_ids);
             }
-            for (i, cids) in child_ids.iter().enumerate() {
-                if !cids.is_empty() {
-                    m.append_children(ids[i], cids);
+            let mut buf: Vec<NodeId> = Vec::new();
+            for i in 0..ids.len() {
+                let mut c = first_child[i];
+                if c != NO_CHILD {
+                    buf.clear();
+                    while c != NO_CHILD {
+                        buf.push(ids[c as usize]);
+                        c = next_sibling[c as usize];
+                    }
+                    m.append_children(ids[i], &buf);
                 }
             }
         }
@@ -676,6 +767,9 @@ impl Mirror {
             hit_special_nodes: std::cell::RefCell::new(None),
             parked: std::collections::VecDeque::new(),
             parked_count: 0,
+            scroll_meta_dirty: true,
+            has_popover_anchors: false,
+            has_canvas_drawn_transforms: false,
         };
         mirror.debug_check_keys();
         Ok(mirror)
@@ -724,8 +818,11 @@ impl Mirror {
     /// Gives the document the current scroll targets in `targets` (by key; `u64::MAX`: the
     /// viewport's, which is the root element's), for scroll marker selection.
     pub(crate) fn set_popover_anchors(&mut self, pairs: &[(u64, u64)]) {
+        if pairs.is_empty() && !self.has_popover_anchors && self.interest_popover_anchors.is_empty() {
+            return;
+        }
         self.interest_popover_anchors.clear();
-        let anchors = pairs
+        let anchors: HashMap<NodeId, NodeId> = pairs
             .iter()
             .filter_map(|&(popover, source)| {
                 let popover_id = self.node(popover)?;
@@ -739,14 +836,19 @@ impl Mirror {
                 Some((popover_id, source_id))
             })
             .collect();
+        self.has_popover_anchors = !anchors.is_empty();
         self.doc.set_popover_anchors(anchors);
     }
 
     pub(crate) fn set_canvas_drawn_transforms(&mut self, items: &[(u64, u64, [f64; 6])]) {
-        let transforms = items
+        if items.is_empty() && !self.has_canvas_drawn_transforms {
+            return;
+        }
+        let transforms: HashMap<NodeId, (NodeId, [f64; 6])> = items
             .iter()
             .filter_map(|&(el, canvas, mat)| Some((self.node(el)?, (self.node(canvas)?, mat))))
             .collect();
+        self.has_canvas_drawn_transforms = !transforms.is_empty();
         self.doc.set_canvas_drawn_transforms(transforms);
     }
 
@@ -1061,10 +1163,30 @@ impl Mirror {
 
         scratch.index.clear();
         scratch.index.reserve(new.len().saturating_sub(scratch.index.capacity()));
+        scratch.visit_first_child.clear();
+        scratch.visit_first_child.resize(new.len(), NO_CHILD);
+        scratch.visit_last_child.clear();
+        scratch.visit_last_child.resize(new.len(), NO_CHILD);
+        scratch.visit_next_sibling.clear();
+        scratch.visit_next_sibling.resize(new.len(), NO_CHILD);
+        let mut top = Vec::new();
         let mut has_textarea = false;
         for (i, n) in new.iter().enumerate() {
             if scratch.index.insert(n.key, i).is_some() {
                 return Err(Rebuild::Malformed);
+            }
+            if n.parent == TOP {
+                top.push(n.key);
+            } else {
+                let p = n.parent as usize;
+                let idx_u = i as u32;
+                let prev = scratch.visit_last_child[p];
+                if prev == NO_CHILD {
+                    scratch.visit_first_child[p] = idx_u;
+                } else {
+                    scratch.visit_next_sibling[prev as usize] = idx_u;
+                }
+                scratch.visit_last_child[p] = idx_u;
             }
             if !has_textarea {
                 if let TreeKind::Element { name, .. } = &n.kind {
@@ -1074,7 +1196,6 @@ impl Mirror {
                 }
             }
         }
-        let top = children_of_into(tree, &mut scratch.kids);
 
         // Gone, or now a node of another kind under the same key.
         let mut old_len = 0usize;
@@ -1096,7 +1217,6 @@ impl Mirror {
         // replaced when they change: a `<textarea>` (its editor takes the
         // text) and an `<input>` whose type changed. Their children are kept
         // and moved into the new element.
-        let empty = Vec::new();
         scratch.replace.clear();
         scratch.content_dirty.clear();
         scratch.content_dirty.resize(new.len(), false);
@@ -1106,7 +1226,19 @@ impl Mirror {
                 Some(id) => {
                     let cd = differs(doc, id, &n.kind);
                     scratch.content_dirty[i] = cd;
-                    (cd, !children_match(doc, keys, id, scratch.kids.get(&n.key).unwrap_or(&empty)))
+                    let ch = if has_textarea && !cd {
+                        !children_match_tree_linked(
+                            doc,
+                            keys,
+                            id,
+                            scratch.visit_first_child[i],
+                            &scratch.visit_next_sibling,
+                            new,
+                        )
+                    } else {
+                        false
+                    };
+                    (cd, ch)
                 }
             };
             if !(content_dirty || children_dirty) {
@@ -1236,16 +1368,40 @@ impl Mirror {
         // top-down, as a parser would).
         let root = m.doc.root_node().id;
         // A replaced node keeps its key: its parent's key list looks the same.
-        let renewed = |want: &[u64]| want.iter().any(|k| scratch.created.contains(k));
-        if *old_top != top || renewed(&top) {
+        let has_created = !scratch.created.is_empty();
+        if *old_top != top || (has_created && top.iter().any(|k| scratch.created.contains(k))) {
             mutations += reorder(&mut m, root, &top, keys, dom_slots, extra_nodes);
-            *old_top = top.clone();
+            *old_top = top;
         }
-        for n in new {
-            let want = scratch.kids.get(&n.key).unwrap_or(&empty);
+        for (i, n) in new.iter().enumerate() {
             let id = lookup_node(dom_slots, extra_nodes, n.key).expect("entry");
-            if !children_match(m.doc, keys, id, want) || renewed(want) {
-                mutations += reorder(&mut m, id, want, keys, dom_slots, extra_nodes);
+            let first = scratch.visit_first_child[i];
+            let mut need_reorder = !children_match_tree_linked(
+                m.doc,
+                keys,
+                id,
+                first,
+                &scratch.visit_next_sibling,
+                new,
+            );
+            if !need_reorder && has_created {
+                let mut c = first;
+                while c != NO_CHILD {
+                    if scratch.created.contains(&new[c as usize].key) {
+                        need_reorder = true;
+                        break;
+                    }
+                    c = scratch.visit_next_sibling[c as usize];
+                }
+            }
+            if need_reorder {
+                scratch.visit_kids_buf.clear();
+                let mut c = first;
+                while c != NO_CHILD {
+                    scratch.visit_kids_buf.push(new[c as usize].key);
+                    c = scratch.visit_next_sibling[c as usize];
+                }
+                mutations += reorder(&mut m, id, &scratch.visit_kids_buf, keys, dom_slots, extra_nodes);
             }
         }
 
@@ -1295,12 +1451,7 @@ impl Mirror {
         let Mirror { doc, keys, dom_slots, extra_nodes, top: old_top, scratch, .. } = self;
 
         let nonce = doc.snapshot_nonce().to_owned();
-        let mut new_keys: Vec<u64> = Vec::new();
-        let mut parents: Vec<u32> = Vec::new();
         let mut kinds: Vec<Option<TreeKind>> = Vec::new();
-        let mut content_dirty: Vec<bool> = Vec::new();
-        let mut is_textarea_node: Vec<bool> = Vec::new();
-        let mut kids: Vec<Vec<u64>> = Vec::new();
         let mut top: Vec<u64> = Vec::new();
         let mut links: Vec<(u64, String, String)> = Vec::new();
         let mut has_textarea = false;
@@ -1308,6 +1459,13 @@ impl Mirror {
 
         scratch.index.clear();
         scratch.replace.clear();
+        scratch.visit_keys.clear();
+        scratch.visit_parents.clear();
+        scratch.content_dirty.clear();
+        scratch.visit_is_textarea.clear();
+        scratch.visit_first_child.clear();
+        scratch.visit_last_child.clear();
+        scratch.visit_next_sibling.clear();
 
         let sheets = visit_fn(&mut |vn| {
             if malformed {
@@ -1317,17 +1475,29 @@ impl Mirror {
                 VisitNode::Text { key, parent, .. } => (*key, *parent),
                 VisitNode::Element { key, parent, .. } => (*key, *parent),
             };
-            let idx = new_keys.len();
+            let idx = scratch.visit_keys.len();
             if scratch.index.insert(key, idx).is_some() {
                 malformed = true;
                 return;
             }
-            new_keys.push(key);
-            parents.push(parent);
-            kids.push(Vec::new());
+            scratch.visit_keys.push(key);
+            scratch.visit_parents.push(parent);
+            scratch.visit_first_child.push(NO_CHILD);
+            scratch.visit_last_child.push(NO_CHILD);
+            scratch.visit_next_sibling.push(NO_CHILD);
             match parent {
                 TOP => top.push(key),
-                p => kids[p as usize].push(key),
+                p => {
+                    let p = p as usize;
+                    let idx_u = idx as u32;
+                    let prev = scratch.visit_last_child[p];
+                    if prev == NO_CHILD {
+                        scratch.visit_first_child[p] = idx_u;
+                    } else {
+                        scratch.visit_next_sibling[prev as usize] = idx_u;
+                    }
+                    scratch.visit_last_child[p] = idx_u;
+                }
             }
 
             let existing = lookup_node(dom_slots, extra_nodes, key);
@@ -1365,7 +1535,7 @@ impl Mirror {
                     }
                 }
             }
-            is_textarea_node.push(is_ta);
+            scratch.visit_is_textarea.push(is_ta);
 
             let (dirty, need_kind) = match existing {
                 Some(id) if same_kind_visit(doc, id, &vn) => {
@@ -1374,7 +1544,7 @@ impl Mirror {
                 }
                 _ => (true, true),
             };
-            content_dirty.push(dirty);
+            scratch.content_dirty.push(dirty);
             kinds.push(need_kind.then(|| visit_to_tree_kind(&vn)));
         });
 
@@ -1414,11 +1584,18 @@ impl Mirror {
 
         // The `<textarea>` of a changed text node or child list.
         if has_textarea {
-            for (i, &key) in new_keys.iter().enumerate() {
-                let cd = content_dirty[i];
+            for (i, &key) in scratch.visit_keys.iter().enumerate() {
+                let cd = scratch.content_dirty[i];
                 let ch_dirty = match lookup_node(dom_slots, extra_nodes, key) {
                     None => true,
-                    Some(id) => !children_match(doc, keys, id, &kids[i]),
+                    Some(id) => !children_match_linked(
+                        doc,
+                        keys,
+                        id,
+                        scratch.visit_first_child[i],
+                        &scratch.visit_next_sibling,
+                        &scratch.visit_keys,
+                    ),
                 };
                 if !(cd || ch_dirty) {
                     continue;
@@ -1426,10 +1603,10 @@ impl Mirror {
                 let mut outer = None;
                 let mut j = i as u32;
                 while j != TOP {
-                    if is_textarea_node[j as usize] {
-                        outer = Some(new_keys[j as usize]);
+                    if scratch.visit_is_textarea[j as usize] {
+                        outer = Some(scratch.visit_keys[j as usize]);
                     }
-                    j = parents[j as usize];
+                    j = scratch.visit_parents[j as usize];
                 }
                 if let Some(k) = outer.filter(|&k| lookup_node(dom_slots, extra_nodes, k).is_some()) {
                     scratch.replace.insert(k);
@@ -1438,11 +1615,12 @@ impl Mirror {
         }
 
         scratch.removed.extend(scratch.replace.iter().copied());
-        let created_count = new_keys
+        let created_count = scratch
+            .visit_keys
             .iter()
             .filter(|k| lookup_node(dom_slots, extra_nodes, **k).is_none() || scratch.removed.contains(*k))
             .count();
-        if (scratch.removed.len() + created_count) * 2 > new_keys.len().max(old_len) {
+        if (scratch.removed.len() + created_count) * 2 > scratch.visit_keys.len().max(old_len) {
             return Err(Rebuild::Changes);
         }
 
@@ -1506,7 +1684,7 @@ impl Mirror {
 
         // 2. Create new nodes, update changed ones.
         scratch.created.clear();
-        for (i, &key) in new_keys.iter().enumerate() {
+        for (i, &key) in scratch.visit_keys.iter().enumerate() {
             match lookup_node(dom_slots, extra_nodes, key) {
                 None => {
                     scratch.created.insert(key);
@@ -1516,7 +1694,7 @@ impl Mirror {
                     mutations += 1;
                 }
                 Some(id) => {
-                    if content_dirty[i] {
+                    if scratch.content_dirty[i] {
                         let kind = kinds[i].as_ref().expect("dirty node has kind");
                         update_known_dirty(&mut m, id, kind);
                         mutations += 1;
@@ -1527,16 +1705,42 @@ impl Mirror {
 
         // 3. Children in order, parents first.
         let root = m.doc.root_node().id;
-        let renewed = |want: &[u64]| want.iter().any(|k| scratch.created.contains(k));
-        if *old_top != top || renewed(&top) {
+        let has_created = !scratch.created.is_empty();
+        if *old_top != top || (has_created && top.iter().any(|k| scratch.created.contains(k))) {
             mutations += reorder(&mut m, root, &top, keys, dom_slots, extra_nodes);
             *old_top = top;
         }
-        for (i, &key) in new_keys.iter().enumerate() {
-            let want = &kids[i];
+        for i in 0..scratch.visit_keys.len() {
+            let key = scratch.visit_keys[i];
             let id = lookup_node(dom_slots, extra_nodes, key).expect("entry");
-            if !children_match(m.doc, keys, id, want) || renewed(want) {
-                mutations += reorder(&mut m, id, want, keys, dom_slots, extra_nodes);
+            let first = scratch.visit_first_child[i];
+            let matches = children_match_linked(
+                m.doc,
+                keys,
+                id,
+                first,
+                &scratch.visit_next_sibling,
+                &scratch.visit_keys,
+            );
+            let mut need_reorder = !matches;
+            if !need_reorder && has_created {
+                let mut c = first;
+                while c != NO_CHILD {
+                    if scratch.created.contains(&scratch.visit_keys[c as usize]) {
+                        need_reorder = true;
+                        break;
+                    }
+                    c = scratch.visit_next_sibling[c as usize];
+                }
+            }
+            if need_reorder {
+                scratch.visit_kids_buf.clear();
+                let mut c = first;
+                while c != NO_CHILD {
+                    scratch.visit_kids_buf.push(scratch.visit_keys[c as usize]);
+                    c = scratch.visit_next_sibling[c as usize];
+                }
+                mutations += reorder(&mut m, id, &scratch.visit_kids_buf, keys, dom_slots, extra_nodes);
             }
         }
 
@@ -1753,45 +1957,57 @@ impl Mirror {
                             Some(id) => mutations += update(&mut m, id, &n.kind) as u32,
                         }
                     }
-                    let mut kids_of: FxHashMap<u64, Vec<u64>> = FxHashMap::default();
-                    for n in sub {
-                        let p = if n.parent == TOP { None } else { Some(sub[n.parent as usize].key) };
-                        if let Some(p) = p {
-                            kids_of.entry(p).or_default().push(n.key);
+                    if sub.len() > 1 {
+                        let mut kids_of: FxHashMap<u64, Vec<u64>> = FxHashMap::default();
+                        for n in sub {
+                            if n.parent != TOP {
+                                kids_of.entry(sub[n.parent as usize].key).or_default().push(n.key);
+                            }
                         }
-                    }
-                    for n in sub {
-                        let want = kids_of.remove(&n.key).unwrap_or_default();
+                        for n in sub {
+                            let want = kids_of.remove(&n.key).unwrap_or_default();
+                            let id = lookup_node(dom_slots, extra_nodes, n.key).expect("entry");
+                            if children_match(m.doc, keys, id, &want) {
+                                continue;
+                            }
+                            mutations += reorder_and_record(
+                                &mut m,
+                                id,
+                                &want,
+                                keys,
+                                dom_slots,
+                                extra_nodes,
+                                Some((&mut dropped, Some(n.key))),
+                            );
+                        }
+                    } else if let Some(n) = sub.first() {
                         let id = lookup_node(dom_slots, extra_nodes, n.key).expect("entry");
-                        if children_match(m.doc, keys, id, &want) {
-                            continue;
+                        if !children_match(m.doc, keys, id, &[]) {
+                            mutations += reorder_and_record(
+                                &mut m,
+                                id,
+                                &[],
+                                keys,
+                                dom_slots,
+                                extra_nodes,
+                                Some((&mut dropped, Some(n.key))),
+                            );
                         }
-                        let old_kids: Vec<u64> =
-                            m.child_ids(id).iter().filter_map(|&cid| key_of_in(keys, cid)).collect();
-                        for old in missing_from(&old_kids, &want) {
-                            dropped.push((old, Some(n.key)));
-                        }
-                        mutations += reorder(&mut m, id, &want, keys, dom_slots, extra_nodes);
                     }
                     // The parent's own list.
                     let pid = match parent {
-                        Some(p) => {
-                            let pid = lookup_node(dom_slots, extra_nodes, *p).expect("entry");
-                            let old_kids: Vec<u64> =
-                                m.child_ids(pid).iter().filter_map(|&cid| key_of_in(keys, cid)).collect();
-                            for k in missing_from(&old_kids, kids) {
-                                dropped.push((k, *parent));
-                            }
-                            pid
-                        }
-                        None => {
-                            for k in missing_from(top, kids) {
-                                dropped.push((k, None));
-                            }
-                            m.doc.root_node().id
-                        }
+                        Some(p) => lookup_node(dom_slots, extra_nodes, *p).expect("entry"),
+                        None => m.doc.root_node().id,
                     };
-                    mutations += reorder(&mut m, pid, kids, keys, dom_slots, extra_nodes);
+                    mutations += reorder_and_record(
+                        &mut m,
+                        pid,
+                        kids,
+                        keys,
+                        dom_slots,
+                        extra_nodes,
+                        Some((&mut dropped, *parent)),
+                    );
                     if parent.is_none() {
                         top.clone_from(kids);
                     }
@@ -1861,26 +2077,6 @@ fn needs_replacing_doc(doc: &BaseDocument, id: NodeId, kind: &TreeKind) -> bool 
         return false;
     }
     now != before
-}
-
-/// The keys of `old` that are not in `new`, in `old`'s order. Keys are
-/// unique within a list, so the two lists' common prefix and suffix hold
-/// none of them: only what lies between is compared, and an append, or an
-/// edit near either end, of a long children list costs what changed, not
-/// `old.len() * new.len()`.
-fn missing_from(old: &[u64], new: &[u64]) -> Vec<u64> {
-    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
-    let (old, new) = (&old[prefix..], &new[prefix..]);
-    let suffix = old.iter().rev().zip(new.iter().rev()).take_while(|(a, b)| a == b).count();
-    let (old, new) = (&old[..old.len() - suffix], &new[..new.len() - suffix]);
-    if old.is_empty() {
-        return Vec::new();
-    }
-    if old.len().saturating_mul(new.len()) <= 256 {
-        return old.iter().copied().filter(|k| !new.contains(k)).collect();
-    }
-    let new: FxHashSet<u64> = new.iter().copied().collect();
-    old.iter().copied().filter(|k| !new.contains(k)).collect()
 }
 
 /// Max `dom_slots` index for O(1) dense lookup (guards against arbitrary synthetic/test keys).
@@ -2129,9 +2325,25 @@ fn reorder(
     dom_slots: &[(u32, NodeId)],
     extra_nodes: &FxHashMap<u64, NodeId>,
 ) -> u32 {
+    reorder_and_record(m, parent, want, keys, dom_slots, extra_nodes, None)
+}
+
+fn reorder_and_record(
+    m: &mut DocumentMutator<'_>,
+    parent: NodeId,
+    want: &[u64],
+    keys: &[(NodeId, u64)],
+    dom_slots: &[(u32, NodeId)],
+    extra_nodes: &FxHashMap<u64, NodeId>,
+    mut dropped: Option<(&mut Vec<(u64, Option<u64>)>, Option<u64>)>,
+) -> u32 {
     let want: Vec<NodeId> = want.iter().map(|&k| lookup_node(dom_slots, extra_nodes, k).expect("entry")).collect();
     // Only manage mirrored (keyed) children; leave blitz-dom's unkeyed synthetic children (e.g. button labels) untouched.
-    let have: Vec<NodeId> = m.child_ids(parent).into_iter().filter(|&cid| key_of_in(keys, cid).is_some()).collect();
+    let have: Vec<NodeId> = m
+        .doc
+        .get_node(parent)
+        .map(|n| n.children.iter().copied().filter(|&cid| key_of_in(keys, cid).is_some()).collect())
+        .unwrap_or_default();
     if have == want {
         return 0;
     }
@@ -2140,6 +2352,13 @@ fn reorder(
         return 1;
     }
     if want.is_empty() {
+        if let Some((out, pkey)) = dropped.as_mut() {
+            for &id in &have {
+                if let Some(k) = key_of_in(keys, id) {
+                    out.push((k, *pkey));
+                }
+            }
+        }
         let ops = have.len() as u32;
         if have.len() > 1 {
             m.remove_nodes(parent, &have);
@@ -2150,16 +2369,61 @@ fn reorder(
         }
         return ops;
     }
-    if have.len() < want.len() && want[..have.len()] == have[..] {
-        m.append_children(parent, &want[have.len()..]);
+    // Strip unchanged common prefix and suffix so single/local edits in long child lists
+    // avoid hash-set/hash-map/LIS work over the entire list.
+    let min_len = have.len().min(want.len());
+    let mut prefix = 0usize;
+    while prefix < min_len && have[prefix] == want[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while prefix + suffix < min_len && have[have.len() - 1 - suffix] == want[want.len() - 1 - suffix] {
+        suffix += 1;
+    }
+    let have_mid = &have[prefix..have.len() - suffix];
+    let want_mid = &want[prefix..want.len() - suffix];
+    let after_mid = (suffix > 0).then(|| want[want.len() - suffix]);
+
+    if have_mid.is_empty() {
+        // Pure insertion of `want_mid` before `after_mid` (or at tail).
+        match after_mid {
+            Some(next) => m.insert_nodes_before(next, want_mid),
+            None => m.append_children(parent, want_mid),
+        }
+        debug_assert_eq!(
+            m.child_ids(parent).into_iter().filter(|&cid| key_of_in(keys, cid).is_some()).collect::<Vec<_>>(),
+            want
+        );
         return 1;
     }
-    let wanted: FxHashSet<NodeId> = want.iter().copied().collect();
+    if want_mid.is_empty() {
+        // Pure removal of `have_mid`.
+        if let Some((out, pkey)) = dropped.as_mut() {
+            for &id in have_mid {
+                if let Some(k) = key_of_in(keys, id) {
+                    out.push((k, *pkey));
+                }
+            }
+        }
+        let ops = have_mid.len() as u32;
+        if have_mid.len() > 1 {
+            m.remove_nodes(parent, have_mid);
+        } else {
+            m.remove_node(have_mid[0]);
+        }
+        debug_assert_eq!(
+            m.child_ids(parent).into_iter().filter(|&cid| key_of_in(keys, cid).is_some()).collect::<Vec<_>>(),
+            want
+        );
+        return ops;
+    }
+
+    let wanted: FxHashSet<NodeId> = want_mid.iter().copied().collect();
     let mut ops = 0;
-    // Position of each staying child among the staying children.
+    // Position of each staying child among the staying children in the changed slice.
     let mut current: FxHashMap<NodeId, usize> = FxHashMap::default();
     let mut leaving: Vec<NodeId> = Vec::new();
-    for id in have {
+    for &id in have_mid {
         if wanted.contains(&id) {
             let next = current.len();
             current.insert(id, next);
@@ -2167,18 +2431,25 @@ fn reorder(
             leaving.push(id);
         }
     }
-    let at: Vec<Option<usize>> = want.iter().map(|id| current.get(id).copied()).collect();
+    if let Some((out, pkey)) = dropped.as_mut() {
+        for &id in &leaving {
+            if let Some(k) = key_of_in(keys, id) {
+                out.push((k, *pkey));
+            }
+        }
+    }
+    let at: Vec<Option<usize>> = want_mid.iter().map(|id| current.get(id).copied()).collect();
     let keep = longest_increasing(&at);
-    // Keep leaving children attached until after `want` is placed so nodes moved
+    // Keep leaving children attached until after `want_mid` is placed so nodes moved
     // out of a leaving subtree stay connected (preserve focus/selection/state).
     // When nothing is kept and `leaving` is non-empty, insert before `leaving[0]`
-    // so `leaving.into_iter().rev()` pops from the tail of `parent.children` in O(1).
+    // so `leaving.into_iter().rev()` pops cleanly.
     let no_kept = keep.iter().all(|&k| !k);
     if no_kept && !leaving.is_empty() {
-        m.insert_nodes_before(leaving[0], &want);
-        ops += want.len() as u32;
+        m.insert_nodes_before(leaving[0], want_mid);
+        ops += want_mid.len() as u32;
     } else {
-        let mut i = want.len();
+        let mut i = want_mid.len();
         while i > 0 {
             if keep[i - 1] {
                 i -= 1;
@@ -2188,9 +2459,9 @@ fn reorder(
             while start > 0 && !keep[start - 1] {
                 start -= 1;
             }
-            match want.get(i) {
-                Some(&next) => m.insert_nodes_before(next, &want[start..i]),
-                None => m.append_children(parent, &want[start..i]),
+            match want_mid.get(i).copied().or(after_mid) {
+                Some(next) => m.insert_nodes_before(next, &want_mid[start..i]),
+                None => m.append_children(parent, &want_mid[start..i]),
             }
             ops += (i - start) as u32;
             i = start;

@@ -2262,12 +2262,22 @@ impl Renderer {
     pub fn set_timeline_scroll(&mut self, page: u64, elements: Vec<(u64, (f64, f64))>, viewport: (f64, f64)) -> bool {
         // A document that exists takes them now: the animated values of the next sync are computed
         // (from its scroll timelines) before that sync applies anything.
+        let mut all_present = false;
         let invalidated = self.mirrors.get_mut(&page).is_some_and(|m| {
-            let map = elements.iter().filter_map(|&(key, o)| Some((m.node(key)?, o))).collect();
+            let mut resolved = 0usize;
+            let map = elements
+                .iter()
+                .filter_map(|&(key, o)| {
+                    let id = m.node(key)?;
+                    resolved += 1;
+                    Some((id, o))
+                })
+                .collect();
+            all_present = resolved == elements.len();
             m.doc.set_timeline_scroll(map, viewport)
         });
-        // (Applied again at the next sync: an element scrolled before the document has it.)
-        self.timeline_scroll.insert(page, TimelineScroll { elements, viewport, applied: false });
+        // (Applied again at the next sync when the document didn't exist or lacked a scrolled element.)
+        self.timeline_scroll.insert(page, TimelineScroll { elements, viewport, applied: all_present });
         invalidated
     }
 
@@ -2275,7 +2285,12 @@ impl Renderer {
     /// towards the start, 1 towards the end; `u64::MAX`: the viewport), which
     /// `scroll-state(scrolled)` follows. Whether the document's styles are stale now.
     pub fn set_scroll_directions(&mut self, page: u64, directions: Vec<(u64, (i8, i8))>) -> bool {
-        let changed = self.mirrors.get_mut(&page).is_some_and(|m| m.set_scroll_directions(&directions));
+        let changed = self.mirrors.get_mut(&page).is_some_and(|m| {
+            if directions.iter().any(|&(k, _)| k != u64::MAX && m.node(k).is_none()) {
+                m.scroll_meta_dirty = true;
+            }
+            m.set_scroll_directions(&directions)
+        });
         self.scroll_directions.insert(page, directions);
         changed
     }
@@ -2284,7 +2299,12 @@ impl Renderer {
     /// (x, y) they are snapped on), which `scroll-state(snapped)` follows. Whether the
     /// document's styles are stale now.
     pub fn set_snapped(&mut self, page: u64, snapped: Vec<(u64, (bool, bool))>) -> bool {
-        let changed = self.mirrors.get_mut(&page).is_some_and(|m| m.set_snapped(&snapped));
+        let changed = self.mirrors.get_mut(&page).is_some_and(|m| {
+            if snapped.iter().any(|&(k, _)| m.node(k).is_none()) {
+                m.scroll_meta_dirty = true;
+            }
+            m.set_snapped(&snapped)
+        });
         self.snapped.insert(page, snapped);
         changed
     }
@@ -2293,7 +2313,12 @@ impl Renderer {
     /// under `u64::MAX`, and its target's), which scroll marker selection follows. Whether the
     /// document's styles are stale now.
     pub fn set_scroll_targets(&mut self, page: u64, targets: Vec<(u64, u64)>) -> bool {
-        let changed = self.mirrors.get_mut(&page).is_some_and(|m| m.set_scroll_targets(&targets));
+        let changed = self.mirrors.get_mut(&page).is_some_and(|m| {
+            if targets.iter().any(|&(s, t)| (s != u64::MAX && m.node(s).is_none()) || m.node(t).is_none()) {
+                m.scroll_meta_dirty = true;
+            }
+            m.set_scroll_targets(&targets)
+        });
         self.scroll_targets.insert(page, targets);
         changed
     }
@@ -2302,7 +2327,12 @@ impl Renderer {
     /// edges: bit 0 top, 1 right, 2 bottom, 3 left), which `scroll-state(stuck)` follows. Whether
     /// the document's styles are stale now.
     pub fn set_stuck(&mut self, page: u64, stuck: Vec<(u64, u8)>) -> bool {
-        let changed = self.mirrors.get_mut(&page).is_some_and(|m| m.set_stuck(&stuck));
+        let changed = self.mirrors.get_mut(&page).is_some_and(|m| {
+            if stuck.iter().any(|&(k, _)| m.node(k).is_none()) {
+                m.scroll_meta_dirty = true;
+            }
+            m.set_stuck(&stuck)
+        });
         self.stuck.insert(page, stuck);
         changed
     }
@@ -2314,17 +2344,20 @@ impl Renderer {
 
     fn apply_animations(&mut self, page: u64) {
         if let Some(m) = self.mirrors.get_mut(&page) {
-            if let Some(directions) = self.scroll_directions.get(&page) {
-                m.set_scroll_directions(directions);
-            }
-            if let Some(snapped) = self.snapped.get(&page) {
-                m.set_snapped(snapped);
-            }
-            if let Some(stuck) = self.stuck.get(&page) {
-                m.set_stuck(stuck);
-            }
-            if let Some(targets) = self.scroll_targets.get(&page) {
-                m.set_scroll_targets(targets);
+            if m.scroll_meta_dirty {
+                if let Some(directions) = self.scroll_directions.get(&page) {
+                    m.set_scroll_directions(directions);
+                }
+                if let Some(snapped) = self.snapped.get(&page) {
+                    m.set_snapped(snapped);
+                }
+                if let Some(stuck) = self.stuck.get(&page) {
+                    m.set_stuck(stuck);
+                }
+                if let Some(targets) = self.scroll_targets.get(&page) {
+                    m.set_scroll_targets(targets);
+                }
+                m.scroll_meta_dirty = false;
             }
         }
         if let (Some(m), Some(scroll)) = (self.mirrors.get_mut(&page), self.timeline_scroll.get_mut(&page)) {
@@ -2620,6 +2653,14 @@ impl Renderer {
                     self.ensure_mirror_fonts(live.page);
                 }
                 timings.mirror = Some(stats);
+                if stats.mutations > 0 {
+                    if let Some(m) = self.mirrors.get_mut(&live.page) {
+                        m.scroll_meta_dirty = true;
+                    }
+                    if let Some(scroll) = self.timeline_scroll.get_mut(&live.page) {
+                        scroll.applied = false;
+                    }
+                }
                 if let Some(offsets) = &snap.element_scroll {
                     self.timeline_scroll.insert(
                         live.page,
@@ -3286,9 +3327,6 @@ impl Renderer {
             .map_err(|_| RenderError::BadArea("fast dom changes do not fit the document".into()))?;
         m.set_popover_anchors(anchors);
         m.doc.clear_content_visibility_forcing();
-        if let Some(scroll) = self.timeline_scroll.get_mut(&page) {
-            scroll.applied = false;
-        }
         self.apply_animations(page);
         let need_layout = !style_only
             || self
@@ -3367,8 +3405,12 @@ impl Renderer {
         m.set_popover_anchors(anchors);
         // pyro: a new state of the page determines `content-visibility: auto` relevance anew.
         m.doc.clear_content_visibility_forcing();
-        if let Some(scroll) = self.timeline_scroll.get_mut(&page) {
-            scroll.applied = false;
+        let added_nodes = ops.iter().any(|op| matches!(op, DeltaOp::Children { nodes, .. } if !nodes.is_empty()));
+        if added_nodes {
+            m.scroll_meta_dirty = true;
+            if let Some(scroll) = self.timeline_scroll.get_mut(&page) {
+                scroll.applied = false;
+            }
         }
         self.apply_animations(page);
         // (Scroll-driven animations' values follow the layout: a style read lays the document out
@@ -5472,6 +5514,9 @@ impl Renderer {
             }
             return None;
         }
+        if !m.doc.has_multicol() {
+            return None;
+        }
         if !node.plane_3d().is_some_and(geometry::is_projective_plane) && g.projective(&m.doc, id).is_some() {
             return None;
         }
@@ -5519,23 +5564,35 @@ impl Renderer {
         let mut children: Vec<blitz_dom::NodeId> = Vec::new();
         while let Some(id) = stack.pop() {
             let Some(node) = doc.get_node(id) else { continue };
-            // (The items of a flex or grid container in order-modified document order: the paint order.)
-            if node.children.len() > 1 {
-                children.clear();
-                children.extend_from_slice(&node.children);
-                hit::order_items(doc, id, &mut children);
-                stack.extend(children.iter().rev().copied());
-            } else if let Some(&only) = node.children.first() {
-                stack.push(only);
-            }
             if !node.is_element() {
                 continue;
             }
-            // Not rendered (display: none, or inside it: never styled) has no box.
-            let rendered = node.primary_styles().is_some_and(|s| !s.clone_display().is_none());
-            if !rendered {
+            // Not rendered (display: none, or inside it: never styled) has no box here or below.
+            let Some(styles) = node.primary_styles() else { continue };
+            let display = styles.clone_display();
+            if display.is_none() {
                 continue;
             }
+            // (The items of a flex or grid container in order-modified document order: the paint order.)
+            if node.children.len() > 1 {
+                let ordered = matches!(
+                    display.inside(),
+                    style::values::specified::box_::DisplayInside::Flex
+                        | style::values::specified::box_::DisplayInside::Grid
+                        | style::values::specified::box_::DisplayInside::GridLanes
+                ) && node.children.iter().any(|&c| doc.get_node(c).is_some_and(|n| n.order() != 0));
+                if ordered {
+                    children.clear();
+                    children.extend_from_slice(&node.children);
+                    children.sort_by_cached_key(|&c| doc.get_node(c).map_or(0, |n| n.order()));
+                    stack.extend(children.iter().rev().copied());
+                } else {
+                    stack.extend(node.children.iter().rev().copied());
+                }
+            } else if let Some(&only) = node.children.first() {
+                stack.push(only);
+            }
+            drop(styles);
             let (Some(key), Some(b)) = (m.key_of(id), g.element_box(doc, id)) else { continue };
             if b.position == BoxPosition::Sticky {
                 let (mut s, cb) = g.sticky_box(doc, id);
@@ -5588,21 +5645,33 @@ impl Renderer {
         let mut children: Vec<blitz_dom::NodeId> = Vec::new();
         while let Some(id) = stack.pop() {
             let Some(node) = doc.get_node(id) else { continue };
-            if node.children.len() > 1 {
-                children.clear();
-                children.extend_from_slice(&node.children);
-                hit::order_items(doc, id, &mut children);
-                stack.extend(children.iter().rev().copied());
-            } else if let Some(&only) = node.children.first() {
-                stack.push(only);
-            }
             if !node.is_element() {
                 continue;
             }
-            let rendered = node.primary_styles().is_some_and(|s| !s.clone_display().is_none());
-            if !rendered {
+            let Some(styles) = node.primary_styles() else { continue };
+            let display = styles.clone_display();
+            if display.is_none() {
                 continue;
             }
+            if node.children.len() > 1 {
+                let ordered = matches!(
+                    display.inside(),
+                    style::values::specified::box_::DisplayInside::Flex
+                        | style::values::specified::box_::DisplayInside::Grid
+                        | style::values::specified::box_::DisplayInside::GridLanes
+                ) && node.children.iter().any(|&c| doc.get_node(c).is_some_and(|n| n.order() != 0));
+                if ordered {
+                    children.clear();
+                    children.extend_from_slice(&node.children);
+                    children.sort_by_cached_key(|&c| doc.get_node(c).map_or(0, |n| n.order()));
+                    stack.extend(children.iter().rev().copied());
+                } else {
+                    stack.extend(node.children.iter().rev().copied());
+                }
+            } else if let Some(&only) = node.children.first() {
+                stack.push(only);
+            }
+            drop(styles);
             let (Some(key), Some(b)) = (m.key_of(id), g.element_box(doc, id)) else { continue };
             if b.position == BoxPosition::Sticky {
                 let (mut s, cb) = g.sticky_box(doc, id);
@@ -7319,44 +7388,123 @@ fn charge_transition_tree(doc: &blitz_dom::BaseDocument, depth: u64, nodes_left:
     Some(())
 }
 
-const UNPREMUL_RECIP: [u64; 256] = {
-    let mut lut = [0u64; 256];
+pub(crate) const UNPREMUL_RECIP20: [u32; 256] = {
+    let mut lut = [0u32; 256];
+    lut[0] = 1 << 20;
     let mut a = 1usize;
-    while a < 256 {
-        lut[a] = ((255u64 << 24) + (a as u64 - 1)) / (a as u64);
+    while a < 255 {
+        lut[a] = ((255u32 << 20) + (a as u32 - 1)) / (a as u32);
         a += 1;
     }
+    lut[255] = 1 << 20;
     lut
 };
 
-fn unpremultiply(data: &mut [u8]) {
-    #[inline(always)]
-    fn unpremul_pixel(p: &mut [u8]) {
-        let a = p[3] as usize;
-        if a.wrapping_add(1) > 1 {
-            let recip = UNPREMUL_RECIP[a];
-            p[0] = ((p[0] as u64 * recip + (1 << 23)) >> 24).min(255) as u8;
-            p[1] = ((p[1] as u64 * recip + (1 << 23)) >> 24).min(255) as u8;
-            p[2] = ((p[2] as u64 * recip + (1 << 23)) >> 24).min(255) as u8;
+pub(crate) fn unpremultiply(data: &mut [u8]) {
+    const PARALLEL_BYTES: usize = 2_000_000; // >= 500K pixels
+    if data.len() >= PARALLEL_BYTES {
+        let bands = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
+        if bands >= 2 {
+            // Chunk on 64-byte (16-pixel) boundaries.
+            let chunk_bytes = (data.len() / bands).div_ceil(64) * 64;
+            let tasks: Vec<_> = data.chunks_mut(chunk_bytes).map(|c| move || unpremultiply_slice(c)).collect();
+            compare::run_parallel(tasks);
+            return;
         }
     }
-    let mut chunks = data.chunks_exact_mut(16);
-    for chunk in &mut chunks {
-        // Fast-skip 4 pixels at once when all alphas are 0 or 255 (`a.wrapping_add(1) <= 1`).
-        if chunk[3].wrapping_add(1) <= 1
-            && chunk[7].wrapping_add(1) <= 1
-            && chunk[11].wrapping_add(1) <= 1
-            && chunk[15].wrapping_add(1) <= 1
-        {
-            continue;
-        }
-        unpremul_pixel(&mut chunk[0..4]);
-        unpremul_pixel(&mut chunk[4..8]);
-        unpremul_pixel(&mut chunk[8..12]);
-        unpremul_pixel(&mut chunk[12..16]);
+    unpremultiply_slice(data);
+}
+
+#[inline(always)]
+fn unpremul_pixel_scalar(p: &mut [u8]) {
+    let a = p[3];
+    if a.wrapping_add(1) > 1 {
+        let recip = UNPREMUL_RECIP20[a as usize];
+        p[0] = ((p[0].min(a) as u32 * recip + (1 << 19)) >> 20) as u8;
+        p[1] = ((p[1].min(a) as u32 * recip + (1 << 19)) >> 20) as u8;
+        p[2] = ((p[2].min(a) as u32 * recip + (1 << 19)) >> 20) as u8;
     }
-    for p in chunks.into_remainder().chunks_exact_mut(4) {
-        unpremul_pixel(p);
+}
+
+fn unpremultiply_slice(data: &mut [u8]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let blocks = data.len() / 64;
+        // SAFETY: `blocks * 64 <= data.len()`.
+        unsafe {
+            let mut ptr = data.as_mut_ptr();
+            let ones = vdupq_n_u8(1);
+            let c255 = vdupq_n_u8(255);
+            let half = vdupq_n_u32(1 << 19);
+            for _ in 0..blocks {
+                let mut rgba = vld4q_u8(ptr);
+                // Fast-skip 16 pixels at once when all alphas are 0 or 255.
+                if vmaxvq_u8(vaddq_u8(rgba.3, ones)) <= 1 {
+                    ptr = ptr.add(64);
+                    continue;
+                }
+                // Clamp channels to `a` for translucent pixels (`a == 0` stays unclamped via 255).
+                let a_clamp = vbslq_u8(vceqzq_u8(rgba.3), c255, rgba.3);
+                let r = vminq_u8(rgba.0, a_clamp);
+                let g = vminq_u8(rgba.1, a_clamp);
+                let b = vminq_u8(rgba.2, a_clamp);
+
+                let mut alphas = [0u8; 16];
+                vst1q_u8(alphas.as_mut_ptr(), rgba.3);
+                let mut recips = [0u32; 16];
+                for i in 0..16 {
+                    recips[i] = *UNPREMUL_RECIP20.get_unchecked(alphas[i] as usize);
+                }
+                let rec0 = vld1q_u32(recips.as_ptr());
+                let rec1 = vld1q_u32(recips.as_ptr().add(4));
+                let rec2 = vld1q_u32(recips.as_ptr().add(8));
+                let rec3 = vld1q_u32(recips.as_ptr().add(12));
+
+                macro_rules! scale_channel {
+                    ($ch:expr) => {{
+                        let lo16 = vmovl_u8(vget_low_u8($ch));
+                        let hi16 = vmovl_u8(vget_high_u8($ch));
+                        let v0 = vshrq_n_u32(vaddq_u32(vmulq_u32(vmovl_u16(vget_low_u16(lo16)), rec0), half), 20);
+                        let v1 = vshrq_n_u32(vaddq_u32(vmulq_u32(vmovl_u16(vget_high_u16(lo16)), rec1), half), 20);
+                        let v2 = vshrq_n_u32(vaddq_u32(vmulq_u32(vmovl_u16(vget_low_u16(hi16)), rec2), half), 20);
+                        let v3 = vshrq_n_u32(vaddq_u32(vmulq_u32(vmovl_u16(vget_high_u16(hi16)), rec3), half), 20);
+                        let p_lo = vcombine_u16(vmovn_u32(v0), vmovn_u32(v1));
+                        let p_hi = vcombine_u16(vmovn_u32(v2), vmovn_u32(v3));
+                        vcombine_u8(vmovn_u16(p_lo), vmovn_u16(p_hi))
+                    }};
+                }
+
+                rgba.0 = scale_channel!(r);
+                rgba.1 = scale_channel!(g);
+                rgba.2 = scale_channel!(b);
+                vst4q_u8(ptr, rgba);
+                ptr = ptr.add(64);
+            }
+        }
+        for p in data[blocks * 64..].chunks_exact_mut(4) {
+            unpremul_pixel_scalar(p);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut chunks = data.chunks_exact_mut(16);
+        for chunk in &mut chunks {
+            if chunk[3].wrapping_add(1) <= 1
+                && chunk[7].wrapping_add(1) <= 1
+                && chunk[11].wrapping_add(1) <= 1
+                && chunk[15].wrapping_add(1) <= 1
+            {
+                continue;
+            }
+            unpremul_pixel_scalar(&mut chunk[0..4]);
+            unpremul_pixel_scalar(&mut chunk[4..8]);
+            unpremul_pixel_scalar(&mut chunk[8..12]);
+            unpremul_pixel_scalar(&mut chunk[12..16]);
+        }
+        for p in chunks.into_remainder().chunks_exact_mut(4) {
+            unpremul_pixel_scalar(p);
+        }
     }
 }
 
@@ -8259,10 +8407,7 @@ fn pdf_extras(doc: &blitz_dom::BaseDocument, runs: &[blitz_paint::TextRun], dpr:
             if fragment.is_empty() || fragment.eq_ignore_ascii_case("top") {
                 return Some(pdf::LinkTarget::Internal(0.0, 0.0));
             }
-            let target = doc
-                .tree()
-                .iter()
-                .find_map(|(tid, n)| (n.element_data()?.attr(local_name!("id"))? == fragment).then_some(tid))?;
+            let target = doc.get_element_by_id(fragment)?;
             let r = element_bounds(doc, target, dpr)?;
             return Some(pdf::LinkTarget::Internal(r.x0, r.y0));
         }
@@ -10086,6 +10231,7 @@ mod svg_shape_alpha_tests {
 
     #[test]
     fn unpremultiply_lut_exact_8bit_parity() {
+        let mut block = Vec::with_capacity(256 * 256 * 4);
         for a in 0u32..=255 {
             for c in 0u32..=255 {
                 let mut px = [c as u8, c as u8, c as u8, a as u8];
@@ -10095,10 +10241,27 @@ mod svg_shape_alpha_tests {
                 } else {
                     ((c * 255 + a / 2) / a).min(255) as u8
                 };
-                assert_eq!(px[0], expected, "mismatch for c={c}, a={a}");
+                assert_eq!(px[0], expected, "scalar mismatch for c={c}, a={a}");
                 assert_eq!(px[1], expected);
                 assert_eq!(px[2], expected);
                 assert_eq!(px[3], a as u8);
+                block.extend_from_slice(&[c as u8, c as u8, c as u8, a as u8]);
+            }
+        }
+        // Exercise the 16-pixel NEON fast path over all 65,536 (c, a) pairs.
+        super::unpremultiply(&mut block);
+        for a in 0u32..=255 {
+            for c in 0u32..=255 {
+                let off = ((a * 256 + c) * 4) as usize;
+                let expected = if a == 0 || a == 255 {
+                    c as u8
+                } else {
+                    ((c * 255 + a / 2) / a).min(255) as u8
+                };
+                assert_eq!(block[off], expected, "NEON mismatch for c={c}, a={a}");
+                assert_eq!(block[off + 1], expected);
+                assert_eq!(block[off + 2], expected);
+                assert_eq!(block[off + 3], a as u8);
             }
         }
     }
