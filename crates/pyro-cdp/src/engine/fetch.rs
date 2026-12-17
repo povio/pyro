@@ -446,7 +446,7 @@ impl EngineHost {
                         ("Fetch.authRequired", Decision::Auth(tx))
                     }
                 };
-                let fetch = &mut self.sessions.get_mut(&session_id).expect("selected session").fetch;
+                let fetch = &mut self.sessions.get_mut(&*session_id).expect("selected session").fetch;
                 let pending = Pending { native_id, decision };
                 let previous = fetch.ids.get(&native_id).cloned();
                 let again = method == "Fetch.authRequired" || matches!(pending.decision, Decision::Response(..));
@@ -487,7 +487,7 @@ impl EngineHost {
         match action {
             "enable" => {
                 let params: EnableParams = cmd.command.params()?;
-                if self.sessions_of(cmd.page, |s| s.fetch.rules.is_enabled()).iter().any(|s| s != cmd.session_id) {
+                if self.sessions_of(cmd.page, |s| s.fetch.rules.is_enabled()).iter().any(|s| s.as_ref() != cmd.session_id) {
                     return Err(CdpError::server("Fetch is already enabled by another session of this page"));
                 }
                 self.sessions
