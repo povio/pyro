@@ -16,7 +16,7 @@ pyro-cdp.workspace = true
 pyro-browser.workspace = true
 pyro-webapi.workspace = true
 serde = { version = "1", features = ["derive"] }
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "macros", "time", "signal"] }
 url = "2"
 libc = "0.2"

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::protocol::{
@@ -107,7 +108,27 @@ pub fn run_command(
         args,
         explicit_security,
         cwd,
+        want_data: out_opts.json,
     };
+
+    if out_opts.json {
+        return match send_request_raw(stream, &req) {
+            Ok(line) => {
+                #[derive(Deserialize)]
+                struct ExitOnly {
+                    #[serde(default, rename = "exitCode")]
+                    exit_code: u8,
+                }
+                let trimmed = line.trim();
+                let code = serde_json::from_str::<ExitOnly>(trimmed)
+                    .map(|e| e.exit_code)
+                    .unwrap_or(1);
+                println!("{trimmed}");
+                ExitCode::from(code)
+            }
+            Err(e) => print_client_error(&e, out_opts, 1),
+        };
+    }
 
     match send_request(stream, &req) {
         Ok(resp) => render_response(&resp, out_opts),
@@ -218,6 +239,7 @@ fn close_one(session_name: &str) -> Result<String, String> {
                 args: Value::Null,
                 explicit_security: None,
                 cwd: None,
+                want_data: false,
             };
             let _ = send_request(stream, &req);
             // Wait briefly for the socket to disappear.
@@ -319,7 +341,7 @@ fn connect_or_spawn(init: &SessionInitConfig) -> Result<UnixStream, String> {
     result
 }
 
-fn send_request(mut stream: UnixStream, req: &CommandRequest) -> Result<CommandResponse, String> {
+fn send_request_raw(mut stream: UnixStream, req: &CommandRequest) -> Result<String, String> {
     let mut raw = serde_json::to_vec(req).map_err(|e| format!("serialize request: {e}"))?;
     raw.push(b'\n');
     stream
@@ -335,6 +357,11 @@ fn send_request(mut stream: UnixStream, req: &CommandRequest) -> Result<CommandR
     if n == 0 {
         return Err("daemon closed connection without replying".into());
     }
+    Ok(line)
+}
+
+fn send_request(stream: UnixStream, req: &CommandRequest) -> Result<CommandResponse, String> {
+    let line = send_request_raw(stream, req)?;
     serde_json::from_str::<CommandResponse>(line.trim())
         .map_err(|e| format!("invalid response from daemon: {e}"))
 }

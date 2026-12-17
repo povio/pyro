@@ -67,30 +67,28 @@ fn is_interactive_role(role: &str) -> bool {
     )
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CheckedState {
-    None,
-    True,
-    Mixed,
-}
+const F_HAS_ROLE: u16 = 1 << 0;
+const F_CURSOR_POINTER: u16 = 1 << 1;
+const F_CHECKED_TRUE: u16 = 1 << 2;
+const F_CHECKED_MIXED: u16 = 1 << 3;
+const F_DISABLED: u16 = 1 << 4;
+const F_EXPANDED_SET: u16 = 1 << 5;
+const F_EXPANDED_TRUE: u16 = 1 << 6;
+const F_SELECTED: u16 = 1 << 7;
+const F_PRESSED: u16 = 1 << 8;
+const F_ACTIVE: u16 = 1 << 9;
+const F_HAS_ATTR: u16 = 1 << 10;
+const F_HAS_LEVEL: u16 = 1 << 11;
 
 struct NodeFields<'a> {
     role: &'a str,
-    has_role: bool,
     name: &'a str,
     ref_id: Option<&'a str>,
     children: Option<&'a Vec<Value>>,
-    cursor_pointer: bool,
-    level: Option<u64>,
-    checked: CheckedState,
-    disabled: bool,
-    expanded: Option<bool>,
-    selected: bool,
-    pressed: bool,
-    active: bool,
     placeholder: Option<&'a str>,
     url: Option<&'a str>,
-    has_attr: bool,
+    level: u32,
+    flags: u16,
 }
 
 impl<'a> NodeFields<'a> {
@@ -100,28 +98,20 @@ impl<'a> NodeFields<'a> {
     fn parse(obj: &'a serde_json::Map<String, Value>) -> Self {
         let mut f = Self {
             role: "",
-            has_role: false,
             name: "",
             ref_id: None,
             children: None,
-            cursor_pointer: false,
-            level: None,
-            checked: CheckedState::None,
-            disabled: false,
-            expanded: None,
-            selected: false,
-            pressed: false,
-            active: false,
             placeholder: None,
             url: None,
-            has_attr: false,
+            level: 0,
+            flags: 0,
         };
         for (k, v) in obj {
             match k.as_str() {
                 "role" => {
                     if let Some(s) = v.as_str() {
                         f.role = s;
-                        f.has_role = true;
+                        f.flags |= F_HAS_ROLE;
                     }
                 }
                 "name" => {
@@ -136,53 +126,48 @@ impl<'a> NodeFields<'a> {
                     f.children = v.as_array();
                 }
                 "cursor" => {
-                    f.cursor_pointer = v.as_str() == Some("pointer");
+                    if v.as_str() == Some("pointer") {
+                        f.flags |= F_CURSOR_POINTER;
+                    }
                 }
                 "level" => {
                     if let Some(l) = v.as_u64() {
-                        f.level = Some(l);
-                        f.has_attr = true;
+                        f.level = l.min(u32::MAX as u64) as u32;
+                        f.flags |= F_HAS_LEVEL | F_HAS_ATTR;
                     }
                 }
                 "checked" => match v {
                     Value::Bool(true) => {
-                        f.checked = CheckedState::True;
-                        f.has_attr = true;
+                        f.flags |= F_CHECKED_TRUE | F_HAS_ATTR;
                     }
                     Value::String(s) if s == "mixed" => {
-                        f.checked = CheckedState::Mixed;
-                        f.has_attr = true;
+                        f.flags |= F_CHECKED_MIXED | F_HAS_ATTR;
                     }
                     _ => {}
                 },
                 "disabled" => {
                     if v.as_bool() == Some(true) {
-                        f.disabled = true;
-                        f.has_attr = true;
+                        f.flags |= F_DISABLED | F_HAS_ATTR;
                     }
                 }
                 "expanded" => {
                     if let Some(e) = v.as_bool() {
-                        f.expanded = Some(e);
-                        f.has_attr = true;
+                        f.flags |= F_EXPANDED_SET | F_HAS_ATTR | if e { F_EXPANDED_TRUE } else { 0 };
                     }
                 }
                 "selected" => {
                     if v.as_bool() == Some(true) {
-                        f.selected = true;
-                        f.has_attr = true;
+                        f.flags |= F_SELECTED | F_HAS_ATTR;
                     }
                 }
                 "pressed" => {
                     if v.as_bool() == Some(true) {
-                        f.pressed = true;
-                        f.has_attr = true;
+                        f.flags |= F_PRESSED | F_HAS_ATTR;
                     }
                 }
                 "active" => {
                     if v.as_bool() == Some(true) {
-                        f.active = true;
-                        f.has_attr = true;
+                        f.flags |= F_ACTIVE | F_HAS_ATTR;
                     }
                 }
                 "props" => {
@@ -193,7 +178,7 @@ impl<'a> NodeFields<'a> {
                                     if let Some(ph) = pv.as_str() {
                                         if !ph.is_empty() {
                                             f.placeholder = Some(ph);
-                                            f.has_attr = true;
+                                            f.flags |= F_HAS_ATTR;
                                         }
                                     }
                                 }
@@ -201,7 +186,7 @@ impl<'a> NodeFields<'a> {
                                     if let Some(u) = pv.as_str() {
                                         if !u.is_empty() {
                                             f.url = Some(u);
-                                            f.has_attr = true;
+                                            f.flags |= F_HAS_ATTR;
                                         }
                                     }
                                 }
@@ -218,12 +203,12 @@ impl<'a> NodeFields<'a> {
 
     #[inline]
     fn is_interactive(&self) -> bool {
-        self.cursor_pointer || is_interactive_role(self.role)
+        (self.flags & F_CURSOR_POINTER) != 0 || is_interactive_role(self.role)
     }
 
     #[inline]
     fn display_role(&self) -> &'a str {
-        if self.has_role {
+        if (self.flags & F_HAS_ROLE) != 0 {
             self.role
         } else {
             "generic"
@@ -234,15 +219,41 @@ impl<'a> NodeFields<'a> {
 /// Render an AI-mode ARIA tree (as returned by `Pyro.run` `read: "aria", mode: "ai"`)
 /// into compact `agent-browser`-style text and a ref map.
 pub fn render_snapshot(tree: &Value, opts: &SnapshotOptions) -> RenderedSnapshot {
+    let (text, refs, truncated) = render_snapshot_inner::<true>(tree, opts);
+    RenderedSnapshot { text, refs, truncated }
+}
+
+/// Render an AI-mode ARIA tree into text without allocating or populating `refs`.
+pub fn render_snapshot_text_only(tree: &Value, opts: &SnapshotOptions) -> (String, bool) {
+    let (text, _refs, truncated) = render_snapshot_inner::<false>(tree, opts);
+    (text, truncated)
+}
+
+fn render_snapshot_inner<const COLLECT_REFS: bool>(
+    tree: &Value,
+    opts: &SnapshotOptions,
+) -> (String, HashMap<String, RefInfo>, bool) {
     let max_chars = opts.max_chars.unwrap_or(100_000);
     let mut text = String::with_capacity(max_chars.min(16_384));
-    let mut refs: HashMap<String, RefInfo> = HashMap::with_capacity(128);
+    let mut refs: HashMap<String, RefInfo> = if COLLECT_REFS {
+        HashMap::with_capacity(128)
+    } else {
+        HashMap::new()
+    };
     let mut truncated = false;
 
     if opts.interactive {
-        collect_interactive(tree, opts.depth, 0, max_chars, &mut text, &mut refs, &mut truncated);
+        collect_interactive::<COLLECT_REFS>(
+            tree,
+            opts.depth,
+            0,
+            max_chars,
+            &mut text,
+            &mut refs,
+            &mut truncated,
+        );
     } else {
-        render_node(tree, opts, 0, max_chars, &mut text, &mut refs, &mut truncated);
+        render_node::<COLLECT_REFS>(tree, opts, 0, max_chars, &mut text, &mut refs, &mut truncated);
     }
 
     if text.len() > max_chars {
@@ -255,7 +266,7 @@ pub fn render_snapshot(tree: &Value, opts: &SnapshotOptions) -> RenderedSnapshot
         truncated = true;
     }
 
-    RenderedSnapshot { text, refs, truncated }
+    (text, refs, truncated)
 }
 
 #[inline]
@@ -269,7 +280,7 @@ fn push_indent(out: &mut String, depth: usize) {
     }
 }
 
-fn collect_interactive(
+fn collect_interactive<const COLLECT_REFS: bool>(
     node: &Value,
     max_depth: Option<usize>,
     depth: usize,
@@ -291,15 +302,17 @@ fn collect_interactive(
         let f = NodeFields::parse(obj);
 
         if f.role != "fragment" && f.is_interactive() {
-            if let Some(r) = f.ref_id {
-                refs.insert(
-                    r.to_string(),
-                    RefInfo {
-                        ref_id: r.to_string(),
-                        role: f.role.to_string(),
-                        name: f.name.to_string(),
-                    },
-                );
+            if COLLECT_REFS {
+                if let Some(r) = f.ref_id {
+                    refs.insert(
+                        r.to_string(),
+                        RefInfo {
+                            ref_id: r.to_string(),
+                            role: f.role.to_string(),
+                            name: f.name.to_string(),
+                        },
+                    );
+                }
             }
             if !out.is_empty() {
                 out.push('\n');
@@ -318,14 +331,22 @@ fn collect_interactive(
                     return;
                 }
                 if child.is_object() {
-                    collect_interactive(child, max_depth, next_depth, max_chars, out, refs, truncated);
+                    collect_interactive::<COLLECT_REFS>(
+                        child,
+                        max_depth,
+                        next_depth,
+                        max_chars,
+                        out,
+                        refs,
+                        truncated,
+                    );
                 }
             }
         }
     }
 }
 
-fn render_node(
+fn render_node<const COLLECT_REFS: bool>(
     node: &Value,
     opts: &SnapshotOptions,
     depth: usize,
@@ -364,29 +385,30 @@ fn render_node(
                         if *truncated {
                             return;
                         }
-                        render_node(child, opts, depth, max_chars, out, refs, truncated);
+                        render_node::<COLLECT_REFS>(child, opts, depth, max_chars, out, refs, truncated);
                     }
                 }
                 return;
             }
 
-            if let Some(r) = f.ref_id {
-                refs.insert(
-                    r.to_string(),
-                    RefInfo {
-                        ref_id: r.to_string(),
-                        role: f.role.to_string(),
-                        name: f.name.to_string(),
-                    },
-                );
+            if COLLECT_REFS {
+                if let Some(r) = f.ref_id {
+                    refs.insert(
+                        r.to_string(),
+                        RefInfo {
+                            ref_id: r.to_string(),
+                            role: f.role.to_string(),
+                            name: f.name.to_string(),
+                        },
+                    );
+                }
             }
 
             // Compact mode: skip anonymous generic wrappers by promoting their children.
             let skip_wrapper = opts.compact
                 && f.role == "generic"
                 && f.name.is_empty()
-                && !f.cursor_pointer
-                && !f.active;
+                && (f.flags & (F_CURSOR_POINTER | F_ACTIVE)) == 0;
 
             if skip_wrapper {
                 if let Some(children) = f.children {
@@ -394,7 +416,7 @@ fn render_node(
                         if *truncated {
                             return;
                         }
-                        render_node(child, opts, depth, max_chars, out, refs, truncated);
+                        render_node::<COLLECT_REFS>(child, opts, depth, max_chars, out, refs, truncated);
                     }
                 }
                 return;
@@ -431,7 +453,7 @@ fn render_node(
                     if *truncated {
                         return;
                     }
-                    render_node(child, opts, depth + 1, max_chars, out, refs, truncated);
+                    render_node::<COLLECT_REFS>(child, opts, depth + 1, max_chars, out, refs, truncated);
                 }
             }
         }
@@ -471,7 +493,7 @@ fn write_node_line(out: &mut String, f: &NodeFields<'_>, depth: usize, ref_first
         }
     }
 
-    if !f.has_attr {
+    if (f.flags & F_HAS_ATTR) == 0 {
         return;
     }
 
@@ -485,43 +507,43 @@ fn write_node_line(out: &mut String, f: &NodeFields<'_>, depth: usize, ref_first
         }
     };
 
-    if let Some(level) = f.level {
+    if (f.flags & F_HAS_LEVEL) != 0 {
         open_attr(out, &mut has_attr);
         out.push_str("level=");
-        if level < 10 {
-            out.push((b'0' + level as u8) as char);
+        if f.level < 10 {
+            out.push((b'0' + f.level as u8) as char);
         } else {
-            let _ = write!(out, "{level}");
+            let _ = write!(out, "{}", f.level);
         }
     }
-    match f.checked {
-        CheckedState::True => {
-            open_attr(out, &mut has_attr);
-            out.push_str("checked");
-        }
-        CheckedState::Mixed => {
-            open_attr(out, &mut has_attr);
-            out.push_str("checked=mixed");
-        }
-        CheckedState::None => {}
+    if (f.flags & F_CHECKED_TRUE) != 0 {
+        open_attr(out, &mut has_attr);
+        out.push_str("checked");
+    } else if (f.flags & F_CHECKED_MIXED) != 0 {
+        open_attr(out, &mut has_attr);
+        out.push_str("checked=mixed");
     }
-    if f.disabled {
+    if (f.flags & F_DISABLED) != 0 {
         open_attr(out, &mut has_attr);
         out.push_str("disabled");
     }
-    if let Some(expanded) = f.expanded {
+    if (f.flags & F_EXPANDED_SET) != 0 {
         open_attr(out, &mut has_attr);
-        out.push_str(if expanded { "expanded" } else { "collapsed" });
+        out.push_str(if (f.flags & F_EXPANDED_TRUE) != 0 {
+            "expanded"
+        } else {
+            "collapsed"
+        });
     }
-    if f.selected {
+    if (f.flags & F_SELECTED) != 0 {
         open_attr(out, &mut has_attr);
         out.push_str("selected");
     }
-    if f.pressed {
+    if (f.flags & F_PRESSED) != 0 {
         open_attr(out, &mut has_attr);
         out.push_str("pressed");
     }
-    if f.active {
+    if (f.flags & F_ACTIVE) != 0 {
         open_attr(out, &mut has_attr);
         out.push_str("focused");
     }

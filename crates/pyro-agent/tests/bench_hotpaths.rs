@@ -5,7 +5,9 @@ use pyro_agent::cdp_client::CdpClient;
 use pyro_agent::protocol::{CommandRequest, SecurityConfig, SessionInitConfig, PROTOCOL_VERSION};
 use pyro_agent::security::{fence_untrusted, Capabilities, OriginPolicy, SecurityGuard};
 use pyro_agent::session::AgentSession;
-use pyro_agent::snapshot::{diff_snapshots, render_snapshot, SnapshotOptions};
+use pyro_agent::snapshot::{
+    diff_snapshots, render_snapshot, render_snapshot_text_only, SnapshotOptions,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -204,6 +206,13 @@ fn bench_hotpaths() {
     }
     let dt_inter = t0.elapsed();
 
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let s = render_snapshot_text_only(&tree, &opts_inter);
+        std::hint::black_box(s);
+    }
+    let dt_inter_text_only = t0.elapsed();
+
     // 2. diff_snapshots (small 2-line change & scattered 30-line change)
     let mut lines_b: Vec<String> = snap_a.text.lines().take(400).map(String::from).collect();
     let prev = lines_b.join("\n");
@@ -342,7 +351,13 @@ fn bench_hotpaths() {
         }
     })
     .to_string();
-    let (dt_session_snap, dt_session_network, dt_session_noisy, dt_session_connect) = rt.block_on(async {
+    let (
+        dt_session_snap,
+        dt_session_snap_text_only,
+        dt_session_network,
+        dt_session_noisy,
+        dt_session_connect,
+    ) = rt.block_on(async {
         let ws_url = start_agent_mock_cdp_server(agent_snap_payload).await;
         let init = SessionInitConfig {
             session: "bench".into(),
@@ -360,6 +375,7 @@ fn bench_hotpaths() {
             args: json!({ "interactive": true }),
             explicit_security: None,
             cwd: None,
+            want_data: true,
         };
         // Warmup
         let _ = session.execute(&snap_req).await;
@@ -372,6 +388,26 @@ fn bench_hotpaths() {
         }
         let dt_snap = t0.elapsed();
 
+        let snap_req_no_data = CommandRequest {
+            v: PROTOCOL_VERSION,
+            id: 1,
+            cmd: "snapshot".into(),
+            args: json!({ "interactive": true }),
+            explicit_security: None,
+            cwd: None,
+            want_data: false,
+        };
+        let mut wire_buf = Vec::with_capacity(131072);
+        let t0 = Instant::now();
+        for _ in 0..100 {
+            let r = session.execute(&snap_req_no_data).await;
+            assert!(r.ok);
+            wire_buf.clear();
+            r.write_json(&mut wire_buf).unwrap();
+            std::hint::black_box(&wire_buf);
+        }
+        let dt_snap_no_data = t0.elapsed();
+
         // Trigger 500 Network.requestWillBeSent + 500 Network.responseReceived events
         let t0 = Instant::now();
         let burst_req = CommandRequest {
@@ -381,6 +417,7 @@ fn bench_hotpaths() {
             args: json!({ "expression": "__bench_network_burst__" }),
             explicit_security: None,
             cwd: None,
+            want_data: true,
         };
         for _ in 0..5 {
             let r = session.execute(&burst_req).await;
@@ -398,6 +435,7 @@ fn bench_hotpaths() {
                 args: json!({ "sub": "requests", "clear": true }),
                 explicit_security: None,
                 cwd: None,
+                want_data: false,
             })
             .await;
         assert!(net_list.ok);
@@ -412,6 +450,7 @@ fn bench_hotpaths() {
             args: json!({ "expression": "__bench_noisy_events__" }),
             explicit_security: None,
             cwd: None,
+            want_data: true,
         };
         for _ in 0..5 {
             let r = session.execute(&noisy_req).await;
@@ -419,13 +458,14 @@ fn bench_hotpaths() {
             std::hint::black_box(r);
         }
         let dt_noisy = t0.elapsed();
-        (dt_snap, dt_net, dt_noisy, dt_conn)
+        (dt_snap, dt_snap_no_data, dt_net, dt_noisy, dt_conn)
     });
 
     println!(
         "BENCHMARK RESULTS:\n  \
         render_snapshot_full ({iters}x): {:?} ({:.3} ms/iter)\n  \
         render_snapshot_inter ({iters}x): {:?} ({:.3} ms/iter)\n  \
+        render_snapshot_text_only_inter ({iters}x): {:?} ({:.3} ms/iter)\n  \
         diff_snapshots_small (200x, 400 lines): {:?} ({:.3} ms/iter)\n  \
         diff_snapshots_scattered (200x, 400 lines): {:?} ({:.3} ms/iter)\n  \
         annotate_png (10x, 1280x720, 64 boxes): {:?} ({:.3} ms/iter)\n  \
@@ -435,6 +475,7 @@ fn bench_hotpaths() {
         fence_untrusted (20000x): {:?}\n  \
         cdp_client_send (2000x, 1KB): {:?} ({:.3} ms/iter)\n  \
         session_snapshot_agent (100x, 1000 refs): {:?} ({:.3} ms/iter)\n  \
+        session_snapshot_no_data (100x, 1000 refs): {:?} ({:.3} ms/iter)\n  \
         session_network_burst (5x 500 req+resp): {:?} ({:.3} ms/iter)\n  \
         session_noisy_events (5x 1000 unhandled): {:?} ({:.3} ms/iter)\n  \
         session_connect (1x): {:?}",
@@ -442,6 +483,8 @@ fn bench_hotpaths() {
         dt_full.as_secs_f64() * 1000.0 / iters as f64,
         dt_inter,
         dt_inter.as_secs_f64() * 1000.0 / iters as f64,
+        dt_inter_text_only,
+        dt_inter_text_only.as_secs_f64() * 1000.0 / iters as f64,
         dt_diff,
         dt_diff.as_secs_f64() * 1000.0 / 200.0,
         dt_diff_scattered,
@@ -457,6 +500,8 @@ fn bench_hotpaths() {
         dt_cdp.as_secs_f64() * 1000.0 / 2000.0,
         dt_session_snap,
         dt_session_snap.as_secs_f64() * 1000.0 / 100.0,
+        dt_session_snap_text_only,
+        dt_session_snap_text_only.as_secs_f64() * 1000.0 / 100.0,
         dt_session_network,
         dt_session_network.as_secs_f64() * 1000.0 / 5.0,
         dt_session_noisy,
