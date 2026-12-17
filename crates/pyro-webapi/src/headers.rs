@@ -104,6 +104,15 @@ impl HeadersData {
     pub(crate) fn pairs(&self) -> Vec<(String, String)> {
         self.0.borrow().values.iter().map(|(n, values)| (n.clone(), values.join(", "))).collect()
     }
+    /// Returns the joined value of a single lowercase header name without cloning the whole header list.
+    pub(crate) fn get_joined(&self, name: &str) -> Option<String> {
+        let list = self.0.borrow();
+        let values = list.values.get(name)?;
+        Some(match values.as_slice() {
+            [only] => only.clone(),
+            _ => values.join(", "),
+        })
+    }
     /// (lowercase name, the author's spelling) of the names script wrote.
     pub(crate) fn spellings(&self) -> Vec<(String, String)> {
         self.0.borrow().spelled.iter().map(|(n, spelling)| (n.clone(), spelling.clone())).collect()

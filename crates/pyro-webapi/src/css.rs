@@ -326,7 +326,8 @@ impl DeclarationEdits {
             names.push(prop);
         }
         let found = found?;
-        declarations::serializes_independently(name, names.iter().map(|p| p.as_ref())).then_some(found)
+        let name_strs: Vec<&str> = names.iter().map(|p| p.as_ref()).collect();
+        can_edit_independently(name, &name_strs).then_some(found)
     }
 
     fn slot(&mut self, name: &str) -> Option<usize> {
@@ -369,6 +370,31 @@ impl DeclarationEdits {
             replace_ranges(text, range, css, self.slots.iter_mut().filter_map(|s| s.2.as_mut()));
         }
     }
+}
+
+fn can_edit_independently(name: &str, names: &[&str]) -> bool {
+    if declarations::serializes_independently(name, names.iter().copied()) {
+        return true;
+    }
+    // Physical 4-sided box/inset longhands serialize independently whenever no
+    // overlapping property (`inset`/`margin`/`padding`/`all`/etc.) is present
+    // AND not all 4 physical sides are present together (which Stylo would
+    // collapse into the shorthand on serialization).
+    let sides: Option<&[&str; 4]> = match name {
+        "top" | "right" | "bottom" | "left" => Some(&["top", "right", "bottom", "left"]),
+        "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => {
+            Some(&["margin-top", "margin-right", "margin-bottom", "margin-left"])
+        }
+        "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => {
+            Some(&["padding-top", "padding-right", "padding-bottom", "padding-left"])
+        }
+        _ => None,
+    };
+    let Some(sides) = sides else { return false };
+    if names.iter().any(|&other| other != name && declarations::overlaps(other, name)) {
+        return false;
+    }
+    !sides.iter().all(|side| names.contains(side))
 }
 
 /// A declaration block as CSSOM sees it: Stylo's declarations, then the
@@ -853,6 +879,43 @@ impl StyleData {
 
     /// `getPropertyValue(name)`. Only the declarations that can change the
     /// answer are parsed.
+    fn get_js<'s>(&self, s: &Scope<'s>, name: &str) -> Value<'s> {
+        if !self.is_function_descriptors()
+            && !self.is_private_block()
+            && self.declaration_rule().is_none()
+            && !self.is_font_face()
+            && !unparsed(name)
+        {
+            if let StyleSource::Inline(el) = &self.source {
+                crate::csp::resolve_inline_styles(&el.page);
+                let dom = el.page.dom.borrow();
+                if !dom.style_attribute_blocked(el.id) {
+                    if let Ok(e) = dom.element(el.id) {
+                        if e.typed_style_values().is_none() {
+                            let text = e
+                                .semantic_inline_style()
+                                .or_else(|| e.attr_local(&markup5ever::local_name!("style")))
+                                .unwrap_or("");
+                            if text.is_empty() {
+                                return s.string("");
+                            }
+                            if let Some(edit) = self.edits.borrow().as_ref() {
+                                if edit.source() == text {
+                                    if let Some((_, range, _)) = edit.slots.iter().find(|(n, ..)| n == name) {
+                                        if let Some(val) = Self::extract_independent_value(&edit.canonical[range.clone()], name) {
+                                            return s.string(val);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        s.string(&self.get(name))
+    }
+
     fn get(&self, name: &str) -> String {
         if self.is_function_descriptors() {
             return FunctionDescriptorBlock::parse(&self.text()).get(name);
@@ -1305,7 +1368,7 @@ fn style_property_getter<'s, const I: usize>(s: &Scope<'s>, st: &StyleData) -> J
     if !st.allows(property) || !st.exposes(property) {
         return Ok(s.string(""));
     }
-    Ok(s.string(&st.get(property)))
+    Ok(st.get_js(s, property))
 }
 
 fn style_property_setter<'s, const I: usize>(_s: &Scope<'s>, st: &StyleData, v: Value<'s>) -> JsResult<()> {
@@ -1316,8 +1379,11 @@ fn style_property_setter<'s, const I: usize>(_s: &Scope<'s>, st: &StyleData, v: 
     if !st.allows(property) || !st.exposes(property) {
         return Ok(());
     }
-    let value = if v.is_null() { String::new() } else { dom_string(v)? };
-    st.set(property, &value, false)
+    if v.is_null() {
+        st.set(property, "", false)
+    } else {
+        with_str(v, |value| st.set(property, value, false))
+    }
 }
 
 type StyleGetter = for<'s> fn(&Scope<'s>, &StyleData) -> JsResult<Value<'s>>;

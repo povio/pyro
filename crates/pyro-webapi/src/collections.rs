@@ -1397,10 +1397,20 @@ impl JsClass for DomTokenList {
 
         def.pure_method("contains", 1, |s, t, a| {
             a.require(1, "DOMTokenList.contains")?;
-            let v = a.get(0);
-            Ok(s.boolean(t.contains(&str_of(&v)?)))
+            with_str(a.get(0), |tok| Ok(s.boolean(t.contains(tok))))
         });
         def.method("add", 0, |s, t, a| {
+            if a.len() == 1 {
+                return with_str(a.get(0), |tok| {
+                    check_token(tok)?;
+                    update_tokens!(t, |toks| {
+                        if !toks.contains(&tok) {
+                            toks.push(tok);
+                        }
+                    })?;
+                    Ok(s.undefined())
+                });
+            }
             let values: Vec<Value<'_>> = a.iter().collect();
             let args = values.iter().map(str_of).collect::<JsResult<Vec<_>>>()?;
             check_tokens(&args)?;
@@ -1414,6 +1424,13 @@ impl JsClass for DomTokenList {
             Ok(s.undefined())
         });
         def.method("remove", 0, |s, t, a| {
+            if a.len() == 1 {
+                return with_str(a.get(0), |tok| {
+                    check_token(tok)?;
+                    update_tokens!(t, |toks| toks.retain(|x| *x != tok))?;
+                    Ok(s.undefined())
+                });
+            }
             let values: Vec<Value<'_>> = a.iter().collect();
             let args = values.iter().map(str_of).collect::<JsResult<Vec<_>>>()?;
             check_tokens(&args)?;
@@ -1422,23 +1439,33 @@ impl JsClass for DomTokenList {
         });
         def.method("toggle", 1, |s, t, a| {
             a.require(1, "DOMTokenList.toggle")?;
-            let v = a.get(0);
-            let tok = str_of(&v)?;
-            check_token(&tok)?;
             let force = a.opt(1).filter(|v| !v.is_undefined()).map(|v| v.to_bool());
-            let present = t.contains(&tok);
-            let result = match (present, force) {
-                (true, None | Some(false)) => {
-                    update_tokens!(t, |toks| toks.retain(|x| *x != tok))?;
-                    false
+            with_str(a.get(0), |tok| {
+                check_token(tok)?;
+                if let Some(force) = force {
+                    let present = t.contains(tok);
+                    if present == force {
+                        return Ok(s.boolean(present));
+                    }
+                    if force {
+                        update_tokens!(t, |toks| toks.push(tok))?;
+                    } else {
+                        update_tokens!(t, |toks| toks.retain(|x| *x != tok))?;
+                    }
+                    return Ok(s.boolean(force));
                 }
-                (false, None | Some(true)) => {
-                    update_tokens!(t, |toks| toks.push(&tok))?;
-                    true
-                }
-                (p, _) => p,
-            };
-            Ok(s.boolean(result))
+                let mut result = false;
+                update_tokens!(t, |toks| {
+                    if let Some(pos) = toks.iter().position(|x| *x == tok) {
+                        toks.remove(pos);
+                        result = false;
+                    } else {
+                        toks.push(tok);
+                        result = true;
+                    }
+                })?;
+                Ok(s.boolean(result))
+            })
         });
         def.method("replace", 2, |s, t, a| {
             a.require(2, "DOMTokenList.replace")?;
@@ -1981,7 +2008,12 @@ impl JsClass for DomStringMap {
 pub fn dataset<'s>(s: &Scope<'s>, page: &PageDom, id: NodeId) -> JsResult<Object<'s>> {
     let key = coll_identity(page, 21, id);
     let real = match s.lookup_identity(key) {
-        Some(o) => o,
+        Some(o) => {
+            if let Some(proxy) = s.get_hidden(o, "__lpDatasetProxy")?.and_then(|v| v.as_object()) {
+                return Ok(proxy);
+            }
+            o
+        }
         None => {
             let page = page_rc(s)?;
             s.wrap::<DomStringMap>(StringMapData { el: NodeHold::new(&page, id)? }, Some(key))?
@@ -1990,9 +2022,12 @@ pub fn dataset<'s>(s: &Scope<'s>, page: &PageDom, id: NodeId) -> JsResult<Object
     let Some(wrap) = s.kept_value("dataset proxy").and_then(|v| v.as_object()) else {
         return Ok(real);
     };
-    wrap.call(None, &[real.value()])?
+    let proxy = wrap
+        .call(None, &[real.value()])?
         .as_object()
-        .ok_or_else(|| JsError::Type("dataset proxy produced no object".into()))
+        .ok_or_else(|| JsError::Type("dataset proxy produced no object".into()))?;
+    s.set_hidden(real, "__lpDatasetProxy", proxy.value())?;
+    Ok(proxy)
 }
 
 // ----- SVGStringList -----------------------------------------------------------
