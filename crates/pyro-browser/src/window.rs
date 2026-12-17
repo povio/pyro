@@ -605,7 +605,10 @@ impl JsClass for Window {
                                     .names_by_origin
                                     .insert(child.main_frame.origin.clone(), name.clone());
                             }
-                            child.main_frame.name = name;
+                            if child.main_frame.name != name {
+                                child.main_frame.name = name;
+                                host.invalidate_child_name_cache();
+                            }
                         }
                     }
                     None => {
@@ -632,7 +635,7 @@ impl JsClass for Window {
                 }
                 match (w.frames.upgrade(), w.frame) {
                     (Some(host), Some(key))
-                        if host.frame(key).is_some()
+                        if host.has_frame(key)
                             && !host.container_removed(key)
                             && host.page_dom(key).is_some_and(|d| Rc::ptr_eq(&d, &w.target.page)) =>
                     {
@@ -742,8 +745,8 @@ impl JsClass for Window {
 /// ancestor; an about:blank or about:srcdoc document counts as its parent).
 fn is_secure_context(w: &WindowData) -> bool {
     match (w.frames.upgrade(), w.frame) {
-        (Some(host), Some(key)) => frame_chain_secure(&host, key, &w.url()),
-        _ => trustworthy_url(&w.url()),
+        (Some(host), Some(key)) => w.nav.with_url(|url| frame_chain_secure(&host, key, url)),
+        _ => w.nav.with_url(trustworthy_url),
     }
 }
 
@@ -774,6 +777,14 @@ pub(crate) fn top_level_origin_keying_secure(host: &crate::frames::FrameHost, ke
 /// document are potentially trustworthy (also the page's `[SecureContext]` members,
 /// `PageHooks::is_secure_context`).
 pub(crate) fn frame_chain_secure(host: &crate::frames::FrameHost, mut key: crate::frames::FrameKey, url: &str) -> bool {
+    if key.child.is_none() {
+        if crate::matches_about_blank(url) || crate::matches_about_srcdoc(url) {
+            if let Some(secure) = host.creator_secure.get() {
+                return secure;
+            }
+        }
+        return document_trustworthy(host, key, url);
+    }
     let mut url = url.to_owned();
     loop {
         // A popup's about:blank / about:srcdoc document: its creator's state (`FrameHost::creator_secure`),
@@ -800,6 +811,66 @@ pub(crate) fn frame_chain_secure(host: &crate::frames::FrameHost, mut key: crate
     }
 }
 
+/// Fast path for checking whether a serialized origin string (`Frame::origin`) is a
+/// potentially trustworthy tuple origin without invoking `url::Url::parse`.
+/// Returns `None` for opaque / non-tuple origins (`"null"`, empty, or unparseable).
+#[inline]
+fn origin_str_trustworthy(origin: &str) -> Option<bool> {
+    if origin == "null" || origin.is_empty() {
+        return None;
+    }
+    fn ascii_host_port(rest: &str) -> Option<&str> {
+        let (host, port) = match rest.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (rest, None),
+        };
+        if host.is_empty()
+            || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+            || host
+                .strip_suffix('.')
+                .unwrap_or(host)
+                .rsplit('.')
+                .next()
+                .is_some_and(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()))
+                && host != "127.0.0.1"
+        {
+            return None;
+        }
+        if let Some(p) = port {
+            if p.is_empty() || p.parse::<u16>().is_err() {
+                return None;
+            }
+        }
+        Some(host)
+    }
+    if let Some(rest) = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("wss://")) {
+        if ascii_host_port(rest).is_some() {
+            return Some(true);
+        }
+    } else if let Some(rest) = origin.strip_prefix("http://") {
+        if let Some(host) = ascii_host_port(rest) {
+            if host == "127.0.0.1" {
+                return Some(true);
+            }
+            let host_no_dot = host.strip_suffix('.').unwrap_or(host);
+            if host_no_dot.eq_ignore_ascii_case("localhost")
+                || (host_no_dot.len() > ".localhost".len()
+                    && host_no_dot[host_no_dot.len() - ".localhost".len()..].eq_ignore_ascii_case(".localhost"))
+            {
+                return Some(true);
+            }
+            if !host.as_bytes()[0].is_ascii_digit() {
+                return Some(false);
+            }
+        }
+    }
+    pyro_net::Url::parse(origin)
+        .ok()
+        .map(|u| u.origin())
+        .filter(|o| o.is_tuple())
+        .map(|o| pyro_net::is_potentially_trustworthy_origin(&o))
+}
+
 /// Whether any ancestor frame's document of frame `key` is potentially trustworthy (Mixed Content
 /// § 4.3 for a document of an opaque origin, `PageHooks::embedder_trustworthy`).
 pub(crate) fn ancestor_trustworthy(host: &crate::frames::FrameHost, mut key: crate::frames::FrameKey) -> bool {
@@ -810,11 +881,7 @@ pub(crate) fn ancestor_trustworthy(host: &crate::frames::FrameHost, mut key: cra
         }
         key = parent;
         // The ancestor's tuple origin only: an opaque one (a `data:` ancestor) is not trustworthy.
-        let origin = host
-            .with_frame(key, |f| pyro_net::Url::parse(&f.origin).ok().map(|u| u.origin()))
-            .flatten()
-            .filter(|o| o.is_tuple());
-        if origin.is_some_and(|o| pyro_net::is_potentially_trustworthy_origin(&o)) {
+        if host.with_frame(key, |f| origin_str_trustworthy(&f.origin)).flatten() == Some(true) {
             return true;
         }
     }
@@ -826,12 +893,8 @@ pub(crate) fn ancestor_trustworthy(host: &crate::frames::FrameHost, mut key: cra
 /// from its creator (a popup's initial document from an http page is not trustworthy, though
 /// about:blank URLs are); an opaque origin by its URL (data:, a sandboxed frame).
 fn document_trustworthy(host: &crate::frames::FrameHost, key: crate::frames::FrameKey, url: &str) -> bool {
-    let origin = host
-        .with_frame(key, |f| pyro_net::Url::parse(&f.origin).ok().map(|u| u.origin()))
-        .flatten()
-        .filter(|o| o.is_tuple());
-    match origin {
-        Some(origin) => pyro_net::is_potentially_trustworthy_origin(&origin),
+    match host.with_frame(key, |f| origin_str_trustworthy(&f.origin)).flatten() {
+        Some(trustworthy) => trustworthy,
         None => {
             // A top-level `data:` document has an opaque origin and is NOT a secure context (Secure Contexts §3.1/§3.2).
             // Embedded `data:` iframes are checked via `frame_chain_secure` against their creator/parent.
@@ -934,10 +997,10 @@ fn schedule<'s>(
         .is_none()
         .then(|| pyro_webapi::perf::script::capture_callback_location(&w.target.page, s))
         .flatten();
-    let timer = JsTimer { handle, cb, source_url, initiator_url, callback_loc, args, delay_ms, repeat };
+    let timer = Rc::new(JsTimer { handle, cb, source_url, initiator_url, callback_loc, args, delay_ms, repeat });
     let level = nesting.saturating_add(1);
     let delay = Duration::from_millis(delay_ms);
-    let id = arm_timer(s.realm().downgrade(), w, timer.clone(), level, delay);
+    let id = arm_timer(s.realm().downgrade(), w, Rc::clone(&timer), level, delay);
     let due = (!repeat).then(|| crate::clock::now() + delay);
     w.timers.borrow_mut().insert(handle, TimerEntry { id, due, timer, level });
     Ok(s.number(handle as f64))
@@ -959,20 +1022,26 @@ struct JsTimer {
 struct TimerEntry {
     id: TimerId,
     due: Option<Instant>,
-    timer: JsTimer,
+    timer: Rc<JsTimer>,
     level: u32,
 }
 
 struct PausedTimer {
     handle: u32,
     remaining: Duration,
-    timer: JsTimer,
+    timer: Rc<JsTimer>,
     level: u32,
 }
 
 /// Sets the loop timer of `timer`, whose task runs at nesting level `level`
 /// (an interval's repetitions one deeper each).
-fn arm_timer(realm_weak: pyro_js::WeakRealm, w: &WindowData, timer: JsTimer, level: u32, initial_delay: Duration) -> TimerId {
+fn arm_timer(
+    realm_weak: pyro_js::WeakRealm,
+    w: &WindowData,
+    timer: Rc<JsTimer>,
+    level: u32,
+    initial_delay: Duration,
+) -> TimerId {
     let level = Cell::new(level);
     let (delay_ms, repeat) = (timer.delay_ms, timer.repeat);
     // Timers must not keep a disposed realm alive: hold it weakly.
@@ -999,7 +1068,7 @@ fn arm_timer(realm_weak: pyro_js::WeakRealm, w: &WindowData, timer: JsTimer, lev
             let run_level = level.get();
             let outer = w.timer_nesting.replace(run_level);
             // Arguments are rooted by `args` (Persistent) while this call runs.
-            let vals: Vec<Value<'_>> = timer.args.iter().map(|p| p.get(&scope)).collect();
+            let vals: smallvec::SmallVec<[Value<'_>; 4]> = timer.args.iter().map(|p| p.get(&scope)).collect();
             // Long Animation Frames: the callback and its microtask checkpoint are one script entry.
             let span = pyro_webapi::perf::script::ScriptSpan::begin_with_location(
                 &w.target.page,
@@ -1019,7 +1088,8 @@ fn arm_timer(realm_weak: pyro_js::WeakRealm, w: &WindowData, timer: JsTimer, lev
                     if let Some(cb_realm) = scope.object_realm(f).filter(|r| !r.is_disposed() && r.id() != realm.id()) {
                         if let Ok(cb_scope) = cb_realm.scope() {
                             let cb_f = cb_scope.rehome_object(f);
-                            let cb_vals: Vec<Value<'_>> = vals.iter().map(|v| cb_scope.rehome(*v)).collect();
+                            let cb_vals: smallvec::SmallVec<[Value<'_>; 4]> =
+                                vals.iter().map(|v| cb_scope.rehome(*v)).collect();
                             cb_f.call(None, &cb_vals).map(|_| ())
                         } else {
                             f.call(None, &vals).map(|_| ())
@@ -1047,7 +1117,7 @@ fn arm_timer(realm_weak: pyro_js::WeakRealm, w: &WindowData, timer: JsTimer, lev
             let mut timers = w.timers.borrow_mut();
             if let Some(entry) = timers.get_mut(&handle) {
                 let old = entry.id;
-                let clamped = JsTimer {
+                let clamped = Rc::new(JsTimer {
                     handle,
                     cb: timer.cb.clone(),
                     source_url: timer.source_url.clone(),
@@ -1056,12 +1126,12 @@ fn arm_timer(realm_weak: pyro_js::WeakRealm, w: &WindowData, timer: JsTimer, lev
                     args: timer.args.clone(),
                     delay_ms: NESTED_TIMER_MIN_MS,
                     repeat: true,
-                };
+                });
                 let next_level = run_level.saturating_add(1);
                 entry.id = arm_timer(
                     realm.downgrade(),
                     w,
-                    clamped.clone(),
+                    Rc::clone(&clamped),
                     next_level,
                     Duration::from_millis(NESTED_TIMER_MIN_MS),
                 );
@@ -1141,7 +1211,7 @@ fn root_animation_realm(w: &WindowData) -> Option<Realm> {
     key.child?;
     let host = w.frame_host()?;
     let root = crate::FrameKey { page: key.page, child: None };
-    let realm = host.frame(root)?.realms.into_iter().find(|r| r.world.is_none())?.realm;
+    let realm = host.with_frame(root, |f| f.main_realm().cloned()).flatten()?;
     (!realm.is_deferred() && !realm.is_disposed()).then_some(realm)
 }
 
@@ -1150,7 +1220,7 @@ fn any_child_has_animation_callbacks(w: &WindowData) -> bool {
     let mut stack = vec![self_key];
     while let Some(key) = stack.pop() {
         if key != self_key {
-            if let Some(realm) = host.frame(key).and_then(|f| f.realms.into_iter().find(|r| r.world.is_none()).map(|r| r.realm)) {
+            if let Some(realm) = host.with_frame(key, |f| f.main_realm().cloned()).flatten() {
                 if !realm.is_deferred() && !realm.is_disposed() {
                     if let Ok(scope) = realm.scope() {
                         if let Some(cw) = scope.global_data::<Window>() {
@@ -1845,9 +1915,9 @@ pub(crate) fn resume_timers(realm: &Realm) {
         let mut timers = w.timers.borrow_mut();
         for mut p in paused {
             if !p.timer.repeat {
-                p.timer.delay_ms = p.remaining.as_millis() as u64;
+                Rc::make_mut(&mut p.timer).delay_ms = p.remaining.as_millis() as u64;
             }
-            let id = arm_timer(realm.downgrade(), w, p.timer.clone(), p.level, p.remaining);
+            let id = arm_timer(realm.downgrade(), w, Rc::clone(&p.timer), p.level, p.remaining);
             let due = (!p.timer.repeat).then(|| now + p.remaining);
             timers.insert(p.handle, TimerEntry { id, due, timer: p.timer, level: p.level });
         }
@@ -1919,29 +1989,32 @@ pub(crate) fn refresh_frame_indices(
 ) -> JsResult<()> {
     let scope = realm.scope()?;
     let w = scope.global_data::<Window>().ok_or(JsError::ContextDestroyed)?;
-    let Some(define) = w.frame_definer.borrow().clone() else { return Ok(()) };
-    let count = host.document_tree_child_keys(key).len();
+    let count = host.document_tree_child_count(key);
     let old = w.frame_index_count.replace(count);
+    if count == old {
+        return Ok(());
+    }
+    let Some(define) = w.frame_definer.borrow().clone() else { return Ok(()) };
     for i in count..old {
         scope.global().delete(&i.to_string())?;
     }
-    for i in 0..count {
-        let host = Rc::downgrade(host);
-        let get = scope.function("get frame", move |s, this, _| {
-            if let Some(obj) = this.as_object() {
-                if s.is_cross_origin_window_proxy(obj) {
-                    return Err(JsError::dom("SecurityError", "Blocked a frame from accessing a cross-origin frame."));
+    if old < count {
+        let define_obj = define.get(&scope).as_object().ok_or(JsError::ContextDestroyed)?;
+        let global = scope.global().value();
+        for i in old..count {
+            let host = Rc::downgrade(host);
+            let get = scope.function("get frame", move |s, this, _| {
+                if let Some(obj) = this.as_object() {
+                    if s.is_cross_origin_window_proxy(obj) {
+                        return Err(JsError::dom("SecurityError", "Blocked a frame from accessing a cross-origin frame."));
+                    }
                 }
-            }
-            let Some(host) = host.upgrade() else { return Ok(s.undefined()) };
-            let Some(target) = host.document_tree_child_keys(key).get(i).copied() else { return Ok(s.undefined()) };
-            host.window_value_for_incumbent(s, key, target)
-        })?;
-        define
-            .get(&scope)
-            .as_object()
-            .ok_or(JsError::ContextDestroyed)?
-            .call(None, &[scope.global().value(), scope.string(&i.to_string()), get.value()])?;
+                let Some(host) = host.upgrade() else { return Ok(s.undefined()) };
+                let Some(target) = host.document_tree_child_keys(key).get(i).copied() else { return Ok(s.undefined()) };
+                host.window_value_for_incumbent(s, key, target)
+            })?;
+            define_obj.call(None, &[global, scope.string(&i.to_string()), get.value()])?;
+        }
     }
     Ok(())
 }

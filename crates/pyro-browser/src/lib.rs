@@ -600,6 +600,7 @@ pub struct FrameRealm {
 pub struct Frame {
     pub id: FrameId,
     pub parent: Option<FrameId>,
+    pub(crate) parent_key: Option<frames::FrameKey>,
     pub owner: Option<pyro_dom::NodeId>,
     pub name: String,
     pub(crate) names_by_origin: std::collections::HashMap<String, String>,
@@ -1399,25 +1400,45 @@ impl pyro_net::ReportingSink for ContextReporting {
 }
 
 impl Browser {
-    /// A loaded single-frame page with nothing queued: every step of the
-    /// checkpoint below would be a no-op. Checked first because the
-    /// checkpoint runs after every CDP command.
+    /// A loaded page (single-frame or multi-frame) with nothing queued: every step of the
+    /// checkpoint below would be a no-op. Checked first because the checkpoint runs after every
+    /// task and CDP command.
     fn page_idle(p: &Page) -> bool {
         if p.root_dirty.get()
             || !p.main_frame.loaded
             || p.nav.has_pending_frame_url()
-            || p.frames.has_children()
             || p.frames.has_retired()
+            || p.frames.has_pending_checkpoint_work()
+            || p.document.images.has_checkpoint_work()
         {
             return false;
         }
         {
             let Ok(dom) = p.frames.dom.try_borrow() else { return false };
-            if dom.has_iframe_events() || dom.has_resource_events() {
+            if dom.has_iframe_events()
+                || dom.has_media_events()
+                || dom.has_resource_events()
+                || dom.has_pending_base_checks()
+            {
                 return false;
             }
         }
-        p.main_frame.page_dom.as_ref().is_none_or(|d| d.quiet_since_last_task())
+        if !p.main_frame.page_dom.as_ref().is_none_or(|d| d.quiet_since_last_task()) {
+            return false;
+        }
+        if p.frames.has_children() {
+            let children = p.frames.children.borrow();
+            for d in children.values() {
+                if !d.main_frame.loaded
+                    || d.nav.has_pending_frame_url()
+                    || d.images.has_checkpoint_work()
+                    || !d.main_frame.page_dom.as_ref().is_none_or(|pd| pd.quiet_since_last_task())
+                {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Paint Timing: with the paint module (`pyro_webapi::perf::paint`) the entries are reported
@@ -2373,6 +2394,7 @@ impl Browser {
         let frame = Frame {
             id: FrameId(format!("{:032X}", self.next())),
             parent: None,
+            parent_key: None,
             owner: None,
             name: String::new(),
             names_by_origin: Default::default(),
@@ -3344,7 +3366,7 @@ impl Browser {
             // top-level main-world realms are deferred (no scripts or bindings).
             let needs_eager_realm = page.child.is_some()
                 || self.page(page.page).is_some_and(|p| {
-                    !p.bindings.is_empty()
+                    p.bindings.iter().any(|b| b.applies_to(None))
                         || p.init_scripts.iter().any(|s| s.world.is_none() && !s.source.trim().is_empty())
                 });
             if needs_eager_realm {
@@ -3755,7 +3777,7 @@ impl Browser {
             }
         }
         let mut parked_children = if bfcache_meta.is_some() {
-            std::mem::take(&mut *host.children.borrow_mut())
+            host.take_children()
         } else {
             host.retire_children(page);
             host.drain_retired();
@@ -4675,7 +4697,7 @@ impl Browser {
                 child_realms.push(r.realm.clone());
             }
         }
-        *host.children.borrow_mut() = cached.children;
+        host.restore_children(cached.children);
         cached.page_dom.bfcache_gate().exit();
         nav.restore_from_bfcache(index, entry, leaving_entry.as_ref(), cached.nav_hooks, cached.nav_modules);
         nav.set_navigation_destination_url(None);
@@ -4744,6 +4766,21 @@ impl Drop for Browser {
 /// HTML "matches about:blank": an `about:` URL whose path is `blank`, with no credentials or
 /// host, whatever its query and fragment.
 pub(crate) fn matches_about_blank(url: &str) -> bool {
+    let bytes = url.as_bytes();
+    let Some(&first) = bytes.first() else { return false };
+    // `url::Url::parse` trims leading C0 controls/spaces (<= 0x20) and strips \t/\r/\n;
+    // any URL starting with a printable byte other than 'a'/'A' cannot have scheme "about".
+    if first > 0x20 && first != b'a' && first != b'A' {
+        return false;
+    }
+    if url == "about:blank" {
+        return true;
+    }
+    if let Some(rest) = url.strip_prefix("about:blank") {
+        if rest.as_bytes().first().is_some_and(|&b| b == b'?' || b == b'#') {
+            return true;
+        }
+    }
     url::Url::parse(url).is_ok_and(|u| {
         u.scheme() == "about"
             && u.path() == "blank"
@@ -4754,6 +4791,19 @@ pub(crate) fn matches_about_blank(url: &str) -> bool {
 }
 
 pub(crate) fn matches_about_srcdoc(url: &str) -> bool {
+    let bytes = url.as_bytes();
+    let Some(&first) = bytes.first() else { return false };
+    if first > 0x20 && first != b'a' && first != b'A' {
+        return false;
+    }
+    if url == "about:srcdoc" {
+        return true;
+    }
+    if let Some(rest) = url.strip_prefix("about:srcdoc") {
+        if rest.as_bytes().first().is_some_and(|&b| b == b'?' || b == b'#') {
+            return true;
+        }
+    }
     url::Url::parse(url).is_ok_and(|u| {
         u.scheme() == "about"
             && u.path() == "srcdoc"
