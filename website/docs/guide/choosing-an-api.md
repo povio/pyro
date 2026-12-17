@@ -1,26 +1,31 @@
 # Choosing an API
 
-Pyro has four ways in: the Playwright module, the native SDK, the `pyro e2e` suite runner, and raw CDP (which includes Puppeteer and other CDP clients). They all talk to the same browser. This page compares them and shows when to pick each.
+Pyro exposes four APIs over the same browser engine — choose based on whether you are migrating Playwright tests, optimizing new E2E speed, running large suites, or driving raw CDP.
+
+```sh
+bunx pyro run                       # Playwright drop-in
+bunx pyro e2e e2e --concurrency 16  # Native suite runner (fork mode)
+```
 
 ## At a glance
 
 | | Playwright module | Native SDK | `pyro e2e` | Raw CDP / Puppeteer |
 | --- | --- | --- | --- | --- |
-| Import | `@povio/pyro/wright` | `@povio/pyro` | `@povio/pyro/e2e` plus the SDK | any CDP client |
-| Test runner | `pyro run` (Playwright's CLI shape, on `bun test` workers) | `bun test`, or none | `pyro e2e` (one process for all files) | your own |
-| How a test is written | Playwright code, one `await` per call | one `page.run([...steps])` per scenario | same as the SDK | one CDP command per operation |
-| Commands per test | one `Pyro.run` per awaited call | usually one | usually one | dozens to hundreds |
-| Waiting | in the browser; actions settle before they return | in the browser; steps retry on DOM changes, actions settle | same as the SDK | yours |
-| Booted-ahead pages | `use.pyro.boot` | profiles (`pyro.profile`) | profiles, every page a fork | `Pyro.*` CDP commands |
-| Fork mode | not used | automatic against `serve --fork` | always (when the binary supports it) | `ws://host/?profile=<id>` |
-| Rewriting existing tests | none | yes | yes | yes |
-| Measured speed (TOS close flow) | 14.7 ms per test vs 41-44 ms for stock Playwright | about 3 ms per test vs about 34 ms for Playwright | as the SDK, plus fork per test | depends on the client |
+| **Import** | `@povio/pyro/wright` | `@povio/pyro` | `@povio/pyro/e2e` + SDK | Any CDP client |
+| **Runner** | `pyro run` (`bun test` workers) | `bun test`, or standalone | `pyro e2e` (single process) | Custom |
+| **Authoring** | Playwright (`await` per call) | `page.run([...steps])` | `page.run([...steps])` | One CDP call per op |
+| **Commands / test** | One `Pyro.run` per awaited call | Usually one | Usually one | Dozens to hundreds |
+| **Waiting** | In-browser settling per call | In-browser retry + settling | Same as SDK | Manual |
+| **Pre-boot / Fork** | `use.pyro.boot` (no fork mode) | `pyro.profile()` + auto fork on `serve --fork` | Profiles + fork mode always on (when supported) | `Pyro.*` / `?profile=<id>` |
+| **TOS benchmark** | **14.7 ms** vs 41–44 ms stock PW | **~3 ms** vs ~34 ms stock PW | Same as SDK + fork/test | Client-dependent |
 
-The speed figures come from the package README and `bench/results/pyro-tos-e501cef`; see [Performance](/guide/performance) for the conditions.
+*Benchmarks from `bench/results/pyro-tos-e501cef` and package README ([Performance](/guide/performance)).*
 
-## Playwright module
+## APIs and when to pick each
 
-Use it when you already have Playwright tests, or when your team knows Playwright and the speed it gives is enough.
+### Playwright module (`@povio/pyro/wright`)
+
+Use for existing Playwright suites or teams that want zero rewrite. Reimplements Playwright (`chromium.launch`, `connectOverCDP`, locators, routes, fixtures, projects, `--shard`, `expect`, failure video/screenshots; no HTML report or trace viewer). See [Coming from Playwright](/playwright/overview) and [API coverage](/playwright/api-coverage).
 
 ```ts
 import { test, expect } from '@povio/pyro/wright';
@@ -33,18 +38,15 @@ test('saves', async ({ page }) => {
 });
 ```
 
-The module is a reimplementation of Playwright's API, not a wrapper around Playwright: the library (`chromium.launch`, `connectOverCDP`, contexts, pages, locators, routes, ...), the test runner with fixtures and projects, and `expect`. Each awaited call becomes one `Pyro.run` command, so locating, actionability checks and settling run in the browser. Projects with dependencies, `--shard`, video and screenshots of failed tests work as in Playwright. Playwright's HTML report and trace viewer are not available. See [Coming from Playwright](/playwright/overview) and [API coverage](/playwright/api-coverage).
+### Native SDK (`@povio/pyro`)
 
-## Native SDK
-
-Use it for new tests where speed matters, and for scripts that need a signed-in page fast.
+Use for maximum speed and signed-in scraping. Steps serialize as one `Pyro.run` payload and return values, step results, and network requests; split into multiple `run` calls if you need host JS logic mid-flow. See [Why a native driver](/e2e/overview) and [SDK reference](/reference/sdk).
 
 ```ts
 import { Pyro, button, check, label, text } from '@povio/pyro';
 
 const pyro = await Pyro.launch();
 await pyro.profile('user', { url: 'http://localhost:3000/', localStorage: { token } });
-
 await using page = await pyro.page({ as: 'user', route: '/settings' });
 await page.run([
   label('Name').fill('Ada'),
@@ -54,60 +56,28 @@ await page.run([
 ]);
 ```
 
-A scenario is data: locators and steps are built in the test process and sent once. The browser runs them on its own thread and replies with the values read, the result of each step, and every request the page made. You lose the ability to run arbitrary test code between two steps of the same `run`; split the run where you need it. See [Why a native driver](/e2e/overview) and [SDK reference](/reference/sdk).
+### `pyro e2e` suite runner (`@povio/pyro/e2e`)
 
-## `pyro e2e`
-
-Use it for a large native suite. `bun test` runs one file's tests after another in each worker process, and each worker needs its own browser and profiles. `pyro e2e` runs every spec file in one process instead: tests from all files share one queue and one fork-mode browser, so each profile boots once and each test forks.
+Use for large native suites. Unlike `bun test` (separate browsers per worker), `pyro e2e` shares one fork-mode browser across all files so every profile boots once and each test forks, with duration-based `--shard` / `--timings` and `--junit`. See [Suite runner](/e2e/runner).
 
 ```sh
 pyro e2e e2e --setup e2e/setup.ts --concurrency 16 --junit junit.xml
 ```
 
-Spec files import `describe`, `test`, hooks and `browser()` from `@povio/pyro/e2e` and write steps with the SDK. It adds sharding by recorded durations (`--shard`, `--timings`) and JUnit output. See [Suite runner](/e2e/runner).
+### Raw CDP and Puppeteer
 
-## Raw CDP and Puppeteer
+Use for existing CDP tools or low-level CDP commands (`chromium.connectOverCDP` and basic `puppeteer-core` 25 flows work against `pyro serve --port 9222`, though Puppeteer is untested in CI and unimplemented CDP commands return explicit errors). Slowest due to per-command socket hops. See [Puppeteer and raw CDP](/scraping/cdp), [CDP coverage](/reference/cdp), and [Pyro CDP domain](/reference/cdp-domain).
 
-Use it when you have an existing CDP tool, or need a command no higher layer exposes.
+### AI agents
 
-```sh
-pyro serve --port 9222
-```
+| Interface | Use case | Docs |
+| --- | --- | --- |
+| `pyro open` / `snapshot -i` / `click @e2` | Shell-first `agent-browser`-compatible CLI (`SKILL.md`, `pyro-agent-browser`) | [AI agents](/scraping/agents) |
+| `pyro mcp` | Model Context Protocol server | [MCP server](/agents/mcp) |
+| `@povio/pyro/agent` | TypeScript tool-calling functions | [Tool-calling SDK](/agents/sdk) |
 
-```js
-import puppeteer from 'puppeteer-core';
+## Mixing APIs
 
-const browser = await puppeteer.connect({ browserWSEndpoint: 'ws://127.0.0.1:9222/' });
-const page = await browser.newPage();
-await page.goto('https://example.com/');
-console.log(await page.title()); // Example Domain
-await browser.disconnect();
-```
+All layers share one browser: keep Playwright tests on `@povio/pyro/wright` while rewriting slow specs to `page.run`, drop to raw CDP with `page.send(method, params)` or `context.newCDPSession(page)`, or share one `serve --fork` server across workers with `Pyro.connect()` ([One server, many workers](/e2e/shared-server)).
 
-Pyro implements most of the CDP commands Playwright 1.59 sends (stock Playwright's `chromium.connectOverCDP` works against it), plus its own `Pyro.*` domain. A basic Puppeteer flow (connect, new page, `goto`, `$eval`, `click`) works with `puppeteer-core` 25, but Puppeteer is not part of the project's tested matrix, and commands outside the implemented set return an explicit error rather than a fake success. Every round trip costs a hop over the socket, so raw CDP is the slowest way to drive a test. See [Puppeteer and raw CDP](/scraping/cdp), [CDP coverage](/reference/cdp) and the [Pyro CDP domain](/reference/cdp-domain).
-
-## AI agents
-
-A model can drive Pyro directly from the shell or through tool calling:
-
-- **Native agent CLI (`pyro open`, `pyro snapshot -i`, `pyro click @e2`, ...)** — shell-first, drop-in compatible with `agent-browser`, backed by an auto-starting per-session Rust daemon with zero Chrome or MCP schema overhead. Ships `SKILL.md` and `pyro-agent-browser`.
-- **`pyro mcp`** — a Model Context Protocol server for clients that speak MCP.
-- **`@povio/pyro/agent`** — the same tools as TypeScript functions for your own tool-calling loop.
-
-See [AI agents: CLI, MCP and tool calling](/scraping/agents) (including a side-by-side comparison with `agent-browser`).
-
-## Mixing them
-
-All four share one browser and one protocol, so you can mix them:
-
-- **Port a Playwright suite gradually.** Run it unchanged with the Playwright module, then rewrite the slowest tests to `page.run` one at a time. The native client and the Playwright module can live in the same repository.
-- **Drop to CDP from the SDK.** `page.send(method, params)` sends any CDP command on a native page, for example `Page.printToPDF` or `Emulation.setUserAgentOverride`.
-- **Drop to CDP from Playwright.** `context.newCDPSession(page)` returns a raw session on Pyro's CDP.
-- **Share one fork-mode server.** A launcher can start `serve --fork`, register profiles, and hand `pyro.wsEndpoint` to worker processes, which `Pyro.connect()` to it. See [One server, many workers](/e2e/shared-server).
-
-## A rule of thumb
-
-1. You have Playwright tests: start with the [Playwright module](/playwright/overview). Measure.
-2. Tests you write from now on, or the slowest few hundred: the [native SDK](/e2e/first-test).
-3. More than a few hundred native tests: the [suite runner](/e2e/runner) with fork mode.
-4. Tools that already speak CDP: [connect them directly](/scraping/cdp).
+**Rule of thumb:** existing Playwright → `@povio/pyro/wright`; new or slow tests → Native SDK; hundreds+ native tests → `pyro e2e`; existing CDP tools → raw CDP.

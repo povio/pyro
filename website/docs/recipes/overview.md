@@ -1,42 +1,42 @@
 # Recipes
 
-Complete, runnable how-tos for one task each. Every recipe shows all of its files, was run end to end against a Pyro build, and pastes real output. Start from the one closest to what you are building.
+Runnable, end-to-end how-tos for Pyro. Pick the recipe closest to your task.
 
 ::: tip Before the first `@povio/pyro` release
-The recipes use the new names (`@povio/pyro`, `pyro run`, `Pyro`). Until the package is published under that name, install it as described in [Before the first `@povio/pyro` release](/guide/installation#try-today).
+These recipes use `@povio/pyro`, `pyro run`, and `Pyro`. Until published, install as shown in [Before the first `@povio/pyro` release](/guide/installation#binary-resolution-order).
 :::
 
 ## Coming from Playwright
 
-You have a Playwright suite and want it to run on Pyro without rewriting tests.
+Run an existing Playwright suite on Pyro without rewriting tests.
 
-| Recipe | What it covers |
+| Recipe | Covers |
 | --- | --- |
-| [Sign in once with a setup project's storageState](/recipes/playwright-setup-project-auth) | A setup project that signs in once and shares the state with every test, a teardown project, and the `globalSetup` variant. |
-| [Run a large suite in CI with --shard](/recipes/playwright-ci-without-sharding) | Sizing workers, sharding across CI jobs, splitting by tag, a GitHub Actions matrix. |
-| [Run the same suite on Chromium and Pyro](/recipes/playwright-side-by-side) | One switch for the browser, separate baselines, a script that lists tests whose results differ, and fair timing. |
-| [Triage the first red run](/recipes/playwright-triage-first-failures) | Checks before the first run, grouping failures, and the six failures you are most likely to see, with fixes. |
+| [Sign in once with a setup project's storageState](/recipes/playwright-setup-project-auth) | `setup`/`teardown` projects, `storageState`, `globalSetup`, and flag behavior. |
+| [Run a large suite in CI with --shard](/recipes/playwright-ci-without-sharding) | Worker sizing, `--shard`, tag splitting (`--grep`), and GitHub Actions. |
+| [Run the same suite on Chromium and Pyro](/recipes/playwright-side-by-side) | Browser switch fixture, separate screenshot baselines, diffing logs, and timing. |
+| [Triage the first red run](/recipes/playwright-triage-first-failures) | Pre-flight checks, error grouping, and the top migration failures with fixes. |
 
 ## Fastest E2E tests
 
-You are writing a new suite in the native `page.run([...])` style.
+Write a new suite in the native `page.run([...])` style.
 
-| Recipe | What it covers |
+| Recipe | Covers |
 | --- | --- |
-| [Project layout for a new E2E suite](/recipes/e2e-project-layout) | Folders, scripts, a setup module that starts the API and seeds, one profile per role, specs, JUnit. |
-| [Signing in once](/recipes/e2e-login-once) | Sign in once per role in fork mode, one snapshot per feature with `base`, and keeping tests independent. |
-| [API seeding and cleanup](/recipes/e2e-api-seeding-and-cleanup) | Unique data per test, `defer` cleanup, a leak check, and asserting request bodies with `check.request`. |
-| [Mocking backend states](/recipes/e2e-mock-backend-states) | Error, empty and slow states with `mock`, `hold` and `release`, so spinners and banners are tested deterministically. |
-| [Visual regression in CI](/recipes/e2e-visual-regression-ci) | Baselines per OS, updating them, and uploading the diff images when a check fails. |
+| [Project layout for a new E2E suite](/recipes/e2e-project-layout) | Folder structure, `setup.ts`, one profile per role, seed helpers, specs, and JUnit. |
+| [Signing in once](/recipes/e2e-login-once) | Role login once in fork mode, feature snapshots via `base`, and test isolation. |
+| [API seeding and cleanup](/recipes/e2e-api-seeding-and-cleanup) | Unique test data, `defer` cleanup, leak checks, and `check.request` assertions. |
+| [Mocking backend states](/recipes/e2e-mock-backend-states) | Deterministic error, empty, loading, and slow states using `mock`, `hold`, and `release`. |
+| [Visual regression in CI](/recipes/e2e-visual-regression-ci) | OS-specific baselines, `-u` updates, and uploading diffs in GitHub Actions. |
 
 ## Scraping and automation
 
-You keep signed-in identities on disk and run jobs with them.
+Run jobs with signed-in identities, SPA waits, PDFs, and encrypted profiles.
 
-| Recipe | What it covers |
+| Recipe | Covers |
 | --- | --- |
-| [A pool of signed-in identities](/recipes/scraping-identity-pool) | Stored profiles with a proxy and user agent each, least-recently-used assignment, a limit per identity, re-sign-in on expiry, atomic saves. |
-| [Fork-mode signed-in jobs](/recipes/scraping-fork-signed-in-jobs) | One booted profile per identity on `pyro serve --fork`; every job a fork that starts signed in. When to choose this over state files. |
-| [Data from single-page apps](/recipes/scraping-spa-data) | Why a page can look empty after `goto`, and five ways to get data loaded by `fetch`, plus pagination and infinite scroll. |
-| [A batch of URLs to PDF](/recipes/scraping-pdf-batch) | Bounded concurrency, A4 and print media, embedded fonts, and checking each PDF's text. |
-| [Moving profiles between machines securely](/recipes/scraping-move-profiles-securely) | Encrypting profiles at rest, using them on another machine, key rotation and revocation. |
+| [A pool of signed-in identities](/recipes/scraping-identity-pool) | Per-identity proxy/UA, LRU/round-robin scheduling, concurrency caps, and re-sign-in. |
+| [Fork-mode signed-in jobs](/recipes/scraping-fork-signed-in-jobs) | One booted profile per identity on `pyro serve --fork` for millisecond jobs. |
+| [Data from single-page apps](/recipes/scraping-spa-data) | Post-`load` `fetch` traps, five waiting/API patterns, pagination, and infinite scroll. |
+| [A batch of URLs to PDF](/recipes/scraping-pdf-batch) | Bounded concurrency, A4 + print media, embedded fonts, and `pdftotext` verification. |
+| [Moving profiles between machines securely](/recipes/scraping-move-profiles-securely) | AES-256-GCM sealing at rest, in-memory loading, key rotation, and revocation. |

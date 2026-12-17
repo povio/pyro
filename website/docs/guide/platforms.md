@@ -1,90 +1,53 @@
 # Platforms and limits
 
-Pyro's browser runs on macOS, Linux, and Windows x64 (final releases). The client runs anywhere Node 22+ or Bun runs, and can drive a browser on another machine.
+Pyro's browser runs on macOS, Linux, and Windows x64 (final releases), while the client SDK runs anywhere Node 22+ or Bun runs and can drive a remote browser.
+
+```sh
+bunx pyro version   # verify bundled binary and fork capability (fork: true | false)
+```
 
 ## Supported platforms
 
-| Platform | Browser | Fork mode | JavaScriptCore | Tested in the release workflow |
+| Platform | Browser | Fork mode | JavaScriptCore | Release CI runner |
 | --- | --- | --- | --- | --- |
-| macOS 14+, Apple silicon | bundled | yes | patched, linked into the binary | Apple silicon Mac (self-hosted) |
-| macOS 14+, Intel | bundled | no | macOS system framework | `macos-15-intel` runner |
-| Linux x64, glibc 2.39+ | bundled | yes | patched, linked into the binary; ICU in `lib/` | `ubuntu-24.04` runner |
-| Linux arm64, glibc 2.39+ | bundled | yes | patched, linked into the binary; ICU in `lib/` | `ubuntu-24.04-arm` runner |
-| Windows x64 | bundled (final releases) | yes (emulated) | patched, bundled DLLs | `windows-latest` runner |
-| Linux with older glibc, Alpine (musl) | none | | | client only, against a remote browser |
+| macOS 14+, Apple silicon | Bundled | Yes | Patched, linked | Self-hosted Apple silicon |
+| macOS 14+, Intel | Bundled | No | macOS system framework | `macos-15-intel` |
+| Linux x64, glibc 2.39+ | Bundled | Yes | Patched, linked (+ `lib/` ICU) | `ubuntu-24.04` |
+| Linux arm64, glibc 2.39+ | Bundled | Yes | Patched, linked (+ `lib/` ICU) | `ubuntu-24.04-arm` |
+| Windows x64 | Bundled (final releases) | Emulated | Patched, bundled DLLs | `windows-latest` |
+| Older Linux / Alpine (musl) | None | — | — | Client only (remote browser) |
 
-glibc 2.39 or newer means Ubuntu 24.04, Debian 13, Fedora 40 or newer. Check yours with `ldd --version`.
+`glibc 2.39+` (`ldd --version`) corresponds to Ubuntu 24.04, Debian 13, or Fedora 40+. The client needs Node 22+ or Bun; `pyro run` and `pyro e2e` require Bun on `PATH`.
 
-The client (`@povio/pyro`) needs Node.js 22+ or Bun. The two test runners, `pyro run` and `pyro e2e`, need Bun on `PATH`.
-
-## Intel Macs
-
-The Intel build uses the JavaScriptCore that ships with macOS instead of the patched one. Everything works except what needs the patch:
-
-- **No fork mode.** `serve --fork` exits with an error; `pyro e2e` falls back to thread mode, where each page boots its profile.
-- Features that the system framework does not offer fall back or report an error: import maps are ignored with a console warning, and precise JavaScript coverage (`page.coverage`) is not available.
-
-Use [profiles](/guide/profiles) with several connections to hide boot time on Intel machines.
+- **Intel Macs:** Use macOS's system JavaScriptCore — `--fork` errors (`pyro e2e` falls back to thread mode), import maps warn and are ignored, and `page.coverage` is unavailable. Use [profiles](/guide/profiles) with multiple connections instead.
 
 ## The JIT entitlement on macOS
 
-macOS's JavaScriptCore only compiles JavaScript to machine code in a process that holds the `com.apple.security.cs.allow-jit` entitlement. Without it, every script runs in the interpreter: correct, but much slower.
-
-The bundled binaries are signed ad hoc with that entitlement and nothing else. You keep it as long as you copy the binaries as they are. You lose it if you re-sign or strip them. To check a binary:
+macOS requires `com.apple.security.cs.allow-jit` for JavaScriptCore to JIT-compile (without it, scripts run slowly in the interpreter). Bundled binaries ship ad-hoc signed with it; copy `native/<platform>/` intact (Linux needs `lib/`), and avoid stripping or re-signing. Inspect or restore:
 
 ```sh
 codesign -d --entitlements - path/to/pyro
-# should list com.apple.security.cs.allow-jit = true
-```
 
-To restore it, sign with an entitlements file that contains that key:
-
-```sh
 cat > jit.entitlements <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>com.apple.security.cs.allow-jit</key>
-  <true/>
-</dict>
-</plist>
+<plist version="1.0"><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>
 EOF
 codesign -f -s - --entitlements jit.entitlements path/to/pyro
 ```
 
-When you copy a browser out of the package, copy its whole `native/<platform>/` directory: the Linux builds load ICU libraries from the `lib/` directory next to the binary.
-
 ## Windows
 
-Final releases (such as `0.0.50`) ship a native Windows x64 browser binary (`win32-x64`) with patched JavaScriptCore. Because Windows has no POSIX `fork()`, `serve --fork` and `pyro e2e` run in thread-mode fork emulation: `setup`, `base` derived profiles, and shared named profiles all work, while each connection runs on its own browser thread without OS copy-on-write memory sharing.
+Final releases (`0.0.50`+) bundle `win32-x64` with patched JavaScriptCore and **thread-mode fork emulation** (`setup`, `base`, and shared named profiles work on separate threads without OS copy-on-write). For POSIX `fork()` or RCs without a Windows binary, run `pyro serve` on macOS/Linux/WSL 2 (glibc 2.39+) and connect via `Pyro.connect('ws://pyro-host:9222/')` or `PYRO_WS` (keep on a trusted network — no auth; `--static` and upload paths resolve on the browser host).
 
-If you need POSIX copy-on-write `fork()` or are using a release candidate without a Windows binary, you can also run the browser on a macOS or Linux host (or WSL 2 with glibc 2.39+) and connect from Windows:
+## Docker and Linux
 
-```sh
-# on the browser host
-pyro serve --host 0.0.0.0 --port 9222 --advertise-host pyro-host
-```
-
-```ts
-// on Windows
-const pyro = await Pyro.connect('ws://pyro-host:9222/');
-```
-
-For Playwright-style tests on Windows, set `PYRO_WS=ws://pyro-host:9222/`. Note that `pyro run` and `pyro e2e` still need Bun on the Windows machine, and that paths in server options (`--static`, file uploads by path) refer to the browser host. The server has no authentication; keep it on a trusted network.
-
-## Docker and Linux notes
-
-- Use a base image with glibc 2.39 or newer: `ubuntu:24.04`, `debian:trixie`, or newer. Alpine and other musl-based images do not work.
-- The Linux browser links `libstdc++.so.6`, and on x64 also `libatomic.so.1` (from JavaScriptCore). Its JavaScriptCore and fontconfig are linked into the binary and its ICU libraries ship in `lib/`, so no fontconfig package is needed. Slim images need at least one font package for text in screenshots and PDFs. Versions up to 0.0.50-rc.17 load `libfontconfig.so.1` instead: install `libfontconfig1` for those.
-- To reach the browser from outside the container, start it with `--host 0.0.0.0` and publish the port. Pass `--advertise-host` with a name clients can resolve if they read `/json/version`.
-- Linux browsers are built and tested in CI only. The project has not yet published Linux performance numbers.
+Use `ubuntu:24.04` or `debian:trixie` (no Alpine/musl; no Linux benchmarks published yet). JavaScriptCore and fontconfig are linked in (`libatomic1` required on x64; `libfontconfig1` required for `<= 0.0.50-rc.17`), plus fonts for screenshots/PDFs:
 
 ```dockerfile
 FROM ubuntu:24.04
-RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl unzip libatomic1 fonts-dejavu-core \
- && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends \
+  ca-certificates curl unzip libatomic1 fonts-dejavu-core && rm -rf /var/lib/apt/lists/*
 RUN curl -fsSL https://bun.sh/install | bash
 ENV PATH=/root/.bun/bin:$PATH
 WORKDIR /app
@@ -94,18 +57,15 @@ COPY . .
 CMD ["bunx", "pyro", "serve", "--host", "0.0.0.0", "--port", "9222"]
 ```
 
-## Limits worth knowing
+## Limits
 
-| Limit | Default | Change with |
+| Limit | Default | Override |
 | --- | --- | --- |
-| Concurrent CDP connections | 16; more wait in the kernel's backlog | `--cdp-max-connections` |
-| CDP WebSocket message size | 64 MiB | `--cdp-max-message-size` |
-| CDP HTTP message size | 1 MiB | `--cdp-max-http-message-size` |
-| `Pyro.run` step timeout | 5 s per step | `page.run(steps, { timeout })` or per step |
-| `Pyro.run` maximum timeout | 600 s | |
-| Steps per `Pyro.run` | 10,000 | |
-| Settle wait after an action | 1 s, then the run carries on | `{ settle: false }` to skip |
-| Pages per profile pool | 1 to 8 | `pool` |
-| Fork spares per template | 2 | `PYRO_FORK_SPARES` |
+| Concurrent CDP connections | `16` (extra wait in backlog) | `--cdp-max-connections` |
+| CDP WebSocket / HTTP message size | `64 MiB` / `1 MiB` | `--cdp-max-message-size` / `--cdp-max-http-message-size` |
+| `Pyro.run` step / max timeout | `5 s` / `600 s` | `page.run(steps, { timeout })` or step `{ timeout }` |
+| Steps per `Pyro.run` | `10,000` | — |
+| Action settle timeout | `1 s` (continues after) | `{ settle: false }` |
+| Pages per profile pool / fork spares | `1`–`8` / `2` | `pool` / `PYRO_FORK_SPARES` |
 
-Web platform coverage is partial: WebGL, WebGPU, WebRTC and `SharedWorker` are absent, among others. See [Web platform support](/reference/web-platform).
+See [Web platform support](/reference/web-platform) for API coverage (WebGL, WebGPU, WebRTC, and `SharedWorker` are absent).
