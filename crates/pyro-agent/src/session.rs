@@ -1,6 +1,7 @@
 //! Browser session state and command execution over CDP / `Pyro.run`.
 
 use std::collections::{HashMap, VecDeque};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,7 +19,7 @@ use crate::profiles::{
 };
 use crate::protocol::{CommandRequest, CommandResponse, SessionInitConfig};
 use crate::security::SecurityGuard;
-use crate::snapshot::{diff_snapshots, render_snapshot, RefInfo, RenderedSnapshot, SnapshotOptions};
+use crate::snapshot::{diff_snapshots, render_snapshot, RefInfo, SnapshotOptions};
 
 const CONSOLE_LIMIT: usize = 500;
 const REQUEST_LIMIT: usize = 500;
@@ -82,14 +83,80 @@ impl TabState {
     }
 }
 
+/// Bounded per-session network event queue with O(1) `request_id` lookup.
+#[derive(Default)]
+struct LiveNetworkQueue {
+    items: VecDeque<NetworkItem>,
+    base_seq: usize,
+    by_id: HashMap<String, usize>,
+}
+
+impl LiveNetworkQueue {
+    fn push(&mut self, item: NetworkItem) {
+        if self.items.len() >= REQUEST_LIMIT {
+            if let Some(evicted) = self.items.pop_front() {
+                let evicted_seq = self.base_seq;
+                self.base_seq += 1;
+                if self.by_id.get(&evicted.request_id) == Some(&evicted_seq) {
+                    self.by_id.remove(&evicted.request_id);
+                }
+            }
+        }
+        let seq = self.base_seq + self.items.len();
+        if !item.request_id.is_empty() {
+            self.by_id.insert(item.request_id.clone(), seq);
+        }
+        self.items.push_back(item);
+    }
+
+    #[inline]
+    fn get_mut_by_id(&mut self, req_id: &str) -> Option<&mut NetworkItem> {
+        let &seq = self.by_id.get(req_id)?;
+        let idx = seq.checked_sub(self.base_seq)?;
+        self.items.get_mut(idx)
+    }
+
+    fn drain_into(&mut self, dst: &mut VecDeque<NetworkItem>) {
+        while let Some(item) = self.items.pop_front() {
+            if dst.len() >= REQUEST_LIMIT {
+                dst.pop_front();
+            }
+            dst.push_back(item);
+        }
+        self.base_seq = 0;
+        self.by_id.clear();
+    }
+}
+
 /// Shared event state updated asynchronously by the CDP event listener task.
 #[derive(Default)]
 struct LiveEvents {
     console_by_session: HashMap<String, VecDeque<ConsoleItem>>,
-    network_by_session: HashMap<String, VecDeque<NetworkItem>>,
+    network_by_session: HashMap<String, LiveNetworkQueue>,
     dialog_by_session: HashMap<String, Option<DialogState>>,
     pending_events: Vec<String>,
     new_targets: Vec<(String, String)>, // (target_id, url)
+}
+
+struct ExtractedSnapshot {
+    text: String,
+    refs: Value,
+    truncated: bool,
+}
+
+fn is_handled_cdp_event(method: &str) -> bool {
+    matches!(
+        method,
+        "Runtime.consoleAPICalled"
+            | "Runtime.exceptionThrown"
+            | "Network.requestWillBeSent"
+            | "Network.responseReceived"
+            | "Network.loadingFailed"
+            | "Page.javascriptDialogOpening"
+            | "Page.javascriptDialogClosed"
+            | "Target.targetCreated"
+            | "Fetch.requestPaused"
+    )
 }
 
 pub struct AgentSession {
@@ -114,7 +181,7 @@ impl AgentSession {
         init: SessionInitConfig,
         guard: SecurityGuard,
     ) -> Result<Self, String> {
-        let cdp = CdpClient::connect(ws_url).await?;
+        let cdp = CdpClient::connect_with_filter(ws_url, Some(is_handled_cdp_event)).await?;
         let live = Arc::new(Mutex::new(LiveEvents::default()));
 
         // Subscribe to CDP events (console, errors, network, dialogs, popups, origin fetch guard).
@@ -132,19 +199,39 @@ impl AgentSession {
             }
         });
 
-        let viewport = init.viewport.unwrap_or((1280, 720));
-        let dpr = init.device_scale_factor.unwrap_or(1.0);
+        let mut viewport = init.viewport.unwrap_or((1280, 720));
+        let mut dpr = init.device_scale_factor.unwrap_or(1.0);
+        let mut user_agent = init.user_agent.clone();
         let profile_dir = init
             .profile_dir
             .as_deref()
             .map(PathBuf::from)
             .unwrap_or_else(default_profile_dir);
 
+        // Load initial --profile up front so viewport/dpr/user-agent are applied once on tab creation.
+        let initial_profile_state = if let Some(ref profile_name) = init.profile {
+            let (state, identity) = load_profile(&profile_dir, profile_name)?;
+            if let Some(id_cfg) = identity {
+                if let Some(vp) = id_cfg.viewport {
+                    viewport = (vp.width, vp.height);
+                }
+                if let Some(scale) = id_cfg.device_scale_factor {
+                    dpr = scale;
+                }
+                if let Some(ua) = id_cfg.user_agent {
+                    user_agent = Some(ua);
+                }
+            }
+            Some(state)
+        } else {
+            None
+        };
+
         let mut session = Self {
             cdp,
             action_timeout_ms: init.action_timeout_ms.unwrap_or(5_000),
             navigation_timeout_ms: init.navigation_timeout_ms.unwrap_or(60_000),
-            user_agent: init.user_agent.clone(),
+            user_agent,
             init,
             guard,
             browser_context_id: None,
@@ -156,22 +243,20 @@ impl AgentSession {
             live,
         };
 
-        // Enable target discovery so popups are seen.
-        let _ = session
-            .cdp
-            .send("Target.setDiscoverTargets", json!({ "discover": true }), None)
-            .await;
-
-        // Create an isolated browser context (carrying proxy if requested).
+        // Enable target discovery and create an isolated browser context concurrently.
         let mut ctx_params = json!({});
         if let Some(ref proxy) = session.init.proxy {
             ctx_params["proxyServer"] = Value::String(proxy.clone());
         }
-        if let Ok(res) = session
-            .cdp
-            .send("Target.createBrowserContext", ctx_params, None)
-            .await
-        {
+        let (_, ctx_res) = tokio::join!(
+            session
+                .cdp
+                .send("Target.setDiscoverTargets", json!({ "discover": true }), None),
+            session
+                .cdp
+                .send("Target.createBrowserContext", ctx_params, None),
+        );
+        if let Ok(res) = ctx_res {
             session.browser_context_id = res
                 .get("browserContextId")
                 .and_then(Value::as_str)
@@ -181,21 +266,7 @@ impl AgentSession {
         // Open initial tab.
         session.create_tab("about:blank").await?;
 
-        // Load initial --profile if specified.
-        if let Some(profile_name) = session.init.profile.clone() {
-            let (state, identity) = load_profile(&session.profile_dir, &profile_name)?;
-            if let Some(id_cfg) = identity {
-                if let Some(vp) = id_cfg.viewport {
-                    session.viewport = (vp.width, vp.height);
-                }
-                if let Some(scale) = id_cfg.device_scale_factor {
-                    session.dpr = scale;
-                }
-                if let Some(ua) = id_cfg.user_agent {
-                    session.user_agent = Some(ua);
-                }
-                session.apply_tab_emulation(0).await?;
-            }
+        if let Some(state) = initial_profile_state {
             session.apply_storage_state(&state).await?;
         }
 
@@ -234,33 +305,27 @@ impl AgentSession {
             .ok_or("Target.attachToTarget missing sessionId")?
             .to_string();
 
-        let _ = self.cdp.send("Page.enable", json!({}), Some(&session_id)).await;
-        let _ = self.cdp.send("Runtime.enable", json!({}), Some(&session_id)).await;
-        let _ = self.cdp.send("Network.enable", json!({}), Some(&session_id)).await;
-        if self.guard.origins.is_active() {
-            let _ = self
-                .cdp
-                .send(
-                    "Fetch.enable",
-                    json!({ "patterns": [{ "urlPattern": "*", "requestStage": "Request" }] }),
-                    Some(&session_id),
-                )
-                .await;
-        }
-
-        let idx = self.tabs.len();
-        self.tabs.push(TabState::new(target_id, session_id));
-        self.active_tab = idx;
-        self.apply_tab_emulation(idx).await?;
-        Ok(idx)
-    }
-
-    async fn apply_tab_emulation(&self, idx: usize) -> Result<(), String> {
-        let sid = &self.tabs[idx].session_id;
         let (w, h) = self.viewport;
-        let _ = self
-            .cdp
-            .send(
+        let origins_active = self.guard.origins.is_active();
+        let ua_opt = self.user_agent.as_deref();
+        let sid = session_id.as_str();
+        let (_, _, _, _, _, _) = tokio::join!(
+            self.cdp.send("Page.enable", json!({}), Some(sid)),
+            self.cdp.send("Runtime.enable", json!({}), Some(sid)),
+            self.cdp.send("Network.enable", json!({}), Some(sid)),
+            async {
+                if origins_active {
+                    let _ = self
+                        .cdp
+                        .send(
+                            "Fetch.enable",
+                            json!({ "patterns": [{ "urlPattern": "*", "requestStage": "Request" }] }),
+                            Some(sid),
+                        )
+                        .await;
+                }
+            },
+            self.cdp.send(
                 "Emulation.setDeviceMetricsOverride",
                 json!({
                     "width": w,
@@ -269,18 +334,51 @@ impl AgentSession {
                     "mobile": false
                 }),
                 Some(sid),
-            )
-            .await;
-        if let Some(ref ua) = self.user_agent {
-            let _ = self
-                .cdp
-                .send(
-                    "Emulation.setUserAgentOverride",
-                    json!({ "userAgent": ua }),
-                    Some(sid),
-                )
-                .await;
-        }
+            ),
+            async {
+                if let Some(ua) = ua_opt {
+                    let _ = self
+                        .cdp
+                        .send("Emulation.setUserAgentOverride", json!({ "userAgent": ua }), Some(sid))
+                        .await;
+                }
+            },
+        );
+
+        let idx = self.tabs.len();
+        self.tabs.push(TabState::new(target_id, session_id));
+        self.active_tab = idx;
+        Ok(idx)
+    }
+
+    async fn apply_tab_emulation(&self, idx: usize) -> Result<(), String> {
+        let sid = self.tabs[idx].session_id.as_str();
+        let (w, h) = self.viewport;
+        let ua_opt = self.user_agent.as_deref();
+        let (_, _) = tokio::join!(
+            self.cdp.send(
+                "Emulation.setDeviceMetricsOverride",
+                json!({
+                    "width": w,
+                    "height": h,
+                    "deviceScaleFactor": self.dpr,
+                    "mobile": false
+                }),
+                Some(sid),
+            ),
+            async {
+                if let Some(ua) = ua_opt {
+                    let _ = self
+                        .cdp
+                        .send(
+                            "Emulation.setUserAgentOverride",
+                            json!({ "userAgent": ua }),
+                            Some(sid),
+                        )
+                        .await;
+                }
+            },
+        );
         Ok(())
     }
 
@@ -292,12 +390,18 @@ impl AgentSession {
     }
 
     async fn sync_live_state(&mut self) -> (Vec<String>, Vec<String>, Option<String>) {
+        let mut new_errors = Vec::new();
+        let mut modal = None;
+
         let (mut events, new_targets) = {
             let mut live = self.live.lock().unwrap();
-            (
-                std::mem::take(&mut live.pending_events),
-                std::mem::take(&mut live.new_targets),
-            )
+            let events = std::mem::take(&mut live.pending_events);
+            let new_targets = std::mem::take(&mut live.new_targets);
+            if new_targets.is_empty() {
+                Self::drain_active_tab_live(&mut live, &mut self.tabs, self.active_tab, &mut new_errors, &mut modal);
+                return (events, new_errors, modal);
+            }
+            (events, new_targets)
         };
 
         for (tid, url) in new_targets {
@@ -314,9 +418,11 @@ impl AgentSession {
                 .await
             {
                 if let Some(sid) = att.get("sessionId").and_then(Value::as_str) {
-                    let _ = self.cdp.send("Page.enable", json!({}), Some(sid)).await;
-                    let _ = self.cdp.send("Runtime.enable", json!({}), Some(sid)).await;
-                    let _ = self.cdp.send("Network.enable", json!({}), Some(sid)).await;
+                    let (_, _, _) = tokio::join!(
+                        self.cdp.send("Page.enable", json!({}), Some(sid)),
+                        self.cdp.send("Runtime.enable", json!({}), Some(sid)),
+                        self.cdp.send("Network.enable", json!({}), Some(sid)),
+                    );
                     let mut tab = TabState::new(tid, sid.to_string());
                     tab.url = url.clone();
                     let new_idx = self.tabs.len();
@@ -326,10 +432,19 @@ impl AgentSession {
             }
         }
 
-        let mut new_errors = Vec::new();
-        let mut modal = None;
         let mut live = self.live.lock().unwrap();
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+        Self::drain_active_tab_live(&mut live, &mut self.tabs, self.active_tab, &mut new_errors, &mut modal);
+        (events, new_errors, modal)
+    }
+
+    fn drain_active_tab_live(
+        live: &mut LiveEvents,
+        tabs: &mut [TabState],
+        active_tab: usize,
+        new_errors: &mut Vec<String>,
+        modal: &mut Option<String>,
+    ) {
+        if let Some(tab) = tabs.get_mut(active_tab) {
             if let Some(q) = live.console_by_session.get_mut(&tab.session_id) {
                 while let Some(item) = q.pop_front() {
                     if item.level == "error" {
@@ -342,24 +457,18 @@ impl AgentSession {
                 }
             }
             if let Some(q) = live.network_by_session.get_mut(&tab.session_id) {
-                while let Some(item) = q.pop_front() {
-                    if tab.network.len() >= REQUEST_LIMIT {
-                        tab.network.pop_front();
-                    }
-                    tab.network.push_back(item);
-                }
+                q.drain_into(&mut tab.network);
             }
             if let Some(dlg) = live.dialog_by_session.get(&tab.session_id) {
                 tab.dialog = dlg.clone();
             }
             if let Some(ref d) = tab.dialog {
-                modal = Some(format!(
+                *modal = Some(format!(
                     "Open {} dialog: \"{}\". Answer with `pyro dialog accept` or `pyro dialog dismiss`.",
                     d.dialog_type, d.message
                 ));
             }
         }
-        (events, new_errors, modal)
     }
 
     fn meta_eval_step() -> Value {
@@ -445,35 +554,45 @@ impl AgentSession {
             .unwrap_or_default()
     }
 
-    fn apply_snapshot_from_reads(
+    fn extract_snapshot_from_reads(
         &mut self,
-        res: &Value,
+        res: &mut Value,
         opts: &SnapshotOptions,
-    ) -> Result<RenderedSnapshot, String> {
+        need_refs: bool,
+    ) -> Result<ExtractedSnapshot, String> {
         let tree = res
-            .pointer("/reads/tree")
+            .pointer_mut("/reads/tree")
             .ok_or("snapshot returned no ARIA tree")?;
         if let Some(err) = tree.get("error").and_then(Value::as_str) {
             return Err(err.to_string());
         }
-        let rendered = if let Some(text) = tree.get("text").and_then(Value::as_str) {
-            let refs: HashMap<String, RefInfo> = tree
-                .get("refs")
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .unwrap_or_default();
-            let truncated = tree.get("truncated").and_then(Value::as_bool).unwrap_or(false);
-            RenderedSnapshot {
-                text: text.to_string(),
-                refs,
-                truncated,
+        if let Some(obj) = tree.as_object_mut() {
+            if matches!(obj.get("text"), Some(Value::String(_))) {
+                let text = match obj.remove("text") {
+                    Some(Value::String(s)) => s,
+                    _ => unreachable!(),
+                };
+                let truncated = obj.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+                let refs = if need_refs {
+                    obj.remove("refs")
+                        .unwrap_or_else(|| Value::Object(serde_json::Map::new()))
+                } else {
+                    Value::Null
+                };
+                return Ok(ExtractedSnapshot { text, refs, truncated });
             }
-        } else {
-            render_snapshot(tree, opts)
-        };
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            tab.refs = rendered.refs.clone();
         }
-        Ok(rendered)
+        let rendered = render_snapshot(tree, opts);
+        let refs = if need_refs {
+            serde_json::to_value(&rendered.refs).unwrap_or_else(|_| Value::Object(serde_json::Map::new()))
+        } else {
+            Value::Null
+        };
+        Ok(ExtractedSnapshot {
+            text: rendered.text,
+            refs,
+            truncated: rendered.truncated,
+        })
     }
 
     async fn refresh_url_and_title(&mut self) -> (String, String) {
@@ -591,7 +710,7 @@ impl AgentSession {
             steps.push(self.snapshot_read_step(None));
         }
 
-        let res = self
+        let mut res = self
             .cdp
             .send("Pyro.run", json!({ "steps": steps }), Some(&sid))
             .await?;
@@ -604,9 +723,10 @@ impl AgentSession {
         };
         let mut data = json!({ "url": final_url, "title": title });
         if want_snapshot {
-            let snap = self.apply_snapshot_from_reads(
-                &res,
+            let snap = self.extract_snapshot_from_reads(
+                &mut res,
                 &SnapshotOptions { interactive: true, ..Default::default() },
+                false,
             )?;
             text.push_str("\n\n");
             text.push_str(&snap.text);
@@ -628,7 +748,7 @@ impl AgentSession {
         if want_snapshot {
             steps.push(self.snapshot_read_step(None));
         }
-        let res = self
+        let mut res = self
             .cdp
             .send("Pyro.run", json!({ "steps": steps }), Some(&sid))
             .await?;
@@ -637,9 +757,10 @@ impl AgentSession {
         let mut text = format!("{verb} -> {url}");
         let mut data = json!({ "url": url, "title": title });
         if want_snapshot {
-            let snap = self.apply_snapshot_from_reads(
-                &res,
+            let snap = self.extract_snapshot_from_reads(
+                &mut res,
                 &SnapshotOptions { interactive: true, ..Default::default() },
+                false,
             )?;
             text.push_str("\n\n");
             text.push_str(&snap.text);
@@ -681,29 +802,18 @@ impl AgentSession {
         &mut self,
         opts: &SnapshotOptions,
         selector: Option<&str>,
-    ) -> Result<RenderedSnapshot, String> {
+        need_refs: bool,
+    ) -> Result<ExtractedSnapshot, String> {
         let sid = self.current_sid()?;
         let step = self.snapshot_read_step_with_opts(selector, opts, false);
-        let res = self
+        let mut res = self
             .cdp
             .send("Pyro.run", json!({ "steps": [step] }), Some(&sid))
             .await?;
-        self.apply_snapshot_from_reads(&res, opts)
+        self.extract_snapshot_from_reads(&mut res, opts, need_refs)
     }
 
-    async fn take_snapshot_with_boxes(
-        &mut self,
-        opts: &SnapshotOptions,
-        selector: Option<&str>,
-        scale: f64,
-    ) -> Result<(RenderedSnapshot, Vec<AnnotationBox>), String> {
-        let sid = self.current_sid()?;
-        let step = self.snapshot_read_step_with_opts(selector, opts, true);
-        let res = self
-            .cdp
-            .send("Pyro.run", json!({ "steps": [step] }), Some(&sid))
-            .await?;
-        let rendered = self.apply_snapshot_from_reads(&res, opts)?;
+    fn parse_annotation_boxes(res: &Value, scale: f64) -> Vec<AnnotationBox> {
         let mut boxes = Vec::new();
         if let Some(arr) = res.pointer("/reads/tree/boxes").and_then(Value::as_array) {
             boxes.reserve(arr.len());
@@ -721,7 +831,7 @@ impl AgentSession {
                 }
             }
         }
-        Ok((rendered, boxes))
+        boxes
     }
 
     async fn cmd_snapshot(&mut self, id: u64, args: &Value) -> Result<CommandResponse, String> {
@@ -734,7 +844,7 @@ impl AgentSession {
         };
         let selector = args.get("selector").and_then(Value::as_str);
         let sid = self.current_sid()?;
-        let res = self
+        let mut res = self
             .cdp
             .send(
                 "Pyro.run",
@@ -742,19 +852,19 @@ impl AgentSession {
                 Some(&sid),
             )
             .await?;
-        let rendered = self.apply_snapshot_from_reads(&res, &opts)?;
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            tab.last_snapshot = Some(rendered.text.clone());
-        }
         let (url, title) = self.apply_meta_from_reads(&res);
+        let extracted = self.extract_snapshot_from_reads(&mut res, &opts, true)?;
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.last_snapshot = Some(extracted.text.clone());
+        }
         let data = json!({
             "url": url,
             "title": title,
-            "snapshot": rendered.text,
-            "refs": rendered.refs,
-            "truncated": rendered.truncated,
+            "snapshot": extracted.text,
+            "refs": extracted.refs,
+            "truncated": extracted.truncated,
         });
-        Ok(CommandResponse::ok_untrusted(id, rendered.text, data))
+        Ok(CommandResponse::ok_untrusted(id, extracted.text, data))
     }
 
     async fn cmd_diff(&mut self, id: u64, args: &Value) -> Result<CommandResponse, String> {
@@ -770,20 +880,22 @@ impl AgentSession {
             max_chars: args.get("maxChars").and_then(Value::as_u64).map(|m| m as usize),
         };
         let selector = args.get("selector").and_then(Value::as_str);
-        let prev = self
-            .tabs
-            .get(self.active_tab)
-            .and_then(|t| t.last_snapshot.clone())
-            .unwrap_or_default();
-        let rendered = self.take_snapshot(&opts, selector).await?;
-        let (diff_text, changed) = diff_snapshots(&prev, &rendered.text);
+        let extracted = self.take_snapshot(&opts, selector, true).await?;
+        let (diff_text, changed) = {
+            let prev = self
+                .tabs
+                .get(self.active_tab)
+                .and_then(|t| t.last_snapshot.as_deref())
+                .unwrap_or("");
+            diff_snapshots(prev, &extracted.text)
+        };
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            tab.last_snapshot = Some(rendered.text.clone());
+            tab.last_snapshot = Some(extracted.text);
         }
         let data = json!({
             "changed": changed,
             "diff": diff_text,
-            "refs": rendered.refs,
+            "refs": extracted.refs,
         });
         Ok(CommandResponse::ok_untrusted(id, diff_text, data))
     }
@@ -873,7 +985,7 @@ impl AgentSession {
             steps.push(self.snapshot_read_step(None));
         }
 
-        let res = self
+        let mut res = self
             .cdp
             .send("Pyro.run", json!({ "steps": steps }), Some(&sid))
             .await
@@ -886,9 +998,10 @@ impl AgentSession {
         }
         let mut data = json!({ "action": action, "target": target_label, "url": after_url, "title": title });
         if want_snapshot {
-            let snap = self.apply_snapshot_from_reads(
-                &res,
+            let snap = self.extract_snapshot_from_reads(
+                &mut res,
                 &SnapshotOptions { interactive: true, ..Default::default() },
+                false,
             )?;
             text.push_str("\n\n");
             text.push_str(&snap.text);
@@ -1362,6 +1475,13 @@ impl AgentSession {
 
     async fn cmd_screenshot(&mut self, id: u64, args: &Value, cwd: Option<&Path>) -> Result<CommandResponse, String> {
         self.guard.caps.require("core", "screenshot")?;
+        self.guard.caps.require("files", "screenshot")?;
+        let path_arg = args
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or("screenshot.png");
+        let out_path = self.guard.resolve_output_path(path_arg, cwd)?;
+
         let sid = self.current_sid()?;
         let full_page = args.get("full").and_then(Value::as_bool).unwrap_or(false);
         let annotate = args.get("annotate").and_then(Value::as_bool).unwrap_or(false);
@@ -1409,131 +1529,183 @@ impl AgentSession {
             });
         }
 
-        let res = self.cdp.send("Page.captureScreenshot", params, Some(&sid)).await?;
-        let b64 = res
-            .get("data")
-            .and_then(Value::as_str)
-            .ok_or("Page.captureScreenshot returned no data")?;
-        let mut bytes = base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .map_err(|e| format!("decode screenshot base64: {e}"))?;
-
-        if annotate {
-            let scale = if scale_mode == "css" { 1.0 } else { self.dpr };
-            let boxes = if self.init.ws.is_none() {
-                let (_snap, boxes) = self
-                    .take_snapshot_with_boxes(
-                        &SnapshotOptions { interactive: true, ..Default::default() },
-                        None,
-                        scale,
-                    )
-                    .await?;
-                boxes
+        // Fast path for non-annotated in-process screenshots: let pyro-cdp write PNG directly to disk,
+        // avoiding base64 encode + WebSocket transfer + JSON parse + base64 decode.
+        let direct_path = if !annotate && self.init.ws.is_none() {
+            let abs = if out_path.is_absolute() {
+                Some(out_path.clone())
             } else {
-                let snap = self
-                    .take_snapshot(&SnapshotOptions { interactive: true, ..Default::default() }, None)
-                    .await?;
-                let mut keys: Vec<&String> = snap.refs.keys().collect();
-                keys.sort();
-                let selected: Vec<&String> = keys.into_iter().take(64).collect();
-                let mut boxes = Vec::with_capacity(selected.len());
-                if !selected.is_empty() {
-                    let steps: Vec<Value> = selected
-                        .iter()
-                        .enumerate()
-                        .map(|(i, r)| {
-                            json!({
-                                "read": {
-                                    "locator": { "ariaRef": r },
-                                    "read": "box",
-                                    "as": format!("b{i}"),
-                                    "timeout": 200
-                                }
+                std::env::current_dir().ok().map(|d| d.join(&out_path))
+            };
+            abs.and_then(|p| {
+                let s = p.to_str()?.to_string();
+                params["path"] = Value::String(s);
+                Some(p)
+            })
+        } else {
+            None
+        };
+
+        if let Some(ref abs) = direct_path {
+            // `Page.captureScreenshot` with `path` appends; truncate to 0 bytes first.
+            std::fs::File::create(abs)
+                .map_err(|e| format!("create '{}': {e}", abs.display()))?;
+        }
+
+        let (bytes_len, sha) = if annotate && self.init.ws.is_none() {
+            let scale = if scale_mode == "css" { 1.0 } else { self.dpr };
+            let box_step = self.snapshot_read_step_with_opts(
+                None,
+                &SnapshotOptions { interactive: true, ..Default::default() },
+                true,
+            );
+            // Overlap screenshot capture (render thread) and ARIA box walk (browser thread).
+            let (shot_res, boxes_res) = tokio::join!(
+                self.cdp.send("Page.captureScreenshot", params, Some(&sid)),
+                self.cdp.send("Pyro.run", json!({ "steps": [box_step] }), Some(&sid)),
+            );
+            let res = shot_res?;
+            let boxes_val = boxes_res?;
+            if let Some(err) = boxes_val.pointer("/reads/tree/error").and_then(Value::as_str) {
+                return Err(err.to_string());
+            }
+            let boxes = Self::parse_annotation_boxes(&boxes_val, scale);
+            let b64 = res
+                .get("data")
+                .and_then(Value::as_str)
+                .ok_or("Page.captureScreenshot returned no data")?;
+            let mut bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|e| format!("decode screenshot base64: {e}"))?;
+            let w = res.pointer("/pyro/width").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let h = res.pointer("/pyro/height").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let png = if w > 0 && h > 0 {
+                annotate_rgba(&mut bytes, w, h, &boxes)?
+            } else {
+                annotate_png(&bytes, &boxes)?
+            };
+            let sha = format!("{:x}", Sha256::digest(&png));
+            std::fs::write(&out_path, &png)
+                .map_err(|e| format!("write '{}': {e}", out_path.display()))?;
+            (png.len(), sha)
+        } else {
+            let res = match self.cdp.send("Page.captureScreenshot", params, Some(&sid)).await {
+                Ok(r) => r,
+                Err(e) => {
+                    if let Some(ref abs) = direct_path {
+                        let _ = std::fs::remove_file(abs);
+                    }
+                    return Err(e);
+                }
+            };
+            let b64 = res.get("data").and_then(Value::as_str).unwrap_or("");
+            if direct_path.is_some() && b64.is_empty() {
+                let mut f = std::fs::File::open(&out_path)
+                    .map_err(|e| format!("read '{}': {e}", out_path.display()))?;
+                let mut hasher = Sha256::new();
+                let n = std::io::copy(&mut f, &mut hasher)
+                    .map_err(|e| format!("hash '{}': {e}", out_path.display()))? as usize;
+                let sha = format!("{:x}", hasher.finalize());
+                (n, sha)
+            } else {
+                if b64.is_empty() {
+                    return Err("Page.captureScreenshot returned no data".into());
+                }
+                let mut bytes = base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .map_err(|e| format!("decode screenshot base64: {e}"))?;
+                if annotate {
+                    let scale = if scale_mode == "css" { 1.0 } else { self.dpr };
+                    let snap = self
+                        .take_snapshot(&SnapshotOptions { interactive: true, ..Default::default() }, None, true)
+                        .await?;
+                    let mut keys: Vec<String> = snap
+                        .refs
+                        .as_object()
+                        .map(|m| m.keys().cloned().collect())
+                        .unwrap_or_default();
+                    keys.sort();
+                    keys.truncate(64);
+                    let mut boxes = Vec::with_capacity(keys.len());
+                    if !keys.is_empty() {
+                        let steps: Vec<Value> = keys
+                            .iter()
+                            .enumerate()
+                            .map(|(i, r)| {
+                                json!({
+                                    "read": {
+                                        "locator": { "ariaRef": r },
+                                        "read": "box",
+                                        "as": format!("b{i}"),
+                                        "timeout": 200
+                                    }
+                                })
                             })
-                        })
-                        .collect();
-                    if let Ok(bres) = self
-                        .cdp
-                        .send("Pyro.run", json!({ "steps": steps }), Some(&sid))
-                        .await
-                    {
-                        if let Some(reads) = bres.get("reads").and_then(Value::as_object) {
-                            for (i, r) in selected.iter().enumerate() {
-                                let key = format!("b{i}");
-                                if let Some(b) = reads.get(&key) {
-                                    let w = b.get("width").and_then(Value::as_f64).unwrap_or(0.0);
-                                    let h = b.get("height").and_then(Value::as_f64).unwrap_or(0.0);
-                                    if w > 0.0 && h > 0.0 {
-                                        boxes.push(AnnotationBox {
-                                            label: format!("@{r}"),
-                                            x: b.get("x").and_then(Value::as_f64).unwrap_or(0.0) * scale,
-                                            y: b.get("y").and_then(Value::as_f64).unwrap_or(0.0) * scale,
-                                            width: w * scale,
-                                            height: h * scale,
-                                        });
+                            .collect();
+                        if let Ok(bres) = self
+                            .cdp
+                            .send("Pyro.run", json!({ "steps": steps }), Some(&sid))
+                            .await
+                        {
+                            if let Some(reads) = bres.get("reads").and_then(Value::as_object) {
+                                for (i, r) in keys.iter().enumerate() {
+                                    let key = format!("b{i}");
+                                    if let Some(b) = reads.get(&key) {
+                                        let w = b.get("width").and_then(Value::as_f64).unwrap_or(0.0);
+                                        let h = b.get("height").and_then(Value::as_f64).unwrap_or(0.0);
+                                        if w > 0.0 && h > 0.0 {
+                                            boxes.push(AnnotationBox {
+                                                label: format!("@{r}"),
+                                                x: b.get("x").and_then(Value::as_f64).unwrap_or(0.0) * scale,
+                                                y: b.get("y").and_then(Value::as_f64).unwrap_or(0.0) * scale,
+                                                width: w * scale,
+                                                height: h * scale,
+                                            });
+                                        }
                                     }
                                 }
                             }
-                        }
-                    } else {
-                        // Fallback if any single ref disappeared between snapshot and box read.
-                        for r in selected {
-                            if let Ok(bres) = self
-                                .cdp
-                                .send(
-                                    "Pyro.run",
-                                    json!({ "steps": [{ "read": { "locator": { "ariaRef": r }, "read": "box", "as": "b", "timeout": 200 } }] }),
-                                    Some(&sid),
-                                )
-                                .await
-                            {
-                                if let Some(b) = bres.pointer("/reads/b") {
-                                    let w = b.get("width").and_then(Value::as_f64).unwrap_or(0.0);
-                                    let h = b.get("height").and_then(Value::as_f64).unwrap_or(0.0);
-                                    if w > 0.0 && h > 0.0 {
-                                        boxes.push(AnnotationBox {
-                                            label: format!("@{r}"),
-                                            x: b.get("x").and_then(Value::as_f64).unwrap_or(0.0) * scale,
-                                            y: b.get("y").and_then(Value::as_f64).unwrap_or(0.0) * scale,
-                                            width: w * scale,
-                                            height: h * scale,
-                                        });
+                        } else {
+                            for r in &keys {
+                                if let Ok(bres) = self
+                                    .cdp
+                                    .send(
+                                        "Pyro.run",
+                                        json!({ "steps": [{ "read": { "locator": { "ariaRef": r }, "read": "box", "as": "b", "timeout": 200 } }] }),
+                                        Some(&sid),
+                                    )
+                                    .await
+                                {
+                                    if let Some(b) = bres.pointer("/reads/b") {
+                                        let w = b.get("width").and_then(Value::as_f64).unwrap_or(0.0);
+                                        let h = b.get("height").and_then(Value::as_f64).unwrap_or(0.0);
+                                        if w > 0.0 && h > 0.0 {
+                                            boxes.push(AnnotationBox {
+                                                label: format!("@{r}"),
+                                                x: b.get("x").and_then(Value::as_f64).unwrap_or(0.0) * scale,
+                                                y: b.get("y").and_then(Value::as_f64).unwrap_or(0.0) * scale,
+                                                width: w * scale,
+                                                height: h * scale,
+                                            });
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
-                boxes
-            };
-            if use_raw_rgba {
-                let w = res.pointer("/pyro/width").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let h = res.pointer("/pyro/height").and_then(Value::as_u64).unwrap_or(0) as usize;
-                if w > 0 && h > 0 {
-                    bytes = annotate_rgba(&mut bytes, w, h, &boxes)?;
-                } else {
                     bytes = annotate_png(&bytes, &boxes)?;
                 }
-            } else {
-                bytes = annotate_png(&bytes, &boxes)?;
+                let sha = format!("{:x}", Sha256::digest(&bytes));
+                std::fs::write(&out_path, &bytes)
+                    .map_err(|e| format!("write '{}': {e}", out_path.display()))?;
+                (bytes.len(), sha)
             }
-        }
-
-        let sha = format!("{:x}", Sha256::digest(&bytes));
-        let path_arg = args
-            .get("path")
-            .and_then(Value::as_str)
-            .map(String::from)
-            .unwrap_or_else(|| "screenshot.png".to_string());
-        self.guard.caps.require("files", "screenshot")?;
-        let out_path = self.guard.resolve_output_path(&path_arg, cwd)?;
-        std::fs::write(&out_path, &bytes)
-            .map_err(|e| format!("write '{}': {e}", out_path.display()))?;
+        };
 
         let text = format!(
             "Saved screenshot: {} ({} bytes, sha256 {})",
             out_path.display(),
-            bytes.len(),
+            bytes_len,
             &sha[..12]
         );
         Ok(CommandResponse::ok(
@@ -1541,7 +1713,7 @@ impl AgentSession {
             text,
             json!({
                 "path": out_path.to_string_lossy(),
-                "bytes": bytes.len(),
+                "bytes": bytes_len,
                 "sha256": sha,
                 "annotated": annotate,
                 "viewport": { "width": self.viewport.0, "height": self.viewport.1 },
@@ -1747,15 +1919,18 @@ impl AgentSession {
         let _ = self.sync_live_state().await;
         let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
         let tab = self.tabs.get_mut(self.active_tab).ok_or("no active tab")?;
-        let items: Vec<ConsoleItem> = tab.console.iter().cloned().collect();
-        if clear {
-            tab.console.clear();
+        let items: Vec<ConsoleItem> = if clear {
+            tab.console.drain(..).collect()
+        } else {
+            tab.console.iter().cloned().collect()
+        };
+        let mut text = String::with_capacity(items.len() * 32);
+        for (i, c) in items.iter().enumerate() {
+            if i > 0 {
+                text.push('\n');
+            }
+            let _ = write!(text, "[{}] {}", c.level, c.text);
         }
-        let text = items
-            .iter()
-            .map(|c| format!("[{}] {}", c.level, c.text))
-            .collect::<Vec<_>>()
-            .join("\n");
         Ok(CommandResponse::ok_untrusted(id, text, json!({ "messages": items })))
     }
 
@@ -1772,11 +1947,13 @@ impl AgentSession {
         if clear {
             tab.console.retain(|c| c.level != "error");
         }
-        let text = items
-            .iter()
-            .map(|c| c.text.clone())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let mut text = String::with_capacity(items.len() * 32);
+        for (i, c) in items.iter().enumerate() {
+            if i > 0 {
+                text.push('\n');
+            }
+            text.push_str(&c.text);
+        }
         Ok(CommandResponse::ok_untrusted(id, text, json!({ "errors": items })))
     }
 
@@ -1787,18 +1964,30 @@ impl AgentSession {
             "requests" => {
                 let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
                 let tab = self.tabs.get_mut(self.active_tab).ok_or("no active tab")?;
-                let items: Vec<NetworkItem> = tab.network.iter().cloned().collect();
-                if clear {
-                    tab.network.clear();
+                let items: Vec<NetworkItem> = if clear {
+                    tab.network.drain(..).collect()
+                } else {
+                    tab.network.iter().cloned().collect()
+                };
+                let mut text = String::with_capacity(items.len() * 64);
+                for (i, n) in items.iter().enumerate() {
+                    if i > 0 {
+                        text.push('\n');
+                    }
+                    text.push_str(&n.method);
+                    text.push(' ');
+                    text.push_str(&n.url);
+                    text.push_str(" [");
+                    if let Some(s) = n.status {
+                        let _ = write!(text, "{s}");
+                    } else if let Some(ref f) = n.failure {
+                        text.push_str(f);
+                    } else {
+                        text.push_str("pending");
+                    }
+                    text.push_str("] ");
+                    text.push_str(&n.resource_type);
                 }
-                let text = items
-                    .iter()
-                    .map(|n| {
-                        let st = n.status.map(|s| s.to_string()).unwrap_or_else(|| n.failure.clone().unwrap_or_else(|| "pending".into()));
-                        format!("{} {} [{}] {}", n.method, n.url, st, n.resource_type)
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
                 Ok(CommandResponse::ok_untrusted(id, text, json!({ "requests": items })))
             }
             "route" => {
@@ -1930,18 +2119,9 @@ impl AgentSession {
 
     async fn capture_storage_state(&mut self) -> Result<StorageState, String> {
         let sid = self.current_sid()?;
-        let cookies = self
-            .cdp
-            .send("Network.getCookies", json!({}), Some(&sid))
-            .await
-            .ok()
-            .and_then(|v| v.get("cookies").and_then(Value::as_array).cloned())
-            .unwrap_or_default();
-
-        let mut origins = Vec::new();
-        if let Ok(res) = self
-            .cdp
-            .send(
+        let (cookies_res, ls_res) = tokio::join!(
+            self.cdp.send("Network.getCookies", json!({}), Some(&sid)),
+            self.cdp.send(
                 "Pyro.run",
                 json!({
                     "steps": [{
@@ -1953,9 +2133,15 @@ impl AgentSession {
                     }]
                 }),
                 Some(&sid),
-            )
-            .await
-        {
+            ),
+        );
+        let cookies = cookies_res
+            .ok()
+            .and_then(|v| v.get("cookies").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+
+        let mut origins = Vec::new();
+        if let Ok(res) = ls_res {
             if let Some(ls) = res.pointer("/reads/ls") {
                 if let Some(origin) = ls.get("origin").and_then(Value::as_str) {
                     if origin != "null" && !origin.is_empty() {
@@ -1976,36 +2162,43 @@ impl AgentSession {
 
     async fn apply_storage_state(&mut self, state: &StorageState) -> Result<(), String> {
         let sid = self.current_sid()?;
-        if !state.cookies.is_empty() {
-            let _ = self
-                .cdp
-                .send("Network.setCookies", json!({ "cookies": state.cookies }), Some(&sid))
-                .await;
-        }
-        for orig in &state.origins {
-            if orig.local_storage.is_empty() {
-                continue;
-            }
-            let items_json = serde_json::to_string(&orig.local_storage).unwrap_or_else(|_| "[]".into());
-            let _ = self
-                .cdp
-                .send(
-                    "Pyro.run",
-                    json!({
-                        "steps": [{
-                            "eval": {
-                                "expression": format!(
-                                    "if (location.origin === {}) {{ for (const e of {items_json}) localStorage.setItem(e.name, e.value); }}",
-                                    serde_json::to_string(&orig.origin).unwrap()
-                                ),
-                                "timeout": 2000
-                            }
-                        }]
-                    }),
-                    Some(&sid),
-                )
-                .await;
-        }
+        let ls_steps: Vec<Value> = state
+            .origins
+            .iter()
+            .filter(|orig| !orig.local_storage.is_empty())
+            .map(|orig| {
+                let items_json =
+                    serde_json::to_string(&orig.local_storage).unwrap_or_else(|_| "[]".into());
+                let origin_json = serde_json::to_string(&orig.origin).unwrap();
+                json!({
+                    "eval": {
+                        "expression": format!(
+                            "if (location.origin === {origin_json}) {{ for (const e of {items_json}) localStorage.setItem(e.name, e.value); }}"
+                        ),
+                        "timeout": 2000
+                    }
+                })
+            })
+            .collect();
+
+        let (_, _) = tokio::join!(
+            async {
+                if !state.cookies.is_empty() {
+                    let _ = self
+                        .cdp
+                        .send("Network.setCookies", json!({ "cookies": state.cookies }), Some(&sid))
+                        .await;
+                }
+            },
+            async {
+                if !ls_steps.is_empty() {
+                    let _ = self
+                        .cdp
+                        .send("Pyro.run", json!({ "steps": ls_steps }), Some(&sid))
+                        .await;
+                }
+            },
+        );
         Ok(())
     }
 
@@ -2161,10 +2354,7 @@ fn handle_cdp_event(
                 let rtype = ev.params.get("type").and_then(Value::as_str).unwrap_or("Other").to_string();
                 let mut l = live.lock().unwrap();
                 let q = l.network_by_session.entry(sid).or_default();
-                if q.len() >= REQUEST_LIMIT {
-                    q.pop_front();
-                }
-                q.push_back(NetworkItem {
+                q.push(NetworkItem {
                     request_id: req_id,
                     method,
                     url,
@@ -2180,7 +2370,7 @@ fn handle_cdp_event(
                 let status = ev.params.pointer("/response/status").and_then(Value::as_u64);
                 let mut l = live.lock().unwrap();
                 if let Some(q) = l.network_by_session.get_mut(&sid) {
-                    if let Some(item) = q.iter_mut().rev().find(|n| n.request_id == req_id) {
+                    if let Some(item) = q.get_mut_by_id(req_id) {
                         item.status = status;
                     }
                 }
@@ -2192,7 +2382,7 @@ fn handle_cdp_event(
                 let err = ev.params.get("errorText").and_then(Value::as_str).map(String::from);
                 let mut l = live.lock().unwrap();
                 if let Some(q) = l.network_by_session.get_mut(&sid) {
-                    if let Some(item) = q.iter_mut().rev().find(|n| n.request_id == req_id) {
+                    if let Some(item) = q.get_mut_by_id(req_id) {
                         item.failure = err;
                     }
                 }
@@ -2228,29 +2418,24 @@ fn handle_cdp_event(
         }
         "Fetch.requestPaused" => {
             if let Some(sid) = ev.session_id {
-                let req_id = ev.params.get("requestId").and_then(Value::as_str).unwrap_or("").to_string();
+                let req_id = ev.params.get("requestId").and_then(Value::as_str).unwrap_or("");
                 let url = ev.params.pointer("/request/url").and_then(Value::as_str).unwrap_or("");
-                let cdp = cdp.clone();
                 if origins.check(url).is_err() {
                     {
                         let mut l = live.lock().unwrap();
                         l.pending_events.push(format!("Blocked request by origin policy: {url}"));
                     }
-                    tokio::spawn(async move {
-                        let _ = cdp
-                            .send(
-                                "Fetch.failRequest",
-                                json!({ "requestId": req_id, "errorReason": "BlockedByClient" }),
-                                Some(&sid),
-                            )
-                            .await;
-                    });
+                    let _ = cdp.send_no_reply(
+                        "Fetch.failRequest",
+                        json!({ "requestId": req_id, "errorReason": "BlockedByClient" }),
+                        Some(&sid),
+                    );
                 } else {
-                    tokio::spawn(async move {
-                        let _ = cdp
-                            .send("Fetch.continueRequest", json!({ "requestId": req_id }), Some(&sid))
-                            .await;
-                    });
+                    let _ = cdp.send_no_reply(
+                        "Fetch.continueRequest",
+                        json!({ "requestId": req_id }),
+                        Some(&sid),
+                    );
                 }
             }
         }

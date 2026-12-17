@@ -152,7 +152,8 @@ async fn run_daemon(init: SessionInitConfig) -> Result<(), String> {
 
         let (r, mut w) = stream.into_split();
         let mut reader = BufReader::new(r);
-        let mut line = String::new();
+        let mut line = String::with_capacity(512);
+        let mut resp_buf: Vec<u8> = Vec::with_capacity(1024);
         while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -173,14 +174,21 @@ async fn run_daemon(init: SessionInitConfig) -> Result<(), String> {
                 }
                 Err(e) => CommandResponse::err(0, 2, format!("invalid request JSON: {e}")),
             };
-            let out = serde_json::to_string(&resp).unwrap_or_else(|_| {
-                format!(
+            resp_buf.clear();
+            if serde_json::to_writer(&mut resp_buf, &resp).is_err() {
+                resp_buf.clear();
+                let fallback = format!(
                     "{{\"v\":{PROTOCOL_VERSION},\"id\":0,\"ok\":false,\"exitCode\":1,\"error\":\"serialize failed\"}}"
-                )
-            });
-            let _ = w.write_all(out.as_bytes()).await;
-            let _ = w.write_all(b"\n").await;
+                );
+                resp_buf.extend_from_slice(fallback.as_bytes());
+            }
+            resp_buf.push(b'\n');
+            let _ = w.write_all(&resp_buf).await;
             let _ = w.flush().await;
+            if resp_buf.capacity() > 256 * 1024 {
+                resp_buf.clear();
+                resp_buf.shrink_to(16 * 1024);
+            }
 
             let cur_url = session.active_url();
             if cur_url != last_written_url {

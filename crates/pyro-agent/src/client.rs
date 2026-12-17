@@ -237,13 +237,14 @@ fn close_one(session_name: &str) -> Result<String, String> {
 
 fn connect_or_spawn(init: &SessionInitConfig) -> Result<UnixStream, String> {
     let dir = session_dir()?;
-    fs::create_dir_all(&dir).map_err(|e| format!("create session dir: {e}"))?;
-    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-
     let sock = socket_path(&dir, &init.session);
+    // Fast path: connect directly when the daemon is already running, skipping stat/mkdir/chmod.
     if let Ok(stream) = UnixStream::connect(&sock) {
         return Ok(stream);
     }
+
+    fs::create_dir_all(&dir).map_err(|e| format!("create session dir: {e}"))?;
+    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
 
     // Acquire flock so concurrent CLI invocations don't race to spawn the daemon.
     let lock = OpenOptions::new()
@@ -319,10 +320,10 @@ fn connect_or_spawn(init: &SessionInitConfig) -> Result<UnixStream, String> {
 }
 
 fn send_request(mut stream: UnixStream, req: &CommandRequest) -> Result<CommandResponse, String> {
-    let raw = serde_json::to_string(req).map_err(|e| format!("serialize request: {e}"))?;
+    let mut raw = serde_json::to_vec(req).map_err(|e| format!("serialize request: {e}"))?;
+    raw.push(b'\n');
     stream
-        .write_all(raw.as_bytes())
-        .and_then(|_| stream.write_all(b"\n"))
+        .write_all(&raw)
         .and_then(|_| stream.flush())
         .map_err(|e| format!("write to daemon: {e}"))?;
 
