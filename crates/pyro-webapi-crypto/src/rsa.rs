@@ -232,9 +232,12 @@ pub(super) struct PrivateKey {
     q: Odd<BoxedUint>,
     p_params: BoxedMontyParams,
     q_params: BoxedMontyParams,
+    p_fast: Option<super::rsa_mont::FastMont>,
+    q_fast: Option<super::rsa_mont::FastMont>,
     dp: BoxedUint,
     dq: BoxedUint,
     qinv: BoxedUint,
+    qinv_mont: BoxedMontyForm,
     blinding: std::sync::Mutex<Option<(BoxedMontyForm, BoxedMontyForm)>>,
     ring_key: OnceLock<Option<ring::rsa::KeyPair>>,
 }
@@ -324,6 +327,9 @@ impl PrivateKey {
         }
         let p_params = BoxedMontyParams::new(p.clone());
         let q_params = BoxedMontyParams::new(q.clone());
+        let p_fast = super::rsa_mont::FastMont::new(p.as_ref());
+        let q_fast = super::rsa_mont::FastMont::new(q.as_ref());
+        let qinv_mont = BoxedMontyForm::new(qinv.clone(), &p_params);
         Ok(PrivateKey {
             public,
             d,
@@ -331,9 +337,12 @@ impl PrivateKey {
             q,
             p_params,
             q_params,
+            p_fast,
+            q_fast,
             dp,
             dq,
             qinv,
+            qinv_mont,
             blinding: std::sync::Mutex::new(None),
             ring_key: OnceLock::new(),
         })
@@ -429,18 +438,77 @@ impl PrivateKey {
     /// A new key of `bits` bits with the supported public exponent.
     pub(super) fn generate(bits: u32, exponent: &[u8]) -> JsResult<PrivateKey> {
         let e = Self::generation_exponent(bits, exponent)?;
+        if bits >= 1024 {
+            let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(2, 8);
+            let found = std::sync::atomic::AtomicUsize::new(0);
+            let primes: std::sync::Mutex<Vec<BoxedUint>> = std::sync::Mutex::new(Vec::with_capacity(2));
+            let err_slot: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+            std::thread::scope(|s| {
+                for _ in 0..n_threads {
+                    s.spawn(|| {
+                        let e_nz = NonZero::new(Limb::from(e)).expect("non-zero e");
+                        while found.load(std::sync::atomic::Ordering::Relaxed) < 2 {
+                            let factory = match SmallFactorsSieveFactory::<BoxedUint>::new(
+                                Flavor::Any,
+                                bits / 2,
+                                SetBits::TwoMsb,
+                            ) {
+                                Ok(f) => f,
+                                Err(err) => {
+                                    *err_slot.lock().unwrap() = Some(err.to_string());
+                                    found.store(2, std::sync::atomic::Ordering::Relaxed);
+                                    return;
+                                }
+                            };
+                            let res = sieve_and_find(&mut OsRng, factory, |_, candidate| {
+                                if found.load(std::sync::atomic::Ordering::Relaxed) >= 2 {
+                                    return true;
+                                }
+                                if minus_one(candidate).rem_limb(e_nz) == Limb::ZERO {
+                                    return false;
+                                }
+                                if let Some(false) = super::rsa_mont::fast_base2_spp(candidate) {
+                                    return false;
+                                }
+                                is_prime(Flavor::Any, candidate)
+                            });
+                            if found.load(std::sync::atomic::Ordering::Relaxed) >= 2 {
+                                return;
+                            }
+                            match res {
+                                Ok(Some(prime)) => {
+                                    let mut guard = primes.lock().unwrap();
+                                    if guard.len() < 2 && !guard.iter().any(|p| p == &prime) {
+                                        guard.push(prime);
+                                        if guard.len() >= 2 {
+                                            found.store(2, std::sync::atomic::Ordering::Relaxed);
+                                            return;
+                                        }
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    *err_slot.lock().unwrap() = Some(err.to_string());
+                                    found.store(2, std::sync::atomic::Ordering::Relaxed);
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(err) = err_slot.into_inner().unwrap() {
+                return Err(operation_error(err));
+            }
+            let mut list = primes.into_inner().unwrap();
+            if list.len() >= 2 {
+                let q = list.pop().unwrap();
+                let p = list.pop().unwrap();
+                return PrivateKey::from_primes(&p, &q, e);
+            }
+        }
         loop {
-            // Two top bits set in each prime: the product has exactly `bits` bits.
-            let (p, q) = if bits >= 1024 {
-                std::thread::scope(|s| {
-                    let handle = s.spawn(|| generate_prime_send(bits / 2, e));
-                    let q = generate_prime_send(bits / 2, e);
-                    let p = handle.join().map_err(|_| operation_error("RSA key generation failed"))?;
-                    Ok((p.map_err(operation_error)?, q.map_err(operation_error)?))
-                })?
-            } else {
-                (generate_prime(bits / 2, e)?, generate_prime(bits / 2, e)?)
-            };
+            let (p, q) = (generate_prime(bits / 2, e)?, generate_prime(bits / 2, e)?);
             if p != q {
                 return PrivateKey::from_primes(&p, &q, e);
             }
@@ -503,10 +571,37 @@ impl PrivateKey {
 
         // m1 = c^dp mod p, m2 = c^dq mod q, h = qinv (m1 - m2) mod p,
         // m = m2 + h q.
-        let m1 = BoxedMontyForm::new(blinded.rem(self.p.as_nz_ref()), &self.p_params).pow(&self.dp).retrieve();
-        let m2 = BoxedMontyForm::new(blinded.rem(self.q.as_nz_ref()), &self.q_params).pow(&self.dq).retrieve();
+        let bp = blinded.rem(self.p.as_nz_ref());
+        let bq = blinded.rem(self.q.as_nz_ref());
+        let p_prec = self.p.bits_precision();
+        let q_prec = self.q.bits_precision();
+        let compute_m1 = || {
+            if let Some(fast) = &self.p_fast {
+                if let Some(r) = fast.pow_ct(&bp, &self.dp, p_prec) {
+                    return r;
+                }
+            }
+            BoxedMontyForm::new(bp.clone(), &self.p_params).pow(&self.dp).retrieve()
+        };
+        let compute_m2 = || {
+            if let Some(fast) = &self.q_fast {
+                if let Some(r) = fast.pow_ct(&bq, &self.dq, q_prec) {
+                    return r;
+                }
+            }
+            BoxedMontyForm::new(bq.clone(), &self.q_params).pow(&self.dq).retrieve()
+        };
+        let (m1, m2) = if p_prec >= 1024 {
+            std::thread::scope(|s| {
+                let h = s.spawn(compute_m1);
+                let m2 = compute_m2();
+                (h.join().expect("CRT thread"), m2)
+            })
+        } else {
+            (compute_m1(), compute_m2())
+        };
         let difference = m1.sub_mod(&m2.rem(self.p.as_nz_ref()), self.p.as_nz_ref());
-        let h = BoxedMontyForm::new(difference, &self.p_params).mul(&BoxedMontyForm::new(self.qinv.clone(), &self.p_params));
+        let h = BoxedMontyForm::new(difference, &self.p_params).mul(&self.qinv_mont);
         let hq = h.retrieve().concatenating_mul(self.q.as_ref());
         let m = hq.wrapping_add(resize(m2, hq.bits_precision()));
         let m = resize(m, n.bits_precision());
@@ -526,12 +621,18 @@ fn generate_prime_send(bits: u32, e: u32) -> Result<BoxedUint, String> {
     loop {
         let factory =
             SmallFactorsSieveFactory::<BoxedUint>::new(Flavor::Any, bits, SetBits::TwoMsb).map_err(|e| e.to_string())?;
-        let prime = sieve_and_find(&mut OsRng, factory, |_, candidate| is_prime(Flavor::Any, candidate))
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "RSA key generation failed".to_owned())?;
-        if minus_one(&prime).rem_limb(e) != Limb::ZERO {
-            return Ok(prime);
-        }
+        let prime = sieve_and_find(&mut OsRng, factory, |_, candidate| {
+            if minus_one(candidate).rem_limb(e) == Limb::ZERO {
+                return false;
+            }
+            if let Some(false) = super::rsa_mont::fast_base2_spp(candidate) {
+                return false;
+            }
+            is_prime(Flavor::Any, candidate)
+        })
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "RSA key generation failed".to_owned())?;
+        return Ok(prime);
     }
 }
 
@@ -595,37 +696,12 @@ impl Hash {
     }
 
     fn digest_parts_into(self, parts: &[&[u8]], out: &mut [u8]) {
-        use sha2::Digest as _;
-        match self {
-            Hash::Sha1 => {
-                let mut h = sha1::Sha1::new();
-                for p in parts {
-                    h.update(p);
-                }
-                out[..20].copy_from_slice(&h.finalize());
-            }
-            Hash::Sha256 => {
-                let mut h = sha2::Sha256::new();
-                for p in parts {
-                    h.update(p);
-                }
-                out[..32].copy_from_slice(&h.finalize());
-            }
-            Hash::Sha384 => {
-                let mut h = sha2::Sha384::new();
-                for p in parts {
-                    h.update(p);
-                }
-                out[..48].copy_from_slice(&h.finalize());
-            }
-            Hash::Sha512 => {
-                let mut h = sha2::Sha512::new();
-                for p in parts {
-                    h.update(p);
-                }
-                out[..64].copy_from_slice(&h.finalize());
-            }
+        let mut ctx = ring::digest::Context::new(self.ring_digest_alg());
+        for p in parts {
+            ctx.update(p);
         }
+        let d = ctx.finish();
+        out[..d.as_ref().len()].copy_from_slice(d.as_ref());
     }
 
     fn digest_parts(self, parts: &[&[u8]]) -> Vec<u8> {

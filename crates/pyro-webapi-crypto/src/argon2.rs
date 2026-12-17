@@ -227,17 +227,25 @@ unsafe fn compress_into_neon(x: &Block, y: &Block, out: &mut Block, xor_out: boo
 
     #[inline(always)]
     unsafe fn rotr24(v: uint64x2_t) -> uint64x2_t {
-        unsafe { vorrq_u64(vshrq_n_u64::<24>(v), vshlq_n_u64::<40>(v)) }
+        unsafe {
+            // Byte-rotate right by 3 bytes within each 64-bit lane via single-cycle TBL.
+            const IDX: [u8; 16] = [3, 4, 5, 6, 7, 0, 1, 2, 11, 12, 13, 14, 15, 8, 9, 10];
+            vreinterpretq_u64_u8(vqtbl1q_u8(vreinterpretq_u8_u64(v), vld1q_u8(IDX.as_ptr())))
+        }
     }
 
     #[inline(always)]
     unsafe fn rotr16(v: uint64x2_t) -> uint64x2_t {
-        unsafe { vorrq_u64(vshrq_n_u64::<16>(v), vshlq_n_u64::<48>(v)) }
+        unsafe {
+            // Byte-rotate right by 2 bytes within each 64-bit lane via single-cycle TBL.
+            const IDX: [u8; 16] = [2, 3, 4, 5, 6, 7, 0, 1, 10, 11, 12, 13, 14, 15, 8, 9];
+            vreinterpretq_u64_u8(vqtbl1q_u8(vreinterpretq_u8_u64(v), vld1q_u8(IDX.as_ptr())))
+        }
     }
 
     #[inline(always)]
     unsafe fn rotr63(v: uint64x2_t) -> uint64x2_t {
-        unsafe { vorrq_u64(vshrq_n_u64::<63>(v), vshlq_n_u64::<1>(v)) }
+        unsafe { vsriq_n_u64::<63>(vaddq_u64(v, v), v) }
     }
 
     #[inline(always)]
@@ -559,7 +567,8 @@ pub(super) fn derive(
         }
     }
 
-    let parallel = p > 1 && segment_length >= 64;
+    let max_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let parallel = p > 1 && p <= max_threads && segment_length >= 64;
     let shared = SharedBlocks(blocks.as_mut_ptr());
     let run_lane_all_passes = |lane: usize, barrier: Option<&std::sync::Barrier>| {
         for pass in 0..passes {

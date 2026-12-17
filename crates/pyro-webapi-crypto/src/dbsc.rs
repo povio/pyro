@@ -33,7 +33,7 @@ impl SessionKey for Rs256 {
 }
 
 struct Es256 {
-    key: p256::ecdsa::SigningKey,
+    key: ring::signature::EcdsaKeyPair,
     x: Vec<u8>,
     y: Vec<u8>,
 }
@@ -48,10 +48,8 @@ impl SessionKey for Es256 {
     }
 
     fn sign(&self, data: &[u8]) -> Option<Vec<u8>> {
-        use p256::ecdsa::signature::hazmat::PrehashSigner;
-        let prehash = super::ecdsa_prehash("P-256", Hash::Sha256, data);
-        let sig: p256::ecdsa::Signature = self.key.sign_prehash(&prehash).ok()?;
-        Some(sig.to_bytes().to_vec())
+        let sig = self.key.sign(&ring::rand::SystemRandom::new(), data).ok()?;
+        Some(sig.as_ref().to_vec())
     }
 }
 
@@ -69,12 +67,17 @@ impl KeyFactory for SessionKeys {
                 Some(Arc::new(Rs256 { key, n, e }))
             }
             "ES256" => {
-                use p256::elliptic_curve::sec1::ToEncodedPoint;
-                let secret = p256::SecretKey::random(&mut rand_core::OsRng);
-                let point = secret.public_key().to_encoded_point(false);
-                let x = point.x()?.to_vec();
-                let y = point.y()?.to_vec();
-                let key = p256::ecdsa::SigningKey::from(secret);
+                use ring::signature::KeyPair as _;
+                let rng = ring::rand::SystemRandom::new();
+                let alg = &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING;
+                let doc = ring::signature::EcdsaKeyPair::generate_pkcs8(alg, &rng).ok()?;
+                let key = ring::signature::EcdsaKeyPair::from_pkcs8(alg, doc.as_ref(), &rng).ok()?;
+                let pub_bytes = key.public_key().as_ref();
+                if pub_bytes.len() != 65 || pub_bytes[0] != 0x04 {
+                    return None;
+                }
+                let x = pub_bytes[1..33].to_vec();
+                let y = pub_bytes[33..65].to_vec();
                 Some(Arc::new(Es256 { key, x, y }))
             }
             _ => None,

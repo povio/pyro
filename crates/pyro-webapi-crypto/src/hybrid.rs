@@ -218,6 +218,7 @@ pub(super) fn random_seed() -> JsResult<Zeroizing<Vec<u8>>> {
 }
 
 /// Encaps(ek) (hybrid-kems-12 5.5): `(shared key, ciphertext)`.
+#[cfg(test)]
 pub(super) fn encapsulate(name: &str, public: &[u8]) -> JsResult<(Zeroizing<Vec<u8>>, Vec<u8>)> {
     let p = params(name)?;
     if public.len() != p.pq_public + p.element {
@@ -232,6 +233,36 @@ pub(super) fn encapsulate(name: &str, public: &[u8]) -> JsResult<(Zeroizing<Vec<
     let ct_t = p.group.base(&sk_e)?;
     let ss_t = p.group.exchange(&sk_e, ek_t)?;
     let shared = combine(p, &ss_pq, &ss_t, &ct_t, ek_t)?;
+    let mut ciphertext = ct_pq;
+    ciphertext.extend_from_slice(&ct_t);
+    Ok((shared, ciphertext))
+}
+
+pub(super) struct CachedEncapsKey {
+    p: &'static Params,
+    pq: mlkem::CachedEncapsKey,
+    ek_t: Vec<u8>,
+}
+
+pub(super) fn expand_encaps(name: &str, public: &[u8]) -> JsResult<CachedEncapsKey> {
+    let p = params(name)?;
+    if public.len() != p.pq_public + p.element {
+        return Err(operation_error("Invalid hybrid KEM public key length"));
+    }
+    let (ek_pq, ek_t) = public.split_at(p.pq_public);
+    let pq = mlkem::expand_encaps(p.pq, ek_pq)?;
+    Ok(CachedEncapsKey { p, pq, ek_t: ek_t.to_vec() })
+}
+
+pub(super) fn encapsulate_cached(key: &CachedEncapsKey) -> JsResult<(Zeroizing<Vec<u8>>, Vec<u8>)> {
+    let p = key.p;
+    let (ss_pq, ct_pq) = mlkem::encapsulate_cached(&key.pq)?;
+    let mut random = Zeroizing::new(vec![0u8; p.group_seed]);
+    getrandom::fill(&mut random).map_err(|e| operation_error(e.to_string()))?;
+    let sk_e = p.group.random_scalar(&random)?;
+    let ct_t = p.group.base(&sk_e)?;
+    let ss_t = p.group.exchange(&sk_e, &key.ek_t)?;
+    let shared = combine(p, &ss_pq, &ss_t, &ct_t, &key.ek_t)?;
     let mut ciphertext = ct_pq;
     ciphertext.extend_from_slice(&ct_t);
     Ok((shared, ciphertext))

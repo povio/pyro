@@ -10,9 +10,124 @@ const RC: [u64; 24] = [
     0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
 ];
 
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn has_sha3() -> bool {
+    std::arch::is_aarch64_feature_detected!("sha3")
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,sha3")]
+unsafe fn keccak_p_sha3_x2(a: &mut [u64; 25], b: &mut [u64; 25], rounds: usize) {
+    use std::arch::aarch64::*;
+    let mut s = [vdupq_n_u64(0); 25];
+    for i in 0..25 {
+        s[i] = vcombine_u64(vcreate_u64(a[i]), vcreate_u64(b[i]));
+    }
+
+    for &rc in &RC[24 - rounds..] {
+        // Theta
+        let c0 = veor3q_u64(veor3q_u64(s[0], s[5], s[10]), s[15], s[20]);
+        let c1 = veor3q_u64(veor3q_u64(s[1], s[6], s[11]), s[16], s[21]);
+        let c2 = veor3q_u64(veor3q_u64(s[2], s[7], s[12]), s[17], s[22]);
+        let c3 = veor3q_u64(veor3q_u64(s[3], s[8], s[13]), s[18], s[23]);
+        let c4 = veor3q_u64(veor3q_u64(s[4], s[9], s[14]), s[19], s[24]);
+
+        let d0 = vrax1q_u64(c4, c1);
+        let d1 = vrax1q_u64(c0, c2);
+        let d2 = vrax1q_u64(c1, c3);
+        let d3 = vrax1q_u64(c2, c4);
+        let d4 = vrax1q_u64(c3, c0);
+
+        // Fused Theta-XOR + Rho + Pi via XAR (rotr(x ^ y, 64 - rotl))
+        let b00 = veorq_u64(s[0], d0);
+        let b10 = vxarq_u64::<63>(s[1], d1);
+        let b20 = vxarq_u64::<2>(s[2], d2);
+        let b05 = vxarq_u64::<36>(s[3], d3);
+        let b15 = vxarq_u64::<37>(s[4], d4);
+
+        let b16 = vxarq_u64::<28>(s[5], d0);
+        let b01 = vxarq_u64::<20>(s[6], d1);
+        let b11 = vxarq_u64::<58>(s[7], d2);
+        let b21 = vxarq_u64::<9>(s[8], d3);
+        let b06 = vxarq_u64::<44>(s[9], d4);
+
+        let b07 = vxarq_u64::<61>(s[10], d0);
+        let b17 = vxarq_u64::<54>(s[11], d1);
+        let b02 = vxarq_u64::<21>(s[12], d2);
+        let b12 = vxarq_u64::<39>(s[13], d3);
+        let b22 = vxarq_u64::<25>(s[14], d4);
+
+        let b23 = vxarq_u64::<23>(s[15], d0);
+        let b08 = vxarq_u64::<19>(s[16], d1);
+        let b18 = vxarq_u64::<49>(s[17], d2);
+        let b03 = vxarq_u64::<43>(s[18], d3);
+        let b13 = vxarq_u64::<56>(s[19], d4);
+
+        let b14 = vxarq_u64::<46>(s[20], d0);
+        let b24 = vxarq_u64::<62>(s[21], d1);
+        let b09 = vxarq_u64::<3>(s[22], d2);
+        let b19 = vxarq_u64::<8>(s[23], d3);
+        let b04 = vxarq_u64::<50>(s[24], d4);
+
+        // Chi + Iota via BCAX (a ^ (b & !c))
+        s[0] = veorq_u64(vbcaxq_u64(b00, b02, b01), vdupq_n_u64(rc));
+        s[1] = vbcaxq_u64(b01, b03, b02);
+        s[2] = vbcaxq_u64(b02, b04, b03);
+        s[3] = vbcaxq_u64(b03, b00, b04);
+        s[4] = vbcaxq_u64(b04, b01, b00);
+
+        s[5] = vbcaxq_u64(b05, b07, b06);
+        s[6] = vbcaxq_u64(b06, b08, b07);
+        s[7] = vbcaxq_u64(b07, b09, b08);
+        s[8] = vbcaxq_u64(b08, b05, b09);
+        s[9] = vbcaxq_u64(b09, b06, b05);
+
+        s[10] = vbcaxq_u64(b10, b12, b11);
+        s[11] = vbcaxq_u64(b11, b13, b12);
+        s[12] = vbcaxq_u64(b12, b14, b13);
+        s[13] = vbcaxq_u64(b13, b10, b14);
+        s[14] = vbcaxq_u64(b14, b11, b10);
+
+        s[15] = vbcaxq_u64(b15, b17, b16);
+        s[16] = vbcaxq_u64(b16, b18, b17);
+        s[17] = vbcaxq_u64(b17, b19, b18);
+        s[18] = vbcaxq_u64(b18, b15, b19);
+        s[19] = vbcaxq_u64(b19, b16, b15);
+
+        s[20] = vbcaxq_u64(b20, b22, b21);
+        s[21] = vbcaxq_u64(b21, b23, b22);
+        s[22] = vbcaxq_u64(b22, b24, b23);
+        s[23] = vbcaxq_u64(b23, b20, b24);
+        s[24] = vbcaxq_u64(b24, b21, b20);
+    }
+
+    for i in 0..25 {
+        a[i] = vgetq_lane_u64::<0>(s[i]);
+        b[i] = vgetq_lane_u64::<1>(s[i]);
+    }
+}
+
 /// Keccak-p[1600, rounds]: the last `rounds` of Keccak-f's 24 rounds.
 #[inline]
 fn keccak_p(a: &mut [u64; 25], rounds: usize) {
+    keccak_p_scalar(a, rounds);
+}
+
+#[inline]
+fn keccak_p_x2(a: &mut [u64; 25], b: &mut [u64; 25], rounds: usize) {
+    #[cfg(target_arch = "aarch64")]
+    if has_sha3() {
+        // SAFETY: `has_sha3()` verified ARMv8.2-SHA3 support.
+        unsafe { keccak_p_sha3_x2(a, b, rounds) };
+        return;
+    }
+    keccak_p_scalar(a, rounds);
+    keccak_p_scalar(b, rounds);
+}
+
+#[inline]
+fn keccak_p_scalar(a: &mut [u64; 25], rounds: usize) {
     let [
         mut a00, mut a01, mut a02, mut a03, mut a04,
         mut a05, mut a06, mut a07, mut a08, mut a09,
@@ -192,6 +307,120 @@ impl Sponge {
     }
 }
 
+/// Two synchronized Keccak sponges running in lockstep using 2-way ARMv8.2-SHA3 when available.
+pub(super) struct SpongeX2 {
+    a: [u64; 25],
+    b: [u64; 25],
+    rate: usize,
+    rounds: usize,
+    pos: usize,
+}
+
+impl SpongeX2 {
+    fn new(rate: usize, rounds: usize) -> Self {
+        Self { a: [0; 25], b: [0; 25], rate, rounds, pos: 0 }
+    }
+
+    pub(super) fn shake128() -> Self {
+        Self::new(168, 24)
+    }
+
+    pub(super) fn shake256() -> Self {
+        Self::new(136, 24)
+    }
+
+    /// Absorb equal-length slices into both sponges in lockstep.
+    pub(super) fn absorb_both(&mut self, mut d0: &[u8], mut d1: &[u8]) {
+        debug_assert_eq!(d0.len(), d1.len());
+        if self.pos == 0 {
+            let rate = self.rate;
+            while d0.len() >= rate {
+                let (b0, r0) = d0.split_at(rate);
+                let (b1, r1) = d1.split_at(rate);
+                for (lane, chunk) in self.a[..rate / 8].iter_mut().zip(b0.chunks_exact(8)) {
+                    *lane ^= u64::from_le_bytes(chunk.try_into().expect("8 bytes"));
+                }
+                for (lane, chunk) in self.b[..rate / 8].iter_mut().zip(b1.chunks_exact(8)) {
+                    *lane ^= u64::from_le_bytes(chunk.try_into().expect("8 bytes"));
+                }
+                keccak_p_x2(&mut self.a, &mut self.b, self.rounds);
+                d0 = r0;
+                d1 = r1;
+            }
+        }
+        while !d0.is_empty() {
+            if self.pos.is_multiple_of(8) && d0.len() >= 8 {
+                self.a[self.pos / 8] ^= u64::from_le_bytes(d0[..8].try_into().expect("8 bytes"));
+                self.b[self.pos / 8] ^= u64::from_le_bytes(d1[..8].try_into().expect("8 bytes"));
+                d0 = &d0[8..];
+                d1 = &d1[8..];
+                self.pos += 8;
+            } else {
+                let shift = 8 * (self.pos % 8);
+                self.a[self.pos / 8] ^= (d0[0] as u64) << shift;
+                self.b[self.pos / 8] ^= (d1[0] as u64) << shift;
+                d0 = &d0[1..];
+                d1 = &d1[1..];
+                self.pos += 1;
+            }
+            if self.pos == self.rate {
+                keccak_p_x2(&mut self.a, &mut self.b, self.rounds);
+                self.pos = 0;
+            }
+        }
+    }
+
+    pub(super) fn finish(&mut self, domain: u8) {
+        let shift = 8 * (self.pos % 8);
+        self.a[self.pos / 8] ^= (domain as u64) << shift;
+        self.b[self.pos / 8] ^= (domain as u64) << shift;
+        let last_idx = (self.rate - 1) / 8;
+        let last_shift = 8 * ((self.rate - 1) % 8);
+        self.a[last_idx] ^= 0x80u64 << last_shift;
+        self.b[last_idx] ^= 0x80u64 << last_shift;
+        keccak_p_x2(&mut self.a, &mut self.b, self.rounds);
+        self.pos = 0;
+    }
+
+    pub(super) fn finish_shake(&mut self) {
+        self.finish(0x1f);
+    }
+
+    pub(super) fn squeeze_both(&mut self, mut o0: &mut [u8], mut o1: &mut [u8]) {
+        debug_assert_eq!(o0.len(), o1.len());
+        while !o0.is_empty() {
+            if self.pos == self.rate {
+                keccak_p_x2(&mut self.a, &mut self.b, self.rounds);
+                self.pos = 0;
+            }
+            if self.pos.is_multiple_of(8) && o0.len() >= 8 {
+                let take = (self.rate - self.pos).min(o0.len()) & !7;
+                let (dst0, r0) = o0.split_at_mut(take);
+                let (dst1, r1) = o1.split_at_mut(take);
+                for (chunk, &lane) in dst0.chunks_exact_mut(8).zip(&self.a[self.pos / 8..]) {
+                    chunk.copy_from_slice(&lane.to_le_bytes());
+                }
+                for (chunk, &lane) in dst1.chunks_exact_mut(8).zip(&self.b[self.pos / 8..]) {
+                    chunk.copy_from_slice(&lane.to_le_bytes());
+                }
+                self.pos += take;
+                o0 = r0;
+                o1 = r1;
+            } else {
+                let take = (self.rate - self.pos).min(o0.len()).min(8 - (self.pos % 8));
+                let l0 = self.a[self.pos / 8].to_le_bytes();
+                let l1 = self.b[self.pos / 8].to_le_bytes();
+                let off = self.pos % 8;
+                o0[..take].copy_from_slice(&l0[off..off + take]);
+                o1[..take].copy_from_slice(&l1[off..off + take]);
+                self.pos += take;
+                o0 = &mut o0[take..];
+                o1 = &mut o1[take..];
+            }
+        }
+    }
+}
+
 /// left_encode(x) of SP 800-185: the byte count, then x big-endian.
 fn left_encode(x: usize, buf: &mut [u8; 9]) -> &[u8] {
     let b = x.to_be_bytes();
@@ -275,49 +504,98 @@ fn kangaroo_twelve(bits: usize, message: &[u8], customization: &[u8], length: us
 
     let mut node = Sponge::new(rate, 12);
     let rem_parts = [message, customization, len_enc];
-    let mut part_idx = 0usize;
-    let mut part_off = 0usize;
+    let cv_len = bits / 4;
+    let num_leaves = (total - CHUNK).div_ceil(CHUNK);
+
+    // Helper: read leaf `leaf_idx` (0-based after the first CHUNK) into a single sponge or slice.
+    // Fast path when the leaf lies wholly inside `message` (true for all full leaves except the last).
+    let leaf_range = |leaf_idx: usize| -> (usize, usize) {
+        let start = CHUNK + leaf_idx * CHUNK;
+        let end = (start + CHUNK).min(total);
+        (start, end)
+    };
+
+    let absorb_range_one = |sponge: &mut Sponge, mut start: usize, end: usize| {
+        let mut offset = 0usize;
+        for &part in &rem_parts {
+            let p_end = offset + part.len();
+            if start < p_end && end > offset {
+                let s = start - offset;
+                let e = (end - offset).min(part.len());
+                sponge.absorb(&part[s..e]);
+                start = offset + e;
+                if start == end {
+                    break;
+                }
+            }
+            offset = p_end;
+        }
+    };
 
     // Absorb the first 8192 bytes directly into `node`.
-    let mut need = CHUNK;
-    while need > 0 {
-        let cur = &rem_parts[part_idx][part_off..];
-        let take = cur.len().min(need);
-        node.absorb(&cur[..take]);
-        part_off += take;
-        need -= take;
-        if part_off == rem_parts[part_idx].len() {
-            part_idx += 1;
-            part_off = 0;
-        }
-    }
+    absorb_range_one(&mut node, 0, CHUNK);
     node.absorb(&[3, 0, 0, 0, 0, 0, 0, 0]);
 
-    let mut count = 0usize;
-    let mut cv = [0u8; 64];
-    let cv_len = bits / 4;
-    while part_idx < rem_parts.len() {
-        let mut leaf = Sponge::new(rate, 12);
-        let mut leaf_need = CHUNK;
-        while leaf_need > 0 && part_idx < rem_parts.len() {
-            let cur = &rem_parts[part_idx][part_off..];
-            let take = cur.len().min(leaf_need);
-            leaf.absorb(&cur[..take]);
-            part_off += take;
-            leaf_need -= take;
-            while part_idx < rem_parts.len() && part_off == rem_parts[part_idx].len() {
-                part_idx += 1;
-                part_off = 0;
+    let compute_leaf_range = |start_leaf: usize, end_leaf: usize, out_cvs: &mut [u8]| {
+        let mut idx = start_leaf;
+        while idx + 1 < end_leaf {
+            let (s0, e0) = leaf_range(idx);
+            let (s1, e1) = leaf_range(idx + 1);
+            if e0 - s0 == CHUNK && e1 - s1 == CHUNK && e0 <= message.len() && e1 <= message.len() {
+                let mut sx2 = SpongeX2::new(rate, 12);
+                sx2.absorb_both(&message[s0..e0], &message[s1..e1]);
+                sx2.finish(0x0b);
+                let out_off = (idx - start_leaf) * cv_len;
+                let (c0, c1) = out_cvs[out_off..out_off + 2 * cv_len].split_at_mut(cv_len);
+                sx2.squeeze_both(c0, c1);
+                idx += 2;
+                continue;
             }
+            break;
         }
-        leaf.finish(0x0b);
-        leaf.squeeze(&mut cv[..cv_len]);
-        node.absorb(&cv[..cv_len]);
-        count += 1;
+        while idx < end_leaf {
+            let (s, e) = leaf_range(idx);
+            let mut leaf = Sponge::new(rate, 12);
+            absorb_range_one(&mut leaf, s, e);
+            leaf.finish(0x0b);
+            let out_off = (idx - start_leaf) * cv_len;
+            leaf.squeeze(&mut out_cvs[out_off..out_off + cv_len]);
+            idx += 1;
+        }
+    };
+
+    let mut all_cvs = vec![0u8; num_leaves * cv_len];
+    let n_threads = if num_leaves >= 64 {
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(num_leaves / 16).min(8)
+    } else {
+        1
+    };
+    if n_threads > 1 {
+        let leaves_per_thread = num_leaves.div_ceil(n_threads);
+        std::thread::scope(|scope| {
+            let mut rest = all_cvs.as_mut_slice();
+            let mut start_leaf = 0usize;
+            while start_leaf < num_leaves {
+                let count = (num_leaves - start_leaf).min(leaves_per_thread);
+                let (chunk, next) = rest.split_at_mut(count * cv_len);
+                rest = next;
+                let end_leaf = start_leaf + count;
+                if end_leaf == num_leaves {
+                    compute_leaf_range(start_leaf, end_leaf, chunk);
+                } else {
+                    let s = start_leaf;
+                    scope.spawn(move || compute_leaf_range(s, end_leaf, chunk));
+                }
+                start_leaf = end_leaf;
+            }
+        });
+    } else {
+        compute_leaf_range(0, num_leaves, &mut all_cvs);
     }
+    node.absorb(&all_cvs);
 
     let mut count_buf = [0u8; 9];
-    node.absorb(length_encode(count, &mut count_buf));
+    node.absorb(length_encode(num_leaves, &mut count_buf));
     node.absorb(&[0xff, 0xff]);
     node.output(0x06, length)
 }

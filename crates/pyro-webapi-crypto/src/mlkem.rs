@@ -96,12 +96,14 @@ pub(super) fn check_public(name: &str, public: &[u8]) -> JsResult<()> {
 /// ML-KEM.Encaps (FIPS 203 7.2) with the message `m` drawn from the system RNG; `(shared key,
 /// ciphertext)`. `m` is the 32 uniformly random bytes `Encaps` itself draws: the crate's
 /// `encapsulate_deterministic` is its Encaps_internal, taking them as an argument.
+#[cfg(test)]
 pub(super) fn encapsulate(name: &str, public: &[u8]) -> JsResult<(Zeroizing<Vec<u8>>, Vec<u8>)> {
     let mut m = Zeroizing::new([0u8; 32]);
     getrandom::fill(&mut *m).map_err(|e| operation_error(e.to_string()))?;
     encapsulate_with(name, public, &m)
 }
 
+#[cfg(test)]
 pub(super) fn encapsulate_with(name: &str, public: &[u8], m: &[u8; 32]) -> JsResult<(Zeroizing<Vec<u8>>, Vec<u8>)> {
     with_set!(name, P, {
         let bytes = ml_kem::Key::<EncapsulationKey<P>>::try_from(public)
@@ -109,6 +111,52 @@ pub(super) fn encapsulate_with(name: &str, public: &[u8], m: &[u8; 32]) -> JsRes
         let key = EncapsulationKey::<P>::new(&bytes).map_err(|_| operation_error("Invalid ML-KEM public key"))?;
         let (ciphertext, shared) = key.encapsulate_deterministic(&B32::from(*m));
         Ok((Zeroizing::new(shared.to_vec()), ciphertext.to_vec()))
+    })
+}
+
+pub(super) enum CachedEncapsKey {
+    K512(Box<EncapsulationKey<ml_kem::MlKem512>>),
+    K768(Box<EncapsulationKey<ml_kem::MlKem768>>),
+    K1024(Box<EncapsulationKey<ml_kem::MlKem1024>>),
+}
+
+pub(super) fn expand_encaps(name: &str, public: &[u8]) -> JsResult<CachedEncapsKey> {
+    let err_len = || operation_error("Invalid ML-KEM public key length");
+    let err_key = || operation_error("Invalid ML-KEM public key");
+    Ok(match name {
+        "ML-KEM-512" => {
+            let bytes = ml_kem::Key::<EncapsulationKey<ml_kem::MlKem512>>::try_from(public).map_err(|_| err_len())?;
+            CachedEncapsKey::K512(Box::new(EncapsulationKey::new(&bytes).map_err(|_| err_key())?))
+        }
+        "ML-KEM-768" => {
+            let bytes = ml_kem::Key::<EncapsulationKey<ml_kem::MlKem768>>::try_from(public).map_err(|_| err_len())?;
+            CachedEncapsKey::K768(Box::new(EncapsulationKey::new(&bytes).map_err(|_| err_key())?))
+        }
+        "ML-KEM-1024" => {
+            let bytes = ml_kem::Key::<EncapsulationKey<ml_kem::MlKem1024>>::try_from(public).map_err(|_| err_len())?;
+            CachedEncapsKey::K1024(Box::new(EncapsulationKey::new(&bytes).map_err(|_| err_key())?))
+        }
+        other => return Err(JsError::dom("NotSupportedError", format!("Unsupported algorithm '{other}'"))),
+    })
+}
+
+pub(super) fn encapsulate_cached(key: &CachedEncapsKey) -> JsResult<(Zeroizing<Vec<u8>>, Vec<u8>)> {
+    let mut m = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *m).map_err(|e| operation_error(e.to_string()))?;
+    let seed = B32::from(*m);
+    Ok(match key {
+        CachedEncapsKey::K512(k) => {
+            let (ct, ss) = k.encapsulate_deterministic(&seed);
+            (Zeroizing::new(ss.to_vec()), ct.to_vec())
+        }
+        CachedEncapsKey::K768(k) => {
+            let (ct, ss) = k.encapsulate_deterministic(&seed);
+            (Zeroizing::new(ss.to_vec()), ct.to_vec())
+        }
+        CachedEncapsKey::K1024(k) => {
+            let (ct, ss) = k.encapsulate_deterministic(&seed);
+            (Zeroizing::new(ss.to_vec()), ct.to_vec())
+        }
     })
 }
 

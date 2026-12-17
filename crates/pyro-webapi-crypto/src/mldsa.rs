@@ -134,6 +134,32 @@ const fn compute_zetas_mont() -> [i32; N] {
 
 const ZETAS_MONT: [i32; N] = compute_zetas_mont();
 const INV_N_MONT: i32 = ((INV_N << 32) % Q_I64) as i32;
+#[cfg(target_arch = "aarch64")]
+const fn compute_zetas_qinv() -> [i32; N] {
+    let mut out = [0i32; N];
+    let mut i = 0usize;
+    while i < N {
+        out[i] = ZETAS_MONT[i].wrapping_mul(Q_INV);
+        i += 1;
+    }
+    out
+}
+#[cfg(target_arch = "aarch64")]
+const fn compute_inv_zetas_qinv() -> [i32; N] {
+    let mut out = [0i32; N];
+    let mut i = 0usize;
+    while i < N {
+        out[i] = (Q - ZETAS_MONT[i]).wrapping_mul(Q_INV);
+        i += 1;
+    }
+    out
+}
+#[cfg(target_arch = "aarch64")]
+const ZETAS_QINV: [i32; N] = compute_zetas_qinv();
+#[cfg(target_arch = "aarch64")]
+const INV_ZETAS_QINV: [i32; N] = compute_inv_zetas_qinv();
+#[cfg(target_arch = "aarch64")]
+const INV_N_QINV: i32 = INV_N_MONT.wrapping_mul(Q_INV);
 
 #[inline(always)]
 fn mont_reduce(a: i64) -> i32 {
@@ -198,11 +224,23 @@ mod neon {
     }
 
     #[inline(always)]
+    unsafe fn mul_mod_mont_x4_precomp(a: int32x4_t, b_mont: int32x4_t, b_qinv: int32x4_t) -> int32x4_t {
+        unsafe {
+            let q_vec = vdupq_n_s32(Q);
+            let t = vmulq_s32(a, b_qinv);
+            let hi_ab = vqdmulhq_s32(a, b_mont);
+            let hi_tq = vqdmulhq_s32(t, q_vec);
+            let r = vhsubq_s32(hi_ab, hi_tq);
+            let mask = vreinterpretq_s32_u32(vcltzq_s32(r));
+            vaddq_s32(r, vandq_s32(mask, q_vec))
+        }
+    }
+
+    #[inline(always)]
     unsafe fn mul_mod_mont_x4(a: int32x4_t, b_mont: int32x4_t) -> int32x4_t {
         unsafe {
-            let lo = vmull_s32(vget_low_s32(a), vget_low_s32(b_mont));
-            let hi = vmull_high_s32(a, b_mont);
-            mont_reduce_x4(lo, hi)
+            let b_qinv = vmulq_s32(b_mont, vdupq_n_s32(Q_INV));
+            mul_mod_mont_x4_precomp(a, b_mont, b_qinv)
         }
     }
 
@@ -237,12 +275,13 @@ mod neon {
                 while start < N {
                     m += 1;
                     let z_vec = vdupq_n_s32(super::ZETAS_MONT[m]);
+                    let zq_vec = vdupq_n_s32(super::ZETAS_QINV[m]);
                     let mut j = start;
                     let end = start + len;
                     while j < end {
                         let wj = vld1q_s32(w.as_ptr().add(j));
                         let wjl = vld1q_s32(w.as_ptr().add(j + len));
-                        let t = mul_mod_mont_x4(wjl, z_vec);
+                        let t = mul_mod_mont_x4_precomp(wjl, z_vec, zq_vec);
                         vst1q_s32(w.as_mut_ptr().add(j + len), sub_mod_x4(wj, t));
                         vst1q_s32(w.as_mut_ptr().add(j), add_mod_x4(wj, t));
                         j += 4;
@@ -251,19 +290,49 @@ mod neon {
                 }
                 len >>= 1;
             }
-            while len >= 1 {
+            // len == 2: 64 groups of 4, process 2 groups (8 coeffs) per iteration.
+            {
                 let mut start = 0usize;
                 while start < N {
-                    m += 1;
-                    let z = super::ZETAS_MONT[m];
-                    for j in start..start + len {
-                        let t = super::mul_mod_mont(w[j + len], z);
-                        w[j + len] = super::sub_mod(w[j], t);
-                        w[j] = super::add_mod(w[j], t);
-                    }
-                    start += 2 * len;
+                    let z0 = super::ZETAS_MONT[m + 1];
+                    let z1 = super::ZETAS_MONT[m + 2];
+                    let zq0 = super::ZETAS_QINV[m + 1];
+                    let zq1 = super::ZETAS_QINV[m + 2];
+                    m += 2;
+                    let z_arr = [z0, z0, z1, z1];
+                    let zq_arr = [zq0, zq0, zq1, zq1];
+                    let z_vec = vld1q_s32(z_arr.as_ptr());
+                    let zq_vec = vld1q_s32(zq_arr.as_ptr());
+                    let v0 = vld1q_s32(w.as_ptr().add(start));
+                    let v1 = vld1q_s32(w.as_ptr().add(start + 4));
+                    let a = vcombine_s32(vget_low_s32(v0), vget_low_s32(v1));
+                    let b = vcombine_s32(vget_high_s32(v0), vget_high_s32(v1));
+                    let t = mul_mod_mont_x4_precomp(b, z_vec, zq_vec);
+                    let hi = add_mod_x4(a, t);
+                    let lo = sub_mod_x4(a, t);
+                    vst1q_s32(w.as_mut_ptr().add(start), vcombine_s32(vget_low_s32(hi), vget_low_s32(lo)));
+                    vst1q_s32(w.as_mut_ptr().add(start + 4), vcombine_s32(vget_high_s32(hi), vget_high_s32(lo)));
+                    start += 8;
                 }
-                len >>= 1;
+            }
+            // len == 1: 128 groups of 2, process 4 groups (8 coeffs) per iteration.
+            {
+                let mut start = 0usize;
+                while start < N {
+                    let z_vec = vld1q_s32(super::ZETAS_MONT.as_ptr().add(m + 1));
+                    let zq_vec = vld1q_s32(super::ZETAS_QINV.as_ptr().add(m + 1));
+                    m += 4;
+                    let v0 = vld1q_s32(w.as_ptr().add(start));
+                    let v1 = vld1q_s32(w.as_ptr().add(start + 4));
+                    let a = vuzp1q_s32(v0, v1);
+                    let b = vuzp2q_s32(v0, v1);
+                    let t = mul_mod_mont_x4_precomp(b, z_vec, zq_vec);
+                    let hi = add_mod_x4(a, t);
+                    let lo = sub_mod_x4(a, t);
+                    vst1q_s32(w.as_mut_ptr().add(start), vzip1q_s32(hi, lo));
+                    vst1q_s32(w.as_mut_ptr().add(start + 4), vzip2q_s32(hi, lo));
+                    start += 8;
+                }
             }
             w
         }
@@ -274,33 +343,74 @@ mod neon {
         unsafe {
             let mut w = *f;
             let mut m = N;
-            let mut len = 1usize;
-            while len < 4 {
+            // len == 1: 128 groups of 2, process 4 groups (8 coeffs) per iteration.
+            {
                 let mut start = 0usize;
                 while start < N {
-                    m -= 1;
-                    let z = Q - super::ZETAS_MONT[m];
-                    for j in start..start + len {
-                        let t = w[j];
-                        w[j] = super::add_mod(t, w[j + len]);
-                        w[j + len] = super::mul_mod_mont(super::sub_mod(t, w[j + len]), z);
-                    }
-                    start += 2 * len;
+                    let z_arr = [
+                        Q - super::ZETAS_MONT[m - 1],
+                        Q - super::ZETAS_MONT[m - 2],
+                        Q - super::ZETAS_MONT[m - 3],
+                        Q - super::ZETAS_MONT[m - 4],
+                    ];
+                    let zq_arr = [
+                        super::INV_ZETAS_QINV[m - 1],
+                        super::INV_ZETAS_QINV[m - 2],
+                        super::INV_ZETAS_QINV[m - 3],
+                        super::INV_ZETAS_QINV[m - 4],
+                    ];
+                    m -= 4;
+                    let z_vec = vld1q_s32(z_arr.as_ptr());
+                    let zq_vec = vld1q_s32(zq_arr.as_ptr());
+                    let v0 = vld1q_s32(w.as_ptr().add(start));
+                    let v1 = vld1q_s32(w.as_ptr().add(start + 4));
+                    let a = vuzp1q_s32(v0, v1);
+                    let b = vuzp2q_s32(v0, v1);
+                    let hi = add_mod_x4(a, b);
+                    let lo = mul_mod_mont_x4_precomp(sub_mod_x4(a, b), z_vec, zq_vec);
+                    vst1q_s32(w.as_mut_ptr().add(start), vzip1q_s32(hi, lo));
+                    vst1q_s32(w.as_mut_ptr().add(start + 4), vzip2q_s32(hi, lo));
+                    start += 8;
                 }
-                len <<= 1;
             }
+            // len == 2: 64 groups of 4, process 2 groups (8 coeffs) per iteration.
+            {
+                let mut start = 0usize;
+                while start < N {
+                    let z0 = Q - super::ZETAS_MONT[m - 1];
+                    let z1 = Q - super::ZETAS_MONT[m - 2];
+                    let zq0 = super::INV_ZETAS_QINV[m - 1];
+                    let zq1 = super::INV_ZETAS_QINV[m - 2];
+                    m -= 2;
+                    let z_arr = [z0, z0, z1, z1];
+                    let zq_arr = [zq0, zq0, zq1, zq1];
+                    let z_vec = vld1q_s32(z_arr.as_ptr());
+                    let zq_vec = vld1q_s32(zq_arr.as_ptr());
+                    let v0 = vld1q_s32(w.as_ptr().add(start));
+                    let v1 = vld1q_s32(w.as_ptr().add(start + 4));
+                    let a = vcombine_s32(vget_low_s32(v0), vget_low_s32(v1));
+                    let b = vcombine_s32(vget_high_s32(v0), vget_high_s32(v1));
+                    let hi = add_mod_x4(a, b);
+                    let lo = mul_mod_mont_x4_precomp(sub_mod_x4(a, b), z_vec, zq_vec);
+                    vst1q_s32(w.as_mut_ptr().add(start), vcombine_s32(vget_low_s32(hi), vget_low_s32(lo)));
+                    vst1q_s32(w.as_mut_ptr().add(start + 4), vcombine_s32(vget_high_s32(hi), vget_high_s32(lo)));
+                    start += 8;
+                }
+            }
+            let mut len = 4usize;
             while len < N {
                 let mut start = 0usize;
                 while start < N {
                     m -= 1;
                     let z_vec = vdupq_n_s32(Q - super::ZETAS_MONT[m]);
+                    let zq_vec = vdupq_n_s32(super::INV_ZETAS_QINV[m]);
                     let mut j = start;
                     let end = start + len;
                     while j < end {
                         let wj = vld1q_s32(w.as_ptr().add(j));
                         let wjl = vld1q_s32(w.as_ptr().add(j + len));
                         vst1q_s32(w.as_mut_ptr().add(j), add_mod_x4(wj, wjl));
-                        vst1q_s32(w.as_mut_ptr().add(j + len), mul_mod_mont_x4(sub_mod_x4(wj, wjl), z_vec));
+                        vst1q_s32(w.as_mut_ptr().add(j + len), mul_mod_mont_x4_precomp(sub_mod_x4(wj, wjl), z_vec, zq_vec));
                         j += 4;
                     }
                     start += 2 * len;
@@ -308,10 +418,11 @@ mod neon {
                 len <<= 1;
             }
             let inv_n = vdupq_n_s32(super::INV_N_MONT);
+            let inv_nq = vdupq_n_s32(super::INV_N_QINV);
             let mut i = 0usize;
             while i < N {
                 let v = vld1q_s32(w.as_ptr().add(i));
-                vst1q_s32(w.as_mut_ptr().add(i), mul_mod_mont_x4(v, inv_n));
+                vst1q_s32(w.as_mut_ptr().add(i), mul_mod_mont_x4_precomp(v, inv_n, inv_nq));
                 i += 4;
             }
             w
@@ -334,9 +445,9 @@ mod neon {
     }
 
     #[target_feature(enable = "neon")]
-    pub(super) unsafe fn mat_vec_mul_ntt_into(a_hat_mont: &[Vec<[i32; N]>], v_hat: &[[i32; N]], out: &mut [[i32; N]]) {
+    pub(super) unsafe fn mat_vec_mul_ntt_into(a_hat_mont: &[[i32; N]], l: usize, v_hat: &[[i32; N]], out: &mut [[i32; N]]) {
         unsafe {
-            for (r, row) in a_hat_mont.iter().enumerate() {
+            for (r, row) in a_hat_mont.chunks_exact(l).enumerate() {
                 let dst = &mut out[r];
                 let mut i = 0usize;
                 while i < N {
@@ -475,21 +586,21 @@ fn poly_sub_mod(a: &Poly, b: &Poly) -> Poly {
     out
 }
 
-fn mat_vec_mul_ntt_into(a_hat_mont: &[Vec<Poly>], v_hat: &[Poly], out: &mut [Poly]) {
+fn mat_vec_mul_ntt_into(a_hat_mont: &[Poly], l: usize, v_hat: &[Poly], out: &mut [Poly]) {
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: NEON is mandatory on aarch64.
-        unsafe { neon::mat_vec_mul_ntt_into(a_hat_mont, v_hat, out) };
+        unsafe { neon::mat_vec_mul_ntt_into(a_hat_mont, l, v_hat, out) };
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        mat_vec_mul_ntt_into_scalar(a_hat_mont, v_hat, out);
+        mat_vec_mul_ntt_into_scalar(a_hat_mont, l, v_hat, out);
     }
 }
 
 #[cfg(any(not(target_arch = "aarch64"), test))]
-fn mat_vec_mul_ntt_into_scalar(a_hat_mont: &[Vec<Poly>], v_hat: &[Poly], out: &mut [Poly]) {
-    for (r, row) in a_hat_mont.iter().enumerate() {
+fn mat_vec_mul_ntt_into_scalar(a_hat_mont: &[Poly], l: usize, v_hat: &[Poly], out: &mut [Poly]) {
+    for (r, row) in a_hat_mont.chunks_exact(l).enumerate() {
         let mut acc = [0i64; N];
         for (s, a_rs) in row.iter().enumerate() {
             let v = &v_hat[s];
@@ -504,10 +615,20 @@ fn mat_vec_mul_ntt_into_scalar(a_hat_mont: &[Vec<Poly>], v_hat: &[Poly], out: &m
     }
 }
 
-fn mat_vec_mul_ntt(a_hat_mont: &[Vec<Poly>], v_hat: &[Poly]) -> Vec<Poly> {
-    let mut out = vec![[0i32; N]; a_hat_mont.len()];
-    mat_vec_mul_ntt_into(a_hat_mont, v_hat, &mut out);
+fn mat_vec_mul_ntt(a_hat_mont: &[Poly], k: usize, l: usize, v_hat: &[Poly]) -> Vec<Poly> {
+    let mut out = vec![[0i32; N]; k];
+    mat_vec_mul_ntt_into(a_hat_mont, l, v_hat, &mut out);
     out
+}
+
+#[inline]
+fn poly_inf_norm_exceeds(p: &Poly, limit: i32) -> bool {
+    for &c in p {
+        if c.abs() >= limit {
+            return true;
+        }
+    }
+    false
 }
 
 fn inf_norm(polys: &[Poly]) -> i32 {
@@ -621,27 +742,66 @@ fn sample_in_ball(rho: &[u8], tau: usize) -> Poly {
     c
 }
 
-/// Algorithm 30 & 32: ExpandA(rho).
-fn expand_a(rho: &[u8; 32], k: usize, l: usize) -> Vec<Vec<Poly>> {
-    let mut a = vec![vec![[0i32; N]; l]; k];
-    let mut buf = [0u8; 168];
-    for r in 0..k {
-        for s in 0..l {
-            let mut sponge = keccak::Sponge::shake128();
-            sponge.absorb(rho);
-            sponge.absorb(&[s as u8, r as u8]);
-            sponge.finish_shake();
-            let mut j = 0usize;
-            while j < N {
-                sponge.squeeze(&mut buf);
-                for chunk in buf.chunks_exact(3) {
+/// Algorithm 30 & 32: ExpandA(rho), flat row-major `k * l` using 2-way parallel SHAKE128.
+fn expand_a(rho: &[u8; 32], k: usize, l: usize) -> Vec<Poly> {
+    let total = k * l;
+    let mut a = vec![[0i32; N]; total];
+    let mut buf0 = [0u8; 168];
+    let mut buf1 = [0u8; 168];
+    let mut idx = 0usize;
+    while idx + 1 < total {
+        let (r0, s0) = (idx / l, idx % l);
+        let (r1, s1) = ((idx + 1) / l, (idx + 1) % l);
+        let mut sx2 = keccak::SpongeX2::shake128();
+        sx2.absorb_both(rho, rho);
+        sx2.absorb_both(&[s0 as u8, r0 as u8], &[s1 as u8, r1 as u8]);
+        sx2.finish_shake();
+        let (mut j0, mut j1) = (0usize, 0usize);
+        while j0 < N || j1 < N {
+            sx2.squeeze_both(&mut buf0, &mut buf1);
+            if j0 < N {
+                for chunk in buf0.chunks_exact(3) {
                     let z = (chunk[0] as u32) | ((chunk[1] as u32) << 8) | (((chunk[2] & 0x7f) as u32) << 16);
                     if z < Q as u32 {
-                        a[r][s][j] = to_mont(z as i32);
-                        j += 1;
-                        if j == N {
+                        a[idx][j0] = to_mont(z as i32);
+                        j0 += 1;
+                        if j0 == N {
                             break;
                         }
+                    }
+                }
+            }
+            if j1 < N {
+                for chunk in buf1.chunks_exact(3) {
+                    let z = (chunk[0] as u32) | ((chunk[1] as u32) << 8) | (((chunk[2] & 0x7f) as u32) << 16);
+                    if z < Q as u32 {
+                        a[idx + 1][j1] = to_mont(z as i32);
+                        j1 += 1;
+                        if j1 == N {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        idx += 2;
+    }
+    if idx < total {
+        let (r, s) = (idx / l, idx % l);
+        let mut sponge = keccak::Sponge::shake128();
+        sponge.absorb(rho);
+        sponge.absorb(&[s as u8, r as u8]);
+        sponge.finish_shake();
+        let mut j = 0usize;
+        while j < N {
+            sponge.squeeze(&mut buf0);
+            for chunk in buf0.chunks_exact(3) {
+                let z = (chunk[0] as u32) | ((chunk[1] as u32) << 8) | (((chunk[2] & 0x7f) as u32) << 16);
+                if z < Q as u32 {
+                    a[idx][j] = to_mont(z as i32);
+                    j += 1;
+                    if j == N {
+                        break;
                     }
                 }
             }
@@ -690,24 +850,90 @@ fn rej_bounded_poly(rho_prime: &[u8; 64], counter: u16, eta: i32) -> Poly {
     out
 }
 
-/// Algorithm 33: ExpandS(rho').
+/// Algorithm 33: ExpandS(rho') using 2-way parallel SHAKE256.
 fn expand_s(rho_prime: &[u8; 64], p: &Params) -> (Vec<Poly>, Vec<Poly>) {
-    let s1 = (0..p.l).map(|r| rej_bounded_poly(rho_prime, r as u16, p.eta)).collect();
-    let s2 = (0..p.k).map(|r| rej_bounded_poly(rho_prime, (p.l + r) as u16, p.eta)).collect();
-    (s1, s2)
+    let total = p.l + p.k;
+    let mut all = vec![[0i32; N]; total];
+    let mut buf0 = [0u8; 136];
+    let mut buf1 = [0u8; 136];
+    let mut idx = 0usize;
+    while idx + 1 < total {
+        let mut sx2 = keccak::SpongeX2::shake256();
+        sx2.absorb_both(rho_prime, rho_prime);
+        sx2.absorb_both(&(idx as u16).to_le_bytes(), &((idx + 1) as u16).to_le_bytes());
+        sx2.finish_shake();
+        let (mut j0, mut j1) = (0usize, 0usize);
+        while j0 < N || j1 < N {
+            sx2.squeeze_both(&mut buf0, &mut buf1);
+            if j0 < N {
+                for &byte in &buf0 {
+                    if let Some(z0) = coef_from_half_byte(byte & 0x0f, p.eta) {
+                        all[idx][j0] = z0;
+                        j0 += 1;
+                        if j0 == N {
+                            break;
+                        }
+                    }
+                    if let Some(z1) = coef_from_half_byte(byte >> 4, p.eta) {
+                        all[idx][j0] = z1;
+                        j0 += 1;
+                        if j0 == N {
+                            break;
+                        }
+                    }
+                }
+            }
+            if j1 < N {
+                for &byte in &buf1 {
+                    if let Some(z0) = coef_from_half_byte(byte & 0x0f, p.eta) {
+                        all[idx + 1][j1] = z0;
+                        j1 += 1;
+                        if j1 == N {
+                            break;
+                        }
+                    }
+                    if let Some(z1) = coef_from_half_byte(byte >> 4, p.eta) {
+                        all[idx + 1][j1] = z1;
+                        j1 += 1;
+                        if j1 == N {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        idx += 2;
+    }
+    if idx < total {
+        all[idx] = rej_bounded_poly(rho_prime, idx as u16, p.eta);
+    }
+    let s2 = all.split_off(p.l);
+    (all, s2)
 }
 
-/// Algorithm 34: ExpandMask(rho'', mu) into preallocated `out`.
+/// Algorithm 34: ExpandMask(rho'', mu) into preallocated `out` using 2-way parallel SHAKE256.
 fn expand_mask_into(rho_pp: &[u8; 64], mu: u16, p: &Params, out: &mut [Poly]) {
     let byte_len = 32 * p.gamma1_bits;
-    let mut v = [0u8; 640];
-    for (r, slot) in out.iter_mut().enumerate() {
+    let mut v0 = [0u8; 640];
+    let mut v1 = [0u8; 640];
+    let mut r = 0usize;
+    while r + 1 < out.len() {
+        let mut sx2 = keccak::SpongeX2::shake256();
+        sx2.absorb_both(rho_pp, rho_pp);
+        sx2.absorb_both(&mu.wrapping_add(r as u16).to_le_bytes(), &mu.wrapping_add((r + 1) as u16).to_le_bytes());
+        sx2.finish_shake();
+        sx2.squeeze_both(&mut v0[..byte_len], &mut v1[..byte_len]);
+        out[r] = bit_unpack(&v0[..byte_len], p.gamma1, p.gamma1_bits);
+        out[r + 1] = bit_unpack(&v1[..byte_len], p.gamma1, p.gamma1_bits);
+        r += 2;
+    }
+    if r < out.len() {
         let mut s = keccak::Sponge::shake256();
         s.absorb(rho_pp);
         s.absorb(&mu.wrapping_add(r as u16).to_le_bytes());
         s.finish_shake();
-        s.squeeze(&mut v[..byte_len]);
-        *slot = bit_unpack(&v[..byte_len], p.gamma1, p.gamma1_bits);
+        s.squeeze(&mut v0[..byte_len]);
+        out[r] = bit_unpack(&v0[..byte_len], p.gamma1, p.gamma1_bits);
     }
 }
 
@@ -926,7 +1152,7 @@ pub(super) struct ExpandedKey {
     rho: [u8; 32],
     k_seed: [u8; 32],
     tr: [u8; 64],
-    a_hat: Vec<Vec<Poly>>,
+    a_hat: Vec<Poly>,
     s1: Vec<Poly>,
     s2: Vec<Poly>,
     t0: Vec<Poly>,
@@ -952,7 +1178,7 @@ fn expand_seed(p: &Params, seed: &[u8]) -> JsResult<ExpandedKey> {
     let a_hat = expand_a(&rho, p.k, p.l);
     let (s1, s2) = expand_s(&rho_prime, p);
     let mut s1_hat: Vec<Poly> = s1.iter().map(|poly| ntt(&poly_from_signed(poly))).collect();
-    let as1_hat = mat_vec_mul_ntt(&a_hat, &s1_hat);
+    let as1_hat = mat_vec_mul_ntt(&a_hat, p.k, p.l, &s1_hat);
     for poly in &mut s1_hat {
         poly_to_mont(poly);
     }
@@ -1025,7 +1251,7 @@ fn sign_internal(p: &Params, key: &ExpandedKey, m_prime: &[u8], rnd: &[u8; 32]) 
         for r in 0..p.l {
             y_hat[r] = ntt(&poly_from_signed(&y[r]));
         }
-        mat_vec_mul_ntt_into(a_hat, &y_hat, &mut w_hat);
+        mat_vec_mul_ntt_into(a_hat, p.l, &y_hat, &mut w_hat);
         for r in 0..p.k {
             w[r] = inv_ntt(&w_hat[r]);
             for i in 0..N {
@@ -1043,24 +1269,35 @@ fn sign_internal(p: &Params, key: &ExpandedKey, m_prime: &[u8], rnd: &[u8; 32]) 
         let c = sample_in_ball(&c_tilde[..p.c_tilde_len], p.tau);
         let c_hat = ntt(&poly_from_signed(&c));
 
+        let mut rejected = false;
+        let z_bound = p.gamma1 - p.beta;
         for r in 0..p.l {
             let cs1 = inv_ntt(&poly_mul_ntt_mont(&c_hat, &s1_hat[r]));
             for i in 0..N {
                 z[r][i] = y[r][i] + mod_pm_q(cs1[i]);
             }
+            if poly_inf_norm_exceeds(&z[r], z_bound) {
+                rejected = true;
+                break;
+            }
         }
-        if inf_norm(&z) >= p.gamma1 - p.beta {
+        if rejected {
             continue;
         }
 
+        let r0_bound = p.gamma2 - p.beta;
         for r in 0..p.k {
             let cs2 = inv_ntt(&poly_mul_ntt_mont(&c_hat, &s2_hat[r]));
             w_minus_cs2[r] = poly_sub_mod(&w[r], &cs2);
             for i in 0..N {
                 r0[r][i] = low_bits(w_minus_cs2[r][i], p.gamma2);
             }
+            if poly_inf_norm_exceeds(&r0[r], r0_bound) {
+                rejected = true;
+                break;
+            }
         }
-        if inf_norm(&r0) >= p.gamma2 - p.beta {
+        if rejected {
             continue;
         }
 
@@ -1069,8 +1306,12 @@ fn sign_internal(p: &Params, key: &ExpandedKey, m_prime: &[u8], rnd: &[u8; 32]) 
             for i in 0..N {
                 ct0[r][i] = mod_pm_q(raw[i]);
             }
+            if poly_inf_norm_exceeds(&ct0[r], p.gamma2) {
+                rejected = true;
+                break;
+            }
         }
-        if inf_norm(&ct0) >= p.gamma2 {
+        if rejected {
             continue;
         }
 
@@ -1109,7 +1350,7 @@ fn verify_internal_expanded(p: &Params, key: &ExpandedPublicKey, m_prime: &[u8],
     let c = sample_in_ball(c_tilde, p.tau);
     let c_hat = ntt(&poly_from_signed(&c));
     let z_hat: Vec<Poly> = z.iter().map(|poly| ntt(&poly_from_signed(poly))).collect();
-    let az_hat = mat_vec_mul_ntt(&key.a_hat, &z_hat);
+    let az_hat = mat_vec_mul_ntt(&key.a_hat, p.k, p.l, &z_hat);
 
     let mut w1_prime = vec![[0i32; N]; p.k];
     for r in 0..p.k {
@@ -1125,7 +1366,7 @@ fn verify_internal_expanded(p: &Params, key: &ExpandedPublicKey, m_prime: &[u8],
 }
 
 pub(super) struct ExpandedPublicKey {
-    a_hat: Vec<Vec<Poly>>,
+    a_hat: Vec<Poly>,
     tr: [u8; 64],
     t1_shifted_hat: Vec<Poly>,
 }
@@ -1375,8 +1616,8 @@ mod tests {
         let v_hat = vec![hat_neon; 4];
         let mut out_scalar = vec![[0i32; N]; 4];
         let mut out_neon = vec![[0i32; N]; 4];
-        mat_vec_mul_ntt_into_scalar(&a_hat, &v_hat, &mut out_scalar);
-        unsafe { neon::mat_vec_mul_ntt_into(&a_hat, &v_hat, &mut out_neon) };
+        mat_vec_mul_ntt_into_scalar(&a_hat, 4, &v_hat, &mut out_scalar);
+        unsafe { neon::mat_vec_mul_ntt_into(&a_hat, 4, &v_hat, &mut out_neon) };
         assert_eq!(out_neon, out_scalar);
     }
 

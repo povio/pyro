@@ -171,50 +171,92 @@ impl Fe {
         Fe::ZERO.sub(self)
     }
 
-    fn fold_carry(mut out: [u64; 8], mut carry: u128) -> Fe {
-        for _ in 0..2 {
-            if carry == 0 {
-                break;
-            }
-            let c0 = carry;
-            carry = 0;
-            for i in 0..8 {
-                let extra = if i == 0 || i == 4 { c0 } else { 0 };
-                let v = (out[i] as u128) + extra + carry;
-                out[i] = (v as u64) & MASK56;
-                carry = v >> 56;
-            }
-        }
-        // At most 1 carry bit remains if limbs 4..7 wrapped.
-        if carry != 0 {
-            let c0 = carry;
-            carry = 0;
-            for i in 0..8 {
-                let extra = if i == 0 || i == 4 { c0 } else { 0 };
-                let v = (out[i] as u128) + extra + carry;
-                out[i] = (v as u64) & MASK56;
-                carry = v >> 56;
-            }
-        }
+    #[inline(always)]
+    fn fold_carry(mut out: [u64; 8], carry: u128) -> Fe {
+        // First pass: fold `carry` (< 2^64) into limb 0 and limb 4.
+        let c0 = carry;
+        let v0 = (out[0] as u128) + c0;
+        out[0] = (v0 as u64) & MASK56;
+        let mut c = v0 >> 56;
+        let v1 = (out[1] as u128) + c;
+        out[1] = (v1 as u64) & MASK56;
+        c = v1 >> 56;
+        let v2 = (out[2] as u128) + c;
+        out[2] = (v2 as u64) & MASK56;
+        c = v2 >> 56;
+        let v3 = (out[3] as u128) + c;
+        out[3] = (v3 as u64) & MASK56;
+        c = v3 >> 56;
+        let v4 = (out[4] as u128) + c0 + c;
+        out[4] = (v4 as u64) & MASK56;
+        c = v4 >> 56;
+        let v5 = (out[5] as u128) + c;
+        out[5] = (v5 as u64) & MASK56;
+        c = v5 >> 56;
+        let v6 = (out[6] as u128) + c;
+        out[6] = (v6 as u64) & MASK56;
+        c = v6 >> 56;
+        let v7 = (out[7] as u128) + c;
+        out[7] = (v7 as u64) & MASK56;
+        let c_hi = (v7 >> 56) as u64;
+        // Second pass: `c_hi` is at most 2, so adding to limb 0 and limb 4 cannot overflow limb 7.
+        let t0 = out[0] + c_hi;
+        out[0] = t0 & MASK56;
+        let t1 = out[1] + (t0 >> 56);
+        out[1] = t1 & MASK56;
+        let t2 = out[2] + (t1 >> 56);
+        out[2] = t2 & MASK56;
+        let t3 = out[3] + (t2 >> 56);
+        out[3] = t3 & MASK56;
+        let t4 = out[4] + c_hi + (t3 >> 56);
+        out[4] = t4 & MASK56;
+        let t5 = out[5] + (t4 >> 56);
+        out[5] = t5 & MASK56;
+        let t6 = out[6] + (t5 >> 56);
+        out[6] = t6 & MASK56;
+        let t7 = out[7] + (t6 >> 56);
+        out[7] = t7 & MASK56;
+        // Handle the ultra-rare case where all limbs 4..7 were MASK56.
+        let c2 = t7 >> 56;
+        out[0] += c2;
+        out[4] += c2;
         Fe(out)
     }
 
+    /// Goldilocks Karatsuba field multiplication: 48 64x64->128 muls instead of 64.
+    #[inline]
     fn mul(&self, rhs: &Self) -> Fe {
-        let mut c = [0u128; 16];
-        for i in 0..8 {
-            let ai = self.0[i] as u128;
-            for j in 0..8 {
-                c[i + j] += ai * (rhs.0[j] as u128);
+        let a = &self.0;
+        let b = &rhs.0;
+        let aa = [a[0] + a[4], a[1] + a[5], a[2] + a[6], a[3] + a[7]];
+        let bb = [b[0] + b[4], b[1] + b[5], b[2] + b[6], b[3] + b[7]];
+
+        let mut p0 = [0u128; 7];
+        let mut p1 = [0u128; 7];
+        let mut p2 = [0u128; 7];
+        for i in 0..4 {
+            let a0i = a[i] as u128;
+            let a1i = a[i + 4] as u128;
+            let aai = aa[i] as u128;
+            for j in 0..4 {
+                p0[i + j] += a0i * (b[j] as u128);
+                p1[i + j] += a1i * (b[j + 4] as u128);
+                p2[i + j] += aai * (bb[j] as u128);
             }
         }
-        for k in (12..16).rev() {
-            c[k - 8] += c[k];
-            c[k - 4] += c[k];
+
+        // (a0 + phi*a1)(b0 + phi*b1) = (p0 + p1) + phi*(p2 - p0) mod (phi^2 - phi - 1).
+        let mut c = [0u128; 8];
+        for k in 0..4 {
+            c[k] = p0[k] + p1[k];
+            c[k + 4] = p2[k] - p0[k];
         }
-        for k in (8..12).rev() {
-            c[k - 8] += c[k];
-            c[k - 4] += c[k];
+        for k in 4..7 {
+            let hi = p2[k] - p0[k];
+            c[k - 4] += hi;
+            c[k] += p0[k] + p1[k] + hi;
         }
+
         let mut out = [0u64; 8];
         let mut carry = 0u128;
         for i in 0..8 {
@@ -225,6 +267,7 @@ impl Fe {
         Self::fold_carry(out, carry)
     }
 
+    #[inline]
     fn mul_small(&self, s: u64) -> Fe {
         let mut out = [0u64; 8];
         let mut carry = 0u128;
@@ -237,25 +280,43 @@ impl Fe {
         Self::fold_carry(out, carry)
     }
 
+    /// Goldilocks Karatsuba field squaring: 30 64x64->128 muls instead of 36.
     #[inline]
     fn sq(&self) -> Fe {
-        let mut c = [0u128; 16];
-        for i in 0..8 {
-            let ai = self.0[i] as u128;
-            c[2 * i] += ai * ai;
-            let ai2 = ai << 1;
-            for j in (i + 1)..8 {
-                c[i + j] += ai2 * (self.0[j] as u128);
+        let a = &self.0;
+        let aa = [a[0] + a[4], a[1] + a[5], a[2] + a[6], a[3] + a[7]];
+
+        let mut p0 = [0u128; 7];
+        let mut p1 = [0u128; 7];
+        let mut p2 = [0u128; 7];
+        for i in 0..4 {
+            let a0i = a[i] as u128;
+            let a1i = a[i + 4] as u128;
+            let aai = aa[i] as u128;
+            p0[2 * i] += a0i * a0i;
+            p1[2 * i] += a1i * a1i;
+            p2[2 * i] += aai * aai;
+            let a0i2 = a0i << 1;
+            let a1i2 = a1i << 1;
+            let aai2 = aai << 1;
+            for j in (i + 1)..4 {
+                p0[i + j] += a0i2 * (a[j] as u128);
+                p1[i + j] += a1i2 * (a[j + 4] as u128);
+                p2[i + j] += aai2 * (aa[j] as u128);
             }
         }
-        for k in (12..16).rev() {
-            c[k - 8] += c[k];
-            c[k - 4] += c[k];
+
+        let mut c = [0u128; 8];
+        for k in 0..4 {
+            c[k] = p0[k] + p1[k];
+            c[k + 4] = p2[k] - p0[k];
         }
-        for k in (8..12).rev() {
-            c[k - 8] += c[k];
-            c[k - 4] += c[k];
+        for k in 4..7 {
+            let hi = p2[k] - p0[k];
+            c[k - 4] += hi;
+            c[k] += p0[k] + p1[k] + hi;
         }
+
         let mut out = [0u64; 8];
         let mut carry = 0u128;
         for i in 0..8 {
@@ -358,9 +419,27 @@ pub(super) fn x448(k: &[u8; 56], u: &[u8; 56]) -> [u8; 56] {
 
 pub(super) fn x448_public_of(private: &[u8]) -> JsResult<Vec<u8>> {
     let secret: [u8; 56] = private.try_into().map_err(|_| data_error("Invalid X448 private key"))?;
-    let mut base = [0u8; 56];
-    base[0] = 5;
-    Ok(x448(&secret, &base).to_vec())
+    let clamped = clamp_x448(&secret);
+    let mut scalar = [0u8; 57];
+    scalar[..56].copy_from_slice(&clamped);
+    // Use the precomputed Ed448-isogenous basepoint table for u = 5 and map back via u = y^2 / x^2.
+    static X448_TABLE: OnceLock<Box<[[AffinePoint; 8]; 114]>> = OnceLock::new();
+    let table = X448_TABLE.get_or_init(|| {
+        // Find Ed448 point P0 with 2-isogeny image u = y^2 / x^2 = 5:
+        // d*5*x^4 - 6*x^2 + 1 = 0 => x^2 = (6 - sqrt(36 - 20*d)) / (10*d) (the quadratic residue root).
+        let u = Fe([5, 0, 0, 0, 0, 0, 0, 0]);
+        let disc = Fe([36 + 20 * 39081, 0, 0, 0, 0, 0, 0, 0]); // 36 - 20*(-39081) = 781656
+        let sqrt_disc = disc.sqrt();
+        let num = Fe([6, 0, 0, 0, 0, 0, 0, 0]).sub(&sqrt_disc);
+        let den = Fe([10 * 39081, 0, 0, 0, 0, 0, 0, 0]).neg();
+        let x2 = num.mul(&den.inv());
+        let x = x2.sqrt();
+        let y = u.mul(&x2).sqrt();
+        build_affine_base_table(Point { x, y, z: Fe::ONE })
+    });
+    let pt = Point::base_scalar_mul_table(&scalar, table);
+    let u = pt.y.sq().mul(&pt.x.sq().inv());
+    Ok(u.to_bytes().to_vec())
 }
 
 pub(super) fn x448_derive(private: &[u8], public: &[u8]) -> JsResult<Vec<u8>> {
@@ -380,6 +459,62 @@ struct Point {
     x: Fe,
     y: Fe,
     z: Fe,
+}
+
+#[derive(Clone, Copy)]
+struct AffinePoint {
+    x: Fe,
+    y: Fe,
+}
+
+impl AffinePoint {
+    const IDENTITY: AffinePoint = AffinePoint { x: Fe::ZERO, y: Fe::ONE };
+
+    #[inline(always)]
+    fn ct_select(a: Self, b: Self, choice: u8) -> Self {
+        Self {
+            x: Fe::ct_select(a.x, b.x, choice),
+            y: Fe::ct_select(a.y, b.y, choice),
+        }
+    }
+}
+
+/// Batch-convert projective points to affine using Montgomery's trick (1 field inversion total).
+fn build_affine_base_table(mut base: Point) -> Box<[[AffinePoint; 8]; 114]> {
+    let mut proj = vec![[Point::IDENTITY; 8]; 114];
+    for nibble_idx in 0..114 {
+        proj[nibble_idx][0] = base;
+        for j in 1..8 {
+            proj[nibble_idx][j] = if (j + 1) % 2 == 0 {
+                proj[nibble_idx][(j + 1) / 2 - 1].double()
+            } else {
+                proj[nibble_idx][j - 1].add(&base)
+            };
+        }
+        base = proj[nibble_idx][7].double(); // 16 * base
+    }
+
+    // Batch invert all 114 * 8 = 912 Z coordinates.
+    const TOTAL: usize = 114 * 8;
+    let mut prefix = vec![Fe::ONE; TOTAL];
+    let mut acc = Fe::ONE;
+    for i in 0..TOTAL {
+        let p = &proj[i / 8][i % 8];
+        acc = acc.mul(&p.z);
+        prefix[i] = acc;
+    }
+    let mut inv_acc = acc.inv();
+    let mut out = Box::new([[AffinePoint::IDENTITY; 8]; 114]);
+    for i in (0..TOTAL).rev() {
+        let p = &proj[i / 8][i % 8];
+        let z_inv = if i > 0 { inv_acc.mul(&prefix[i - 1]) } else { inv_acc };
+        inv_acc = inv_acc.mul(&p.z);
+        out[i / 8][i % 8] = AffinePoint {
+            x: p.x.mul(&z_inv),
+            y: p.y.mul(&z_inv),
+        };
+    }
+    out
 }
 
 impl Point {
@@ -409,14 +544,34 @@ impl Point {
         }
     }
 
+    #[inline]
     fn add(&self, other: &Self) -> Point {
         let a = self.z.mul(&other.z);
         let b = a.sq();
         let c = self.x.mul(&other.x);
         let d = self.y.mul(&other.y);
-        let e = ED448_D.mul(&c).mul(&d);
-        let f = b.sub(&e);
-        let g = b.add(&e);
+        // ED448_D = -39081 mod p: compute e_pos = 39081 * c * d = -e (8 muls instead of 64).
+        let e_pos = c.mul(&d).mul_small(39081);
+        let f = b.add(&e_pos);
+        let g = b.sub(&e_pos);
+        let h = self.x.add(&self.y).mul(&other.x.add(&other.y));
+        Point {
+            x: a.mul(&f).mul(&h.sub(&c).sub(&d)),
+            y: a.mul(&g).mul(&d.sub(&c)),
+            z: f.mul(&g),
+        }
+    }
+
+    /// Mixed addition: projective `self` + affine `other` (other.z == 1). Saves 1 field mul.
+    #[inline]
+    fn add_affine(&self, other: &AffinePoint) -> Point {
+        let a = self.z;
+        let b = a.sq();
+        let c = self.x.mul(&other.x);
+        let d = self.y.mul(&other.y);
+        let e_pos = c.mul(&d).mul_small(39081);
+        let f = b.add(&e_pos);
+        let g = b.sub(&e_pos);
         let h = self.x.add(&self.y).mul(&other.x.add(&other.y));
         Point {
             x: a.mul(&f).mul(&h.sub(&c).sub(&d)),
@@ -429,88 +584,145 @@ impl Point {
         Point { x: self.x.neg(), y: self.y, z: self.z }
     }
 
-    /// Public-scalar multiplication (used by Ed448 verify) via 5-bit wNAF.
-    fn scalar_mul(&self, scalar_le: &[u8; 57]) -> Point {
-        let p2 = self.double();
-        let mut table = [Point::IDENTITY; 8];
-        table[0] = *self;
-        for i in 1..8 {
-            table[i] = table[i - 1].add(&p2);
-        }
-
-        // Convert 57-byte little-endian scalar to 5-bit wNAF digits in [-15, 15].
-        let mut naf = [0i8; 457];
-        let mut window = (scalar_le[0] as u32)
-            | ((scalar_le[1] as u32) << 8)
-            | ((scalar_le[2] as u32) << 16)
-            | ((scalar_le[3] as u32) << 24);
-        let mut next_bit = 32usize;
-        let mut i = 0usize;
-        while i < 457 {
-            if (window & 1) != 0 {
-                let mut d = (window & 31) as i32;
-                if d >= 16 {
-                    d -= 32;
-                    window = (window as i32 - d) as u32;
-                } else {
-                    window -= d as u32;
-                }
-                naf[i] = d as i8;
-            }
-            window >>= 1;
-            let bit = if next_bit < 456 {
-                ((scalar_le[next_bit / 8] >> (next_bit % 8)) & 1) as u32
+    /// Constant-time fixed-base scalar multiplication via signed radix-16 digits in [-8, 8]
+    /// over a precomputed affine table (zero secret-dependent branches; mixed addition).
+    fn base_scalar_mul_table(scalar_le: &[u8; 57], table: &[[AffinePoint; 8]; 114]) -> Point {
+        // Convert 114 unsigned nibbles into signed digits in [-8, 8].
+        // Top nibble of scalar_le[56] is always <= 3 (since scalar < 2^448), so final carry <= 0.
+        let mut digits = [0i8; 114];
+        let mut carry = 0i8;
+        for i in 0..57 {
+            let lo = (scalar_le[i] & 0x0f) as i8 + carry;
+            if lo >= 8 {
+                digits[i * 2] = lo - 16;
+                carry = 1;
             } else {
-                0
-            };
-            window |= bit << 31;
-            next_bit += 1;
-            i += 1;
+                digits[i * 2] = lo;
+                carry = 0;
+            }
+            let hi = (scalar_le[i] >> 4) as i8 + carry;
+            if hi >= 8 {
+                digits[i * 2 + 1] = hi - 16;
+                carry = 1;
+            } else {
+                digits[i * 2 + 1] = hi;
+                carry = 0;
+            }
         }
 
-        let Some(top) = naf.iter().rposition(|&d| d != 0) else {
-            return Point::IDENTITY;
-        };
-        let d_top = naf[top];
-        let mut acc = if d_top > 0 { table[(d_top as usize - 1) / 2] } else { table[((-d_top) as usize - 1) / 2].neg() };
-        for &d in naf[..top].iter().rev() {
-            acc = acc.double();
-            if d > 0 {
-                acc = acc.add(&table[(d as usize - 1) / 2]);
-            } else if d < 0 {
-                acc = acc.add(&table[((-d) as usize - 1) / 2].neg());
+        let mut acc = Point::IDENTITY;
+        for (i, &d) in digits.iter().enumerate() {
+            let neg = (d < 0) as u8;
+            let abs = d.unsigned_abs();
+            // Constant-time select from table[i][0..8], or IDENTITY if abs == 0.
+            let mut pt = AffinePoint::IDENTITY;
+            for j in 0..8u8 {
+                let eq = ((abs ^ (j + 1)) == 0) as u8;
+                pt = AffinePoint::ct_select(pt, table[i][j as usize], eq);
             }
+            pt.x = Fe::ct_select(pt.x, pt.x.neg(), neg);
+            acc = acc.add_affine(&pt);
         }
         acc
     }
 
     fn base_scalar_mul(scalar_le: &[u8; 57]) -> Point {
-        static BASE_TABLE: OnceLock<Box<[[Point; 15]; 114]>> = OnceLock::new();
-        let table = BASE_TABLE.get_or_init(|| {
-            let mut tbl = Box::new([[Point::IDENTITY; 15]; 114]);
-            let mut base = Point::BASE;
-            for nibble_idx in 0..114 {
-                tbl[nibble_idx][0] = base;
-                for j in 1..15 {
-                    tbl[nibble_idx][j] = if (j + 1) % 2 == 0 {
-                        tbl[nibble_idx][(j + 1) / 2 - 1].double()
-                    } else {
-                        tbl[nibble_idx][j - 1].add(&base)
-                    };
-                }
-                base = tbl[nibble_idx][7].double(); // 16 * base
+        static BASE_TABLE: OnceLock<Box<[[AffinePoint; 8]; 114]>> = OnceLock::new();
+        let table = BASE_TABLE.get_or_init(|| build_affine_base_table(Point::BASE));
+        Self::base_scalar_mul_table(scalar_le, table)
+    }
+
+    /// Simultaneous double-scalar multiplication `s*B + k*A` (Straus/wNAF) for Ed448 verify.
+    fn double_scalar_mul_base(s_le: &[u8; 57], a_point: &Point, k_le: &[u8; 57]) -> Point {
+        static BASE_ODD_WNAF: OnceLock<[AffinePoint; 16]> = OnceLock::new();
+        let base_odd = BASE_ODD_WNAF.get_or_init(|| {
+            let b2 = Point::BASE.double();
+            let mut proj = [Point::IDENTITY; 16];
+            proj[0] = Point::BASE;
+            for i in 1..16 {
+                proj[i] = proj[i - 1].add(&b2);
             }
-            tbl
+            let mut prefix = [Fe::ONE; 16];
+            let mut acc = Fe::ONE;
+            for i in 0..16 {
+                acc = acc.mul(&proj[i].z);
+                prefix[i] = acc;
+            }
+            let mut inv_acc = acc.inv();
+            let mut out = [AffinePoint::IDENTITY; 16];
+            for i in (0..16).rev() {
+                let z_inv = if i > 0 { inv_acc.mul(&prefix[i - 1]) } else { inv_acc };
+                inv_acc = inv_acc.mul(&proj[i].z);
+                out[i] = AffinePoint { x: proj[i].x.mul(&z_inv), y: proj[i].y.mul(&z_inv) };
+            }
+            out
         });
-        let mut acc = Point::IDENTITY;
-        for (i, &byte) in scalar_le.iter().enumerate() {
-            let lo = (byte & 0x0f) as usize;
-            if lo != 0 {
-                acc = acc.add(&table[i * 2][lo - 1]);
+
+        let a2 = a_point.double();
+        let mut a_odd = [Point::IDENTITY; 8];
+        a_odd[0] = *a_point;
+        for i in 1..8 {
+            a_odd[i] = a_odd[i - 1].add(&a2);
+        }
+
+        let to_wnaf = |scalar_le: &[u8; 57], width: u32| -> [i8; 457] {
+            let mut naf = [0i8; 457];
+            let mask = (1u32 << width) - 1;
+            let half = 1i32 << (width - 1);
+            let full = 1i32 << width;
+            let mut window = (scalar_le[0] as u32)
+                | ((scalar_le[1] as u32) << 8)
+                | ((scalar_le[2] as u32) << 16)
+                | ((scalar_le[3] as u32) << 24);
+            let mut next_bit = 32usize;
+            for slot in &mut naf {
+                if (window & 1) != 0 {
+                    let mut d = (window & mask) as i32;
+                    if d >= half {
+                        d -= full;
+                        window = (window as i32 - d) as u32;
+                    } else {
+                        window -= d as u32;
+                    }
+                    *slot = d as i8;
+                }
+                window >>= 1;
+                let bit = if next_bit < 456 {
+                    ((scalar_le[next_bit / 8] >> (next_bit % 8)) & 1) as u32
+                } else {
+                    0
+                };
+                window |= bit << 31;
+                next_bit += 1;
             }
-            let hi = (byte >> 4) as usize;
-            if hi != 0 {
-                acc = acc.add(&table[i * 2 + 1][hi - 1]);
+            naf
+        };
+
+        let s_naf = to_wnaf(s_le, 6); // odd digits in [-31, 31], density ~1/7
+        let k_naf = to_wnaf(k_le, 5); // odd digits in [-15, 15], density ~1/6
+
+        let top_s = s_naf.iter().rposition(|&d| d != 0);
+        let top_k = k_naf.iter().rposition(|&d| d != 0);
+        let Some(top) = top_s.max(top_k) else {
+            return Point::IDENTITY;
+        };
+
+        let mut acc = Point::IDENTITY;
+        for i in (0..=top).rev() {
+            acc = acc.double();
+            let ds = s_naf[i];
+            if ds > 0 {
+                acc = acc.add_affine(&base_odd[(ds as usize - 1) / 2]);
+            } else if ds < 0 {
+                let mut p = base_odd[((-ds) as usize - 1) / 2];
+                p.x = p.x.neg();
+                acc = acc.add_affine(&p);
+            }
+            let dk = k_naf[i];
+            if dk > 0 {
+                acc = acc.add(&a_odd[(dk as usize - 1) / 2]);
+            } else if dk < 0 {
+                acc = acc.add(&a_odd[((-dk) as usize - 1) / 2].neg());
             }
         }
         acc
@@ -737,9 +949,9 @@ pub(super) fn ed448_verify_cached(
     let k_hash = shake256_114(&[&dom, r_bytes, &key.public, data]);
     let k_bytes = le_to_scalar_mod_l(&k_hash);
 
-    let lhs = Point::base_scalar_mul(s_bytes);
-    let rhs = r_point.add(&a_point.scalar_mul(&k_bytes));
-    Ok(lhs.eq(&rhs))
+    // Check s*B - k*A == R using Straus simultaneous double-scalar multiplication (1 shared doubling loop).
+    let diff = Point::double_scalar_mul_base(s_bytes, &a_point.neg(), &k_bytes);
+    Ok(diff.eq(&r_point))
 }
 
 #[cfg(test)]
