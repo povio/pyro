@@ -131,7 +131,12 @@ pub struct ParseFailure {
 
 #[inline]
 pub fn skip_json_ws(b: &[u8], mut i: usize) -> usize {
-    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+    while i < b.len() {
+        let c = b[i];
+        // Compact JSON has almost no whitespace; reject > ' ' in one compare.
+        if c > b' ' || !matches!(c, b' ' | b'\t' | b'\r' | b'\n') {
+            break;
+        }
         i += 1;
     }
     i
@@ -158,10 +163,74 @@ fn load8(b: &[u8], i: usize) -> u64 {
     u64::from_le_bytes(b[i..i + 8].try_into().expect("8 bytes"))
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+fn find_json_special_neon(b: &[u8], mut i: usize) -> usize {
+    use std::arch::aarch64::*;
+    let len = b.len();
+    let ptr = b.as_ptr();
+    // SAFETY: NEON is mandatory on aarch64; all loads stay within `0..len`.
+    unsafe {
+        let v20 = vdupq_n_u8(0x20);
+        let vq = vdupq_n_u8(b'"');
+        let vs = vdupq_n_u8(b'\\');
+        while i + 32 <= len {
+            let x0 = vld1q_u8(ptr.add(i));
+            let x1 = vld1q_u8(ptr.add(i + 16));
+            let m0 = vorrq_u8(vorrq_u8(vcltq_u8(x0, v20), vceqq_u8(x0, vq)), vceqq_u8(x0, vs));
+            let m1 = vorrq_u8(vorrq_u8(vcltq_u8(x1, v20), vceqq_u8(x1, vq)), vceqq_u8(x1, vs));
+            if vmaxvq_u8(vorrq_u8(m0, m1)) != 0 {
+                break;
+            }
+            i += 32;
+        }
+        if i + 16 <= len {
+            let x = vld1q_u8(ptr.add(i));
+            let m = vorrq_u8(vorrq_u8(vcltq_u8(x, v20), vceqq_u8(x, vq)), vceqq_u8(x, vs));
+            if vmaxvq_u8(m) == 0 {
+                i += 16;
+            }
+        }
+    }
+    while i + 8 <= len {
+        let m = json_special_mask(load8(b, i));
+        if m != 0 {
+            return i + (m.trailing_zeros() / 8) as usize;
+        }
+        i += 8;
+    }
+    while i < len {
+        let byte = b[i];
+        if byte == b'"' || byte == b'\\' || byte < 0x20 {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
 /// Index of the first `"`, `\` or control byte at or after `i`, or
 /// `b.len()` when there is none.
 #[inline(always)]
 fn find_json_special(b: &[u8], mut i: usize) -> usize {
+    // Check the first 16 bytes inline via SWAR so short keys/values ("id",
+    // "method", "params", "objectId") never pay NEON setup or call overhead.
+    #[cfg(target_arch = "aarch64")]
+    {
+        for _ in 0..2 {
+            if i + 8 > b.len() {
+                break;
+            }
+            let m = json_special_mask(load8(b, i));
+            if m != 0 {
+                return i + (m.trailing_zeros() / 8) as usize;
+            }
+            i += 8;
+        }
+        if b.len().saturating_sub(i) >= 32 {
+            return find_json_special_neon(b, i);
+        }
+    }
     while i + 8 <= b.len() {
         let m = json_special_mask(load8(b, i));
         if m != 0 {
@@ -414,10 +483,54 @@ pub fn parse_single_string_param<'a>(raw: &'a str, expected_key: &str) -> Option
     Some(val)
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+fn is_plain_json_bytes_neon(b: &[u8]) -> bool {
+    use std::arch::aarch64::*;
+    let len = b.len();
+    let ptr = b.as_ptr();
+    let mut i = 0;
+    // SAFETY: NEON is mandatory on aarch64; all loads stay within `0..len`.
+    unsafe {
+        let v20 = vdupq_n_u8(0x20);
+        let vq = vdupq_n_u8(b'"');
+        let vs = vdupq_n_u8(b'\\');
+        while i + 32 <= len {
+            let x0 = vld1q_u8(ptr.add(i));
+            let x1 = vld1q_u8(ptr.add(i + 16));
+            let m0 = vorrq_u8(vorrq_u8(vcltq_u8(x0, v20), vceqq_u8(x0, vq)), vceqq_u8(x0, vs));
+            let m1 = vorrq_u8(vorrq_u8(vcltq_u8(x1, v20), vceqq_u8(x1, vq)), vceqq_u8(x1, vs));
+            if vmaxvq_u8(vorrq_u8(m0, m1)) != 0 {
+                return false;
+            }
+            i += 32;
+        }
+        if i + 16 <= len {
+            let x = vld1q_u8(ptr.add(i));
+            let m = vorrq_u8(vorrq_u8(vcltq_u8(x, v20), vceqq_u8(x, vq)), vceqq_u8(x, vs));
+            if vmaxvq_u8(m) != 0 {
+                return false;
+            }
+            i += 16;
+        }
+    }
+    let mut chunks = b[i..].chunks_exact(8);
+    for chunk in &mut chunks {
+        if json_special_mask(u64::from_le_bytes(chunk.try_into().expect("8 bytes"))) != 0 {
+            return false;
+        }
+    }
+    chunks.remainder().iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\')
+}
+
 /// True when `s` can be written verbatim inside JSON quotes without escaping.
 #[inline]
 pub fn is_plain_json_str(s: &str) -> bool {
     let b = s.as_bytes();
+    #[cfg(target_arch = "aarch64")]
+    if b.len() >= 32 {
+        return is_plain_json_bytes_neon(b);
+    }
     let mut chunks = b.chunks_exact(8);
     for chunk in &mut chunks {
         if json_special_mask(u64::from_le_bytes(chunk.try_into().expect("8 bytes"))) != 0 {

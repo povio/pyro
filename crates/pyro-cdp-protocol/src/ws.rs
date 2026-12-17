@@ -251,26 +251,34 @@ impl Decoder {
             let mask = [input[header_len], input[header_len + 1], input[header_len + 2], input[header_len + 3]];
             header_len += 4;
             let start = self.pos + header_len;
+            self.pos = start + len;
+
+            // Fast path for unfragmented data frames: unmask directly into the
+            // owned output buffer (and check ASCII in the same pass for text),
+            // avoiding an in-place write to `self.buf` plus a second copy and
+            // separate UTF-8 scan.
+            if fin && matches!(opcode, OP_TEXT | OP_BINARY) {
+                if self.partial.is_some() {
+                    return Err(WsError::Protocol("new data frame while a fragmented message is open"));
+                }
+                let src = &self.buf[start..start + len];
+                let res = if opcode == OP_TEXT {
+                    unmask_to_string(src, mask).map(Message::Text)
+                } else {
+                    Ok(Message::Binary(unmask_to_vec(src, mask)))
+                };
+                self.reset_if_empty();
+                return res.map(Some);
+            }
+
             let payload = &mut self.buf[start..start + len];
             unmask(payload, mask);
-            self.pos = start + len;
             let payload = &self.buf[start..start + len];
 
             match opcode {
                 OP_TEXT | OP_BINARY => {
                     if self.partial.is_some() {
                         return Err(WsError::Protocol("new data frame while a fragmented message is open"));
-                    }
-                    if fin {
-                        let res = if opcode == OP_TEXT {
-                            std::str::from_utf8(payload)
-                                .map(|s| Message::Text(s.to_owned()))
-                                .map_err(|_| WsError::InvalidUtf8)
-                        } else {
-                            Ok(Message::Binary(payload.to_vec()))
-                        };
-                        self.reset_if_empty();
-                        return res.map(Some);
                     }
                     self.partial = Some((opcode, payload.to_vec()));
                 }
@@ -317,6 +325,67 @@ fn parse_close(payload: &[u8]) -> Result<Option<(u16, String)>, WsError> {
             Ok(Some((code, reason.to_owned())))
         }
     }
+}
+
+/// Unmasks `src` into a new `Vec<u8>` in one pass, returning `(vec, is_ascii)`.
+fn unmask_copy(src: &[u8], mask: [u8; 4]) -> (Vec<u8>, bool) {
+    let len = src.len();
+    let mut out = Vec::<u8>::with_capacity(len);
+    let word = u32::from_ne_bytes(mask);
+    let wide = u64::from(word) | (u64::from(word) << 32);
+    let mut or_wide = 0u64;
+    let mut or_tail = 0u8;
+    // SAFETY: `out` has capacity `len`; we write every byte in `0..len`
+    // before calling `set_len(len)`.
+    unsafe {
+        let mut s = src.as_ptr();
+        let mut d = out.as_mut_ptr();
+        let mut rem = len;
+        while rem >= 32 {
+            let v0 = s.cast::<u64>().read_unaligned() ^ wide;
+            let v1 = s.add(8).cast::<u64>().read_unaligned() ^ wide;
+            let v2 = s.add(16).cast::<u64>().read_unaligned() ^ wide;
+            let v3 = s.add(24).cast::<u64>().read_unaligned() ^ wide;
+            d.cast::<u64>().write_unaligned(v0);
+            d.add(8).cast::<u64>().write_unaligned(v1);
+            d.add(16).cast::<u64>().write_unaligned(v2);
+            d.add(24).cast::<u64>().write_unaligned(v3);
+            or_wide |= v0 | v1 | v2 | v3;
+            s = s.add(32);
+            d = d.add(32);
+            rem -= 32;
+        }
+        while rem >= 8 {
+            let v = s.cast::<u64>().read_unaligned() ^ wide;
+            d.cast::<u64>().write_unaligned(v);
+            or_wide |= v;
+            s = s.add(8);
+            d = d.add(8);
+            rem -= 8;
+        }
+        for i in 0..rem {
+            let b = *s.add(i) ^ mask[i & 3];
+            *d.add(i) = b;
+            or_tail |= b;
+        }
+        out.set_len(len);
+    }
+    let is_ascii = (or_wide & 0x8080_8080_8080_8080) == 0 && (or_tail & 0x80) == 0;
+    (out, is_ascii)
+}
+
+fn unmask_to_string(src: &[u8], mask: [u8; 4]) -> Result<String, WsError> {
+    let (out, is_ascii) = unmask_copy(src, mask);
+    if is_ascii {
+        // SAFETY: every byte has high bit 0 (ASCII), which is valid UTF-8.
+        Ok(unsafe { String::from_utf8_unchecked(out) })
+    } else {
+        String::from_utf8(out).map_err(|_| WsError::InvalidUtf8)
+    }
+}
+
+fn unmask_to_vec(src: &[u8], mask: [u8; 4]) -> Vec<u8> {
+    unmask_copy(src, mask).0
 }
 
 fn unmask(payload: &mut [u8], mask: [u8; 4]) {
@@ -543,6 +612,27 @@ mod tests {
         assert_eq!(d.next_message(), Ok(Some(Message::Text("Hello".into()))));
         assert_eq!(d.next_message(), Ok(None));
         assert_eq!(d.buffered(), 0);
+    }
+
+    #[test]
+    fn decodes_ascii_and_utf8_text_across_chunk_boundaries() {
+        for pad in [0, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 100] {
+            let ascii = "a".repeat(pad);
+            let mut d = decoder();
+            d.feed(&client_frame(true, OP_TEXT, ascii.as_bytes()));
+            assert_eq!(d.next_message(), Ok(Some(Message::Text(ascii))), "ascii pad {pad}");
+
+            let utf8 = format!("{}é😀", "b".repeat(pad));
+            let mut d = decoder();
+            d.feed(&client_frame(true, OP_TEXT, utf8.as_bytes()));
+            assert_eq!(d.next_message(), Ok(Some(Message::Text(utf8))), "utf8 pad {pad}");
+
+            let mut bad = vec![b'c'; pad];
+            bad.push(0x80);
+            let mut d = decoder();
+            d.feed(&client_frame(true, OP_TEXT, &bad));
+            assert_eq!(d.next_message(), Err(WsError::InvalidUtf8), "bad utf8 pad {pad}");
+        }
     }
 
     #[test]

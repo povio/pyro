@@ -46,26 +46,46 @@ pub struct Headers<'a>(pub &'a HeaderMap);
 
 impl Serialize for Headers<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use std::mem::MaybeUninit;
         // (name, value, position): ordering by (name, position) is the
         // stable sort by name, done with the unstable sort, which (unlike
         // the stable one past 20 elements) never allocates scratch space.
         type Line<'a> = (&'a str, &'a [u8], u32);
         let len = self.0.len();
-        let mut stack: [Line<'_>; 32] = [("", &[], 0); 32];
+        let mut stack: [MaybeUninit<Line<'_>>; 32] = [const { MaybeUninit::uninit() }; 32];
         let mut heap: Vec<Line<'_>>;
+        let mut sorted = true;
+        let mut prev_name: &str = "";
         let lines: &mut [Line<'_>] = if len <= 32 {
-            for (i, (dst, (name, value))) in stack[..len].iter_mut().zip(self.0.iter()).enumerate() {
-                *dst = (name.as_str(), value.as_bytes(), i as u32);
+            let mut count = 0usize;
+            for (name, value) in self.0.iter() {
+                let s = name.as_str();
+                if count > 0 && s < prev_name {
+                    sorted = false;
+                }
+                prev_name = s;
+                stack[count].write((s, value.as_bytes(), count as u32));
+                count += 1;
             }
-            &mut stack[..len]
+            // SAFETY: `stack[..count]` was initialized above and `count <= 32`.
+            unsafe { std::slice::from_raw_parts_mut(stack.as_mut_ptr().cast::<Line<'_>>(), count) }
         } else {
             heap = Vec::with_capacity(len);
-            heap.extend(self.0.iter().enumerate().map(|(i, (name, value))| (name.as_str(), value.as_bytes(), i as u32)));
+            for (i, (name, value)) in self.0.iter().enumerate() {
+                let s = name.as_str();
+                if i > 0 && s < prev_name {
+                    sorted = false;
+                }
+                prev_name = s;
+                heap.push((s, value.as_bytes(), i as u32));
+            }
             &mut heap[..]
         };
         // A header map yields a name's values one after another: a name's
         // lines stay together and in order.
-        lines.sort_unstable_by(|a, b| a.0.cmp(b.0).then(a.2.cmp(&b.2)));
+        if !sorted {
+            lines.sort_unstable_by(|a, b| a.0.cmp(b.0).then(a.2.cmp(&b.2)));
+        }
         let mut map = serializer.serialize_map(None)?;
         let mut rest = &*lines;
         while let [(name, first, _), tail @ ..] = rest {
@@ -332,6 +352,28 @@ pub enum NetworkParams<'a> {
     Value(Value),
 }
 
+/// Serializes a numeric `RequestId` as a JSON string without heap allocation.
+pub struct RequestIdStr(u64);
+
+impl Serialize for RequestIdStr {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut tmp = [0u8; 20];
+        let mut pos = tmp.len();
+        let mut v = self.0;
+        loop {
+            pos -= 1;
+            tmp[pos] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        // SAFETY: only ASCII digits were written.
+        let s = unsafe { std::str::from_utf8_unchecked(&tmp[pos..]) };
+        serializer.serialize_str(s)
+    }
+}
+
 /// `Network.webSocket*` params in Chrome's shapes (what Playwright's
 /// `crPage.js` reads for `page.on('websocket')`). Fields in sorted order, see
 /// [`ResponseJson`].
@@ -339,17 +381,22 @@ pub enum NetworkParams<'a> {
 #[serde(untagged)]
 pub enum WebSocketParams<'a> {
     #[serde(rename_all = "camelCase")]
-    Created { initiator: Initiator, request_id: String, url: &'a str },
+    Created { initiator: Initiator, request_id: RequestIdStr, url: &'a str },
     #[serde(rename_all = "camelCase")]
-    WillSendHandshakeRequest { request: WsHandshakeRequest<'a>, request_id: String, timestamp: f64, wall_time: f64 },
+    WillSendHandshakeRequest {
+        request: WsHandshakeRequest<'a>,
+        request_id: RequestIdStr,
+        timestamp: f64,
+        wall_time: f64,
+    },
     #[serde(rename_all = "camelCase")]
-    HandshakeResponseReceived { request_id: String, response: WsHandshakeResponse<'a>, timestamp: f64 },
+    HandshakeResponseReceived { request_id: RequestIdStr, response: WsHandshakeResponse<'a>, timestamp: f64 },
     #[serde(rename_all = "camelCase")]
-    Frame { request_id: String, response: WsFrame<'a>, timestamp: f64 },
+    Frame { request_id: RequestIdStr, response: WsFrame<'a>, timestamp: f64 },
     #[serde(rename_all = "camelCase")]
-    FrameError { error_message: &'a str, request_id: String, timestamp: f64 },
+    FrameError { error_message: &'a str, request_id: RequestIdStr, timestamp: f64 },
     #[serde(rename_all = "camelCase")]
-    Closed { request_id: String, timestamp: f64 },
+    Closed { request_id: RequestIdStr, timestamp: f64 },
 }
 
 #[derive(Serialize)]
@@ -389,15 +436,18 @@ pub fn protocol_request_id(id: RequestId, destination: pyro_net::Destination, lo
             return loader.to_owned();
         }
     }
-    id.to_string()
+    let mut buf = Vec::with_capacity(20);
+    crate::msg::write_u64(&mut buf, id.0);
+    // SAFETY: `write_u64` writes only ASCII digits.
+    unsafe { String::from_utf8_unchecked(buf) }
 }
 
 /// Per-request facts needed by later events of the same request.
 #[derive(Debug, Clone)]
 struct Inflight {
     request_id: String,
-    loader_id: String,
-    frame_id: Option<String>,
+    loader_id: Option<std::rc::Rc<str>>,
+    frame_id: Option<std::rc::Rc<str>>,
     resource_type: &'static str,
     /// A document response with Content-Disposition: attachment: the
     /// navigation became a download, and Chrome reports its request as
@@ -417,6 +467,22 @@ fn is_attachment(head: &pyro_net::ResponseHead) -> bool {
 #[derive(Default)]
 pub struct NetworkTranslator {
     inflight: crate::fast_hash::FastMap<RequestId, Inflight>,
+    /// Most requests on a page share one `loader_id` and `frame_id`: reuse
+    /// the last `Rc<str>` instead of cloning two `String`s per request.
+    last_loader_id: Option<std::rc::Rc<str>>,
+    last_frame_id: Option<std::rc::Rc<str>>,
+}
+
+fn intern_opt(cache: &mut Option<std::rc::Rc<str>>, value: Option<&str>) -> Option<std::rc::Rc<str>> {
+    let s = value?;
+    if let Some(cached) = cache.as_ref() {
+        if &**cached == s {
+            return Some(cached.clone());
+        }
+    }
+    let rc: std::rc::Rc<str> = std::rc::Rc::from(s);
+    *cache = Some(rc.clone());
+    Some(rc)
 }
 
 /// Most requests tracked between `requestWillBeSent` and completion.
@@ -437,13 +503,15 @@ impl NetworkTranslator {
                     return None;
                 }
                 let request_id = protocol_request_id(*id, request.destination, request.loader_id.as_deref());
+                let loader_id = intern_opt(&mut self.last_loader_id, request.loader_id.as_deref());
+                let frame_id = intern_opt(&mut self.last_frame_id, request.frame_id.as_deref());
                 let inflight = self
                     .inflight
                     .entry(*id)
                     .insert_entry(Inflight {
                         request_id,
-                        loader_id: request.loader_id.clone().unwrap_or_default(),
-                        frame_id: request.frame_id.clone(),
+                        loader_id,
+                        frame_id,
                         resource_type,
                         download: false,
                     })
@@ -472,7 +540,7 @@ impl NetworkTranslator {
                 let params = ResponseReceived {
                     frame_id: inflight.frame_id.as_deref(),
                     has_extra_info: false,
-                    loader_id: &inflight.loader_id,
+                    loader_id: inflight.loader_id.as_deref().unwrap_or_default(),
                     request_id: &inflight.request_id,
                     response: response_json(head, 0),
                     timestamp: *timestamp,
@@ -540,7 +608,7 @@ fn websocket_event(
     timestamp: f64,
 ) -> (&'static str, WebSocketParams<'_>) {
     use pyro_net::WebSocketActivity as A;
-    let request_id = id.to_string();
+    let request_id = RequestIdStr(id.0);
     fn frame(opcode: u8, payload: &Bytes, mask: bool) -> WsFrame<'_> {
         WsFrame {
             mask,
@@ -963,21 +1031,70 @@ pub fn base64_encode(input: &[u8]) -> String {
 /// Appends standard base64 with padding directly into `out` without
 /// zero-filling the destination first.
 pub fn base64_encode_into(input: &[u8], out: &mut Vec<u8>) {
-    use base64::Engine as _;
     let add_len = input.len().div_ceil(3) * 4;
     if add_len == 0 {
         return;
     }
     out.reserve(add_len);
-    // Encode in 3072-byte (4096-byte output) blocks on the stack so `out`
-    // is never zero-initialized before being overwritten.
-    const IN_CHUNK: usize = 3072;
-    let mut tmp = [0u8; IN_CHUNK / 3 * 4];
-    for chunk in input.chunks(IN_CHUNK) {
-        let written = base64::engine::general_purpose::STANDARD
-            .encode_slice(chunk, &mut tmp)
-            .expect("base64 stack buffer sized to ceil(n/3)*4");
-        out.extend_from_slice(&tmp[..written]);
+    let mut src = input;
+    #[cfg(target_arch = "aarch64")]
+    if src.len() >= 48 {
+        let blocks = src.len() / 48;
+        let in_bytes = blocks * 48;
+        let out_bytes = blocks * 64;
+        let start = out.len();
+        // SAFETY: `out` has reserved at least `add_len >= out_bytes` spare
+        // bytes, `src` has at least `in_bytes` bytes, and `encode_neon_blocks`
+        // initializes all `out_bytes` bytes before `set_len`.
+        unsafe {
+            encode_base64_neon(src.as_ptr(), out.as_mut_ptr().add(start), blocks);
+            out.set_len(start + out_bytes);
+        }
+        src = &src[in_bytes..];
+    }
+    if !src.is_empty() {
+        use base64::Engine as _;
+        const IN_CHUNK: usize = 3072;
+        let mut tmp = [0u8; IN_CHUNK / 3 * 4];
+        for chunk in src.chunks(IN_CHUNK) {
+            let written = base64::engine::general_purpose::STANDARD
+                .encode_slice(chunk, &mut tmp)
+                .expect("base64 stack buffer sized to ceil(n/3)*4");
+            out.extend_from_slice(&tmp[..written]);
+        }
+    }
+}
+
+/// Encodes `blocks * 48` input bytes into `blocks * 64` standard base64 bytes
+/// using NEON `vld3q_u8` + `vqtbl4q_u8` + `vst4q_u8`.
+#[cfg(target_arch = "aarch64")]
+unsafe fn encode_base64_neon(mut src: *const u8, mut dst: *mut u8, blocks: usize) {
+    use std::arch::aarch64::*;
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    // SAFETY: NEON is mandatory on aarch64; caller guarantees `src` has
+    // `blocks * 48` readable bytes and `dst` has `blocks * 64` writable bytes.
+    unsafe {
+        let table = uint8x16x4_t(
+            vld1q_u8(ALPHABET.as_ptr()),
+            vld1q_u8(ALPHABET.as_ptr().add(16)),
+            vld1q_u8(ALPHABET.as_ptr().add(32)),
+            vld1q_u8(ALPHABET.as_ptr().add(48)),
+        );
+        let mask3f = vdupq_n_u8(0x3f);
+        for _ in 0..blocks {
+            let in3 = vld3q_u8(src);
+            let i0 = vshrq_n_u8::<2>(in3.0);
+            let i1 = vandq_u8(vorrq_u8(vshlq_n_u8::<4>(in3.0), vshrq_n_u8::<4>(in3.1)), mask3f);
+            let i2 = vandq_u8(vorrq_u8(vshlq_n_u8::<2>(in3.1), vshrq_n_u8::<6>(in3.2)), mask3f);
+            let i3 = vandq_u8(in3.2, mask3f);
+            let o0 = vqtbl4q_u8(table, i0);
+            let o1 = vqtbl4q_u8(table, i1);
+            let o2 = vqtbl4q_u8(table, i2);
+            let o3 = vqtbl4q_u8(table, i3);
+            vst4q_u8(dst, uint8x16x4_t(o0, o1, o2, o3));
+            src = src.add(48);
+            dst = dst.add(64);
+        }
     }
 }
 
@@ -988,6 +1105,7 @@ mod tests {
 
     #[test]
     fn base64_encodes_every_length_with_its_padding() {
+        use base64::Engine as _;
         // RFC 4648 § 10.
         for (input, expected) in
             [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")]
@@ -996,6 +1114,16 @@ mod tests {
         }
         assert_eq!(base64_encode(&[0xfb, 0xff, 0xfe]), "+//+");
         assert_eq!(base64_encode(&[0xff; 4]), "/////w==");
+        // Cover all NEON block boundaries (48B) and tails with all 256 byte values.
+        let data: Vec<u8> = (0..512).map(|i| ((i * 73 + 19) & 0xff) as u8).collect();
+        for len in (0..=200).chain([240, 241, 242, 255, 256, 384, 512]) {
+            let slice = &data[..len];
+            let expected = base64::engine::general_purpose::STANDARD.encode(slice);
+            assert_eq!(base64_encode(slice), expected, "len {len}");
+            let mut buf = b"prefix:".to_vec();
+            base64_encode_into(slice, &mut buf);
+            assert_eq!(&buf[7..], expected.as_bytes(), "into len {len}");
+        }
     }
 
     use pyro_net::{Destination, NetError, RequestInfo, ResponseKind, Url};
