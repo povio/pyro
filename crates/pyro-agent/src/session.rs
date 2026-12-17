@@ -1,24 +1,29 @@
 //! Browser session state and command execution over CDP / `Pyro.run`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::annotate::{annotate_png, annotate_rgba, AnnotationBox};
-use crate::cdp_client::{CdpClient, CdpEvent};
+use crate::cdp_client::{decode_cdp_reply, decode_cdp_reply_opt, CdpClient, EmptyParams};
 use crate::profiles::{
     default_profile_dir, delete_profile, list_profiles, load_profile, load_state_file, save_profile,
     save_state_file, OriginStorage, StorageEntry, StorageState,
 };
-use crate::protocol::{CommandRequest, CommandResponse, SessionInitConfig};
+use crate::protocol::{CommandRequest, CommandResponse, DeferredData, SessionInitConfig};
 use crate::security::SecurityGuard;
-use crate::snapshot::{diff_snapshots, render_snapshot, RefInfo, RenderedSnapshot, SnapshotOptions};
+use crate::snapshot::{
+    diff_snapshots, render_snapshot, render_snapshot_text_only, RefInfo, SnapshotOptions,
+};
 
 const CONSOLE_LIMIT: usize = 500;
 const REQUEST_LIMIT: usize = 500;
@@ -82,14 +87,204 @@ impl TabState {
     }
 }
 
+/// Bounded per-session network event queue with O(1) `request_id` lookup.
+#[derive(Default)]
+struct LiveNetworkQueue {
+    items: VecDeque<NetworkItem>,
+    base_seq: usize,
+    by_id: HashMap<String, usize>,
+}
+
+impl LiveNetworkQueue {
+    fn push(&mut self, item: NetworkItem) {
+        if self.items.len() >= REQUEST_LIMIT {
+            if let Some(evicted) = self.items.pop_front() {
+                let evicted_seq = self.base_seq;
+                self.base_seq += 1;
+                if self.by_id.get(&evicted.request_id) == Some(&evicted_seq) {
+                    self.by_id.remove(&evicted.request_id);
+                }
+            }
+        }
+        let seq = self.base_seq + self.items.len();
+        if !item.request_id.is_empty() {
+            self.by_id.insert(item.request_id.clone(), seq);
+        }
+        self.items.push_back(item);
+    }
+
+    #[inline]
+    fn get_mut_by_id(&mut self, req_id: &str) -> Option<&mut NetworkItem> {
+        let &seq = self.by_id.get(req_id)?;
+        let idx = seq.checked_sub(self.base_seq)?;
+        self.items.get_mut(idx)
+    }
+
+    fn drain_into(&mut self, dst: &mut VecDeque<NetworkItem>) {
+        while let Some(item) = self.items.pop_front() {
+            if dst.len() >= REQUEST_LIMIT {
+                dst.pop_front();
+            }
+            dst.push_back(item);
+        }
+        self.base_seq = 0;
+        self.by_id.clear();
+    }
+}
+
 /// Shared event state updated asynchronously by the CDP event listener task.
 #[derive(Default)]
 struct LiveEvents {
     console_by_session: HashMap<String, VecDeque<ConsoleItem>>,
-    network_by_session: HashMap<String, VecDeque<NetworkItem>>,
+    network_by_session: HashMap<String, LiveNetworkQueue>,
     dialog_by_session: HashMap<String, Option<DialogState>>,
     pending_events: Vec<String>,
     new_targets: Vec<(String, String)>, // (target_id, url)
+}
+
+struct ExtractedSnapshot {
+    text: String,
+    refs_raw: Option<Box<RawValue>>,
+    truncated: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct PageMeta {
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    title: String,
+}
+
+#[derive(Deserialize)]
+struct MetaOnlyReads {
+    reads: MetaOnlyReadsInner,
+}
+
+#[derive(Deserialize)]
+struct MetaOnlyReadsInner {
+    meta: Option<PageMeta>,
+}
+
+#[derive(Deserialize)]
+struct AgentReadsWithRefs {
+    reads: AgentReadsWithRefsInner,
+}
+
+#[derive(Deserialize)]
+struct AgentReadsWithRefsInner {
+    tree: Option<AgentTreeWithRefs>,
+    meta: Option<PageMeta>,
+}
+
+#[derive(Deserialize)]
+struct AgentReadsNoRefs {
+    reads: AgentReadsNoRefsInner,
+}
+
+#[derive(Deserialize)]
+struct AgentReadsNoRefsInner {
+    tree: Option<AgentTreeNoRefs>,
+    meta: Option<PageMeta>,
+}
+
+#[derive(Deserialize)]
+struct AiReads {
+    reads: AiReadsInner,
+}
+
+#[derive(Deserialize)]
+struct AiReadsInner {
+    tree: Option<Value>,
+    meta: Option<PageMeta>,
+}
+
+#[derive(Deserialize)]
+struct AgentTreeWithRefs {
+    error: Option<String>,
+    text: Option<String>,
+    refs: Option<Box<RawValue>>,
+    #[serde(default)]
+    truncated: bool,
+}
+
+#[derive(Deserialize)]
+struct AgentTreeNoRefs {
+    error: Option<String>,
+    text: Option<String>,
+    #[serde(default)]
+    truncated: bool,
+}
+
+#[derive(Deserialize)]
+struct BoxesReads {
+    reads: BoxesReadsInner,
+}
+
+#[derive(Deserialize)]
+struct BoxesReadsInner {
+    tree: Option<BoxesTree>,
+}
+
+#[derive(Deserialize)]
+struct BoxesTree {
+    error: Option<String>,
+    #[serde(default)]
+    boxes: Vec<RawAnnotationBox>,
+}
+
+#[derive(Deserialize)]
+struct RawAnnotationBox {
+    #[serde(rename = "ref", default)]
+    ref_id: String,
+    #[serde(default)]
+    x: f64,
+    #[serde(default)]
+    y: f64,
+    #[serde(default)]
+    width: f64,
+    #[serde(default)]
+    height: f64,
+}
+
+#[derive(Deserialize)]
+struct ScreenshotReply {
+    #[serde(default)]
+    data: String,
+    pyro: Option<ScreenshotMeta>,
+}
+
+#[derive(Deserialize)]
+struct ScreenshotMeta {
+    #[serde(default)]
+    width: usize,
+    #[serde(default)]
+    height: usize,
+}
+
+struct TempFileGuard(Option<PathBuf>);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn is_handled_cdp_event(method: &str) -> bool {
+    matches!(
+        method,
+        "Runtime.consoleAPICalled"
+            | "Runtime.exceptionThrown"
+            | "Network.requestWillBeSent"
+            | "Network.responseReceived"
+            | "Network.loadingFailed"
+            | "Page.javascriptDialogOpening"
+            | "Page.javascriptDialogClosed"
+            | "Target.targetCreated"
+            | "Fetch.requestPaused"
+    )
 }
 
 pub struct AgentSession {
@@ -114,37 +309,51 @@ impl AgentSession {
         init: SessionInitConfig,
         guard: SecurityGuard,
     ) -> Result<Self, String> {
-        let cdp = CdpClient::connect(ws_url).await?;
         let live = Arc::new(Mutex::new(LiveEvents::default()));
-
-        // Subscribe to CDP events (console, errors, network, dialogs, popups, origin fetch guard).
-        let mut rx = cdp.subscribe();
         let live_bg = live.clone();
-        let cdp_bg = cdp.clone();
         let origins_bg = guard.origins.clone();
-        tokio::spawn(async move {
-            loop {
-                match rx.recv().await {
-                    Ok(ev) => handle_cdp_event(ev, &live_bg, &cdp_bg, &origins_bg),
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        });
+        let cdp = CdpClient::connect_with_handler(
+            ws_url,
+            Some(is_handled_cdp_event),
+            Some(Box::new(move |cdp, method, sid, params| {
+                handle_cdp_event_raw(cdp, method, sid, params, &live_bg, &origins_bg);
+            })),
+        )
+        .await?;
 
-        let viewport = init.viewport.unwrap_or((1280, 720));
-        let dpr = init.device_scale_factor.unwrap_or(1.0);
+        let mut viewport = init.viewport.unwrap_or((1280, 720));
+        let mut dpr = init.device_scale_factor.unwrap_or(1.0);
+        let mut user_agent = init.user_agent.clone();
         let profile_dir = init
             .profile_dir
             .as_deref()
             .map(PathBuf::from)
             .unwrap_or_else(default_profile_dir);
 
+        // Load initial --profile up front so viewport/dpr/user-agent are applied once on tab creation.
+        let initial_profile_state = if let Some(ref profile_name) = init.profile {
+            let (state, identity) = load_profile(&profile_dir, profile_name)?;
+            if let Some(id_cfg) = identity {
+                if let Some(vp) = id_cfg.viewport {
+                    viewport = (vp.width, vp.height);
+                }
+                if let Some(scale) = id_cfg.device_scale_factor {
+                    dpr = scale;
+                }
+                if let Some(ua) = id_cfg.user_agent {
+                    user_agent = Some(ua);
+                }
+            }
+            Some(state)
+        } else {
+            None
+        };
+
         let mut session = Self {
             cdp,
             action_timeout_ms: init.action_timeout_ms.unwrap_or(5_000),
             navigation_timeout_ms: init.navigation_timeout_ms.unwrap_or(60_000),
-            user_agent: init.user_agent.clone(),
+            user_agent,
             init,
             guard,
             browser_context_id: None,
@@ -156,22 +365,20 @@ impl AgentSession {
             live,
         };
 
-        // Enable target discovery so popups are seen.
-        let _ = session
-            .cdp
-            .send("Target.setDiscoverTargets", json!({ "discover": true }), None)
-            .await;
-
-        // Create an isolated browser context (carrying proxy if requested).
+        // Enable target discovery and create an isolated browser context concurrently.
         let mut ctx_params = json!({});
         if let Some(ref proxy) = session.init.proxy {
             ctx_params["proxyServer"] = Value::String(proxy.clone());
         }
-        if let Ok(res) = session
-            .cdp
-            .send("Target.createBrowserContext", ctx_params, None)
-            .await
-        {
+        let (_, ctx_res) = tokio::join!(
+            session
+                .cdp
+                .send("Target.setDiscoverTargets", json!({ "discover": true }), None),
+            session
+                .cdp
+                .send("Target.createBrowserContext", ctx_params, None),
+        );
+        if let Ok(res) = ctx_res {
             session.browser_context_id = res
                 .get("browserContextId")
                 .and_then(Value::as_str)
@@ -181,21 +388,7 @@ impl AgentSession {
         // Open initial tab.
         session.create_tab("about:blank").await?;
 
-        // Load initial --profile if specified.
-        if let Some(profile_name) = session.init.profile.clone() {
-            let (state, identity) = load_profile(&session.profile_dir, &profile_name)?;
-            if let Some(id_cfg) = identity {
-                if let Some(vp) = id_cfg.viewport {
-                    session.viewport = (vp.width, vp.height);
-                }
-                if let Some(scale) = id_cfg.device_scale_factor {
-                    session.dpr = scale;
-                }
-                if let Some(ua) = id_cfg.user_agent {
-                    session.user_agent = Some(ua);
-                }
-                session.apply_tab_emulation(0).await?;
-            }
+        if let Some(state) = initial_profile_state {
             session.apply_storage_state(&state).await?;
         }
 
@@ -234,33 +427,27 @@ impl AgentSession {
             .ok_or("Target.attachToTarget missing sessionId")?
             .to_string();
 
-        let _ = self.cdp.send("Page.enable", json!({}), Some(&session_id)).await;
-        let _ = self.cdp.send("Runtime.enable", json!({}), Some(&session_id)).await;
-        let _ = self.cdp.send("Network.enable", json!({}), Some(&session_id)).await;
-        if self.guard.origins.is_active() {
-            let _ = self
-                .cdp
-                .send(
-                    "Fetch.enable",
-                    json!({ "patterns": [{ "urlPattern": "*", "requestStage": "Request" }] }),
-                    Some(&session_id),
-                )
-                .await;
-        }
-
-        let idx = self.tabs.len();
-        self.tabs.push(TabState::new(target_id, session_id));
-        self.active_tab = idx;
-        self.apply_tab_emulation(idx).await?;
-        Ok(idx)
-    }
-
-    async fn apply_tab_emulation(&self, idx: usize) -> Result<(), String> {
-        let sid = &self.tabs[idx].session_id;
         let (w, h) = self.viewport;
-        let _ = self
-            .cdp
-            .send(
+        let origins_active = self.guard.origins.is_active();
+        let ua_opt = self.user_agent.as_deref();
+        let sid = session_id.as_str();
+        let (_, _, _, _, _, _) = tokio::join!(
+            self.cdp.send_raw("Page.enable", EmptyParams {}, Some(sid)),
+            self.cdp.send_raw("Runtime.enable", EmptyParams {}, Some(sid)),
+            self.cdp.send_raw("Network.enable", EmptyParams {}, Some(sid)),
+            async {
+                if origins_active {
+                    let _ = self
+                        .cdp
+                        .send_raw(
+                            "Fetch.enable",
+                            json!({ "patterns": [{ "urlPattern": "*", "requestStage": "Request" }] }),
+                            Some(sid),
+                        )
+                        .await;
+                }
+            },
+            self.cdp.send_raw(
                 "Emulation.setDeviceMetricsOverride",
                 json!({
                     "width": w,
@@ -269,18 +456,51 @@ impl AgentSession {
                     "mobile": false
                 }),
                 Some(sid),
-            )
-            .await;
-        if let Some(ref ua) = self.user_agent {
-            let _ = self
-                .cdp
-                .send(
-                    "Emulation.setUserAgentOverride",
-                    json!({ "userAgent": ua }),
-                    Some(sid),
-                )
-                .await;
-        }
+            ),
+            async {
+                if let Some(ua) = ua_opt {
+                    let _ = self
+                        .cdp
+                        .send_raw("Emulation.setUserAgentOverride", json!({ "userAgent": ua }), Some(sid))
+                        .await;
+                }
+            },
+        );
+
+        let idx = self.tabs.len();
+        self.tabs.push(TabState::new(target_id, session_id));
+        self.active_tab = idx;
+        Ok(idx)
+    }
+
+    async fn apply_tab_emulation(&self, idx: usize) -> Result<(), String> {
+        let sid = self.tabs[idx].session_id.as_str();
+        let (w, h) = self.viewport;
+        let ua_opt = self.user_agent.as_deref();
+        let (_, _) = tokio::join!(
+            self.cdp.send(
+                "Emulation.setDeviceMetricsOverride",
+                json!({
+                    "width": w,
+                    "height": h,
+                    "deviceScaleFactor": self.dpr,
+                    "mobile": false
+                }),
+                Some(sid),
+            ),
+            async {
+                if let Some(ua) = ua_opt {
+                    let _ = self
+                        .cdp
+                        .send(
+                            "Emulation.setUserAgentOverride",
+                            json!({ "userAgent": ua }),
+                            Some(sid),
+                        )
+                        .await;
+                }
+            },
+        );
         Ok(())
     }
 
@@ -292,12 +512,18 @@ impl AgentSession {
     }
 
     async fn sync_live_state(&mut self) -> (Vec<String>, Vec<String>, Option<String>) {
+        let mut new_errors = Vec::new();
+        let mut modal = None;
+
         let (mut events, new_targets) = {
             let mut live = self.live.lock().unwrap();
-            (
-                std::mem::take(&mut live.pending_events),
-                std::mem::take(&mut live.new_targets),
-            )
+            let events = std::mem::take(&mut live.pending_events);
+            let new_targets = std::mem::take(&mut live.new_targets);
+            if new_targets.is_empty() {
+                Self::drain_active_tab_live(&mut live, &mut self.tabs, self.active_tab, &mut new_errors, &mut modal);
+                return (events, new_errors, modal);
+            }
+            (events, new_targets)
         };
 
         for (tid, url) in new_targets {
@@ -314,9 +540,11 @@ impl AgentSession {
                 .await
             {
                 if let Some(sid) = att.get("sessionId").and_then(Value::as_str) {
-                    let _ = self.cdp.send("Page.enable", json!({}), Some(sid)).await;
-                    let _ = self.cdp.send("Runtime.enable", json!({}), Some(sid)).await;
-                    let _ = self.cdp.send("Network.enable", json!({}), Some(sid)).await;
+                    let (_, _, _) = tokio::join!(
+                        self.cdp.send_raw("Page.enable", EmptyParams {}, Some(sid)),
+                        self.cdp.send_raw("Runtime.enable", EmptyParams {}, Some(sid)),
+                        self.cdp.send_raw("Network.enable", EmptyParams {}, Some(sid)),
+                    );
                     let mut tab = TabState::new(tid, sid.to_string());
                     tab.url = url.clone();
                     let new_idx = self.tabs.len();
@@ -326,10 +554,19 @@ impl AgentSession {
             }
         }
 
-        let mut new_errors = Vec::new();
-        let mut modal = None;
         let mut live = self.live.lock().unwrap();
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+        Self::drain_active_tab_live(&mut live, &mut self.tabs, self.active_tab, &mut new_errors, &mut modal);
+        (events, new_errors, modal)
+    }
+
+    fn drain_active_tab_live(
+        live: &mut LiveEvents,
+        tabs: &mut [TabState],
+        active_tab: usize,
+        new_errors: &mut Vec<String>,
+        modal: &mut Option<String>,
+    ) {
+        if let Some(tab) = tabs.get_mut(active_tab) {
             if let Some(q) = live.console_by_session.get_mut(&tab.session_id) {
                 while let Some(item) = q.pop_front() {
                     if item.level == "error" {
@@ -342,24 +579,18 @@ impl AgentSession {
                 }
             }
             if let Some(q) = live.network_by_session.get_mut(&tab.session_id) {
-                while let Some(item) = q.pop_front() {
-                    if tab.network.len() >= REQUEST_LIMIT {
-                        tab.network.pop_front();
-                    }
-                    tab.network.push_back(item);
-                }
+                q.drain_into(&mut tab.network);
             }
             if let Some(dlg) = live.dialog_by_session.get(&tab.session_id) {
                 tab.dialog = dlg.clone();
             }
             if let Some(ref d) = tab.dialog {
-                modal = Some(format!(
+                *modal = Some(format!(
                     "Open {} dialog: \"{}\". Answer with `pyro dialog accept` or `pyro dialog dismiss`.",
                     d.dialog_type, d.message
                 ));
             }
         }
-        (events, new_errors, modal)
     }
 
     fn meta_eval_step() -> Value {
@@ -445,35 +676,94 @@ impl AgentSession {
             .unwrap_or_default()
     }
 
-    fn apply_snapshot_from_reads(
+    fn apply_page_meta(&mut self, meta: Option<PageMeta>) -> (String, String) {
+        if let Some(m) = meta {
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                tab.url = m.url.clone();
+                tab.title = m.title.clone();
+            }
+            return (m.url, m.title);
+        }
+        self.tabs
+            .get(self.active_tab)
+            .map(|t| (t.url.clone(), t.title.clone()))
+            .unwrap_or_default()
+    }
+
+    fn extract_snapshot_from_reply(
         &mut self,
-        res: &Value,
+        bytes: &[u8],
         opts: &SnapshotOptions,
-    ) -> Result<RenderedSnapshot, String> {
-        let tree = res
-            .pointer("/reads/tree")
-            .ok_or("snapshot returned no ARIA tree")?;
+        need_refs: bool,
+    ) -> Result<(ExtractedSnapshot, Option<PageMeta>), String> {
+        // Fast single-pass path for in-process `mode: "agent"` snapshots: deserialize directly
+        // from the raw WebSocket reply envelope into typed structs and keep `refs` as an unparsed
+        // `Box<RawValue>` (or skip it via `IgnoredAny` when `!need_refs`).
+        if self.init.ws.is_none() {
+            if need_refs {
+                let parsed: AgentReadsWithRefs = decode_cdp_reply(bytes, "Pyro.run")?;
+                let Some(t) = parsed.reads.tree else {
+                    return Err("snapshot returned no ARIA tree".into());
+                };
+                if let Some(err) = t.error {
+                    return Err(err);
+                }
+                if let Some(text) = t.text {
+                    return Ok((
+                        ExtractedSnapshot {
+                            text,
+                            refs_raw: Some(t.refs.unwrap_or_else(|| {
+                                RawValue::from_string("{}".to_string()).unwrap()
+                            })),
+                            truncated: t.truncated,
+                        },
+                        parsed.reads.meta,
+                    ));
+                }
+            } else {
+                let parsed: AgentReadsNoRefs = decode_cdp_reply(bytes, "Pyro.run")?;
+                let Some(t) = parsed.reads.tree else {
+                    return Err("snapshot returned no ARIA tree".into());
+                };
+                if let Some(err) = t.error {
+                    return Err(err);
+                }
+                if let Some(text) = t.text {
+                    return Ok((
+                        ExtractedSnapshot {
+                            text,
+                            refs_raw: None,
+                            truncated: t.truncated,
+                        },
+                        parsed.reads.meta,
+                    ));
+                }
+            }
+        }
+
+        // Fallback for remote `--ws` `mode: "ai"` ARIA JSON trees.
+        let parsed: AiReads = decode_cdp_reply(bytes, "Pyro.run")?;
+        let tree = parsed.reads.tree.ok_or("snapshot returned no ARIA tree")?;
         if let Some(err) = tree.get("error").and_then(Value::as_str) {
             return Err(err.to_string());
         }
-        let rendered = if let Some(text) = tree.get("text").and_then(Value::as_str) {
-            let refs: HashMap<String, RefInfo> = tree
-                .get("refs")
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .unwrap_or_default();
-            let truncated = tree.get("truncated").and_then(Value::as_bool).unwrap_or(false);
-            RenderedSnapshot {
-                text: text.to_string(),
-                refs,
-                truncated,
+        let extracted = if need_refs {
+            let rendered = render_snapshot(&tree, opts);
+            let refs_raw = serde_json::value::to_raw_value(&rendered.refs).ok();
+            ExtractedSnapshot {
+                text: rendered.text,
+                refs_raw,
+                truncated: rendered.truncated,
             }
         } else {
-            render_snapshot(tree, opts)
+            let (text, truncated) = render_snapshot_text_only(&tree, opts);
+            ExtractedSnapshot {
+                text,
+                refs_raw: None,
+                truncated,
+            }
         };
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            tab.refs = rendered.refs.clone();
-        }
-        Ok(rendered)
+        Ok((extracted, parsed.reads.meta))
     }
 
     async fn refresh_url_and_title(&mut self) -> (String, String) {
@@ -517,37 +807,40 @@ impl AgentSession {
         let id = req.id;
         let cmd = req.cmd.as_str();
         let cwd = req.cwd.as_deref().map(Path::new);
+        let want_data = req.want_data;
 
         let result = match cmd {
-            "open" | "goto" => self.cmd_open(id, &req.args).await,
-            "back" => self.cmd_history(id, -1, &req.args).await,
-            "forward" => self.cmd_history(id, 1, &req.args).await,
+            "open" | "goto" => self.cmd_open(id, &req.args, want_data).await,
+            "back" => self.cmd_history(id, -1, &req.args, want_data).await,
+            "forward" => self.cmd_history(id, 1, &req.args, want_data).await,
             "reload" => self.cmd_reload(id, &req.args).await,
-            "snapshot" => self.cmd_snapshot(id, &req.args).await,
-            "diff" => self.cmd_diff(id, &req.args).await,
+            "snapshot" => self.cmd_snapshot(id, &req.args, want_data).await,
+            "diff" => self.cmd_diff(id, &req.args, want_data).await,
             "click" | "dblclick" | "hover" | "focus" | "blur" | "check" | "uncheck" => {
-                self.cmd_simple_act(id, cmd, &req.args).await
+                self.cmd_simple_act(id, cmd, &req.args, want_data).await
             }
-            "fill" | "type" | "press" | "select" => self.cmd_value_act(id, cmd, &req.args).await,
+            "fill" | "type" | "press" | "select" => {
+                self.cmd_value_act(id, cmd, &req.args, want_data).await
+            }
             "drag" => self.cmd_drag(id, &req.args).await,
             "scroll" => self.cmd_scroll(id, &req.args).await,
             "scrollintoview" => self.cmd_scrollintoview(id, &req.args).await,
             "upload" => self.cmd_upload(id, &req.args, cwd).await,
             "dialog" => self.cmd_dialog(id, &req.args).await,
-            "find" => self.cmd_find(id, &req.args).await,
+            "find" => self.cmd_find(id, &req.args, want_data).await,
             "get" => self.cmd_get(id, &req.args).await,
             "is" => self.cmd_is(id, &req.args).await,
             "wait" => self.cmd_wait(id, &req.args).await,
-            "eval" => self.cmd_eval(id, &req.args).await,
+            "eval" => self.cmd_eval(id, &req.args, want_data).await,
             "screenshot" => self.cmd_screenshot(id, &req.args, cwd).await,
             "pdf" => self.cmd_pdf(id, &req.args, cwd).await,
             "tab" => self.cmd_tab(id, &req.args).await,
             "frame" => self.cmd_frame(id, &req.args).await,
             "resize" => self.cmd_resize(id, &req.args).await,
             "set" => self.cmd_set(id, &req.args).await,
-            "console" => self.cmd_console(id, &req.args).await,
-            "errors" => self.cmd_errors(id, &req.args).await,
-            "network" => self.cmd_network(id, &req.args).await,
+            "console" => self.cmd_console(id, &req.args, want_data).await,
+            "errors" => self.cmd_errors(id, &req.args, want_data).await,
+            "network" => self.cmd_network(id, &req.args, want_data).await,
             "cookies" => self.cmd_cookies(id, &req.args).await,
             "storage" => self.cmd_storage(id, &req.args).await,
             "state" => self.cmd_state(id, &req.args, cwd).await,
@@ -557,7 +850,13 @@ impl AgentSession {
 
         let (events, errors, modal) = self.sync_live_state().await;
         let mut resp = match result {
-            Ok(r) => r,
+            Ok(mut r) => {
+                if !want_data {
+                    r.data = Value::Null;
+                    r.deferred_data = None;
+                }
+                r
+            }
             Err(e) => CommandResponse::err(id, 1, e),
         };
         resp.events = events;
@@ -566,7 +865,7 @@ impl AgentSession {
         resp
     }
 
-    async fn cmd_open(&mut self, id: u64, args: &Value) -> Result<CommandResponse, String> {
+    async fn cmd_open(&mut self, id: u64, args: &Value, want_data: bool) -> Result<CommandResponse, String> {
         self.guard.caps.require("core", "open")?;
         let raw_url = args.get("url").and_then(Value::as_str).ok_or("open requires a URL")?;
         let url = normalize_url(raw_url);
@@ -591,31 +890,45 @@ impl AgentSession {
             steps.push(self.snapshot_read_step(None));
         }
 
-        let res = self
+        let bytes = self
             .cdp
-            .send("Pyro.run", json!({ "steps": steps }), Some(&sid))
+            .send_reply_bytes("Pyro.run", json!({ "steps": steps }), Some(&sid))
             .await?;
 
-        let (final_url, title) = self.apply_meta_from_reads(&res);
+        let (snap_opt, meta_opt) = if want_snapshot {
+            let (snap, meta) = self.extract_snapshot_from_reply(
+                &bytes,
+                &SnapshotOptions { interactive: true, ..Default::default() },
+                false,
+            )?;
+            (Some(snap), meta)
+        } else {
+            let meta = decode_cdp_reply_opt::<MetaOnlyReads>(&bytes, "Pyro.run")?
+                .and_then(|p| p.reads.meta);
+            (None, meta)
+        };
+        let (final_url, title) = self.apply_page_meta(meta_opt);
         let mut text = if title.is_empty() {
             format!("Opened {final_url}")
         } else {
             format!("Opened {final_url} — \"{title}\"")
         };
-        let mut data = json!({ "url": final_url, "title": title });
-        if want_snapshot {
-            let snap = self.apply_snapshot_from_reads(
-                &res,
-                &SnapshotOptions { interactive: true, ..Default::default() },
-            )?;
+        let mut data = if want_data {
+            json!({ "url": final_url, "title": title })
+        } else {
+            Value::Null
+        };
+        if let Some(snap) = snap_opt {
             text.push_str("\n\n");
             text.push_str(&snap.text);
-            data["snapshot"] = Value::String(snap.text);
+            if want_data {
+                data["snapshot"] = Value::String(snap.text);
+            }
         }
         Ok(CommandResponse::ok_untrusted(id, text, data))
     }
 
-    async fn cmd_history(&mut self, id: u64, delta: i32, args: &Value) -> Result<CommandResponse, String> {
+    async fn cmd_history(&mut self, id: u64, delta: i32, args: &Value, want_data: bool) -> Result<CommandResponse, String> {
         self.guard.caps.require("core", if delta < 0 { "back" } else { "forward" })?;
         let sid = self.current_sid()?;
         let expr = if delta < 0 { "history.back()" } else { "history.forward()" };
@@ -628,22 +941,36 @@ impl AgentSession {
         if want_snapshot {
             steps.push(self.snapshot_read_step(None));
         }
-        let res = self
+        let bytes = self
             .cdp
-            .send("Pyro.run", json!({ "steps": steps }), Some(&sid))
+            .send_reply_bytes("Pyro.run", json!({ "steps": steps }), Some(&sid))
             .await?;
-        let (url, title) = self.apply_meta_from_reads(&res);
+        let (snap_opt, meta_opt) = if want_snapshot {
+            let (snap, meta) = self.extract_snapshot_from_reply(
+                &bytes,
+                &SnapshotOptions { interactive: true, ..Default::default() },
+                false,
+            )?;
+            (Some(snap), meta)
+        } else {
+            let meta = decode_cdp_reply_opt::<MetaOnlyReads>(&bytes, "Pyro.run")?
+                .and_then(|p| p.reads.meta);
+            (None, meta)
+        };
+        let (url, title) = self.apply_page_meta(meta_opt);
         let verb = if delta < 0 { "Back" } else { "Forward" };
         let mut text = format!("{verb} -> {url}");
-        let mut data = json!({ "url": url, "title": title });
-        if want_snapshot {
-            let snap = self.apply_snapshot_from_reads(
-                &res,
-                &SnapshotOptions { interactive: true, ..Default::default() },
-            )?;
+        let mut data = if want_data {
+            json!({ "url": url, "title": title })
+        } else {
+            Value::Null
+        };
+        if let Some(snap) = snap_opt {
             text.push_str("\n\n");
             text.push_str(&snap.text);
-            data["snapshot"] = Value::String(snap.text);
+            if want_data {
+                data["snapshot"] = Value::String(snap.text);
+            }
         }
         Ok(CommandResponse::ok(id, text, data))
     }
@@ -681,50 +1008,19 @@ impl AgentSession {
         &mut self,
         opts: &SnapshotOptions,
         selector: Option<&str>,
-    ) -> Result<RenderedSnapshot, String> {
+        need_refs: bool,
+    ) -> Result<ExtractedSnapshot, String> {
         let sid = self.current_sid()?;
         let step = self.snapshot_read_step_with_opts(selector, opts, false);
-        let res = self
+        let bytes = self
             .cdp
-            .send("Pyro.run", json!({ "steps": [step] }), Some(&sid))
+            .send_reply_bytes("Pyro.run", json!({ "steps": [step] }), Some(&sid))
             .await?;
-        self.apply_snapshot_from_reads(&res, opts)
+        let (extracted, _) = self.extract_snapshot_from_reply(&bytes, opts, need_refs)?;
+        Ok(extracted)
     }
 
-    async fn take_snapshot_with_boxes(
-        &mut self,
-        opts: &SnapshotOptions,
-        selector: Option<&str>,
-        scale: f64,
-    ) -> Result<(RenderedSnapshot, Vec<AnnotationBox>), String> {
-        let sid = self.current_sid()?;
-        let step = self.snapshot_read_step_with_opts(selector, opts, true);
-        let res = self
-            .cdp
-            .send("Pyro.run", json!({ "steps": [step] }), Some(&sid))
-            .await?;
-        let rendered = self.apply_snapshot_from_reads(&res, opts)?;
-        let mut boxes = Vec::new();
-        if let Some(arr) = res.pointer("/reads/tree/boxes").and_then(Value::as_array) {
-            boxes.reserve(arr.len());
-            for b in arr {
-                let w = b.get("width").and_then(Value::as_f64).unwrap_or(0.0);
-                let h = b.get("height").and_then(Value::as_f64).unwrap_or(0.0);
-                if w > 0.0 && h > 0.0 {
-                    boxes.push(AnnotationBox {
-                        label: b.get("ref").and_then(Value::as_str).unwrap_or("").to_string(),
-                        x: b.get("x").and_then(Value::as_f64).unwrap_or(0.0) * scale,
-                        y: b.get("y").and_then(Value::as_f64).unwrap_or(0.0) * scale,
-                        width: w * scale,
-                        height: h * scale,
-                    });
-                }
-            }
-        }
-        Ok((rendered, boxes))
-    }
-
-    async fn cmd_snapshot(&mut self, id: u64, args: &Value) -> Result<CommandResponse, String> {
+    async fn cmd_snapshot(&mut self, id: u64, args: &Value, want_data: bool) -> Result<CommandResponse, String> {
         self.guard.caps.require("core", "snapshot")?;
         let opts = SnapshotOptions {
             interactive: args.get("interactive").and_then(Value::as_bool).unwrap_or(false),
@@ -734,30 +1030,33 @@ impl AgentSession {
         };
         let selector = args.get("selector").and_then(Value::as_str);
         let sid = self.current_sid()?;
-        let res = self
+        let bytes = self
             .cdp
-            .send(
+            .send_reply_bytes(
                 "Pyro.run",
                 json!({ "steps": [self.snapshot_read_step_with_opts(selector, &opts, false), Self::meta_eval_step()] }),
                 Some(&sid),
             )
             .await?;
-        let rendered = self.apply_snapshot_from_reads(&res, &opts)?;
+        let (extracted, meta_opt) = self.extract_snapshot_from_reply(&bytes, &opts, want_data)?;
+        let (url, title) = self.apply_page_meta(meta_opt);
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            tab.last_snapshot = Some(rendered.text.clone());
+            tab.last_snapshot = Some(extracted.text.clone());
         }
-        let (url, title) = self.apply_meta_from_reads(&res);
-        let data = json!({
-            "url": url,
-            "title": title,
-            "snapshot": rendered.text,
-            "refs": rendered.refs,
-            "truncated": rendered.truncated,
+        let deferred = want_data.then(|| DeferredData::Snapshot {
+            url,
+            title,
+            refs: extracted.refs_raw,
+            truncated: extracted.truncated,
         });
-        Ok(CommandResponse::ok_untrusted(id, rendered.text, data))
+        Ok(CommandResponse::ok_untrusted_deferred(
+            id,
+            extracted.text,
+            deferred,
+        ))
     }
 
-    async fn cmd_diff(&mut self, id: u64, args: &Value) -> Result<CommandResponse, String> {
+    async fn cmd_diff(&mut self, id: u64, args: &Value, want_data: bool) -> Result<CommandResponse, String> {
         self.guard.caps.require("core", "diff")?;
         let sub = args.get("sub").and_then(Value::as_str).unwrap_or("snapshot");
         if sub != "snapshot" {
@@ -770,32 +1069,33 @@ impl AgentSession {
             max_chars: args.get("maxChars").and_then(Value::as_u64).map(|m| m as usize),
         };
         let selector = args.get("selector").and_then(Value::as_str);
-        let prev = self
-            .tabs
-            .get(self.active_tab)
-            .and_then(|t| t.last_snapshot.clone())
-            .unwrap_or_default();
-        let rendered = self.take_snapshot(&opts, selector).await?;
-        let (diff_text, changed) = diff_snapshots(&prev, &rendered.text);
+        let extracted = self.take_snapshot(&opts, selector, want_data).await?;
+        let (diff_text, changed) = {
+            let prev = self
+                .tabs
+                .get(self.active_tab)
+                .and_then(|t| t.last_snapshot.as_deref())
+                .unwrap_or("");
+            diff_snapshots(prev, &extracted.text)
+        };
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            tab.last_snapshot = Some(rendered.text.clone());
+            tab.last_snapshot = Some(extracted.text);
         }
-        let data = json!({
-            "changed": changed,
-            "diff": diff_text,
-            "refs": rendered.refs,
+        let deferred = want_data.then(|| DeferredData::Diff {
+            changed,
+            refs: extracted.refs_raw,
         });
-        Ok(CommandResponse::ok_untrusted(id, diff_text, data))
+        Ok(CommandResponse::ok_untrusted_deferred(id, diff_text, deferred))
     }
 
-    async fn cmd_simple_act(&mut self, id: u64, cmd: &str, args: &Value) -> Result<CommandResponse, String> {
+    async fn cmd_simple_act(&mut self, id: u64, cmd: &str, args: &Value, want_data: bool) -> Result<CommandResponse, String> {
         self.guard.caps.require("core", cmd)?;
         let target = args.get("target").and_then(Value::as_str).ok_or_else(|| format!("{cmd} requires a target"))?;
         let loc = self.target_locator(target);
-        self.run_locator_act(id, cmd, loc, target, None, args).await
+        self.run_locator_act(id, cmd, loc, target, None, args, want_data).await
     }
 
-    async fn cmd_value_act(&mut self, id: u64, cmd: &str, args: &Value) -> Result<CommandResponse, String> {
+    async fn cmd_value_act(&mut self, id: u64, cmd: &str, args: &Value, want_data: bool) -> Result<CommandResponse, String> {
         self.guard.caps.require("core", cmd)?;
         let value = args
             .get("value")
@@ -824,7 +1124,11 @@ impl AgentSession {
             return Ok(CommandResponse::ok(
                 id,
                 format!("Pressed {value}"),
-                json!({ "action": "press", "key": value, "url": url, "title": title }),
+                if want_data {
+                    json!({ "action": "press", "key": value, "url": url, "title": title })
+                } else {
+                    Value::Null
+                },
             ));
         }
 
@@ -833,9 +1137,10 @@ impl AgentSession {
             .and_then(Value::as_str)
             .ok_or_else(|| format!("{cmd} requires a target"))?;
         let loc = self.target_locator(target);
-        self.run_locator_act(id, cmd, loc, target, Some(value), args).await
+        self.run_locator_act(id, cmd, loc, target, Some(value), args, want_data).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_locator_act(
         &mut self,
         id: u64,
@@ -844,6 +1149,7 @@ impl AgentSession {
         target_label: &str,
         value: Option<&str>,
         args: &Value,
+        want_data: bool,
     ) -> Result<CommandResponse, String> {
         let sid = self.current_sid()?;
         let before_url = self.active_url();
@@ -873,26 +1179,43 @@ impl AgentSession {
             steps.push(self.snapshot_read_step(None));
         }
 
-        let res = self
+        let bytes = self
             .cdp
-            .send("Pyro.run", json!({ "steps": steps }), Some(&sid))
+            .send_reply_bytes("Pyro.run", json!({ "steps": steps }), Some(&sid))
             .await
             .map_err(|e| format_action_error(target_label, &e))?;
 
-        let (after_url, title) = self.apply_meta_from_reads(&res);
+        let (snap_opt, meta_opt) = if want_snapshot {
+            let (snap, meta) = self
+                .extract_snapshot_from_reply(
+                    &bytes,
+                    &SnapshotOptions { interactive: true, ..Default::default() },
+                    false,
+                )
+                .map_err(|e| format_action_error(target_label, &e))?;
+            (Some(snap), meta)
+        } else {
+            let meta = decode_cdp_reply_opt::<MetaOnlyReads>(&bytes, "Pyro.run")
+                .map_err(|e| format_action_error(target_label, &e))?
+                .and_then(|p| p.reads.meta);
+            (None, meta)
+        };
+        let (after_url, title) = self.apply_page_meta(meta_opt);
         let mut text = format!("Done: {action} {target_label}");
         if after_url != before_url {
             text.push_str(&format!("\nURL: {after_url}"));
         }
-        let mut data = json!({ "action": action, "target": target_label, "url": after_url, "title": title });
-        if want_snapshot {
-            let snap = self.apply_snapshot_from_reads(
-                &res,
-                &SnapshotOptions { interactive: true, ..Default::default() },
-            )?;
+        let mut data = if want_data {
+            json!({ "action": action, "target": target_label, "url": after_url, "title": title })
+        } else {
+            Value::Null
+        };
+        if let Some(snap) = snap_opt {
             text.push_str("\n\n");
             text.push_str(&snap.text);
-            data["snapshot"] = Value::String(snap.text);
+            if want_data {
+                data["snapshot"] = Value::String(snap.text);
+            }
         }
         Ok(CommandResponse::ok(id, text, data))
     }
@@ -1067,7 +1390,7 @@ impl AgentSession {
         ))
     }
 
-    async fn cmd_find(&mut self, id: u64, args: &Value) -> Result<CommandResponse, String> {
+    async fn cmd_find(&mut self, id: u64, args: &Value, want_data: bool) -> Result<CommandResponse, String> {
         self.guard.caps.require("core", "find")?;
         let by = args.get("by").and_then(Value::as_str).ok_or("find requires a locator kind (role|text|label|placeholder|testid|first|last|nth)")?;
         let query = args.get("query").and_then(Value::as_str).ok_or("find requires a query")?;
@@ -1117,9 +1440,10 @@ impl AgentSession {
                 .await?;
             let val = res.pointer("/reads/v").cloned().unwrap_or(Value::Null);
             let txt = val.as_str().unwrap_or("").to_string();
-            return Ok(CommandResponse::ok_untrusted(id, txt.clone(), json!({ "text": txt })));
+            let data = if want_data { json!({ "text": txt }) } else { Value::Null };
+            return Ok(CommandResponse::ok_untrusted(id, txt, data));
         }
-        self.run_locator_act(id, action, loc, &format!("{by}={query}"), value, args)
+        self.run_locator_act(id, action, loc, &format!("{by}={query}"), value, args, want_data)
             .await
     }
 
@@ -1330,7 +1654,7 @@ impl AgentSession {
         Ok(CommandResponse::ok(id, "Page idle", json!({ "idle": true })))
     }
 
-    async fn cmd_eval(&mut self, id: u64, args: &Value) -> Result<CommandResponse, String> {
+    async fn cmd_eval(&mut self, id: u64, args: &Value, want_data: bool) -> Result<CommandResponse, String> {
         self.guard.caps.require("evaluate", "eval")?;
         let expr = args.get("expression").and_then(Value::as_str).ok_or("eval requires a JS expression")?;
         let sid = self.current_sid()?;
@@ -1357,11 +1681,19 @@ impl AgentSession {
             Value::Null => "null".into(),
             other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
         };
-        Ok(CommandResponse::ok_untrusted(id, text, json!({ "result": val })))
+        let data = if want_data { json!({ "result": val }) } else { Value::Null };
+        Ok(CommandResponse::ok_untrusted(id, text, data))
     }
 
     async fn cmd_screenshot(&mut self, id: u64, args: &Value, cwd: Option<&Path>) -> Result<CommandResponse, String> {
         self.guard.caps.require("core", "screenshot")?;
+        self.guard.caps.require("files", "screenshot")?;
+        let path_arg = args
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or("screenshot.png");
+        let out_path = self.guard.resolve_output_path(path_arg, cwd)?;
+
         let sid = self.current_sid()?;
         let full_page = args.get("full").and_then(Value::as_bool).unwrap_or(false);
         let annotate = args.get("annotate").and_then(Value::as_bool).unwrap_or(false);
@@ -1409,131 +1741,227 @@ impl AgentSession {
             });
         }
 
-        let res = self.cdp.send("Page.captureScreenshot", params, Some(&sid)).await?;
-        let b64 = res
-            .get("data")
-            .and_then(Value::as_str)
-            .ok_or("Page.captureScreenshot returned no data")?;
-        let mut bytes = base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .map_err(|e| format!("decode screenshot base64: {e}"))?;
-
-        if annotate {
-            let scale = if scale_mode == "css" { 1.0 } else { self.dpr };
-            let boxes = if self.init.ws.is_none() {
-                let (_snap, boxes) = self
-                    .take_snapshot_with_boxes(
-                        &SnapshotOptions { interactive: true, ..Default::default() },
-                        None,
-                        scale,
-                    )
-                    .await?;
-                boxes
+        // Fast path for non-annotated in-process screenshots: let pyro-cdp write PNG directly to disk,
+        // avoiding base64 encode + WebSocket transfer + JSON parse + base64 decode.
+        let direct_path = if !annotate && self.init.ws.is_none() {
+            let abs = if out_path.is_absolute() {
+                Some(out_path.clone())
             } else {
-                let snap = self
-                    .take_snapshot(&SnapshotOptions { interactive: true, ..Default::default() }, None)
-                    .await?;
-                let mut keys: Vec<&String> = snap.refs.keys().collect();
-                keys.sort();
-                let selected: Vec<&String> = keys.into_iter().take(64).collect();
-                let mut boxes = Vec::with_capacity(selected.len());
-                if !selected.is_empty() {
-                    let steps: Vec<Value> = selected
-                        .iter()
-                        .enumerate()
-                        .map(|(i, r)| {
-                            json!({
-                                "read": {
-                                    "locator": { "ariaRef": r },
-                                    "read": "box",
-                                    "as": format!("b{i}"),
-                                    "timeout": 200
-                                }
+                std::env::current_dir().ok().map(|d| d.join(&out_path))
+            };
+            abs.and_then(|p| {
+                let s = p.to_str()?.to_string();
+                params["path"] = Value::String(s);
+                Some(p)
+            })
+        } else {
+            None
+        };
+
+        if let Some(ref abs) = direct_path {
+            // `Page.captureScreenshot` with `path` appends; truncate to 0 bytes first.
+            std::fs::File::create(abs)
+                .map_err(|e| format!("create '{}': {e}", abs.display()))?;
+        }
+
+        let (bytes_len, sha) = if annotate && self.init.ws.is_none() {
+            let scale = if scale_mode == "css" { 1.0 } else { self.dpr };
+            let box_step = self.snapshot_read_step_with_opts(
+                None,
+                &SnapshotOptions { interactive: true, ..Default::default() },
+                true,
+            );
+            // Zero-base64 fast path: have pyro-cdp write raw RGBA to a sibling temp file
+            // (eliminating 5–20 MB base64 encode/WS/JSON/decode round-trips).
+            let abs_out = if out_path.is_absolute() {
+                Some(out_path.clone())
+            } else {
+                std::env::current_dir().ok().map(|d| d.join(&out_path))
+            };
+            let mut tmp_guard = TempFileGuard(None);
+            if let Some(abs) = abs_out {
+                let tmp = abs.with_file_name(format!(".pyro-rgba-{}-{}.tmp", std::process::id(), id));
+                if tmp.is_absolute() {
+                    if let Some(s) = tmp.to_str() {
+                        if std::fs::File::create(&tmp).is_ok() {
+                            params["path"] = Value::String(s.to_string());
+                            tmp_guard.0 = Some(tmp);
+                        }
+                    }
+                }
+            }
+
+            // Overlap screenshot capture (render thread) and ARIA box walk (browser thread).
+            let (shot_res, boxes_res) = tokio::join!(
+                self.cdp.send_typed::<_, ScreenshotReply>("Page.captureScreenshot", params, Some(&sid)),
+                self.cdp.send_typed::<_, BoxesReads>("Pyro.run", json!({ "steps": [box_step] }), Some(&sid)),
+            );
+            let shot = shot_res?;
+            let boxes_reads = boxes_res?;
+            let mut boxes = Vec::new();
+            if let Some(tree) = boxes_reads.reads.tree {
+                if let Some(err) = tree.error {
+                    return Err(err);
+                }
+                boxes.reserve(tree.boxes.len());
+                for b in tree.boxes {
+                    if b.width > 0.0 && b.height > 0.0 {
+                        boxes.push(AnnotationBox {
+                            label: b.ref_id,
+                            x: b.x * scale,
+                            y: b.y * scale,
+                            width: b.width * scale,
+                            height: b.height * scale,
+                        });
+                    }
+                }
+            }
+
+            let mut bytes = if shot.data.is_empty() {
+                if let Some(ref tmp) = tmp_guard.0 {
+                    std::fs::read(tmp).map_err(|e| format!("read raw rgba '{}': {e}", tmp.display()))?
+                } else {
+                    return Err("Page.captureScreenshot returned no data".into());
+                }
+            } else {
+                base64::engine::general_purpose::STANDARD
+                    .decode(&shot.data)
+                    .map_err(|e| format!("decode screenshot base64: {e}"))?
+            };
+            drop(tmp_guard);
+
+            let (w, h) = shot.pyro.map(|m| (m.width, m.height)).unwrap_or((0, 0));
+            let png = if w > 0 && h > 0 {
+                annotate_rgba(&mut bytes, w, h, &boxes)?
+            } else {
+                annotate_png(&bytes, &boxes)?
+            };
+            let sha = format!("{:x}", Sha256::digest(&png));
+            std::fs::write(&out_path, &png)
+                .map_err(|e| format!("write '{}': {e}", out_path.display()))?;
+            (png.len(), sha)
+        } else {
+            let shot = match self
+                .cdp
+                .send_typed::<_, ScreenshotReply>("Page.captureScreenshot", params, Some(&sid))
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    if let Some(ref abs) = direct_path {
+                        let _ = std::fs::remove_file(abs);
+                    }
+                    return Err(e);
+                }
+            };
+            if direct_path.is_some() && shot.data.is_empty() {
+                let mut f = std::fs::File::open(&out_path)
+                    .map_err(|e| format!("read '{}': {e}", out_path.display()))?;
+                let mut hasher = Sha256::new();
+                let n = std::io::copy(&mut f, &mut hasher)
+                    .map_err(|e| format!("hash '{}': {e}", out_path.display()))? as usize;
+                let sha = format!("{:x}", hasher.finalize());
+                (n, sha)
+            } else {
+                if shot.data.is_empty() {
+                    return Err("Page.captureScreenshot returned no data".into());
+                }
+                let mut bytes = base64::engine::general_purpose::STANDARD
+                    .decode(&shot.data)
+                    .map_err(|e| format!("decode screenshot base64: {e}"))?;
+                if annotate {
+                    let scale = if scale_mode == "css" { 1.0 } else { self.dpr };
+                    let snap = self
+                        .take_snapshot(&SnapshotOptions { interactive: true, ..Default::default() }, None, true)
+                        .await?;
+                    let mut keys: Vec<String> = snap
+                        .refs_raw
+                        .as_deref()
+                        .and_then(|r| serde_json::from_str::<HashMap<String, serde::de::IgnoredAny>>(r.get()).ok())
+                        .map(|m| m.into_keys().collect())
+                        .unwrap_or_default();
+                    keys.sort();
+                    keys.truncate(64);
+                    let mut boxes = Vec::with_capacity(keys.len());
+                    if !keys.is_empty() {
+                        let steps: Vec<Value> = keys
+                            .iter()
+                            .enumerate()
+                            .map(|(i, r)| {
+                                json!({
+                                    "read": {
+                                        "locator": { "ariaRef": r },
+                                        "read": "box",
+                                        "as": format!("b{i}"),
+                                        "timeout": 200
+                                    }
+                                })
                             })
-                        })
-                        .collect();
-                    if let Ok(bres) = self
-                        .cdp
-                        .send("Pyro.run", json!({ "steps": steps }), Some(&sid))
-                        .await
-                    {
-                        if let Some(reads) = bres.get("reads").and_then(Value::as_object) {
-                            for (i, r) in selected.iter().enumerate() {
-                                let key = format!("b{i}");
-                                if let Some(b) = reads.get(&key) {
-                                    let w = b.get("width").and_then(Value::as_f64).unwrap_or(0.0);
-                                    let h = b.get("height").and_then(Value::as_f64).unwrap_or(0.0);
-                                    if w > 0.0 && h > 0.0 {
-                                        boxes.push(AnnotationBox {
-                                            label: format!("@{r}"),
-                                            x: b.get("x").and_then(Value::as_f64).unwrap_or(0.0) * scale,
-                                            y: b.get("y").and_then(Value::as_f64).unwrap_or(0.0) * scale,
-                                            width: w * scale,
-                                            height: h * scale,
-                                        });
+                            .collect();
+                        if let Ok(bres) = self
+                            .cdp
+                            .send("Pyro.run", json!({ "steps": steps }), Some(&sid))
+                            .await
+                        {
+                            if let Some(reads) = bres.get("reads").and_then(Value::as_object) {
+                                for (i, r) in keys.iter().enumerate() {
+                                    let key = format!("b{i}");
+                                    if let Some(b) = reads.get(&key) {
+                                        let w = b.get("width").and_then(Value::as_f64).unwrap_or(0.0);
+                                        let h = b.get("height").and_then(Value::as_f64).unwrap_or(0.0);
+                                        if w > 0.0 && h > 0.0 {
+                                            boxes.push(AnnotationBox {
+                                                label: format!("@{r}"),
+                                                x: b.get("x").and_then(Value::as_f64).unwrap_or(0.0) * scale,
+                                                y: b.get("y").and_then(Value::as_f64).unwrap_or(0.0) * scale,
+                                                width: w * scale,
+                                                height: h * scale,
+                                            });
+                                        }
                                     }
                                 }
                             }
-                        }
-                    } else {
-                        // Fallback if any single ref disappeared between snapshot and box read.
-                        for r in selected {
-                            if let Ok(bres) = self
-                                .cdp
-                                .send(
-                                    "Pyro.run",
-                                    json!({ "steps": [{ "read": { "locator": { "ariaRef": r }, "read": "box", "as": "b", "timeout": 200 } }] }),
-                                    Some(&sid),
-                                )
-                                .await
-                            {
-                                if let Some(b) = bres.pointer("/reads/b") {
-                                    let w = b.get("width").and_then(Value::as_f64).unwrap_or(0.0);
-                                    let h = b.get("height").and_then(Value::as_f64).unwrap_or(0.0);
-                                    if w > 0.0 && h > 0.0 {
-                                        boxes.push(AnnotationBox {
-                                            label: format!("@{r}"),
-                                            x: b.get("x").and_then(Value::as_f64).unwrap_or(0.0) * scale,
-                                            y: b.get("y").and_then(Value::as_f64).unwrap_or(0.0) * scale,
-                                            width: w * scale,
-                                            height: h * scale,
-                                        });
+                        } else {
+                            for r in &keys {
+                                if let Ok(bres) = self
+                                    .cdp
+                                    .send(
+                                        "Pyro.run",
+                                        json!({ "steps": [{ "read": { "locator": { "ariaRef": r }, "read": "box", "as": "b", "timeout": 200 } }] }),
+                                        Some(&sid),
+                                    )
+                                    .await
+                                {
+                                    if let Some(b) = bres.pointer("/reads/b") {
+                                        let w = b.get("width").and_then(Value::as_f64).unwrap_or(0.0);
+                                        let h = b.get("height").and_then(Value::as_f64).unwrap_or(0.0);
+                                        if w > 0.0 && h > 0.0 {
+                                            boxes.push(AnnotationBox {
+                                                label: format!("@{r}"),
+                                                x: b.get("x").and_then(Value::as_f64).unwrap_or(0.0) * scale,
+                                                y: b.get("y").and_then(Value::as_f64).unwrap_or(0.0) * scale,
+                                                width: w * scale,
+                                                height: h * scale,
+                                            });
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
-                boxes
-            };
-            if use_raw_rgba {
-                let w = res.pointer("/pyro/width").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let h = res.pointer("/pyro/height").and_then(Value::as_u64).unwrap_or(0) as usize;
-                if w > 0 && h > 0 {
-                    bytes = annotate_rgba(&mut bytes, w, h, &boxes)?;
-                } else {
                     bytes = annotate_png(&bytes, &boxes)?;
                 }
-            } else {
-                bytes = annotate_png(&bytes, &boxes)?;
+                let sha = format!("{:x}", Sha256::digest(&bytes));
+                std::fs::write(&out_path, &bytes)
+                    .map_err(|e| format!("write '{}': {e}", out_path.display()))?;
+                (bytes.len(), sha)
             }
-        }
-
-        let sha = format!("{:x}", Sha256::digest(&bytes));
-        let path_arg = args
-            .get("path")
-            .and_then(Value::as_str)
-            .map(String::from)
-            .unwrap_or_else(|| "screenshot.png".to_string());
-        self.guard.caps.require("files", "screenshot")?;
-        let out_path = self.guard.resolve_output_path(&path_arg, cwd)?;
-        std::fs::write(&out_path, &bytes)
-            .map_err(|e| format!("write '{}': {e}", out_path.display()))?;
+        };
 
         let text = format!(
             "Saved screenshot: {} ({} bytes, sha256 {})",
             out_path.display(),
-            bytes.len(),
+            bytes_len,
             &sha[..12]
         );
         Ok(CommandResponse::ok(
@@ -1541,7 +1969,7 @@ impl AgentSession {
             text,
             json!({
                 "path": out_path.to_string_lossy(),
-                "bytes": bytes.len(),
+                "bytes": bytes_len,
                 "sha256": sha,
                 "annotated": annotate,
                 "viewport": { "width": self.viewport.0, "height": self.viewport.1 },
@@ -1743,26 +2171,55 @@ impl AgentSession {
         }
     }
 
-    async fn cmd_console(&mut self, id: u64, args: &Value) -> Result<CommandResponse, String> {
+    async fn cmd_console(&mut self, id: u64, args: &Value, want_data: bool) -> Result<CommandResponse, String> {
         let _ = self.sync_live_state().await;
         let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
         let tab = self.tabs.get_mut(self.active_tab).ok_or("no active tab")?;
-        let items: Vec<ConsoleItem> = tab.console.iter().cloned().collect();
-        if clear {
-            tab.console.clear();
+        if !want_data {
+            let mut text = String::with_capacity(tab.console.len() * 32);
+            for (i, c) in tab.console.iter().enumerate() {
+                if i > 0 {
+                    text.push('\n');
+                }
+                let _ = write!(text, "[{}] {}", c.level, c.text);
+            }
+            if clear {
+                tab.console.clear();
+            }
+            return Ok(CommandResponse::ok_untrusted(id, text, Value::Null));
         }
-        let text = items
-            .iter()
-            .map(|c| format!("[{}] {}", c.level, c.text))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let items: Vec<ConsoleItem> = if clear {
+            tab.console.drain(..).collect()
+        } else {
+            tab.console.iter().cloned().collect()
+        };
+        let mut text = String::with_capacity(items.len() * 32);
+        for (i, c) in items.iter().enumerate() {
+            if i > 0 {
+                text.push('\n');
+            }
+            let _ = write!(text, "[{}] {}", c.level, c.text);
+        }
         Ok(CommandResponse::ok_untrusted(id, text, json!({ "messages": items })))
     }
 
-    async fn cmd_errors(&mut self, id: u64, args: &Value) -> Result<CommandResponse, String> {
+    async fn cmd_errors(&mut self, id: u64, args: &Value, want_data: bool) -> Result<CommandResponse, String> {
         let _ = self.sync_live_state().await;
         let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
         let tab = self.tabs.get_mut(self.active_tab).ok_or("no active tab")?;
+        if !want_data {
+            let mut text = String::new();
+            for c in tab.console.iter().filter(|c| c.level == "error") {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&c.text);
+            }
+            if clear {
+                tab.console.retain(|c| c.level != "error");
+            }
+            return Ok(CommandResponse::ok_untrusted(id, text, Value::Null));
+        }
         let items: Vec<ConsoleItem> = tab
             .console
             .iter()
@@ -1772,33 +2229,58 @@ impl AgentSession {
         if clear {
             tab.console.retain(|c| c.level != "error");
         }
-        let text = items
-            .iter()
-            .map(|c| c.text.clone())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let mut text = String::with_capacity(items.len() * 32);
+        for (i, c) in items.iter().enumerate() {
+            if i > 0 {
+                text.push('\n');
+            }
+            text.push_str(&c.text);
+        }
         Ok(CommandResponse::ok_untrusted(id, text, json!({ "errors": items })))
     }
 
-    async fn cmd_network(&mut self, id: u64, args: &Value) -> Result<CommandResponse, String> {
+    async fn cmd_network(&mut self, id: u64, args: &Value, want_data: bool) -> Result<CommandResponse, String> {
         let _ = self.sync_live_state().await;
         let sub = args.get("sub").and_then(Value::as_str).unwrap_or("requests");
         match sub {
             "requests" => {
                 let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
                 let tab = self.tabs.get_mut(self.active_tab).ok_or("no active tab")?;
-                let items: Vec<NetworkItem> = tab.network.iter().cloned().collect();
-                if clear {
-                    tab.network.clear();
+                let format_net = |iter: std::collections::vec_deque::Iter<'_, NetworkItem>, cap: usize| {
+                    let mut text = String::with_capacity(cap);
+                    for (i, n) in iter.enumerate() {
+                        if i > 0 {
+                            text.push('\n');
+                        }
+                        text.push_str(&n.method);
+                        text.push(' ');
+                        text.push_str(&n.url);
+                        text.push_str(" [");
+                        if let Some(s) = n.status {
+                            let _ = write!(text, "{s}");
+                        } else if let Some(ref f) = n.failure {
+                            text.push_str(f);
+                        } else {
+                            text.push_str("pending");
+                        }
+                        text.push_str("] ");
+                        text.push_str(&n.resource_type);
+                    }
+                    text
+                };
+                if !want_data {
+                    let text = format_net(tab.network.iter(), tab.network.len() * 64);
+                    if clear {
+                        tab.network.clear();
+                    }
+                    return Ok(CommandResponse::ok_untrusted(id, text, Value::Null));
                 }
-                let text = items
-                    .iter()
-                    .map(|n| {
-                        let st = n.status.map(|s| s.to_string()).unwrap_or_else(|| n.failure.clone().unwrap_or_else(|| "pending".into()));
-                        format!("{} {} [{}] {}", n.method, n.url, st, n.resource_type)
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let text = format_net(tab.network.iter(), tab.network.len() * 64);
+                let items: Vec<NetworkItem> = if clear {
+                    tab.network.drain(..).collect()
+                } else {
+                    tab.network.iter().cloned().collect()
+                };
                 Ok(CommandResponse::ok_untrusted(id, text, json!({ "requests": items })))
             }
             "route" => {
@@ -1930,18 +2412,9 @@ impl AgentSession {
 
     async fn capture_storage_state(&mut self) -> Result<StorageState, String> {
         let sid = self.current_sid()?;
-        let cookies = self
-            .cdp
-            .send("Network.getCookies", json!({}), Some(&sid))
-            .await
-            .ok()
-            .and_then(|v| v.get("cookies").and_then(Value::as_array).cloned())
-            .unwrap_or_default();
-
-        let mut origins = Vec::new();
-        if let Ok(res) = self
-            .cdp
-            .send(
+        let (cookies_res, ls_res) = tokio::join!(
+            self.cdp.send("Network.getCookies", json!({}), Some(&sid)),
+            self.cdp.send(
                 "Pyro.run",
                 json!({
                     "steps": [{
@@ -1953,9 +2426,15 @@ impl AgentSession {
                     }]
                 }),
                 Some(&sid),
-            )
-            .await
-        {
+            ),
+        );
+        let cookies = cookies_res
+            .ok()
+            .and_then(|v| v.get("cookies").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+
+        let mut origins = Vec::new();
+        if let Ok(res) = ls_res {
             if let Some(ls) = res.pointer("/reads/ls") {
                 if let Some(origin) = ls.get("origin").and_then(Value::as_str) {
                     if origin != "null" && !origin.is_empty() {
@@ -1976,36 +2455,43 @@ impl AgentSession {
 
     async fn apply_storage_state(&mut self, state: &StorageState) -> Result<(), String> {
         let sid = self.current_sid()?;
-        if !state.cookies.is_empty() {
-            let _ = self
-                .cdp
-                .send("Network.setCookies", json!({ "cookies": state.cookies }), Some(&sid))
-                .await;
-        }
-        for orig in &state.origins {
-            if orig.local_storage.is_empty() {
-                continue;
-            }
-            let items_json = serde_json::to_string(&orig.local_storage).unwrap_or_else(|_| "[]".into());
-            let _ = self
-                .cdp
-                .send(
-                    "Pyro.run",
-                    json!({
-                        "steps": [{
-                            "eval": {
-                                "expression": format!(
-                                    "if (location.origin === {}) {{ for (const e of {items_json}) localStorage.setItem(e.name, e.value); }}",
-                                    serde_json::to_string(&orig.origin).unwrap()
-                                ),
-                                "timeout": 2000
-                            }
-                        }]
-                    }),
-                    Some(&sid),
-                )
-                .await;
-        }
+        let ls_steps: Vec<Value> = state
+            .origins
+            .iter()
+            .filter(|orig| !orig.local_storage.is_empty())
+            .map(|orig| {
+                let items_json =
+                    serde_json::to_string(&orig.local_storage).unwrap_or_else(|_| "[]".into());
+                let origin_json = serde_json::to_string(&orig.origin).unwrap();
+                json!({
+                    "eval": {
+                        "expression": format!(
+                            "if (location.origin === {origin_json}) {{ for (const e of {items_json}) localStorage.setItem(e.name, e.value); }}"
+                        ),
+                        "timeout": 2000
+                    }
+                })
+            })
+            .collect();
+
+        let (_, _) = tokio::join!(
+            async {
+                if !state.cookies.is_empty() {
+                    let _ = self
+                        .cdp
+                        .send("Network.setCookies", json!({ "cookies": state.cookies }), Some(&sid))
+                        .await;
+                }
+            },
+            async {
+                if !ls_steps.is_empty() {
+                    let _ = self
+                        .cdp
+                        .send("Pyro.run", json!({ "steps": ls_steps }), Some(&sid))
+                        .await;
+                }
+            },
+        );
         Ok(())
     }
 
@@ -2099,158 +2585,308 @@ impl AgentSession {
     }
 }
 
-fn handle_cdp_event(
-    ev: CdpEvent,
-    live: &Arc<Mutex<LiveEvents>>,
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FetchContinueParams<'a> {
+    request_id: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FetchFailParams<'a> {
+    request_id: &'a str,
+    error_reason: &'static str,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EvReqWillBeSent<'a> {
+    #[serde(borrow, default)]
+    request_id: Cow<'a, str>,
+    request: EvReqInner<'a>,
+    #[serde(rename = "type", borrow)]
+    rtype: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct EvReqInner<'a> {
+    #[serde(borrow)]
+    method: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    url: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EvRespReceived<'a> {
+    #[serde(borrow, default)]
+    request_id: Cow<'a, str>,
+    response: EvRespInner,
+}
+
+#[derive(Deserialize)]
+struct EvRespInner {
+    status: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EvLoadingFailed<'a> {
+    #[serde(borrow, default)]
+    request_id: Cow<'a, str>,
+    error_text: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EvFetchPaused<'a> {
+    #[serde(borrow, default)]
+    request_id: Cow<'a, str>,
+    request: EvFetchReqInner<'a>,
+}
+
+#[derive(Deserialize)]
+struct EvFetchReqInner<'a> {
+    #[serde(borrow, default)]
+    url: Cow<'a, str>,
+}
+
+#[derive(Deserialize)]
+struct EvConsoleCalled<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Option<Cow<'a, str>>,
+    #[serde(default)]
+    args: Vec<EvConsoleArg>,
+}
+
+#[derive(Deserialize)]
+struct EvConsoleArg {
+    value: Option<Value>,
+    description: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EvExceptionThrown<'a> {
+    #[serde(borrow)]
+    exception_details: Option<EvExceptionDetails<'a>>,
+}
+
+#[derive(Deserialize)]
+struct EvExceptionDetails<'a> {
+    #[serde(borrow)]
+    text: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    exception: Option<EvExceptionInner<'a>>,
+}
+
+#[derive(Deserialize)]
+struct EvExceptionInner<'a> {
+    #[serde(borrow)]
+    description: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EvDialogOpening {
+    #[serde(rename = "type")]
+    dialog_type: Option<String>,
+    message: Option<String>,
+    default_prompt: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EvTargetCreated<'a> {
+    #[serde(borrow)]
+    target_info: Option<EvTargetInfo<'a>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EvTargetInfo<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    target_id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    url: Option<Cow<'a, str>>,
+}
+
+fn handle_cdp_event_raw(
     cdp: &CdpClient,
+    method: &str,
+    session_id: Option<&str>,
+    params: &RawValue,
+    live: &Arc<Mutex<LiveEvents>>,
     origins: &crate::security::OriginPolicy,
 ) {
-    match ev.method.as_str() {
-        "Runtime.consoleAPICalled" => {
-            if let Some(sid) = ev.session_id {
-                let level = ev.params.get("type").and_then(Value::as_str).unwrap_or("log").to_string();
-                let text = ev
-                    .params
-                    .get("args")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .map(|a| {
-                                a.get("value")
-                                    .map(|v| match v {
-                                        Value::String(s) => s.clone(),
-                                        other => other.to_string(),
-                                    })
-                                    .or_else(|| a.get("description").and_then(Value::as_str).map(String::from))
-                                    .unwrap_or_default()
-                            })
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    })
-                    .unwrap_or_default();
-                let mut l = live.lock().unwrap();
-                let q = l.console_by_session.entry(sid).or_default();
-                if q.len() >= CONSOLE_LIMIT {
-                    q.pop_front();
-                }
-                q.push_back(ConsoleItem { level, text });
-            }
-        }
-        "Runtime.exceptionThrown" => {
-            if let Some(sid) = ev.session_id {
-                let text = ev
-                    .params
-                    .pointer("/exceptionDetails/exception/description")
-                    .or_else(|| ev.params.pointer("/exceptionDetails/text"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("Uncaught exception")
-                    .to_string();
-                let mut l = live.lock().unwrap();
-                let q = l.console_by_session.entry(sid).or_default();
-                if q.len() >= CONSOLE_LIMIT {
-                    q.pop_front();
-                }
-                q.push_back(ConsoleItem { level: "error".into(), text });
-            }
-        }
+    match method {
         "Network.requestWillBeSent" => {
-            if let Some(sid) = ev.session_id {
-                let req_id = ev.params.get("requestId").and_then(Value::as_str).unwrap_or("").to_string();
-                let method = ev.params.pointer("/request/method").and_then(Value::as_str).unwrap_or("GET").to_string();
-                let url = ev.params.pointer("/request/url").and_then(Value::as_str).unwrap_or("").to_string();
-                let rtype = ev.params.get("type").and_then(Value::as_str).unwrap_or("Other").to_string();
-                let mut l = live.lock().unwrap();
-                let q = l.network_by_session.entry(sid).or_default();
-                if q.len() >= REQUEST_LIMIT {
-                    q.pop_front();
+            if let Some(sid) = session_id {
+                if let Ok(ev) = serde_json::from_str::<EvReqWillBeSent<'_>>(params.get()) {
+                    let mut l = live.lock().unwrap();
+                    let q = match l.network_by_session.get_mut(sid) {
+                        Some(q) => q,
+                        None => l.network_by_session.entry(sid.to_string()).or_default(),
+                    };
+                    q.push(NetworkItem {
+                        request_id: ev.request_id.into_owned(),
+                        method: ev.request.method.map(Cow::into_owned).unwrap_or_else(|| "GET".into()),
+                        url: ev.request.url.map(Cow::into_owned).unwrap_or_default(),
+                        resource_type: ev.rtype.map(Cow::into_owned).unwrap_or_else(|| "Other".into()),
+                        status: None,
+                        failure: None,
+                    });
                 }
-                q.push_back(NetworkItem {
-                    request_id: req_id,
-                    method,
-                    url,
-                    resource_type: rtype,
-                    status: None,
-                    failure: None,
-                });
             }
         }
         "Network.responseReceived" => {
-            if let Some(sid) = ev.session_id {
-                let req_id = ev.params.get("requestId").and_then(Value::as_str).unwrap_or("");
-                let status = ev.params.pointer("/response/status").and_then(Value::as_u64);
-                let mut l = live.lock().unwrap();
-                if let Some(q) = l.network_by_session.get_mut(&sid) {
-                    if let Some(item) = q.iter_mut().rev().find(|n| n.request_id == req_id) {
-                        item.status = status;
+            if let Some(sid) = session_id {
+                if let Ok(ev) = serde_json::from_str::<EvRespReceived<'_>>(params.get()) {
+                    let mut l = live.lock().unwrap();
+                    if let Some(q) = l.network_by_session.get_mut(sid) {
+                        if let Some(item) = q.get_mut_by_id(ev.request_id.as_ref()) {
+                            item.status = ev.response.status;
+                        }
                     }
                 }
             }
         }
         "Network.loadingFailed" => {
-            if let Some(sid) = ev.session_id {
-                let req_id = ev.params.get("requestId").and_then(Value::as_str).unwrap_or("");
-                let err = ev.params.get("errorText").and_then(Value::as_str).map(String::from);
-                let mut l = live.lock().unwrap();
-                if let Some(q) = l.network_by_session.get_mut(&sid) {
-                    if let Some(item) = q.iter_mut().rev().find(|n| n.request_id == req_id) {
-                        item.failure = err;
-                    }
-                }
-            }
-        }
-        "Page.javascriptDialogOpening" => {
-            if let Some(sid) = ev.session_id {
-                let dlg = DialogState {
-                    dialog_type: ev.params.get("type").and_then(Value::as_str).unwrap_or("alert").to_string(),
-                    message: ev.params.get("message").and_then(Value::as_str).unwrap_or("").to_string(),
-                    default_prompt: ev.params.get("defaultPrompt").and_then(Value::as_str).map(String::from),
-                };
-                let mut l = live.lock().unwrap();
-                l.dialog_by_session.insert(sid, Some(dlg));
-            }
-        }
-        "Page.javascriptDialogClosed" => {
-            if let Some(sid) = ev.session_id {
-                let mut l = live.lock().unwrap();
-                l.dialog_by_session.insert(sid, None);
-            }
-        }
-        "Target.targetCreated" => {
-            if let Some(info) = ev.params.get("targetInfo") {
-                if info.get("type").and_then(Value::as_str) == Some("page") {
-                    if let Some(tid) = info.get("targetId").and_then(Value::as_str) {
-                        let url = info.get("url").and_then(Value::as_str).unwrap_or("about:blank").to_string();
-                        let mut l = live.lock().unwrap();
-                        l.new_targets.push((tid.to_string(), url));
+            if let Some(sid) = session_id {
+                if let Ok(ev) = serde_json::from_str::<EvLoadingFailed<'_>>(params.get()) {
+                    let mut l = live.lock().unwrap();
+                    if let Some(q) = l.network_by_session.get_mut(sid) {
+                        if let Some(item) = q.get_mut_by_id(ev.request_id.as_ref()) {
+                            item.failure = ev.error_text;
+                        }
                     }
                 }
             }
         }
         "Fetch.requestPaused" => {
-            if let Some(sid) = ev.session_id {
-                let req_id = ev.params.get("requestId").and_then(Value::as_str).unwrap_or("").to_string();
-                let url = ev.params.pointer("/request/url").and_then(Value::as_str).unwrap_or("");
-                let cdp = cdp.clone();
-                if origins.check(url).is_err() {
-                    {
-                        let mut l = live.lock().unwrap();
-                        l.pending_events.push(format!("Blocked request by origin policy: {url}"));
+            if let Some(sid) = session_id {
+                if let Ok(ev) = serde_json::from_str::<EvFetchPaused<'_>>(params.get()) {
+                    if origins.check(ev.request.url.as_ref()).is_err() {
+                        {
+                            let mut l = live.lock().unwrap();
+                            l.pending_events.push(format!(
+                                "Blocked request by origin policy: {}",
+                                ev.request.url
+                            ));
+                        }
+                        let _ = cdp.send_no_reply(
+                            "Fetch.failRequest",
+                            FetchFailParams {
+                                request_id: ev.request_id.as_ref(),
+                                error_reason: "BlockedByClient",
+                            },
+                            Some(sid),
+                        );
+                    } else {
+                        let _ = cdp.send_no_reply(
+                            "Fetch.continueRequest",
+                            FetchContinueParams {
+                                request_id: ev.request_id.as_ref(),
+                            },
+                            Some(sid),
+                        );
                     }
-                    tokio::spawn(async move {
-                        let _ = cdp
-                            .send(
-                                "Fetch.failRequest",
-                                json!({ "requestId": req_id, "errorReason": "BlockedByClient" }),
-                                Some(&sid),
-                            )
-                            .await;
-                    });
+                }
+            }
+        }
+        "Runtime.consoleAPICalled" => {
+            if let Some(sid) = session_id {
+                if let Ok(ev) = serde_json::from_str::<EvConsoleCalled<'_>>(params.get()) {
+                    let level = ev.kind.map(Cow::into_owned).unwrap_or_else(|| "log".into());
+                    let mut text = String::new();
+                    for (i, a) in ev.args.into_iter().enumerate() {
+                        if i > 0 {
+                            text.push(' ');
+                        }
+                        if let Some(v) = a.value {
+                            match v {
+                                Value::String(s) => text.push_str(&s),
+                                other => {
+                                    let _ = write!(text, "{other}");
+                                }
+                            }
+                        } else if let Some(d) = a.description {
+                            text.push_str(&d);
+                        }
+                    }
+                    let mut l = live.lock().unwrap();
+                    let q = match l.console_by_session.get_mut(sid) {
+                        Some(q) => q,
+                        None => l.console_by_session.entry(sid.to_string()).or_default(),
+                    };
+                    if q.len() >= CONSOLE_LIMIT {
+                        q.pop_front();
+                    }
+                    q.push_back(ConsoleItem { level, text });
+                }
+            }
+        }
+        "Runtime.exceptionThrown" => {
+            if let Some(sid) = session_id {
+                if let Ok(ev) = serde_json::from_str::<EvExceptionThrown<'_>>(params.get()) {
+                    let text = ev
+                        .exception_details
+                        .as_ref()
+                        .and_then(|d| {
+                            d.exception
+                                .as_ref()
+                                .and_then(|e| e.description.as_deref())
+                                .or(d.text.as_deref())
+                        })
+                        .unwrap_or("Uncaught exception")
+                        .to_string();
+                    let mut l = live.lock().unwrap();
+                    let q = match l.console_by_session.get_mut(sid) {
+                        Some(q) => q,
+                        None => l.console_by_session.entry(sid.to_string()).or_default(),
+                    };
+                    if q.len() >= CONSOLE_LIMIT {
+                        q.pop_front();
+                    }
+                    q.push_back(ConsoleItem { level: "error".into(), text });
+                }
+            }
+        }
+        "Page.javascriptDialogOpening" => {
+            if let Some(sid) = session_id {
+                if let Ok(ev) = serde_json::from_str::<EvDialogOpening>(params.get()) {
+                    let dlg = DialogState {
+                        dialog_type: ev.dialog_type.unwrap_or_else(|| "alert".into()),
+                        message: ev.message.unwrap_or_default(),
+                        default_prompt: ev.default_prompt,
+                    };
+                    let mut l = live.lock().unwrap();
+                    l.dialog_by_session.insert(sid.to_string(), Some(dlg));
+                }
+            }
+        }
+        "Page.javascriptDialogClosed" => {
+            if let Some(sid) = session_id {
+                let mut l = live.lock().unwrap();
+                if let Some(slot) = l.dialog_by_session.get_mut(sid) {
+                    *slot = None;
                 } else {
-                    tokio::spawn(async move {
-                        let _ = cdp
-                            .send("Fetch.continueRequest", json!({ "requestId": req_id }), Some(&sid))
-                            .await;
-                    });
+                    l.dialog_by_session.insert(sid.to_string(), None);
+                }
+            }
+        }
+        "Target.targetCreated" => {
+            if let Ok(ev) = serde_json::from_str::<EvTargetCreated<'_>>(params.get()) {
+                if let Some(info) = ev.target_info {
+                    if info.kind.as_deref() == Some("page") {
+                        if let Some(tid) = info.target_id {
+                            let url = info.url.map(Cow::into_owned).unwrap_or_else(|| "about:blank".into());
+                            let mut l = live.lock().unwrap();
+                            l.new_targets.push((tid.into_owned(), url));
+                        }
+                    }
                 }
             }
         }

@@ -97,16 +97,21 @@ pub fn annotate_rgba(rgba: &mut [u8], w: usize, h: usize, boxes: &[AnnotationBox
     Ok(out)
 }
 
+#[inline]
 fn fill_rect(rgba: &mut [u8], w: usize, h: usize, x0: usize, y0: usize, x1: usize, y1: usize, color: [u8; 4]) {
     let x_start = x0.min(w);
     let x_end = x1.min(w);
-    if x_start >= x_end {
+    let y_start = y0.min(h);
+    let y_end = y1.min(h);
+    if x_start >= x_end || y_start >= y_end {
         return;
     }
-    for y in y0.min(h)..y1.min(h) {
-        let row_start = (y * w + x_start) * 4;
-        let row_end = (y * w + x_end) * 4;
-        for px in rgba[row_start..row_end].chunks_exact_mut(4) {
+    let row_stride = w * 4;
+    let x_start_b = x_start * 4;
+    let x_end_b = x_end * 4;
+    for y in y_start..y_end {
+        let base = y * row_stride;
+        for px in rgba[base + x_start_b..base + x_end_b].chunks_exact_mut(4) {
             px.copy_from_slice(&color);
         }
     }
@@ -144,22 +149,58 @@ fn draw_text(
     scale: usize,
     color: [u8; 4],
 ) {
+    if scale == 0 || w == 0 || h == 0 || y >= h {
+        return;
+    }
+    let row_stride = w * 4;
+    let color2 = [
+        color[0], color[1], color[2], color[3], color[0], color[1], color[2], color[3],
+    ];
     for (ci, ch) in text.chars().enumerate() {
-        let glyph = glyph_5x7(ch);
         let gx = x + ci * (6 * scale);
-        for (row, bits) in glyph.iter().enumerate() {
-            for col in 0..5 {
-                if (bits >> (4 - col)) & 1 != 0 {
-                    fill_rect(
-                        rgba,
-                        w,
-                        h,
-                        gx + col * scale,
-                        y + row * scale,
-                        gx + (col + 1) * scale,
-                        y + (row + 1) * scale,
-                        color,
-                    );
+        if gx >= w {
+            break;
+        }
+        let glyph = glyph_5x7(ch);
+        if scale == 2 && gx + 10 <= w && y + 14 <= h {
+            for (row, &bits) in glyph.iter().enumerate() {
+                if bits == 0 {
+                    continue;
+                }
+                let r0 = (y + row * 2) * row_stride;
+                let r1 = r0 + row_stride;
+                for col in 0..5 {
+                    if (bits >> (4 - col)) & 1 != 0 {
+                        let px_off = (gx + col * 2) * 4;
+                        rgba[r0 + px_off..r0 + px_off + 8].copy_from_slice(&color2);
+                        rgba[r1 + px_off..r1 + px_off + 8].copy_from_slice(&color2);
+                    }
+                }
+            }
+        } else {
+            for (row, &bits) in glyph.iter().enumerate() {
+                if bits == 0 {
+                    continue;
+                }
+                let py0 = y + row * scale;
+                let py1 = (py0 + scale).min(h);
+                if py0 >= py1 {
+                    break;
+                }
+                for col in 0..5 {
+                    if (bits >> (4 - col)) & 1 != 0 {
+                        let px0 = gx + col * scale;
+                        let px1 = (px0 + scale).min(w);
+                        if px0 >= px1 {
+                            continue;
+                        }
+                        for py in py0..py1 {
+                            let off = py * row_stride;
+                            for px in rgba[off + px0 * 4..off + px1 * 4].chunks_exact_mut(4) {
+                                px.copy_from_slice(&color);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -183,5 +224,31 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
         '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
         _ => [0b00000; 7],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn annotate_rgba_draws_boxes_and_encodes_valid_png() {
+        let mut rgba = vec![255u8; 64 * 64 * 4];
+        let boxes = vec![AnnotationBox {
+            label: "@e1".into(),
+            x: 10.0,
+            y: 24.0,
+            width: 30.0,
+            height: 20.0,
+        }];
+        let png = annotate_rgba(&mut rgba, 64, 64, &boxes).unwrap();
+        // Verify border pixel is crimson (#e11d48)
+        let off = (24 * 64 + 10) * 4;
+        assert_eq!(&rgba[off..off + 4], &[225, 29, 72, 255]);
+        // Verify PNG decodes cleanly back to 64x64
+        let decoder = png::Decoder::new(Cursor::new(&png));
+        let reader = decoder.read_info().unwrap();
+        assert_eq!(reader.info().width, 64);
+        assert_eq!(reader.info().height, 64);
     }
 }

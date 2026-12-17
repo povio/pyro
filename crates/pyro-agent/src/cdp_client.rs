@@ -4,17 +4,28 @@
 //! loopback server (`ws://127.0.0.1:<port>/`) and to remote `--ws <url>`
 //! endpoints (`ws://...` or `http://host:port` via `/json/version`).
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
-use serde::Serialize;
+use serde::de::{DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use url::Url;
+
+const MAX_RETAINED_BUF: usize = 256 * 1024;
+const SHRINK_BUF_TO: usize = 64 * 1024;
+const FRAME_HEADER_SLACK: usize = 14;
+
+/// Empty JSON object `{}` for parameterless CDP methods without allocating a `Value::Object`.
+#[derive(Serialize)]
+pub struct EmptyParams {}
 
 /// A CDP event received from the server.
 #[derive(Debug, Clone)]
@@ -24,20 +35,35 @@ pub struct CdpEvent {
     pub session_id: Option<String>,
 }
 
+/// Synchronous direct event callback invoked on the WebSocket reader task with borrowed
+/// `(client, method, session_id, params_raw)` — avoids `serde_json::Value` DOM construction,
+/// `broadcast::channel` deep-cloning, and extra Tokio task wakeups.
+pub type RawEventHandler = Box<dyn Fn(&CdpClient, &str, Option<&str>, &RawValue) + Send + 'static>;
+
+type PendingWaiter = oneshot::Sender<Result<Vec<u8>, String>>;
+type PendingList = Vec<(u64, PendingWaiter)>;
+
+/// Pre-framed masked RFC 6455 message: valid bytes are `&buf[start..]`.
+struct OutboundFrame {
+    buf: Vec<u8>,
+    start: usize,
+}
+
 /// Async handle to a CDP WebSocket connection.
 #[derive(Clone)]
 pub struct CdpClient {
     next_id: Arc<AtomicU64>,
-    tx: mpsc::UnboundedSender<Vec<u8>>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
+    rng_state: Arc<AtomicU64>,
+    tx: mpsc::UnboundedSender<OutboundFrame>,
+    pending: Arc<Mutex<PendingList>>,
     events: broadcast::Sender<CdpEvent>,
 }
 
 #[derive(Serialize)]
-struct CdpRequest<'a> {
+struct CdpRequest<'a, P: Serialize> {
     id: u64,
     method: &'a str,
-    params: Value,
+    params: P,
     #[serde(skip_serializing_if = "Option::is_none", rename = "sessionId")]
     session_id: Option<&'a str>,
 }
@@ -45,6 +71,24 @@ struct CdpRequest<'a> {
 impl CdpClient {
     /// Connect to a `ws://...` URL, or resolve `http://host:port` via `/json/version`.
     pub async fn connect(endpoint: &str) -> Result<Self, String> {
+        Self::connect_with_handler(endpoint, None, None).await
+    }
+
+    /// Connect with an optional event method filter. Events for which `filter(method)`
+    /// returns `false` skip `params` JSON parsing and broadcast delivery.
+    pub async fn connect_with_filter(
+        endpoint: &str,
+        event_filter: Option<fn(&str) -> bool>,
+    ) -> Result<Self, String> {
+        Self::connect_with_handler(endpoint, event_filter, None).await
+    }
+
+    /// Connect with an optional event method filter and direct synchronous raw-JSON event handler.
+    pub async fn connect_with_handler(
+        endpoint: &str,
+        event_filter: Option<fn(&str) -> bool>,
+        event_handler: Option<RawEventHandler>,
+    ) -> Result<Self, String> {
         let ws_url = if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
             discover_ws_url(endpoint).await?
         } else {
@@ -85,7 +129,7 @@ impl CdpClient {
             .map_err(|e| format!("ws handshake write: {e}"))?;
 
         let (read_half, mut write_half) = stream.into_split();
-        let mut reader = BufReader::new(read_half);
+        let mut reader = BufReader::with_capacity(64 * 1024, read_half);
 
         // Read HTTP status line + headers until empty line.
         let mut status_line = String::new();
@@ -96,38 +140,69 @@ impl CdpClient {
         if !status_line.contains("101") {
             return Err(format!("ws upgrade rejected: {}", status_line.trim()));
         }
+        let mut hdr_line = String::new();
         loop {
-            let mut line = String::new();
+            hdr_line.clear();
             let n = reader
-                .read_line(&mut line)
+                .read_line(&mut hdr_line)
                 .await
                 .map_err(|e| format!("ws handshake header read: {e}"))?;
-            if n == 0 || line == "\r\n" || line == "\n" {
+            if n == 0 || hdr_line == "\r\n" || hdr_line == "\n" {
                 break;
             }
         }
 
-        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (pong_tx, mut pong_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let mut seed_bytes = [0u8; 8];
+        let _ = getrandom::fill(&mut seed_bytes);
+        let rng_state = Arc::new(AtomicU64::new(u64::from_ne_bytes(seed_bytes) | 1));
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<OutboundFrame>();
+        let (pong_tx, mut pong_rx) = mpsc::unbounded_channel::<OutboundFrame>();
+        let pending: Arc<Mutex<PendingList>> = Arc::new(Mutex::new(Vec::with_capacity(8)));
         let (events, _) = broadcast::channel::<CdpEvent>(1024);
 
-        // Writer task: sends masked RFC 6455 text/pong frames using a reusable buffer.
+        let client = Self {
+            next_id: Arc::new(AtomicU64::new(1)),
+            rng_state: rng_state.clone(),
+            tx,
+            pending: pending.clone(),
+            events: events.clone(),
+        };
+
+        // Writer task: writes pre-framed messages directly with zero copy for single frames,
+        // and coalesces queued pipelined frames into one write syscall.
         tokio::spawn(async move {
-            let mut frame_buf: Vec<u8> = Vec::with_capacity(4096);
-            let mut seed_bytes = [0u8; 8];
-            let _ = getrandom::fill(&mut seed_bytes);
-            let mut rng_state = u64::from_ne_bytes(seed_bytes) | 1;
+            let mut coalesce_buf: Vec<u8> = Vec::new();
             loop {
                 tokio::select! {
-                    Some(text) = rx.recv() => {
-                        if write_client_frame(&mut write_half, &mut frame_buf, &mut rng_state, 0x1, &text).await.is_err() {
-                            break;
+                    Some(first) = rx.recv() => {
+                        match rx.try_recv() {
+                            Err(_) => {
+                                if write_half.write_all(&first.buf[first.start..]).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(second) => {
+                                coalesce_buf.clear();
+                                coalesce_buf.extend_from_slice(&first.buf[first.start..]);
+                                coalesce_buf.extend_from_slice(&second.buf[second.start..]);
+                                while coalesce_buf.len() < 64 * 1024 {
+                                    match rx.try_recv() {
+                                        Ok(next) => coalesce_buf.extend_from_slice(&next.buf[next.start..]),
+                                        Err(_) => break,
+                                    }
+                                }
+                                if write_half.write_all(&coalesce_buf).await.is_err() {
+                                    break;
+                                }
+                                if coalesce_buf.capacity() > MAX_RETAINED_BUF {
+                                    coalesce_buf = Vec::new();
+                                }
+                            }
                         }
                     }
-                    Some(payload) = pong_rx.recv() => {
-                        if write_client_frame(&mut write_half, &mut frame_buf, &mut rng_state, 0xA, &payload).await.is_err() {
+                    Some(pong) = pong_rx.recv() => {
+                        if write_half.write_all(&pong.buf[pong.start..]).await.is_err() {
                             break;
                         }
                     }
@@ -137,8 +212,7 @@ impl CdpClient {
         });
 
         // Reader task: decodes server frames and dispatches replies/events.
-        let pending_r = pending.clone();
-        let events_r = events.clone();
+        let client_r = client.clone();
         tokio::spawn(async move {
             let mut payload_buf: Vec<u8> = Vec::with_capacity(4096);
             let mut frag_buf: Vec<u8> = Vec::new();
@@ -147,13 +221,23 @@ impl CdpClient {
                 match opcode {
                     0x8 => break, // Close
                     0x9 => {
-                        let _ = pong_tx.send(payload_buf.clone());
+                        let mask = next_mask_atomic(&client_r.rng_state);
+                        let mut buf = Vec::with_capacity(FRAME_HEADER_SLACK + payload_buf.len());
+                        buf.resize(FRAME_HEADER_SLACK, 0);
+                        buf.extend_from_slice(&payload_buf);
+                        let start = finalize_client_frame(&mut buf, 0xA, mask);
+                        let _ = pong_tx.send(OutboundFrame { buf, start });
                         continue;
                     }
                     0xA => continue, // Pong
                     0x1 | 0x2 => {
                         if fin {
-                            dispatch_cdp_message(&payload_buf, &pending_r, &events_r);
+                            dispatch_cdp_message(
+                                &mut payload_buf,
+                                &client_r,
+                                event_filter,
+                                event_handler.as_deref(),
+                            );
                         } else {
                             frag_buf.clear();
                             frag_buf.extend_from_slice(&payload_buf);
@@ -164,108 +248,430 @@ impl CdpClient {
                         frag_buf.extend_from_slice(&payload_buf);
                         if fin {
                             in_frag = false;
-                            let msg = std::mem::take(&mut frag_buf);
-                            dispatch_cdp_message(&msg, &pending_r, &events_r);
+                            dispatch_cdp_message(
+                                &mut frag_buf,
+                                &client_r,
+                                event_filter,
+                                event_handler.as_deref(),
+                            );
+                            frag_buf.clear();
+                            if frag_buf.capacity() > MAX_RETAINED_BUF {
+                                frag_buf.shrink_to(SHRINK_BUF_TO);
+                            }
                         }
                     }
                     _ => {}
                 }
+                if payload_buf.capacity() > MAX_RETAINED_BUF {
+                    payload_buf.clear();
+                    payload_buf.shrink_to(SHRINK_BUF_TO);
+                }
             }
             // Fail any in-flight waiters on disconnect.
-            if let Ok(mut map) = pending_r.lock() {
-                for (_, waiter) in map.drain() {
+            if let Ok(mut list) = client_r.pending.lock() {
+                for (_, waiter) in list.drain(..) {
                     let _ = waiter.send(Err("CDP connection closed".into()));
                 }
             }
         });
 
-        Ok(Self {
-            next_id: Arc::new(AtomicU64::new(1)),
-            tx,
-            pending,
-            events,
-        })
+        Ok(client)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<CdpEvent> {
         self.events.subscribe()
     }
 
-    /// Send a CDP command and await its `result` object.
-    pub async fn send(
+    fn build_request_frame<P: Serialize>(
         &self,
+        id: u64,
         method: &str,
-        params: Value,
+        params: P,
         session_id: Option<&str>,
-    ) -> Result<Value, String> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+    ) -> Result<OutboundFrame, String> {
         let req = CdpRequest {
             id,
             method,
             params,
             session_id,
         };
-        let raw = serde_json::to_vec(&req).map_err(|e| format!("serialize CDP: {e}"))?;
+        let mut buf = Vec::with_capacity(512);
+        buf.resize(FRAME_HEADER_SLACK, 0);
+        serde_json::to_writer(&mut buf, &req).map_err(|e| format!("serialize CDP: {e}"))?;
+        let mask = next_mask_atomic(&self.rng_state);
+        let start = finalize_client_frame(&mut buf, 0x1, mask);
+        Ok(OutboundFrame { buf, start })
+    }
+
+    /// Fire-and-forget CDP command (no waiter registration, no `oneshot`, no task spawn).
+    pub fn send_no_reply<P: Serialize>(
+        &self,
+        method: &str,
+        params: P,
+        session_id: Option<&str>,
+    ) -> Result<(), String> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let frame = self.build_request_frame(id, method, params, session_id)?;
+        self.tx
+            .send(frame)
+            .map_err(|_| "CDP connection closed".to_string())
+    }
+
+    /// Send a CDP command and await the raw JSON-RPC reply envelope bytes (zero intermediate parse/copy).
+    pub async fn send_reply_bytes<P: Serialize>(
+        &self,
+        method: &str,
+        params: P,
+        session_id: Option<&str>,
+    ) -> Result<Vec<u8>, String> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let frame = self.build_request_frame(id, method, params, session_id)?;
         let (tx, rx) = oneshot::channel();
         self.pending
             .lock()
             .map_err(|_| "CDP pending lock poisoned".to_string())?
-            .insert(id, tx);
-        if self.tx.send(raw).is_err() {
-            if let Ok(mut map) = self.pending.lock() {
-                map.remove(&id);
+            .push((id, tx));
+        if self.tx.send(frame).is_err() {
+            if let Ok(mut list) = self.pending.lock() {
+                if let Some(pos) = list.iter().position(|(k, _)| *k == id) {
+                    list.swap_remove(pos);
+                }
             }
             return Err("CDP connection closed".into());
         }
         rx.await.map_err(|_| "CDP connection closed".to_string())?
     }
+
+    /// Send a CDP command and await its raw JSON `result` without parsing into a `Value` tree.
+    pub async fn send_raw<P: Serialize>(
+        &self,
+        method: &str,
+        params: P,
+        session_id: Option<&str>,
+    ) -> Result<Box<RawValue>, String> {
+        let bytes = self.send_reply_bytes(method, params, session_id).await?;
+        Ok(decode_cdp_reply_opt::<Box<RawValue>>(&bytes, method)?
+            .unwrap_or_else(|| RawValue::from_string("null".to_string()).unwrap()))
+    }
+
+    /// Send a CDP command and deserialize its `result` directly into `R` in a single pass.
+    pub async fn send_typed<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: P,
+        session_id: Option<&str>,
+    ) -> Result<R, String> {
+        let bytes = self.send_reply_bytes(method, params, session_id).await?;
+        decode_cdp_reply(&bytes, method)
+    }
+
+    /// Send a CDP command and await its `result` as a dynamic `serde_json::Value` in a single pass.
+    pub async fn send<P: Serialize>(
+        &self,
+        method: &str,
+        params: P,
+        session_id: Option<&str>,
+    ) -> Result<Value, String> {
+        let bytes = self.send_reply_bytes(method, params, session_id).await?;
+        Ok(decode_cdp_reply_opt::<Value>(&bytes, method)?.unwrap_or(Value::Null))
+    }
+}
+
+#[derive(Deserialize)]
+struct CdpErrorObj {
+    message: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CdpReplyEnvelope<R> {
+    result: Option<R>,
+    error: Option<CdpErrorObj>,
+}
+
+/// Decode a raw CDP JSON-RPC reply envelope directly into `Option<R>` in a single pass.
+pub fn decode_cdp_reply_opt<R: DeserializeOwned>(
+    bytes: &[u8],
+    method: &str,
+) -> Result<Option<R>, String> {
+    let env: CdpReplyEnvelope<R> = serde_json::from_slice(bytes)
+        .map_err(|e| format!("parse CDP reply for {method}: {e}"))?;
+    if let Some(err) = env.error {
+        return Err(err.message.unwrap_or_else(|| "CDP error".to_string()));
+    }
+    Ok(env.result)
+}
+
+/// Decode a raw CDP JSON-RPC reply envelope directly into `R` in a single pass.
+pub fn decode_cdp_reply<R: DeserializeOwned>(bytes: &[u8], method: &str) -> Result<R, String> {
+    decode_cdp_reply_opt(bytes, method)?
+        .ok_or_else(|| format!("CDP reply for {method} missing result"))
+}
+
+enum CdpIncoming<'de> {
+    Reply {
+        id: u64,
+    },
+    Event {
+        method: Cow<'de, str>,
+        params: Option<&'de RawValue>,
+        session_id: Option<Cow<'de, str>>,
+    },
+    Ignored,
+}
+
+struct CdpIncomingSeed {
+    want_events: bool,
+    event_filter: Option<fn(&str) -> bool>,
+}
+
+impl<'de> DeserializeSeed<'de> for CdpIncomingSeed {
+    type Value = CdpIncoming<'de>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for CdpIncomingSeed {
+    type Value = CdpIncoming<'de>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a CDP JSON-RPC object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut id: Option<u64> = None;
+        let mut method: Option<Cow<'de, str>> = None;
+        let mut method_ignored = false;
+        let mut params: Option<&'de RawValue> = None;
+        let mut session_id: Option<Cow<'de, str>> = None;
+
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            match key.as_ref() {
+                "id" => {
+                    id = map.next_value::<Option<u64>>()?;
+                }
+                "method" => {
+                    if !self.want_events {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                        method_ignored = true;
+                    } else {
+                        let m = map.next_value::<Cow<'de, str>>()?;
+                        if self.event_filter.is_some_and(|f| !f(m.as_ref())) {
+                            method_ignored = true;
+                        } else {
+                            method = Some(m);
+                        }
+                    }
+                }
+                "params" => {
+                    if !self.want_events || method_ignored {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    } else {
+                        params = Some(map.next_value::<&'de RawValue>()?);
+                    }
+                }
+                "sessionId" => {
+                    if !self.want_events || method_ignored {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    } else {
+                        session_id = map.next_value::<Option<Cow<'de, str>>>()?;
+                    }
+                }
+                _ => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+
+        if let Some(id) = id {
+            Ok(CdpIncoming::Reply { id })
+        } else if !method_ignored {
+            if let Some(method) = method {
+                Ok(CdpIncoming::Event {
+                    method,
+                    params,
+                    session_id,
+                })
+            } else {
+                Ok(CdpIncoming::Ignored)
+            }
+        } else {
+            Ok(CdpIncoming::Ignored)
+        }
+    }
+}
+
+/// Fast-path O(1) prefix peek for standard JSON-RPC replies `{"id":<u64>,...}`.
+#[inline]
+fn peek_leading_reply_id(data: &[u8]) -> Option<u64> {
+    let mut i = 0;
+    let len = data.len();
+    while i < len && matches!(data[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    if i >= len || data[i] != b'{' {
+        return None;
+    }
+    i += 1;
+    while i < len && matches!(data[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    if i + 4 > len || &data[i..i + 4] != b"\"id\"" {
+        return None;
+    }
+    i += 4;
+    while i < len && matches!(data[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    if i >= len || data[i] != b':' {
+        return None;
+    }
+    i += 1;
+    while i < len && matches!(data[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    let start = i;
+    let mut id: u64 = 0;
+    while i < len && data[i].is_ascii_digit() {
+        id = id.checked_mul(10)?.checked_add((data[i] - b'0') as u64)?;
+        i += 1;
+    }
+    if i == start || i >= len {
+        return None;
+    }
+    if !matches!(data[i], b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n') {
+        return None;
+    }
+    Some(id)
+}
+
+/// Fast-path O(1) prefix peek for standard CDP events `{"method":"<ascii>",...}`.
+#[inline]
+fn peek_leading_event_method(data: &[u8]) -> Option<&str> {
+    let mut i = 0;
+    let len = data.len();
+    while i < len && matches!(data[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    if i >= len || data[i] != b'{' {
+        return None;
+    }
+    i += 1;
+    while i < len && matches!(data[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    if i + 8 > len || &data[i..i + 8] != b"\"method\"" {
+        return None;
+    }
+    i += 8;
+    while i < len && matches!(data[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    if i >= len || data[i] != b':' {
+        return None;
+    }
+    i += 1;
+    while i < len && matches!(data[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    if i >= len || data[i] != b'"' {
+        return None;
+    }
+    i += 1;
+    let start = i;
+    while i < len {
+        let b = data[i];
+        if b == b'"' {
+            return std::str::from_utf8(&data[start..i]).ok();
+        }
+        if b == b'\\' || b < 0x20 || b >= 0x80 {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn deliver_reply_bytes(payload: &mut Vec<u8>, client: &CdpClient, id: u64) {
+    let waiter = client.pending.lock().ok().and_then(|mut list| {
+        let pos = list.iter().position(|(k, _)| *k == id)?;
+        Some(list.swap_remove(pos).1)
+    });
+    if let Some(waiter) = waiter {
+        // Transfer large buffers (e.g. 120 KB snapshots) with zero memcpy;
+        // clone tiny replies so the reader's 4 KB buffer stays warm.
+        let owned = if payload.len() > 512 {
+            std::mem::replace(payload, Vec::with_capacity(4096))
+        } else {
+            payload.clone()
+        };
+        let _ = waiter.send(Ok(owned));
+    }
 }
 
 fn dispatch_cdp_message(
-    payload: &[u8],
-    pending: &Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
-    events: &broadcast::Sender<CdpEvent>,
+    payload: &mut Vec<u8>,
+    client: &CdpClient,
+    event_filter: Option<fn(&str) -> bool>,
+    event_handler: Option<&(dyn Fn(&CdpClient, &str, Option<&str>, &RawValue) + Send + 'static)>,
 ) {
-    let Ok(mut val) = serde_json::from_slice::<Value>(payload) else {
+    // Fast path 1: standard JSON-RPC reply `{"id":<u64>,...}` — skip reader-side JSON parsing
+    // completely so the caller parses directly into its target type in one pass.
+    if let Some(id) = peek_leading_reply_id(payload) {
+        deliver_reply_bytes(payload, client, id);
+        return;
+    }
+
+    let has_broadcast = client.events.receiver_count() > 0;
+    let want_events = event_handler.is_some() || has_broadcast;
+
+    // Fast path 2: unhandled noisy event `{"method":"...",...}` — drop in O(1) without scanning body.
+    if let Some(method) = peek_leading_event_method(payload) {
+        if !want_events || event_filter.is_some_and(|f| !f(method)) {
+            return;
+        }
+    }
+
+    let seed = CdpIncomingSeed {
+        want_events,
+        event_filter,
+    };
+    let mut de = serde_json::Deserializer::from_slice(payload);
+    let Ok(msg) = seed.deserialize(&mut de) else {
         return;
     };
-    if let Some(id) = val.get("id").and_then(Value::as_u64) {
-        let waiter = pending.lock().ok().and_then(|mut m| m.remove(&id));
-        if let Some(waiter) = waiter {
-            if let Some(err) = val.get("error") {
-                let msg = err
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("CDP error")
-                    .to_string();
-                let _ = waiter.send(Err(msg));
-            } else {
-                let result = val
-                    .as_object_mut()
-                    .and_then(|o| o.remove("result"))
-                    .unwrap_or(Value::Null);
-                let _ = waiter.send(Ok(result));
-            }
+    match msg {
+        CdpIncoming::Reply { id } => {
+            deliver_reply_bytes(payload, client, id);
         }
-    } else if let Some(method) = val.get("method").and_then(Value::as_str) {
-        let method = method.to_string();
-        let obj = val.as_object_mut();
-        let (params, session_id) = match obj {
-            Some(o) => (
-                o.remove("params").unwrap_or(Value::Null),
-                o.remove("sessionId").and_then(|v| match v {
-                    Value::String(s) => Some(s),
-                    _ => None,
-                }),
-            ),
-            None => (Value::Null, None),
-        };
-        let ev = CdpEvent {
+        CdpIncoming::Event {
             method,
             params,
             session_id,
-        };
-        let _ = events.send(ev);
+        } => {
+            let null_raw;
+            let raw_ref: &RawValue = match params {
+                Some(r) => r,
+                None => {
+                    null_raw = RawValue::from_string("null".to_string()).unwrap();
+                    null_raw.as_ref()
+                }
+            };
+            if let Some(handler) = event_handler {
+                handler(client, method.as_ref(), session_id.as_deref(), raw_ref);
+            }
+            if has_broadcast {
+                let params_val = serde_json::from_str::<Value>(raw_ref.get()).unwrap_or(Value::Null);
+                let _ = client.events.send(CdpEvent {
+                    method: method.into_owned(),
+                    params: params_val,
+                    session_id: session_id.map(Cow::into_owned),
+                });
+            }
+        }
+        CdpIncoming::Ignored => {}
     }
 }
 
@@ -294,9 +700,8 @@ async fn discover_ws_url(http_url: &str) -> Result<String, String> {
 }
 
 #[inline]
-fn next_mask(state: &mut u64) -> [u8; 4] {
-    *state = state.wrapping_add(0x9e3779b97f4a7c15);
-    let mut z = *state;
+fn next_mask_atomic(state: &AtomicU64) -> [u8; 4] {
+    let mut z = state.fetch_add(0x9e3779b97f4a7c15, Ordering::Relaxed);
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
     z ^= z >> 31;
@@ -321,32 +726,35 @@ fn xor_mask_in_place(buf: &mut [u8], mask: [u8; 4]) {
     }
 }
 
-async fn write_client_frame<W: AsyncWriteExt + Unpin>(
-    w: &mut W,
-    frame_buf: &mut Vec<u8>,
-    rng_state: &mut u64,
-    opcode: u8,
-    payload: &[u8],
-) -> std::io::Result<()> {
-    let mask = next_mask(rng_state);
-    let len = payload.len();
-    frame_buf.clear();
-    frame_buf.reserve(14 + len);
-    frame_buf.push(0x80 | (opcode & 0x0F));
-    if len < 126 {
-        frame_buf.push(0x80 | (len as u8));
+/// Write the RFC 6455 client frame header into the 14-byte slack prefix of `buf`
+/// (payload occupies `buf[FRAME_HEADER_SLACK..]`), mask the payload in-place,
+/// and return the starting byte index of the complete frame.
+#[inline]
+fn finalize_client_frame(buf: &mut [u8], opcode: u8, mask: [u8; 4]) -> usize {
+    let len = buf.len() - FRAME_HEADER_SLACK;
+    let start = if len < 126 {
+        let s = FRAME_HEADER_SLACK - 6;
+        buf[s] = 0x80 | (opcode & 0x0F);
+        buf[s + 1] = 0x80 | (len as u8);
+        buf[s + 2..s + 6].copy_from_slice(&mask);
+        s
     } else if len <= 0xFFFF {
-        frame_buf.push(0x80 | 126);
-        frame_buf.extend_from_slice(&(len as u16).to_be_bytes());
+        let s = FRAME_HEADER_SLACK - 8;
+        buf[s] = 0x80 | (opcode & 0x0F);
+        buf[s + 1] = 0x80 | 126;
+        buf[s + 2..s + 4].copy_from_slice(&(len as u16).to_be_bytes());
+        buf[s + 4..s + 8].copy_from_slice(&mask);
+        s
     } else {
-        frame_buf.push(0x80 | 127);
-        frame_buf.extend_from_slice(&(len as u64).to_be_bytes());
-    }
-    frame_buf.extend_from_slice(&mask);
-    let payload_start = frame_buf.len();
-    frame_buf.extend_from_slice(payload);
-    xor_mask_in_place(&mut frame_buf[payload_start..], mask);
-    w.write_all(frame_buf).await
+        let s = FRAME_HEADER_SLACK - 14;
+        buf[s] = 0x80 | (opcode & 0x0F);
+        buf[s + 1] = 0x80 | 127;
+        buf[s + 2..s + 10].copy_from_slice(&(len as u64).to_be_bytes());
+        buf[s + 10..s + 14].copy_from_slice(&mask);
+        s
+    };
+    xor_mask_in_place(&mut buf[FRAME_HEADER_SLACK..], mask);
+    start
 }
 
 async fn read_server_frame<R: AsyncReadExt + Unpin>(
@@ -386,4 +794,55 @@ async fn read_server_frame<R: AsyncReadExt + Unpin>(
         xor_mask_in_place(payload, m);
     }
     Ok(Some((fin, opcode)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peek_leading_reply_id_parses_standard_and_skips_nonstandard() {
+        assert_eq!(peek_leading_reply_id(br#"{"id":42,"result":{}}"#), Some(42));
+        assert_eq!(peek_leading_reply_id(b" \n { \"id\" : 9001 } "), Some(9001));
+        assert_eq!(peek_leading_reply_id(br#"{"result":{},"id":42}"#), None);
+        assert_eq!(peek_leading_reply_id(br#"{"method":"Page.loadEventFired"}"#), None);
+        assert_eq!(peek_leading_reply_id(br#"{"id":"42"}"#), None);
+    }
+
+    #[test]
+    fn peek_leading_event_method_parses_ascii_and_falls_back_on_escapes() {
+        assert_eq!(
+            peek_leading_event_method(br#"{"method":"Network.dataReceived","params":{}}"#),
+            Some("Network.dataReceived")
+        );
+        assert_eq!(
+            peek_leading_event_method(b" { \"method\" : \"DOM.setChildNodes\" }"),
+            Some("DOM.setChildNodes")
+        );
+        assert_eq!(
+            peek_leading_event_method(br#"{"method":"DOM.\u0041","params":{}}"#),
+            None
+        );
+        assert_eq!(peek_leading_event_method(br#"{"id":1,"result":{}}"#), None);
+    }
+
+    #[test]
+    fn decode_cdp_reply_handles_result_and_error() {
+        #[derive(Deserialize, PartialEq, Debug)]
+        struct Res {
+            ok: bool,
+        }
+        let ok: Res = decode_cdp_reply(br#"{"id":1,"result":{"ok":true}}"#, "Test").unwrap();
+        assert_eq!(ok, Res { ok: true });
+
+        let err = decode_cdp_reply::<Res>(
+            br#"{"id":1,"error":{"code":-32000,"message":"boom"}}"#,
+            "Test",
+        )
+        .unwrap_err();
+        assert_eq!(err, "boom");
+
+        let none: Option<Res> = decode_cdp_reply_opt(br#"{"id":1}"#, "Test").unwrap();
+        assert_eq!(none, None);
+    }
 }
