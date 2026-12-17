@@ -39,9 +39,6 @@
 //! - responses carrying `Set-Cookie`;
 //! - persistence across processes.
 
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
-
 use bytes::Bytes;
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::{StatusCode, Version};
@@ -261,6 +258,7 @@ fn parse_request_range(headers: &HeaderMap) -> Option<ByteRange> {
 
 struct Entry {
     id: u64,
+    lru_slot: u32,
     vary: Vec<(HeaderName, Option<String>)>,
     status: StatusCode,
     headers: HeaderMap,
@@ -360,6 +358,7 @@ impl Entry {
 
     /// Whether this entry answers a request of `request`'s kind (partition, credentials, `Vary`).
     /// (A private cache never has `None` here: [`HttpCache::lookup`] and `insert` refuse it.)
+    #[inline]
     fn serves(&self, partition: Option<&str>, request: &HeaderMap, credentialed: bool) -> bool {
         self.credentialed == credentialed && self.partition.as_deref() == partition && self.matches(request)
     }
@@ -369,8 +368,10 @@ impl Entry {
         self.has_validators
     }
 
+    #[inline]
     fn matches(&self, request: &HeaderMap) -> bool {
-        self.vary.iter().all(|(name, expected)| header_value_matches(request, name, expected.as_deref()))
+        self.vary.is_empty()
+            || self.vary.iter().all(|(name, expected)| header_value_matches(request, name, expected.as_deref()))
     }
 
     fn cached(&self, age: f64) -> Cached {
@@ -456,6 +457,133 @@ impl Entry {
     }
 }
 
+const LRU_NONE: u32 = u32::MAX;
+
+struct LruNode {
+    key: String,
+    id: u64,
+    prev: u32,
+    next: u32,
+}
+
+#[derive(Default)]
+struct LruList {
+    nodes: Vec<LruNode>,
+    free: Vec<u32>,
+    head: u32, // MRU
+    tail: u32, // LRU
+}
+
+impl LruList {
+    fn new() -> Self {
+        Self { nodes: Vec::new(), free: Vec::new(), head: LRU_NONE, tail: LRU_NONE }
+    }
+
+    fn clear(&mut self) {
+        self.nodes.clear();
+        self.free.clear();
+        self.head = LRU_NONE;
+        self.tail = LRU_NONE;
+    }
+
+    fn push_front(&mut self, key: String, id: u64) -> u32 {
+        let slot = if let Some(s) = self.free.pop() {
+            let n = &mut self.nodes[s as usize];
+            n.key = key;
+            n.id = id;
+            n.prev = LRU_NONE;
+            n.next = self.head;
+            s
+        } else {
+            let s = self.nodes.len() as u32;
+            self.nodes.push(LruNode { key, id, prev: LRU_NONE, next: self.head });
+            s
+        };
+        if self.head != LRU_NONE {
+            self.nodes[self.head as usize].prev = slot;
+        } else {
+            self.tail = slot;
+        }
+        self.head = slot;
+        slot
+    }
+
+    #[inline]
+    fn touch(&mut self, slot: u32) {
+        if self.head == slot || slot == LRU_NONE {
+            return;
+        }
+        let (prev, next) = {
+            let n = &self.nodes[slot as usize];
+            (n.prev, n.next)
+        };
+        if prev != LRU_NONE {
+            self.nodes[prev as usize].next = next;
+        }
+        if next != LRU_NONE {
+            self.nodes[next as usize].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        let old_head = self.head;
+        self.nodes[slot as usize].prev = LRU_NONE;
+        self.nodes[slot as usize].next = old_head;
+        if old_head != LRU_NONE {
+            self.nodes[old_head as usize].prev = slot;
+        } else {
+            self.tail = slot;
+        }
+        self.head = slot;
+    }
+
+    fn remove(&mut self, slot: u32) {
+        if slot == LRU_NONE {
+            return;
+        }
+        let (prev, next) = {
+            let n = &mut self.nodes[slot as usize];
+            n.key.clear();
+            let p = n.prev;
+            let nx = n.next;
+            n.prev = LRU_NONE;
+            n.next = LRU_NONE;
+            (p, nx)
+        };
+        if prev != LRU_NONE {
+            self.nodes[prev as usize].next = next;
+        } else {
+            self.head = next;
+        }
+        if next != LRU_NONE {
+            self.nodes[next as usize].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.free.push(slot);
+    }
+
+    fn pop_back(&mut self) -> Option<(String, u64)> {
+        let slot = self.tail;
+        if slot == LRU_NONE {
+            return None;
+        }
+        let prev = self.nodes[slot as usize].prev;
+        let key = std::mem::take(&mut self.nodes[slot as usize].key);
+        let id = self.nodes[slot as usize].id;
+        self.nodes[slot as usize].prev = LRU_NONE;
+        self.nodes[slot as usize].next = LRU_NONE;
+        if prev != LRU_NONE {
+            self.nodes[prev as usize].next = LRU_NONE;
+            self.tail = prev;
+        } else {
+            self.head = LRU_NONE;
+            self.tail = LRU_NONE;
+        }
+        self.free.push(slot);
+        Some((key, id))
+    }
+}
+
 pub(crate) struct HttpCache {
     /// Shared (cross-context) asset store: stricter storability, s-maxage.
     shared: bool,
@@ -470,9 +598,7 @@ pub(crate) struct HttpCache {
     max_entry_bytes: usize,
     tick: u64,
     next_id: u64,
-    last_lru_id: u64,
-    lru: BinaryHeap<Reverse<(u64, u64)>>,
-    id_to_key: FxHashMap<u64, String>,
+    lru: LruList,
 }
 
 impl HttpCache {
@@ -487,9 +613,7 @@ impl HttpCache {
             max_entry_bytes: max_entry_bytes.min(max_bytes),
             tick: 0,
             next_id: 0,
-            last_lru_id: 0,
-            lru: BinaryHeap::new(),
-            id_to_key: FxHashMap::default(),
+            lru: LruList::new(),
         }
     }
 
@@ -511,8 +635,6 @@ impl HttpCache {
         self.entries.clear();
         self.nvs_index.clear();
         self.lru.clear();
-        self.id_to_key.clear();
-        self.last_lru_id = 0;
         self.bytes = 0;
     }
 
@@ -522,7 +644,7 @@ impl HttpCache {
     pub fn clear_origin_in_partition(&mut self, url: &Url, partition: Option<&str>) {
         let origin_prefix = format!("{}/", url.origin().ascii_serialization());
         let bytes = &mut self.bytes;
-        let id_to_key = &mut self.id_to_key;
+        let lru = &mut self.lru;
         self.entries.retain(|key, variants| {
             let matches_origin = key.starts_with(&origin_prefix) || key.len() == origin_prefix.len() - 1 && origin_prefix.starts_with(key.as_str());
             if matches_origin {
@@ -531,7 +653,7 @@ impl HttpCache {
                     let drop_it = e.partition.as_deref() == partition;
                     if drop_it {
                         removed += e.size;
-                        id_to_key.remove(&e.id);
+                        lru.remove(e.lru_slot);
                     }
                     !drop_it
                 });
@@ -548,18 +670,62 @@ impl HttpCache {
     /// [`crate::cookies::site_of`] names it): Bounce Tracking Mitigations' "clear cache entries".
     pub fn clear_site(&mut self, site: &str) {
         let bytes = &mut self.bytes;
-        let id_to_key = &mut self.id_to_key;
+        let lru = &mut self.lru;
         self.entries.retain(|key, variants| {
             let at_site = Url::parse(key).ok().and_then(|k| k.host_str().map(|h| crate::cookies::site_of(&h.to_ascii_lowercase()).eq_ignore_ascii_case(site))).unwrap_or(false);
             if at_site {
                 for e in variants.iter() {
                     *bytes -= e.size;
-                    id_to_key.remove(&e.id);
+                    lru.remove(e.lru_slot);
                 }
             }
             !at_site
         });
         self.prune_nvs();
+    }
+
+    /// Fast caller-thread lookup for a fresh, non-redirect, non-partial, non-Vary hit
+    /// when `request` carries no `Cache-Control`, `Pragma`, or `Range` headers.
+    /// Returns `None` for any miss, stale/revalidation, Vary, partial, or redirect case
+    /// so the caller can fall back to the full I/O path.
+    pub fn lookup_direct(
+        &mut self,
+        partition: Option<&str>,
+        url: &Url,
+        credentialed: bool,
+        mode: CacheMode,
+        now: f64,
+    ) -> Option<Cached> {
+        if matches!(mode, CacheMode::NoStore | CacheMode::Reload | CacheMode::NoCache)
+            || !self.enabled()
+            || self.entries.is_empty()
+        {
+            return None;
+        }
+        if partition.is_none() && !self.shared {
+            return None;
+        }
+        let exact = key(url);
+        let variants = self.entries.get_mut(exact)?;
+        let entry = variants.iter_mut().find(|e| {
+            e.credentialed == credentialed
+                && e.partition.as_deref() == partition
+                && e.vary.is_empty()
+                && e.partial.is_none()
+                && !e.status.is_redirection()
+        })?;
+        let age = entry.current_age(now);
+        let fresh_enough = (entry.freshness_lifetime > age && !entry.response_no_cache)
+            || matches!(mode, CacheMode::ForceCache | CacheMode::OnlyIfCached);
+        if !fresh_enough {
+            return None;
+        }
+        self.tick += 1;
+        entry.used = self.tick;
+        let slot = entry.lru_slot;
+        let cached = entry.cached(age);
+        self.lru.touch(slot);
+        Some(cached)
     }
 
     /// `partition`: the top-level site of the request ([`Entry::partition`]). `credentialed`: the
@@ -608,23 +774,21 @@ impl HttpCache {
                 entry
             }
         };
-        let req = Directives::parse(request, true);
+        let req = if request.contains_key(header::CACHE_CONTROL) || request.contains_key(header::PRAGMA) {
+            Directives::parse(request, true)
+        } else {
+            Directives::default()
+        };
         if req.no_store {
             return Lookup::Miss;
         }
-        let req_range = parse_request_range(request);
+        let req_range = if request.contains_key(header::RANGE) { parse_request_range(request) } else { None };
         if matches!(req_range, Some(ByteRange::Unsupported)) {
             return Lookup::Miss;
         }
-        let entry_id = entry.id;
-        let bump_lru = self.last_lru_id != entry_id;
-        let tick = if bump_lru {
-            self.tick += 1;
-            entry.used = self.tick;
-            self.tick
-        } else {
-            entry.used
-        };
+        self.tick += 1;
+        entry.used = self.tick;
+        let lru_slot = entry.lru_slot;
         let age = entry.current_age(now);
         let lifetime = entry.freshness_lifetime;
         let outcome = {
@@ -690,10 +854,7 @@ impl HttpCache {
         if by_nvs && !matches!(outcome, Lookup::Hit(_)) {
             return Lookup::Miss;
         }
-        if bump_lru {
-            self.lru.push(Reverse((tick, entry_id)));
-            self.last_lru_id = entry_id;
-        }
+        self.lru.touch(lru_slot);
         outcome
     }
 
@@ -878,8 +1039,10 @@ impl HttpCache {
         let (corrected_initial_age, freshness_lifetime, response_directives, response_no_cache, has_validators) =
             Entry::compute_metadata(&headers, request_time, response_time, self.shared, authorized);
         let mime_info = std::sync::Arc::new(crate::request::extract_mime_info(&headers));
+        let lru_slot = self.lru.push_front(k.to_owned(), id);
         let entry = Entry {
             id,
+            lru_slot,
             vary,
             status,
             headers,
@@ -914,28 +1077,25 @@ impl HttpCache {
         {
             let removed = variants.remove(i);
             self.bytes -= removed.size;
-            self.id_to_key.remove(&removed.id);
+            self.lru.remove(removed.lru_slot);
         }
         // The variants one partition keeps are capped, not the ones the URL has in all: another
         // site's inserts must not evict this one's (a side channel, and a way to flush them).
         if variants.iter().filter(|e| e.partition == entry.partition).count() >= MAX_VARIANTS {
-            let lru = variants
+            let lru_idx = variants
                 .iter()
                 .enumerate()
                 .filter(|(_, e)| e.partition == entry.partition)
                 .min_by_key(|(_, e)| e.used)
                 .map(|(i, _)| i)
                 .unwrap();
-            let removed = variants.remove(lru);
+            let removed = variants.remove(lru_idx);
             self.bytes -= removed.size;
-            self.id_to_key.remove(&removed.id);
+            self.lru.remove(removed.lru_slot);
         }
         self.bytes += entry.size;
         let indexed = entry.nvs.is_some();
         variants.push(entry);
-        self.id_to_key.insert(id, k.to_owned());
-        self.lru.push(Reverse((used, id)));
-        self.last_lru_id = id;
         if indexed {
             self.index_nvs(url, k);
         }
@@ -964,7 +1124,7 @@ impl HttpCache {
             if new != old {
                 let removed = variants.remove(i);
                 self.bytes -= removed.size;
-                self.id_to_key.remove(&removed.id);
+                self.lru.remove(removed.lru_slot);
                 if variants.is_empty() {
                     self.entries.remove(k);
                     self.forget_key(k);
@@ -972,6 +1132,7 @@ impl HttpCache {
                 return None;
             }
         }
+        let shared = self.shared;
         let entry = &mut variants[i];
         for name in not_modified.keys() {
             if is_hop_by_hop(name) || name == header::CONTENT_LENGTH || name == header::CONTENT_ENCODING {
@@ -984,17 +1145,16 @@ impl HttpCache {
         }
         entry.request_time = request_time;
         entry.response_time = response_time;
-        entry.refresh_metadata(self.shared);
+        entry.refresh_metadata(shared);
         self.tick += 1;
         entry.used = self.tick;
-        let updated_id = entry.id;
-        let updated_used = entry.used;
+        let lru_slot = entry.lru_slot;
         let old = entry.size;
         entry.size = entry.body.len() + header_bytes(&entry.headers) + k.len() + ENTRY_OVERHEAD;
         let age = entry.current_age(response_time);
         let cached = entry.cached(age);
         self.bytes = self.bytes - old + entry.size;
-        self.lru.push(Reverse((updated_used, updated_id)));
+        self.lru.touch(lru_slot);
         self.evict();
         Some(cached)
     }
@@ -1019,12 +1179,12 @@ impl HttpCache {
     fn invalidate_key(&mut self, partition: Option<&str>, k: &str, which: impl Fn(&Entry) -> bool) {
         let Some(variants) = self.entries.get_mut(k) else { return };
         let mut freed = 0;
-        let id_to_key = &mut self.id_to_key;
+        let lru = &mut self.lru;
         variants.retain(|e| {
             let drop = e.partition.as_deref() == partition && which(e);
             if drop {
                 freed += e.size;
-                id_to_key.remove(&e.id);
+                lru.remove(e.lru_slot);
             }
             !drop
         });
@@ -1037,32 +1197,13 @@ impl HttpCache {
 
     fn evict(&mut self) {
         while self.bytes > self.max_bytes {
-            let Some(Reverse((used, id))) = self.lru.pop() else { break };
-            let Some(k) = self.id_to_key.get(&id).cloned() else { continue };
-            let Some(variants) = self.entries.get_mut(&k) else {
-                self.id_to_key.remove(&id);
-                continue;
-            };
-            let Some(i) = variants.iter().position(|e| e.id == id) else {
-                self.id_to_key.remove(&id);
-                continue;
-            };
-            if variants[i].used != used {
-                continue;
-            }
+            let Some((k, id)) = self.lru.pop_back() else { break };
+            let Some(variants) = self.entries.get_mut(&k) else { continue };
+            let Some(i) = variants.iter().position(|e| e.id == id) else { continue };
             self.bytes -= variants.remove(i).size;
-            self.id_to_key.remove(&id);
             if variants.is_empty() {
                 self.entries.remove(&k);
                 self.forget_key(&k);
-            }
-        }
-        if self.lru.len() > self.id_to_key.len().saturating_mul(4).max(1024) {
-            self.lru.clear();
-            for variants in self.entries.values() {
-                for e in variants {
-                    self.lru.push(Reverse((e.used, e.id)));
-                }
             }
         }
     }
