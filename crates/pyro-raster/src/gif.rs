@@ -1,35 +1,181 @@
-//! GIF first-frame scratch estimation and animated GIF frame decoding.
+//! GIF first-frame scratch estimation and lazy animated GIF frame decoding.
 
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use image::{AnimationDecoder, ImageError, ImageResult};
-use linebender_resource_handle::Blob;
 
-use crate::{AnimatedFrame, AnimatedRaster, PageRasters, Pixels, Raster, Reservation, limit, rgba_bytes};
+use crate::apng::LazyFrameSource;
+use crate::{AnimatedRaster, PageRasters, Pixels, Raster, Reservation, limit, rgba_bytes};
 
-/// Maximum number of frames we pre-composite for a single animated GIF so hostile files cannot
+/// Maximum number of frames we decode for a single animated GIF so hostile files cannot
 /// exhaust the page raster budget.
 const MAX_GIF_FRAMES: usize = 256;
 
+/// Fast single-pass GIF block walk: extracts `(num_plays, frame_delays_ms)` without decompressing
+/// any LZW image data (skips sub-blocks in O(1) per sub-block).
+fn scan_gif_metadata(bytes: &[u8]) -> Option<(u32, Vec<u32>)> {
+    if !bytes.starts_with(b"GIF87a") && !bytes.starts_with(b"GIF89a") {
+        return None;
+    }
+    let flags = *bytes.get(10)?;
+    let mut at = 13usize;
+    if flags & 0x80 != 0 {
+        at += 3 << ((flags & 7) + 1);
+    }
+    let mut num_plays = 1u32;
+    let mut delays = Vec::new();
+    let mut pending_delay_ms = 0u32;
+
+    while let Some(&b) = bytes.get(at) {
+        match b {
+            0x21 => {
+                let label = *bytes.get(at + 1)?;
+                at += 2;
+                if label == 0xf9 {
+                    // Graphic Control Extension: block size (4), flags, delay_lo, delay_hi, transp, 0x00.
+                    if bytes.get(at) == Some(&4) {
+                        if let Some(cs) = u16_at(bytes, at + 2) {
+                            pending_delay_ms = u32::from(cs) * 10;
+                        }
+                    }
+                } else if label == 0xff {
+                    // Application Extension: check NETSCAPE2.0 / ANIMEXTS1.0 loop count.
+                    if bytes.get(at) == Some(&11) {
+                        let app = bytes.get(at + 1..at + 12);
+                        if matches!(app, Some(b"NETSCAPE2.0" | b"ANIMEXTS1.0")) {
+                            let sub = at + 12;
+                            if bytes.get(sub..sub + 2) == Some(&[3, 1]) {
+                                if let Some(count) = u16_at(bytes, sub + 2) {
+                                    num_plays = if count == 0 { 0 } else { u32::from(count).saturating_add(1) };
+                                }
+                            }
+                        }
+                    }
+                }
+                // Skip extension data sub-blocks.
+                loop {
+                    let Some(&len) = bytes.get(at) else {
+                        return Some((num_plays, delays));
+                    };
+                    at += 1 + usize::from(len);
+                    if len == 0 {
+                        break;
+                    }
+                }
+            }
+            0x2c => {
+                delays.push(pending_delay_ms);
+                pending_delay_ms = 0;
+                if delays.len() >= MAX_GIF_FRAMES {
+                    break;
+                }
+                let Some(&lflags) = bytes.get(at + 9) else { break };
+                at += 10;
+                if lflags & 0x80 != 0 {
+                    at += 3 << ((lflags & 7) + 1);
+                }
+                // LZW minimum code size + sub-blocks.
+                at += 1;
+                loop {
+                    let Some(&len) = bytes.get(at) else {
+                        return Some((num_plays, delays));
+                    };
+                    at += 1 + usize::from(len);
+                    if len == 0 {
+                        break;
+                    }
+                }
+            }
+            0x3b => break,
+            _ => break,
+        }
+    }
+    Some((num_plays, delays))
+}
+
+struct GifLazySource {
+    bytes: Arc<[u8]>,
+    frames_iter: Option<image::Frames<'static>>,
+    next_idx: usize,
+    frame_bytes: usize,
+    page: PageRasters,
+}
+
+// SAFETY: `GifDecoder<Cursor<Arc<[u8]>>>` contains only pure-Rust owned state (no `Rc` or TLS)
+// and `GifLazySource` is exclusively accessed behind `LazyDriver`'s `Mutex`.
+unsafe impl Send for GifLazySource {}
+
+impl LazyFrameSource for GifLazySource {
+    fn decode_up_to(&mut self, target_index: usize, slots: &[Arc<OnceLock<Arc<Pixels>>>]) {
+        while self.next_idx <= target_index && self.next_idx < slots.len() {
+            let Some(iter) = self.frames_iter.as_mut() else {
+                break;
+            };
+            match iter.next() {
+                Some(Ok(frame)) => {
+                    let raw = frame.into_buffer().into_raw();
+                    if raw.len() != self.frame_bytes {
+                        self.frames_iter = None;
+                        break;
+                    }
+                    let Ok(charge) = self.page.reserve(raw.capacity()) else {
+                        self.frames_iter = None;
+                        break;
+                    };
+                    let _ = slots[self.next_idx].set(Arc::new(Pixels(raw, charge, Default::default())));
+                    self.next_idx += 1;
+                }
+                Some(Err(_)) => {
+                    // Lenient LZW fallback via macOS ImageIO (e.g. WPT `gif/reset-no-gce-1.html`).
+                    self.frames_iter = None;
+                    if let Some((_, _, raw_frames)) =
+                        crate::jxl::decode_animated_gif_imageio(&self.bytes, slots.len())
+                    {
+                        for (i, (raw, _)) in raw_frames.into_iter().enumerate().skip(self.next_idx) {
+                            if i >= slots.len() || raw.len() != self.frame_bytes {
+                                break;
+                            }
+                            let Ok(charge) = self.page.reserve(raw.capacity()) else {
+                                break;
+                            };
+                            let _ = slots[i].set(Arc::new(Pixels(raw, charge, Default::default())));
+                        }
+                    }
+                    self.next_idx = slots.len();
+                    break;
+                }
+                None => {
+                    self.frames_iter = None;
+                    self.next_idx = slots.len();
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// Decodes an animated GIF (2+ frames) into a `Raster` whose `blob` is frame 0 and `animation`
-/// holds all composited frames. Returns `Ok(None)` for single-frame GIFs so they fall through to
-/// the standard still-image path.
+/// lazily decodes frames `1..N` on demand. Returns `Ok(None)` for single-frame GIFs so they fall
+/// through to the standard still-image path.
 pub(crate) fn decode_animated_gif(
     bytes: &[u8],
     first_charge: &mut Option<Reservation>,
 ) -> ImageResult<Option<Raster>> {
-    let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))?;
+    let Some((num_plays, delays_ms)) = scan_gif_metadata(bytes) else {
+        return Ok(None);
+    };
+    if delays_ms.len() < 2 {
+        return Ok(None);
+    }
+
+    let owned: Arc<[u8]> = Arc::from(bytes);
+    let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(owned.clone()))?;
     let mut frames_iter = decoder.into_frames();
 
     let first = match frames_iter.next() {
         Some(Ok(frame)) => frame,
         Some(Err(err)) => return Err(err),
-        None => return Ok(None),
-    };
-    let second = match frames_iter.next() {
-        Some(Ok(frame)) => frame,
-        Some(Err(_)) => return decode_animated_gif_fallback(bytes, first_charge),
         None => return Ok(None),
     };
 
@@ -41,167 +187,33 @@ pub(crate) fn decode_animated_gif(
     }
     let page = PageRasters { used: charge_ref.0.clone(), ..Default::default() };
 
-    let mut frames = Vec::with_capacity(4);
-    let mut total_duration_ms: u64 = 0;
+    let raw0 = first.into_buffer().into_raw();
+    if raw0.len() != frame_bytes {
+        return Err(ImageError::Decoding(image::error::DecodingError::new(
+            image::ImageFormat::Gif.into(),
+            "GIF frame dimensions mismatch",
+        )));
+    }
+    let charge0 = first_charge.take().ok_or_else(limit)?;
+    let frame0 = Arc::new(Pixels(raw0, charge0, Default::default()));
 
-    let mut push_frame = |frame: image::Frame| -> ImageResult<()> {
-        let (num, den) = frame.delay().numer_denom_ms();
-        let delay_ms = if den == 0 {
-            num
-        } else {
-            ((u64::from(num) + u64::from(den) / 2) / u64::from(den)).min(u64::from(u32::MAX)) as u32
-        };
-        let raw = frame.into_buffer().into_raw();
-        if raw.len() != frame_bytes {
-            return Err(ImageError::Decoding(image::error::DecodingError::new(
-                image::ImageFormat::Gif.into(),
-                "GIF frame dimensions mismatch",
-            )));
-        }
-        let charge = match first_charge.take() {
-            Some(c) => c,
-            None => page.reserve(raw.capacity())?,
-        };
-        let pixels = Arc::new(Pixels(raw, charge, Default::default()));
-        let blob = Blob::new(pixels);
-        total_duration_ms = total_duration_ms.saturating_add(u64::from(delay_ms));
-        frames.push(AnimatedFrame { blob, delay_ms });
-        Ok(())
+    let lazy_source = GifLazySource {
+        bytes: owned,
+        frames_iter: Some(frames_iter),
+        next_idx: 1,
+        frame_bytes,
+        page,
     };
 
-    push_frame(first)?;
-    push_frame(second)?;
-
-    for next in frames_iter.take(MAX_GIF_FRAMES.saturating_sub(2)) {
-        match next {
-            Ok(frame) => push_frame(frame)?,
-            Err(_) => break,
-        }
-    }
-
-    let num_plays = gif_num_plays(bytes);
-    let first_blob = frames[0].blob.clone();
-    let animation = Some(Arc::new(AnimatedRaster::new(frames, num_plays, total_duration_ms)));
+    let (first_blob, anim) = AnimatedRaster::from_lazy(frame0, &delays_ms, num_plays, lazy_source);
     Ok(Some(Raster {
         width: canvas_w,
         height: canvas_h,
         blob: first_blob,
         orientation: 1,
         density: (1.0, 1.0),
-        animation,
+        animation: Some(Arc::new(anim)),
     }))
-}
-
-fn decode_animated_gif_fallback(
-    bytes: &[u8],
-    first_charge: &mut Option<Reservation>,
-) -> ImageResult<Option<Raster>> {
-    let Some((canvas_w, canvas_h, raw_frames)) = crate::jxl::decode_animated_gif_imageio(bytes, MAX_GIF_FRAMES) else {
-        return Ok(None);
-    };
-    let frame_bytes = rgba_bytes(u64::from(canvas_w), u64::from(canvas_h))?;
-    let charge_ref = first_charge.as_ref().ok_or_else(limit)?;
-    if frame_bytes != charge_ref.1 {
-        return Err(limit());
-    }
-    let page = PageRasters { used: charge_ref.0.clone(), ..Default::default() };
-    let mut frames = Vec::with_capacity(raw_frames.len());
-    let mut total_duration_ms: u64 = 0;
-    for (raw, delay_ms) in raw_frames {
-        if raw.len() != frame_bytes {
-            return Ok(None);
-        }
-        let charge = match first_charge.take() {
-            Some(c) => c,
-            None => page.reserve(raw.capacity())?,
-        };
-        let pixels = Arc::new(Pixels(raw, charge, Default::default()));
-        let blob = Blob::new(pixels);
-        total_duration_ms = total_duration_ms.saturating_add(u64::from(delay_ms));
-        frames.push(AnimatedFrame { blob, delay_ms });
-    }
-    if frames.len() < 2 {
-        return Ok(None);
-    }
-    let num_plays = gif_num_plays(bytes);
-    let first_blob = frames[0].blob.clone();
-    let animation = Some(Arc::new(AnimatedRaster::new(frames, num_plays, total_duration_ms)));
-    Ok(Some(Raster {
-        width: canvas_w,
-        height: canvas_h,
-        blob: first_blob,
-        orientation: 1,
-        density: (1.0, 1.0),
-        animation,
-    }))
-}
-
-/// Parses the GIF NETSCAPE2.0 / ANIMEXTS1.0 loop count (`0` = infinite, `n > 0` = `n + 1` plays)
-/// by walking GIF block headers and skipping LZW / extension sub-blocks in O(blocks) instead of
-/// scanning every byte of compressed image data.
-/// If no looping application extension is present, a GIF plays once (`1`).
-fn gif_num_plays(bytes: &[u8]) -> u32 {
-    if !bytes.starts_with(b"GIF87a") && !bytes.starts_with(b"GIF89a") {
-        return 1;
-    }
-    let Some(&flags) = bytes.get(10) else { return 1 };
-    let mut at = 13usize;
-    if flags & 0x80 != 0 {
-        at += 3 << ((flags & 7) + 1);
-    }
-    while let Some(&b) = bytes.get(at) {
-        match b {
-            0x21 => {
-                let Some(&label) = bytes.get(at + 1) else { break };
-                at += 2;
-                if label == 0xff {
-                    // Application Extension: 11-byte block ("NETSCAPE2.0" / "ANIMEXTS1.0")
-                    // followed by sub-block `0x03 0x01 <u16-le loop_count>`.
-                    if bytes.get(at) == Some(&11) {
-                        if let Some(app_id) = bytes.get(at + 1..at + 12) {
-                            if app_id == b"NETSCAPE2.0" || app_id == b"ANIMEXTS1.0" {
-                                if bytes.get(at + 12..at + 14) == Some(&[0x03, 0x01]) {
-                                    if let Some(count) = u16_at(bytes, at + 14) {
-                                        return if count == 0 {
-                                            0
-                                        } else {
-                                            u32::from(count).saturating_add(1)
-                                        };
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                loop {
-                    let Some(&len) = bytes.get(at) else { return 1 };
-                    at += 1 + usize::from(len);
-                    if len == 0 {
-                        break;
-                    }
-                }
-            }
-            0x2c => {
-                let Some(&lflags) = bytes.get(at + 9) else { break };
-                at += 10;
-                if lflags & 0x80 != 0 {
-                    at += 3 << ((lflags & 7) + 1);
-                }
-                // LZW minimum code size + sub-blocks.
-                at += 1;
-                loop {
-                    let Some(&len) = bytes.get(at) else { return 1 };
-                    at += 1 + usize::from(len);
-                    if len == 0 {
-                        break;
-                    }
-                }
-            }
-            0x3b => break,
-            _ => break,
-        }
-    }
-    1
 }
 
 /// Scratch bytes for the first frame besides the screen-sized RGBA output; 0 for a file whose
@@ -263,77 +275,6 @@ pub(crate) fn is_animated(bytes: &[u8]) -> bool {
         }
     }
     frames > 1
-}
-
-/// Decodes an animated GIF into a `Raster` whose `blob` is frame 0 and `animation` holds all
-/// composited frames. Returns `Ok(None)` if the GIF has <= 1 frame.
-pub(crate) fn decode_gif(
-    bytes: &[u8],
-    charge: &mut Option<Reservation>,
-) -> ImageResult<Option<Raster>> {
-    let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))?;
-    let mut frames_iter = decoder.into_frames();
-    let mut decoded_frames = Vec::new();
-    let mut canvas_w = 0u32;
-    let mut canvas_h = 0u32;
-
-    while let Some(frame_res) = frames_iter.next() {
-        let frame = match frame_res {
-            Ok(f) => f,
-            Err(_) if !decoded_frames.is_empty() => break,
-            Err(e) => return Err(e),
-        };
-        let (num, den) = frame.delay().numer_denom_ms();
-        let raw_ms = if den == 0 { 0.0 } else { f64::from(num) / f64::from(den) };
-        // Browsers clamp 0ms / <=10ms GIF delays to 100ms, while preserving 20ms+ delays.
-        let delay_ms = if raw_ms <= 10.0 { 100.0 } else { raw_ms };
-        let buf = frame.into_buffer();
-        if decoded_frames.is_empty() {
-            canvas_w = buf.width();
-            canvas_h = buf.height();
-            rgba_bytes(canvas_w.into(), canvas_h.into())?;
-        }
-        decoded_frames.push((buf.into_raw(), delay_ms));
-        if decoded_frames.len() >= MAX_GIF_FRAMES {
-            break;
-        }
-    }
-
-    if decoded_frames.len() <= 1 || canvas_w == 0 || canvas_h == 0 {
-        return Ok(None);
-    }
-
-    let mut first_charge = charge.take();
-    let page = PageRasters {
-        used: first_charge.as_ref().ok_or_else(limit)?.0.clone(),
-        ..Default::default()
-    };
-    let mut frames = Vec::with_capacity(decoded_frames.len());
-    let mut total_duration_ms = 0u64;
-
-    for (raw, delay_ms) in decoded_frames {
-        let frame_charge = match first_charge.take() {
-            Some(c) => c,
-            None => page.reserve(raw.capacity()).map_err(|_| limit())?,
-        };
-        let pixels = Arc::new(Pixels(raw, frame_charge, Default::default()));
-        let blob = Blob::new(pixels);
-        let delay_u32 = delay_ms.round().clamp(1.0, f64::from(u32::MAX)) as u32;
-        total_duration_ms = total_duration_ms.saturating_add(u64::from(delay_u32));
-        frames.push(AnimatedFrame { blob, delay_ms: delay_u32 });
-    }
-
-    let first_blob = frames[0].blob.clone();
-    let animation = Some(Arc::new(AnimatedRaster::new(frames, 0, total_duration_ms)));
-
-    Ok(Some(Raster {
-        width: canvas_w,
-        height: canvas_h,
-        blob: first_blob,
-        orientation: 1,
-        animation,
-        density: (1.0, 1.0),
-    }))
 }
 
 fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {

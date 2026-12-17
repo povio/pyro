@@ -212,6 +212,19 @@ pub(crate) fn decode_animated_gif_imageio(
     None
 }
 
+/// Decodes a still WebP image using macOS ImageIO (Apple's NEON-accelerated libwebp),
+/// returning `(width, height, exif_orientation, rgba8)`. Returns `None` on non-macOS or if
+/// ImageIO declines the file (caller falls back to `image-webp`).
+#[cfg(target_os = "macos")]
+pub(crate) fn decode_webp_imageio(bytes: &[u8], max_alloc: usize) -> Option<(u32, u32, u8, Vec<u8>)> {
+    macos::decode_webp(bytes, max_alloc).ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn decode_webp_imageio(_bytes: &[u8], _max_alloc: usize) -> Option<(u32, u32, u8, Vec<u8>)> {
+    None
+}
+
 #[cfg(not(target_os = "macos"))]
 fn unsupported() -> ImageError {
     ImageError::Unsupported(image::error::UnsupportedError::from_format_and_kind(
@@ -224,10 +237,12 @@ fn unsupported() -> ImageError {
 mod macos {
     use std::ffi::c_void;
     use std::ptr;
+    use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
     use image::{ImageError, ImageResult};
 
-    use crate::{capture, limit, rgba_bytes};
+    use crate::apng::LazyFrameSource;
+    use crate::{AnimatedRaster, CacheKey, PageRasters, Pixels, capture, limit, rgba_bytes};
 
     type CFAllocatorRef = *const c_void;
     type CFTypeRef = *const c_void;
@@ -281,14 +296,16 @@ mod macos {
         })
     });
 
-    /// Fixed-point reciprocal LUT for `round(c * 255 / a)` = `(c * INV_ALPHA[a] + 32768) >> 16`.
-    static UNPREMUL_INV_ALPHA_F32: [f32; 256] = {
-        let mut lut = [0.0f32; 256];
+    /// Fixed-point 16-bit reciprocal table for fast integer unpremultiplication:
+    /// `round(255 * 65536 / a)` for `a in 1..=254`.
+    static UNPREMUL_LUT: [u32; 256] = {
+        let mut lut = [0u32; 256];
         let mut a = 1usize;
-        while a < 256 {
-            lut[a] = 255.0 / (a as f32);
+        while a < 255 {
+            lut[a] = (255 * 65536 + (a / 2)) as u32 / (a as u32);
             a += 1;
         }
+        lut[255] = 65536;
         lut
     };
 
@@ -317,6 +334,7 @@ mod macos {
     unsafe extern "C" {
         static kCFAllocatorNull: CFAllocatorRef;
         fn CFRelease(cf: CFTypeRef);
+        fn CFDataCreate(allocator: CFAllocatorRef, bytes: *const u8, length: isize) -> CFDataRef;
         fn CFDataCreateWithBytesNoCopy(
             allocator: CFAllocatorRef,
             bytes: *const u8,
@@ -391,6 +409,9 @@ mod macos {
     /// RAII guard for any CoreFoundation / CoreGraphics / ImageIO object released with `CFRelease`.
     struct CfGuard(CFTypeRef);
 
+    // SAFETY: Immutable CF/CG/ImageIO objects (`CGImageSourceRef` under a Mutex) can be sent across threads.
+    unsafe impl Send for CfGuard {}
+
     impl CfGuard {
         fn new(ptr: CFTypeRef) -> Option<Self> {
             (!ptr.is_null()).then_some(Self(ptr))
@@ -447,6 +468,18 @@ mod macos {
         std::str::from_utf8(&buf[..nul]).ok().map(str::to_owned)
     }
 
+    fn create_owned_source_unchecked(bytes: &[u8]) -> ImageResult<CfGuard> {
+        let len = isize::try_from(bytes.len()).map_err(|_| limit())?;
+        // SAFETY: `bytes.as_ptr()` is valid for `len` bytes; `CFDataCreate` copies into CF-owned storage
+        // so the returned `CGImageSourceRef` can outlive `bytes` across lazy frames / session calls.
+        let data = CfGuard::new(unsafe { CFDataCreate(ptr::null(), bytes.as_ptr(), len) })
+            .ok_or_else(|| decode_err("CFDataCreate failed"))?;
+        // SAFETY: `data.as_ptr()` is a valid CFDataRef.
+        let src = CfGuard::new(unsafe { CGImageSourceCreateWithData(data.as_ptr(), ptr::null()) })
+            .ok_or_else(|| decode_err("CGImageSourceCreateWithData failed"))?;
+        Ok(src)
+    }
+
     fn create_source_unchecked(bytes: &[u8]) -> ImageResult<CfGuard> {
         let len = isize::try_from(bytes.len()).map_err(|_| limit())?;
         // SAFETY: `bytes.as_ptr()` is valid for `len` bytes and outlives the returned
@@ -467,6 +500,11 @@ mod macos {
             return Err(decode_err("not a JPEG XL or AVIF image"));
         }
         create_source_unchecked(bytes)
+    }
+
+    pub(super) fn decode_webp(bytes: &[u8], max_alloc: usize) -> ImageResult<(u32, u32, u8, Vec<u8>)> {
+        let src = create_source_unchecked(bytes)?;
+        decode_rgba_from_src(&src, 0, max_alloc)
     }
 
     pub(super) fn geometry(bytes: &[u8]) -> ImageResult<(u32, u32, u8)> {
@@ -530,7 +568,8 @@ mod macos {
         )
     }
 
-    /// Unpremultiplies straight RGBA8 in-place using a precomputed `255.0 / a` LUT (no per-pixel float divide).
+    /// Unpremultiplies straight RGBA8 in-place using a fixed-point reciprocal LUT (skipping
+    /// fully transparent/opaque pixels).
     #[inline]
     fn unpremultiply_rgba8(rgba: &mut [u8]) {
         for px in rgba.chunks_exact_mut(4) {
@@ -543,10 +582,10 @@ mod macos {
                 px[1] = 0;
                 px[2] = 0;
             } else {
-                let inv_a = UNPREMUL_INV_ALPHA_F32[usize::from(a)];
-                px[0] = (f32::from(px[0]) * inv_a + 0.5) as u8;
-                px[1] = (f32::from(px[1]) * inv_a + 0.5) as u8;
-                px[2] = (f32::from(px[2]) * inv_a + 0.5) as u8;
+                let inv = UNPREMUL_LUT[usize::from(a)];
+                px[0] = ((u32::from(px[0]) * inv + 0x8000) >> 16).min(255) as u8;
+                px[1] = ((u32::from(px[1]) * inv + 0x8000) >> 16).min(255) as u8;
+                px[2] = ((u32::from(px[2]) * inv + 0x8000) >> 16).min(255) as u8;
             }
         }
     }
@@ -697,9 +736,36 @@ mod macos {
         }
     }
 
+    struct AvifSession {
+        key: CacheKey,
+        src: CfGuard,
+    }
+
+    const MAX_AVIF_SESSIONS: usize = 4;
+
+    static AVIF_SESSIONS: LazyLock<Mutex<Vec<AvifSession>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
     pub(super) fn decode_rgba_at(bytes: &[u8], index: usize, max_alloc: usize) -> ImageResult<(u32, u32, u8, Vec<u8>)> {
-        let src = create_source(bytes)?;
-        decode_rgba_from_src(&src, index, max_alloc)
+        if !super::is_imageio_format(bytes) {
+            return Err(decode_err("not a JPEG XL or AVIF image"));
+        }
+        let key = CacheKey::of(bytes);
+        let mut sessions = AVIF_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = if let Some(pos) = sessions.iter().position(|s| s.key == key) {
+            pos
+        } else {
+            let src = create_owned_source_unchecked(bytes)?;
+            if sessions.len() >= MAX_AVIF_SESSIONS {
+                sessions.remove(0);
+            }
+            sessions.push(AvifSession { key, src });
+            sessions.len() - 1
+        };
+        // Move to back (MRU).
+        let session = sessions.remove(pos);
+        let res = decode_rgba_from_src(&session.src, index, max_alloc);
+        sessions.push(session);
+        res
     }
 
     fn decode_rgba_from_src(src: &CfGuard, index: usize, max_alloc: usize) -> ImageResult<(u32, u32, u8, Vec<u8>)> {
@@ -773,8 +839,8 @@ mod macos {
         let mut float_buf = Vec::new();
         let mut rgba = draw_cg_image(&draw_img, w_usize, h_usize, expected_rgba, color_space, use_8bit, &mut float_buf)?;
         if is_rec2020_709 {
-            if let Some(profile) = crate::icc::cicp_profile(9, 1, 0, true) {
-                crate::icc::to_srgb(&profile, &mut rgba);
+            if let Some(xform) = crate::icc::cicp_transform_to_srgb(crate::icc::CicpSpace::Bt2020) {
+                crate::icc::apply_srgb_transform(&xform, &mut rgba);
             }
         }
         debug_assert_eq!(rgba.len(), expected_rgba);
@@ -1006,59 +1072,120 @@ mod macos {
         Some((w, h, frames))
     }
 
+    struct AvifLazySource {
+        src: CfGuard,
+        canvas_w: u32,
+        canvas_h: u32,
+        frame_bytes: usize,
+        page: PageRasters,
+    }
+
+    impl LazyFrameSource for AvifLazySource {
+        fn decode_up_to(&mut self, target_index: usize, slots: &[Arc<OnceLock<Arc<Pixels>>>]) {
+            if target_index >= slots.len() || slots[target_index].get().is_some() {
+                return;
+            }
+            let Ok((w, h, _, rgba)) = decode_rgba_from_src(&self.src, target_index, self.frame_bytes) else {
+                return;
+            };
+            if w != self.canvas_w || h != self.canvas_h || rgba.len() != self.frame_bytes {
+                return;
+            }
+            let Ok(charge) = self.page.reserve(rgba.capacity()) else {
+                return;
+            };
+            let _ = slots[target_index].set(Arc::new(Pixels(rgba, charge, Default::default())));
+        }
+    }
+
+    fn avif_animation_metadata(src: &CfGuard, count: usize) -> (u32, Vec<u32>) {
+        let k_avis = CF_KEY_AVIS.0;
+        let k_loop_count = CF_KEY_LOOP_COUNT.0;
+        let mut num_plays = 0u32;
+        if !k_avis.is_null() && !k_loop_count.is_null() {
+            // SAFETY: `src.as_ptr()` is a valid CGImageSourceRef.
+            if let Some(top) = CfGuard::new(unsafe { CGImageSourceCopyProperties(src.as_ptr(), ptr::null()) }) {
+                // SAFETY: `top` is a valid CFDictionaryRef.
+                let avis_dict = unsafe { CFDictionaryGetValue(top.as_ptr(), k_avis) };
+                if !avis_dict.is_null() {
+                    if let Some(loops) = dict_i32(avis_dict, k_loop_count).filter(|&v| v >= 0) {
+                        num_plays = loops as u32;
+                    }
+                }
+            }
+        }
+        // SAFETY: ImageIO constants are valid.
+        let (k_gif, k_unclamped, k_delay) = unsafe {
+            (
+                kCGImagePropertyGIFDictionary,
+                kCGImagePropertyGIFUnclampedDelayTime,
+                kCGImagePropertyGIFDelayTime,
+            )
+        };
+        let mut delays = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut raw_delay = 0u32;
+            // SAFETY: `src.as_ptr()` is a valid CGImageSourceRef and `i < count`.
+            if let Some(props) = CfGuard::new(unsafe { CGImageSourceCopyPropertiesAtIndex(src.as_ptr(), i, ptr::null()) }) {
+                let gif_dict = unsafe { CFDictionaryGetValue(props.as_ptr(), k_gif) };
+                let avis_dict = if !k_avis.is_null() {
+                    unsafe { CFDictionaryGetValue(props.as_ptr(), k_avis) }
+                } else {
+                    ptr::null()
+                };
+                let dict = if !gif_dict.is_null() { gif_dict } else { avis_dict };
+                if !dict.is_null() {
+                    if let Some(secs) = dict_f64(dict, k_unclamped).or_else(|| dict_f64(dict, k_delay)) {
+                        if secs.is_finite() && secs > 0.0 {
+                            raw_delay = (secs * 1000.0).round().min(f64::from(u32::MAX)) as u32;
+                        }
+                    }
+                }
+            }
+            let delay_ms = if raw_delay == 0 { 100 } else { raw_delay.max(10) };
+            delays.push(delay_ms);
+        }
+        (num_plays, delays)
+    }
+
     pub(super) fn decode_avif(
         bytes: &[u8],
         charge_slot: &mut Option<crate::Reservation>,
         max_alloc: usize,
     ) -> ImageResult<super::ImageIoDecoded> {
-        use std::sync::Arc;
-        use linebender_resource_handle::Blob;
-        use crate::apng::{AnimatedFrame, AnimatedRaster};
-        use crate::Pixels;
-
         const MAX_AVIF_FRAMES: usize = 64;
         let src = create_source(bytes)?;
         // SAFETY: `src.as_ptr()` is a valid CGImageSourceRef.
         let count = unsafe { CGImageSourceGetCount(src.as_ptr()) };
         if count >= 2 {
-            if let Some((w, h, num_plays, raw_frames)) = decode_animated_imageio_from_src(&src, count.min(MAX_AVIF_FRAMES)) {
-                let frame_bytes = rgba_bytes(w.into(), h.into())?;
-                let anchor_charge = charge_slot.take().ok_or_else(limit)?;
-                if frame_bytes != anchor_charge.1 {
-                    *charge_slot = Some(anchor_charge);
-                    return Err(limit());
-                }
-                let mut extra_charges = Vec::with_capacity(raw_frames.len().saturating_sub(1));
-                for (rgba, _) in raw_frames.iter().skip(1) {
-                    extra_charges.push(anchor_charge.reserve_more(rgba.capacity())?);
-                }
-                let mut total_duration_ms = 0u64;
-                let mut frames = Vec::with_capacity(raw_frames.len());
-                let mut iter = raw_frames.into_iter();
-                let (first_rgba, first_raw_delay) = iter.next().unwrap();
-                let first_delay = if first_raw_delay == 0 { 100 } else { first_raw_delay.max(10) };
-                total_duration_ms = total_duration_ms.saturating_add(u64::from(first_delay));
-                let first_blob = Blob::new(Arc::new(Pixels(first_rgba, anchor_charge, Default::default())));
-                frames.push(AnimatedFrame { blob: first_blob.clone(), delay_ms: first_delay });
-                for ((rgba, raw_delay), extra) in iter.zip(extra_charges) {
-                    let delay_ms = if raw_delay == 0 { 100 } else { raw_delay.max(10) };
-                    total_duration_ms = total_duration_ms.saturating_add(u64::from(delay_ms));
-                    let blob = Blob::new(Arc::new(Pixels(rgba, extra, Default::default())));
-                    frames.push(AnimatedFrame { blob, delay_ms });
-                }
-                return Ok(super::ImageIoDecoded::Animated(crate::Raster {
-                    width: w,
-                    height: h,
-                    blob: first_blob,
-                    orientation: 1,
-                    animation: Some(Arc::new(AnimatedRaster::new(
-                        frames,
-                        num_plays,
-                        total_duration_ms,
-                    ))),
-                    density: (1.0, 1.0),
-                }));
+            let n = count.min(MAX_AVIF_FRAMES);
+            let (num_plays, delays_ms) = avif_animation_metadata(&src, n);
+            let (w, h, _, first_rgba) = decode_rgba_from_src(&src, 0, max_alloc)?;
+            let frame_bytes = rgba_bytes(w.into(), h.into())?;
+            let anchor_charge = charge_slot.take().ok_or_else(limit)?;
+            if frame_bytes != anchor_charge.1 {
+                *charge_slot = Some(anchor_charge);
+                return Err(limit());
             }
+            let page = PageRasters { used: anchor_charge.0.clone(), ..Default::default() };
+            let owned_src = create_owned_source_unchecked(bytes)?;
+            let frame0 = Arc::new(Pixels(first_rgba, anchor_charge, Default::default()));
+            let lazy_source = AvifLazySource {
+                src: owned_src,
+                canvas_w: w,
+                canvas_h: h,
+                frame_bytes,
+                page,
+            };
+            let (first_blob, anim) = AnimatedRaster::from_lazy(frame0, &delays_ms, num_plays, lazy_source);
+            return Ok(super::ImageIoDecoded::Animated(crate::Raster {
+                width: w,
+                height: h,
+                blob: first_blob,
+                orientation: 1,
+                animation: Some(Arc::new(anim)),
+                density: (1.0, 1.0),
+            }));
         }
         let (width, height, exif_orientation, rgba) = decode_rgba_from_src(&src, 0, max_alloc)?;
         Ok(super::ImageIoDecoded::Still {
@@ -1072,7 +1199,7 @@ mod macos {
 }
 
 mod jxl_rs {
-    use std::sync::Arc;
+    use std::sync::{Arc, LazyLock, Mutex};
 
     use image::{ImageError, ImageResult};
     use jxl::api::{
@@ -1083,7 +1210,7 @@ mod jxl_rs {
     use linebender_resource_handle::Blob;
 
     use crate::apng::{AnimatedFrame, AnimatedRaster};
-    use crate::{Pixels, Raster, Reservation, capture, limit, rgba_bytes};
+    use crate::{CacheKey, Pixels, Raster, Reservation, capture, limit, rgba_bytes};
 
     const MAX_JXL_FRAMES: usize = 512;
 
@@ -2355,54 +2482,145 @@ mod jxl_rs {
         }))
     }
 
+    struct JxlSession {
+        key: CacheKey,
+        dec: JxlDecoder,
+        offset: usize,
+        w: u32,
+        h: u32,
+        frame_bytes: usize,
+        orientation: u8,
+        pipeline: ColorPipeline,
+        staging: FrameStaging,
+        next_frame: u32,
+        finished: bool,
+        last_frame: Option<(u32, Vec<u8>)>,
+    }
+
+    const MAX_JXL_SESSIONS: usize = 4;
+
+    static JXL_SESSIONS: LazyLock<Mutex<Vec<JxlSession>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+    impl JxlSession {
+        fn open(key: CacheKey, bytes: &[u8], max_alloc: usize) -> ImageResult<Self> {
+            let (mut dec, remaining, info) = open_decoder(bytes, false, false, None)?;
+            let offset = bytes.len() - remaining.len();
+            let w = info.size.0 as u32;
+            let h = info.size.1 as u32;
+            let frame_bytes = rgba_bytes(w.into(), h.into())?;
+            if frame_bytes > max_alloc {
+                return Err(limit());
+            }
+            let orientation = (info.orientation as u8).clamp(1, 8);
+            let pipeline = configure_pipeline(&mut dec, &info)?;
+            let staging = FrameStaging::new(info.size.0, info.size.1, &pipeline)?;
+            Ok(Self {
+                key,
+                dec,
+                offset,
+                w,
+                h,
+                frame_bytes,
+                orientation,
+                pipeline,
+                staging,
+                next_frame: 0,
+                finished: false,
+                last_frame: None,
+            })
+        }
+
+        fn decode_to(&mut self, bytes: &[u8], index: u32) -> ImageResult<(u32, u32, u8, Vec<u8>)> {
+            if let Some((last_idx, ref last_rgba)) = self.last_frame {
+                if last_idx == index {
+                    return Ok((self.w, self.h, self.orientation, last_rgba.clone()));
+                }
+            }
+            if self.finished {
+                return Err(decode_err("JPEG XL frame index out of range".into()));
+            }
+            let mut input = &bytes[self.offset..];
+            loop {
+                let mut bufs = self.staging.make_output_buffers();
+                match self.dec.process(&mut input, Some(&mut bufs), None) {
+                    Ok(Event::FrameComplete { has_more_frames }) => {
+                        self.offset = bytes.len() - input.len();
+                        let current = self.next_frame;
+                        self.next_frame += 1;
+                        if !has_more_frames {
+                            self.finished = true;
+                        }
+                        if current == index {
+                            let mut rgba = self.staging.to_rgba_vec(&self.pipeline)?;
+                            if rgba.len() > self.frame_bytes {
+                                rgba.truncate(self.frame_bytes);
+                            }
+                            self.last_frame = Some((current, rgba.clone()));
+                            return Ok((self.w, self.h, self.orientation, rgba));
+                        }
+                        if !has_more_frames {
+                            break;
+                        }
+                    }
+                    Ok(Event::Complete) => {
+                        self.offset = bytes.len() - input.len();
+                        self.finished = true;
+                        break;
+                    }
+                    Ok(Event::NeedMoreInput { .. }) => {
+                        self.offset = bytes.len() - input.len();
+                        if self.next_frame == index && self.dec.flush_pixels(&mut bufs, None).unwrap_or(false) {
+                            let mut rgba = self.staging.to_rgba_vec(&self.pipeline)?;
+                            if rgba.len() > self.frame_bytes {
+                                rgba.truncate(self.frame_bytes);
+                            }
+                            return Ok((self.w, self.h, self.orientation, rgba));
+                        }
+                        return Err(decode_err("missing JPEG XL frame".into()));
+                    }
+                    Ok(_) => {
+                        self.offset = bytes.len() - input.len();
+                    }
+                    Err(e) => {
+                        self.finished = true;
+                        return Err(decode_err(e.to_string()));
+                    }
+                }
+            }
+            Err(decode_err("JPEG XL frame index out of range".into()))
+        }
+    }
+
     pub(super) fn decode_frame(
         bytes: &[u8],
         index: u32,
         max_alloc: usize,
     ) -> ImageResult<(u32, u32, u8, Vec<u8>)> {
-        let (mut dec, mut input, info) = open_decoder(bytes, false, false, None)?;
-        let w = info.size.0 as u32;
-        let h = info.size.1 as u32;
-        let frame_bytes = rgba_bytes(w.into(), h.into())?;
-        if frame_bytes > max_alloc {
+        let key = CacheKey::of(bytes);
+        let mut sessions = JXL_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let existing_pos = sessions.iter().position(|s| {
+            s.key == key && (s.next_frame <= index || s.last_frame.as_ref().is_some_and(|(i, _)| *i == index))
+        });
+        let mut session = if let Some(pos) = existing_pos {
+            sessions.remove(pos)
+        } else {
+            // Remove any stale session for the same key (e.g., backward seek).
+            if let Some(pos) = sessions.iter().position(|s| s.key == key) {
+                sessions.remove(pos);
+            }
+            JxlSession::open(key, bytes, max_alloc)?
+        };
+        if session.frame_bytes > max_alloc {
             return Err(limit());
         }
-        let orientation = (info.orientation as u8).clamp(1, 8);
-        let pipeline = configure_pipeline(&mut dec, &info)?;
-        let mut staging = FrameStaging::new(info.size.0, info.size.1, &pipeline)?;
-        let mut current = 0u32;
-        loop {
-            let mut bufs = staging.make_output_buffers();
-            match dec.process(&mut input, Some(&mut bufs), None) {
-                Ok(Event::FrameComplete { has_more_frames }) => {
-                    if current == index {
-                        let mut rgba = staging.into_rgba_vec(&pipeline)?;
-                        if rgba.len() > frame_bytes {
-                            rgba.truncate(frame_bytes);
-                        }
-                        return Ok((w, h, orientation, rgba));
-                    }
-                    current += 1;
-                    if !has_more_frames {
-                        break;
-                    }
-                }
-                Ok(Event::Complete) => break,
-                Ok(Event::NeedMoreInput { .. }) => {
-                    if current == index && dec.flush_pixels(&mut bufs, None).unwrap_or(false) {
-                        let mut rgba = staging.to_rgba_vec(&pipeline)?;
-                        if rgba.len() > frame_bytes {
-                            rgba.truncate(frame_bytes);
-                        }
-                        return Ok((w, h, orientation, rgba));
-                    }
-                    return Err(decode_err("missing JPEG XL frame".into()));
-                }
-                Ok(_) => {}
-                Err(e) => return Err(decode_err(e.to_string())),
+        let res = session.decode_to(bytes, index);
+        if res.is_ok() && !session.finished {
+            if sessions.len() >= MAX_JXL_SESSIONS {
+                sessions.remove(0);
             }
+            sessions.push(session);
         }
-        Err(decode_err("JPEG XL frame index out of range".into()))
+        res
     }
 
     #[cfg(test)]
