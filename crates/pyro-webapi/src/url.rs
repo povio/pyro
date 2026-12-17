@@ -3,7 +3,7 @@
 use crate::{
     target::page_of,
     url_search_params::{ParamsData, URLSearchParams},
-    util::dom_string,
+    util::{dom_string, with_str},
 };
 use ::url::{quirks, Url};
 use pyro_js::{
@@ -279,7 +279,20 @@ impl JsClass for URL {
             let realm = data.realm.upgrade().ok_or(JsError::ContextDestroyed)?;
             let owner = realm.scope()?;
             let object = owner.lookup_identity(data.identity).ok_or(JsError::ContextDestroyed)?;
-            let value = owner.get_hidden(object, "params")?.ok_or(JsError::ContextDestroyed)?;
+            let value = match owner.get_hidden(object, "params")? {
+                Some(v) => v,
+                None => {
+                    let root = Persistent::new(&owner, object.value());
+                    let params = owner.wrap::<URLSearchParams>(data.params.clone(), None)?;
+                    let params_root = Persistent::new(&owner, params.value());
+                    owner.set_hidden(object, "params", params.value())?;
+                    owner.set_hidden(params, "url", root.get(&owner))?;
+                    let v = params_root.get(&owner);
+                    drop(params_root);
+                    drop(root);
+                    v
+                }
+            };
             // SAFETY: both realms share the VM; the receiver's traced property
             // roots the cached params wrapper throughout this getter.
             Ok(unsafe { Value::from_raw(s.ctx(), value.as_raw()) })
@@ -294,33 +307,26 @@ impl JsClass for URL {
 }
 fn parse(args: &Args<'_>) -> JsResult<Option<Url>> {
     args.require(1, "URL")?;
-    let input = dom_string(args.get(0))?;
-    let base = (!args.get(1).is_undefined()).then(|| dom_string(args.get(1))).transpose()?;
-    let base = match base {
-        Some(base) => match Url::parse(&base) {
-            Ok(base) => Some(base),
-            Err(_) => return Ok(None),
-        },
-        None => None,
-    };
-    Ok(Url::options().base_url(base.as_ref()).parse(&input).ok())
+    let input_val = args.get(0);
+    let base_val = args.get(1);
+    if base_val.is_undefined() {
+        return with_str(input_val, |input| Ok(Url::parse(input).ok()));
+    }
+    let input = dom_string(input_val)?;
+    with_str(base_val, |base| {
+        let Ok(base) = Url::parse(base) else { return Ok(None) };
+        Ok(Url::options().base_url(Some(&base)).parse(&input).ok())
+    })
 }
 fn wrap<'s>(s: &Scope<'s>, url: Url, new_target: Option<Object<'s>>) -> JsResult<Object<'s>> {
     let page = page_of(s)?;
     let identity = page.event_identity(page.next_event_id());
     let params = ParamsData::from_url(url);
-    let data = UrlData { params: params.clone(), realm: s.realm().downgrade(), identity };
-    let object = match new_target {
-        Some(nt) => s.wrap_new::<URL>(data, nt, Some(identity))?,
-        None => s.wrap::<URL>(data, Some(identity))?,
-    };
-    let root = Persistent::new(s, object.value());
-    let params = s.wrap::<URLSearchParams>(params, None)?;
-    let params_root = Persistent::new(s, params.value());
-    s.set_hidden(object, "params", params.value())?;
-    s.set_hidden(params, "url", root.get(s))?;
-    drop(params_root);
-    Ok(object)
+    let data = UrlData { params, realm: s.realm().downgrade(), identity };
+    match new_target {
+        Some(nt) => s.wrap_new::<URL>(data, nt, Some(identity)),
+        None => s.wrap::<URL>(data, Some(identity)),
+    }
 }
 
 #[cfg(test)]

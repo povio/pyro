@@ -155,42 +155,40 @@ pub(crate) fn encoding_helper<'s>(s: &Scope<'s>, name: &'static str) -> JsResult
     Ok(helpers.get(s).as_object().expect("encoding helpers").get_atom(name)?.as_object().expect("encoding function"))
 }
 
-/// Frees what [`uint8_array`] handed JSC: the context is a `Box<Box<[u8]>>` made there.
-unsafe extern "C" fn free_owned_bytes(_bytes: *mut std::ffi::c_void, context: *mut std::ffi::c_void) {
-    // SAFETY: `context` is the pointer `uint8_array` got from `Box::into_raw`, freed once, by JSC.
-    drop(unsafe { Box::from_raw(context as *mut Box<[u8]>) });
+/// Frees a `Box<[u8]>` handed to JSC by [`uint8_array_boxed`]: `bytes` is the
+/// slice pointer and `context` is the slice length.
+unsafe extern "C" fn free_boxed_slice(bytes: *mut std::ffi::c_void, context: *mut std::ffi::c_void) {
+    // SAFETY: `bytes` and `context` were produced by `Box::into_raw` on a `Box<[u8]>`, freed once by JSC.
+    drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(bytes as *mut u8, context as usize)) });
 }
 
-/// New `Uint8Array` holding a copy of `bytes`. Its buffer is JSC's own `ArrayBuffer` over memory this
-/// side owns: reading the bytes of a buffer through `JSObjectGetTypedArrayBytesPtr` pins and locks
-/// it, and a locked buffer cannot be transferred (`postMessage(ab, [ab.buffer])` would leave it
-/// attached), so a fresh buffer is never touched through that call.
-pub fn uint8_array<'s>(s: &Scope<'s>, bytes: &[u8]) -> JsResult<Value<'s>> {
+/// New `Uint8Array` taking ownership of a `Box<[u8]>` with a single allocation
+/// (no extra copy and no double-boxing).
+fn uint8_array_boxed<'s>(s: &Scope<'s>, owned: Box<[u8]>) -> JsResult<Value<'s>> {
     let ctx = s.ctx();
     let mut exc = std::ptr::null();
-    // SAFETY: the boxed copy lives until JSC frees the buffer (`free_owned_bytes`); an empty array
+    // SAFETY: the boxed slice lives until JSC frees the buffer (`free_boxed_slice`); an empty array
     // is made by JSC itself (nothing to copy).
     unsafe {
-        if bytes.is_empty() {
+        let len = owned.len();
+        if len == 0 {
             let obj = sys::JSObjectMakeTypedArray(ctx, sys::kJSTypedArrayTypeUint8Array, 0, &mut exc);
             check_exc(s, exc)?;
             return Ok(Value::from_raw(ctx, obj as sys::JSValueRef));
         }
-        let owned: Box<[u8]> = bytes.into();
-        let raw = Box::into_raw(Box::new(owned));
-        let data = (*raw).as_mut_ptr();
+        let data = Box::into_raw(owned) as *mut u8;
         let obj = sys::JSObjectMakeTypedArrayWithBytesNoCopy(
             ctx,
             sys::kJSTypedArrayTypeUint8Array,
             data as *mut std::ffi::c_void,
-            bytes.len(),
-            Some(free_owned_bytes),
-            raw as *mut std::ffi::c_void,
+            len,
+            Some(free_boxed_slice),
+            len as *mut std::ffi::c_void,
             &mut exc,
         );
         if obj.is_null() || !exc.is_null() {
             // JSC wrapped the memory in its ArrayBuffer before making the view, so the buffer's release
-            // has run (or will run) `free_owned_bytes`: freeing here as well would be a double free.
+            // has run (or will run) `free_boxed_slice`: freeing here as well would be a double free.
             check_exc(s, exc)?;
             return Err(JsError::Type("Failed to allocate a Uint8Array".into()));
         }
@@ -198,10 +196,62 @@ pub fn uint8_array<'s>(s: &Scope<'s>, bytes: &[u8]) -> JsResult<Value<'s>> {
     }
 }
 
+/// New `Uint8Array` holding a copy of `bytes`. Its buffer is JSC's own `ArrayBuffer` over memory this
+/// side owns: reading the bytes of a buffer through `JSObjectGetTypedArrayBytesPtr` pins and locks
+/// it, and a locked buffer cannot be transferred (`postMessage(ab, [ab.buffer])` would leave it
+/// attached), so a fresh buffer is never touched through that call.
+pub fn uint8_array<'s>(s: &Scope<'s>, bytes: &[u8]) -> JsResult<Value<'s>> {
+    if bytes.is_empty() {
+        return uint8_array_boxed(s, Box::new([]));
+    }
+    uint8_array_boxed(s, bytes.into())
+}
+
+/// New `Uint8Array` taking ownership of `bytes` without copying when `len == capacity`.
+pub(crate) fn uint8_array_owned<'s>(s: &Scope<'s>, bytes: Vec<u8>) -> JsResult<Value<'s>> {
+    uint8_array_boxed(s, bytes.into_boxed_slice())
+}
+
+/// New `ArrayBuffer` taking ownership of a `Box<[u8]>` directly via
+/// `JSObjectMakeArrayBufferWithBytesNoCopy` (no throwaway `Uint8Array` or `.buffer` lookup).
+fn array_buffer_boxed<'s>(s: &Scope<'s>, owned: Box<[u8]>) -> JsResult<Value<'s>> {
+    let len = owned.len();
+    if len == 0 {
+        let arr = uint8_array_boxed(s, Box::new([]))?;
+        return arr.as_object().expect("typed array").get_atom("buffer");
+    }
+    let ctx = s.ctx();
+    let mut exc = std::ptr::null();
+    // SAFETY: `owned` stays alive until JSC runs `free_boxed_slice` on buffer finalization.
+    unsafe {
+        let data = Box::into_raw(owned) as *mut u8;
+        let obj = sys::JSObjectMakeArrayBufferWithBytesNoCopy(
+            ctx,
+            data as *mut std::ffi::c_void,
+            len,
+            Some(free_boxed_slice),
+            len as *mut std::ffi::c_void,
+            &mut exc,
+        );
+        if obj.is_null() || !exc.is_null() {
+            check_exc(s, exc)?;
+            return Err(JsError::Type("Failed to allocate an ArrayBuffer".into()));
+        }
+        Ok(Value::from_raw(ctx, obj as sys::JSValueRef))
+    }
+}
+
 /// New `ArrayBuffer` holding a copy of `bytes`.
 pub fn array_buffer<'s>(s: &Scope<'s>, bytes: &[u8]) -> JsResult<Value<'s>> {
-    let arr = uint8_array(s, bytes)?;
-    arr.as_object().expect("typed array").get_atom("buffer")
+    if bytes.is_empty() {
+        return array_buffer_boxed(s, Box::new([]));
+    }
+    array_buffer_boxed(s, bytes.into())
+}
+
+/// New `ArrayBuffer` taking ownership of `bytes` without copying when `len == capacity`.
+pub(crate) fn array_buffer_owned<'s>(s: &Scope<'s>, bytes: Vec<u8>) -> JsResult<Value<'s>> {
+    array_buffer_boxed(s, bytes.into_boxed_slice())
 }
 
 pub struct TextEncoder;
@@ -217,8 +267,10 @@ impl JsClass for TextEncoder {
             if arg.is_undefined() {
                 return uint8_array(s, &[]);
             }
-            let text = str_of(&arg)?;
-            uint8_array(s, text.as_bytes())
+            match str_of(&arg)? {
+                std::borrow::Cow::Borrowed(text) => uint8_array(s, text.as_bytes()),
+                std::borrow::Cow::Owned(text) => uint8_array_boxed(s, text.into_bytes().into_boxed_slice()),
+            }
         });
         def.method("encodeInto", 2, |s, _d, a| {
             a.require(2, "TextEncoder.encodeInto")?;
@@ -352,8 +404,28 @@ impl JsClass for TextDecoder {
                 };
                 (last, None, private)
             };
-            let decode_slice = |bytes: &[u8]| -> JsResult<String> {
+            enum Decoded {
+                Stack([u8; 512], usize),
+                Heap(String),
+            }
+            let decode_slice = |bytes: &[u8]| -> JsResult<Decoded> {
                 let mut state = d.state.borrow_mut();
+                // Fast path: stateless final UTF-8 decode of pure ASCII bytes needs
+                // no `encoding_rs::Decoder` and (for <= 512 B) no heap allocation.
+                if last
+                    && d.encoding == encoding_rs::UTF_8
+                    && state.decoder.is_none()
+                    && state.pending.is_empty()
+                    && bytes.is_ascii()
+                {
+                    if bytes.len() <= 512 {
+                        let mut buf = [0u8; 512];
+                        buf[..bytes.len()].copy_from_slice(bytes);
+                        return Ok(Decoded::Stack(buf, bytes.len()));
+                    }
+                    // SAFETY: ASCII bytes are valid UTF-8.
+                    return Ok(Decoded::Heap(unsafe { String::from_utf8_unchecked(bytes.to_vec()) }));
+                }
                 let mut combined;
                 let input: &[u8] = if state.pending.is_empty() {
                     bytes
@@ -395,16 +467,22 @@ impl JsClass for TextDecoder {
                 if malformed {
                     return Err(JsError::Type("The encoded data was not valid.".into()));
                 }
-                Ok(text)
+                Ok(Decoded::Heap(text))
             };
-            let text = match (direct_input, private) {
+            let decoded = match (direct_input, private) {
                 (Some(src), _) => with_buffer_source_bytes(s, src, decode_slice)?
                     .ok_or_else(|| JsError::Type("Expected a BufferSource".into()))??,
                 (None, Some(private)) => with_buffer_source_bytes(s, private, decode_slice)?
                     .expect("privateDecoderView returns a Uint8Array")?,
                 (None, None) => decode_slice(&[])?,
             };
-            Ok(s.string(&text))
+            match decoded {
+                Decoded::Stack(buf, len) => {
+                    // SAFETY: ASCII bytes are valid UTF-8.
+                    Ok(s.string(unsafe { std::str::from_utf8_unchecked(&buf[..len]) }))
+                }
+                Decoded::Heap(text) => Ok(s.string(&text)),
+            }
         });
     }
 }
@@ -428,6 +506,13 @@ pub fn btoa(input: &str) -> JsResult<String> {
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
+const ATOB_ENGINE: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    base64::engine::GeneralPurposeConfig::new()
+        .with_decode_allow_trailing_bits(true)
+        .with_decode_padding_mode(base64::engine::DecodePaddingMode::RequireNone),
+);
+
 /// `atob(data)`: forgiving-base64 decode -> Latin-1 string.
 pub fn atob(input: &str) -> JsResult<String> {
     let owned_cleaned;
@@ -445,17 +530,12 @@ pub fn atob(input: &str) -> JsResult<String> {
             cleaned = &cleaned[..cleaned.len() - 1];
         }
     }
-    if cleaned.len() % 4 == 1 || cleaned.iter().any(|b| !(b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')) {
+    if cleaned.len() % 4 == 1 {
         return Err(JsError::dom("InvalidCharacterError", "The string to be decoded is not correctly encoded."));
     }
     // Leftover bits of the last character are discarded, not an error.
-    let engine = base64::engine::GeneralPurpose::new(
-        &base64::alphabet::STANDARD,
-        base64::engine::GeneralPurposeConfig::new()
-            .with_decode_allow_trailing_bits(true)
-            .with_decode_padding_mode(base64::engine::DecodePaddingMode::RequireNone),
-    );
-    let bytes = engine
+    // `RequireNone` rejects any remaining `=` and all non-base64 bytes in a single pass.
+    let bytes = ATOB_ENGINE
         .decode(cleaned)
         .map_err(|_| JsError::dom("InvalidCharacterError", "The string to be decoded is not correctly encoded."))?;
     if bytes.is_ascii() {

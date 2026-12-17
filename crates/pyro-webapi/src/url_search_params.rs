@@ -1,6 +1,6 @@
 //! Ordered form-url-encoded name/value pairs. Conversion happens before native
 //! borrows; iteration reads one current pair at a time rather than snapshotting.
-use crate::{target::page_of, util::dom_string};
+use crate::{target::page_of, util::{dom_string, with_str}};
 use pyro_js::{ClassDef, JsClass, JsError, JsResult, NoParent, Persistent, Scope, Value};
 use std::{
     cell::{Cell, RefCell},
@@ -12,21 +12,45 @@ pub(crate) struct ParamsState {
     pub(crate) pairs: RefCell<Vec<(String, String)>>,
     pub(crate) url: RefCell<Option<url::Url>>,
     dirty: Cell<bool>,
+    pairs_loaded: Cell<bool>,
 }
 #[derive(Clone, Default)]
 pub struct ParamsData(pub(crate) Rc<ParamsState>);
 impl ParamsData {
     fn from_pairs(pairs: Vec<(String, String)>) -> Self {
-        Self(Rc::new(ParamsState { pairs: RefCell::new(pairs), url: RefCell::new(None), dirty: Cell::new(false) }))
+        Self(Rc::new(ParamsState {
+            pairs: RefCell::new(pairs),
+            url: RefCell::new(None),
+            dirty: Cell::new(false),
+            pairs_loaded: Cell::new(true),
+        }))
     }
     pub(crate) fn from_url(url: url::Url) -> Self {
-        let pairs = url.query_pairs().into_owned().collect();
-        Self(Rc::new(ParamsState { pairs: RefCell::new(pairs), url: RefCell::new(Some(url)), dirty: Cell::new(false) }))
+        Self(Rc::new(ParamsState {
+            pairs: RefCell::new(Vec::new()),
+            url: RefCell::new(Some(url)),
+            dirty: Cell::new(false),
+            pairs_loaded: Cell::new(false),
+        }))
+    }
+    #[inline]
+    pub(crate) fn ensure_pairs(&self) {
+        if !self.0.pairs_loaded.get() {
+            self.load_pairs_from_url();
+        }
+    }
+    #[cold]
+    fn load_pairs_from_url(&self) {
+        self.0.pairs_loaded.set(true);
+        if let Some(url) = self.0.url.borrow().as_ref() {
+            let pairs = url.query_pairs().into_owned().collect();
+            *self.0.pairs.borrow_mut() = pairs;
+        }
     }
     pub(crate) fn refresh_pairs(&self) {
         self.0.dirty.set(false);
-        let pairs = self.0.url.borrow().as_ref().unwrap().query_pairs().into_owned().collect();
-        *self.0.pairs.borrow_mut() = pairs;
+        self.0.pairs_loaded.set(false);
+        self.0.pairs.borrow_mut().clear();
     }
     pub(crate) fn flush_url(&self) {
         if !self.0.dirty.replace(false) {
@@ -43,6 +67,7 @@ impl ParamsData {
         }
     }
     pub(crate) fn serialize(&self) -> String {
+        self.ensure_pairs();
         url::form_urlencoded::Serializer::new(String::new()).extend_pairs(self.0.pairs.borrow().iter()).finish()
     }
 }
@@ -53,7 +78,19 @@ impl JsClass for URLSearchParams {
     type Parent = NoParent;
     fn define(def: &mut ClassDef<Self>) {
         def.constructor(0, |s, nt, args| {
-            let converted = helper(s, "fill")?.as_object().unwrap().call(None, &[args.get(0)])?;
+            let arg0 = args.get(0);
+            if arg0.is_undefined() {
+                return s.wrap_new::<Self>(ParamsData::from_pairs(Vec::new()), nt, None);
+            }
+            if arg0.is_string() {
+                let pairs = with_str(arg0, |text| {
+                    Ok(url::form_urlencoded::parse(text.strip_prefix('?').unwrap_or(text).as_bytes())
+                        .into_owned()
+                        .collect())
+                })?;
+                return s.wrap_new::<Self>(ParamsData::from_pairs(pairs), nt, None);
+            }
+            let converted = helper(s, "fill")?.as_object().unwrap().call(None, &[arg0])?;
             let converted_root = Persistent::new(s, converted);
             let converted = converted_root.get(s);
             let pairs = if let Some(array) = converted.as_object() {
@@ -70,11 +107,15 @@ impl JsClass for URLSearchParams {
             };
             s.wrap_new::<Self>(ParamsData::from_pairs(pairs), nt, None)
         });
-        def.getter("size", |s, data| Ok(s.number(data.0.pairs.borrow().len() as f64)));
+        def.getter("size", |s, data| {
+            data.ensure_pairs();
+            Ok(s.number(data.0.pairs.borrow().len() as f64))
+        });
         def.method("append", 2, |s, data, args| {
             args.require(2, "URLSearchParams.append")?;
             let name = dom_string(args.get(0))?;
             let value = dom_string(args.get(1))?;
+            data.ensure_pairs();
             data.0.pairs.borrow_mut().push((name, value));
             data.update_url();
             Ok(s.undefined())
@@ -83,6 +124,7 @@ impl JsClass for URLSearchParams {
             args.require(2, "URLSearchParams.set")?;
             let name = dom_string(args.get(0))?;
             let value = dom_string(args.get(1))?;
+            data.ensure_pairs();
             let mut value = Some(value);
             let mut pairs = data.0.pairs.borrow_mut();
             pairs.retain_mut(|(n, v)| {
@@ -105,35 +147,58 @@ impl JsClass for URLSearchParams {
         });
         def.method("delete", 1, |s, data, args| {
             args.require(1, "URLSearchParams.delete")?;
-            let name = dom_string(args.get(0))?;
-            let value = (!args.get(1).is_undefined()).then(|| dom_string(args.get(1))).transpose()?;
-            data.0.pairs.borrow_mut().retain(|(n, v)| *n != name || value.as_ref().is_some_and(|value| value != v));
-            data.update_url();
-            Ok(s.undefined())
+            let arg1 = args.get(1);
+            if arg1.is_undefined() {
+                with_str(args.get(0), |name| {
+                    data.ensure_pairs();
+                    data.0.pairs.borrow_mut().retain(|(n, _)| n != name);
+                    data.update_url();
+                    Ok(s.undefined())
+                })
+            } else {
+                let name = dom_string(args.get(0))?;
+                let value = dom_string(arg1)?;
+                data.ensure_pairs();
+                data.0.pairs.borrow_mut().retain(|(n, v)| *n != name || *v != value);
+                data.update_url();
+                Ok(s.undefined())
+            }
         });
         def.pure_method("has", 1, |s, data, args| {
             args.require(1, "URLSearchParams.has")?;
-            let name = dom_string(args.get(0))?;
-            let value = (!args.get(1).is_undefined()).then(|| dom_string(args.get(1))).transpose()?;
-            Ok(s.boolean(
-                data.0.pairs.borrow().iter().any(|(n, v)| *n == name && value.as_ref().is_none_or(|value| value == v)),
-            ))
+            let arg1 = args.get(1);
+            if arg1.is_undefined() {
+                with_str(args.get(0), |name| {
+                    data.ensure_pairs();
+                    Ok(s.boolean(data.0.pairs.borrow().iter().any(|(n, _)| n == name)))
+                })
+            } else {
+                let name = dom_string(args.get(0))?;
+                let value = dom_string(arg1)?;
+                data.ensure_pairs();
+                Ok(s.boolean(data.0.pairs.borrow().iter().any(|(n, v)| *n == name && *v == value)))
+            }
         });
         def.pure_method("get", 1, |s, data, args| {
             args.require(1, "URLSearchParams.get")?;
-            let name = dom_string(args.get(0))?;
-            Ok(data.0.pairs.borrow().iter().find(|(n, _)| *n == name).map_or(s.null(), |(_, v)| s.string(v)))
+            with_str(args.get(0), |name| {
+                data.ensure_pairs();
+                Ok(data.0.pairs.borrow().iter().find(|(n, _)| n == name).map_or(s.null(), |(_, v)| s.string(v)))
+            })
         });
         def.pure_method("getAll", 1, |s, data, args| {
             args.require(1, "URLSearchParams.getAll")?;
-            let name = dom_string(args.get(0))?;
-            let mut values = pyro_js::RootedVec::new();
-            for (_, value) in data.0.pairs.borrow().iter().filter(|(n, _)| *n == name) {
-                values.push(s, s.string(value));
-            }
-            Ok(s.array(&values.iter(s).collect::<Vec<_>>())?.value())
+            with_str(args.get(0), |name| {
+                data.ensure_pairs();
+                let mut values = pyro_js::RootedVec::new();
+                for (_, value) in data.0.pairs.borrow().iter().filter(|(n, _)| n == name) {
+                    values.push(s, s.string(value));
+                }
+                Ok(s.array(&values.iter(s).collect::<Vec<_>>())?.value())
+            })
         });
         def.method("sort", 0, |s, data, _| {
+            data.ensure_pairs();
             // Stable order by UTF-16 code units, including supplementary names.
             data.0.pairs.borrow_mut().sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
             data.update_url();
@@ -165,27 +230,37 @@ impl JsClass for ParamsIterator {
         // No global name; `install` gives the prototype its iterator shape.
         def.not_exposed();
         def.method("next", 0, |s, data, _| {
-            let pair = (!data.done.get()).then(|| data.list.pairs.borrow().get(data.index.get()).cloned()).flatten();
-            let value = match pair {
-                Some((name, value)) => {
-                    data.index.set(data.index.get() + 1);
-                    match data.kind {
-                        IterKind::Keys => s.string(&name),
-                        IterKind::Values => s.string(&value),
-                        IterKind::Entries => {
-                            let name = Persistent::new(s, s.string(&name));
-                            let value = s.string(&value);
-                            s.array(&[name.get(s), value])?.value()
-                        }
+            if !data.done.get() && !data.list.pairs_loaded.get() {
+                ParamsData(data.list.clone()).ensure_pairs();
+            }
+            let out = s.object();
+            let (value, done) = if data.done.get() {
+                (s.undefined(), true)
+            } else {
+                let pairs = data.list.pairs.borrow();
+                match pairs.get(data.index.get()) {
+                    Some((name, value)) => {
+                        data.index.set(data.index.get() + 1);
+                        let v = match data.kind {
+                            IterKind::Keys => s.string(name),
+                            IterKind::Values => s.string(value),
+                            IterKind::Entries => {
+                                let k = s.string(name);
+                                let v = s.string(value);
+                                s.array(&[k, v])?.value()
+                            }
+                        };
+                        (v, false)
+                    }
+                    None => {
+                        data.done.set(true);
+                        (s.undefined(), true)
                     }
                 }
-                None => {
-                    data.done.set(true);
-                    s.undefined()
-                }
             };
-            let value = Persistent::new(s, value);
-            helper(s, "result")?.as_object().unwrap().call(None, &[value.get(s), s.boolean(data.done.get())])
+            out.set_atom("value", value)?;
+            out.set_atom("done", s.boolean(done))?;
+            Ok(out.value())
         });
     }
 }

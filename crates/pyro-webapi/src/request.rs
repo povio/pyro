@@ -44,6 +44,7 @@ pub struct RequestData {
     /// blob URL entry): revoking the URL afterwards does not break a fetch of the Request.
     pub(crate) blob: Option<pyro_net::BlobBody>,
     pub(crate) body: Rc<Body>,
+    headers: HeadersData,
     used: Rc<Cell<bool>>,
     /// `body` was read: its source holds this Request's body consumer.
     source_made: Cell<bool>,
@@ -70,12 +71,12 @@ impl RequestData {
         }
         Ok(Some(self.body.constructed_bytes()))
     }
-    pub(crate) fn header_pairs(&self, s: &Scope<'_>) -> Vec<(String, String)> {
-        hidden(s, self, HEADERS).ok().and_then(|h| s.unwrap::<Headers>(h).map(|h| h.pairs())).unwrap_or_default()
+    pub(crate) fn header_pairs(&self, _s: &Scope<'_>) -> Vec<(String, String)> {
+        self.headers.pairs()
     }
     /// The author's spellings of the header names (`HeadersData::spellings`).
-    pub(crate) fn header_spellings(&self, s: &Scope<'_>) -> Vec<(String, String)> {
-        hidden(s, self, HEADERS).ok().and_then(|h| s.unwrap::<Headers>(h).map(|h| h.spellings())).unwrap_or_default()
+    pub(crate) fn header_spellings(&self, _s: &Scope<'_>) -> Vec<(String, String)> {
+        self.headers.spellings()
     }
     pub(crate) fn signal<'s>(&self, s: &Scope<'s>) -> Option<Value<'s>> {
         hidden(s, self, SIGNAL).ok().filter(|v| !v.is_undefined() && !v.is_null())
@@ -132,15 +133,15 @@ fn is_token(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
-fn option<'s>(s: &Scope<'s>, init: Value<'s>, key: &str) -> JsResult<Value<'s>> {
+fn option<'s>(s: &Scope<'s>, init: Value<'s>, key: &'static str) -> JsResult<Value<'s>> {
     match init.as_object() {
-        Some(o) => o.get(key),
+        Some(o) => o.get_atom(key),
         None if init.is_null() || init.is_undefined() => Ok(s.undefined()),
         _ => Err(JsError::Type("Failed to construct 'Request': init must be an object".into())),
     }
 }
 
-fn string_option<'s>(s: &Scope<'s>, init: Value<'s>, key: &str) -> JsResult<Option<String>> {
+fn string_option<'s>(s: &Scope<'s>, init: Value<'s>, key: &'static str) -> JsResult<Option<String>> {
     let v = option(s, init, key)?;
     if v.is_undefined() {
         Ok(None)
@@ -162,7 +163,7 @@ impl JsClass for Request {
         });
         def.getter("method", |s, d| Ok(s.string(&d.method)));
         def.getter("url", |s, d| Ok(s.string(&d.url)));
-        def.getter("headers", |s, d| hidden(s, d, HEADERS));
+        def.getter("headers", |s, d| ensure_headers(s, d));
         def.getter("destination", |s, d| Ok(s.string(&d.destination)));
         def.getter("referrer", |s, d| {
             Ok(s.string(match d.referrer.as_str() {
@@ -180,7 +181,7 @@ impl JsClass for Request {
         def.getter("keepalive", |s, d| Ok(s.boolean(d.keepalive)));
         def.getter("isReloadNavigation", |s, d| Ok(s.boolean(d.is_reload_navigation)));
         def.getter("isHistoryNavigation", |s, d| Ok(s.boolean(d.is_history_navigation)));
-        def.getter("signal", |s, d| hidden(s, d, SIGNAL));
+        def.getter("signal", |s, d| ensure_signal(s, d));
         def.getter("duplex", |s, _d| Ok(s.string("half")));
         def.getter("body", |s, d| body_stream(s, d));
         def.getter("bodyUsed", |s, d| Ok(s.boolean(d.used.get() || stream_state(s, d)?.1)));
@@ -281,27 +282,28 @@ fn construct<'s>(
 ) -> JsResult<Value<'s>> {
     let page = crate::target::page_of(s)?;
     let input_request = s.unwrap::<Request>(input);
-    let has_init = init.as_object().is_some_and(|o| {
-        [
-            "method",
-            "headers",
-            "body",
-            "referrer",
-            "referrerPolicy",
-            "mode",
-            "credentials",
-            "cache",
-            "redirect",
-            "integrity",
-            "keepalive",
-            "signal",
-            "duplex",
-            "priority",
-            "window",
-        ]
-        .iter()
-        .any(|k| o.get(k).is_ok_and(|v| !v.is_undefined()))
-    });
+    let has_init = input_request.is_some()
+        && init.as_object().is_some_and(|o| {
+            [
+                "method",
+                "headers",
+                "body",
+                "referrer",
+                "referrerPolicy",
+                "mode",
+                "credentials",
+                "cache",
+                "redirect",
+                "integrity",
+                "keepalive",
+                "signal",
+                "duplex",
+                "priority",
+                "window",
+            ]
+            .iter()
+            .any(|k| o.get_atom(k).is_ok_and(|v| !v.is_undefined()))
+        });
     let (mut fields, mut headers, mut body_bytes, mut body_mime, mut signal) = match &input_request {
         Some(r) => (Fields::copy(r), r.header_pairs(s), None::<Bytes>, r.body.mime.borrow().clone(), r.signal(s)),
         None => {
@@ -736,6 +738,7 @@ fn wrap<'s>(
         origin_tainted: fields.origin_tainted,
         blob: fields.blob,
         body,
+        headers,
         used: Rc::new(Cell::new(false)),
         source_made: Cell::new(false),
         script_stream: Cell::new(false),
@@ -744,19 +747,39 @@ fn wrap<'s>(
         Some(nt) => s.wrap_new::<Request>(data, nt, Some(id))?,
         None => s.wrap::<Request>(data, Some(id))?,
     };
-    let headers = s.wrap::<Headers>(headers, None)?;
-    s.set_hidden(wrapper, HEADERS, headers.value())?;
-    let signal = match signal {
-        Some(v) => {
-            let sig = crate::abort::new_signal(s)?;
-            let list = s.array(&[v])?;
-            crate::abort::link_dependents(s, sig, list, 1)?;
-            sig.value()
-        }
-        None => crate::abort::new_signal(s)?.value(),
-    };
-    s.set_hidden(wrapper, SIGNAL, signal)?;
+    if let Some(v) = signal {
+        let sig = crate::abort::new_signal(s)?;
+        let list = s.array(&[v])?;
+        crate::abort::link_dependents(s, sig, list, 1)?;
+        s.set_hidden(wrapper, SIGNAL, sig.value())?;
+    }
     Ok(wrapper.value())
+}
+
+fn ensure_headers<'s>(s: &Scope<'s>, d: &RequestData) -> JsResult<Value<'s>> {
+    let existing = hidden(s, d, HEADERS)?;
+    if !existing.is_undefined() {
+        return Ok(existing);
+    }
+    let realm = d.realm.upgrade().ok_or(JsError::ContextDestroyed)?;
+    let owner = realm.scope()?;
+    let wrapper = owner.lookup_identity(d.id).ok_or(JsError::ContextDestroyed)?;
+    let headers = owner.wrap::<Headers>(d.headers.clone(), None)?;
+    owner.set_hidden(wrapper, HEADERS, headers.value())?;
+    Ok(s.rehome(headers.value()))
+}
+
+fn ensure_signal<'s>(s: &Scope<'s>, d: &RequestData) -> JsResult<Value<'s>> {
+    let existing = hidden(s, d, SIGNAL)?;
+    if !existing.is_undefined() {
+        return Ok(existing);
+    }
+    let realm = d.realm.upgrade().ok_or(JsError::ContextDestroyed)?;
+    let owner = realm.scope()?;
+    let wrapper = owner.lookup_identity(d.id).ok_or(JsError::ContextDestroyed)?;
+    let sig = crate::abort::new_signal(&owner)?;
+    owner.set_hidden(wrapper, SIGNAL, sig.value())?;
+    Ok(s.rehome(sig.value()))
 }
 
 fn hidden<'s>(s: &Scope<'s>, data: &RequestData, key: &'static str) -> JsResult<Value<'s>> {
@@ -818,7 +841,7 @@ fn consume<'s>(s: &Scope<'s>, data: &RequestData, kind: ReadKind) -> JsResult<Va
     let headers = if matches!(kind, ReadKind::Blob | ReadKind::FormData) {
         // As they are now: a Blob's type and FormData's MIME type come from the headers when the
         // method is called (Chrome), not from changes made while the body is read.
-        hidden(s, data, HEADERS).ok().and_then(|v| s.unwrap::<Headers>(v).map(|h| HeadersData::from_pairs(h.pairs(), true)))
+        Some(HeadersData::from_pairs(data.headers.pairs(), true))
     } else {
         None
     };

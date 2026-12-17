@@ -43,6 +43,8 @@ pub struct ResponseData {
     source_made: Cell<bool>,
     /// `head.headers` is the list the network gave (not a script's or a cache's).
     native_headers: bool,
+    /// Backing headers for script/cache responses, wrapped lazily on first `.headers` access.
+    script_headers: Option<HeadersData>,
     /// Pre-redirect request URL for a network response (`None` for script/error responses).
     first_url: Option<String>,
 }
@@ -171,16 +173,14 @@ impl JsClass for Response {
                 let owner = realm.scope()?;
                 let wrapper = owner.lookup_identity(d.id).ok_or(JsError::ContextDestroyed)?;
                 s.set_hidden(wrapper, STREAM, pair.get_index(0)?)?;
-                let current = hidden(s, d, HEADERS)?;
-                let pairs = s.unwrap::<Headers>(current).map(|h| h.pairs()).unwrap_or_default();
+                let pairs = d.script_headers.as_ref().map(HeadersData::pairs).unwrap_or_default();
                 let headers = HeadersData::from_pairs(pairs, false);
                 let clone = wrap_script(s, None, d.origin, d.head.clone(), d.first_url.clone(), d.body.clone(), headers)?;
                 return adopt_stream(s, clone, pair.get_index(1)?).map(|o| o.value());
             }
             if d.origin != Origin::Network {
                 // Script responses own mutable headers: the clone copies them.
-                let current = hidden(s, d, HEADERS)?;
-                let pairs = s.unwrap::<Headers>(current).map(|h| h.pairs()).unwrap_or_default();
+                let pairs = d.script_headers.as_ref().map(HeadersData::pairs).unwrap_or_default();
                 let headers = HeadersData::from_pairs(pairs, d.origin == Origin::Error);
                 // Its own copy of the bytes: the two bodies' streams read
                 // independently (one native body has one stream cursor).
@@ -283,26 +283,25 @@ fn is_null_body_status(status: u16) -> bool {
 /// characters only), headers. `set-cookie`/`set-cookie2` are dropped (the
 /// "response" guard forbids them, as it does later writes: `wrap_script`).
 fn parse_init(s: &Scope<'_>, init: Value<'_>) -> JsResult<(u16, String, HeadersData)> {
-    let get = |key: &str| -> JsResult<Value<'_>> {
-        match init.as_object() {
-            Some(o) => o.get(key),
-            None if init.is_nullish() => Ok(s.undefined()),
-            None => Err(JsError::Type("ResponseInit must be an object".into())),
-        }
+    if init.is_nullish() {
+        return Ok((200, String::new(), HeadersData::from_pairs([], false)));
+    }
+    let Some(o) = init.as_object() else {
+        return Err(JsError::Type("ResponseInit must be an object".into()));
     };
-    let status = get("status")?;
+    let status = o.get_atom("status")?;
     let status = if status.is_undefined() { 200 } else { crate::util::to_u32(status)? };
     if !(200..=599).contains(&status) {
         return Err(JsError::Range(format!(
             "Failed to construct 'Response': The status provided ({status}) is outside the range [200, 599]."
         ).into()));
     }
-    let text = get("statusText")?;
+    let text = o.get_atom("statusText")?;
     let status_text = if text.is_undefined() { String::new() } else { crate::headers::byte_string(text)? };
     if status_text.chars().any(|c| c == '\r' || c == '\n' || (c < ' ' && c != '\t') || c == '\u{7f}') {
         return Err(JsError::Type("Failed to construct 'Response': Invalid statusText".into()));
     }
-    let headers_init = get("headers")?;
+    let headers_init = o.get_atom("headers")?;
     let headers = crate::headers::from_init(s, headers_init)?;
     headers.remove("set-cookie");
     headers.remove("set-cookie2");
@@ -322,6 +321,11 @@ fn resolve(s: &Scope<'_>, target: &str) -> JsResult<String> {
         .map_err(|_| JsError::Type(format!("Failed to execute 'redirect' on 'Response': Invalid URL '{target}'").into()))
 }
 
+fn about_blank_url() -> pyro_net::Url {
+    static URL: std::sync::OnceLock<pyro_net::Url> = std::sync::OnceLock::new();
+    URL.get_or_init(|| pyro_net::Url::parse("about:blank").expect("static URL")).clone()
+}
+
 fn construct<'s>(
     s: &Scope<'s>,
     new_target: Option<pyro_js::Object<'s>>,
@@ -331,9 +335,9 @@ fn construct<'s>(
     headers: HeadersData,
     bytes: Option<Bytes>,
 ) -> JsResult<Value<'s>> {
-    let mime = headers.pairs().into_iter().find(|(n, _)| n == "content-type").map(|(_, v)| v).unwrap_or_default();
+    let mime = headers.get_joined("content-type").unwrap_or_default();
     let head = ResponseHead {
-        url: pyro_net::Url::parse("about:blank").expect("static URL"),
+        url: about_blank_url(),
         // Error responses keep 0 via `Origin::Error`; StatusCode needs a valid code.
         status: pyro_net::http::StatusCode::from_u16(status.max(200))
             .map_err(|_| JsError::Range("Invalid status".into()))?,
@@ -365,6 +369,7 @@ fn wrap_script<'s>(
 ) -> JsResult<Value<'s>> {
     let id = IdentityKey(1 << 57, NEXT_RESPONSE.fetch_add(1, Ordering::Relaxed));
     body.add_consumer();
+    let headers = if origin == Origin::Script { headers.guard_response() } else { headers };
     let data = ResponseData {
         origin,
         id,
@@ -376,15 +381,13 @@ fn wrap_script<'s>(
         script_stream: Cell::new(false),
         source_made: Cell::new(false),
         native_headers: false,
+        script_headers: Some(headers),
         first_url,
     };
     let wrapper = match new_target {
         Some(nt) => s.wrap_new::<Response>(data, nt, Some(id))?,
         None => s.wrap::<Response>(data, Some(id))?,
     };
-    let headers = if origin == Origin::Script { headers.guard_response() } else { headers };
-    let headers = s.wrap::<Headers>(headers, None)?;
-    s.set_hidden(wrapper, HEADERS, headers.value())?;
     Ok(wrapper.value())
 }
 
@@ -504,6 +507,7 @@ pub(crate) fn wrap<'s>(
         script_stream: Cell::new(false),
         source_made: Cell::new(false),
         native_headers: true,
+        script_headers: None,
         first_url: first_url.map(str::to_owned),
     };
     let wrapper = s.wrap::<Response>(data, Some(id))?;
@@ -523,7 +527,11 @@ fn ensure_headers<'s>(s: &Scope<'s>, d: &ResponseData) -> JsResult<Value<'s>> {
     let realm = d.realm.upgrade().ok_or(JsError::ContextDestroyed)?;
     let owner = realm.scope()?;
     let wrapper = owner.lookup_identity(d.id).ok_or(JsError::ContextDestroyed)?;
-    let headers = owner.wrap::<Headers>(filtered_headers(&d.head, d.credentials), None)?;
+    let headers_data = match &d.script_headers {
+        Some(h) => h.clone(),
+        None => filtered_headers(&d.head, d.credentials),
+    };
+    let headers = owner.wrap::<Headers>(headers_data, None)?;
     owner.set_hidden(wrapper, HEADERS, headers.value())?;
     Ok(s.rehome(headers.value()))
 }

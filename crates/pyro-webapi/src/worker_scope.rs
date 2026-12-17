@@ -2478,10 +2478,10 @@ impl JsClass for WorkerGlobalScope {
             Ok(s.undefined())
         });
         def.method("atob", 1, |s, _g, a| {
-            Ok(s.string(&crate::encoding::atob(&arg_string(&a, 0, "WorkerGlobalScope.atob")?)?))
+            crate::util::with_arg_str(&a, 0, "WorkerGlobalScope.atob", |input| Ok(s.string(&crate::encoding::atob(input)?)))
         });
         def.method("btoa", 1, |s, _g, a| {
-            Ok(s.string(&crate::encoding::btoa(&arg_string(&a, 0, "WorkerGlobalScope.btoa")?)?))
+            crate::util::with_arg_str(&a, 0, "WorkerGlobalScope.btoa", |input| Ok(s.string(&crate::encoding::btoa(input)?)))
         });
         // HTML: fetched in order first, then run in order, synchronously. The
         // thread blocks; the owner page keeps running.
@@ -2989,6 +2989,7 @@ fn register(engine: &Engine, service: bool, shared_worker: bool) -> pyro_js::Cla
     crate::crypto::register(engine);
     crate::form_data::register(engine);
     engine.register::<crate::headers::Headers>();
+    engine.register::<crate::headers::HeadersIterator>();
     engine.register::<crate::url::URL>();
     engine.register::<crate::origin::Origin>();
     engine.register::<crate::url_pattern::URLPattern>();

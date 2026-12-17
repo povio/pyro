@@ -476,11 +476,26 @@ impl StorageData {
         if let Some(source) = &self.1 {
             if source.session {
                 if let Some(page) = source.page.upgrade() {
-                    return page.session_storage.borrow().area(source.origin.clone());
+                    let ss = page.session_storage.borrow();
+                    if let Some(area) = ss.0.origins.borrow().get(&source.origin) {
+                        return area.clone();
+                    }
+                    return ss.area(source.origin.clone());
                 }
             }
         }
         self.0.clone()
+    }
+
+    /// Whether another page shares this storage namespace and could observe a
+    /// `storage` event. When false (single-page case), `setItem`/`removeItem`
+    /// skip cloning `old` and UTF-16 -> UTF-8 conversion for broadcast.
+    fn has_other_pages(&self) -> bool {
+        let Some(source) = &self.1 else { return false };
+        let Some(page) = source.page.upgrade() else { return false };
+        let ns = if source.session { page.session_storage.borrow() } else { page.local_storage.borrow() };
+        let has_others = ns.0.pages.borrow().len() > 1;
+        has_others
     }
 
     /// Queues `storage` events for a change: `key` None for clear(). Event
@@ -632,7 +647,20 @@ pub(crate) fn install<'s>(s: &Scope<'s>, hooks: Value<'s>) -> JsResult<()> {
     let hooks = hooks.as_object().ok_or_else(|| JsError::Type("missing storage hooks".into()))?;
     let pop = hooks.get_index(0)?.as_object().ok_or_else(|| JsError::Type("missing storage populate hook".into()))?;
     s.after_populate::<Storage>(pop)?;
-    let factory = hooks.get_index(1)?.as_object().ok_or_else(|| JsError::Type("missing storage factory hook".into()))?;
+    // Defer creating the 4 native proxy closures until a realm actually accesses
+    // `localStorage` or `sessionStorage`.
+    s.keep_value("storage factory", hooks.get_index(1)?);
+    s.keep_value("storage unwrap", hooks.get_index(2)?);
+    Ok(())
+}
+
+fn ensure_storage_proxy<'s>(s: &Scope<'s>) -> JsResult<Option<pyro_js::Object<'s>>> {
+    if let Some(wrap) = s.kept_value("storage proxy").and_then(|v| v.as_object()) {
+        return Ok(Some(wrap));
+    }
+    let Some(factory) = s.kept_value("storage factory").and_then(|v| v.as_object()) else {
+        return Ok(None);
+    };
     let native = s.object();
     native.set_atom(
         "get",
@@ -686,12 +714,11 @@ pub(crate) fn install<'s>(s: &Scope<'s>, hooks: Value<'s>) -> JsResult<()> {
     )?;
     let wrap = factory.call(None, &[native.value()])?;
     s.keep_value("storage proxy", wrap);
-    s.keep_value("storage unwrap", hooks.get_index(2)?);
-    Ok(())
+    Ok(wrap.as_object())
 }
 
 fn wrap_proxy<'s>(s: &Scope<'s>, raw: pyro_js::Object<'s>) -> JsResult<Value<'s>> {
-    let Some(wrap) = s.kept_value("storage proxy").and_then(|v| v.as_object()) else {
+    let Some(wrap) = ensure_storage_proxy(s)? else {
         return Ok(raw.value());
     };
     wrap.call(None, &[raw.value()])
@@ -711,6 +738,13 @@ pub(crate) fn is_storage<'s>(s: &Scope<'s>, value: Value<'s>) -> bool {
 /// `setItem`: no event when the value is unchanged.
 fn set_item(data: &StorageData, key: Wtf16, value: Wtf16) -> JsResult<()> {
     let area_rc = data.area();
+    if !data.has_other_pages() {
+        let mut area = area_rc.borrow_mut();
+        if area.get(&key) == Some(value.as_slice()) {
+            return Ok(());
+        }
+        return area.set(key, value);
+    }
     let old = area_rc.borrow().get(&key).map(<[u16]>::to_vec);
     if old.as_deref() == Some(value.as_slice()) {
         return Ok(());
@@ -723,6 +757,14 @@ fn set_item(data: &StorageData, key: Wtf16, value: Wtf16) -> JsResult<()> {
 /// `removeItem`: no event when the key is absent. Returns whether it was present.
 fn remove_item(data: &StorageData, key: &[u16]) -> bool {
     let area_rc = data.area();
+    if !data.has_other_pages() {
+        let mut area = area_rc.borrow_mut();
+        let present = area.index.contains_key(key);
+        if present {
+            area.remove(key);
+        }
+        return present;
+    }
     let old = area_rc.borrow().get(key).map(<[u16]>::to_vec);
     let Some(old) = old else { return false };
     area_rc.borrow_mut().remove(key);
