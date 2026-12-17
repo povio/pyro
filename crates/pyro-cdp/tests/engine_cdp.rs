@@ -6198,6 +6198,94 @@ fn driver_run_frames_upload_drag_download_and_popup() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn driver_drag_tracks_handle_shifted_by_hover_before_press() {
+    let mut h = Harness::new();
+    load_html(
+        &mut h,
+        r#"<!doctype html>
+        <style>
+          body { margin: 0; }
+          #row { display: flex; align-items: center; }
+          #other { display: none; width: 20px; height: 20px; margin-right: 4px; padding: 0; border: 0; }
+          #handle { width: 20px; height: 20px; padding: 0; border: 0; }
+          #target { margin-top: 40px; width: 80px; height: 40px; }
+        </style>
+        <div id="row">
+          <button id="other" type="button">o</button>
+          <button id="handle" type="button">d</button>
+        </div>
+        <div id="target">drop</div>
+        <div id="out"></div>
+        <script>
+          let active = false;
+          let events = [];
+          document.getElementById('row').addEventListener('mouseenter', () => {
+            document.getElementById('other').style.display = 'inline-block';
+          });
+          document.getElementById('other').addEventListener('pointerdown', () => {
+            events.push('down:other');
+          });
+          document.getElementById('handle').addEventListener('pointerdown', () => {
+            active = true;
+            events.push('down:handle');
+          });
+          document.getElementById('target').addEventListener('pointerup', () => {
+            if (active) {
+              events.push('up:target');
+              document.getElementById('out').textContent = events.join(',');
+            }
+          });
+        </script>"#,
+    );
+    let r = h.page(
+        "Pyro.run",
+        json!({"steps": [
+            {"act": {"locator": {"css": "#handle"}, "action": "drag", "to": {"css": "#target"}}},
+            {"check": {"locator": {"css": "#out"}, "assert": "text", "expected": "down:handle,up:target"}},
+        ]}),
+    );
+    assert!(r.get("error").is_none(), "{r}");
+}
+
+#[test]
+fn driver_drag_preserves_source_when_drop_target_needs_scroll() {
+    let mut h = Harness::new();
+    load_html(
+        &mut h,
+        r#"<!doctype html>
+        <style>
+          body { margin: 0; }
+          #src { width: 60px; height: 24px; }
+          #spacer { height: 1500px; }
+          #dst { width: 80px; height: 40px; }
+        </style>
+        <button id="src" type="button">drag</button>
+        <div id="spacer"></div>
+        <div id="dst">drop</div>
+        <div id="out"></div>
+        <script>
+          let dragging = false;
+          document.getElementById('src').addEventListener('pointerdown', () => {
+            dragging = true;
+          });
+          document.getElementById('dst').addEventListener('pointerup', () => {
+            if (dragging) {
+              document.getElementById('out').textContent = `dropped:${window.scrollY > 0}`;
+            }
+          });
+        </script>"#,
+    );
+    let r = h.page(
+        "Pyro.run",
+        json!({"steps": [
+            {"act": {"locator": {"css": "#src"}, "action": "drag", "to": {"css": "#dst"}}},
+            {"check": {"locator": {"css": "#out"}, "assert": "text", "expected": "dropped:true"}},
+        ]}),
+    );
+    assert!(r.get("error").is_none(), "{r}");
+}
+
 /// Runs the engine until every response in `ids` arrived; the replies by id.
 fn until_responses(h: &mut Harness, ids: &[u64]) -> Vec<Value> {
     let deadline = Instant::now() + Duration::from_secs(10);
