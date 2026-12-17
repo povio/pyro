@@ -353,10 +353,6 @@ pub fn decode_avif_yuv(_bytes: &[u8]) -> Option<AvifYuvFrame> {
 pub fn decode_avif_yuv(bytes: &[u8]) -> Option<AvifYuvFrame> {
     let item = parse_primary_item(bytes)?;
     let total_len: usize = item.obus.iter().map(|s| s.len()).sum();
-    let mut obu_buf = Vec::with_capacity(total_len);
-    for s in item.obus {
-        obu_buf.extend_from_slice(s);
-    }
 
     let mut settings = MaybeUninit::<Dav1dSettings>::uninit();
     let mut ctx: Option<Dav1dContext> = None;
@@ -373,11 +369,15 @@ pub fn decode_avif_yuv(bytes: &[u8]) -> Option<AvifYuvFrame> {
 
     let mut data = MaybeUninit::<Dav1dData>::zeroed();
     unsafe {
-        let ptr = dav1d_data_create(NonNull::new(data.as_mut_ptr()), obu_buf.len());
+        let ptr = dav1d_data_create(NonNull::new(data.as_mut_ptr()), total_len);
         if ptr.is_null() {
             return None;
         }
-        std::ptr::copy_nonoverlapping(obu_buf.as_ptr(), ptr, obu_buf.len());
+        let mut off = 0usize;
+        for s in item.obus {
+            std::ptr::copy_nonoverlapping(s.as_ptr(), ptr.add(off), s.len());
+            off += s.len();
+        }
     }
     let mut data = unsafe { data.assume_init() };
     let r = unsafe { dav1d_send_data(guard.0, NonNull::new(&mut data)) }.0;

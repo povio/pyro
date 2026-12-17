@@ -110,10 +110,24 @@ impl Mp4Parser {
 
     pub fn append(&mut self, input: &[u8]) -> Result<Vec<Event>> {
         let mut events = Vec::new();
-        // Copy only the current box, including when one append contains many
-        // complete fragments. Each mdat allocation is shared by its samples.
+        // When `self.input` is empty and a complete box sits in `remaining`, parse it
+        // directly without copying the whole box into `self.input`.
         let mut remaining = input;
         while !remaining.is_empty() {
+            if self.input.is_empty() && remaining.len() >= 8 {
+                let first = u32at(remaining, 0)?;
+                if first != 1 || remaining.len() >= 16 {
+                    let (start, size) = header(remaining)?;
+                    if remaining.len() >= size {
+                        let box_bytes = &remaining[..size];
+                        remaining = &remaining[size..];
+                        let pos = self.position;
+                        self.position = self.position.checked_add(size as u64).ok_or(Error::Quota)?;
+                        self.handle_box(&box_bytes[4..8], &box_bytes[start..], None, pos, start, &mut events)?;
+                        continue;
+                    }
+                }
+            }
             let wanted = if self.input.len() < 8 {
                 8
             } else if u32at(&self.input, 0)? == 1 && self.input.len() < 16 {
@@ -135,54 +149,71 @@ impl Mp4Parser {
             let pos = self.position;
             self.position = self.position.checked_add(size as u64).ok_or(Error::Quota)?;
             let data = bytes.slice(start..);
-            match &bytes[4..8] {
-                b"ftyp" => {
-                    if data.len() < 8 || data.len() % 4 != 0 || !self.spans.is_empty() {
-                        return Err(Error::Invalid);
-                    }
-                    self.ftyp = true;
-                }
-                b"moov" => {
-                    if !self.ftyp || !self.spans.is_empty() {
-                        return Err(Error::Invalid);
-                    }
-                    let (tracks, duration, encrypted) = init::parse(&data)?;
-                    self.tracks = tracks;
-                    self.duration = duration;
-                    self.encrypted.extend(encrypted);
-                    self.ftyp = false;
-                    events.push(Event::Init(self.tracks.values().map(|info| info.track.clone()).collect(), duration));
-                }
-                b"moof" => {
-                    if self.tracks.is_empty() || !self.spans.is_empty() {
-                        return Err(Error::Invalid);
-                    }
-                    self.spans = fragment::parse(&data, pos, pos + start as u64, &self.tracks)?;
-                }
-                b"mdat" => {
-                    if self.spans.is_empty() {
-                        return Err(Error::Invalid);
-                    }
-                    let begin = pos + start as u64;
-                    let end = self.position;
-                    let count = self.spans.partition_point(|s| s.offset < end);
-                    let mut samples = Vec::with_capacity(count);
-                    for mut span in self.spans.drain(..count) {
-                        let off = usize::try_from(span.offset.checked_sub(begin).ok_or(Error::Invalid)?)
-                            .map_err(|_| Error::Invalid)?;
-                        let last =
-                            off.checked_add(span.size).filter(|&last| last <= data.len()).ok_or(Error::Invalid)?;
-                        span.sample.data = data.slice(off..last);
-                        samples.push(span.sample);
-                    }
-                    if !samples.is_empty() {
-                        events.push(Event::Samples(samples));
-                    }
-                }
-                _ => {}
-            }
+            let kind: [u8; 4] = bytes[4..8].try_into().unwrap();
+            self.handle_box(&kind, &data, Some(&data), pos, start, &mut events)?;
         }
         Ok(events)
+    }
+
+    fn handle_box(
+        &mut self,
+        kind: &[u8],
+        data: &[u8],
+        owned: Option<&Bytes>,
+        pos: u64,
+        start: usize,
+        events: &mut Vec<Event>,
+    ) -> Result<()> {
+        match kind {
+            b"ftyp" => {
+                if data.len() < 8 || data.len() % 4 != 0 || !self.spans.is_empty() {
+                    return Err(Error::Invalid);
+                }
+                self.ftyp = true;
+            }
+            b"moov" => {
+                if !self.ftyp || !self.spans.is_empty() {
+                    return Err(Error::Invalid);
+                }
+                let (tracks, duration, encrypted) = init::parse(data)?;
+                self.tracks = tracks;
+                self.duration = duration;
+                self.encrypted.extend(encrypted);
+                self.ftyp = false;
+                events.push(Event::Init(self.tracks.values().map(|info| info.track.clone()).collect(), duration));
+            }
+            b"moof" => {
+                if self.tracks.is_empty() || !self.spans.is_empty() {
+                    return Err(Error::Invalid);
+                }
+                self.spans = fragment::parse(data, pos, pos + start as u64, &self.tracks)?;
+            }
+            b"mdat" => {
+                if self.spans.is_empty() {
+                    return Err(Error::Invalid);
+                }
+                let begin = pos + start as u64;
+                let end = self.position;
+                let count = self.spans.partition_point(|s| s.offset < end);
+                let mut samples = Vec::with_capacity(count);
+                for mut span in self.spans.drain(..count) {
+                    let off = usize::try_from(span.offset.checked_sub(begin).ok_or(Error::Invalid)?)
+                        .map_err(|_| Error::Invalid)?;
+                    let last =
+                        off.checked_add(span.size).filter(|&last| last <= data.len()).ok_or(Error::Invalid)?;
+                    span.sample.data = match owned {
+                        Some(b) => b.slice(off..last),
+                        None => Bytes::copy_from_slice(&data[off..last]),
+                    };
+                    samples.push(span.sample);
+                }
+                if !samples.is_empty() {
+                    events.push(Event::Samples(samples));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 }
 

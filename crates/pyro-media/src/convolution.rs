@@ -68,15 +68,49 @@ fn rfft_inverse(buf: &mut [Complex32], inverse: &dyn Fft<f32>, twiddles: &[Compl
     inverse.process_with_scratch(buf, scratch);
 }
 
+struct HeadFft {
+    kernel: Vec<Complex32>,
+    twiddles: Vec<Complex32>,
+    forward: Arc<dyn Fft<f32>>,
+    inverse: Arc<dyn Fft<f32>>,
+}
+
 struct Kernel {
     head: Vec<(usize, f32)>,
+    head_fft: Option<HeadFft>,
     partitions: Vec<Partition>,
 }
 
 impl Kernel {
     fn new(ir: &[f32], scale: f32, planner: &mut FftPlanner<f32>) -> Self {
-        let head =
+        let head: Vec<(usize, f32)> =
             ir.iter().take(QUANTUM).enumerate().filter(|(_, x)| **x != 0.0).map(|(i, x)| (i, x * scale)).collect();
+        let head_fft = if head.len() >= 16 {
+            let size = QUANTUM;
+            let forward = planner.plan_fft_forward(size);
+            let inverse = planner.plan_fft_inverse(size);
+            let twiddles: Vec<Complex32> = (0..size / 2)
+                .map(|k| {
+                    let angle = -std::f32::consts::PI * (k as f32) / (size as f32);
+                    Complex32::new(angle.cos(), angle.sin())
+                })
+                .collect();
+            let mut scratch = vec![Complex32::default(); forward.get_inplace_scratch_len()];
+            let mut spectrum = vec![Complex32::default(); size];
+            let normalization = scale / (2 * size) as f32;
+            for (i, &tap) in ir.iter().take(QUANTUM).enumerate() {
+                let val = tap * normalization;
+                if i & 1 == 0 {
+                    spectrum[i >> 1].re = val;
+                } else {
+                    spectrum[i >> 1].im = val;
+                }
+            }
+            rfft_forward(&mut spectrum, &*forward, &twiddles, &mut scratch);
+            Some(HeadFft { kernel: spectrum, twiddles, forward, inverse })
+        } else {
+            None
+        };
         let mut partitions = Vec::new();
         let mut offset = QUANTUM;
         while offset < ir.len() {
@@ -111,7 +145,7 @@ impl Kernel {
             partitions.push(Partition { size, kernels, twiddles, forward, inverse });
             offset = end;
         }
-        Self { head, partitions }
+        Self { head, head_fft, partitions }
     }
 }
 
@@ -159,6 +193,100 @@ fn complex_mac_slice(work: &mut [Complex32], input: &[Complex32], kernel: &[Comp
     }
 }
 
+#[inline]
+fn complex_slice_as_f32(s: &[Complex32]) -> &[f32] {
+    // SAFETY: `Complex32` is `#[repr(C)]` `{ re: f32, im: f32 }`, so `len` elements are `2 * len` contiguous `f32`s.
+    unsafe { std::slice::from_raw_parts(s.as_ptr() as *const f32, s.len() * 2) }
+}
+
+#[inline]
+fn complex_slice_as_f32_mut(s: &mut [Complex32]) -> &mut [f32] {
+    // SAFETY: `Complex32` is `#[repr(C)]` `{ re: f32, im: f32 }`, so `len` elements are `2 * len` contiguous `f32`s.
+    unsafe { std::slice::from_raw_parts_mut(s.as_mut_ptr() as *mut f32, s.len() * 2) }
+}
+
+/// Accumulates `sum_k input[slot_k][1..] * kernels[k][1..]` into `work[1..]` using register tiling
+/// so `work` is written once instead of reloaded/stored per FDL slot.
+#[inline]
+fn fdl_accumulate(work: &mut [Complex32], inputs: &[Vec<Complex32>], kernels: &[Vec<Complex32>], newest_slot: usize) {
+    let n_slots = kernels.len();
+    let len = work.len();
+    if n_slots == 0 || len == 0 {
+        return;
+    }
+    // Bin 0 packs DC (re) and Nyquist (im), purely real.
+    let mut dc = 0.0f32;
+    let mut nyq = 0.0f32;
+    let mut slot = newest_slot;
+    for kernel in kernels {
+        let inp = &inputs[slot];
+        dc += inp[0].re * kernel[0].re;
+        nyq += inp[0].im * kernel[0].im;
+        slot = slot.checked_sub(1).unwrap_or(inputs.len() - 1);
+    }
+    work[0] = Complex32::new(dc, nyq);
+
+    if n_slots == 1 {
+        let inp = &inputs[newest_slot];
+        let ker = &kernels[0];
+        work[1..].fill(Complex32::default());
+        complex_mac_slice(&mut work[1..], &inp[1..], &ker[1..]);
+        return;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        // Pre-order pointers in slot order on stack (max typical FDL <= 64; fall back if larger).
+        if n_slots <= 64 {
+            let mut in_ptrs = [std::ptr::null::<f32>(); 64];
+            let mut k_ptrs = [std::ptr::null::<f32>(); 64];
+            let mut s = newest_slot;
+            for j in 0..n_slots {
+                in_ptrs[j] = inputs[s].as_ptr() as *const f32;
+                k_ptrs[j] = kernels[j].as_ptr() as *const f32;
+                s = s.checked_sub(1).unwrap_or(inputs.len() - 1);
+            }
+            let w_ptr = work.as_mut_ptr() as *mut f32;
+            let mut i = 1usize;
+            // SAFETY: every input/kernel/work slice has length `len`, and `Complex32` is `#[repr(C)] (f32, f32)`.
+            unsafe {
+                while i + 4 <= len {
+                    let mut re = vdupq_n_f32(0.0);
+                    let mut im = vdupq_n_f32(0.0);
+                    let off = i * 2;
+                    for j in 0..n_slots {
+                        let xv = vld2q_f32((*in_ptrs.get_unchecked(j)).add(off));
+                        let hv = vld2q_f32((*k_ptrs.get_unchecked(j)).add(off));
+                        re = vfmsq_f32(vfmaq_f32(re, xv.0, hv.0), xv.1, hv.1);
+                        im = vfmaq_f32(vfmaq_f32(im, xv.0, hv.1), xv.1, hv.0);
+                    }
+                    vst2q_f32(w_ptr.add(off), float32x4x2_t(re, im));
+                    i += 4;
+                }
+                while i < len {
+                    let mut acc = Complex32::default();
+                    let mut s = newest_slot;
+                    for kernel in kernels {
+                        acc += *inputs[s].get_unchecked(i) * *kernel.get_unchecked(i);
+                        s = s.checked_sub(1).unwrap_or(inputs.len() - 1);
+                    }
+                    *work.get_unchecked_mut(i) = acc;
+                    i += 1;
+                }
+            }
+            return;
+        }
+    }
+
+    work[1..].fill(Complex32::default());
+    let mut slot = newest_slot;
+    for kernel in kernels {
+        let input = &inputs[slot];
+        complex_mac_slice(&mut work[1..], &input[1..], &kernel[1..]);
+        slot = slot.checked_sub(1).unwrap_or(inputs.len() - 1);
+    }
+}
 impl PartitionState {
     fn new(p: &Partition) -> Self {
         let zeros = vec![Complex32::default(); p.size];
@@ -178,17 +306,13 @@ impl PartitionState {
         let mut offset = 0;
         while offset < src.len() {
             let count = (p.size - self.filled).min(src.len() - offset);
-            let slot = &mut self.input[self.index];
-            for index in 0..count {
-                let pos = self.filled + index;
-                dst[offset + index] += self.pending[pos];
-                let sample = src[offset + index];
-                if pos & 1 == 0 {
-                    slot[pos >> 1].re = sample;
-                } else {
-                    slot[pos >> 1].im = sample;
-                }
+            let d = &mut dst[offset..offset + count];
+            let pend = &self.pending[self.filled..self.filled + count];
+            for (o, &v) in d.iter_mut().zip(pend) {
+                *o += v;
             }
+            let slot_f32 = complex_slice_as_f32_mut(&mut self.input[self.index]);
+            slot_f32[self.filled..self.filled + count].copy_from_slice(&src[offset..offset + count]);
             offset += count;
             self.filled += count;
             if self.filled == p.size {
@@ -197,31 +321,32 @@ impl PartitionState {
         }
     }
 
+    fn add_with_precomputed_rfft(&mut self, p: &Partition, spectrum: &[Complex32], dst: &mut [f32]) {
+        for (o, &v) in dst.iter_mut().zip(&self.pending[..p.size]) {
+            *o += v;
+        }
+        self.filled = 0;
+        self.input[self.index].copy_from_slice(spectrum);
+        self.finish_after_forward(p);
+    }
+
     fn finish_partition(&mut self, p: &Partition) {
         self.filled = 0;
         let newest = &mut self.input[self.index];
         newest[p.size / 2..].fill(Complex32::default());
         rfft_forward(newest, &*p.forward, &p.twiddles, &mut self.scratch);
-        self.work.fill(Complex32::default());
-        let mut slot = self.index;
-        for kernel in &p.kernels {
-            let input = &self.input[slot];
-            // Bin 0 packs DC (re) and Nyquist (im), which are purely real and multiply component-wise.
-            self.work[0].re += input[0].re * kernel[0].re;
-            self.work[0].im += input[0].im * kernel[0].im;
-            complex_mac_slice(&mut self.work[1..], &input[1..], &kernel[1..]);
-            slot = slot.checked_sub(1).unwrap_or(self.input.len() - 1);
-        }
+        self.finish_after_forward(p);
+    }
+
+    fn finish_after_forward(&mut self, p: &Partition) {
+        fdl_accumulate(&mut self.work, &self.input, &p.kernels, self.index);
         rfft_inverse(&mut self.work, &*p.inverse, &p.twiddles, &mut self.scratch);
-        let half = p.size / 2;
-        for i in 0..half {
-            let z0 = self.work[i];
-            let z1 = self.work[half + i];
-            self.pending[2 * i] = z0.re + self.overlap[2 * i];
-            self.pending[2 * i + 1] = z0.im + self.overlap[2 * i + 1];
-            self.overlap[2 * i] = z1.re;
-            self.overlap[2 * i + 1] = z1.im;
+        let work_f32 = complex_slice_as_f32(&self.work);
+        let (first, second) = work_f32.split_at(p.size);
+        for ((p_out, &w), &ov) in self.pending.iter_mut().zip(first).zip(&self.overlap) {
+            *p_out = w + ov;
         }
+        self.overlap.copy_from_slice(second);
         self.index = (self.index + 1) % self.input.len();
     }
 }
@@ -229,15 +354,80 @@ impl PartitionState {
 struct Path {
     kernel: Arc<Kernel>,
     previous: Block,
+    head_work: Vec<Complex32>,
+    head_scratch: Vec<Complex32>,
+    head_overlap: Block,
+    head_fft_valid: bool,
     partitions: Vec<PartitionState>,
 }
 impl Path {
     fn new(kernel: Arc<Kernel>) -> Self {
         let partitions = kernel.partitions.iter().map(PartitionState::new).collect();
-        Self { kernel, previous: [0.; QUANTUM], partitions }
+        let (head_work, head_scratch) = if let Some(hf) = &kernel.head_fft {
+            let slen = hf.forward.get_inplace_scratch_len().max(hf.inverse.get_inplace_scratch_len());
+            (vec![Complex32::default(); QUANTUM], vec![Complex32::default(); slen])
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        Self {
+            kernel,
+            previous: [0.; QUANTUM],
+            head_work,
+            head_scratch,
+            head_overlap: [0.; QUANTUM],
+            head_fft_valid: true,
+            partitions,
+        }
     }
 
     fn add(&mut self, src: &[f32], dst: &mut [f32]) {
+        if let Some(hf) = &self.kernel.head_fft {
+            if src.len() == QUANTUM {
+                let wf = complex_slice_as_f32_mut(&mut self.head_work);
+                wf[..QUANTUM].copy_from_slice(src);
+                wf[QUANTUM..].fill(0.0);
+                rfft_forward(&mut self.head_work, &*hf.forward, &hf.twiddles, &mut self.head_scratch);
+                // Reuse the 256-real forward RFFT for Partition 0 (size == QUANTUM) when aligned.
+                let mut part_start = 0;
+                if let (Some(state0), Some(part0)) = (self.partitions.first_mut(), self.kernel.partitions.first()) {
+                    if part0.size == QUANTUM && state0.filled == 0 {
+                        state0.add_with_precomputed_rfft(part0, &self.head_work, dst);
+                        part_start = 1;
+                    }
+                }
+                // Bin 0 packs DC (re) and Nyquist (im), purely real.
+                self.head_work[0].re *= hf.kernel[0].re;
+                self.head_work[0].im *= hf.kernel[0].im;
+                for (w, &k) in self.head_work[1..].iter_mut().zip(&hf.kernel[1..]) {
+                    *w *= k;
+                }
+                rfft_inverse(&mut self.head_work, &*hf.inverse, &hf.twiddles, &mut self.head_scratch);
+                if self.head_fft_valid {
+                    let wf = complex_slice_as_f32(&self.head_work);
+                    for ((d, &y), &ov) in dst.iter_mut().zip(&wf[..QUANTUM]).zip(&self.head_overlap) {
+                        *d += y + ov;
+                    }
+                    self.head_overlap.copy_from_slice(&wf[QUANTUM..]);
+                    self.previous.copy_from_slice(src);
+                } else {
+                    self.head_overlap.copy_from_slice(&complex_slice_as_f32(&self.head_work)[QUANTUM..]);
+                    self.add_head_direct(src, dst);
+                    self.head_fft_valid = true;
+                }
+                for (state, partition) in self.partitions[part_start..].iter_mut().zip(&self.kernel.partitions[part_start..]) {
+                    state.add(partition, src, dst);
+                }
+                return;
+            }
+            self.head_fft_valid = false;
+        }
+        self.add_head_direct(src, dst);
+        for (state, partition) in self.partitions.iter_mut().zip(&self.kernel.partitions) {
+            state.add(partition, src, dst);
+        }
+    }
+
+    fn add_head_direct(&mut self, src: &[f32], dst: &mut [f32]) {
         let mut samples = [0.; QUANTUM * 2];
         samples[..QUANTUM].copy_from_slice(&self.previous);
         samples[QUANTUM..QUANTUM + src.len()].copy_from_slice(src);
@@ -257,9 +447,6 @@ impl Path {
             for (output, input) in dst.iter_mut().zip(&samples[QUANTUM - k..]) {
                 *output += input * value;
             }
-        }
-        for (state, partition) in self.partitions.iter_mut().zip(&self.kernel.partitions) {
-            state.add(partition, src, dst);
         }
     }
 }

@@ -89,8 +89,8 @@ impl H264 {
     /// Reads the SPS NAL units of an Annex B access unit (WebCodecs only).
     fn scan_sps(&mut self, unit: &[u8]) {
         let mut at = 0;
-        while let Some(start) = unit[at..].windows(3).position(|w| w == [0, 0, 1]).map(|p| at + p + 3) {
-            let end = unit[start..].windows(3).position(|w| w == [0, 0, 1]).map_or(unit.len(), |p| start + p);
+        while let Some(start) = super::packet::find_start_code(&unit[at..]).map(|p| at + p + 3) {
+            let end = super::packet::find_start_code(&unit[start..]).map_or(unit.len(), |p| start + p);
             let nal = &unit[start..end];
             if nal.first().is_some_and(|b| b & 0x1f == 7) {
                 // Trailing zero bytes belong to the next start code, not the SPS.
@@ -122,8 +122,8 @@ impl H264 {
 fn annex_b_random_access(unit: &[u8]) -> (bool, bool) {
     let (mut idr, mut recovery) = (false, false);
     let mut at = 0;
-    while let Some(start) = unit[at..].windows(3).position(|w| w == [0, 0, 1]).map(|p| at + p + 3) {
-        let end = unit[start..].windows(3).position(|w| w == [0, 0, 1]).map_or(unit.len(), |p| start + p);
+    while let Some(start) = super::packet::find_start_code(&unit[at..]).map(|p| at + p + 3) {
+        let end = super::packet::find_start_code(&unit[start..]).map_or(unit.len(), |p| start + p);
         let nal = trim_zeros(&unit[start..end]);
         match nal.first().map(|b| b & 0x1f) {
             Some(5) => idr = true,
@@ -150,8 +150,8 @@ fn sps_colour_of(info: super::sps::SpsInfo) -> Option<(Matrix, bool)> {
 /// The matrix and range of the first SPS of an Annex B parameter-set blob.
 fn sps_colour(annex_b: &[u8]) -> Option<(Matrix, bool)> {
     let mut at = 0;
-    while let Some(start) = annex_b[at..].windows(3).position(|w| w == [0, 0, 1]).map(|p| at + p + 3) {
-        let end = annex_b[start..].windows(3).position(|w| w == [0, 0, 1]).map_or(annex_b.len(), |p| start + p);
+    while let Some(start) = super::packet::find_start_code(&annex_b[at..]).map(|p| at + p + 3) {
+        let end = super::packet::find_start_code(&annex_b[start..]).map_or(annex_b.len(), |p| start + p);
         let nal = trim_zeros(&annex_b[start..end]);
         if nal.first().is_some_and(|b| b & 0x1f == 7) {
             return super::sps::parse(nal).and_then(sps_colour_of);
@@ -227,6 +227,7 @@ impl Decoder for H264 {
         let ps_len = self.parameter_sets.len();
         let need_sps = self.follow_sps || self.vui_colour.is_none();
         if self.length_size != 0 {
+            self.unit.reserve(ps_len + sample.len() + 16);
             if ps_len != 0 {
                 self.unit.extend_from_slice(&self.parameter_sets);
             }
