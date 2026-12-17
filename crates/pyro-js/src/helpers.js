@@ -797,5 +797,16 @@
     setPrototypeOf(interfaceProto, wp);
   }
 
+  H._intrinsics = [
+    DOMException,
+    Function.prototype,
+    objectProto,
+    TypeError,
+    RangeError,
+    SyntaxError,
+    ReferenceError,
+    H.then,
+  ];
+
   return H;
 })()

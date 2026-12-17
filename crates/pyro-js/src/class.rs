@@ -167,6 +167,10 @@ pub type SetterFn<C> = for<'s> fn(&Scope<'s>, &<C as JsClass>::Data, Value<'s>) 
 pub type StaticFn = for<'s> fn(&Scope<'s>, Args<'s>) -> JsResult<Value<'s>>;
 pub type CtorFn = for<'s> fn(&Scope<'s>, Object<'s>, Args<'s>) -> JsResult<Object<'s>>;
 pub(crate) type CallObjectFn = unsafe fn(&Scope<'_>, *mut Header, Args<'_>, *const ()) -> JsResult<sys::JSValueRef>;
+/// Monomorphized entry point for an inline `Kind::Closure` payload (`Boxed<F>`),
+/// stored in `Header::info` (unused for closures).
+pub(crate) type ClosureCallFn =
+    unsafe fn(&Scope<'_>, *mut Header, Value<'_>, Args<'_>) -> JsResult<sys::JSValueRef>;
 
 #[derive(Default, Clone, Copy)]
 pub(crate) struct PropertyHooks {
@@ -1754,6 +1758,44 @@ pub(crate) fn new_payload_with_info<T: 'static>(
     Box::into_raw(b) as *mut Header
 }
 
+unsafe fn call_closure_boxed<F>(
+    scope: &Scope<'_>,
+    h: *mut Header,
+    this: Value<'_>,
+    args: Args<'_>,
+) -> JsResult<sys::JSValueRef>
+where
+    F: for<'a> Fn(&Scope<'a>, Value<'a>, Args<'a>) -> JsResult<Value<'a>> + 'static,
+{
+    // SAFETY: `h` was created by `new_closure_payload::<F>` as `Box<Boxed<F>>`.
+    let f = unsafe { &(*(h as *mut Boxed<F>)).data };
+    f(scope, this, args).map(|v| v.raw)
+}
+
+/// Allocates a single `Box<Boxed<F>>` payload for a Rust closure (no inner
+/// `Box<dyn Fn>` allocation), storing its monomorphized `ClosureCallFn` in
+/// `Header::info` (unused for `Kind::Closure`).
+#[inline]
+pub(crate) fn new_closure_payload<F>(
+    engine: &EngineInner,
+    realm: &Rc<crate::realm::RealmInner>,
+    f: F,
+) -> *mut Header
+where
+    F: for<'a> Fn(&Scope<'a>, Value<'a>, Args<'a>) -> JsResult<Value<'a>> + 'static,
+{
+    let call_fn: ClosureCallFn = call_closure_boxed::<F>;
+    new_payload_with_info(
+        engine,
+        u32::MAX,
+        call_fn as *const () as *const ClassInfo,
+        Kind::Closure,
+        realm,
+        None,
+        f,
+    )
+}
+
 unsafe fn upcast_erased<C, F>(p: *const u8) -> *const u8
 where
     C: JsClass,
@@ -1762,17 +1804,6 @@ where
     let f = unsafe { conjure::<F>() };
     // SAFETY: p points to a live C::Data (see data_of_header).
     f(unsafe { &*(p as *const C::Data) }) as *const _ as *const u8
-}
-
-/// # Safety
-/// `h` must be a live payload header.
-pub(crate) unsafe fn payload_data<'a, T: 'static>(h: *mut Header) -> Option<&'a T> {
-    unsafe {
-        if (*h).data_type != TypeId::of::<T>() {
-            return None;
-        }
-        Some(&(*(h as *mut Boxed<T>)).data)
-    }
 }
 
 unsafe extern "C" fn finalize_wrapper(object: sys::JSObjectRef) {
@@ -1950,51 +1981,25 @@ pub(crate) unsafe fn guard_in<R: CallbackResult>(
 
 /// [`guard_in`] with the candidate already upgraded and checked by
 /// [`crate::realm::realm_if_ctx`] (`None`: look the realm up by `ctx`).
+///
+/// Directly generic over `F` (only ~12 entry-point trampolines call this, since
+/// `MemberCall` type-erases all WebIDL methods) so `catch_unwind` calls `body`
+/// directly with no `&mut dyn FnMut` vtable indirection.
 #[inline]
-pub(crate) unsafe fn guard_resolved<R: CallbackResult>(
-    ctx: sys::JSContextRef,
-    realm: Option<Rc<crate::realm::RealmInner>>,
-    exc: *mut sys::JSValueRef,
-    fallback: R,
-    body: impl FnOnce(&Scope<'_>) -> JsResult<R>,
-) -> R {
-    let mut body = Some(body);
-    let mut out = None;
-    let mut step = |scope: &Scope<'_>, step: Step| match step {
-        Step::Run => {
-            out = Some(body.take().expect("callback body runs once")(scope)?);
-            Ok(None)
-        }
-        Step::Root => Ok(out.as_ref().and_then(|v| v.root(scope))),
-    };
-    match unsafe { guard_erased(ctx, realm, exc, &mut step) } {
-        true => out.expect("successful callback result"),
-        false => fallback,
-    }
-}
-
-/// What [`guard_erased`] asks of the typed callback.
-enum Step {
-    /// Run the body, keeping its result.
-    Run,
-    /// Root the kept result (see [`CallbackResult::root`]).
-    Root,
-}
-
-/// The body of [`guard`]; returns whether the callback's result stands.
-/// Dev builds keep one copy. Release builds inline it so the `dyn` call
-/// disappears from the JS-to-native hot path.
-#[cfg_attr(not(debug_assertions), inline(always))]
-unsafe fn guard_erased(
+pub(crate) unsafe fn guard_resolved<R: CallbackResult, F>(
     ctx: sys::JSContextRef,
     candidate: Option<Rc<crate::realm::RealmInner>>,
     exc: *mut sys::JSValueRef,
-    step: &mut dyn FnMut(&Scope<'_>, Step) -> JsResult<Option<crate::Persistent>>,
-) -> bool {
+    fallback: R,
+    body: F,
+) -> R
+where
+    F: FnOnce(&Scope<'_>) -> JsResult<R>,
+{
     // The realm handle is released inside the unwind boundary (its drop may
     // dispose the realm and call hooks).
     let mut candidate = candidate;
-    let outcome = catch_unwind(AssertUnwindSafe(|| {
+    let outcome = catch_unwind(AssertUnwindSafe(move || {
         let tls = crate::engine::callback_tls();
         let terminating = &tls.terminating;
         let _depth = DepthGuard::enter_with(&tls.depth);
@@ -2008,57 +2013,86 @@ unsafe fn guard_erased(
         );
         let Some(realm) = realm else {
             unsafe { throw_message(ctx, "Execution context was destroyed.", exc) };
-            return false;
+            return None;
         };
         let scope = Scope::new(ctx, &realm);
-        let result = step(&scope, Step::Run);
+        let result = body(&scope);
         let hook = if matches!(result, Err(JsError::Terminated)) || terminating.get() {
             None
         } else {
             realm.native_callback_hook()
         };
-        // Error::Thrown already owns a Persistent. Other errors materialize only
-        // after the hook. Keep successful JS results protected until returning.
-        let _return_root = match (&hook, &result) {
-            (Some(_), Ok(_)) => step(&scope, Step::Root).ok().flatten(),
-            _ => None,
-        };
         if let Some(hook) = hook {
-            realm.run_native_callback_hook(&scope, hook);
+            guard_run_hook(&scope, &realm, hook, &result);
         }
         // Native code that ignored an inner termination must not let the
         // calling JS continue: treat the callback as terminated as well.
-        let result = match result {
-            Ok(_) if terminating.get() => Err(JsError::Terminated),
-            r => r,
-        };
         match result {
-            Ok(_) => true,
-            Err(JsError::Terminated) => {
-                // Keep terminating: page code may catch the rethrown value.
-                crate::engine::rearm_termination(ctx);
-                unsafe { throw_message_value(ctx, "JavaScript execution terminated.", exc) };
-                false
+            Ok(v) if !terminating.get() => Some(v),
+            Ok(_) => {
+                unsafe { guard_throw_error(&scope, ctx, JsError::Terminated, exc) };
+                None
             }
             Err(e) => {
-                unsafe { throw_into(&scope, &e, exc) };
-                false
+                unsafe { guard_throw_error(&scope, ctx, e, exc) };
+                None
             }
         }
     }));
     match outcome {
-        Ok(stands) => stands,
+        Ok(Some(v)) => v,
+        Ok(None) => fallback,
         Err(panic) => {
-            let msg = panic
-                .downcast_ref::<&str>()
-                .map(|s| s.to_string())
-                .or_else(|| panic.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "panic".into());
-            // Creating the error cannot unwind (no Rust callbacks involved).
-            unsafe { throw_message(ctx, &format!("Internal error: {msg}"), exc) };
-            false
+            unsafe { guard_throw_panic(ctx, panic, exc) };
+            fallback
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+fn guard_run_hook<R: CallbackResult>(
+    scope: &Scope<'_>,
+    realm: &crate::realm::RealmInner,
+    hook: crate::realm::NativeCallbackHook,
+    result: &JsResult<R>,
+) {
+    // Error::Thrown already owns a Persistent. Other errors materialize only
+    // after the hook. Keep successful JS results protected until returning.
+    let _return_root = match result {
+        Ok(v) => v.root(scope),
+        Err(_) => None,
+    };
+    realm.run_native_callback_hook(scope, hook);
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn guard_throw_error(scope: &Scope<'_>, ctx: sys::JSContextRef, err: JsError, exc: *mut sys::JSValueRef) {
+    match err {
+        JsError::Terminated => {
+            // Keep terminating: page code may catch the rethrown value.
+            crate::engine::rearm_termination(ctx);
+            unsafe { throw_message_value(ctx, "JavaScript execution terminated.", exc) };
+        }
+        e => unsafe { throw_into(scope, &e, exc) },
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn guard_throw_panic(
+    ctx: sys::JSContextRef,
+    panic: Box<dyn std::any::Any + Send>,
+    exc: *mut sys::JSValueRef,
+) {
+    let msg = panic
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "panic".into());
+    // Creating the error cannot unwind (no Rust callbacks involved).
+    unsafe { throw_message(ctx, &format!("Internal error: {msg}"), exc) };
 }
 
 /// Debug check of the invariant the lean dispatch rests on: a lean callback
@@ -3124,7 +3158,7 @@ unsafe fn hook_wrapper_header(object: sys::JSObjectRef) -> Option<*mut Header> {
     }
     unsafe {
         let h = sys::JSObjectGetPrivate(object) as *mut Header;
-        if h.is_null() || (*h).tag != PayloadTag::Wrapper || (*h).info.is_null() {
+        if h.is_null() || (*h).tag != PayloadTag::Wrapper || (*h).kind != Kind::Instance || (*h).info.is_null() {
             return None;
         }
         if (*(*(*h).info).hook_state).ordinary_only.get() {
@@ -3157,7 +3191,7 @@ pub(crate) struct HookState {
 #[inline]
 unsafe fn hook_state_of<'a>(h: *mut Header) -> Option<&'a HookState> {
     unsafe {
-        if h.is_null() || (*h).tag != PayloadTag::Wrapper || (*h).info.is_null() {
+        if h.is_null() || (*h).tag != PayloadTag::Wrapper || (*h).kind != Kind::Instance || (*h).info.is_null() {
             return None;
         }
         Some(&*(*(*h).info).hook_state)

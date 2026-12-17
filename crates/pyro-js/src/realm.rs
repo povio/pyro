@@ -584,15 +584,18 @@ pub(crate) struct RealmInner {
     helpers: RefCell<Option<Persistent>>,
     cold_helpers_loaded: Cell<bool>,
     helper_cache: RefCell<rustc_hash::FxHashMap<&'static str, Persistent>>,
-    /// The realm's `Object.prototype`, for the plain-object fast path of `is_plain_object`.
-    object_proto: RefCell<Option<Persistent>>,
-    /// The realm's `Function.prototype`: the prototype of the native
-    /// functions it makes (`Scope::function`, interface members).
-    function_proto: RefCell<Option<Persistent>>,
+    /// The realm's `Object.prototype`, `Function.prototype`, `DOMException`,
+    /// intrinsic error constructors (`[Type, Range, Syntax, Reference]`), and
+    /// `H.then` helper — all kept alive by `self.helpers` (`H._intrinsics`),
+    /// avoiding 3 extra `Persistent` roots and `RefCell` borrows on hot paths.
+    object_proto: Cell<sys::JSValueRef>,
+    function_proto: Cell<sys::JSValueRef>,
+    dom_exception: Cell<sys::JSObjectRef>,
+    error_ctors: Cell<[sys::JSObjectRef; 4]>,
+    then_helper: Cell<sys::JSObjectRef>,
     /// Functions compiled by `call_function*`, keyed by source: CDP clients
     /// send the same (large) `functionDeclaration` on every call.
     fn_cache: RefCell<rustc_hash::FxHashMap<u64, (String, Persistent)>>,
-    dom_exception: RefCell<Option<Persistent>>,
     module_loader: Cell<*mut c_void>,
     module_fetcher: RefCell<Option<Rc<dyn ModuleFetcher>>>,
     native_callback_hook: RefCell<Option<NativeCallbackHook>>,
@@ -701,8 +704,15 @@ impl RealmInner {
         }
     }
 
+    #[inline]
     pub(crate) fn dom_exception_ctor<'s>(&self, scope: &Scope<'s>) -> Option<Object<'s>> {
-        self.dom_exception.borrow().as_ref().and_then(|p| p.get(scope).as_object())
+        let raw = self.dom_exception.get();
+        (!raw.is_null()).then(|| unsafe { Object::from_raw(scope.ctx, raw) })
+    }
+
+    #[inline]
+    pub(crate) fn error_ctor(&self, idx: usize) -> sys::JSObjectRef {
+        self.error_ctors.get()[idx]
     }
 
     /// `helper` with the function handle kept per realm: a property read on
@@ -839,10 +849,8 @@ impl RealmInner {
         if let Some(lists) = self.interfaces.borrow_mut().as_mut() {
             lists.iter_mut().for_each(&mut *f);
         }
-        for cell in [&self.helpers, &self.object_proto, &self.function_proto, &self.dom_exception] {
-            if let Some(p) = cell.borrow_mut().as_mut() {
-                f(p);
-            }
+        if let Some(p) = self.helpers.borrow_mut().as_mut() {
+            f(p);
         }
         self.helper_cache.borrow_mut().values_mut().for_each(&mut *f);
         self.fn_cache.borrow_mut().values_mut().for_each(|(_, p)| f(p));
@@ -909,10 +917,12 @@ impl RealmInner {
         self.deferred_proto_deletes.borrow_mut().clear();
         self.helpers.borrow_mut().take();
         self.helper_cache.borrow_mut().clear();
-        self.object_proto.borrow_mut().take();
-        self.function_proto.borrow_mut().take();
+        self.object_proto.set(ptr::null());
+        self.function_proto.set(ptr::null());
+        self.dom_exception.set(ptr::null_mut());
+        self.error_ctors.set([ptr::null_mut(); 4]);
+        self.then_helper.set(ptr::null_mut());
         self.fn_cache.borrow_mut().clear();
-        self.dom_exception.borrow_mut().take();
         let member_fns = std::mem::take(&mut *self.member_fns.borrow_mut());
         for p in &member_fns {
             // No reference into the cell is held (`member_call_data`).
@@ -2457,8 +2467,7 @@ impl<'s> Scope<'s> {
         name: &str,
         f: impl for<'a> Fn(&Scope<'a>, Value<'a>, Args<'a>) -> JsResult<Value<'a>> + 'static,
     ) -> JsResult<Object<'s>> {
-        let data: ClosureData = Box::new(f);
-        let h = class::new_payload_with_info(&self.realm.engine, u32::MAX, ptr::null(), Kind::Closure, self.realm, None, data);
+        let h = class::new_closure_payload(&self.realm.engine, self.realm, f);
         let obj = unsafe { sys::JSObjectMake(self.ctx, class::closure_class(), h as *mut c_void) };
         let nm = self.string(name);
         // Define `name` BEFORE setting `Function.prototype` (whose own `name` is
@@ -2486,9 +2495,12 @@ impl<'s> Scope<'s> {
     /// from realm creation until disposal: what native functions get,
     /// whatever page script did to the global `Function` since. A disposed
     /// realm reads the global's.
+    #[inline]
     fn function_prototype(&self) -> JsResult<Option<Value<'s>>> {
-        if let Some(p) = self.realm.function_proto.borrow().as_ref() {
-            return Ok(Some(p.get(self)));
+        let p = self.realm.function_proto.get();
+        if !p.is_null() {
+            // SAFETY: kept alive by `self.realm.helpers` (`H._intrinsics`) until dispose.
+            return Ok(Some(unsafe { Value::from_raw(self.ctx, p) }));
         }
         Ok(self.global().get_atom("Function")?.as_object().and_then(|f| f.get_atom("prototype").ok()))
     }
@@ -2534,8 +2546,7 @@ impl<'s> Scope<'s> {
         &self,
         f: impl for<'a> Fn(&Scope<'a>, Value<'a>, Args<'a>) -> JsResult<Value<'a>> + 'static,
     ) -> Object<'s> {
-        let data: ClosureData = Box::new(f);
-        let h = class::new_payload_with_info(&self.realm.engine, u32::MAX, ptr::null(), Kind::Closure, self.realm, None, data);
+        let h = class::new_closure_payload(&self.realm.engine, self.realm, f);
         let obj = unsafe { sys::JSObjectMake(self.ctx, class::closure_class(), h as *mut c_void) };
         unsafe { Object::from_raw(self.ctx, obj) }
     }
@@ -2551,20 +2562,35 @@ impl<'s> Scope<'s> {
         on_rejected: impl for<'a> FnOnce(&Scope<'a>, Value<'a>) + 'static,
     ) -> JsResult<()> {
         let ok = RefCell::new(Some(on_fulfilled));
-        let err = RefCell::new(Some(on_rejected));
         let fok = self.internal_callback(move |s, _this, a| {
             if let Some(f) = ok.borrow_mut().take() {
                 f(s, a.get(0));
             }
             Ok(s.undefined())
         });
-        let ferr = self.internal_callback(move |s, _this, a| {
-            if let Some(f) = err.borrow_mut().take() {
-                f(s, a.get(0));
-            }
-            Ok(s.undefined())
-        });
-        self.realm.cached_helper(self, "then")?.call(None, &[value, fok.value(), ferr.value()])?;
+        // `value === undefined` attaches to `microtaskSeed` (already fulfilled),
+        // so `on_rejected` can never fire: skip allocating a second closure/JSObject.
+        let ferr_v = if value.is_undefined() {
+            drop(on_rejected);
+            self.undefined()
+        } else {
+            let err = RefCell::new(Some(on_rejected));
+            self.internal_callback(move |s, _this, a| {
+                if let Some(f) = err.borrow_mut().take() {
+                    f(s, a.get(0));
+                }
+                Ok(s.undefined())
+            })
+            .value()
+        };
+        let then_raw = self.realm.then_helper.get();
+        let then_fn = if !then_raw.is_null() {
+            // SAFETY: kept alive by `self.realm.helpers` (`H._intrinsics`) until dispose.
+            unsafe { Object::from_raw(self.ctx, then_raw) }
+        } else {
+            self.realm.cached_helper(self, "then")?
+        };
+        then_fn.call(None, &[value, fok.value(), ferr_v])?;
         Ok(())
     }
 
@@ -3121,7 +3147,7 @@ impl<'s> Scope<'s> {
     /// global object), without running JavaScript. `None` for other values.
     pub fn host_class_name(&self, value: Value<'_>) -> Option<&'static str> {
         let o = value.as_object()?;
-        if unsafe { sys::JSContextGetGroup(value.ctx) } != self.realm.engine.group() {
+        if value.ctx != self.ctx && unsafe { sys::JSContextGetGroup(value.ctx) } != self.realm.engine.group() {
             return None;
         }
         let h = unsafe { self.header_of_object(o.raw) }?;
@@ -3141,18 +3167,22 @@ impl<'s> Scope<'s> {
     /// natively, without invoking getters or proxy traps.
     pub fn is_plain_object(&self, value: Value<'_>) -> bool {
         let Some(o) = value.as_object() else { return false };
-        if unsafe { sys::JSContextGetGroup(value.ctx) } != self.realm.engine.group() {
-            return false;
-        }
-        if value.is_function() || value.is_array() || value.is_date() {
+        if value.ctx != self.ctx && unsafe { sys::JSContextGetGroup(value.ctx) } != self.realm.engine.group() {
             return false;
         }
         if unsafe { self.header_of_object(o.raw) }.is_some() {
             return false;
         }
-        let proto = self.realm.object_proto.borrow();
-        let Some(proto) = proto.as_ref() else { return false };
-        unsafe { sys::JSObjectGetPrototype(self.ctx, o.raw) == proto.get(self).raw }
+        let proto = self.realm.object_proto.get();
+        if proto.is_null() {
+            return false;
+        }
+        // Check prototype first: immediately rejects arrays, functions, dates,
+        // and custom-prototype objects in 1 FFI call unless manually reparented.
+        if unsafe { sys::JSObjectGetPrototype(self.ctx, o.raw) } != proto {
+            return false;
+        }
+        !(o.is_function() || value.is_array() || value.is_date())
     }
 
     /// ECMA-262 `GetFunctionRealm`: unwraps Proxies via `get_proxy_target` and
@@ -3189,8 +3219,8 @@ impl<'s> Scope<'s> {
         if !value.is_object() {
             return false;
         }
-        let proto = self.realm.object_proto.borrow();
-        proto.as_ref().is_some_and(|p| value.raw == p.get(self).raw)
+        let proto = self.realm.object_proto.get();
+        !proto.is_null() && value.raw == proto
     }
 
     /// The realm `object` was created in (the "associated realm" of a Web IDL
@@ -3200,7 +3230,7 @@ impl<'s> Scope<'s> {
     /// or of a disposed realm. Runs no script.
     pub fn object_realm(&self, object: Object<'_>) -> Option<Realm> {
         let get_context = sys::spi::get().get_object_global_context?;
-        if unsafe { sys::JSContextGetGroup(object.ctx) } != self.realm.engine.group() {
+        if object.ctx != self.ctx && unsafe { sys::JSContextGetGroup(object.ctx) } != self.realm.engine.group() {
             return None;
         }
         // SAFETY: object is live in this VM; reading its global runs no script.
@@ -3260,7 +3290,7 @@ impl<'s> Scope<'s> {
         // A value from another still-live engine must not reach this VM's class
         // inspection API. Keeping its source context in Value makes this check
         // possible even when the original Engine owner has been dropped.
-        if unsafe { sys::JSContextGetGroup(value.ctx) } != self.realm.engine.group() {
+        if value.ctx != self.ctx && unsafe { sys::JSContextGetGroup(value.ctx) } != self.realm.engine.group() {
             return Err(JsError::Type("host-object inspection across engines".into()));
         }
         let Some(object) = value.as_object() else { return Ok(false) };
@@ -3891,8 +3921,6 @@ unsafe extern "C" fn make_lazy_global_constant(
     }
 }
 
-type ClosureData = Box<dyn for<'a> Fn(&Scope<'a>, Value<'a>, Args<'a>) -> JsResult<Value<'a>>>;
-
 pub(crate) unsafe extern "C" fn closure_call(
     ctx: sys::JSContextRef,
     function: sys::JSObjectRef,
@@ -3911,12 +3939,14 @@ pub(crate) unsafe extern "C" fn closure_call(
         };
         let candidate = (!h.is_null()).then(|| &(*h).realm_ref);
         class::guard_in(ctx, candidate, exc, ptr::null(), |scope| {
-            let f =
-                if h.is_null() || (*h).kind != Kind::Closure { None } else { class::payload_data::<ClosureData>(h) };
-            let f = f.ok_or_else(JsError::illegal_invocation)?;
+            if h.is_null() || (*h).kind != Kind::Closure || (*h).info.is_null() {
+                return Err(JsError::illegal_invocation());
+            }
+            // SAFETY: stored by `class::new_closure_payload` as a `ClosureCallFn`.
+            let call: class::ClosureCallFn = std::mem::transmute((*h).info);
             let this_v = if this.is_null() { scope.undefined() } else { Value::from_raw(ctx, this as sys::JSValueRef) };
             let args = Args::from_raw(ctx, argc, argv);
-            f(scope, this_v, args).map(|v| v.raw)
+            call(scope, h, this_v, args)
         })
     }
 }
@@ -3991,10 +4021,12 @@ fn allocate(engine: &Rc<EngineInner>, options: RealmOptions) -> JsResult<Realm> 
         helpers: RefCell::new(None),
         cold_helpers_loaded: Cell::new(false),
         helper_cache: RefCell::new(rustc_hash::FxHashMap::default()),
-        object_proto: RefCell::new(None),
-        function_proto: RefCell::new(None),
+        object_proto: Cell::new(ptr::null()),
+        function_proto: Cell::new(ptr::null()),
+        dom_exception: Cell::new(ptr::null_mut()),
+        error_ctors: Cell::new([ptr::null_mut(); 4]),
+        then_helper: Cell::new(ptr::null_mut()),
         fn_cache: RefCell::new(rustc_hash::FxHashMap::default()),
-        dom_exception: RefCell::new(None),
         module_loader: Cell::new(ptr::null_mut()),
         module_fetcher: RefCell::new(None),
         native_callback_hook: RefCell::new(None),
@@ -4076,15 +4108,28 @@ fn make_context(realm: &Realm) -> JsResult<()> {
         let scope = realm.scope()?;
         let helpers = scope.eval_static(HELPERS_JS, "lightpanda://internal/helpers.js")?;
         *realm.inner.helpers.borrow_mut() = Some(Persistent::new(&scope, helpers));
-        let dom_exc = helpers.as_object().expect("helpers").get_atom("DOMException")?;
-        *realm.inner.dom_exception.borrow_mut() = Some(Persistent::new(&scope, dom_exc));
-        // Before any native function is made (interface members included).
-        let global = scope.global();
-        let function = global.get_atom("Function")?.as_object().expect("Function");
-        *realm.inner.function_proto.borrow_mut() = Some(Persistent::new(&scope, function.get_atom("prototype")?));
-        let object_ctor = global.get_atom("Object")?.as_object().expect("Object");
-        let object_proto = object_ctor.get_atom("prototype")?;
-        *realm.inner.object_proto.borrow_mut() = Some(Persistent::new(&scope, object_proto));
+        // Read intrinsic references kept alive by `helpers._intrinsics` (0 extra Persistent roots).
+        let intr = helpers
+            .as_object()
+            .expect("helpers")
+            .get_atom("_intrinsics")?
+            .as_object()
+            .expect("_intrinsics");
+        let dom_exc = intr.get_index(0)?.as_object().expect("DOMException").raw;
+        let function_proto = intr.get_index(1)?.raw;
+        let object_proto = intr.get_index(2)?;
+        let error_ctors = [
+            intr.get_index(3)?.as_object().expect("TypeError").raw,
+            intr.get_index(4)?.as_object().expect("RangeError").raw,
+            intr.get_index(5)?.as_object().expect("SyntaxError").raw,
+            intr.get_index(6)?.as_object().expect("ReferenceError").raw,
+        ];
+        let then_helper = intr.get_index(7)?.as_object().expect("then").raw;
+        realm.inner.dom_exception.set(dom_exc);
+        realm.inner.function_proto.set(function_proto);
+        realm.inner.object_proto.set(object_proto.raw);
+        realm.inner.error_ctors.set(error_ctors);
+        realm.inner.then_helper.set(then_helper);
         install_classes(&scope, object_proto)?;
         install_console(&scope)?;
         install_rejection_tracking(&scope)?;
@@ -4751,7 +4796,7 @@ fn install_members_raw(
         helpers.get_atom(name)?.as_object().ok_or_else(|| JsError::Type("missing helper".into()))
     };
     // A live realm's own Function.prototype; a disposed one's global's.
-    let cached = realm.and_then(|r| r.function_proto.borrow().as_ref().map(Persistent::as_raw));
+    let cached = realm.map(|r| r.function_proto.get()).filter(|p| !p.is_null());
     let function_proto = match cached {
         // SAFETY: protected by the realm until its disposal.
         Some(p) => Some(unsafe { Value::from_raw(ctx, p) }),

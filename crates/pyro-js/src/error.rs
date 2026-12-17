@@ -82,6 +82,17 @@ impl Message {
     }
 
     #[inline]
+    pub(crate) fn as_static(&self) -> Option<&'static str> {
+        if self.is_static() {
+            let ptr = ((self.0.as_ptr() as usize) & !1) as *const &'static str;
+            // SAFETY: static `Message` points to a `&'static &'static str`.
+            Some(unsafe { *ptr })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
     fn as_str(&self) -> &str {
         if self.is_static() {
             let ptr = ((self.0.as_ptr() as usize) & !1) as *const &'static str;
@@ -232,7 +243,32 @@ impl JsError {
 
     /// Materializes this error as a JavaScript value in `scope`'s realm.
     pub fn to_value<'s>(&self, scope: &Scope<'s>) -> Value<'s> {
-        let make = |ctor: &'static str, msg: &str| -> Value<'s> {
+        let make_msg = |idx: usize, ctor_name: &'static str, msg: &Message| -> Value<'s> {
+            let raw_msg = match msg.as_static() {
+                Some(s) => unsafe { sys::JSValueMakeString(scope.ctx(), crate::string::atom_raw(s)) },
+                None => scope.string(msg).as_raw(),
+            };
+            let ctor = scope.realm_inner().error_ctor(idx);
+            if !ctor.is_null() {
+                let mut exc = ptr::null();
+                // SAFETY: intrinsic error constructor kept alive by the realm's helpers;
+                // constructing with a string runs no page script.
+                let o = unsafe { sys::JSObjectCallAsConstructor(scope.ctx(), ctor, 1, &raw_msg, &mut exc) };
+                if exc.is_null() && !o.is_null() {
+                    return unsafe { Value::from_raw(scope.ctx(), o as sys::JSValueRef) };
+                }
+            }
+            let msg_v = unsafe { Value::from_raw(scope.ctx(), raw_msg) };
+            scope
+                .global()
+                .get_atom(ctor_name)
+                .ok()
+                .and_then(|c| c.as_object())
+                .and_then(|c| c.construct(&[msg_v]).ok())
+                .map(|o| o.value())
+                .unwrap_or(msg_v)
+        };
+        let make_str = |ctor: &'static str, msg: &str| -> Value<'s> {
             scope
                 .global()
                 .get_atom(ctor)
@@ -243,10 +279,10 @@ impl JsError {
                 .unwrap_or_else(|| scope.string(msg))
         };
         match self {
-            JsError::Type(m) => make("TypeError", m),
-            JsError::Range(m) => make("RangeError", m),
-            JsError::Syntax(m) => make("SyntaxError", m),
-            JsError::Reference(m) => make("ReferenceError", m),
+            JsError::Type(m) => make_msg(0, "TypeError", m),
+            JsError::Range(m) => make_msg(1, "RangeError", m),
+            JsError::Syntax(m) => make_msg(2, "SyntaxError", m),
+            JsError::Reference(m) => make_msg(3, "ReferenceError", m),
             JsError::Dom(e) => {
                 let DomError { name, message } = &**e;
                 let dom_exception = scope.realm_inner().dom_exception_ctor(scope);
@@ -258,12 +294,12 @@ impl JsError {
                         dom_exception.and_then(|c| c.construct(&[scope.string(message), scope.string(name)]).ok())
                     })
                     .map(|o| o.value())
-                    .unwrap_or_else(|| make("Error", &format!("{name}: {message}")))
+                    .unwrap_or_else(|| make_str("Error", &format!("{name}: {message}")))
             }
             JsError::Thrown(p) => p.get(scope),
-            JsError::Terminated => make("Error", "Execution terminated"),
-            JsError::ContextDestroyed => make("Error", "Execution context was destroyed."),
-            JsError::Unsupported(what) => make("Error", &format!("Not supported by this engine build: {what}")),
+            JsError::Terminated => make_str("Error", "Execution terminated"),
+            JsError::ContextDestroyed => make_str("Error", "Execution context was destroyed."),
+            JsError::Unsupported(what) => make_str("Error", &format!("Not supported by this engine build: {what}")),
         }
     }
 

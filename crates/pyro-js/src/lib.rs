@@ -217,6 +217,48 @@ mod bench_tests {
             let h = HeldValue::new(&s, v);
             assert!(h.get(&s).strict_equals(v));
         }
+
+        // Round 3: Scope::then (microtask & rejected promise), is_plain_object (including reparented),
+        // and intrinsic JsError::to_value even if globalThis.TypeError is overwritten.
+        let ran = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let ran_ok = ran.clone();
+        let ran_err = ran.clone();
+        s.then(s.undefined(), move |_, _| ran_ok.set(ran_ok.get() + 1), move |_, _| ran_err.set(ran_err.get() + 100)).unwrap();
+        let rej = s.eval("Promise.reject('boom')", None, 1).unwrap();
+        let rej_seen = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let rej_seen2 = rej_seen.clone();
+        s.then(rej, |_, _| {}, move |_, v| *rej_seen2.borrow_mut() = v.to_string().unwrap()).unwrap();
+        // Trigger microtask checkpoint via eval.
+        s.eval("0", None, 1).unwrap();
+        assert_eq!(ran.get(), 1);
+        assert_eq!(*rej_seen.borrow(), "boom");
+
+        assert!(s.is_plain_object(s.eval("({ a: 1 })", None, 1).unwrap()));
+        assert!(!s.is_plain_object(s.eval("[1, 2]", None, 1).unwrap()));
+        assert!(!s.is_plain_object(s.eval("() => {}", None, 1).unwrap()));
+        assert!(!s.is_plain_object(s.eval("new Date()", None, 1).unwrap()));
+        assert!(!s.is_plain_object(s.eval("Object.setPrototypeOf([], Object.prototype)", None, 1).unwrap()));
+        assert!(!s.is_plain_object(s.eval("Object.setPrototypeOf(function(){}, Object.prototype)", None, 1).unwrap()));
+        assert!(!s.is_plain_object(s.eval("Object.setPrototypeOf(new Date(), Object.prototype)", None, 1).unwrap()));
+        assert!(!s.is_plain_object(sn.value()));
+        assert!(!s.is_plain_object(s.number(1.0)));
+
+        // Overwriting globalThis.TypeError does not break native TypeError throws.
+        let err_ok = s
+            .eval(
+                r#"
+                const OrigTypeError = TypeError;
+                globalThis.TypeError = function Fake() {};
+                let caught;
+                try { BenchNode.prototype.add.call({}, 1); } catch (e) { caught = e; }
+                globalThis.TypeError = OrigTypeError;
+                caught instanceof OrigTypeError && caught.message === 'Illegal invocation';
+                "#,
+                None,
+                1,
+            )
+            .unwrap();
+        assert!(err_ok.to_bool());
     }
 
     #[test]
@@ -335,12 +377,33 @@ mod bench_tests {
         }
         let prim_persist_ms = t13.elapsed().as_secs_f64() * 1000.0;
 
+        let t14 = Instant::now();
+        for _ in 0..10000u32 {
+            s.then(s.undefined(), |_, _| {}, |_, _| {}).unwrap();
+        }
+        let then_micro_ms = t14.elapsed().as_secs_f64() * 1000.0;
+
+        let arr = s.array(&[]).unwrap();
+        let vals = [obj.value(), node.value(), arr.value(), cb.value(), s.number(1.0)];
+        let t15 = Instant::now();
+        let mut plain_hits = 0u32;
+        for _ in 0..20000u32 {
+            for &v in &vals {
+                if s.is_plain_object(v) {
+                    plain_hits += 1;
+                }
+            }
+        }
+        std::hint::black_box(plain_hits);
+        let plain_obj_ms = t15.elapsed().as_secs_f64() * 1000.0;
+
         println!(
             "BENCH realm_50={realm_ms:.2}ms method_100k={method_ms:.2}ms prop_get_set_100k={prop_ms:.2}ms \
              brand_miss_10k={brand_miss_ms:.2}ms named_hook_50k={named_ms:.2}ms call_rooted_50k={call_rooted_ms:.2}ms \
              lenient_50k={lenient_ms:.2}ms float_num_200k={float_num_ms:.2}ms alt_wrap_100k={alt_wrap_ms:.2}ms \
              ctor_20k={ctor_ms:.2}ms fn_create_10k={fn_create_ms:.2}ms closure_call_50k={closure_call_ms:.2}ms \
-             empty_str_200k={empty_str_ms:.2}ms prim_persist_100k={prim_persist_ms:.2}ms"
+             empty_str_200k={empty_str_ms:.2}ms prim_persist_100k={prim_persist_ms:.2}ms \
+             then_micro_10k={then_micro_ms:.2}ms plain_obj_100k={plain_obj_ms:.2}ms"
         );
     }
 }
