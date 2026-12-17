@@ -49,5 +49,22 @@
       "mutate2k": 1.55,
       "pdfAvoid": 3.6661
     }
+  },
+  {
+    "sha": "7147dbc43be813b6fc094b2ac7528b206b52cb0c",
+    "shortSha": "7147dbc43",
+    "date": "2026-12-17T20:42:32+01:00",
+    "subject": "fix(cdp): stabilize drag source target before press and defer drop-target reveal (#560)",
+    "host": "Ubuntu 24.04.5 LTS x64 (4 CPUs, AMD EPYC 9V45 96-Core Processor)",
+    "event": "push",
+    "runId": "50141298378",
+    "keyMetrics": {
+      "dom2k": 8.1323,
+      "targetLifecycle": 0.6283,
+      "pwFlow": 27.5079,
+      "getByRole": 0.05,
+      "mutate2k": 1.23,
+      "pdfAvoid": 2.8842
+    }
   }
 ]
