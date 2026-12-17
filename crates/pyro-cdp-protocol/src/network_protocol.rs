@@ -6,6 +6,7 @@
 //! context's `NetClient` lives in the engine host.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use bytes::Bytes;
 use http::HeaderMap;
@@ -16,6 +17,46 @@ use serde_json::{json, Map, Value};
 
 use crate::fetch_protocol::ResourceType;
 use crate::msg::{CdpError, CdpResult};
+use crate::ws::OutFrame;
+
+/// Fast non-cryptographic hasher for internal integer/trusted-id maps.
+#[derive(Default)]
+pub(crate) struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517cc1b727220a95;
+        let mut h = self.0;
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            let w = u64::from_ne_bytes(c.try_into().expect("8 bytes"));
+            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+        }
+        for &b in chunks.remainder() {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.write_u64(i as u64);
+    }
+}
+
+pub(crate) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 /// CDP `Network.Headers`: an object; repeated headers are joined with "\n"
 /// as Chrome does.
@@ -69,7 +110,10 @@ impl Serialize for Headers<'_> {
         while let [(name, first), tail @ ..] = rest {
             let repeated = tail.iter().take_while(|(n, _)| n == name).count();
             if repeated == 0 {
-                map.serialize_entry(name, &*String::from_utf8_lossy(first))?;
+                match std::str::from_utf8(first) {
+                    Ok(s) => map.serialize_entry(name, s)?,
+                    Err(_) => map.serialize_entry(name, &*String::from_utf8_lossy(first))?,
+                }
             } else {
                 let mut joined = String::from_utf8_lossy(first).into_owned();
                 for (_, value) in &tail[..repeated] {
@@ -147,7 +191,7 @@ struct RequestJson<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     post_data: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    post_data_entries: Option<[PostDataEntry; 1]>,
+    post_data_entries: Option<[PostDataEntry<'a>; 1]>,
     referrer_policy: &'static str,
     url: &'a str,
 }
@@ -177,7 +221,7 @@ pub struct PausedRequestJson<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     post_data: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    post_data_entries: Option<[PostDataEntry; 1]>,
+    post_data_entries: Option<[PostDataEntry<'a>; 1]>,
     url: &'a str,
 }
 
@@ -206,7 +250,7 @@ impl<'a> PausedRequestJson<'a> {
 struct PostData<'a> {
     has: bool,
     text: Option<&'a str>,
-    entries: Option<[PostDataEntry; 1]>,
+    entries: Option<[PostDataEntry<'a>; 1]>,
 }
 
 impl<'a> PostData<'a> {
@@ -215,14 +259,87 @@ impl<'a> PostData<'a> {
         PostData {
             has: body.is_some(),
             text: inline.and_then(|body| std::str::from_utf8(body).ok()),
-            entries: inline.map(|body| [PostDataEntry { bytes: base64_encode(body) }]),
+            entries: inline.map(|body| [PostDataEntry { bytes: Base64Bytes(body) }]),
+        }
+    }
+}
+
+struct Base64Bytes<'a>(&'a [u8]);
+
+impl Serialize for Base64Bytes<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use base64::Engine as _;
+        let out_len = self.0.len().div_ceil(3) * 4;
+        if out_len <= 1024 {
+            let mut stack = [0u8; 1024];
+            let n = base64::engine::general_purpose::STANDARD
+                .encode_slice(self.0, &mut stack[..out_len])
+                .expect("base64 stack buffer sized");
+            // SAFETY: standard base64 alphabet is pure ASCII.
+            let s = unsafe { std::str::from_utf8_unchecked(&stack[..n]) };
+            serializer.serialize_str(s)
+        } else {
+            let s = base64_encode(self.0);
+            serializer.serialize_str(&s)
         }
     }
 }
 
 #[derive(Serialize)]
-struct PostDataEntry {
-    bytes: String,
+struct PostDataEntry<'a> {
+    bytes: Base64Bytes<'a>,
+}
+
+/// Request ID serialized without heap allocation for the 95% numeric subresource case.
+#[derive(Debug, Clone)]
+enum ProtoRequestId {
+    Numeric(u64),
+    Custom(String),
+}
+
+#[derive(Clone, Copy)]
+enum ProtoRequestIdRef<'a> {
+    Numeric(u64),
+    Custom(&'a str),
+}
+
+impl ProtoRequestId {
+    #[inline]
+    fn as_ref(&self) -> ProtoRequestIdRef<'_> {
+        match self {
+            ProtoRequestId::Numeric(n) => ProtoRequestIdRef::Numeric(*n),
+            ProtoRequestId::Custom(s) => ProtoRequestIdRef::Custom(s.as_str()),
+        }
+    }
+}
+
+impl Serialize for ProtoRequestId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.as_ref().serialize(serializer)
+    }
+}
+
+impl Serialize for ProtoRequestIdRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            ProtoRequestIdRef::Numeric(mut v) => {
+                let mut buf = [0u8; 20];
+                let mut pos = buf.len();
+                loop {
+                    pos -= 1;
+                    buf[pos] = b'0' + (v % 10) as u8;
+                    v /= 10;
+                    if v == 0 {
+                        break;
+                    }
+                }
+                // SAFETY: only ASCII digits were written.
+                let s = unsafe { std::str::from_utf8_unchecked(&buf[pos..]) };
+                serializer.serialize_str(s)
+            }
+            ProtoRequestIdRef::Custom(s) => serializer.serialize_str(s),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -245,7 +362,7 @@ pub struct RequestWillBeSent<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     redirect_response: Option<ResponseJson<'a>>,
     request: RequestJson<'a>,
-    request_id: &'a str,
+    request_id: ProtoRequestIdRef<'a>,
     timestamp: f64,
     #[serde(rename = "type")]
     resource_type: &'static str,
@@ -260,7 +377,7 @@ pub struct ResponseReceived<'a> {
     frame_id: Option<&'a str>,
     has_extra_info: bool,
     loader_id: &'a str,
-    request_id: &'a str,
+    request_id: ProtoRequestIdRef<'a>,
     response: ResponseJson<'a>,
     timestamp: f64,
     #[serde(rename = "type")]
@@ -273,7 +390,7 @@ pub struct ResponseReceived<'a> {
 pub struct DataReceived<'a> {
     data_length: usize,
     encoded_data_length: usize,
-    request_id: &'a str,
+    request_id: ProtoRequestIdRef<'a>,
     timestamp: f64,
 }
 
@@ -282,7 +399,7 @@ pub struct DataReceived<'a> {
 #[serde(rename_all = "camelCase")]
 pub struct LoadingFinished {
     encoded_data_length: u64,
-    request_id: String,
+    request_id: ProtoRequestId,
     timestamp: f64,
 }
 
@@ -292,15 +409,101 @@ pub struct LoadingFinished {
 pub struct LoadingFailed<'a> {
     canceled: bool,
     error_text: &'a str,
-    request_id: String,
+    request_id: ProtoRequestId,
     timestamp: f64,
     #[serde(rename = "type")]
     resource_type: &'static str,
 }
 
-/// Params of a translated `Network.*` event. The events every request has
-/// are written straight from the event they translate; the others go
-/// through a `Value`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WsCreated<'a> {
+    initiator: Initiator,
+    request_id: ProtoRequestIdRef<'a>,
+    url: &'a str,
+}
+
+#[derive(Serialize)]
+struct WsHeadersOnly<'a> {
+    headers: Headers<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WsWillSendHandshake<'a> {
+    request: WsHeadersOnly<'a>,
+    request_id: ProtoRequestIdRef<'a>,
+    timestamp: f64,
+    wall_time: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WsHandshakeResponse<'a> {
+    headers: Headers<'a>,
+    request_headers: Headers<'a>,
+    status: u16,
+    status_text: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WsHandshakeReceived<'a> {
+    request_id: ProtoRequestIdRef<'a>,
+    response: WsHandshakeResponse<'a>,
+    timestamp: f64,
+}
+
+enum WsPayloadData<'a> {
+    Text(&'a [u8]),
+    Base64(&'a [u8]),
+}
+
+impl Serialize for WsPayloadData<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            WsPayloadData::Text(bytes) => match std::str::from_utf8(bytes) {
+                Ok(s) => serializer.serialize_str(s),
+                Err(_) => serializer.serialize_str(&String::from_utf8_lossy(bytes)),
+            },
+            WsPayloadData::Base64(bytes) => Base64Bytes(bytes).serialize(serializer),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WsFramePayload<'a> {
+    mask: bool,
+    opcode: u8,
+    payload_data: WsPayloadData<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WsFrameEvent<'a> {
+    request_id: ProtoRequestIdRef<'a>,
+    response: WsFramePayload<'a>,
+    timestamp: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WsFrameError<'a> {
+    error_message: &'a str,
+    request_id: ProtoRequestIdRef<'a>,
+    timestamp: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WsClosed<'a> {
+    request_id: ProtoRequestIdRef<'a>,
+    timestamp: f64,
+}
+
+/// Params of a translated `Network.*` event. All common HTTP and WebSocket
+/// events are serialized directly from borrowed structs without `serde_json::Value`.
 #[derive(Serialize)]
 #[serde(untagged)]
 pub enum NetworkParams<'a> {
@@ -309,6 +512,12 @@ pub enum NetworkParams<'a> {
     DataReceived(DataReceived<'a>),
     LoadingFinished(LoadingFinished),
     LoadingFailed(LoadingFailed<'a>),
+    WsCreated(WsCreated<'a>),
+    WsWillSendHandshake(WsWillSendHandshake<'a>),
+    WsHandshakeReceived(WsHandshakeReceived<'a>),
+    WsFrameEvent(WsFrameEvent<'a>),
+    WsFrameError(WsFrameError<'a>),
+    WsClosed(WsClosed<'a>),
     Value(Value),
 }
 
@@ -333,7 +542,7 @@ pub fn protocol_request_id(id: RequestId, destination: pyro_net::Destination, lo
 /// Per-request facts needed by later events of the same request.
 #[derive(Debug, Clone)]
 struct Inflight {
-    request_id: String,
+    request_id: ProtoRequestId,
     loader_id: String,
     frame_id: Option<String>,
     resource_type: &'static str,
@@ -354,7 +563,7 @@ fn is_attachment(head: &pyro_net::ResponseHead) -> bool {
 /// Translates network events for one page into CDP `Network.*` events.
 #[derive(Default)]
 pub struct NetworkTranslator {
-    inflight: HashMap<RequestId, Inflight>,
+    inflight: FxHashMap<RequestId, Inflight>,
 }
 
 /// Most requests tracked between `requestWillBeSent` and completion.
@@ -374,7 +583,15 @@ impl NetworkTranslator {
                 if !self.inflight.contains_key(id) && self.inflight.len() >= MAX_INFLIGHT {
                     return None;
                 }
-                let request_id = protocol_request_id(*id, request.destination, request.loader_id.as_deref());
+                let request_id =
+                    if matches!(request.destination, pyro_net::Destination::Document | pyro_net::Destination::Iframe) {
+                        match request.loader_id.as_deref().filter(|s| !s.is_empty()) {
+                            Some(loader) => ProtoRequestId::Custom(loader.to_owned()),
+                            None => ProtoRequestId::Numeric(id.0),
+                        }
+                    } else {
+                        ProtoRequestId::Numeric(id.0)
+                    };
                 let inflight = self
                     .inflight
                     .entry(*id)
@@ -394,7 +611,7 @@ impl NetworkTranslator {
                     redirect_has_extra_info: false,
                     redirect_response: redirect_response.as_deref().map(|redirect| response_json(redirect, 0)),
                     request: request_json(request),
-                    request_id: &inflight.request_id,
+                    request_id: inflight.request_id.as_ref(),
                     timestamp: *timestamp,
                     resource_type,
                     wall_time: *wall_time,
@@ -411,7 +628,7 @@ impl NetworkTranslator {
                     frame_id: inflight.frame_id.as_deref(),
                     has_extra_info: false,
                     loader_id: &inflight.loader_id,
-                    request_id: &inflight.request_id,
+                    request_id: inflight.request_id.as_ref(),
                     response: response_json(head, 0),
                     timestamp: *timestamp,
                     resource_type: inflight.resource_type,
@@ -423,7 +640,7 @@ impl NetworkTranslator {
                 let params = DataReceived {
                     data_length: data.len(),
                     encoded_data_length: data.len(),
-                    request_id: &inflight.request_id,
+                    request_id: inflight.request_id.as_ref(),
                     timestamp: *timestamp,
                 };
                 Some(("Network.dataReceived", NetworkParams::DataReceived(params)))
@@ -458,10 +675,7 @@ impl NetworkTranslator {
                 };
                 Some(("Network.loadingFailed", NetworkParams::LoadingFailed(params)))
             }
-            NetEvent::WebSocket { id, activity, timestamp } => {
-                let (method, params) = websocket_event(*id, activity, *timestamp);
-                Some((method, NetworkParams::Value(params)))
-            }
+            NetEvent::WebSocket { id, activity, timestamp } => Some(websocket_event(*id, activity, *timestamp)),
         }
     }
 
@@ -473,53 +687,74 @@ impl NetworkTranslator {
 /// `Network.webSocket*` of a connection's activity, in Chrome's shapes (what
 /// Playwright's `crPage.js` reads for `page.on('websocket')`). Stateless: the
 /// request id is the connection's.
-fn websocket_event(id: RequestId, activity: &pyro_net::WebSocketActivity, timestamp: f64) -> (&'static str, Value) {
+fn websocket_event<'a>(
+    id: RequestId,
+    activity: &'a pyro_net::WebSocketActivity,
+    timestamp: f64,
+) -> (&'static str, NetworkParams<'a>) {
     use pyro_net::WebSocketActivity as A;
-    let request_id = id.to_string();
-    let frame = |opcode: u8, payload: &Bytes, mask: bool| {
-        let data = if opcode == 1 { String::from_utf8_lossy(payload).into_owned() } else { base64_encode(payload) };
-        json!({ "opcode": opcode, "mask": mask, "payloadData": data })
+    let request_id = ProtoRequestIdRef::Numeric(id.0);
+    let make_frame = |opcode: u8, payload: &'a Bytes, mask: bool| WsFramePayload {
+        mask,
+        opcode,
+        payload_data: if opcode == 1 { WsPayloadData::Text(payload) } else { WsPayloadData::Base64(payload) },
     };
     match activity {
         A::Created { url, .. } => (
             "Network.webSocketCreated",
-            json!({ "requestId": request_id, "url": url.as_str(), "initiator": { "type": "script" } }),
+            NetworkParams::WsCreated(WsCreated {
+                initiator: Initiator { kind: "script" },
+                request_id,
+                url: url.as_str(),
+            }),
         ),
         A::WillSendHandshakeRequest { headers, wall_time } => (
             "Network.webSocketWillSendHandshakeRequest",
-            json!({
-                "requestId": request_id,
-                "timestamp": timestamp,
-                "wallTime": wall_time,
-                "request": { "headers": headers_json(headers) },
+            NetworkParams::WsWillSendHandshake(WsWillSendHandshake {
+                request: WsHeadersOnly { headers: Headers(headers) },
+                request_id,
+                timestamp,
+                wall_time: *wall_time,
             }),
         ),
         A::HandshakeResponseReceived { status, status_text, headers, request_headers } => (
             "Network.webSocketHandshakeResponseReceived",
-            json!({
-                "requestId": request_id,
-                "timestamp": timestamp,
-                "response": {
-                    "status": status,
-                    "statusText": status_text,
-                    "headers": headers_json(headers),
-                    "requestHeaders": headers_json(request_headers),
+            NetworkParams::WsHandshakeReceived(WsHandshakeReceived {
+                request_id,
+                response: WsHandshakeResponse {
+                    headers: Headers(headers),
+                    request_headers: Headers(request_headers),
+                    status: *status,
+                    status_text: status_text.as_str(),
                 },
+                timestamp,
             }),
         ),
         A::FrameSent { opcode, payload } => (
             "Network.webSocketFrameSent",
-            json!({ "requestId": request_id, "timestamp": timestamp, "response": frame(*opcode, payload, true) }),
+            NetworkParams::WsFrameEvent(WsFrameEvent {
+                request_id,
+                response: make_frame(*opcode, payload, true),
+                timestamp,
+            }),
         ),
         A::FrameReceived { opcode, payload } => (
             "Network.webSocketFrameReceived",
-            json!({ "requestId": request_id, "timestamp": timestamp, "response": frame(*opcode, payload, false) }),
+            NetworkParams::WsFrameEvent(WsFrameEvent {
+                request_id,
+                response: make_frame(*opcode, payload, false),
+                timestamp,
+            }),
         ),
         A::FrameError { message } => (
             "Network.webSocketFrameError",
-            json!({ "requestId": request_id, "timestamp": timestamp, "errorMessage": message }),
+            NetworkParams::WsFrameError(WsFrameError {
+                error_message: message.as_str(),
+                request_id,
+                timestamp,
+            }),
         ),
-        A::Closed => ("Network.webSocketClosed", json!({ "requestId": request_id, "timestamp": timestamp })),
+        A::Closed => ("Network.webSocketClosed", NetworkParams::WsClosed(WsClosed { request_id, timestamp })),
     }
 }
 
@@ -615,6 +850,8 @@ impl BodyBudget {
 /// Payload byte limits alone cannot bound this bookkeeping.
 pub const MAX_RETAINED_BODIES: usize = 4096;
 
+const SLOT_NIL: u32 = u32::MAX;
+
 /// Response bodies of one page for `Network.getResponseBody`.
 ///
 /// - Capture is lazy: the engine only feeds events while a session of the page
@@ -622,36 +859,110 @@ pub const MAX_RETAINED_BODIES: usize = 4096;
 /// - Bodies are shared `Bytes` chunks (no copy) charged to a [`BodyBudget`].
 ///   pyro-net hands out chunks of their own exact size (never slices of its
 ///   read buffers), and a cache hit shares the cache's body.
-///   When the budget is full the store evicts its own oldest bodies; if that is
-///   not enough, the new body is not retained and asking for it returns an
-///   explicit error instead of stale or partial data.
+///   When the budget is full the store evicts its own oldest non-empty bodies
+///   in strictly O(1) via an intrusive slab list; if that is not enough, the
+///   new body is not retained and asking for it returns an explicit error
+///   instead of stale or partial data.
 /// - At most [`MAX_RETAINED_BODIES`] records are retained per page. Older
 ///   records are evicted even when they contain no payload bytes.
 /// - Dropping or clearing the store returns its bytes to the budget.
 pub struct BodyStore {
     budget: BodyBudget,
-    bodies: HashMap<RequestId, Body>,
-    protocol_ids: HashMap<String, RequestId>,
-    head: Option<RequestId>,
-    tail: Option<RequestId>,
+    slots: Vec<Option<Body>>,
+    free: Vec<u32>,
+    by_id: FxHashMap<RequestId, u32>,
+    /// Aliases for Document/Iframe navigations whose protocol_id is a loader_id
+    /// rather than the numeric `RequestId`. Subresources (~95%) need no entry.
+    protocol_aliases: FxHashMap<String, RequestId>,
+    head: u32,
+    tail: u32,
+    /// Intrusive FIFO list of bodies with `len > 0` for O(1) budget eviction.
+    ne_head: u32,
+    ne_tail: u32,
     retained: usize,
 }
 
 struct Body {
-    protocol_id: String,
+    id: RequestId,
+    /// `Some(loader_id)` only when protocol_id differs from `id.0.to_string()`.
+    protocol_alias: Option<String>,
     frame_id: Option<String>,
     chunks: Vec<Bytes>,
     len: usize,
     textual: bool,
     complete: bool,
     dropped: Option<&'static str>,
-    prev: Option<RequestId>,
-    next: Option<RequestId>,
+    prev: u32,
+    next: u32,
+    in_non_empty: bool,
+    ne_prev: u32,
+    ne_next: u32,
 }
 
 impl BodyStore {
     pub fn new(budget: BodyBudget) -> Self {
-        Self { budget, bodies: HashMap::new(), protocol_ids: HashMap::new(), head: None, tail: None, retained: 0 }
+        Self {
+            budget,
+            slots: Vec::new(),
+            free: Vec::new(),
+            by_id: FxHashMap::default(),
+            protocol_aliases: FxHashMap::default(),
+            head: SLOT_NIL,
+            tail: SLOT_NIL,
+            ne_head: SLOT_NIL,
+            ne_tail: SLOT_NIL,
+            retained: 0,
+        }
+    }
+
+    #[inline]
+    fn slot(&self, idx: u32) -> &Body {
+        self.slots[idx as usize].as_ref().expect("live body slot")
+    }
+
+    #[inline]
+    fn slot_mut(&mut self, idx: u32) -> &mut Body {
+        self.slots[idx as usize].as_mut().expect("live body slot")
+    }
+
+    fn link_non_empty(&mut self, idx: u32) {
+        let prev = self.ne_tail;
+        if prev != SLOT_NIL {
+            self.slot_mut(prev).ne_next = idx;
+        } else {
+            self.ne_head = idx;
+        }
+        self.ne_tail = idx;
+        let b = self.slot_mut(idx);
+        b.in_non_empty = true;
+        b.ne_prev = prev;
+        b.ne_next = SLOT_NIL;
+    }
+
+    fn unlink_non_empty(&mut self, idx: u32) {
+        let (in_ne, prev, next) = {
+            let b = self.slot_mut(idx);
+            let was = b.in_non_empty;
+            b.in_non_empty = false;
+            let p = b.ne_prev;
+            let n = b.ne_next;
+            b.ne_prev = SLOT_NIL;
+            b.ne_next = SLOT_NIL;
+            (was, p, n)
+        };
+        if !in_ne {
+            return;
+        }
+        if prev != SLOT_NIL {
+            self.slot_mut(prev).ne_next = next;
+        } else {
+            self.ne_head = next;
+        }
+        if next != SLOT_NIL {
+            self.slot_mut(next).ne_prev = prev;
+        } else {
+            self.ne_tail = prev;
+        }
     }
 
     /// Feeds an event; only response/data/finish/fail events matter.
@@ -659,50 +970,64 @@ impl BodyStore {
         match event {
             NetEvent::ResponseReceived { id, head, destination, loader_id, frame_id, .. } => {
                 self.remove(*id);
-                if self.bodies.len() >= MAX_RETAINED_BODIES {
-                    if let Some(oldest) = self.head {
-                        self.remove(oldest);
-                    }
+                if self.by_id.len() >= MAX_RETAINED_BODIES && self.head != SLOT_NIL {
+                    let oldest_id = self.slot(self.head).id;
+                    self.remove(oldest_id);
                 }
                 let textual = head.mime.starts_with("text/")
                     || head.mime.contains("json")
                     || head.mime.contains("javascript")
                     || head.mime.contains("xml")
                     || head.mime.is_empty();
-                let protocol_id = protocol_request_id(*id, *destination, loader_id.as_deref());
-                // Replaced captures (e.g. redirects) must not leave stale aliases.
-                if let Some(previous) = self.protocol_ids.get(&protocol_id).copied() {
-                    self.remove(previous);
-                }
-                self.protocol_ids.insert(protocol_id.clone(), *id);
-                let prev = self.tail;
-                if let Some(old_tail) = prev {
-                    if let Some(tail_body) = self.bodies.get_mut(&old_tail) {
-                        tail_body.next = Some(*id);
+                let protocol_alias =
+                    if matches!(destination, pyro_net::Destination::Document | pyro_net::Destination::Iframe) {
+                        loader_id.as_deref().filter(|s| !s.is_empty()).map(str::to_owned)
+                    } else {
+                        None
+                    };
+                if let Some(alias) = &protocol_alias {
+                    // Replaced captures (e.g. redirects) must not leave stale aliases.
+                    if let Some(previous) = self.protocol_aliases.get(alias).copied() {
+                        self.remove(previous);
                     }
-                } else {
-                    self.head = Some(*id);
+                    self.protocol_aliases.insert(alias.clone(), *id);
                 }
-                self.tail = Some(*id);
-                self.bodies.insert(
-                    *id,
-                    Body {
-                        protocol_id,
-                        frame_id: frame_id.clone(),
-                        chunks: Vec::new(),
-                        len: 0,
-                        textual,
-                        complete: false,
-                        dropped: None,
-                        prev,
-                        next: None,
-                    },
-                );
+                let idx = match self.free.pop() {
+                    Some(i) => i,
+                    None => {
+                        let i = self.slots.len() as u32;
+                        self.slots.push(None);
+                        i
+                    }
+                };
+                let prev = self.tail;
+                if prev != SLOT_NIL {
+                    self.slot_mut(prev).next = idx;
+                } else {
+                    self.head = idx;
+                }
+                self.tail = idx;
+                self.slots[idx as usize] = Some(Body {
+                    id: *id,
+                    protocol_alias,
+                    frame_id: frame_id.clone(),
+                    chunks: Vec::new(),
+                    len: 0,
+                    textual,
+                    complete: false,
+                    dropped: None,
+                    prev,
+                    next: SLOT_NIL,
+                    in_non_empty: false,
+                    ne_prev: SLOT_NIL,
+                    ne_next: SLOT_NIL,
+                });
+                self.by_id.insert(*id, idx);
             }
             NetEvent::DataReceived { id, data, .. } => self.append(*id, data),
             NetEvent::LoadingFinished { id, .. } => {
-                if let Some(body) = self.bodies.get_mut(id) {
-                    body.complete = true;
+                if let Some(&idx) = self.by_id.get(id) {
+                    self.slot_mut(idx).complete = true;
                 }
             }
             NetEvent::LoadingFailed { id, .. } => self.remove(*id),
@@ -716,87 +1041,100 @@ impl BodyStore {
             return;
         }
         let per_body = self.budget.limits().per_body;
-        let Some(body) = self.bodies.get(&id) else { return };
-        if body.dropped.is_some() {
-            return;
+        let Some(&idx) = self.by_id.get(&id) else { return };
+        {
+            let body = self.slot(idx);
+            if body.dropped.is_some() {
+                return;
+            }
+            if data.len() > per_body.saturating_sub(body.len) {
+                self.drop_body_idx(idx, "Response body is too large to be retained");
+                return;
+            }
         }
-        if data.len() > per_body.saturating_sub(body.len) {
-            self.drop_body(id, "Response body is too large to be retained");
-            return;
-        }
-        let mut cursor = self.head;
         while !self.budget.try_charge(data.len()) {
-            // Make room from this page's oldest other bodies first.
-            let mut victim = None;
-            while let Some(r) = cursor {
-                let Some(b) = self.bodies.get(&r) else {
-                    cursor = None;
-                    break;
-                };
-                cursor = b.next;
-                if r != id && b.len > 0 {
-                    victim = Some(r);
-                    break;
-                }
+            // Strictly O(1): pick the oldest non-empty body other than `idx`.
+            let victim_idx = if self.ne_head == SLOT_NIL {
+                SLOT_NIL
+            } else if self.ne_head != idx {
+                self.ne_head
+            } else {
+                self.slot(idx).ne_next
+            };
+            if victim_idx == SLOT_NIL {
+                self.drop_body_idx(idx, "Response body was not retained: body memory budget exhausted");
+                return;
             }
-            match victim {
-                Some(victim) => self.remove(victim),
-                None => {
-                    self.drop_body(id, "Response body was not retained: body memory budget exhausted");
-                    return;
-                }
-            }
+            self.remove_idx(victim_idx);
         }
-        let body = self.bodies.get_mut(&id).expect("checked above");
-        // `Bytes` is reference counted: retaining it does not copy.
-        body.chunks.push(data.clone());
-        body.len += data.len();
+        let was_empty = {
+            let body = self.slot_mut(idx);
+            let was_empty = !body.in_non_empty;
+            // `Bytes` is reference counted: retaining it does not copy.
+            body.chunks.push(data.clone());
+            body.len += data.len();
+            was_empty
+        };
+        if was_empty {
+            self.link_non_empty(idx);
+        }
         self.retained += data.len();
     }
 
-    fn drop_body(&mut self, id: RequestId, reason: &'static str) {
-        if let Some(body) = self.bodies.get_mut(&id) {
-            self.budget.release(body.len);
-            self.retained -= body.len;
+    fn drop_body_idx(&mut self, idx: u32, reason: &'static str) {
+        self.unlink_non_empty(idx);
+        let len = {
+            let body = self.slot_mut(idx);
+            let len = body.len;
             body.chunks = Vec::new();
             body.len = 0;
             body.dropped = Some(reason);
-        }
+            len
+        };
+        self.budget.release(len);
+        self.retained -= len;
     }
 
     fn remove(&mut self, id: RequestId) {
-        if let Some(body) = self.bodies.remove(&id) {
-            self.protocol_ids.remove(&body.protocol_id);
-            self.budget.release(body.len);
-            self.retained -= body.len;
-            match body.prev {
-                Some(prev) => {
-                    if let Some(p) = self.bodies.get_mut(&prev) {
-                        p.next = body.next;
-                    }
-                }
-                None => self.head = body.next,
-            }
-            match body.next {
-                Some(next) => {
-                    if let Some(n) = self.bodies.get_mut(&next) {
-                        n.prev = body.prev;
-                    }
-                }
-                None => self.tail = body.prev,
-            }
+        if let Some(&idx) = self.by_id.get(&id) {
+            self.remove_idx(idx);
+        }
+    }
+
+    fn remove_idx(&mut self, idx: u32) {
+        self.unlink_non_empty(idx);
+        let Some(body) = self.slots[idx as usize].take() else { return };
+        self.free.push(idx);
+        self.by_id.remove(&body.id);
+        if let Some(alias) = &body.protocol_alias {
+            self.protocol_aliases.remove(alias);
+        }
+        self.budget.release(body.len);
+        self.retained -= body.len;
+        if body.prev != SLOT_NIL {
+            self.slot_mut(body.prev).next = body.next;
+        } else {
+            self.head = body.next;
+        }
+        if body.next != SLOT_NIL {
+            self.slot_mut(body.next).prev = body.prev;
+        } else {
+            self.tail = body.prev;
         }
     }
 
     /// A child navigation must not evict captures from its siblings or parent.
     pub fn clear_frame(&mut self, frame: &str) {
-        let ids: Vec<_> = self
-            .bodies
+        let indices: Vec<u32> = self
+            .slots
             .iter()
-            .filter_map(|(id, body)| (body.frame_id.as_deref() == Some(frame)).then_some(*id))
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                slot.as_ref().and_then(|b| (b.frame_id.as_deref() == Some(frame)).then_some(i as u32))
+            })
             .collect();
-        for id in ids {
-            self.remove(id);
+        for idx in indices {
+            self.remove_idx(idx);
         }
     }
 
@@ -804,10 +1142,14 @@ impl BodyStore {
     pub fn clear(&mut self) {
         self.budget.release(self.retained);
         self.retained = 0;
-        self.bodies.clear();
-        self.protocol_ids.clear();
-        self.head = None;
-        self.tail = None;
+        self.slots.clear();
+        self.free.clear();
+        self.by_id.clear();
+        self.protocol_aliases.clear();
+        self.head = SLOT_NIL;
+        self.tail = SLOT_NIL;
+        self.ne_head = SLOT_NIL;
+        self.ne_tail = SLOT_NIL;
     }
 
     /// Bytes this store holds.
@@ -815,18 +1157,40 @@ impl BodyStore {
         self.retained
     }
 
+    fn resolve_protocol_id(&self, id: &str) -> CdpResult<u32> {
+        if !self.protocol_aliases.is_empty() {
+            if let Some(&req_id) = self.protocol_aliases.get(id) {
+                if let Some(&idx) = self.by_id.get(&req_id) {
+                    return Ok(idx);
+                }
+            }
+        }
+        if let Ok(n) = id.parse::<u64>() {
+            if let Some(&idx) = self.by_id.get(&RequestId(n)) {
+                if self.slot(idx).protocol_alias.is_none() {
+                    return Ok(idx);
+                }
+            }
+        }
+        Err(CdpError::server("No resource with given identifier found"))
+    }
+
     /// Looks up the externally exposed request id, which is the loader id
     /// for document navigations and the native id for subresources.
     pub fn get_by_protocol_id(&self, id: &str) -> CdpResult<Value> {
-        let id =
-            self.protocol_ids.get(id).ok_or_else(|| CdpError::server("No resource with given identifier found"))?;
-        self.get(*id)
+        let idx = self.resolve_protocol_id(id)?;
+        self.get_idx(idx)
     }
 
     /// `Network.getResponseBody` result: text bodies as UTF-8 strings,
     /// anything else base64 encoded.
     pub fn get(&self, id: RequestId) -> CdpResult<Value> {
-        let body = self.bodies.get(&id).ok_or_else(|| CdpError::server("No resource with given identifier found"))?;
+        let &idx = self.by_id.get(&id).ok_or_else(|| CdpError::server("No resource with given identifier found"))?;
+        self.get_idx(idx)
+    }
+
+    fn get_idx(&self, idx: u32) -> CdpResult<Value> {
+        let body = self.slot(idx);
         if let Some(reason) = body.dropped {
             return Err(CdpError::server(reason));
         }
@@ -834,17 +1198,7 @@ impl BodyStore {
             return Err(CdpError::server("Response body is not available yet"));
         }
         if !body.textual {
-            let encoded = match body.chunks.as_slice() {
-                [] => String::new(),
-                [single] => base64_encode(single),
-                chunks => {
-                    let mut bytes = Vec::with_capacity(body.len);
-                    for chunk in chunks {
-                        bytes.extend_from_slice(chunk);
-                    }
-                    base64_encode(&bytes)
-                }
-            };
+            let encoded = encode_chunks_base64(&body.chunks, body.len);
             return Ok(json!({ "body": encoded, "base64Encoded": true }));
         }
         let mut bytes = Vec::with_capacity(body.len);
@@ -855,6 +1209,149 @@ impl BodyStore {
             Ok(text) => Ok(json!({ "body": text, "base64Encoded": false })),
             Err(e) => Ok(json!({ "body": base64_encode(e.as_bytes()), "base64Encoded": true })),
         }
+    }
+
+    /// Serializes a `Network.getResponseBody` response directly into a single
+    /// `OutFrame` without intermediate `serde_json::Value` trees or extra
+    /// base64/text buffer copies.
+    pub fn get_frame_by_protocol_id(&self, cmd_id: u64, id: &str, session_id: Option<&str>) -> CdpResult<OutFrame> {
+        let idx = self.resolve_protocol_id(id)?;
+        self.write_body_frame(cmd_id, self.slot(idx), session_id)
+    }
+
+    /// Serializes a `Network.getResponseBody` response by `RequestId` directly
+    /// into a single `OutFrame`.
+    pub fn get_frame(&self, cmd_id: u64, id: RequestId, session_id: Option<&str>) -> CdpResult<OutFrame> {
+        let &idx = self.by_id.get(&id).ok_or_else(|| CdpError::server("No resource with given identifier found"))?;
+        self.write_body_frame(cmd_id, self.slot(idx), session_id)
+    }
+
+    fn write_body_frame(&self, cmd_id: u64, body: &Body, session_id: Option<&str>) -> CdpResult<OutFrame> {
+        if let Some(reason) = body.dropped {
+            return Err(CdpError::server(reason));
+        }
+        if !body.complete {
+            return Err(CdpError::server("Response body is not available yet"));
+        }
+        let _t = crate::perf::span("json.serialize");
+        if !body.textual {
+            return Ok(write_base64_body_frame(cmd_id, &body.chunks, body.len, session_id));
+        }
+        // Single-chunk fast path: validate UTF-8 in place with zero copy.
+        if let [single] = body.chunks.as_slice() {
+            return match std::str::from_utf8(single) {
+                Ok(text) => Ok(write_text_body_frame(cmd_id, text, session_id)),
+                Err(_) => Ok(write_base64_body_frame(cmd_id, &body.chunks, body.len, session_id)),
+            };
+        }
+        if body.chunks.is_empty() {
+            return Ok(write_text_body_frame(cmd_id, "", session_id));
+        }
+        let mut bytes = Vec::with_capacity(body.len);
+        for chunk in &body.chunks {
+            bytes.extend_from_slice(chunk);
+        }
+        match std::str::from_utf8(&bytes) {
+            Ok(text) => Ok(write_text_body_frame(cmd_id, text, session_id)),
+            Err(_) => Ok(write_base64_body_frame(cmd_id, &body.chunks, body.len, session_id)),
+        }
+    }
+}
+
+fn write_frame_tail(buf: &mut Vec<u8>, base64_encoded: bool, session_id: Option<&str>) {
+    if base64_encoded {
+        buf.extend_from_slice(br#"","base64Encoded":true}"#);
+    } else {
+        buf.extend_from_slice(br#"","base64Encoded":false}"#);
+    }
+    if let Some(sid) = session_id {
+        if crate::msg::is_plain_json_str(sid) {
+            buf.extend_from_slice(br#","sessionId":""#);
+            buf.extend_from_slice(sid.as_bytes());
+            buf.push(b'"');
+        } else {
+            buf.extend_from_slice(br#","sessionId":"#);
+            serde_json::to_writer(&mut *buf, sid).expect("sessionId serializes");
+        }
+    }
+    buf.push(b'}');
+}
+
+fn write_base64_body_frame(cmd_id: u64, chunks: &[Bytes], total_len: usize, session_id: Option<&str>) -> OutFrame {
+    let b64_len = total_len.div_ceil(3) * 4;
+    let extra = 96 + session_id.map_or(0, |s| s.len() + 16);
+    let mut frame = OutFrame::with_capacity(b64_len + extra);
+    let buf = frame.payload();
+    buf.extend_from_slice(br#"{"id":"#);
+    crate::msg::write_u64(buf, cmd_id);
+    buf.extend_from_slice(br#","result":{"body":""#);
+    base64_encode_chunks_into(chunks, total_len, buf);
+    write_frame_tail(buf, true, session_id);
+    frame
+}
+
+fn write_text_body_frame(cmd_id: u64, text: &str, session_id: Option<&str>) -> OutFrame {
+    let extra = 96 + session_id.map_or(0, |s| s.len() + 16);
+    let mut frame = OutFrame::with_capacity(text.len() + extra);
+    let buf = frame.payload();
+    buf.extend_from_slice(br#"{"id":"#);
+    crate::msg::write_u64(buf, cmd_id);
+    buf.extend_from_slice(br#","result":{"body":""#);
+    crate::msg::write_json_str_contents(buf, text);
+    write_frame_tail(buf, false, session_id);
+    frame
+}
+
+fn encode_chunks_base64(chunks: &[Bytes], total_len: usize) -> String {
+    let mut out = Vec::with_capacity(total_len.div_ceil(3) * 4);
+    base64_encode_chunks_into(chunks, total_len, &mut out);
+    // SAFETY: standard base64 alphabet is pure ASCII.
+    unsafe { String::from_utf8_unchecked(out) }
+}
+
+/// Streams multiple `Bytes` chunks into `out` as a single standard base64
+/// string without concatenating the chunks into an intermediate buffer.
+pub fn base64_encode_chunks_into(chunks: &[Bytes], total_len: usize, out: &mut Vec<u8>) {
+    use base64::Engine as _;
+    let eng = &base64::engine::general_purpose::STANDARD;
+    let add_len = total_len.div_ceil(3) * 4;
+    out.reserve(add_len);
+    let mut carry = [0u8; 3];
+    let mut carry_len = 0usize;
+    for chunk in chunks {
+        let mut s: &[u8] = chunk;
+        if s.is_empty() {
+            continue;
+        }
+        if carry_len > 0 {
+            let take = (3 - carry_len).min(s.len());
+            carry[carry_len..carry_len + take].copy_from_slice(&s[..take]);
+            carry_len += take;
+            s = &s[take..];
+            if carry_len == 3 {
+                let mut tmp = [0u8; 4];
+                eng.encode_slice(&carry, &mut tmp).expect("3->4 base64");
+                out.extend_from_slice(&tmp);
+                carry_len = 0;
+            }
+        }
+        let rem = s.len() % 3;
+        let full = s.len() - rem;
+        if full > 0 {
+            let start = out.len();
+            let enc_len = (full / 3) * 4;
+            out.resize(start + enc_len, 0);
+            eng.encode_slice(&s[..full], &mut out[start..]).expect("full multiple of 3 base64");
+        }
+        if rem > 0 {
+            carry[..rem].copy_from_slice(&s[full..]);
+            carry_len = rem;
+        }
+    }
+    if carry_len > 0 {
+        let mut tmp = [0u8; 4];
+        eng.encode_slice(&carry[..carry_len], &mut tmp).expect("tail base64");
+        out.extend_from_slice(&tmp);
     }
 }
 
@@ -1407,7 +1904,7 @@ mod tests {
             s.observe(&finished(id));
         }
         assert_eq!(budget.used(), 0);
-        assert!(s.bodies.len() <= 4096, "zero-byte records need a separate bound");
+        assert!(s.by_id.len() <= 4096, "zero-byte records need a separate bound");
         assert!(s.get(RequestId(1)).is_err(), "oldest empty response evicted");
         assert_eq!(s.get(RequestId(4095)).unwrap()["body"], "");
         assert!(s.get(RequestId(4096)).unwrap_err().message.contains("too large"));
@@ -1421,7 +1918,7 @@ mod tests {
         s.observe(&data(1, b"hello"));
         s.observe(&data(1, b""));
         s.observe(&finished(1));
-        assert_eq!(s.bodies[&RequestId(1)].chunks.len(), 1);
+        assert_eq!(s.slot(s.by_id[&RequestId(1)]).chunks.len(), 1);
         assert_eq!(budget.used(), 5);
         assert_eq!(s.get(RequestId(1)).unwrap()["body"], "hello");
     }
@@ -1491,5 +1988,34 @@ mod tests {
         assert_eq!(p["request"]["postDataEntries"], json!([{"bytes":"eyJhIjoxfQ=="}]));
         assert_eq!(p["request"]["postData"], "{\"a\":1}");
         assert_eq!(p["request"]["hasPostData"], true);
+    }
+
+    #[test]
+    fn get_frame_matches_value_serialization_for_chunked_binary_and_escaped_text() {
+        let (_, mut s) = store(1024, 1024);
+        // Unaligned chunks (1, 2, 5, 7 bytes) exercise 3-byte carry bridging.
+        s.observe(&response(10, "application/octet-stream"));
+        s.observe(&data(10, b"a"));
+        s.observe(&data(10, b"bc"));
+        s.observe(&data(10, b"defgh"));
+        s.observe(&data(10, &[0x00, 0x01, 0xfe, 0xff, 0x10, 0x20, 0x7f]));
+        s.observe(&finished(10));
+        let frame = s.get_frame_by_protocol_id(7, "10", Some("S1")).unwrap().finish_text();
+        let wire = frame.as_ref();
+        let hdr = match wire[1] { 126 => 4, 127 => 10, _ => 2 };
+        let parsed: Value = serde_json::from_slice(&wire[hdr..]).unwrap();
+        assert_eq!(parsed["id"], 7);
+        assert_eq!(parsed["sessionId"], "S1");
+        assert_eq!(parsed["result"], s.get_by_protocol_id("10").unwrap());
+
+        // Text with JSON escapes (quotes, backslashes, newlines, control chars).
+        s.observe(&response(11, "text/plain"));
+        s.observe(&data(11, b"line1\n\"quoted\"\\path\x01end"));
+        s.observe(&finished(11));
+        let frame = s.get_frame_by_protocol_id(8, "11", Some("S1")).unwrap().finish_text();
+        let wire = frame.as_ref();
+        let hdr = match wire[1] { 126 => 4, 127 => 10, _ => 2 };
+        let parsed: Value = serde_json::from_slice(&wire[hdr..]).unwrap();
+        assert_eq!(parsed["result"], s.get_by_protocol_id("11").unwrap());
     }
 }

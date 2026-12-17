@@ -7,11 +7,10 @@
 //! `Fetch.requestPaused` for every request (including the Document), answered
 //! by continue/fulfill/fail/continueWithAuth.
 
-use std::collections::HashMap;
-
 use serde::Deserialize;
 
 use crate::msg::{CdpError, CdpResult};
+use crate::network_protocol::FxHashMap;
 
 /// Resource types as the Fetch domain reports them. Chrome's Fetch domain
 /// does not tell XHR, fetch() and EventSource apart: all pause as `XHR`.
@@ -70,6 +69,11 @@ impl ResourceType {
             ResourceType::Other => "Other",
         }
     }
+
+    #[inline]
+    fn bit(self) -> u32 {
+        1u32 << (self.fetch_reported() as u8)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -112,17 +116,170 @@ pub const MAX_PATTERNS: usize = 64;
 /// requests should be failed by the engine instead of parked.
 pub const MAX_PAUSED: usize = 4096;
 
+/// Pre-compiled URL pattern so `InterceptState::matches` never re-scans
+/// pattern syntax or falls back to byte-by-byte backtracking on multi-`*` globs.
+enum CompiledUrl {
+    Any,
+    Exact(String),
+    Prefix(String),
+    Suffix(String),
+    Contains(String),
+    PrefixSuffix(String, String),
+    /// `prefix * mid[0] * mid[1] * ... * suffix` with no `?` or `\`.
+    MultiStar {
+        prefix: String,
+        middles: Vec<String>,
+        suffix: String,
+    },
+    /// General glob containing `?` or `\`.
+    Glob(String),
+}
+
+impl CompiledUrl {
+    fn compile(pattern: &str) -> Self {
+        if pattern == "*" {
+            return CompiledUrl::Any;
+        }
+        let b = pattern.as_bytes();
+        if b.contains(&b'?') || b.contains(&b'\\') {
+            return CompiledUrl::Glob(pattern.to_owned());
+        }
+        let mut parts = pattern.split('*');
+        let first = parts.next().unwrap_or("");
+        let Some(second) = parts.next() else {
+            return CompiledUrl::Exact(pattern.to_owned());
+        };
+        let rest: Vec<&str> = parts.collect();
+        if rest.is_empty() {
+            // Single `*`: `first * second`
+            return match (first.is_empty(), second.is_empty()) {
+                (true, true) => CompiledUrl::Any,
+                (false, true) => CompiledUrl::Prefix(first.to_owned()),
+                (true, false) => CompiledUrl::Suffix(second.to_owned()),
+                (false, false) => CompiledUrl::PrefixSuffix(first.to_owned(), second.to_owned()),
+            };
+        }
+        // Multiple `*`s. Collect non-empty middle literals between prefix and suffix.
+        let mut all = Vec::with_capacity(2 + rest.len());
+        all.push(first);
+        all.push(second);
+        all.extend_from_slice(&rest);
+        let prefix = all[0];
+        let suffix = *all.last().expect("at least 3 parts");
+        let middles: Vec<String> = all[1..all.len() - 1]
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| (*s).to_owned())
+            .collect();
+        if prefix.is_empty() && suffix.is_empty() {
+            match middles.len() {
+                0 => return CompiledUrl::Any,
+                1 => return CompiledUrl::Contains(middles.into_iter().next().unwrap()),
+                _ => {}
+            }
+        }
+        if middles.is_empty() {
+            return match (prefix.is_empty(), suffix.is_empty()) {
+                (true, true) => CompiledUrl::Any,
+                (false, true) => CompiledUrl::Prefix(prefix.to_owned()),
+                (true, false) => CompiledUrl::Suffix(suffix.to_owned()),
+                (false, false) => CompiledUrl::PrefixSuffix(prefix.to_owned(), suffix.to_owned()),
+            };
+        }
+        CompiledUrl::MultiStar { prefix: prefix.to_owned(), middles, suffix: suffix.to_owned() }
+    }
+
+    #[inline]
+    fn matches(&self, url: &str) -> bool {
+        match self {
+            CompiledUrl::Any => true,
+            CompiledUrl::Exact(s) => url == s,
+            CompiledUrl::Prefix(p) => url.starts_with(p.as_str()),
+            CompiledUrl::Suffix(s) => url.ends_with(s.as_str()),
+            CompiledUrl::Contains(m) => url.contains(m.as_str()),
+            CompiledUrl::PrefixSuffix(p, s) => {
+                url.len() >= p.len() + s.len() && url.starts_with(p.as_str()) && url.ends_with(s.as_str())
+            }
+            CompiledUrl::MultiStar { prefix, middles, suffix } => {
+                if url.len() < prefix.len() + suffix.len()
+                    || (!prefix.is_empty() && !url.starts_with(prefix.as_str()))
+                    || (!suffix.is_empty() && !url.ends_with(suffix.as_str()))
+                {
+                    return false;
+                }
+                let mut rest = &url[prefix.len()..url.len() - suffix.len()];
+                for mid in middles {
+                    let Some(pos) = rest.find(mid.as_str()) else {
+                        return false;
+                    };
+                    rest = &rest[pos + mid.len()..];
+                }
+                true
+            }
+            CompiledUrl::Glob(pat) => wildcard_match(pat, url),
+        }
+    }
+}
+
+struct CompiledPattern {
+    type_mask: u32,
+    url: CompiledUrl,
+}
+
+#[derive(Default)]
+struct StageTable {
+    patterns: Vec<CompiledPattern>,
+    type_mask: u32,
+    match_all: bool,
+}
+
+impl StageTable {
+    fn clear(&mut self) {
+        self.patterns.clear();
+        self.type_mask = 0;
+        self.match_all = false;
+    }
+
+    fn push(&mut self, p: &RequestPattern) {
+        let type_mask = p.resource_type.map_or(u32::MAX, ResourceType::bit);
+        let url = CompiledUrl::compile(&p.url_pattern);
+        if type_mask == u32::MAX && matches!(url, CompiledUrl::Any) {
+            self.match_all = true;
+        }
+        self.type_mask |= type_mask;
+        self.patterns.push(CompiledPattern { type_mask, url });
+    }
+
+    #[inline]
+    fn matches(&self, url: &str, type_bit: u32) -> bool {
+        if self.match_all {
+            return true;
+        }
+        if (self.type_mask & type_bit) == 0 {
+            return false;
+        }
+        self.patterns.iter().any(|p| (p.type_mask & type_bit) != 0 && p.url.matches(url))
+    }
+}
+
 /// Interception state for the session that enabled `Fetch`.
 pub struct InterceptState<T> {
-    patterns: Vec<RequestPattern>,
+    request_stage: StageTable,
+    response_stage: StageTable,
     pub handle_auth_requests: bool,
-    waiting: HashMap<u64, T>,
+    waiting: FxHashMap<u64, T>,
     next_id: u64,
 }
 
 impl<T> Default for InterceptState<T> {
     fn default() -> Self {
-        Self { patterns: Vec::new(), handle_auth_requests: false, waiting: HashMap::new(), next_id: 1 }
+        Self {
+            request_stage: StageTable::default(),
+            response_stage: StageTable::default(),
+            handle_auth_requests: false,
+            waiting: FxHashMap::default(),
+            next_id: 1,
+        }
     }
 }
 
@@ -136,9 +293,25 @@ impl<T> InterceptState<T> {
                 return Err(CdpError::invalid_params("Too many or too long Fetch patterns"));
             }
         }
-        self.patterns = params.patterns.unwrap_or_else(|| {
-            vec![RequestPattern { url_pattern: star(), resource_type: None, request_stage: RequestStage::Request }]
-        });
+        self.request_stage.clear();
+        self.response_stage.clear();
+        match params.patterns {
+            Some(patterns) => {
+                for p in &patterns {
+                    match p.request_stage {
+                        RequestStage::Request => self.request_stage.push(p),
+                        RequestStage::Response => self.response_stage.push(p),
+                    }
+                }
+            }
+            None => {
+                self.request_stage.push(&RequestPattern {
+                    url_pattern: star(),
+                    resource_type: None,
+                    request_stage: RequestStage::Request,
+                });
+            }
+        }
         self.handle_auth_requests = params.handle_auth_requests;
         Ok(())
     }
@@ -146,22 +319,23 @@ impl<T> InterceptState<T> {
     /// Disables interception and returns every paused request so the caller
     /// can resume them unmodified (as Chrome does on `Fetch.disable`).
     pub fn disable(&mut self) -> Vec<T> {
-        self.patterns.clear();
+        self.request_stage.clear();
+        self.response_stage.clear();
         self.handle_auth_requests = false;
         self.waiting.drain().map(|(_, t)| t).collect()
     }
 
     pub fn is_enabled(&self) -> bool {
-        !self.patterns.is_empty() || self.handle_auth_requests
+        !self.request_stage.patterns.is_empty() || !self.response_stage.patterns.is_empty() || self.handle_auth_requests
     }
 
+    #[inline]
     pub fn matches(&self, stage: RequestStage, url: &str, resource_type: ResourceType) -> bool {
-        let reported = resource_type.fetch_reported();
-        self.patterns.iter().any(|p| {
-            p.request_stage == stage
-                && p.resource_type.is_none_or(|rt| rt.fetch_reported() == reported)
-                && wildcard_match(&p.url_pattern, url)
-        })
+        let bit = resource_type.bit();
+        match stage {
+            RequestStage::Request => self.request_stage.matches(url, bit),
+            RequestStage::Response => self.response_stage.matches(url, bit),
+        }
     }
 
     /// Parks a request and returns its `Fetch` request id (`INT-<n>`), or
@@ -173,7 +347,21 @@ impl<T> InterceptState<T> {
         let id = self.next_id;
         self.next_id += 1;
         self.waiting.insert(id, request);
-        Ok(format!("INT-{id}"))
+        let mut buf = [0u8; 24];
+        let mut pos = buf.len();
+        let mut v = id;
+        loop {
+            pos -= 1;
+            buf[pos] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        pos -= 4;
+        buf[pos..pos + 4].copy_from_slice(b"INT-");
+        // SAFETY: only ASCII bytes were written.
+        Ok(unsafe { std::str::from_utf8_unchecked(&buf[pos..]) }.to_owned())
     }
 
     /// Takes the paused request for a continue/fulfill/fail decision.
