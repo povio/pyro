@@ -59,9 +59,6 @@ impl DomAccess for DirectDom<'_> {
         self.0.set(Some(dom));
         r
     }
-    fn with_ref<R>(&self, f: impl FnOnce(&Dom) -> R) -> R {
-        f(&*self.0.borrow())
-    }
 }
 
 struct Sink<A: DomAccess> {

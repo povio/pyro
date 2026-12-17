@@ -57,7 +57,6 @@ fn with_wtf16<R>(v: Value<'_>, f: impl FnOnce(&[u16]) -> R) -> JsResult<R> {
     let js_str = v.to_js_string()?;
     Ok(f(js_str.utf16()))
 }
-}
 
 fn js_wtf16<'s>(s: &Scope<'s>, units: &[u16]) -> Value<'s> {
     s.string_utf16(units)

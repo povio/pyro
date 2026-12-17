@@ -3688,6 +3688,7 @@ impl Dom {
                         if ea.is_present() && en.is_present() {
                             return ea.is_inclusive_ancestor_of(en);
                         }
+                    }
                 }
             }
         }
@@ -5668,8 +5669,17 @@ impl Dom {
         if track_href && old_href.as_deref() != crate::blob_hyperlinks::hyperlink_href(el) {
             self.capture_hyperlink_blob(i);
         }
-        if plain && needs_resummarize {
-            self.resummarize(i);
+        if plain {
+            match summary_update {
+                SummaryUpdate::None => {}
+                SummaryUpdate::AddPlain => {
+                    self.walk[i as usize].sum |= attr_bit(&name.local);
+                }
+                SummaryUpdate::Full => self.resummarize(i),
+            }
+            if name.local == local_name!("class") {
+                self.class_version = self.class_version.wrapping_add(1);
+            }
         }
         self.euler_after_attr(i);
         if let Some(old) = old_range_type {
@@ -5710,18 +5720,7 @@ impl Dom {
                 lists.attribute_changed(self.n(i).element().unwrap().attr_local(&name.local).unwrap_or_default());
             }
         }
-        if plain {
-            match summary_update {
-                SummaryUpdate::None => {}
-                SummaryUpdate::AddPlain => {
-                    self.walk[i as usize].sum |= attr_bit(&name.local);
-                }
-                SummaryUpdate::Full => self.resummarize(i),
-            }
-            if name.local == local_name!("class") {
-                self.class_version = self.class_version.wrapping_add(1);
-            }
-        }
+
         if let Some(old) = old_id {
             self.id_attr_changed(i, old);
         }
