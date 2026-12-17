@@ -295,6 +295,10 @@ impl<'s> Scope<'s> {
     /// the table already, and one copy of this one serves them all.
     #[inline(never)]
     pub fn text_string(&self, text: &str) -> Value<'s> {
+        if text.is_empty() {
+            // SAFETY: protected empty string of this VM, valid in every realm.
+            return unsafe { Value::from_raw(self.ctx, self.realm.engine.empty_string()) };
+        }
         if text.len() > MAX_TEXT {
             return self.string(text);
         }

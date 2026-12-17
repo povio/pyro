@@ -134,6 +134,9 @@ pub(crate) struct EngineInner {
     /// Context kept alive for the engine's lifetime and used for engine-level
     /// operations (protect/unprotect) that must not depend on a page realm.
     root: sys::JSGlobalContextRef,
+    /// Protected empty JS string `""` shared across all realms of this VM
+    /// (created eagerly before any `heap_counts` baseline is taken).
+    empty_string: sys::JSValueRef,
     pub(crate) caps: Capabilities,
     pub(crate) classes: RefCell<ClassRegistry>,
     /// The live realms by their global context (the address of the context,
@@ -610,6 +613,10 @@ impl EngineInner {
     pub(crate) fn root_ctx(&self) -> sys::JSContextRef {
         self.root as sys::JSContextRef
     }
+    #[inline]
+    pub(crate) fn empty_string(&self) -> sys::JSValueRef {
+        self.empty_string
+    }
     pub(crate) fn hooks(&self) -> Option<Rc<dyn EngineHooks>> {
         self.hooks.borrow().clone()
     }
@@ -808,6 +815,22 @@ impl Drop for EngineInner {
 
 /// Per-thread callback state, one thread-local (each access is a runtime
 /// lookup on macOS, and a native callback reads these several times).
+/// Direct-mapped const-TLS cache size for `string::atom_raw` (power of 2).
+pub(crate) const ATOM_CACHE_SIZE: usize = 64;
+
+/// Cached `(name_ptr, name_len) -> JSStringRef` entry (valid for the thread's
+/// lifetime because `string::ATOMS` never evicts).
+#[derive(Clone, Copy)]
+pub(crate) struct AtomCacheEntry {
+    pub ptr: usize,
+    pub len: usize,
+    pub raw: sys::JSStringRef,
+}
+
+impl AtomCacheEntry {
+    const EMPTY: AtomCacheEntry = AtomCacheEntry { ptr: 0, len: 0, raw: std::ptr::null_mut() };
+}
+
 pub(crate) struct CallbackTls {
     /// Native callback nesting depth on this thread (0 = called from Rust).
     pub depth: Cell<u32>,
@@ -825,6 +848,9 @@ pub(crate) struct CallbackTls {
     entered_last: Cell<usize>,
     creation_turn_observed: Cell<bool>,
     creation_turn: Cell<u64>,
+    /// Fast direct-mapped cache for `string::atom_raw_with`, avoiding non-const
+    /// TLS + `RefCell::borrow` + `FxHashMap` on repeated static property keys.
+    pub(crate) atom_cache: std::cell::UnsafeCell<[AtomCacheEntry; ATOM_CACHE_SIZE]>,
 }
 
 thread_local! {
@@ -837,6 +863,7 @@ thread_local! {
             recording: Cell::new(false),
             entered_last: Cell::new(0),
             creation_turn_observed: Cell::new(false), creation_turn: Cell::new(1),
+            atom_cache: std::cell::UnsafeCell::new([AtomCacheEntry::EMPTY; ATOM_CACHE_SIZE]),
         } };
     /// Asked at each watchdog poll while JavaScript runs on this thread;
     /// returning true terminates it (see [`Engine::set_interrupt_check`]).
@@ -1415,16 +1442,21 @@ impl Engine {
             return Err(JsError::Unsupported(&"JSWeak (wrapper identity maps)"));
         }
         // SAFETY: plain object creation; ownership tracked by EngineInner.
-        let (group, root) = unsafe {
+        let (group, root, empty_string) = unsafe {
             let group = sys::JSContextGroupCreate();
             let root = sys::JSGlobalContextCreateInGroup(group, std::ptr::null());
             crate::value::verify_immediates(root);
-            (group, root)
+            let empty_js = sys::JSStringCreateWithUTF8CString(c"".as_ptr());
+            let empty_string = sys::JSValueMakeString(root, empty_js);
+            sys::JSStringRelease(empty_js);
+            sys::JSValueProtect(root, empty_string);
+            (group, root, empty_string)
         };
         let terminate = Arc::new(TerminateState { requested: AtomicBool::new(false), ever: AtomicBool::new(false) });
         let inner = Rc::new(EngineInner {
             group,
             root,
+            empty_string,
             caps,
             classes: RefCell::new(ClassRegistry::new()),
             realms: RefCell::new(rustc_hash::FxHashMap::default()),

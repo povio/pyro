@@ -25,8 +25,12 @@ pub struct Persistent {
 }
 
 impl Persistent {
+    #[inline]
     pub fn new(scope: &Scope<'_>, value: Value<'_>) -> Persistent {
         let engine = scope.engine_inner();
+        if crate::value::is_non_cell(value.raw) {
+            return Persistent { raw: value.raw, engine: Rc::downgrade(engine), root: ptr::null() };
+        }
         let root = engine.root_ctx();
         // SAFETY: value is live in this scope; root ctx belongs to the same VM.
         unsafe { sys::JSValueProtect(root, value.raw) };
@@ -39,6 +43,9 @@ impl Persistent {
     /// `raw` must be a live value of this thread's engine.
     pub(crate) unsafe fn from_raw(ctx: sys::JSContextRef, raw: sys::JSValueRef) -> Option<Persistent> {
         let engine = engine::engine_for_ctx(ctx)?;
+        if crate::value::is_non_cell(raw) {
+            return Some(Persistent { raw, engine: Rc::downgrade(&engine), root: ptr::null() });
+        }
         let root = engine.root_ctx();
         unsafe { sys::JSValueProtect(root, raw) };
         Some(Persistent { raw, engine: Rc::downgrade(&engine), root })
@@ -66,6 +73,9 @@ impl Persistent {
 
 impl Clone for Persistent {
     fn clone(&self) -> Self {
+        if crate::value::is_non_cell(self.raw) {
+            return Persistent { raw: self.raw, engine: self.engine.clone(), root: ptr::null() };
+        }
         // An unrooted handle (`unroot`) clones into a rooted one.
         let root = match self.root {
             r if r.is_null() => self.engine.upgrade().map_or(ptr::null(), |e| e.root_ctx()),
@@ -160,8 +170,12 @@ impl HeldValues {
 }
 
 impl HeldValue {
+    #[inline]
     pub fn new(scope: &Scope<'_>, value: Value<'_>) -> HeldValue {
         let engine = scope.engine_inner();
+        if crate::value::is_non_cell(value.raw) {
+            return HeldValue { raw: value.raw, index: u32::MAX, engine: Rc::downgrade(engine) };
+        }
         let root = engine.root_ctx();
         let mut held = engine.held.borrow_mut();
         // SAFETY: the root context is live; the array is created in it (whose
@@ -195,6 +209,9 @@ impl HeldValue {
 
 impl Drop for HeldValue {
     fn drop(&mut self) {
+        if self.index == u32::MAX {
+            return;
+        }
         // Dropped at safe points, as `Persistent`s are; after engine shutdown
         // the VM is gone and nothing is held.
         let Some(engine) = self.engine.upgrade().filter(|e| !e.is_shut_down()) else { return };

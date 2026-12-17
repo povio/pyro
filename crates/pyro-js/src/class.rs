@@ -1133,25 +1133,29 @@ impl<C: JsClass> ClassDef<C> {
     }
 }
 
+/// Inline brand display capacity in `ClassInfo` (covers all WebIDL hierarchies
+/// without a second heap pointer chase).
+pub(crate) const INLINE_BRANDS: usize = 8;
+
 pub(crate) struct ClassInfo {
+    /// The `JsClass` type: the brand a member checks its receiver against.
+    pub class_type: TypeId,
+    /// Number of valid entries in `display_inline` (<= `INLINE_BRANDS`).
+    pub display_len: u8,
+    /// Inline brand display for depths `< INLINE_BRANDS`.
+    pub display_inline: [Brand; INLINE_BRANDS],
+    /// Overflow brand display for depths `>= INLINE_BRANDS` (empty for normal classes).
+    pub display_overflow: Box<[Brand]>,
     pub upcast: Option<UpcastFn>,
     pub global_receiver: Option<GlobalReceiverFn>,
     pub name: &'static str,
     pub data_type: TypeId,
-    /// The `JsClass` type: the brand a member checks its receiver against.
-    pub class_type: TypeId,
     pub parent: Option<ClassId>,
     /// The parent's entry (null at the root). Entries are boxed, so the
     /// pointer stays valid while the registry lives: payload headers keep
     /// one, and a member finds its receiver's data by walking these without
     /// touching the registry.
     pub parent_info: *const ClassInfo,
-    /// The brand display: entry `d` is this class's ancestor at depth `d`
-    /// (`JsClass::DEPTH`), the last one the class itself. "Is a `C`" is one
-    /// compare at a constant index, whatever the depth (a range over
-    /// registration-order ids cannot express it: classes register in use
-    /// order, per engine, and a member knows its class only as a type).
-    pub display: Box<[Brand]>,
     pub instance_class: sys::JSClassRef,
     pub def: &'static ClassDefErased,
     /// The engine's [`HookState`] (it outlives the registry's entries): an
@@ -1160,7 +1164,7 @@ pub(crate) struct ClassInfo {
     pub hook_state: *const HookState,
 }
 
-/// An entry of [`ClassInfo::display`].
+/// An entry of [`ClassInfo`]'s brand display.
 #[derive(Clone, Copy)]
 pub(crate) struct Brand {
     /// The ancestor's `JsClass` type.
@@ -1168,6 +1172,10 @@ pub(crate) struct Brand {
     /// No `upcast` between the class and this ancestor: the ancestor's data
     /// is the payload's own data, at the payload's fixed data offset.
     pub direct: bool,
+}
+
+impl Brand {
+    const EMPTY: Brand = Brand { class_type: TypeId::of::<()>(), direct: false };
 }
 
 /// `ClassDef` without the marker type parameter.
@@ -1258,6 +1266,13 @@ fn root_classes() -> &'static RootClasses {
     })
 }
 
+/// Process-global immortal `JSClassRef` for Rust closure objects (avoids
+/// borrowing `EngineInner::classes` on every `Scope::function` / `internal_callback`).
+#[inline]
+pub(crate) fn closure_class() -> sys::JSClassRef {
+    root_classes().closure
+}
+
 pub(crate) struct ClassRegistry {
     pub classes: Vec<Box<ClassInfo>>,
     by_type: rustc_hash::FxHashMap<TypeId, ClassId>,
@@ -1267,8 +1282,6 @@ pub(crate) struct ClassRegistry {
     /// Parent JSClass of every wrapper class: carries the finalizer and marks
     /// objects whose private pointer is a `Header`.
     pub base: sys::JSClassRef,
-    /// Callable objects backed by Rust closures.
-    pub closure: sys::JSClassRef,
     /// Interface member functions (methods, accessors, statics, constructors):
     /// callable objects whose private data is a `MemberCall`. Not a `base`
     /// subclass: their private pointer is not a `Header`.
@@ -1311,13 +1324,12 @@ pub(crate) fn is_eager_dom_interface(name: &str) -> bool {
 
 impl ClassRegistry {
     pub fn new() -> ClassRegistry {
-        let &RootClasses { base, closure, member, immutable_proto } = root_classes();
+        let &RootClasses { base, member, immutable_proto, .. } = root_classes();
         ClassRegistry {
             classes: Vec::new(),
             by_type: rustc_hash::FxHashMap::default(),
             placeholders: Vec::new(),
             base,
-            closure,
             member,
             immutable_proto,
             spec_names: String::new(),
@@ -1396,25 +1408,38 @@ pub(crate) fn register<C: JsClass>(engine: &EngineInner) -> ClassId {
     };
     let own_upcast = shared.upcast.is_some();
     let mut display: Vec<Brand> = match parent {
-        Some(p) => reg.classes[p as usize]
-            .display
-            .iter()
-            .map(|b| Brand { class_type: b.class_type, direct: b.direct && !own_upcast })
-            .collect(),
+        Some(p) => {
+            let pinfo = &reg.classes[p as usize];
+            pinfo.display_inline[..pinfo.display_len as usize]
+                .iter()
+                .chain(pinfo.display_overflow.iter())
+                .map(|b| Brand { class_type: b.class_type, direct: b.direct && !own_upcast })
+                .collect()
+        }
         None => Vec::new(),
     };
     display.push(Brand { class_type: TypeId::of::<C>(), direct: true });
     debug_assert_eq!(display.len() - 1, C::DEPTH as usize, "{}: depth from the registry", C::NAME);
+    let mut display_inline = [Brand::EMPTY; INLINE_BRANDS];
+    let display_len = display.len().min(INLINE_BRANDS);
+    display_inline[..display_len].copy_from_slice(&display[..display_len]);
+    let display_overflow = if display.len() > INLINE_BRANDS {
+        display[INLINE_BRANDS..].to_vec().into_boxed_slice()
+    } else {
+        Box::new([])
+    };
     reg.push_spec(C::NAME, parent, shared.def.ctor_length, shared.def.exposed, shared.callback_interface);
     reg.classes.push(Box::new(ClassInfo {
+        class_type: TypeId::of::<C>(),
+        display_len: display_len as u8,
+        display_inline,
+        display_overflow,
         upcast: shared.upcast,
         global_receiver: shared.global_receiver,
         name: C::NAME,
         data_type: TypeId::of::<C::Data>(),
-        class_type: TypeId::of::<C>(),
         parent,
         parent_info,
-        display: display.into_boxed_slice(),
         instance_class: shared.instance_class,
         hook_state: &engine.hook_state,
         def: &shared.def,
@@ -2470,9 +2495,24 @@ pub(crate) unsafe fn data_of_header<'a, C: JsClass>(h: *mut Header) -> Option<&'
         if (*h).kind != Kind::Instance || (*h).info.is_null() {
             return None;
         }
-        // The brand: one compare at `C`'s depth in the receiver's display.
         let info: &ClassInfo = &*(*h).info;
-        let brand = info.display.get(C::DEPTH as usize)?;
+        // Exact-class fast path: zero display lookup, always direct.
+        if info.class_type == TypeId::of::<C>() {
+            let p = (h as *const u8).add(std::mem::offset_of!(Boxed<C::Data>, data));
+            debug_assert_eq!(p, ((*h).data_ptr)(h));
+            debug_assert_eq!((*h).data_type, TypeId::of::<C::Data>(), "an exact class payload holds `C::Data`");
+            return Some(&*(p as *const C::Data));
+        }
+        // The brand: one compare at `C`'s compile-time depth in the inline display.
+        let depth = C::DEPTH as usize;
+        let brand = if depth < INLINE_BRANDS {
+            if depth >= info.display_len as usize {
+                return None;
+            }
+            &info.display_inline[depth]
+        } else {
+            info.display_overflow.get(depth - INLINE_BRANDS)?
+        };
         if brand.class_type != TypeId::of::<C>() {
             return None;
         }
@@ -2814,7 +2854,7 @@ unsafe fn static_invoke(
     f(scope, args).map(|v| v.raw)
 }
 
-/// Called by the realm's JS constructor shim as `native(newTarget, argsArray)`.
+/// Called by the realm's JS constructor shim as `native(newTarget, ...args)`.
 unsafe fn ctor_invoke(
     scope: &Scope<'_>,
     _this: sys::JSObjectRef,
@@ -2823,24 +2863,9 @@ unsafe fn ctor_invoke(
 ) -> JsResult<sys::JSValueRef> {
     // SAFETY: stored by `ClassDef::constructor` from this fn-pointer type.
     let f: CtorFn = unsafe { std::mem::transmute(f) };
-    let ctx = scope.ctx;
     let new_target = a.get(0).as_object().ok_or_else(|| JsError::Type("Illegal constructor".into()))?;
-    let list = a.get(1).as_object().ok_or_else(|| JsError::Type("Illegal constructor".into()))?;
-    let len = list.get_atom("length")?.to_number()? as usize;
-    // Arguments stay reachable through `list` (a live argument array).
-    if len <= 8 {
-        let mut inline = [ptr::null(); 8];
-        for (i, slot) in inline[..len].iter_mut().enumerate() {
-            *slot = list.get_index(i as u32)?.raw;
-        }
-        let args = Args { ctx, raw: &inline[..len] };
-        return f(scope, new_target, args).map(|o| o.raw as sys::JSValueRef);
-    }
-    let mut raw = Vec::with_capacity(len);
-    for i in 0..len {
-        raw.push(list.get_index(i as u32)?.raw);
-    }
-    let args = Args { ctx, raw: &raw };
+    let raw = if a.raw.len() > 1 { &a.raw[1..] } else { &[][..] };
+    let args = Args { ctx: scope.ctx, raw };
     f(scope, new_target, args).map(|o| o.raw as sys::JSValueRef)
 }
 

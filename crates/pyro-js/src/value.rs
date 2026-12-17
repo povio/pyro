@@ -433,12 +433,18 @@ impl<'s> Object<'s> {
 
     /// [`Object::get`] for a constant name: the key is the thread's string
     /// for `name` ([`crate::atom`]), made once instead of per call.
+    #[inline]
     pub fn get_atom(&self, name: &'static str) -> JsResult<Value<'s>> {
-        self.get_raw_name(crate::string::atom_raw(name))
+        let tls = crate::engine::callback_tls();
+        self.get_raw_name_with(tls, crate::string::atom_raw_with(tls, name))
     }
 
     fn get_raw_name(&self, name: sys::JSStringRef) -> JsResult<Value<'s>> {
-        let tls = crate::engine::callback_tls();
+        self.get_raw_name_with(crate::engine::callback_tls(), name)
+    }
+
+    #[inline]
+    fn get_raw_name_with(&self, tls: &'static crate::engine::CallbackTls, name: sys::JSStringRef) -> JsResult<Value<'s>> {
         let _pool = crate::autorelease::Pool::new_with(tls);
         let mut exc = ptr::null();
         let v = unsafe { sys::JSObjectGetProperty(self.ctx, self.raw, name, &mut exc) };
@@ -474,22 +480,36 @@ impl<'s> Object<'s> {
     }
 
     /// [`Object::set`] for a constant name (see [`Object::get_atom`]).
+    #[inline]
     pub fn set_atom(&self, name: &'static str, value: Value<'_>) -> JsResult<()> {
-        self.set_raw_name(crate::string::atom_raw(name), value, sys::kJSPropertyAttributeNone)
+        let tls = crate::engine::callback_tls();
+        self.set_raw_name_with(tls, crate::string::atom_raw_with(tls, name), value, sys::kJSPropertyAttributeNone)
     }
 
     /// [`Object::set_with`] for a constant name (see [`Object::get_atom`]).
+    #[inline]
     pub fn set_atom_with(
         &self,
         name: &'static str,
         value: Value<'_>,
         attrs: sys::JSPropertyAttributes,
     ) -> JsResult<()> {
-        self.set_raw_name(crate::string::atom_raw(name), value, attrs)
+        let tls = crate::engine::callback_tls();
+        self.set_raw_name_with(tls, crate::string::atom_raw_with(tls, name), value, attrs)
     }
 
     fn set_raw_name(&self, name: sys::JSStringRef, value: Value<'_>, attrs: sys::JSPropertyAttributes) -> JsResult<()> {
-        let tls = crate::engine::callback_tls();
+        self.set_raw_name_with(crate::engine::callback_tls(), name, value, attrs)
+    }
+
+    #[inline]
+    fn set_raw_name_with(
+        &self,
+        tls: &'static crate::engine::CallbackTls,
+        name: sys::JSStringRef,
+        value: Value<'_>,
+        attrs: sys::JSPropertyAttributes,
+    ) -> JsResult<()> {
         let _pool = crate::autorelease::Pool::new_with(tls);
         let mut exc = ptr::null();
         unsafe { sys::JSObjectSetProperty(self.ctx, self.raw, name, value.raw, attrs, &mut exc) };
@@ -510,9 +530,11 @@ impl<'s> Object<'s> {
     }
 
     /// [`Object::has`] for a constant name (see [`Object::get_atom`]).
+    #[inline]
     pub fn has_atom(&self, name: &'static str) -> bool {
-        let _pool = crate::autorelease::Pool::new();
-        unsafe { sys::JSObjectHasProperty(self.ctx, self.raw, crate::string::atom_raw(name)) }
+        let tls = crate::engine::callback_tls();
+        let _pool = crate::autorelease::Pool::new_with(tls);
+        unsafe { sys::JSObjectHasProperty(self.ctx, self.raw, crate::string::atom_raw_with(tls, name)) }
     }
 
     pub fn delete(&self, name: &str) -> JsResult<bool> {
@@ -889,7 +911,12 @@ impl<'s> Scope<'s> {
         }
         unsafe { Value::from_raw(self.ctx, sys::JSValueMakeNumber(self.ctx, n)) }
     }
+    #[inline]
     pub fn string(&self, s: &str) -> Value<'s> {
+        if s.is_empty() {
+            // SAFETY: protected empty string of this VM, valid in every realm.
+            return unsafe { Value::from_raw(self.ctx, self.realm.engine.empty_string()) };
+        }
         // Patched JSC makes the value from the characters: one copy into the
         // string, where `JSValueMakeString` needs a `JSStringRef` made and
         // released around it, copies twice and takes the API lock.
@@ -909,7 +936,12 @@ impl<'s> Scope<'s> {
     }
     /// A string of UTF-16 code units, unpaired surrogates kept (what a
     /// `DOMString` may hold and `&str` cannot).
+    #[inline]
     pub fn string_utf16(&self, units: &[u16]) -> Value<'s> {
+        if units.is_empty() {
+            // SAFETY: protected empty string of this VM, valid in every realm.
+            return unsafe { Value::from_raw(self.ctx, self.realm.engine.empty_string()) };
+        }
         if let Some(d) = sys::spi::direct_strings() {
             // SAFETY: as in `string`.
             let v = unsafe { (d.make_utf16)(self.ctx, units.as_ptr(), units.len()) };

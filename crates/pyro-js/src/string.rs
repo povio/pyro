@@ -32,10 +32,13 @@ impl JsString {
         let bytes = s.as_bytes();
         if !bytes.contains(&0) {
             if s.len() < STACK {
-                let mut buf = [0u8; STACK];
-                buf[..s.len()].copy_from_slice(bytes);
-                // SAFETY: buf is NUL-terminated (zeroed tail) and valid UTF-8.
-                return JsString(unsafe { sys::JSStringCreateWithUTF8CString(buf.as_ptr().cast()) });
+                let mut buf = [MaybeUninit::<u8>::uninit(); STACK];
+                // SAFETY: `s.len() < STACK`, writing bytes + NUL terminator.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr().cast::<u8>(), bytes.len());
+                    buf[bytes.len()].write(0);
+                    return JsString(sys::JSStringCreateWithUTF8CString(buf.as_ptr().cast()));
+                }
             }
             if bytes.is_ascii() {
                 let mut buf = Vec::with_capacity(s.len() + 1);
@@ -454,8 +457,32 @@ thread_local! {
 /// while they use it.
 #[inline]
 pub(crate) fn atom_raw(name: &'static str) -> sys::JSStringRef {
-    let key = (name.as_ptr() as usize, name.len());
-    ATOMS.with(|a| {
+    atom_raw_with(crate::engine::callback_tls(), name)
+}
+
+/// [`atom_raw`] with the thread's `CallbackTls` already looked up: checks the
+/// const-TLS 64-entry direct-mapped cache in ~3 instructions before falling
+/// back to the full `ATOMS` table.
+#[inline]
+pub(crate) fn atom_raw_with(tls: &crate::engine::CallbackTls, name: &'static str) -> sys::JSStringRef {
+    let ptr = name.as_ptr() as usize;
+    let len = name.len();
+    let idx = ((ptr >> 2).wrapping_mul(0x9e37_79b9_7f4a_7c15usize) ^ len) & (crate::engine::ATOM_CACHE_SIZE - 1);
+    // SAFETY: `!Send`, single-threaded TLS; no reference into `atom_cache` escapes.
+    let entry = unsafe { (*tls.atom_cache.get())[idx] };
+    if entry.ptr == ptr && entry.len == len && !entry.raw.is_null() {
+        return entry.raw;
+    }
+    atom_raw_slow(tls, idx, name)
+}
+
+#[cold]
+#[inline(never)]
+fn atom_raw_slow(tls: &crate::engine::CallbackTls, idx: usize, name: &'static str) -> sys::JSStringRef {
+    let ptr = name.as_ptr() as usize;
+    let len = name.len();
+    let key = (ptr, len);
+    let raw = ATOMS.with(|a| {
         if let Some(s) = a.borrow().get(&key) {
             return s.as_raw();
         }
@@ -463,7 +490,12 @@ pub(crate) fn atom_raw(name: &'static str) -> sys::JSStringRef {
         let raw = s.as_raw();
         a.borrow_mut().insert(key, s);
         raw
-    })
+    });
+    // SAFETY: `ATOMS` keeps `raw` alive for this thread's lifetime.
+    unsafe {
+        (*tls.atom_cache.get())[idx] = crate::engine::AtomCacheEntry { ptr, len, raw };
+    }
+    raw
 }
 
 /// Returns a cached JSC string for a static name (property names, event types).
