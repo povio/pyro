@@ -4,38 +4,39 @@ use crate::engine::{self, EngineInner};
 use crate::realm::Scope;
 use crate::value::Value;
 use pyro_jsc_sys as sys;
+use std::ptr;
 use std::rc::{Rc, Weak};
 
 const UNROOTED: u32 = u32::MAX;
 
-/// A strong, GC-protected reference to a JavaScript value.
-///
-/// Backed by the engine's single protected [`HeldValues`] array: each handle
-/// owns one 8-byte slot in that array (no per-handle entry in JSC's global
-/// protect hash table, so eden GCs don't walk all live handles as roots, and
-/// create/drop avoid hash-table churn). Primitives/immediates (`is_non_cell`)
-/// need no slot at all.
+/// A strong, GC-protected reference to a JavaScript value (`JSValueProtect`).
 ///
 /// Safe to drop at any time: after engine shutdown (which destroys the VM even
-/// if `Persistent`s remain, e.g. inside closure payloads) it is inert. Clone
-/// allocates its own slot (or copies the raw bits for an immediate). `!Send`:
-/// it may only be used and dropped on the engine thread. Reachability through
-/// a `Persistent` is invisible to the GC's cycle detection: do not let a value
-/// protected by a native object reference that native object's wrapper, or
-/// both leak; use hidden properties for wrapper-owned JS state instead.
+/// if `Persistent`s remain, e.g. inside closure payloads) it is inert. Clone re-protects
+/// (JSC protection is counted). `!Send`: it may only be used and dropped on the
+/// engine thread. Reachability through a `Persistent` is invisible to the GC's
+/// cycle detection: do not let a value protected by a native object reference
+/// that native object's wrapper, or both leak; use hidden properties for
+/// wrapper-owned JS state instead.
 pub struct Persistent {
     raw: sys::JSValueRef,
-    /// Slot index in `engine.held`, or [`UNROOTED`] for an immediate / unrooted handle.
-    index: u32,
     /// Weak: a Persistent (e.g. captured by a closure payload) must not keep
     /// the engine, and so the VM it lives in, alive.
     engine: Weak<EngineInner>,
+    root: sys::JSContextRef,
 }
 
 impl Persistent {
     #[inline]
     pub fn new(scope: &Scope<'_>, value: Value<'_>) -> Persistent {
-        Self::new_in(scope.engine_inner(), value.raw)
+        let engine = scope.engine_inner();
+        if crate::value::is_non_cell(value.raw) {
+            return Persistent { raw: value.raw, engine: Rc::downgrade(engine), root: ptr::null() };
+        }
+        let root = engine.root_ctx();
+        // SAFETY: value is live in this scope; root ctx belongs to the same VM.
+        unsafe { sys::JSValueProtect(root, value.raw) };
+        Persistent { raw: value.raw, engine: Rc::downgrade(engine), root }
     }
 
     /// Protects a raw value using this thread's engine; `None` without one.
@@ -44,16 +45,12 @@ impl Persistent {
     /// `raw` must be a live value of this thread's engine.
     pub(crate) unsafe fn from_raw(ctx: sys::JSContextRef, raw: sys::JSValueRef) -> Option<Persistent> {
         let engine = engine::engine_for_ctx(ctx)?;
-        Some(Self::new_in(&engine, raw))
-    }
-
-    #[inline]
-    fn new_in(engine: &Rc<EngineInner>, raw: sys::JSValueRef) -> Persistent {
         if crate::value::is_non_cell(raw) {
-            return Persistent { raw, index: UNROOTED, engine: Rc::downgrade(engine) };
+            return Some(Persistent { raw, engine: Rc::downgrade(&engine), root: ptr::null() });
         }
-        let index = engine.held.borrow_mut().insert(engine.root_ctx(), raw);
-        Persistent { raw, index, engine: Rc::downgrade(engine) }
+        let root = engine.root_ctx();
+        unsafe { sys::JSValueProtect(root, raw) };
+        Some(Persistent { raw, engine: Rc::downgrade(&engine), root })
     }
 
     /// The value, usable within `scope`.
@@ -82,29 +79,28 @@ impl Persistent {
 impl Clone for Persistent {
     fn clone(&self) -> Self {
         if crate::value::is_non_cell(self.raw) {
-            return Persistent { raw: self.raw, index: UNROOTED, engine: self.engine.clone() };
+            return Persistent { raw: self.raw, engine: self.engine.clone(), root: ptr::null() };
         }
         // An unrooted handle (`unroot`) clones into a rooted one.
-        let index = match self.engine.upgrade().filter(|e| !e.is_shut_down()) {
-            Some(e) => e.held.borrow_mut().insert(e.root_ctx(), self.raw),
-            None => UNROOTED,
+        let root = match self.root {
+            r if r.is_null() => self.engine.upgrade().map_or(ptr::null(), |e| e.root_ctx()),
+            r => r,
         };
-        Persistent { raw: self.raw, index, engine: self.engine.clone() }
+        if self.vm_alive() && !root.is_null() {
+            unsafe { sys::JSValueProtect(root, self.raw) };
+        }
+        Persistent { raw: self.raw, engine: self.engine.clone(), root }
     }
 }
 
 impl Drop for Persistent {
     fn drop(&mut self) {
         // Never called from inside a JSC finalizer: wrapper payloads are dropped
-        // at safe points (see class::drain_finalized). After engine shutdown the
-        // VM is gone and nothing is protected.
-        if self.index == UNROOTED {
-            return;
+        // at safe points (see class::drain_finalized), so unprotect is legal
+        // here. After engine shutdown the VM is gone and nothing is protected.
+        if !self.root.is_null() && self.vm_alive() {
+            unsafe { sys::JSValueUnprotect(self.root, self.raw) };
         }
-        let Some(engine) = self.engine.upgrade().filter(|e| !e.is_shut_down()) else { return };
-        if let Ok(mut held) = engine.held.try_borrow_mut() {
-            held.remove(engine.root_ctx(), self.index);
-        };
     }
 }
 
@@ -112,17 +108,16 @@ impl Persistent {
     /// Gives up the handle's root: from now on something else must keep the
     /// value alive (a lingering realm's global object, which holds its
     /// former roots in a hidden array, `Realm::linger`). The handle then
-    /// reads the value while that holds and never unroots it.
+    /// reads the value while that holds and never unprotects it.
     pub(crate) fn unroot(&mut self) {
-        if self.index != UNROOTED {
-            let idx = self.index;
-            self.index = UNROOTED;
-            if let Some(engine) = self.engine.upgrade().filter(|e| !e.is_shut_down()) {
-                if let Ok(mut held) = engine.held.try_borrow_mut() {
-                    held.remove(engine.root_ctx(), idx);
-                }
-            }
+        if !self.root.is_null() && self.vm_alive() {
+            unsafe { sys::JSValueUnprotect(self.root, self.raw) };
         }
+        self.root = ptr::null();
+    }
+
+    fn vm_alive(&self) -> bool {
+        self.engine.upgrade().is_some_and(|e| !e.is_shut_down())
     }
 }
 

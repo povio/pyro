@@ -3087,12 +3087,14 @@ impl<'s> Scope<'s> {
     }
 
     /// Borrows the payload of a `C` (or subclass) wrapper. The returned guard
-    /// keeps the wrapper (and so the payload) alive on the native stack while
-    /// it exists (conservative stack scanning in JSC), avoiding locked
-    /// `JSValueProtect`/`JSValueUnprotect` hash operations.
+    /// keeps the wrapper (and so the payload) alive while it exists.
     pub fn unwrap<C: JsClass>(&self, value: Value<'_>) -> Option<Unwrapped<'s, C::Data>> {
         let (data, obj) = self.unwrap_raw::<C>(value)?;
-        Some(Unwrapped { data, obj })
+        if !obj.is_null() {
+            // SAFETY: live object; balanced by Unwrapped::drop.
+            unsafe { sys::JSValueProtect(self.realm.engine.root_ctx(), obj as sys::JSValueRef) };
+        }
+        Some(Unwrapped { data, obj, root: self.realm.engine.root_ctx() })
     }
 
     /// Borrows the payload of argument `i` of a native callback. Arguments are
@@ -3797,14 +3799,11 @@ impl<'s> Scope<'s> {
     }
 }
 
-/// Stack-rooted borrow of a wrapper payload.
-///
-/// Keeps `obj` live in a stack slot until `Drop` via `black_box` so JSC's
-/// conservative stack/register scanner marks the wrapper across any GC during
-/// the borrow, without taking JSC's API lock for `JSValueProtect`/`Unprotect`.
+/// Borrow of a wrapper payload that keeps the wrapper GC-protected.
 pub struct Unwrapped<'s, T> {
     data: &'s T,
     obj: sys::JSObjectRef,
+    root: sys::JSContextRef,
 }
 
 impl<T> std::ops::Deref for Unwrapped<'_, T> {
@@ -3815,11 +3814,11 @@ impl<T> std::ops::Deref for Unwrapped<'_, T> {
 }
 
 impl<T> Drop for Unwrapped<'_, T> {
-    #[inline]
     fn drop(&mut self) {
-        // Keep `self.obj` live on the native stack/registers until the borrow
-        // ends so JSC's conservative scanner marks the wrapper object.
-        std::hint::black_box(self.obj);
+        if !self.obj.is_null() {
+            // SAFETY: protected in Scope::unwrap; the engine outlives 's.
+            unsafe { sys::JSValueUnprotect(self.root, self.obj as sys::JSValueRef) };
+        }
     }
 }
 
@@ -4838,8 +4837,46 @@ fn install_members_raw(
     }
     batch.flush()?;
     let custom = sys::spi::get().set_custom_accessor;
-    let (mut acc_names, mut acc_gets, mut acc_sets, mut acc_configs, mut acc_enums) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut acc_names = [ptr::null(); MEMBER_BATCH];
+    let mut acc_gets = [ptr::null(); MEMBER_BATCH];
+    let mut acc_sets = [ptr::null(); MEMBER_BATCH];
+    let mut acc_configs = [ptr::null(); MEMBER_BATCH];
+    let mut acc_enums = [ptr::null(); MEMBER_BATCH];
+    let mut acc_len = 0usize;
+    let mut acc_helper: Option<Object<'_>> = None;
+    let mut flush_accessors = |len: &mut usize,
+                               names: &[sys::JSValueRef; MEMBER_BATCH],
+                               gets: &[sys::JSValueRef; MEMBER_BATCH],
+                               sets: &[sys::JSValueRef; MEMBER_BATCH],
+                               configs: &[sys::JSValueRef; MEMBER_BATCH],
+                               enums: &[sys::JSValueRef; MEMBER_BATCH]|
+     -> JsResult<()> {
+        let n = *len;
+        if n == 0 {
+            return Ok(());
+        }
+        let accessors_helper = match &acc_helper {
+            Some(h) => *h,
+            None => *acc_helper.insert(helper("accessors")?),
+        };
+        let make_arr = |items: &[sys::JSValueRef]| -> JsResult<Value<'_>> {
+            let mut exc = ptr::null();
+            let o = unsafe { sys::JSObjectMakeArray(ctx, items.len(), items.as_ptr(), &mut exc) };
+            check(ctx, exc)?;
+            if o.is_null() {
+                return Err(JsError::Type("cannot create array".into()));
+            }
+            Ok(unsafe { Value::from_raw(ctx, o as sys::JSValueRef) })
+        };
+        let names_v = make_arr(&names[..n])?;
+        let gets_v = make_arr(&gets[..n])?;
+        let sets_v = make_arr(&sets[..n])?;
+        let configs_v = make_arr(&configs[..n])?;
+        let enums_v = make_arr(&enums[..n])?;
+        accessors_helper.call(None, &[proto.value(), names_v, gets_v, sets_v, configs_v, enums_v])?;
+        *len = 0;
+        Ok(())
+    };
     for (name, get, set, slot, enumerable, configurable, value) in accessors {
         let mut attributes = if enumerable { sys::kJSPropertyAttributeNone } else { sys::kJSPropertyAttributeDontEnum };
         if !configurable {
@@ -4876,36 +4913,23 @@ fn install_members_raw(
                 continue;
             }
         }
+        if acc_len == MEMBER_BATCH {
+            flush_accessors(&mut acc_len, &acc_names, &acc_gets, &acc_sets, &acc_configs, &acc_enums)?;
+        }
         let g = native(name, 0, get)?;
         let st = match set {
             // Web IDL attribute setters have one argument on both installation paths.
             Some(f) => native(name, 1, f)?.raw as sys::JSValueRef,
             None => undefined.raw,
         };
-        acc_names.push(string(name).raw);
-        acc_gets.push(g.raw as sys::JSValueRef);
-        acc_sets.push(st);
-        acc_configs.push(unsafe { sys::JSValueMakeBoolean(ctx, configurable) });
-        acc_enums.push(unsafe { sys::JSValueMakeBoolean(ctx, enumerable) });
+        acc_names[acc_len] = string(name).raw;
+        acc_gets[acc_len] = g.raw as sys::JSValueRef;
+        acc_sets[acc_len] = st;
+        acc_configs[acc_len] = unsafe { sys::JSValueMakeBoolean(ctx, configurable) };
+        acc_enums[acc_len] = unsafe { sys::JSValueMakeBoolean(ctx, enumerable) };
+        acc_len += 1;
     }
-    if !acc_names.is_empty() {
-        let accessors_helper = helper("accessors")?;
-        let make_arr = |items: &[sys::JSValueRef]| -> JsResult<Value<'_>> {
-            let mut exc = ptr::null();
-            let o = unsafe { sys::JSObjectMakeArray(ctx, items.len(), items.as_ptr(), &mut exc) };
-            check(ctx, exc)?;
-            if o.is_null() {
-                return Err(JsError::Type("cannot create array".into()));
-            }
-            Ok(unsafe { Value::from_raw(ctx, o as sys::JSValueRef) })
-        };
-        let names_v = make_arr(&acc_names)?;
-        let gets_v = make_arr(&acc_gets)?;
-        let sets_v = make_arr(&acc_sets)?;
-        let configs_v = make_arr(&acc_configs)?;
-        let enums_v = make_arr(&acc_enums)?;
-        accessors_helper.call(None, &[proto.value(), names_v, gets_v, sets_v, configs_v, enums_v])?;
-    }
+    flush_accessors(&mut acc_len, &acc_names, &acc_gets, &acc_sets, &acc_configs, &acc_enums)?;
     if !interface {
         return Ok(());
     }
