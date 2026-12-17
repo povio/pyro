@@ -271,22 +271,46 @@ fn iterator<'s>(s: &Scope<'s>, data: &ParamsData, kind: IterKind) -> JsResult<Va
     )?
     .value())
 }
-fn helper<'s>(s: &Scope<'s>, name: &str) -> JsResult<Value<'s>> {
-    let page = page_of(s)?;
-    let helpers = page.url_params_helpers.borrow().get(&s.realm_id()).cloned().ok_or(JsError::ContextDestroyed)?;
-    helpers.get(s).as_object().unwrap().get(name)
-}
-/// `factory` is install.js `urlSearchParams`: given the native USVString
-/// conversion, [helpers, the steps completing URLSearchParams.prototype and
-/// the iterator prototype once their members are installed].
-pub(crate) fn install(s: &Scope<'_>, factory: pyro_js::Value<'_>) -> JsResult<()> {
+fn ensure_installed<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
+    if let Some(parts) = s.kept_value("url_params_parts").and_then(|v| v.as_object()) {
+        return Ok(parts);
+    }
+    let factory = s
+        .kept_value("url_params_factory")
+        .and_then(|v| v.as_object())
+        .ok_or(JsError::ContextDestroyed)?;
     let convert = s.function("usvString", |s, _, args| Ok(s.string(&dom_string(args.get(0))?)))?;
-    let convert = Persistent::new(s, convert.value());
-    let parts = factory.as_object().unwrap().call(None, &[convert.get(s)])?;
-    let parts = parts.as_object().expect("URLSearchParams helpers");
+    let parts_val = factory.call(None, &[convert.value()])?;
+    let parts = parts_val.as_object().expect("URLSearchParams helpers");
     let helper = parts.get_index(0)?;
     page_of(s)?.url_params_helpers.borrow_mut().insert(s.realm_id(), Persistent::new(s, helper));
-    let hook = |i: u32| parts.get_index(i).map(|v| v.as_object().expect("URLSearchParams hook"));
-    s.after_populate::<URLSearchParams>(hook(1)?)?;
-    s.after_populate::<ParamsIterator>(hook(2)?)
+    s.keep_value("url_params_parts", parts_val);
+    Ok(parts)
+}
+
+fn helper<'s>(s: &Scope<'s>, name: &str) -> JsResult<Value<'s>> {
+    let page = page_of(s)?;
+    let cached = page.url_params_helpers.borrow().get(&s.realm_id()).cloned();
+    if let Some(helpers) = cached {
+        return helpers.get(s).as_object().unwrap().get(name);
+    }
+    let parts = ensure_installed(s)?;
+    parts.get_index(0)?.as_object().unwrap().get(name)
+}
+
+/// `factory` is install.js `urlSearchParams`: given the native USVString
+/// conversion, [helpers, the steps completing URLSearchParams.prototype and
+/// the iterator prototype once their members are installed], deferred until first use.
+pub(crate) fn install(s: &Scope<'_>, factory: pyro_js::Value<'_>) -> JsResult<()> {
+    s.keep_value("url_params_factory", factory);
+    s.after_populate::<URLSearchParams>(s.function("uspPop", |s, _, a| {
+        let parts = ensure_installed(s)?;
+        parts.get_index(1)?.as_object().expect("URLSearchParams hook").call(None, &[a.get(0)])?;
+        Ok(s.undefined())
+    })?)?;
+    s.after_populate::<ParamsIterator>(s.function("uspIterPop", |s, _, a| {
+        let parts = ensure_installed(s)?;
+        parts.get_index(2)?.as_object().expect("URLSearchParams iterator hook").call(None, &[a.get(0)])?;
+        Ok(s.undefined())
+    })?)
 }
