@@ -5514,6 +5514,9 @@ impl Renderer {
             }
             return None;
         }
+        if !m.doc.has_multicol() {
+            return None;
+        }
         if !node.plane_3d().is_some_and(geometry::is_projective_plane) && g.projective(&m.doc, id).is_some() {
             return None;
         }

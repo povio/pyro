@@ -814,11 +814,9 @@ fn encode_png_band(rgba: &[u8], width: usize, is_first: bool, is_last: bool) -> 
     }
 
     let payload = writer.finish(!is_last);
-    let crc = if is_last {
-        0 // Computed after appending combined Adler-32.
-    } else {
-        crc32_update(crc32_update(0, b"IDAT"), &payload)
-    };
+    // Compute the IDAT CRC on the worker thread for every band; the last band folds
+    // only the 4-byte combined Adler-32 trailer on the main thread.
+    let crc = crc32_update(crc32_update(0, b"IDAT"), &payload);
     PngBand { payload, adler, raw_len: rows * (stride + 1), crc }
 }
 
@@ -850,8 +848,9 @@ fn encode_png_parallel(img: &RgbaImage, bands: usize) -> Vec<u8> {
         combined_adler = adler32_combine(combined_adler, part.adler, part.raw_len);
     }
     if let Some(last) = parts.last_mut() {
-        last.payload.extend_from_slice(&combined_adler.to_be_bytes());
-        last.crc = crc32_update(crc32_update(0, b"IDAT"), &last.payload);
+        let trailer = combined_adler.to_be_bytes();
+        last.payload.extend_from_slice(&trailer);
+        last.crc = crc32_update(last.crc, &trailer);
     }
 
     let total_idat: usize = parts.iter().map(|p| 12 + p.payload.len()).sum();
@@ -1003,38 +1002,68 @@ fn splice(parts: &[Vec<u8>], height: u16, interval: u16) -> Result<Vec<u8>, Stri
 pub fn encode_rgb24(img: &RgbaImage) -> Vec<u8> {
     let pixels = img.data.len() / 4;
     let out_len = pixels * 3;
+    if out_len == 0 {
+        return Vec::new();
+    }
     let mut out = Vec::with_capacity(out_len);
+    let src = &img.data[..pixels * 4];
+    if pixels >= BAND_PIXELS {
+        let bands = std::thread::available_parallelism().map_or(1, |n| n.get()).min(BANDS);
+        if bands >= 2 {
+            // Split on 16-pixel boundaries so every band hits the full NEON loop.
+            let pixels_per_band = ((pixels.div_ceil(bands) + 15) & !15).max(16);
+            let dst = &mut out.spare_capacity_mut()[..out_len];
+            let tasks: Vec<_> = src
+                .chunks(pixels_per_band * 4)
+                .zip(dst.chunks_mut(pixels_per_band * 3))
+                .map(|(s, d)| move || encode_rgb24_slice(s, d))
+                .collect();
+            run_parallel(tasks);
+            // SAFETY: every byte in `0..out_len` was initialized by `encode_rgb24_slice`.
+            unsafe {
+                out.set_len(out_len);
+            }
+            return out;
+        }
+    }
+    encode_rgb24_slice(src, &mut out.spare_capacity_mut()[..out_len]);
+    // SAFETY: every byte in `0..out_len` was initialized by `encode_rgb24_slice`.
+    unsafe {
+        out.set_len(out_len);
+    }
+    out
+}
+
+#[inline]
+fn encode_rgb24_slice(src: &[u8], dst: &mut [std::mem::MaybeUninit<u8>]) {
+    let pixels = src.len() / 4;
     #[cfg(target_arch = "aarch64")]
     {
         use std::arch::aarch64::{uint8x16x3_t, vld4q_u8, vst3q_u8};
         let chunks = pixels / 16;
-        // SAFETY: `src` has `pixels * 4 >= chunks * 64` bytes; `out` has capacity `pixels * 3`.
-        // Every byte in `0..out_len` is initialized before `out.set_len(out_len)`.
+        // SAFETY: `src` has `pixels * 4 >= chunks * 64` bytes; `dst` has `pixels * 3` bytes.
         unsafe {
-            let mut src = img.data.as_ptr();
-            let mut dst = out.as_mut_ptr();
+            let mut sp = src.as_ptr();
+            let mut dp = dst.as_mut_ptr() as *mut u8;
             for _ in 0..chunks {
-                let rgba = vld4q_u8(src);
-                vst3q_u8(dst, uint8x16x3_t(rgba.0, rgba.1, rgba.2));
-                src = src.add(64);
-                dst = dst.add(48);
+                let rgba = vld4q_u8(sp);
+                vst3q_u8(dp, uint8x16x3_t(rgba.0, rgba.1, rgba.2));
+                sp = sp.add(64);
+                dp = dp.add(48);
             }
             for _ in (chunks * 16)..pixels {
-                std::ptr::copy_nonoverlapping(src, dst, 3);
-                src = src.add(4);
-                dst = dst.add(3);
+                std::ptr::copy_nonoverlapping(sp, dp, 3);
+                sp = sp.add(4);
+                dp = dp.add(3);
             }
-            out.set_len(out_len);
         }
-        return out;
+        return;
     }
     #[cfg(not(target_arch = "aarch64"))]
-    {
-        out.resize(out_len, 0);
-        for (o, p) in out.chunks_exact_mut(3).zip(img.data.chunks_exact(4)) {
-            o.copy_from_slice(&p[..3]);
-        }
-        out
+    for (o, p) in dst.chunks_exact_mut(3).zip(src.chunks_exact(4)) {
+        o[0].write(p[0]);
+        o[1].write(p[1]);
+        o[2].write(p[2]);
     }
 }
 
@@ -1767,6 +1796,10 @@ mod tests {
         }
         let img = RgbaImage { width: 16, height: 2, data: ext };
         assert_eq!(encode_yuv420p(&img, 16, 2), scalar_yuv(&img, 16, 2), "yuv extremes");
+        // Parallel encode_rgb24 path (> BAND_PIXELS) with odd pixel count.
+        let large = busy(801, 653);
+        let scalar_large: Vec<u8> = large.data.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+        assert_eq!(encode_rgb24(&large), scalar_large, "rgb24 parallel 801x653");
     }
 
     #[test]
