@@ -2962,11 +2962,13 @@ dependencies = [
  "pyro-agent",
  "pyro-browser",
  "pyro-cdp",
+ "pyro-dom",
  "pyro-js",
  "pyro-media",
  "pyro-net",
  "pyro-render",
  "pyro-runtime",
+ "rustc-hash 2.1.3",
  "serde_json",
 ]
 
@@ -2980,6 +2982,8 @@ dependencies = [
  "png",
  "pyro-browser",
  "pyro-cdp",
+ "pyro-render",
+ "pyro-runtime",
  "pyro-webapi",
  "regress",
  "serde",

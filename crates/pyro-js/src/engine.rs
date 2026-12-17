@@ -1446,6 +1446,7 @@ impl Engine {
             let group = sys::JSContextGroupCreate();
             let root = sys::JSGlobalContextCreateInGroup(group, std::ptr::null());
             crate::value::verify_immediates(root);
+            sys::value::init(root);
             let empty_js = sys::JSStringCreateWithUTF8CString(c"".as_ptr());
             let empty_string = sys::JSValueMakeString(root, empty_js);
             sys::JSStringRelease(empty_js);

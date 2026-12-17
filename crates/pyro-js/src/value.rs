@@ -62,19 +62,10 @@ impl<'s> Value<'s> {
         self.ctx
     }
 
+    #[inline]
     pub fn ty(&self) -> JsType {
-        if immediates_verified() {
-            let bits = self.raw as usize;
-            match bits {
-                IMM_UNDEFINED => return JsType::Undefined,
-                IMM_NULL => return JsType::Null,
-                IMM_TRUE | IMM_FALSE => return JsType::Boolean,
-                _ if is_number_bits(bits) => return JsType::Number,
-                _ => {}
-            }
-        }
         // SAFETY: live value/context per construction invariant.
-        match unsafe { sys::JSValueGetType(self.ctx, self.raw) } {
+        match unsafe { sys::value::get_type(self.ctx, self.raw) } {
             sys::kJSTypeUndefined => JsType::Undefined,
             sys::kJSTypeNull => JsType::Null,
             sys::kJSTypeBoolean => JsType::Boolean,
@@ -128,7 +119,7 @@ impl<'s> Value<'s> {
         if is_non_cell(self.raw) {
             return false;
         }
-        unsafe { sys::JSValueIsString(self.ctx, self.raw) }
+        unsafe { sys::value::is_string(self.ctx, self.raw) }
     }
 
     /// The characters of a string value, without a copy (patched JSC;
@@ -173,10 +164,7 @@ impl<'s> Value<'s> {
     }
     #[inline]
     pub fn is_object(&self) -> bool {
-        if is_non_cell(self.raw) {
-            return false;
-        }
-        unsafe { sys::JSValueIsObject(self.ctx, self.raw) }
+        unsafe { sys::value::is_object(self.ctx, self.raw) }
     }
     #[inline]
     pub fn is_array(&self) -> bool {
