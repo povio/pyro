@@ -15,7 +15,8 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::msg::{self, CdpError, CdpResult, Command, Empty};
+use crate::fast_hash::{FastMap, FastSet};
+use crate::msg::{self, CdpError, CdpResult, Command};
 use crate::ws::OutFrame;
 
 /// Identity reported by `Browser.getVersion`. Matches upstream Lightpanda so
@@ -553,6 +554,9 @@ struct TargetEntry {
 
 struct SessionEntry {
     target_id: String,
+    /// The page of a page or tab session (`None` for a worker's), cached so
+    /// a command reaches it without searching the targets by id.
+    page: Option<PageKey>,
     parent: Option<String>,
     auto_attached: bool,
     /// A session on the page's tab target (`target_id` is the page's).
@@ -590,8 +594,8 @@ pub struct Browser<H: Host> {
     contexts: Vec<ContextEntry>,
     targets: Vec<TargetEntry>,
     workers: Vec<WorkerEntry>,
-    sessions: HashMap<String, SessionEntry>,
-    browser_sessions: HashSet<String>,
+    sessions: FastMap<String, SessionEntry>,
+    browser_sessions: FastSet<String>,
     /// The last handled message polled the prepared-page pool.
     pool_poll: bool,
     next_id: u64,
@@ -673,8 +677,8 @@ impl<H: Host> Browser<H> {
             contexts: Vec::new(),
             targets: Vec::new(),
             workers: Vec::new(),
-            sessions: HashMap::new(),
-            browser_sessions: HashSet::new(),
+            sessions: FastMap::default(),
+            browser_sessions: FastSet::default(),
             pool_poll: false,
             next_id: 1,
             prepared_profiles: Vec::new(),
@@ -1307,7 +1311,10 @@ impl<H: Host> Browser<H> {
 
     fn dispatch(&mut self, cmd: &Command<'_>, out: &mut dyn Sink) -> CdpResult<()> {
         if let Some(session_id) = cmd.session_id() {
-            if !self.browser_sessions.contains(session_id) {
+            // Browser sessions are rare (usually empty); skip hashing them
+            // on the common page-command path so `dispatch_session` does the
+            // single `sessions` lookup.
+            if self.browser_sessions.is_empty() || !self.browser_sessions.contains(session_id) {
                 return self.dispatch_session(session_id, cmd, out);
             }
             // Browser sessions share context/target identity, but automatic
@@ -1324,7 +1331,7 @@ impl<H: Host> Browser<H> {
             #[cfg(feature = "perf-trace")]
             ("Pyro", "perfReset") => {
                 crate::perf::reset();
-                out.send(msg::result_frame(cmd.id, &Empty {}, cmd.session_id()));
+                out.send(msg::empty_result_frame(cmd.id, cmd.session_id()));
                 Ok(())
             }
             #[cfg(feature = "perf-trace")]
@@ -1353,7 +1360,7 @@ impl<H: Host> Browser<H> {
                 Ok(())
             }
             ("Runtime", "runIfWaitingForDebugger") if cmd.session_id().is_some() => {
-                out.send(msg::result_frame(cmd.id, &Empty {}, cmd.session_id()));
+                out.send(msg::empty_result_frame(cmd.id, cmd.session_id()));
                 Ok(())
             }
             ("Target", _) => self.target_command(action, cmd, out),
@@ -1383,7 +1390,12 @@ impl<H: Host> Browser<H> {
                     };
                     Some(self.context(&id)?.key)
                 } else {
-                    match cmd.raw_params().and_then(|p| serde_json::from_str::<ContextParam>(p.get()).ok()) {
+                    // Only parse the params for a context id they may name.
+                    match cmd
+                        .raw_params()
+                        .filter(|p| p.get().contains("browserContextId"))
+                        .and_then(|p| serde_json::from_str::<ContextParam>(p.get()).ok())
+                    {
                         Some(ContextParam { browser_context_id: Some(id) }) => Some(self.context(&id)?.key),
                         _ => None,
                     }
@@ -1400,14 +1412,9 @@ impl<H: Host> Browser<H> {
         if let Some(worker) = session.worker {
             return self.worker_session_command(session_id, worker, cmd, out);
         }
-        let index = self
-            .targets
-            .iter()
-            .position(|t| t.id == session.target_id)
-            .ok_or_else(|| CdpError::server("target of session is gone"))?;
-        let page = self.targets[index].page;
+        let page = session.page.ok_or_else(|| CdpError::server("target of session is gone"))?;
         if session.tab {
-            let target_id = self.targets[index].id.clone();
+            let target_id = session.target_id.clone();
             return self.tab_session_command(session_id, &target_id, cmd, out);
         }
         match cmd.method.as_ref() {
@@ -1417,7 +1424,7 @@ impl<H: Host> Browser<H> {
                 // OOPIFs are not separate targets here: iframes are same-process
                 // frames reported through Page events. Workers are.
                 let params: AutoAttachParams = cmd.params()?;
-                out.send(msg::result_frame(cmd.id, &Empty {}, Some(session_id)));
+                out.send(msg::empty_result_frame(cmd.id, Some(session_id)));
                 let wanted = params.auto_attach && includes(params.filter.as_deref(), "worker", true);
                 if let Some(session) = self.sessions.get_mut(session_id) {
                     session.auto_attach_workers = wanted;
@@ -1432,9 +1439,9 @@ impl<H: Host> Browser<H> {
                 }
             }
             "Target.getTargetInfo" => {
+                let target_id = session.target_id.clone();
                 let url = self.host.page_url(page);
                 let title = self.host.page_title(page);
-                let target_id = self.targets[index].id.clone();
                 let target = self.target(&target_id)?;
                 let info = self.info(target, &url, &title, true);
                 out.send(msg::result_frame(cmd.id, &TargetInfoReply { target_info: info }, Some(session_id)));
@@ -1446,19 +1453,24 @@ impl<H: Host> Browser<H> {
             | "Browser.setPermission"
             | "Browser.setStorageAccess"
             | "Storage.runBounceTrackingMitigations" => {
+                let index = self
+                    .targets
+                    .iter()
+                    .position(|t| t.page == page)
+                    .ok_or_else(|| CdpError::server("target of session is gone"))?;
                 let context_id = self.targets[index].context_id.clone();
                 let key = self.context(&context_id)?.key;
                 self.host.browser_command(cmd, Some(key), out);
             }
             "Runtime.runIfWaitingForDebugger" => {
                 // Only popups start paused; resuming starts their navigation.
-                out.send(msg::result_frame(cmd.id, &Empty {}, Some(session_id)));
-                let target_id = self.targets[index].id.clone();
+                let target_id = session.target_id.clone();
+                out.send(msg::empty_result_frame(cmd.id, Some(session_id)));
                 self.release_popup(&target_id, out);
             }
-            // The target id is borrowed: no copy per page command.
+            // The target id is borrowed from the session: no targets scan and no copy per page command.
             _ => {
-                let target_id = &self.targets[index].id;
+                let target_id = &session.target_id;
                 self.host.page_command(PageCommand { page, target_id, session_id, command: cmd }, out)
             }
         }
@@ -1521,7 +1533,7 @@ impl<H: Host> Browser<H> {
         match cmd.method.as_ref() {
             "Target.setAutoAttach" => {
                 let params: AutoAttachParams = cmd.params()?;
-                out.send(msg::result_frame(cmd.id, &Empty {}, Some(session_id)));
+                out.send(msg::empty_result_frame(cmd.id, Some(session_id)));
                 let attached = self
                     .sessions
                     .values()
@@ -1532,7 +1544,7 @@ impl<H: Host> Browser<H> {
                     self.attach_paused(target_id, Some(session_id), true, paused, out)?;
                 }
             }
-            "Runtime.runIfWaitingForDebugger" => out.send(msg::result_frame(cmd.id, &Empty {}, Some(session_id))),
+            "Runtime.runIfWaitingForDebugger" => out.send(msg::empty_result_frame(cmd.id, Some(session_id))),
             "Target.getTargetInfo" => {
                 let target = self.target(target_id)?;
                 let (url, title) = (self.host.page_url(target.page), self.host.page_title(target.page));
@@ -1551,7 +1563,7 @@ impl<H: Host> Browser<H> {
                     return Err(CdpError::new(-32001, "Session is not attached to this browser session."));
                 }
                 self.detach_session(&child, out);
-                out.send(msg::result_frame(cmd.id, &Empty {}, Some(session_id)));
+                out.send(msg::empty_result_frame(cmd.id, Some(session_id)));
             }
             _ => return Err(CdpError::unsupported(&cmd.method)),
         }
@@ -1563,11 +1575,13 @@ impl<H: Host> Browser<H> {
         if self.sessions.len() + self.browser_sessions.len() >= MAX_SESSIONS {
             return Err(CdpError::server("Too many sessions"));
         }
+        let page = self.target(target_id)?.page;
         let session_id = self.mint("");
         self.sessions.insert(
             session_id.clone(),
             SessionEntry {
                 target_id: target_id.to_owned(),
+                page: Some(page),
                 parent: None,
                 auto_attached: true,
                 tab: true,
@@ -1640,7 +1654,7 @@ impl<H: Host> Browser<H> {
                 }
                 self.auto_attach = auto_attach;
                 self.tab_attach = tab_attach;
-                out.send(msg::result_frame(id, &Empty {}, cmd.session_id()));
+                out.send(msg::empty_result_frame(id, cmd.session_id()));
                 if self.auto_attach || self.tab_attach {
                     for target_id in unattached {
                         self.auto_attach_new(&target_id, false, out)?;
@@ -1676,7 +1690,7 @@ impl<H: Host> Browser<H> {
                 let p = cmd.params::<P>()?;
                 self.discover = p.discover && includes(p.filter.as_deref(), "page", true);
                 self.discover_tabs = p.discover && includes(p.filter.as_deref(), "tab", false);
-                out.send(msg::result_frame(id, &Empty {}, cmd.session_id()));
+                out.send(msg::empty_result_frame(id, cmd.session_id()));
                 if self.discover || self.discover_tabs {
                     for i in 0..self.targets.len() {
                         self.send_target_created(i, out);
@@ -1826,7 +1840,7 @@ impl<H: Host> Browser<H> {
                     return Err(CdpError::server("Cannot dispose the default browser context"));
                 }
                 self.dispose_context(&context_id, out);
-                out.send(msg::result_frame(id, &Empty {}, cmd.session_id()));
+                out.send(msg::empty_result_frame(id, cmd.session_id()));
             }
             "createTarget" => {
                 #[derive(Deserialize)]
@@ -1941,7 +1955,7 @@ impl<H: Host> Browser<H> {
                     return Err(CdpError::new(-32001, "Session with given id not found."));
                 }
                 self.detach_session(&session_id, out);
-                out.send(msg::result_frame(id, &Empty {}, cmd.session_id()));
+                out.send(msg::empty_result_frame(id, cmd.session_id()));
             }
             "activateTarget" => {
                 // Pages are never hidden: activation only needs a valid target.
@@ -1951,7 +1965,7 @@ impl<H: Host> Browser<H> {
                     target_id: String,
                 }
                 self.target(&cmd.params::<P>()?.target_id)?;
-                out.send(msg::result_frame(id, &Empty {}, cmd.session_id()));
+                out.send(msg::empty_result_frame(id, cmd.session_id()));
             }
             _ => return Err(CdpError::method_not_found(&cmd.method)),
         }
@@ -2012,11 +2026,13 @@ impl<H: Host> Browser<H> {
         if self.sessions.len() + self.browser_sessions.len() >= MAX_SESSIONS {
             return Err(CdpError::server("Too many sessions"));
         }
+        let page = self.target(target_id)?.page;
         let session_id = self.mint("");
         self.sessions.insert(
             session_id.clone(),
             SessionEntry {
                 target_id: target_id.to_owned(),
+                page: Some(page),
                 parent: parent.map(str::to_owned),
                 auto_attached,
                 tab: false,
@@ -2024,8 +2040,6 @@ impl<H: Host> Browser<H> {
                 auto_attach_workers: false,
             },
         );
-        let target = self.target(target_id)?;
-        let page = target.page;
         let url = self.host.page_url(page);
         let title = self.host.page_title(page);
         let target = self.target(target_id)?;
@@ -2320,6 +2334,7 @@ impl<H: Host> Browser<H> {
             session_id.clone(),
             SessionEntry {
                 target_id: self.workers[index].target_id.clone(),
+                page: None,
                 parent: parent.map(str::to_owned),
                 auto_attached: true,
                 tab: false,
@@ -2357,7 +2372,7 @@ impl<H: Host> Browser<H> {
         match cmd.method.as_ref() {
             // No targets below a worker, and it does not wait for the debugger.
             "Target.setAutoAttach" | "Runtime.runIfWaitingForDebugger" => {
-                out.send(msg::result_frame(cmd.id, &Empty {}, Some(session_id)));
+                out.send(msg::empty_result_frame(cmd.id, Some(session_id)));
             }
             "Target.getTargetInfo" => {
                 let index = self
@@ -2408,14 +2423,14 @@ impl<H: Host> Browser<H> {
             let tab_id = tab_id(&target.id);
             out.send(msg::event_frame(
                 "Target.targetCreated",
-                &serde_json::json!({ "targetInfo": self.tab_info(target, &tab_id, &url, &title) }),
+                &TargetInfoReply { target_info: self.tab_info(target, &tab_id, &url, &title) },
                 None,
             ));
         }
         if self.discover {
             out.send(msg::event_frame(
                 "Target.targetCreated",
-                &serde_json::json!({ "targetInfo": self.info(target, &url, &title, attached) }),
+                &TargetInfoReply { target_info: self.info(target, &url, &title, attached) },
                 None,
             ));
         }

@@ -9,6 +9,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+#[cfg(test)]
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -308,11 +309,11 @@ pub struct HandleTable<H> {
     free: Vec<u32>,
     len: usize,
     /// First entry of each execution context's list.
-    contexts: HashMap<ExecutionContextId, u32>,
+    contexts: crate::fast_hash::FastMap<ExecutionContextId, u32>,
     /// Interned object groups; a group's slot is freed with its last entry.
     groups: Vec<Option<Group>>,
     free_groups: Vec<u32>,
-    group_ids: HashMap<Rc<str>, u32>,
+    group_ids: crate::fast_hash::FastMap<Rc<str>, u32>,
     budget: HandleBudget,
 }
 
@@ -432,6 +433,33 @@ fn format_object_id(context: ExecutionContextId, n: u64) -> String {
     unsafe { std::str::from_utf8_unchecked(&buf[pos..]) }.to_owned()
 }
 
+/// Accumulates canonical decimal digits (no leading zeros unless the number is
+/// zero). Up to 19 digits cannot overflow a `u64`; longer runs are checked.
+#[inline]
+fn parse_canonical_digits(d: &[u8]) -> Option<u64> {
+    if d.is_empty() || (d.len() > 1 && d[0] == b'0') {
+        return None;
+    }
+    let mut v = 0u64;
+    if d.len() <= 19 {
+        for &c in d {
+            let digit = c.wrapping_sub(b'0');
+            if digit > 9 {
+                return None;
+            }
+            v = v * 10 + u64::from(digit);
+        }
+    } else {
+        for &c in d {
+            if !c.is_ascii_digit() {
+                return None;
+            }
+            v = v.checked_mul(10)?.checked_add(u64::from(c - b'0'))?;
+        }
+    }
+    Some(v)
+}
+
 /// Splits `"<context>.<n>"` into its two integers, accepting only the
 /// canonical spelling the table hands out (no `+`, no leading zeros).
 fn parse_object_id(id: &str) -> Option<(ExecutionContextId, u64)> {
@@ -439,28 +467,16 @@ fn parse_object_id(id: &str) -> Option<(ExecutionContextId, u64)> {
     let dot = b.iter().position(|&c| c == b'.')?;
     let ctx_b = &b[..dot];
     let n_b = &b[dot + 1..];
-    if ctx_b.is_empty() || n_b.is_empty() {
-        return None;
-    }
-    let (neg, ctx_digits) = if ctx_b[0] == b'-' {
-        let rest = &ctx_b[1..];
-        if rest.is_empty() || rest == b"0" {
-            return None;
+    let (neg, ctx_digits) = match ctx_b.split_first() {
+        Some((b'-', rest)) => {
+            if rest == b"0" {
+                return None;
+            }
+            (true, rest)
         }
-        (true, rest)
-    } else {
-        (false, ctx_b)
+        _ => (false, ctx_b),
     };
-    if ctx_digits.len() > 1 && ctx_digits[0] == b'0' {
-        return None;
-    }
-    let mut ctx_abs = 0u64;
-    for &c in ctx_digits {
-        if !c.is_ascii_digit() {
-            return None;
-        }
-        ctx_abs = ctx_abs.checked_mul(10)?.checked_add(u64::from(c - b'0'))?;
-    }
+    let ctx_abs = parse_canonical_digits(ctx_digits)?;
     let context = if neg {
         if ctx_abs == (i64::MAX as u64) + 1 {
             i64::MIN
@@ -470,17 +486,7 @@ fn parse_object_id(id: &str) -> Option<(ExecutionContextId, u64)> {
     } else {
         i64::try_from(ctx_abs).ok()?
     };
-    if n_b.len() > 1 && n_b[0] == b'0' {
-        return None;
-    }
-    let mut n = 0u64;
-    for &c in n_b {
-        if !c.is_ascii_digit() {
-            return None;
-        }
-        n = n.checked_mul(10)?.checked_add(u64::from(c - b'0'))?;
-    }
-    Some((context, n))
+    Some((context, parse_canonical_digits(n_b)?))
 }
 
 fn not_found() -> CdpError {
@@ -497,10 +503,10 @@ impl<H> HandleTable<H> {
             slots: Vec::new(),
             free: Vec::new(),
             len: 0,
-            contexts: HashMap::new(),
+            contexts: Default::default(),
             groups: Vec::new(),
             free_groups: Vec::new(),
-            group_ids: HashMap::new(),
+            group_ids: Default::default(),
             budget,
         }
     }

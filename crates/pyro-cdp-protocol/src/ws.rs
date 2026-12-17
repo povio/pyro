@@ -79,6 +79,11 @@ const OP_PONG: u8 = 0xA;
 
 const DECODER_SHRINK_THRESHOLD: usize = 256 * 1024;
 const DECODER_RETAIN_CAP: usize = 64 * 1024;
+/// An oversized buffer is shrunk only after this many consecutive drains
+/// that held no large message: a client sending one big script after
+/// another (Playwright's injected scripts, `setInputFiles`) keeps its buffer
+/// instead of reallocating and faulting in fresh pages every message.
+const DECODER_SMALL_DRAINS_BEFORE_SHRINK: u32 = 8;
 
 pub struct Decoder {
     config: WsConfig,
@@ -92,11 +97,33 @@ pub struct Decoder {
     /// Opcode and payload of a fragmented message in progress.
     partial: Option<(u8, Vec<u8>)>,
     failed: bool,
+    /// Consecutive drains of an oversized `buf` that held no large message.
+    small_drains: u32,
 }
 
 impl Decoder {
     pub fn new(config: WsConfig) -> Self {
-        Self { config, buf: Vec::new(), pos: 0, end: 0, partial: None, failed: false }
+        Self { config, buf: Vec::new(), pos: 0, end: 0, partial: None, failed: false, small_drains: 0 }
+    }
+
+    /// Every buffered byte was consumed: start over at the front, and give
+    /// back an oversized buffer once large messages have stopped coming.
+    fn reset_drained(&mut self) {
+        let consumed = self.end;
+        self.pos = 0;
+        self.end = 0;
+        if self.buf.len() > DECODER_SHRINK_THRESHOLD {
+            if consumed > DECODER_RETAIN_CAP {
+                self.small_drains = 0;
+            } else {
+                self.small_drains += 1;
+                if self.small_drains >= DECODER_SMALL_DRAINS_BEFORE_SHRINK {
+                    self.small_drains = 0;
+                    self.buf.truncate(DECODER_RETAIN_CAP);
+                    self.buf.shrink_to_fit();
+                }
+            }
+        }
     }
 
     fn compact(&mut self) {
@@ -104,12 +131,7 @@ impl Decoder {
             return;
         }
         if self.pos == self.end {
-            self.pos = 0;
-            self.end = 0;
-            if self.buf.len() > DECODER_SHRINK_THRESHOLD {
-                self.buf.truncate(DECODER_RETAIN_CAP);
-                self.buf.shrink_to_fit();
-            }
+            self.reset_drained();
         } else if self.pos * 2 >= self.end {
             self.buf.copy_within(self.pos..self.end, 0);
             self.end -= self.pos;
@@ -168,12 +190,7 @@ impl Decoder {
 
     fn reset_if_empty(&mut self) {
         if self.pos == self.end {
-            self.pos = 0;
-            self.end = 0;
-            if self.buf.len() > DECODER_SHRINK_THRESHOLD {
-                self.buf.truncate(DECODER_RETAIN_CAP);
-                self.buf.shrink_to_fit();
-            }
+            self.reset_drained();
         }
     }
 
@@ -234,26 +251,34 @@ impl Decoder {
             let mask = [input[header_len], input[header_len + 1], input[header_len + 2], input[header_len + 3]];
             header_len += 4;
             let start = self.pos + header_len;
+            self.pos = start + len;
+
+            // Fast path for unfragmented data frames: unmask directly into the
+            // owned output buffer (and check ASCII in the same pass for text),
+            // avoiding an in-place write to `self.buf` plus a second copy and
+            // separate UTF-8 scan.
+            if fin && matches!(opcode, OP_TEXT | OP_BINARY) {
+                if self.partial.is_some() {
+                    return Err(WsError::Protocol("new data frame while a fragmented message is open"));
+                }
+                let src = &self.buf[start..start + len];
+                let res = if opcode == OP_TEXT {
+                    unmask_to_string(src, mask).map(Message::Text)
+                } else {
+                    Ok(Message::Binary(unmask_to_vec(src, mask)))
+                };
+                self.reset_if_empty();
+                return res.map(Some);
+            }
+
             let payload = &mut self.buf[start..start + len];
             unmask(payload, mask);
-            self.pos = start + len;
             let payload = &self.buf[start..start + len];
 
             match opcode {
                 OP_TEXT | OP_BINARY => {
                     if self.partial.is_some() {
                         return Err(WsError::Protocol("new data frame while a fragmented message is open"));
-                    }
-                    if fin {
-                        let res = if opcode == OP_TEXT {
-                            std::str::from_utf8(payload)
-                                .map(|s| Message::Text(s.to_owned()))
-                                .map_err(|_| WsError::InvalidUtf8)
-                        } else {
-                            Ok(Message::Binary(payload.to_vec()))
-                        };
-                        self.reset_if_empty();
-                        return res.map(Some);
                     }
                     self.partial = Some((opcode, payload.to_vec()));
                 }
@@ -302,16 +327,86 @@ fn parse_close(payload: &[u8]) -> Result<Option<(u16, String)>, WsError> {
     }
 }
 
+/// Unmasks `src` into a new `Vec<u8>` in one pass, returning `(vec, is_ascii)`.
+fn unmask_copy(src: &[u8], mask: [u8; 4]) -> (Vec<u8>, bool) {
+    let len = src.len();
+    let mut out = Vec::<u8>::with_capacity(len);
+    let word = u32::from_ne_bytes(mask);
+    let wide = u64::from(word) | (u64::from(word) << 32);
+    let mut or_wide = 0u64;
+    let mut or_tail = 0u8;
+    // SAFETY: `out` has capacity `len`; we write every byte in `0..len`
+    // before calling `set_len(len)`.
+    unsafe {
+        let mut s = src.as_ptr();
+        let mut d = out.as_mut_ptr();
+        let mut rem = len;
+        while rem >= 32 {
+            let v0 = s.cast::<u64>().read_unaligned() ^ wide;
+            let v1 = s.add(8).cast::<u64>().read_unaligned() ^ wide;
+            let v2 = s.add(16).cast::<u64>().read_unaligned() ^ wide;
+            let v3 = s.add(24).cast::<u64>().read_unaligned() ^ wide;
+            d.cast::<u64>().write_unaligned(v0);
+            d.add(8).cast::<u64>().write_unaligned(v1);
+            d.add(16).cast::<u64>().write_unaligned(v2);
+            d.add(24).cast::<u64>().write_unaligned(v3);
+            or_wide |= v0 | v1 | v2 | v3;
+            s = s.add(32);
+            d = d.add(32);
+            rem -= 32;
+        }
+        while rem >= 8 {
+            let v = s.cast::<u64>().read_unaligned() ^ wide;
+            d.cast::<u64>().write_unaligned(v);
+            or_wide |= v;
+            s = s.add(8);
+            d = d.add(8);
+            rem -= 8;
+        }
+        for i in 0..rem {
+            let b = *s.add(i) ^ mask[i & 3];
+            *d.add(i) = b;
+            or_tail |= b;
+        }
+        out.set_len(len);
+    }
+    let is_ascii = (or_wide & 0x8080_8080_8080_8080) == 0 && (or_tail & 0x80) == 0;
+    (out, is_ascii)
+}
+
+fn unmask_to_string(src: &[u8], mask: [u8; 4]) -> Result<String, WsError> {
+    let (out, is_ascii) = unmask_copy(src, mask);
+    if is_ascii {
+        // SAFETY: every byte has high bit 0 (ASCII), which is valid UTF-8.
+        Ok(unsafe { String::from_utf8_unchecked(out) })
+    } else {
+        String::from_utf8(out).map_err(|_| WsError::InvalidUtf8)
+    }
+}
+
+fn unmask_to_vec(src: &[u8], mask: [u8; 4]) -> Vec<u8> {
+    unmask_copy(src, mask).0
+}
+
 fn unmask(payload: &mut [u8], mask: [u8; 4]) {
     let word = u32::from_ne_bytes(mask);
     let wide = u64::from(word) | (u64::from(word) << 32);
-    let mut chunks = payload.chunks_exact_mut(8);
+    // 32-byte unrolled chunks auto-vectorize to 2x 128-bit XORs without
+    // per-call setup cost on short frames.
+    let mut chunks = payload.chunks_exact_mut(32);
     for chunk in &mut chunks {
-        let v = u64::from_ne_bytes(chunk.try_into().expect("8-byte chunk")) ^ wide;
-        chunk.copy_from_slice(&v.to_ne_bytes());
+        for slot in chunk.chunks_exact_mut(8) {
+            let v = u64::from_ne_bytes(slot.try_into().expect("8 bytes")) ^ wide;
+            slot.copy_from_slice(&v.to_ne_bytes());
+        }
+    }
+    let mut tail = chunks.into_remainder().chunks_exact_mut(8);
+    for slot in &mut tail {
+        let v = u64::from_ne_bytes(slot.try_into().expect("8 bytes")) ^ wide;
+        slot.copy_from_slice(&v.to_ne_bytes());
     }
     // Chunks of 8 keep the 4-byte mask phase aligned for the tail.
-    for (i, b) in chunks.into_remainder().iter_mut().enumerate() {
+    for (i, b) in tail.into_remainder().iter_mut().enumerate() {
         *b ^= mask[i & 3];
     }
 }
@@ -344,7 +439,9 @@ impl OutFrame {
                 return f;
             }
         }
-        Self::with_capacity(payload_capacity)
+        // A fresh pooled-size buffer is never smaller than the floor, so a
+        // buffer first used for an empty reply serves any small reply later.
+        Self::with_capacity(payload_capacity.max(FRAME_POOL_MIN_PAYLOAD))
     }
 
     /// A frame reusing `buf`'s allocation (its contents are discarded).
@@ -394,7 +491,11 @@ impl OutFrame {
 }
 
 const FRAME_POOL_LIMIT: usize = 16;
-const FRAME_POOL_MAX_CAP: usize = 16 * 1024;
+/// Buffers up to this size go back to the pool (bounds it at 1 MiB per
+/// thread): most replies (DOM/AX trees, by-value results) fit, and a reply
+/// that does no longer regrows from a few hundred bytes every time.
+const FRAME_POOL_MAX_CAP: usize = 64 * 1024;
+const FRAME_POOL_MIN_PAYLOAD: usize = 512;
 
 thread_local! {
     static FRAME_POOL: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -511,6 +612,27 @@ mod tests {
         assert_eq!(d.next_message(), Ok(Some(Message::Text("Hello".into()))));
         assert_eq!(d.next_message(), Ok(None));
         assert_eq!(d.buffered(), 0);
+    }
+
+    #[test]
+    fn decodes_ascii_and_utf8_text_across_chunk_boundaries() {
+        for pad in [0, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 100] {
+            let ascii = "a".repeat(pad);
+            let mut d = decoder();
+            d.feed(&client_frame(true, OP_TEXT, ascii.as_bytes()));
+            assert_eq!(d.next_message(), Ok(Some(Message::Text(ascii))), "ascii pad {pad}");
+
+            let utf8 = format!("{}é😀", "b".repeat(pad));
+            let mut d = decoder();
+            d.feed(&client_frame(true, OP_TEXT, utf8.as_bytes()));
+            assert_eq!(d.next_message(), Ok(Some(Message::Text(utf8))), "utf8 pad {pad}");
+
+            let mut bad = vec![b'c'; pad];
+            bad.push(0x80);
+            let mut d = decoder();
+            d.feed(&client_frame(true, OP_TEXT, &bad));
+            assert_eq!(d.next_message(), Err(WsError::InvalidUtf8), "bad utf8 pad {pad}");
+        }
     }
 
     #[test]
