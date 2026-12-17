@@ -6337,7 +6337,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  
      // Events
      pub(crate) tx: Sender<DocumentEvent>,
-@@ -332,16 +529,34 @@
+@@ -332,16 +529,37 @@
      // Parley contexts
      /// A Parley font context
      pub(crate) font_ctx: Arc<Mutex<parley::FontContext>>,
@@ -6353,6 +6353,9 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
 +    /// id: `@font-palette-values` rules name the fonts they apply to by family
 +    /// (`BaseDocument::font_face_families`).
 +    pub(crate) font_face_families: HashMap<u64, Vec<String>>,
++    /// pyro: `@font-face` fonts registered on this document so [`Self::replace_font_ctx`]
++    /// preserves them when upgrading a style-only `FontContext` to the full system `FontContext`.
++    pub(crate) registered_web_fonts: Vec<(parley::fontique::Blob<u8>, crate::net::FontFaceOverrides)>,
 +    /// pyro: ICC profile bytes fetched for `@color-profile` rules, keyed by resolved `src` URL.
 +    pub(crate) color_profile_bytes: HashMap<String, Arc<Vec<u8>>>,
 +    /// pyro: whether a font (its family list, size and weight) has every glyph one em wide, as this
@@ -6374,7 +6377,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      /// The precise (may be anonymous) layout node under the pointer (if any).
      /// This can be invalidated by box-tree reconstruction, and is re-resolved against
      /// fresh layout at the end of every `resolve` pass.
-@@ -354,6 +569,9 @@
+@@ -354,6 +572,9 @@
      pub(crate) focus_node_id: Option<NodeId>,
      /// The node which is currently active (if any)
      pub(crate) active_node_id: Option<NodeId>,
@@ -6384,7 +6387,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      /// The node which recieved a mousedown event (if any)
      pub(crate) mousedown_node_id: Option<NodeId>,
      /// The last time a mousedown was made (for double-click detection)
-@@ -378,6 +596,8 @@
+@@ -378,6 +599,8 @@
      // TODO: collapse animating state into a bitflags
      /// Whether there are active CSS animations/transitions (so we should re-render every frame)
      pub(crate) has_active_animations: bool,
@@ -6393,7 +6396,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      /// Whether there is a `<canvas>` element in the DOM (so we should re-render every frame)
      pub(crate) has_canvas: bool,
      /// Whether there are subdocuments that are animating (so we should re-render every frame)
-@@ -389,14 +609,80 @@
+@@ -389,14 +612,80 @@
      pub(crate) nodes_to_id: HashMap<String, SmallVec<[NodeId; 1]>>,
      /// Map of `<style>` and `<link>` node IDs to their associated stylesheet
      pub(crate) nodes_to_stylesheet: BTreeMap<NodeId, DocumentStyleSheet>,
@@ -6474,7 +6477,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      /// Load state (abort controller and in-flight request id) for each
      /// `<iframe>` element whose sub-document is loaded automatically
      pub(crate) iframe_loads: HashMap<NodeId, crate::iframe::IframeLoad>,
-@@ -404,6 +690,93 @@
+@@ -404,6 +693,93 @@
      pub(crate) has_changes: bool,
      /// Set of changed nodes for updating the accessibility tree
      pub(crate) deferred_construction_nodes: Vec<ConstructionTask>,
@@ -6568,7 +6571,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  
      /// Nodes that contain custom widgets
      #[cfg(feature = "custom-widget")]
-@@ -414,18 +787,199 @@
+@@ -414,18 +790,199 @@
  
      /// Cache of loaded images, keyed by URL. Allows reusing images across multiple
      /// elements without re-fetching from the network.
@@ -6770,7 +6773,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      // Tracks in-flight "critical" resources (e.g. stylesheets linked from the `<head>`),
      // keyed by request id
      pub(crate) pending_critical_resources: HashSet<usize>,
-@@ -477,14 +1031,35 @@
+@@ -477,14 +1034,35 @@
      }
  }
  
@@ -6806,7 +6809,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  
          let font_ctx = config
              .font_ctx
-@@ -514,17 +1089,37 @@
+@@ -514,17 +1092,37 @@
  
          let viewport = config.viewport.unwrap_or_default();
          let media_type = config.media_type.unwrap_or_else(MediaType::screen);
@@ -6848,7 +6851,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  
          let net_provider = config
              .net_provider
-@@ -555,31 +1150,87 @@
+@@ -555,31 +1153,88 @@
              nodes_to_id,
              viewport,
              media_type,
@@ -6891,6 +6894,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
              font_ctx,
 -            #[cfg(feature = "parallel-construct")]
 +            font_face_families: HashMap::new(),
++            registered_web_fonts: Vec::new(),
 +            color_profile_bytes: HashMap::new(),
 +            square_fonts: HashMap::new(),
 +            adopted_stylesheets: style::FxHashSet::default(),
@@ -6938,7 +6942,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
              iframe_loads: HashMap::new(),
  
              #[cfg(feature = "custom-widget")]
-@@ -589,9 +1240,107 @@
+@@ -589,9 +1244,107 @@
  
              has_changes: false,
              deferred_construction_nodes: Vec::new(),
@@ -7048,7 +7052,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
              pending_critical_resources: HashSet::new(),
              controls_to_form: HashMap::new(),
              net_provider,
-@@ -612,6 +1361,10 @@
+@@ -612,6 +1365,10 @@
              scroll_animation: ScrollAnimationState::None,
              text_selection: TextSelection::default(),
              scratch: DocumentScratch::default(),
@@ -7059,7 +7063,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          };
  
          // Initialise document with root Document node
-@@ -621,6 +1374,9 @@
+@@ -621,6 +1378,9 @@
          for sheet in config.ua_stylesheets {
              doc.add_user_agent_stylesheet(sheet);
          }
@@ -7069,7 +7073,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  
          // Stylo data on the root node container is needed to render the node
          let stylo_element_data = StyloElementData {
-@@ -686,6 +1442,10 @@
+@@ -686,6 +1446,10 @@
      /// Set base url for resolving linked resources (stylesheets, images, fonts, etc)
      pub fn set_base_url(&mut self, url: &str) {
          self.url = DocumentUrl::from(Url::parse(url).unwrap());
@@ -7080,7 +7084,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      }
  
      /// The base url used for resolving linked resources (stylesheets, images, fonts, etc)
-@@ -701,6 +1461,10 @@
+@@ -701,6 +1465,10 @@
          &self.nodes
      }
  
@@ -7091,7 +7095,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub fn id(&self) -> usize {
          self.id
      }
-@@ -732,6 +1496,43 @@
+@@ -732,6 +1500,43 @@
          self.nodes.get(node_id)
      }
  
@@ -7135,7 +7139,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub fn get_node_mut(&mut self, node_id: NodeId) -> Option<&mut Node> {
          self.nodes.get_mut(node_id)
      }
-@@ -741,6 +1542,12 @@
+@@ -741,6 +1546,12 @@
              .or(self.try_root_element().map(|el| el.id))
      }
  
@@ -7148,7 +7152,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub fn mutate<'doc>(&'doc mut self) -> DocumentMutator<'doc> {
          DocumentMutator::new(self)
      }
-@@ -865,6 +1672,10 @@
+@@ -865,6 +1676,10 @@
          );
          if did_change {
              node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
@@ -7159,7 +7163,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          }
      }
  
-@@ -877,6 +1688,10 @@
+@@ -877,6 +1692,10 @@
          );
          if did_change {
              node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
@@ -7170,7 +7174,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          }
      }
  
-@@ -990,10 +1805,288 @@
+@@ -990,10 +1809,288 @@
      /// (hover/active/focus/mousedown/selection/drag/scrollbar) that references
      /// it so that stale NodeIds are never dereferenced after the slot is freed.
      pub(crate) fn remove_node_from_tree(&mut self, node_id: NodeId) -> Option<Node> {
@@ -7459,7 +7463,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      /// The nearest element ancestor of `node_id` that is still in the
      /// document. Used to retarget hover/active state when the node they
      /// reference is removed. Tolerates already-removed ancestors (subtree
-@@ -1105,14 +2198,53 @@
+@@ -1105,14 +2202,53 @@
          if let Some(node) = &mut node {
              on_drop(node_id);
              if let Some(before) = node.before() {
@@ -7516,7 +7520,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
              }
  
              // Anonymous blocks live only in the slab, so deallocate the ones this
-@@ -1136,12 +2268,93 @@
+@@ -1136,12 +2272,93 @@
          // Free any anonymous blocks that this block owns before removing it.
          let nested = std::mem::take(&mut self.nodes[anon_id].anonymous_blocks);
          for nested_id in nested {
@@ -7611,7 +7615,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      /// Whether the DOM or focus changed since the last [`Self::clear_changes`]
      /// (i.e. whether the accessibility tree is out of date)
      pub fn has_changes(&self) -> bool {
-@@ -1166,7 +2379,7 @@
+@@ -1166,7 +2383,7 @@
  
          match &mut data {
              NodeData::Element(elem) | NodeData::AnonymousBlock(elem) => {
@@ -7620,7 +7624,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
                      let read_guard = self.guard().read();
                      let block = arc.read_with(&read_guard);
                      *arc = ServoArc::new(self.guard().wrap(block.clone()));
-@@ -1198,7 +2411,7 @@
+@@ -1198,7 +2415,7 @@
              let mut node = doc.remove_node_from_tree(node_id);
              if let Some(node) = &mut node {
                  for &child in &node.children {
@@ -7629,7 +7633,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
                  }
                  for &anon_id in &node.anonymous_blocks {
                      doc.deallocate_anonymous_block(anon_id);
-@@ -1218,8 +2431,13 @@
+@@ -1218,8 +2435,13 @@
          node
      }
  
@@ -7644,7 +7648,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      }
  
      pub fn print_tree(&self) {
-@@ -1243,9 +2461,14 @@
+@@ -1243,9 +2465,14 @@
                      if href == href_to_reload
                          && let Some(resolved_href) = self.resolve_url(href)
                      {
@@ -7660,7 +7664,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
                              ResourceHandler::boxed(
                                  self.tx.clone(),
                                  self.id,
-@@ -1256,6 +2479,13 @@
+@@ -1256,6 +2483,13 @@
                                      guard: self.guard.clone(),
                                      net_provider: self.net_provider.clone(),
                                      abort_signal: self.abort_signal.clone(),
@@ -7674,7 +7678,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
                                  },
                              ),
                          );
-@@ -1266,12 +2496,104 @@
+@@ -1266,12 +2500,104 @@
      }
  
      pub fn process_style_element(&mut self, target_id: NodeId) {
@@ -7781,7 +7785,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub fn remove_user_agent_stylesheet(&mut self, sheet: &UserAgentStylesheet) {
          if self.useragent_stylesheets().any(|s| *s == sheet.0) {
              self.stylist
-@@ -1279,9 +2601,215 @@
+@@ -1279,9 +2605,215 @@
          }
      }
  
@@ -7999,7 +8003,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      }
  
      /// Iterate over the author stylesheets (from `<style>` and `<link>` nodes)
-@@ -1305,35 +2833,119 @@
+@@ -1305,35 +2837,120 @@
      }
  
      pub fn make_stylesheet(&self, css: impl AsRef<str>, origin: Origin) -> DocumentStyleSheet {
@@ -8103,6 +8107,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
 +        self.pending_fonts.retain(|face| face.node_id != Some(node_id));
 +        if let Some(old) = self.nodes_to_stylesheet.remove(&node_id) {
 +            self.font_ctx.lock().unwrap().collection.unregister_rule_fonts(node_id.as_u64());
++            self.registered_web_fonts.retain(|(_, ov)| ov.sheet_id != node_id.as_u64());
 +            self.stylist.remove_stylesheet(old, &self.guard.read());
 +            self.stylesheet_generation += 1;
 +        }
@@ -8131,7 +8136,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          let old = self.nodes_to_stylesheet.insert(node_id, stylesheet.clone());
          self.stylesheet_generation += 1;
  
-@@ -1351,18 +2963,18 @@
+@@ -1351,18 +2968,18 @@
              &self.shell_provider,
              &self.guard.read(),
              self.abort_signal.as_ref(),
@@ -8156,7 +8161,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  
          if let Some(insertion_point) = insertion_point {
              self.stylist.insert_stylesheet_before(
-@@ -1376,6 +2988,50 @@
+@@ -1376,6 +2993,50 @@
          }
      }
  
@@ -8207,7 +8212,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub fn handle_messages(&mut self) {
          // Remove event Reciever from the Document so that we can process events
          // without holding a borrow to the Document
-@@ -1396,6 +3052,415 @@
+@@ -1396,6 +3057,421 @@
          }
      }
  
@@ -8366,15 +8371,21 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
 +    }
 +
 +    /// pyro: upgrade a style-only document's empty `FontContext` to the
-+    /// renderer's full system `FontContext` before its first layout/paint.
++    /// renderer's full system `FontContext` before its first layout/paint,
++    /// re-registering any `@font-face` fonts already loaded during style-only syncs.
 +    pub fn replace_font_ctx(&mut self, mut font_ctx: FontContext) {
 +        font_ctx.source_cache.make_shared();
++        for (font, overrides) in &self.registered_web_fonts {
++            let scoped_family = Self::scoped_font_family(overrides);
++            let info_override = self.font_info_override(scoped_family.as_deref(), overrides);
++            font_ctx.collection.register_fonts(font.clone(), Some(info_override));
++        }
 +        if let Ok(mut guard) = self.font_ctx.lock() {
 +            *guard = font_ctx;
 +        }
 +        self.thread_font_contexts.clear();
 +        self.thread_layout_contexts.clear();
-+        if self.nodes.geometry_generation() > 0 {
++        if self.nodes.geometry_generation() > 0 || !self.registered_web_fonts.is_empty() {
 +            self.mark_all_damaged();
 +        }
 +    }
@@ -8623,7 +8634,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      /// Whether the Document has pending requests for "critical" resources (that should block rendering)
      pub fn has_pending_critical_resources(&self) -> bool {
          !self.pending_critical_resources.is_empty()
-@@ -1407,8 +3472,51 @@
+@@ -1407,8 +3483,51 @@
          let resource = match res.result {
              Ok(resource) => resource,
              Err(err) => {
@@ -8675,7 +8686,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
                      #[cfg(feature = "tracing")]
                      tracing::warn!(
                          url = url.as_str(),
-@@ -1429,9 +3537,40 @@
+@@ -1429,9 +3548,40 @@
          };
  
          match resource {
@@ -8718,7 +8729,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
              }
              Resource::ImportedCss(import_rule, sheet) => {
                  let mut guard = self.guard.write();
-@@ -1441,9 +3580,10 @@
+@@ -1441,9 +3591,10 @@
                  self.stylist
                      .force_stylesheet_origins_dirty(style::stylesheets::OriginSet::all());
              }
@@ -8731,7 +8742,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  
                  let Some(url) = res.resolved_url.as_ref() else {
                      return;
-@@ -1453,6 +3593,8 @@
+@@ -1453,6 +3604,8 @@
              }
              #[cfg(feature = "svg")]
              Resource::Svg(_kind, svg) => {
@@ -8740,7 +8751,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
                  // Create the ImageData and cache it
                  let image = ImageData::Svg(svg);
  
-@@ -1468,44 +3610,93 @@
+@@ -1468,44 +3621,93 @@
                  };
                  self.apply_iframe_html(node_id, res.request_id, res.resolved_url, &html);
              }
@@ -8784,11 +8795,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
 -                            .register_fonts(font.clone(), Some(info_override));
 -                    });
 +                    overrides.shadow_scope = (host.as_u64() as usize).wrapping_add(1);
-                 }
--                drop(global_font_ctx);
--
--                // TODO: see if we can only invalidate if resolved fonts may have changed
--                self.invalidate_inline_contexts();
++                }
 +                // pyro: SVG text draws with it too (usvg's font database).
 +                #[cfg(feature = "svg")]
 +                if overrides.shadow_scope == 0
@@ -8856,7 +8863,11 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
 +                            return;
 +                        }
 +                    }
-+                }
+                 }
+-                drop(global_font_ctx);
+-
+-                // TODO: see if we can only invalidate if resolved fonts may have changed
+-                self.invalidate_inline_contexts();
 +            }
 +            Resource::ColorProfile(url, bytes) => {
 +                self.color_profile_bytes.insert(url, Arc::new(bytes.to_vec()));
@@ -8870,7 +8881,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
              }
              Resource::None => {
                  // Do nothing
-@@ -1513,6 +3704,225 @@
+@@ -1513,6 +3715,238 @@
          }
      }
  
@@ -8927,21 +8938,24 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
 +
 +    /// Register a resolved `@font-face` font blob in the document's font collection and
 +    /// invalidate cached text layouts / font-relative metrics.
-+    fn register_font_blob(
-+        &mut self,
-+        font: parley::fontique::Blob<u8>,
-+        overrides: crate::net::FontFaceOverrides,
-+    ) {
-+        let scoped_family = overrides.family_name.as_deref().map(|family| {
++    fn scoped_font_family(overrides: &crate::net::FontFaceOverrides) -> Option<String> {
++        overrides.family_name.as_deref().map(|family| {
 +            if overrides.shadow_scope != 0 {
 +                crate::stylo_to_parley::scoped_family_name(overrides.shadow_scope, family)
 +            } else {
 +                family.to_string()
 +            }
-+        });
++        })
++    }
++
++    fn font_info_override<'a>(
++        &self,
++        scoped_family: Option<&'a str>,
++        overrides: &'a crate::net::FontFaceOverrides,
++    ) -> parley::fontique::FontInfoOverride<'a> {
 +        let weight_override = overrides.weight.map(parley::fontique::FontWeight::new);
-+        let info_override = parley::fontique::FontInfoOverride {
-+            family_name: scoped_family.as_deref(),
++        parley::fontique::FontInfoOverride {
++            family_name: scoped_family,
 +            weight: weight_override,
 +            width: overrides.width.map(parley::fontique::FontWidth::from_percentage),
 +            slant_range: overrides.slant_range,
@@ -8951,11 +8965,20 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
 +            width_range: overrides.width_range,
 +            style: overrides.style,
 +            unicode_range: overrides.unicode_range.as_ref(),
-+            precedence: Some(self.effective_font_precedence(&overrides)),
++            precedence: Some(self.effective_font_precedence(overrides)),
 +            sheet_id: (overrides.sheet_id != 0).then_some(overrides.sheet_id),
 +            rule_key: (overrides.rule_key != 0).then_some(overrides.rule_key),
 +            ..Default::default()
-+        };
++        }
++    }
++
++    fn register_font_blob(
++        &mut self,
++        font: parley::fontique::Blob<u8>,
++        overrides: crate::net::FontFaceOverrides,
++    ) {
++        let scoped_family = Self::scoped_font_family(&overrides);
++        let info_override = self.font_info_override(scoped_family.as_deref(), &overrides);
 +
 +        let mut global_font_ctx = self.font_ctx.lock().unwrap();
 +        global_font_ctx
@@ -8969,6 +8992,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
 +        }
 +
 +        drop(global_font_ctx);
++        self.registered_web_fonts.push((font, overrides));
 +        self.invalidate_after_font_change();
 +    }
 +
@@ -9096,7 +9120,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      /// Cache a loaded image and apply it to all nodes waiting on it
      /// (`<img>` elements, `background-image` layers and `mask-image` layers).
      fn apply_loaded_image(&mut self, url: &str, image: ImageData) {
-@@ -1541,25 +3951,108 @@
+@@ -1541,25 +3975,108 @@
                      if element.custom_widget_data().is_some() {
                          continue;
                      }
@@ -9214,7 +9238,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
                  }
              }
          }
-@@ -1580,7 +4073,75 @@
+@@ -1580,7 +4097,75 @@
          self.snapshot_node_impl(node_id, None)
      }
  
@@ -9290,7 +9314,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          let node = &mut self.nodes[node_id];
  
          // Do not snapshot nodes that have never been styled. A snapshot records an element's
-@@ -1623,13 +4184,13 @@
+@@ -1623,13 +4208,13 @@
  
                          let value = if attr.name.local == local_name!("id") {
                              AttrValue::Atom(Atom::from(&*attr.value))
@@ -9307,7 +9331,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
                          } else {
                              AttrValue::String(attr.value.clone())
                          };
-@@ -1691,6 +4252,13 @@
+@@ -1691,6 +4276,13 @@
          })
      }
  
@@ -9321,7 +9345,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      /// Apply a state change (hover/focus/active/etc affecting the given [`ElementState`]
      /// bits) to a node, taking a state-only snapshot beforehand if any style rule
      /// depends on those bits.
-@@ -1700,14 +4268,24 @@
+@@ -1700,14 +4292,24 @@
          state: ElementState,
          cb: impl FnOnce(&mut Node),
      ) {
@@ -9349,7 +9373,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          self.hit_with_scrollbar(x, y).0
      }
  
-@@ -1718,7 +4296,7 @@
+@@ -1718,7 +4320,7 @@
      /// This implements the hit-testing semantics of `document.elementFromPoint()`.
      /// Hit testing consults layout, so [`resolve`](Self::resolve) should be called
      /// before this method to ensure layout is up to date.
@@ -9358,7 +9382,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          let viewport = self.viewport();
          let scale = viewport.scale();
          let (viewport_width, viewport_height) = (
-@@ -1753,7 +4331,7 @@
+@@ -1753,7 +4355,7 @@
      /// by its ancestor elements (which is correct for non-overlapping content).
      /// As with [`element_from_point`](Self::element_from_point), layout should be
      /// resolved before calling this method.
@@ -9367,7 +9391,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          let mut element_ids = Vec::new();
          let mut current = self.element_from_point(x, y);
          while let Some(node_id) = current {
-@@ -1813,9 +4391,36 @@
+@@ -1813,9 +4415,36 @@
          Some(id)
      }
  
@@ -9404,7 +9428,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
              let shell_provider = self.shell_provider.clone();
              self.snapshot_node_and(id, ElementState::FOCUS | ElementState::FOCUSRING, |node| {
                  node.blur(shell_provider)
-@@ -1853,17 +4458,25 @@
+@@ -1853,17 +4482,25 @@
  
          // Remove focus from the old node
          if let Some(id) = self.focus_node_id {
@@ -9431,7 +9455,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  
          // Update :focus-within on the ancestor chains (shared prefix stays)
          let old_node_path = self.maybe_node_element_ancestors(self.focus_node_id);
-@@ -1895,6 +4508,48 @@
+@@ -1895,6 +4532,48 @@
          true
      }
  
@@ -9480,7 +9504,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub fn active_node(&mut self) -> bool {
          let Some(hover_node_id) = self.get_hover_node_id() else {
              return false;
-@@ -1991,10 +4646,14 @@
+@@ -1991,10 +4670,14 @@
      /// thumb under the point (shares the traversal, so it costs nothing
      /// extra).
      pub(crate) fn hit_with_scrollbar(
@@ -9496,7 +9520,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          if TDocument::as_node(&self.root_node())
              .first_element_child()
              .is_none()
-@@ -2003,13 +4662,81 @@
+@@ -2003,13 +4686,81 @@
              tracing::warn!("No DOM - not resolving hit test");
              return (None, None);
          }
@@ -9579,7 +9603,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub fn set_hover_to(&mut self, x: f32, y: f32) -> bool {
          // Record the pointer position in client (unscrolled) coordinates so
          // that `refresh_hover` can re-resolve hover state after layout or
-@@ -2078,79 +4805,718 @@
+@@ -2078,11 +4829,141 @@
          true
      }
  
@@ -9721,19 +9745,12 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  
          let Some(hover_node_id) = self.hover_node_id else {
              return false;
-         };
+@@ -2096,61 +4977,570 @@
+         self.hover_node_id = None;
+         self.hover_node_is_text = false;
  
--        let old_node_path = self.maybe_node_element_ancestors(Some(hover_node_id));
--        for &id in old_node_path.iter() {
--            self.snapshot_node_and(id, ElementState::HOVER, |node| node.unhover());
-+        let old_node_path = self.maybe_node_element_ancestors(Some(hover_node_id));
-+        for &id in old_node_path.iter() {
-+            self.snapshot_node_and(id, ElementState::HOVER, |node| node.unhover());
-+        }
-+
-+        self.hover_node_id = None;
-+        self.hover_node_is_text = false;
-+
+-        // Request redraw
+-        self.shell_provider.request_redraw();
 +        // Request redraw
 +        self.shell_provider.request_redraw();
 +
@@ -9952,18 +9969,14 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
 +                #[cfg(not(feature = "tracing"))]
 +                let _ = err;
 +            }
-         }
++        }
 +    }
- 
--        self.hover_node_id = None;
--        self.hover_node_is_text = false;
++
 +    /// pyro (SECURITY): the `<foreignObject>`s of the inline `<svg>` `svg` (box construction's list).
 +    pub fn svg_foreign_object_nodes(&self, svg: NodeId) -> &[NodeId] {
 +        self.svg_foreign_objects.get(&svg).map_or(&[], |objects| &objects[..])
 +    }
- 
--        // Request redraw
--        self.shell_provider.request_redraw();
++
 +    /// pyro (SECURITY): the inline `<svg>` `node_id` serialized for a content box of `width` x
 +    /// `height` CSS px with NO SVG `filter` below its root (attribute, style or `<style>` rule), for
 +    /// an `<svg>` with a `<foreignObject>` holding a frame the embedder may not read (blitz-paint
@@ -10344,7 +10357,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      }
  
      /// Returns the current CSS media type used to evaluate `@media` rules.
-@@ -2168,6 +5534,33 @@
+@@ -2168,6 +5558,33 @@
          self.queue_device_changes(DeviceChanges::MEDIA_TYPE);
      }
  
@@ -10378,7 +10391,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub fn viewport(&self) -> &Viewport {
          &self.viewport
      }
-@@ -2188,6 +5581,12 @@
+@@ -2188,6 +5605,12 @@
          self.viewport.clone()
      }
  
@@ -10391,7 +10404,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      /// Returns whether incremental layout is currently enabled for this document.
      ///
      /// Both modes run the same style → damage → box construction → layout
-@@ -2248,6 +5647,111 @@
+@@ -2248,6 +5671,111 @@
  
      /// Record pending [`DeviceChanges`] and request a redraw so that they are
      /// flushed (via [`Self::flush_pending_device_changes`]) on the next resolve.
@@ -10503,7 +10516,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub(crate) fn queue_device_changes(&mut self, changes: DeviceChanges) {
          if changes.is_empty() {
              return;
-@@ -2264,12 +5768,15 @@
+@@ -2264,12 +5792,15 @@
              return;
          }
  
@@ -10524,7 +10537,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  
          // Text is shaped at a specific scale factor, so cached inline layouts
          // must be invalidated when the scale changes, as must every node's
-@@ -2282,13 +5789,18 @@
+@@ -2282,13 +5813,18 @@
          // Color-scheme changes affect values that are resolved at cascade time
          // (`light-dark()`, system colors) without necessarily flipping any
          // media query result, so conservatively recascade the whole tree.
@@ -10544,7 +10557,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      /// Update the device and reset the stylist to process the new size
      pub fn set_stylist_device(&mut self, device: Device) {
          // Seed the new device with the root element's current style and font-relative
-@@ -2314,9 +5826,26 @@
+@@ -2314,9 +5850,26 @@
          drop(root_styles);
  
          let old_device = self.stylist.device();
@@ -10572,7 +10585,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          let origins = {
              let guard = &self.guard;
              let guards = StylesheetGuards {
-@@ -2338,7 +5867,9 @@
+@@ -2338,7 +5891,9 @@
          // when the viewport size changes, even if no media query results
          // changed. Invalidate just the elements whose styles use viewport
          // units (tracked via per-element computed value flags).
@@ -10583,7 +10596,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
              if self
                  .stylist
                  .get_custom_property_initial_values_flags()
-@@ -2460,10 +5991,19 @@
+@@ -2460,10 +6015,19 @@
              pos.x += node.unrounded_layout().location.x - node.scroll_offset().x as f32;
              pos.y += node.unrounded_layout().location.y - node.scroll_offset().y as f32;
              current = node.containing_block();
@@ -10603,7 +10616,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      /// Computes the size and position of the `Node` relative to the viewport
      pub fn get_client_bounding_rect(&self, node_id: NodeId) -> Option<BoundingRect> {
          // Non-atomic inline elements have no layout box of their own: return
-@@ -2620,6 +6160,35 @@
+@@ -2620,6 +6184,35 @@
          self.find_element_by_tag_name(&local_name!("title"))
      }
  
@@ -10639,7 +10652,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub fn with_text_input(
          &mut self,
          node_id: NodeId,
-@@ -2643,12 +6212,22 @@
+@@ -2643,12 +6236,22 @@
      /// Recompute the scroll offset of the text input at `node_id` (if any) so that its caret
      /// remains visible within the input's content box.
      pub(crate) fn clamp_text_input_scroll(&mut self, node_id: NodeId) {
@@ -10667,7 +10680,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  
          if let Some(text_input) = node
              .element_data_mut()
-@@ -2677,7 +6256,7 @@
+@@ -2677,7 +6280,7 @@
      /// Find the text position (inline_root_id, byte_offset) at a given point.
      /// Uses hit() for proper coordinate transformation, then finds the inline root
      /// and byte offset.
@@ -10676,7 +10689,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          let hit = self.hit(x, y)?;
          let hit_node = self.get_node(hit.node_id)?;
          let inline_root = hit_node.inline_root_ancestor()?;
-@@ -2835,6 +6414,10 @@
+@@ -2835,6 +6438,10 @@
      /// Get all selection ranges as Vec<(node_id, start_offset, end_offset)>.
      /// Returns empty vec if no selection.
      pub fn get_text_selection_ranges(&self) -> Vec<(NodeId, usize, usize)> {
@@ -10687,7 +10700,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          let lookup = |parent_id, idx| self.find_anonymous_block_by_index(parent_id, idx);
  
          let anchor_node = match self.text_selection.anchor.resolve_node_id(lookup) {
-@@ -3463,7 +7046,7 @@
+@@ -3463,7 +7070,7 @@
  
          let background_image_url = |doc: &BaseDocument, id: NodeId| -> Option<String> {
              let elem = doc.nodes[id].data.downcast_element().unwrap();
@@ -10696,7 +10709,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
                  .first()
                  .and_then(|img| img.as_ref())
                  .map(|img| img.url.as_str().to_string())
-@@ -3782,6 +7365,7 @@
+@@ -3782,6 +7389,7 @@
                      family_name: Some(String::from(ALIAS)),
                      weight: Some(800.0),
                      style: Some(parley::fontique::FontStyle::Italic),
@@ -10704,10 +10717,49 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
                  },
              )),
          };
-@@ -3804,6 +7388,52 @@
+@@ -3804,6 +7412,91 @@
               not the font file's internal `name` table entry",
          );
      }
++
++    #[test]
++    fn replace_font_ctx_preserves_registered_web_fonts() {
++        use parley::fontique::{Collection, CollectionOptions, SourceCache};
++
++        const ALIAS: &str = "PreservedWebFont";
++        let empty_ctx = || parley::FontContext {
++            source_cache: SourceCache::new_shared(),
++            collection: Collection::new(CollectionOptions { shared: false, system_fonts: false }),
++        };
++
++        let mut document = BaseDocument::new(DocumentConfig {
++            font_ctx: Some(empty_ctx()),
++            ..DocumentConfig::default()
++        });
++        document.load_resource(ResourceLoadResponse {
++            request_id: 0,
++            node_id: None,
++            resolved_url: Some(String::from("test://preserved-web-font")),
++            result: Ok(Resource::Font(
++                blitz_traits::net::Bytes::from_static(crate::BULLET_FONT),
++                FontFaceOverrides {
++                    family_name: Some(String::from(ALIAS)),
++                    weight: Some(700.0),
++                    ..Default::default()
++                },
++            )),
++        });
++
++        // Upgrading a style-only FontContext to the full system FontContext must
++        // keep all `@font-face` web fonts already registered on the document.
++        document.replace_font_ctx(empty_ctx());
++
++        let mut ctx = document.font_ctx.lock().unwrap();
++        assert!(
++            ctx.collection.family_id(ALIAS).is_some(),
++            "replace_font_ctx must preserve registered @font-face web fonts",
++        );
++    }
 +
 +    /// The faces of a family that match a style equally are yielded last rule first, however
 +    /// they arrive, each with its `unicode-range`; the first available font is the first whose
@@ -10757,7 +10809,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  }
  
  #[cfg(test)]
-@@ -3846,3 +7476,193 @@
+@@ -3846,3 +7539,193 @@
          assert!(doc.has_changes());
      }
  }
@@ -73546,7 +73598,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
      }
  
      fn unload_stylesheet(&mut self, node_id: NodeId) {
-@@ -1413,6 +2867,13 @@
+@@ -1413,6 +2867,14 @@
              }
          };
  
@@ -73556,11 +73608,12 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
 +            return;
 +        }
 +        self.doc.font_ctx.lock().unwrap().collection.unregister_rule_fonts(node_id.as_u64());
++        self.doc.registered_web_fonts.retain(|(_, ov)| ov.sheet_id != node_id.as_u64());
 +        self.doc.adopted_stylesheets.remove(&node_id);
          let guard = self.doc.guard.read();
          self.doc.stylist.remove_stylesheet(stylesheet, &guard);
          self.doc
-@@ -1420,21 +2881,145 @@
+@@ -1420,21 +2882,145 @@
              .force_stylesheet_origins_dirty(OriginSet::all());
  
          self.doc.nodes_to_stylesheet.remove(&node_id);
@@ -73711,7 +73764,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
                      let node = &mut self.doc.nodes[target_id];
                      node.element_data_mut().unwrap().special_data =
                          SpecialElementData::Image(Box::new(cached_image.clone()));
-@@ -1458,15 +3043,18 @@
+@@ -1458,15 +3044,18 @@
                      .pending_images
                      .insert(src_string.to_string(), vec![(target_id, ImageType::Image)]);
  
@@ -73732,7 +73785,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
                      ),
                  );
              }
-@@ -1483,6 +3071,15 @@
+@@ -1483,6 +3072,15 @@
              return;
          }
  
@@ -73748,7 +73801,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
          let node = &self.doc.nodes[target_id];
          let Some(element) = node.element_data() else {
              return;
-@@ -1514,9 +3111,10 @@
+@@ -1514,9 +3112,10 @@
          if let Some(raw_src) = node.attr(local_name!("src")) {
              if let Ok(custom_paint_source_id) = raw_src.parse::<u64>() {
                  self.recompute_is_animating = true;
@@ -73761,7 +73814,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
                  node.element_data_mut().unwrap().special_data = canvas_data;
              }
          }
-@@ -1544,12 +3142,27 @@
+@@ -1544,12 +3143,27 @@
              return;
          }
  
@@ -73790,7 +73843,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
              let id = self.create_text_node(&value);
              self.append_children(target_id, &[id]);
              return;
-@@ -1579,6 +3192,90 @@
+@@ -1579,6 +3193,90 @@
      }
  }
  
@@ -73881,7 +73934,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
  /// Set 'checked' state on an input based on given attributevalue
  fn set_input_checked_state(element: &mut ElementData, value: String) {
      let Ok(checked) = value.parse() else {
-@@ -2320,8 +4017,8 @@
+@@ -2320,8 +4018,8 @@
                  .unwrap()
                  .element_data()
                  .unwrap()
@@ -73892,7 +73945,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
                  .unwrap()
          };
  
-@@ -2377,6 +4074,50 @@
+@@ -2377,6 +4075,50 @@
          }
      }
  
@@ -73943,7 +73996,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
      fn qual_name(name: &str) -> crate::QualName {
          crate::QualName::new(None, crate::ns!(), crate::LocalName::from(name))
      }
-@@ -3088,3 +4829,254 @@
+@@ -3088,3 +4830,254 @@
          );
      }
  }

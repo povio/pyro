@@ -9031,6 +9031,103 @@ mod screenshot {
     }
 
     #[test]
+    fn print_to_pdf_keeps_web_font_across_same_tab_navigations() {
+        let dir = std::env::temp_dir().join(format!("pyro-pdf-font-nav-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let font_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../pyro-render/tests/fonts/Inter-subset.ttf");
+        let font_dst = dir.join("Inter-subset.ttf");
+        std::fs::copy(&font_src, &font_dst).expect("copy test font");
+
+        // Inline `<script>` reads `getComputedStyle` before `document.fonts.ready` and
+        // `Page.printToPDF`, exercising the style-only -> full-layout `replace_font_ctx`
+        // upgrade path across repeated navigations on the same tab.
+        let html_path = dir.join("index.html");
+        std::fs::write(
+            &html_path,
+            r#"<!doctype html><html><head><style>
+@font-face {
+  font-family: 'Inter';
+  src: url('./Inter-subset.ttf') format('truetype');
+  font-weight: 400;
+  font-style: normal;
+}
+body { font-family: 'Inter', Arial, sans-serif; font-size: 24px; }
+</style></head><body><p>Hello Inter WebFont</p><script>
+window.__c = getComputedStyle(document.querySelector('p')).color;
+</script></body></html>"#,
+        )
+        .unwrap();
+        let file_url = url::Url::from_file_path(&html_path).unwrap().to_string();
+
+        let extract_base_fonts = |pdf: &[u8]| -> Vec<String> {
+            let text = String::from_utf8_lossy(pdf);
+            text.match_indices("/BaseFont")
+                .map(|(i, _)| {
+                    text[i + 9..]
+                        .trim_start()
+                        .trim_start_matches('/')
+                        .split(|c: char| c.is_whitespace() || c == '/' || c == '>' || c == ']')
+                        .next()
+                        .unwrap_or("")
+                        .to_owned()
+                })
+                .collect()
+        };
+        let navigate_and_wait = |h: &mut Harness, url: &str| {
+            let session = h.session.clone();
+            let id = h.send(Some(&session), "Page.navigate", json!({"url": url}));
+            let msgs = h.until_response(id);
+            if !msgs.iter().any(|m| m["method"] == "Page.loadEventFired") {
+                h.until_event(|m| m["method"] == "Page.loadEventFired");
+            }
+        };
+
+        let mut h = Harness::new();
+        h.page("Page.enable", json!({}));
+        h.page("Runtime.enable", json!({}));
+        for nav in 1..=3 {
+            h.page("Emulation.setEmulatedMedia", json!({"media": "screen"}));
+            h.page(
+                "Emulation.setDeviceMetricsOverride",
+                json!({"width": 794, "height": 1123, "deviceScaleFactor": 1, "mobile": false}),
+            );
+            navigate_and_wait(&mut h, &file_url);
+            let ready = h.page(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "document.fonts.ready.then(() => [...document.fonts].map(f => `${f.family}:${f.status}`).join(','))",
+                    "awaitPromise": true,
+                    "returnByValue": true
+                }),
+            );
+            let font_status = ready["result"]["result"]["value"].as_str().unwrap_or("");
+            assert!(
+                font_status.contains("Inter:loaded"),
+                "nav {nav}: expected Inter:loaded in document.fonts, got {font_status:?} ({ready})"
+            );
+            let r = h.page(
+                "Page.printToPDF",
+                json!({
+                    "printBackground": true,
+                    "marginTop": 0, "marginBottom": 0, "marginLeft": 0, "marginRight": 0,
+                    "preferCSSPageSize": false, "generateTaggedPDF": false
+                }),
+            );
+            let pdf = pyro_cdp::fetch_protocol::base64_decode(
+                r["result"]["data"].as_str().unwrap_or_else(|| panic!("nav {nav}: {r}")),
+            )
+            .unwrap();
+            let base_fonts = extract_base_fonts(&pdf);
+            assert!(
+                base_fonts.iter().any(|f| f.contains("Inter")),
+                "nav {nav}: expected Inter in PDF /BaseFont, got {base_fonts:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn screenshots_show_hover_styles() {
         let mut h = Harness::new();
         h.page(
