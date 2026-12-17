@@ -676,11 +676,11 @@ struct IdEntry {
 }
 
 /// Lazily-built tree-order class and tag index for a tree scope, validated against
-/// `Dom::tree_version()`. Built only after repeated selector queries at the same `tree_version`
-/// so mutation-heavy workloads pay zero memory and zero mutation overhead.
+/// `(Dom::topology_version(), Dom::class_version())`. Built only after repeated selector queries
+/// at the same `(topology_version, class_version)` so unrelated attr/text edits preserve it.
 #[derive(Debug)]
 pub(crate) struct SelectorIndex {
-    tree_version: u64,
+    version: (u64, u64),
     by_class: FxHashMap<Box<str>, Vec<u32>>,
     by_tag: FxHashMap<Box<str>, Vec<u32>>,
 }
@@ -721,7 +721,7 @@ impl SelectorIndex {
             cur = crate::select_query::next_in_walk(walk, cur, w, scope);
         }
         SelectorIndex {
-            tree_version: dom.tree_version(),
+            version: (dom.topology_version(), dom.class_version()),
             by_class,
             by_tag,
         }
@@ -752,10 +752,10 @@ pub(crate) struct ScopeIndex {
     /// Lazily built on first semantic query (`nodes_with_role`, `nodes_with_testid`,
     /// `semantic_index_candidates`); `None` until then so non-semantic pages pay 0 bytes / 0 ns.
     semantic: RefCell<Option<Box<SemanticIndex>>>,
-    /// Lazily built class/tag index for repeated selector queries at the same `tree_version`.
+    /// Lazily built class/tag index for repeated selector queries at the same `(topology_version, class_version)`.
     selector_index: RefCell<Option<Box<SelectorIndex>>>,
-    /// `(tree_version, query_count)` tracking repeated queries at the current version.
-    selector_queries: Cell<(u64, u32)>,
+    /// `((topology_version, class_version), query_count)` tracking repeated queries at the current version.
+    selector_queries: Cell<((u64, u64), u32)>,
     /// Declarative `shadowrootadoptedstylesheets` attribute value stored out-of-line from `Node`.
     pub(crate) adopted_stylesheets: Option<String>,
 }
@@ -979,19 +979,19 @@ impl Dom {
     /// a direct walk.
     pub(crate) fn with_selector_index<R>(&self, scope: u32, f: impl FnOnce(&SelectorIndex) -> R) -> Option<R> {
         let si = self.lookup_index(scope)??;
-        let tv = self.tree_version();
+        let ver = (self.topology_version(), self.class_version());
         {
             let guard = si.selector_index.borrow();
-            if let Some(idx) = guard.as_deref().filter(|idx| idx.tree_version == tv) {
+            if let Some(idx) = guard.as_deref().filter(|idx| idx.version == ver) {
                 return Some(f(idx));
             }
         }
-        let (last_tv, count) = si.selector_queries.get();
-        if last_tv != tv {
-            si.selector_queries.set((tv, 1));
+        let (last_ver, count) = si.selector_queries.get();
+        if last_ver != ver {
+            si.selector_queries.set((ver, 1));
             return None;
         }
-        si.selector_queries.set((tv, count.saturating_add(1)));
+        si.selector_queries.set((ver, count.saturating_add(1)));
         let built = Box::new(SelectorIndex::build(self, scope));
         let mut guard = si.selector_index.borrow_mut();
         *guard = Some(built);

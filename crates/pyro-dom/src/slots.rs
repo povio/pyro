@@ -21,7 +21,7 @@ struct ShadowSlotCache {
     first_by_name: FxHashMap<Box<str>, u32>,
     /// Assigned slottables per slot index (only for slots with >= 1 assigned node).
     assigned: FxHashMap<u32, Vec<u32>>,
-    /// `(tree_version, manual_version)` when `assigned` was populated.
+    /// `(slot_version, manual_version)` when `assigned` was populated.
     assigned_ver: (u64, u64),
     assigned_valid: bool,
 }
@@ -40,6 +40,8 @@ pub(crate) struct SlotState {
     root_caches: RefCell<FxHashMap<u32, ShadowSlotCache>>,
     /// Bumped on every `slot.assign(...)` mutation so cached assigned lists refresh.
     manual_version: u64,
+    /// Bumped on shadow-host child, slot-tree, or `slot`/`name` attribute changes.
+    slot_version: u64,
 }
 
 impl SlotState {
@@ -97,11 +99,11 @@ impl Dom {
         caches.get(&sr).and_then(|c| c.first_by_name.get(name).copied())
     }
 
-    /// Ensures `root_caches[sr].assigned` is populated for the current `(tree_version, manual_version)`
+    /// Ensures `root_caches[sr].assigned` is populated for the current `(slot_version, manual_version)`
     /// in a single O(L) pass over the host's light children (or manual assignments).
     fn ensure_root_assigned(&self, sr: u32) {
         self.ensure_root_slot_map(sr);
-        let ver = (self.tree_version(), self.slot_state.manual_version);
+        let ver = (self.slot_state.slot_version, self.slot_state.manual_version);
         {
             let caches = self.slot_state.root_caches.borrow();
             if caches.get(&sr).is_some_and(|c| c.assigned_valid && c.assigned_ver == ver) {
@@ -372,9 +374,11 @@ impl Dom {
         }
         self.signal_fallback_change(parent);
         if let Some(sr) = self.named_shadow_root(parent) {
+            self.slot_state.slot_version = self.slot_state.slot_version.wrapping_add(1);
             self.check_host_light_change(parent, sr, nodes);
         }
         if self.in_shadow_tree(parent) && nodes.iter().any(|&n| self.subtree_has_slot(n)) {
+            self.slot_state.slot_version = self.slot_state.slot_version.wrapping_add(1);
             let root = self.root_idx(parent);
             self.slot_state.invalidate_root_slots(root);
             self.check_slots_in_root(root);
@@ -425,6 +429,7 @@ impl Dom {
     /// was last seen with, so one that loses or gains its assigned nodes by
     /// leaving or entering a shadow tree is signaled.
     pub(crate) fn slots_after_move(&mut self, old_parent: u32, new_parent: u32, node: u32) {
+        self.slot_state.slot_version = self.slot_state.slot_version.wrapping_add(1);
         self.signal_fallback_change(old_parent);
         if let Some(sr) = self.named_shadow_root(old_parent) {
             self.check_slots_in_root(sr);
@@ -456,6 +461,7 @@ impl Dom {
     pub(crate) fn slots_after_attr_change(&mut self, el: u32, local: &str) {
         match local {
             "slot" => {
+                self.slot_state.slot_version = self.slot_state.slot_version.wrapping_add(1);
                 let parent = self.n(el).parent;
                 if parent != NIL {
                     if let Some(sr) = self.named_shadow_root(parent) {
@@ -464,6 +470,7 @@ impl Dom {
                 }
             }
             "name" if self.is_slot(el) && self.in_shadow_tree(el) => {
+                self.slot_state.slot_version = self.slot_state.slot_version.wrapping_add(1);
                 let root = self.root_idx(el);
                 self.slot_state.invalidate_root_slots(root);
                 self.check_slots_in_root(root);

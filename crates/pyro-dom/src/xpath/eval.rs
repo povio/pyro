@@ -1216,9 +1216,9 @@ fn run_desc_step(dom: &Dom, step: &DescStep, root_slot: u32, limit: Option<usize
 
     // 2. Warm EulerWalk O(1) subtree-pruning pass (works for root OR any descendant root_slot!).
     if req_mask != 0 {
-        let tv = dom.tree_version();
+        let tv = dom.topology_version();
         let euler_guard = dom.euler_cache.borrow();
-        if let Some(euler) = euler_guard.as_ref().filter(|e| e.tree_version == tv) {
+        if let Some(euler) = euler_guard.as_ref().filter(|e| e.topology_version == tv) {
             if let Some(root_entry) = euler.entry_by_idx(root_slot) {
                 if (root_entry.subtree_mask & req_mask) != req_mask {
                     return Vec::new();
@@ -1393,10 +1393,10 @@ fn run_per_parent_pos(dom: &Dom, plan: &PerParentPosPlan, root_slot: u32, limit:
         return Vec::new();
     }
     let req_mask = if html_doc { plan.req_mask_html } else { plan.req_mask_xml };
-    let tv = dom.tree_version();
+    let tv = dom.topology_version();
     let euler_guard = dom.euler_cache.borrow();
     let euler = if req_mask != 0 {
-        euler_guard.as_ref().filter(|e| e.tree_version == tv && e.entry_by_idx(root_slot).is_some())
+        euler_guard.as_ref().filter(|e| e.topology_version == tv && e.entry_by_idx(root_slot).is_some())
     } else {
         None
     };
@@ -1630,9 +1630,9 @@ fn run_chain(dom: &Dom, steps: &[ChainStep], root_slot: u32, limit: Option<usize
     let mut scratch = String::new();
 
     if req_mask != 0 {
-        let tv = dom.tree_version();
+        let tv = dom.topology_version();
         let euler_guard = dom.euler_cache.borrow();
-        if let Some(euler) = euler_guard.as_ref().filter(|e| e.tree_version == tv) {
+        if let Some(euler) = euler_guard.as_ref().filter(|e| e.topology_version == tv) {
             if let Some(root_entry) = euler.entry_by_idx(root_slot) {
                 if (root_entry.subtree_mask & req_mask) != req_mask {
                     return Vec::new();
@@ -1691,9 +1691,9 @@ fn run_union(dom: &Dom, branches: &[DescStep], root_slot: u32, limit: Option<usi
     let mut scratch = String::new();
 
     if can_prune {
-        let tv = dom.tree_version();
+        let tv = dom.topology_version();
         let euler_guard = dom.euler_cache.borrow();
-        if let Some(euler) = euler_guard.as_ref().filter(|e| e.tree_version == tv) {
+        if let Some(euler) = euler_guard.as_ref().filter(|e| e.topology_version == tv) {
             if let Some(root_entry) = euler.entry_by_idx(root_slot) {
                 let any_possible = |mask: u64| -> bool {
                     branches.iter().any(|b| {
@@ -2462,10 +2462,10 @@ impl<'d> Eval<'d> {
 
     fn order_key(&self, n: XN) -> (u32, u32, u32) {
         let owner = n.owner();
-        let tv = self.dom.tree_version();
+        let tv = self.dom.topology_version();
         {
             let euler_guard = self.dom.euler_cache.borrow();
-            if let Some(euler) = euler_guard.as_ref().filter(|e| e.tree_version == tv) {
+            if let Some(euler) = euler_guard.as_ref().filter(|e| e.topology_version == tv) {
                 if let Some(entry) = euler.entry_by_idx(owner) {
                     return (euler.root, entry.enter, Self::sub_index(n));
                 }
@@ -2492,10 +2492,10 @@ impl<'d> Eval<'d> {
 
     /// Pre-order index just past the subtree of `i`.
     fn subtree_end(&self, i: u32) -> u32 {
-        let tv = self.dom.tree_version();
+        let tv = self.dom.topology_version();
         {
             let euler_guard = self.dom.euler_cache.borrow();
-            if let Some(euler) = euler_guard.as_ref().filter(|e| e.tree_version == tv) {
+            if let Some(euler) = euler_guard.as_ref().filter(|e| e.topology_version == tv) {
                 if let Some(entry) = euler.entry_by_idx(i) {
                     return entry.exit;
                 }

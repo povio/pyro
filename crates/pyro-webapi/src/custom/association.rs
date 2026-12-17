@@ -280,6 +280,9 @@ fn install_pin(page: &Rc<PageDom>, id: u64, owner: &Rc<PageDom>, key: RegistryKe
         return;
     }
     let Some(realm) = page.main_world_realm() else { return };
+    if realm.is_deferred() {
+        return;
+    }
     let Ok(s) = realm.scope() else { return };
     let Some(wrapper) = scoped_wrapper(&s, owner, key) else { return };
     if let Ok(Some(holder)) = pin_holder(&s, page, true) {
@@ -308,7 +311,7 @@ pub(super) fn prune_unassociated(page: &Rc<PageDom>) {
     if stale.is_empty() {
         return;
     }
-    if let Some(realm) = page.main_world_realm() {
+    if let Some(realm) = page.main_world_realm().filter(|r| !r.is_deferred()) {
         if let Ok(s) = realm.scope() {
             if let Ok(Some(holder)) = pin_holder(&s, page, false) {
                 for id in stale {

@@ -348,31 +348,55 @@ impl OutboundRx {
         match ready {
             0 => OutboundChunk::Closed,
             1 => OutboundChunk::Exceeded,
-            _ => {
-                if self.local_lens.front() == Some(&LARGE_SENTINEL) {
-                    self.local_lens.pop_front();
-                    let frame = self.local_large.pop_front().expect("large sentinel matches large queue");
-                    self.shared.queued.fetch_sub(frame.as_ref().len(), Ordering::AcqRel);
-                    return OutboundChunk::Large(frame);
-                }
-                let start = self.local_pos;
-                let mut total = 0usize;
-                while let Some(&tag) = self.local_lens.front() {
-                    if tag == LARGE_SENTINEL {
-                        break;
-                    }
-                    let len = tag as usize;
-                    if total > 0 && total + len > max_bytes {
-                        break;
-                    }
-                    self.local_lens.pop_front();
-                    total += len;
-                }
-                self.local_pos = start + total;
-                self.shared.queued.fetch_sub(total, Ordering::AcqRel);
-                OutboundChunk::Bytes(&self.local_bytes[start..start + total])
-            }
+            _ => self.take_local_chunk(max_bytes),
         }
+    }
+
+    fn take_local_chunk(&mut self, max_bytes: usize) -> OutboundChunk<'_> {
+        if self.local_lens.front() == Some(&LARGE_SENTINEL) {
+            self.local_lens.pop_front();
+            let frame = self.local_large.pop_front().expect("large sentinel matches large queue");
+            self.shared.queued.fetch_sub(frame.as_ref().len(), Ordering::AcqRel);
+            return OutboundChunk::Large(frame);
+        }
+        let start = self.local_pos;
+        let mut total = 0usize;
+        while let Some(&tag) = self.local_lens.front() {
+            if tag == LARGE_SENTINEL {
+                break;
+            }
+            let len = tag as usize;
+            if total > 0 && total + len > max_bytes {
+                break;
+            }
+            self.local_lens.pop_front();
+            total += len;
+        }
+        self.local_pos = start + total;
+        self.shared.queued.fetch_sub(total, Ordering::AcqRel);
+        OutboundChunk::Bytes(&self.local_bytes[start..start + total])
+    }
+
+    /// Synchronous counterpart to [`OutboundRx::recv_chunk`]: returns the next
+    /// coalesced chunk of complete frames without blocking or copying inline
+    /// frames into `FrameBytes`.
+    pub fn try_recv_chunk(&mut self, max_bytes: usize) -> Option<OutboundChunk<'_>> {
+        if self.shared.exceeded.load(Ordering::Acquire) {
+            return Some(OutboundChunk::Exceeded);
+        }
+        if !self.local_lens.is_empty() {
+            return Some(self.take_local_chunk(max_bytes));
+        }
+        if self.closed {
+            return Some(OutboundChunk::Closed);
+        }
+        if self.shared.queued.load(Ordering::Acquire) == 0 && self.shared.senders.load(Ordering::Acquire) > 0 {
+            return None;
+        }
+        if !self.refill_local() {
+            return self.closed.then_some(OutboundChunk::Closed);
+        }
+        Some(self.take_local_chunk(max_bytes))
     }
 
     /// Whether the budget was exceeded (the connection must close with 1008).
@@ -458,5 +482,30 @@ mod tests {
         assert!(!rx.has_pending());
         drop(out);
         assert!(rx.recv().await.is_none());
+    }
+
+    #[test]
+    fn try_recv_chunk_coalesces_inline_and_splits_large_frames() {
+        let (out, mut rx) = Outbox::channel(DEFAULT_OUTBOUND_BUDGET);
+        assert!(matches!(rx.try_recv_chunk(4096), None));
+        out.push(frame(32));
+        out.push(frame(48));
+        out.push(frame(5000));
+        out.push(frame(16));
+        match rx.try_recv_chunk(64 * 1024) {
+            Some(OutboundChunk::Bytes(b)) => assert_eq!(b.len(), (2 + 32) + (2 + 48)),
+            _ => panic!("expected coalesced inline chunk"),
+        }
+        match rx.try_recv_chunk(64 * 1024) {
+            Some(OutboundChunk::Large(f)) => assert_eq!(f.as_ref().len(), 4 + 5000),
+            _ => panic!("expected large frame"),
+        }
+        match rx.try_recv_chunk(64 * 1024) {
+            Some(OutboundChunk::Bytes(b)) => assert_eq!(b.len(), 2 + 16),
+            _ => panic!("expected trailing inline chunk"),
+        }
+        assert!(rx.try_recv_chunk(64 * 1024).is_none());
+        drop(out);
+        assert!(matches!(rx.try_recv_chunk(64 * 1024), Some(OutboundChunk::Closed)));
     }
 }

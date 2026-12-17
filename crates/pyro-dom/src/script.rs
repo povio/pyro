@@ -191,7 +191,9 @@ impl Dom {
         // Nothing in a `<use>` instance loads or runs (SVG 2: its scripts do
         // not execute; it is not a document tree of its own).
         // (`push_resource` keeps a `<use>` instance's resources from loading.)
-        self.is_connected_idx(i) || self.is_fragment_parse_host(self.n(i).owner_doc)
+        self.is_connected_idx(i)
+            || self.is_fragment_parse_host(self.n(i).owner_doc)
+            || self.n(i).owner_doc == self.fragment_parse_owner
     }
 
     /// The elements with `autofocus` inserted into a document since the last call, in

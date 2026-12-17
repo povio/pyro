@@ -295,13 +295,20 @@ async fn read_loop(
                 crate::perf::record_since("io.ws_decode", decode);
             }
             let close = match next {
-                Ok(Some(Message::Text(text))) => match deliver(&mut side, inbound, Inbound::Text(text)).await {
-                    Delivery::Sent => None,
-                    // Session ended on its own; close politely.
-                    Delivery::SessionGone => Some((1000, "")),
-                    Delivery::Stalled => Some((1008, "session is not accepting messages")),
-                    Delivery::PeerGone => return Ok(()),
-                },
+                Ok(Some(Message::Text(text))) => {
+                    let delivery = match inbound.try_send(Inbound::Text(text)) {
+                        Ok(()) => Delivery::Sent,
+                        Err(mpsc::error::TrySendError::Closed(_)) => Delivery::SessionGone,
+                        Err(mpsc::error::TrySendError::Full(msg)) => deliver(&mut side, inbound, msg).await,
+                    };
+                    match delivery {
+                        Delivery::Sent => None,
+                        // Session ended on its own; close politely.
+                        Delivery::SessionGone => Some((1000, "")),
+                        Delivery::Stalled => Some((1008, "session is not accepting messages")),
+                        Delivery::PeerGone => return Ok(()),
+                    }
+                }
                 Ok(Some(Message::Binary(_))) => Some((1003, "binary messages are not supported")),
                 Ok(Some(Message::Ping(data))) => {
                     if control(control_tx, ws::control_frame(Control::Pong(&data))).is_err() {
@@ -369,8 +376,8 @@ async fn deliver(side: &mut ReadSide, inbound: &mpsc::Sender<Inbound>, message: 
         } else {
             stall.get_or_insert_with(|| tokio::time::Instant::now() + side.stall_timeout);
         }
-        let stall_at = stall.unwrap_or_else(tokio::time::Instant::now);
         tokio::select! {
+            biased;
             permit = inbound.reserve() => {
                 return match permit {
                     Ok(permit) => {
@@ -384,7 +391,12 @@ async fn deliver(side: &mut ReadSide, inbound: &mpsc::Sender<Inbound>, message: 
                 Ok(0) | Err(_) => return Delivery::PeerGone,
                 Ok(_) => {}
             },
-            _ = tokio::time::sleep_until(stall_at), if stall.is_some() => return Delivery::Stalled,
+            _ = async {
+                match stall {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            }, if stall.is_some() => return Delivery::Stalled,
         }
     }
 }

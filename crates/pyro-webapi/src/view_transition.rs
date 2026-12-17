@@ -655,6 +655,7 @@ pub fn start_inbound(s: &Scope<'_>, page: &Rc<PageDom>, from: Outbound) -> Optio
         let root = crate::node::wrap_node(s, page, root).ok()?.value();
         let types: Vec<_> = types.iter().map(|ty| s.string(ty)).collect();
         let types = s.array(&types).ok()?.value();
+        page.has_view_transition_module.set(true);
         let transition = MODULE.helper(s, page, "startInbound", &[scope, root, types]).ok()?;
         transition.as_object().map(|_| pyro_js::Persistent::new(s, transition))
     })();
@@ -721,5 +722,6 @@ pub(crate) fn start<'s>(
     arg: Value<'s>,
 ) -> JsResult<Value<'s>> {
     let inactive = top_page(page.clone()).is_none();
+    page.has_view_transition_module.set(true);
     MODULE.helper(s, page, "start", &[scope, root, arg, s.boolean(page.is_hidden()), s.boolean(inactive)])
 }

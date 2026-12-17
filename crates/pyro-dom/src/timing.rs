@@ -563,6 +563,16 @@ struct RuleIndex {
     special: Vec<(usize, u32, u32)>,
     /// Distinct non-None scopes present among `Shadow::Own && part.is_empty()` rules.
     scopes: Vec<NodeId>,
+    /// Bitmasks of `longhand_mask` present in each bucket category.
+    longhand_id: u32,
+    longhand_class: u32,
+    longhand_tag: u32,
+    longhand_universal: u32,
+    /// Bloom masks for `AnimationName` normal rules in `by_class` and `by_tag`.
+    anim_class_bits: u32,
+    anim_tag_bloom: u64,
+    /// True if any rule selector uses dynamic/functional pseudo-classes (`:hover`, `:has`, etc.).
+    has_dynamic_pseudo: bool,
 }
 
 #[inline]
@@ -593,18 +603,24 @@ impl RuleIndex {
                 let mut id_key: Option<Box<str>> = None;
                 let mut class_key: Option<Box<str>> = None;
                 let mut tag_key: Option<Box<str>> = None;
+                let mut in_rightmost = true;
                 for c in sel.iter_raw_match_order() {
                     match c {
-                        Component::Combinator(_) => break,
-                        Component::ID(id) if id_key.is_none() => {
+                        Component::Combinator(_) => in_rightmost = false,
+                        Component::NonTSPseudoClass(_)
+                        | Component::Negation(_)
+                        | Component::Is(_)
+                        | Component::Where(_)
+                        | Component::Has(_) => idx.has_dynamic_pseudo = true,
+                        Component::ID(id) if in_rightmost && id_key.is_none() => {
                             let s: &str = id.as_ref();
                             id_key = Some(s.to_ascii_lowercase().into_boxed_str());
                         }
-                        Component::Class(cls) if class_key.is_none() => {
-                            let s: &str = cls.as_ref();
+                        Component::Class(class) if in_rightmost && class_key.is_none() => {
+                            let s: &str = class.as_ref();
                             class_key = Some(s.to_ascii_lowercase().into_boxed_str());
                         }
-                        Component::LocalName(n) if tag_key.is_none() => {
+                        Component::LocalName(n) if in_rightmost && tag_key.is_none() => {
                             let s: &str = n.lower_name.as_ref();
                             tag_key = Some(s.into());
                         }
@@ -619,13 +635,25 @@ impl RuleIndex {
                     specificity: sel.specificity(),
                     longhand_mask: rule.longhand_mask,
                 };
+                let anim_bit = 1u32 << (Longhand::AnimationName as u8);
                 if let Some(k) = id_key {
+                    idx.longhand_id |= rule.longhand_mask;
                     idx.by_id.entry(k).or_default().push(entry);
                 } else if let Some(k) = class_key {
+                    idx.longhand_class |= rule.longhand_mask;
+                    if (rule.longhand_mask & anim_bit) != 0 {
+                        idx.anim_class_bits |= crate::dom::class_bit(&crate::node::Atom::from(&*k));
+                    }
                     idx.by_class.entry(k).or_default().push(entry);
                 } else if let Some(k) = tag_key {
+                    idx.longhand_tag |= rule.longhand_mask;
+                    if (rule.longhand_mask & anim_bit) != 0 {
+                        let h = crate::dom::name_hash(&markup5ever::LocalName::from(&*k));
+                        idx.anim_tag_bloom |= 1u64 << ((h >> 1) & 63);
+                    }
                     idx.by_tag.entry(k).or_default().push(entry);
                 } else {
+                    idx.longhand_universal |= rule.longhand_mask;
                     idx.universal.push(entry);
                 }
             }
@@ -672,6 +700,15 @@ pub struct TimingRules {
     /// a text change or a `style` attribute change (`:empty`, `:has()`,
     /// `[style]`): computed once.
     journal_unsafe: std::cell::OnceCell<bool>,
+    /// Per-`(dom_uid, dom_version, el, pseudo)` memoized [`TimingLists`] when
+    /// selector matching and resolution didn't depend on dynamic state/style.
+    lists_cache: std::cell::RefCell<ListsCache>,
+}
+
+#[derive(Default)]
+struct ListsCache {
+    at: Option<(u64, u64)>,
+    entries: rustc_hash::FxHashMap<(NodeId, Option<PseudoElement>), Rc<TimingLists>>,
 }
 
 /// The animation candidates of one document at one DOM version.
@@ -1235,10 +1272,14 @@ impl TimingRules {
             }
         }
         // Single walk per root using the rightmost-compound RuleIndex with one shared Cx/MatchingContext.
-        let has_any_normal_rule = !index.by_id.is_empty()
-            || !index.by_class.is_empty()
-            || !index.by_tag.is_empty()
-            || !index.universal.is_empty();
+        let has_id_rules = (index.longhand_id & longhand_bit) != 0;
+        let has_class_rules = (index.longhand_class & longhand_bit) != 0;
+        let has_tag_rules = (index.longhand_tag & longhand_bit) != 0;
+        let has_univ_rules = (index.longhand_universal & longhand_bit) != 0;
+        let has_any_normal_rule = has_id_rules || has_class_rules || has_tag_rules || has_univ_rules;
+        let is_anim_name = longhand == Longhand::AnimationName;
+        let style_bit = crate::dom::attr_bit(&markup5ever::local_name!("style"));
+        let id_bit = crate::dom::attr_bit(&markup5ever::local_name!("id"));
         for root in walk_roots {
             let root_id = dom.id_of(root);
             let is_use_shadow = use_shadow_set.contains(&root);
@@ -1255,56 +1296,64 @@ impl TimingRules {
                 while cur != crate::node::NIL {
                     let w = walk[cur as usize];
                     if w.sum != 0 {
-                        if check_inline && inline_declares_idx(dom, cur, inline_word) {
+                        let maybe_inline = check_inline && (w.sum & style_bit) == style_bit;
+                        if maybe_inline && inline_declares_idx(dom, cur, inline_word) {
                             if seen.insert(cur) {
                                 out.push(dom.id_of(cur));
                             }
                         } else if has_any_normal_rule {
-                            if let Some(el_data) = dom.n(cur).element() {
-                                let mut matched = false;
-                                let mut try_bucket = |bucket: &[IndexedSel]| -> bool {
-                                    for &cand in bucket {
-                                        if (cand.longhand_mask & longhand_bit) == 0 {
-                                            continue;
+                            let may_id = has_id_rules && (w.sum & id_bit) == id_bit;
+                            let may_class = has_class_rules
+                                && (!is_anim_name || (w.sum & index.anim_class_bits) != 0);
+                            let may_tag = has_tag_rules
+                                && (!is_anim_name || (index.anim_tag_bloom & (1u64 << ((w.sum >> 1) & 63))) != 0);
+                            if has_univ_rules || may_id || may_class || may_tag {
+                                if let Some(el_data) = dom.n(cur).element() {
+                                    let mut matched = false;
+                                    let mut try_bucket = |bucket: &[IndexedSel]| -> bool {
+                                        for &cand in bucket {
+                                            if (cand.longhand_mask & longhand_bit) == 0 {
+                                                continue;
+                                            }
+                                            let rule = self.rule_at(cand.sheet_idx, cand.rule_idx);
+                                            if !scope_matches(rule.scope) {
+                                                continue;
+                                            }
+                                            let sel = &rule.selectors.slice()[cand.sel_idx as usize];
+                                            if matches_sel(cur, sel) {
+                                                return true;
+                                            }
                                         }
-                                        let rule = self.rule_at(cand.sheet_idx, cand.rule_idx);
-                                        if !scope_matches(rule.scope) {
-                                            continue;
-                                        }
-                                        let sel = &rule.selectors.slice()[cand.sel_idx as usize];
-                                        if matches_sel(cur, sel) {
-                                            return true;
-                                        }
-                                    }
-                                    false
-                                };
-                                if !matched {
-                                    if let Some(id) = el_data.id() {
-                                        if let Some(b) = lookup_lower(&index.by_id, id) {
-                                            matched = try_bucket(b);
-                                        }
-                                    }
-                                }
-                                if !matched && !index.by_class.is_empty() {
-                                    for cls in el_data.classes() {
-                                        if let Some(b) = lookup_lower(&index.by_class, cls) {
-                                            if try_bucket(b) {
-                                                matched = true;
-                                                break;
+                                        false
+                                    };
+                                    if may_id {
+                                        if let Some(id) = el_data.id() {
+                                            if let Some(b) = lookup_lower(&index.by_id, id) {
+                                                matched = try_bucket(b);
                                             }
                                         }
                                     }
-                                }
-                                if !matched && !index.by_tag.is_empty() {
-                                    if let Some(b) = lookup_lower(&index.by_tag, &el_data.name.local) {
-                                        matched = try_bucket(b);
+                                    if !matched && may_class {
+                                        for cls in el_data.classes() {
+                                            if let Some(b) = lookup_lower(&index.by_class, cls) {
+                                                if try_bucket(b) {
+                                                    matched = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
                                     }
-                                }
-                                if !matched && !index.universal.is_empty() {
-                                    matched = try_bucket(&index.universal);
-                                }
-                                if matched && seen.insert(cur) {
-                                    out.push(dom.id_of(cur));
+                                    if !matched && may_tag {
+                                        if let Some(b) = lookup_lower(&index.by_tag, &el_data.name.local) {
+                                            matched = try_bucket(b);
+                                        }
+                                    }
+                                    if !matched && has_univ_rules {
+                                        matched = try_bucket(&index.universal);
+                                    }
+                                    if matched && seen.insert(cur) {
+                                        out.push(dom.id_of(cur));
+                                    }
                                 }
                             }
                         }
@@ -1337,95 +1386,120 @@ impl TimingRules {
         style_of: StyleOf<'_>,
         container_check: Option<&dyn Fn(NodeId, &str) -> bool>,
     ) -> TimingLists {
-        let mut out = TimingLists::default();
-        let Ok(idx) = dom.check(el) else { return out };
-        if !dom.n(idx).is_element() {
-            return out;
+        (*self.lists_for_in_rc(dom, el, pseudo, style_of, container_check)).clone()
+    }
+
+    fn lists_for_in_rc(
+        &self,
+        dom: &Dom,
+        el: NodeId,
+        pseudo: Option<PseudoElement>,
+        style_of: StyleOf<'_>,
+        container_check: Option<&dyn Fn(NodeId, &str) -> bool>,
+    ) -> Rc<TimingLists> {
+        let index = self.rule_index.get_or_init(|| RuleIndex::build(self));
+        let can_cache = container_check.is_none() && !index.has_dynamic_pseudo;
+        let cache_key = (dom.uid(), dom.version());
+        if can_cache {
+            let mut cache = self.lists_cache.borrow_mut();
+            if cache.at != Some(cache_key) {
+                cache.entries.clear();
+                cache.at = Some(cache_key);
+            } else if let Some(hit) = cache.entries.get(&(el, pseudo)) {
+                return hit.clone();
+            }
         }
+        let Ok(idx) = dom.check(el) else { return Rc::new(TimingLists::default()) };
+        let Some(el_data) = dom.n(idx).element() else {
+            return Rc::new(TimingLists::default());
+        };
         let inline: Vec<Declared> =
-            match dom.element(el).ok().and_then(|e| e.semantic_inline_style().or_else(|| e.attr_local(&markup5ever::local_name!("style")))) {
+            match el_data.semantic_inline_style().or_else(|| el_data.attr_local(&markup5ever::local_name!("style"))) {
                 Some(style) if pseudo.is_none() && mentions(style) => declarations(style),
                 _ => Vec::new(),
             };
+        if !self.animates() && inline.is_empty() {
+            return Rc::new(TimingLists::default());
+        }
+        let mut out = TimingLists::default();
         // The rules that match, with their specificity, once for all longhands: those of the
         // element's own tree (or its host's tree for `<svg:use>` shadow trees, SVG 2 § 5.6).
         let mut tree_root = dom.root_idx(idx);
         let mut tree = dom.id_of(tree_root);
-        for _ in 0..16 {
-            let Ok(Some(h)) = dom.fragment_host(tree) else { break };
-            let Ok(he) = dom.element(h) else { break };
-            if he.name.ns != markup5ever::ns!(svg) || &*he.name.local != "use" {
-                break;
+        if dom.shadow_root_count() != 0 {
+            for _ in 0..16 {
+                let Ok(Some(h)) = dom.fragment_host(tree) else { break };
+                let Ok(he) = dom.element(h) else { break };
+                if he.name.ns != markup5ever::ns!(svg) || &*he.name.local != "use" {
+                    break;
+                }
+                let Ok(h_idx) = dom.check(h) else { break };
+                tree_root = dom.root_idx(h_idx);
+                tree = dom.id_of(tree_root);
             }
-            let Ok(h_idx) = dom.check(h) else { break };
-            tree_root = dom.root_idx(h_idx);
-            tree = dom.id_of(tree_root);
         }
         // A part's host: the host of the shadow tree it is in.
-        let host = dom.fragment_host(tree).ok().flatten().and_then(|host| dom.check(host).ok());
+        let host = if index.special.is_empty() {
+            None
+        } else {
+            dom.fragment_host(tree).ok().flatten().and_then(|host| dom.check(host).ok())
+        };
         let mut matching: Vec<(u32, usize, &Rule)> = Vec::new();
         if self.animates() {
-            let index = self.rule_index.get_or_init(|| RuleIndex::build(self));
-            if let Some(el_data) = dom.n(idx).element() {
-                let mut has_candidates = !index.universal.is_empty();
-                let id_bucket = el_data.id().and_then(|id| lookup_lower(&index.by_id, id));
-                if id_bucket.is_some() {
-                    has_candidates = true;
+            // Collect candidate slices once from id, class, tag, and universal buckets.
+            let id_bucket = if !index.by_id.is_empty() {
+                el_data.id().and_then(|id| lookup_lower(&index.by_id, id))
+            } else {
+                None
+            };
+            let tag_bucket = if !index.by_tag.is_empty() {
+                lookup_lower(&index.by_tag, &el_data.name.local)
+            } else {
+                None
+            };
+            let mut class_buckets: Vec<&[IndexedSel]> = Vec::new();
+            if !index.by_class.is_empty() {
+                for cls in el_data.classes() {
+                    if let Some(b) = lookup_lower(&index.by_class, cls) {
+                        class_buckets.push(b);
+                    }
                 }
-                let tag_bucket = if !index.by_tag.is_empty() {
-                    lookup_lower(&index.by_tag, &el_data.name.local)
-                } else {
-                    None
-                };
-                if tag_bucket.is_some() {
-                    has_candidates = true;
-                }
-                if !has_candidates && !index.by_class.is_empty() {
-                    has_candidates = el_data
-                        .classes()
-                        .iter()
-                        .any(|cls| lookup_lower(&index.by_class, cls).is_some());
-                }
-                if has_candidates {
-                    crate::stylo::select::with_element_matcher(dom, idx, |matches_sel| {
-                        let mut check_bucket = |bucket: &[IndexedSel]| {
-                            for &cand in bucket {
-                                let rule = self.rule_at(cand.sheet_idx, cand.rule_idx);
-                                if rule.pseudo != pseudo {
-                                    continue;
-                                }
-                                if !rule.scope.is_none_or(|scope| scope == tree) {
-                                    continue;
-                                }
-                                if !rule.containers.is_empty()
-                                    && !container_check.is_some_and(|check| rule.containers.iter().all(|c| check(el, c)))
-                                {
-                                    continue;
-                                }
-                                let sel = &rule.selectors.slice()[cand.sel_idx as usize];
-                                if matches_sel(sel) {
-                                    matching.push((cand.specificity, cand.order, rule));
-                                }
+            }
+            if id_bucket.is_some() || tag_bucket.is_some() || !class_buckets.is_empty() || !index.universal.is_empty() {
+                crate::stylo::select::with_element_matcher(dom, idx, |matches_sel| {
+                    let mut check_bucket = |bucket: &[IndexedSel]| {
+                        for &cand in bucket {
+                            let rule = self.rule_at(cand.sheet_idx, cand.rule_idx);
+                            if rule.pseudo != pseudo {
+                                continue;
                             }
-                        };
-                        if let Some(b) = id_bucket {
-                            check_bucket(b);
-                        }
-                        if !index.by_class.is_empty() {
-                            for cls in el_data.classes() {
-                                if let Some(b) = lookup_lower(&index.by_class, cls) {
-                                    check_bucket(b);
-                                }
+                            if !rule.scope.is_none_or(|scope| scope == tree) {
+                                continue;
+                            }
+                            if !rule.containers.is_empty()
+                                && !container_check.is_some_and(|check| rule.containers.iter().all(|c| check(el, c)))
+                            {
+                                continue;
+                            }
+                            let sel = &rule.selectors.slice()[cand.sel_idx as usize];
+                            if matches_sel(sel) {
+                                matching.push((cand.specificity, cand.order, rule));
                             }
                         }
-                        if let Some(b) = tag_bucket {
-                            check_bucket(b);
-                        }
-                        if !index.universal.is_empty() {
-                            check_bucket(&index.universal);
-                        }
-                    });
-                }
+                    };
+                    if let Some(b) = id_bucket {
+                        check_bucket(b);
+                    }
+                    for b in class_buckets {
+                        check_bucket(b);
+                    }
+                    if let Some(b) = tag_bucket {
+                        check_bucket(b);
+                    }
+                    if !index.universal.is_empty() {
+                        check_bucket(&index.universal);
+                    }
+                });
             }
             // Special rules (`:host`, `::slotted()`, `::part()`).
             for &(order, sheet_idx, rule_idx) in &index.special {
@@ -1457,7 +1531,14 @@ impl TimingRules {
             }
         }
         if inline.is_empty() && matching.is_empty() {
-            return out;
+            let empty = Rc::new(out);
+            if can_cache {
+                let mut cache = self.lists_cache.borrow_mut();
+                if cache.entries.len() < 4096 {
+                    cache.entries.insert((el, pseudo), empty.clone());
+                }
+            }
+            return empty;
         }
         // A layered, scoped or conditional rule can defeat the simple ordering below.
         // Once a matching candidate needs the element context, ask the native cascade
@@ -1512,7 +1593,9 @@ impl TimingRules {
         }
         let mut style = None;
         let authored = std::cell::OnceCell::new();
+        let used_style = std::cell::Cell::new(false);
         let element_list = |longhand: Longhand| -> Option<Vec<String>> {
+            used_style.set(true);
             let authored: &StyleSnapshot = authored.get_or_init(|| {
                 let geometry = self.geometry.as_ref()?.upgrade()?;
                 // Bring the mirror up to date before the read-only cascade.
@@ -1555,6 +1638,7 @@ impl TimingRules {
                     .flatten()
                     .and_then(|parent| self.lists(dom, parent, style_of).0[longhand as usize].clone()),
                 Some(Value::Pending { property, text }) => {
+                    used_style.set(true);
                     let style = style.get_or_insert_with(|| style_of(el));
                     match self.substitute(property, text, style.as_ref()) {
                         Some(values) => match values.iter().find(|(l, _)| *l == longhand) {
@@ -1576,6 +1660,13 @@ impl TimingRules {
                     }
                 }
             };
+        }
+        let out = Rc::new(out);
+        if can_cache && !used_style.get() {
+            let mut cache = self.lists_cache.borrow_mut();
+            if cache.entries.len() < 4096 {
+                cache.entries.insert((el, pseudo), out.clone());
+            }
         }
         out
     }
@@ -1637,7 +1728,7 @@ impl TimingRules {
         container_check: Option<&dyn Fn(NodeId, &str) -> bool>,
     ) -> ElementTiming {
         let mut out = ElementTiming::default();
-        let lists = self.lists_for_in(dom, el, pseudo, style_of, container_check);
+        let lists = self.lists_for_in_rc(dom, el, pseudo, style_of, container_check);
         if lists.is_empty() {
             return out;
         }
@@ -1683,8 +1774,14 @@ impl TimingRules {
             }
         }
         if lists.get(Longhand::TransitionDuration).is_some() {
-            let all = vec!["all".to_owned()];
-            let properties = lists.get(Longhand::TransitionProperty).unwrap_or(&all);
+            let single_all;
+            let properties: &[String] = match lists.get(Longhand::TransitionProperty) {
+                Some(props) => props.as_slice(),
+                None => {
+                    single_all = [String::from("all")];
+                    &single_all
+                }
+            };
             for (i, property) in properties.iter().enumerate() {
                 let duration_ms = time_ms(lists.item(Longhand::TransitionDuration, i)).unwrap_or(0.0).max(0.0);
                 let delay_ms = time_ms(lists.item(Longhand::TransitionDelay, i)).unwrap_or(0.0);
@@ -1743,7 +1840,7 @@ impl TimingRules {
         if Longhand::by_name(name).is_some_and(Longhand::is_trigger) {
             return None;
         }
-        let lists = self.lists_for_in(dom, el, pseudo, style_of, container_check);
+        let lists = self.lists_for_in_rc(dom, el, pseudo, style_of, container_check);
         Some(match name {
             "transition" => transition_shorthand(&lists),
             // (A timeline or range the shorthand resets but cannot write: no shorthand value.)
@@ -2536,7 +2633,7 @@ fn has_var(value: &str) -> bool {
 fn parse_property(property: &str, value: &str) -> Option<Vec<(Longhand, Value)>> {
     use style::properties::{CSSWideKeyword, PropertyDeclaration};
     let longhands = longhands_of(property)?;
-    let block = crate::stylo::declarations::parse_block(&format!("{property}: {value}"));
+    let block = crate::stylo::declarations::parse_single_declaration(property, value)?;
     let mut out = Vec::with_capacity(longhands.len());
     for longhand in longhands {
         let decl = block.declarations().iter().find(|d| d.id().name() == longhand.name())?;

@@ -9,10 +9,11 @@ use std::time::Instant;
 use pyro_dom::events::{AddOptions, ListenerHandle, TargetKey};
 use pyro_dom::geometry::{ExternalBox, ExternalGeometry, GeometrySource};
 use pyro_dom::layout::Layout;
-use pyro_dom::parse::{parse_document, DomRef};
+use pyro_dom::parse::{parse_document, set_inner_html, DomRef};
 use pyro_dom::select::parse_query;
 use pyro_dom::snapshot::{render_key, RenderHtml};
 use pyro_dom::style::{SheetSource, StyleEngine};
+use pyro_dom::timing::TimingRules;
 use pyro_dom::xpath::{XPathExpression, XPathNode};
 use pyro_dom::*;
 use rustc_hash::FxHashMap;
@@ -412,6 +413,90 @@ fn main() {
                 dom.append_child(root, el).unwrap();
             }
             black_box(dom.live_nodes());
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // #8. Parse (Document / Fragment) & TimingRules Multi-Property Queries
+    // ------------------------------------------------------------------
+    {
+        let mut html_2k = String::from("<!doctype html><html><body><div id='app'><table><tbody>");
+        for i in 0..400 {
+            html_2k.push_str(&format!(
+                "<tr class='row'><td class='cell item' data-k='{}'>R{i}</td><td class='cell'><span>Val {i}</span><a href='#r{i}'>Link</a></td><td class='cell'></td></tr>",
+                i % 7
+            ));
+        }
+        html_2k.push_str("</tbody></table></div></body></html>");
+
+        bench("8a. parse_document (2k-node table HTML)", 50, || {
+            let dom_ref: DomRef = Rc::new(RefCell::new(Dom::new()));
+            let d = parse_document(&dom_ref, "http://bench/", &html_2k);
+            black_box(d);
+        });
+
+        let mut frag_html = String::from("<ul>");
+        for i in 0..250 {
+            frag_html.push_str(&format!("<li class='i{}' data-x='{i}'><span>item {i}</span></li>", i % 5));
+        }
+        frag_html.push_str("</ul>");
+        let dom_ref: DomRef = Rc::new(RefCell::new(Dom::new()));
+        let doc = parse_document(&dom_ref, "http://bench/", "<!doctype html><html><body><div id='host'></div></body></html>");
+        let mut dom = dom_ref.borrow_mut();
+        let host = dom.query_first(doc, &parse_query("#host").unwrap()).unwrap().unwrap();
+        bench("8b. set_inner_html (1k-node fragment)", 50, || {
+            set_inner_html(&mut dom, host, &frag_html).unwrap();
+            black_box(dom.version());
+        });
+    }
+
+    {
+        let mut sheets = Vec::with_capacity(5);
+        for s in 0..5 {
+            let mut css = String::new();
+            for r in 0..100 {
+                css.push_str(&format!(
+                    ".c{s}_{r} {{ transition: opacity 0.2s ease, transform 0.3s linear; animation: fade{r} 1s ease-in; }}\n"
+                ));
+            }
+            sheets.push(css);
+        }
+        let vp = pyro_dom::media::Viewport::new(1280, 720);
+        bench("8c. TimingRules::parse (5x100 rules)", 20, || {
+            let rules = TimingRules::parse(sheets.iter().map(String::as_str), &vp);
+            black_box(rules.animates());
+        });
+
+        let mut html = String::from("<!doctype html><html><head></head><body><div id='wrap'>");
+        for i in 0..200 {
+            html.push_str(&format!("<div class='item c{}_{}'>x</div>", i % 5, i % 100));
+        }
+        html.push_str("</div></body></html>");
+        let dom_ref: DomRef = Rc::new(RefCell::new(Dom::new()));
+        let doc = parse_document(&dom_ref, "http://bench/", &html);
+        let dom = dom_ref.borrow();
+        let items = dom.query_all(doc, &parse_query(".item").unwrap()).unwrap();
+        let rules = TimingRules::parse(sheets.iter().map(String::as_str), &vp);
+        let props = [
+            "transition-property",
+            "transition-duration",
+            "transition-timing-function",
+            "transition-delay",
+            "animation-name",
+            "animation-duration",
+            "animation-timing-function",
+            "animation-delay",
+        ];
+        bench("8d. TimingRules::computed_value (200 els x 8 props)", 20, || {
+            let mut hits = 0usize;
+            for &el in &items {
+                for prop in props {
+                    if rules.computed_value(&dom, el, prop, &|_| None).is_some() {
+                        hits += 1;
+                    }
+                }
+            }
+            black_box(hits);
         });
     }
 }

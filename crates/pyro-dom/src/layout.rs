@@ -29,7 +29,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::dom::Dom;
-use crate::geometry::{node_of, LayoutBox, LayoutResult, PaintChain, PaintEntry, TextResult, BOTTOM, LEFT, RIGHT, TOP};
+use crate::geometry::{
+    node_of, LayoutBox, LayoutResult, PaintChain, PaintEntry, PaintKey, SlotNodeMap, SlotNodeSet, TextResult, BOTTOM,
+    LEFT, RIGHT, TOP,
+};
 pub use crate::geometry::{
     ExternalBox, ExternalGeometry, ExternalQuads, ExternalSticky, ExternalWord, GeometrySource, HitProbe, HitVisit,
     LayoutBody, LayoutBodyKey, SubresourceBodies, SubresourceKind, SubresourceLoader, SubresourceOptions,
@@ -52,19 +55,19 @@ enum ClipEscape {
 /// handlers can mutate the DOM before the next pointer event.
 #[derive(Default)]
 struct HitTestGeometry {
-    text_hits: FxHashMap<NodeId, Rc<[Rect]>>,
-    rects: FxHashMap<NodeId, Rect>,
-    scroll_offsets: FxHashMap<NodeId, (f64, f64)>,
+    text_hits: SlotNodeMap<Rc<[Rect]>>,
+    rects: SlotNodeMap<Rect>,
+    scroll_offsets: SlotNodeMap<(f64, f64)>,
     has_element_scroll: bool,
     has_sticky: bool,
     has_anchor_sources: bool,
     /// Elements whose entire ancestor chain has no `clip-path` or shape-clipping border-radius.
-    no_clip_path: rustc_hash::FxHashSet<NodeId>,
+    no_clip_path: SlotNodeSet,
     /// The engine may split boxes into fragments (columns): a box is hit only in one of its
     /// fragments ([`GeometrySource::element_fragments`]), not anywhere in their union.
     has_fragments: bool,
     /// Boxes' fragments as the engine reports them (`None`: whole), by element.
-    fragments: FxHashMap<NodeId, Option<Rc<[Rect]>>>,
+    fragments: SlotNodeMap<Option<Rc<[Rect]>>>,
     /// When true, `pointer-events: none` elements are still hit (for visual occlusion checks).
     ignore_pointer_events: bool,
     /// `window_scroll` at which `rects` were cached.
@@ -75,7 +78,7 @@ struct HitTestGeometry {
 /// element, and what it lists (the element; an SVG graphic hit in an `svg` viewport's box, its
 /// SVG ancestors, then the viewport).
 struct ListHit {
-    key: Rc<[PaintEntry]>,
+    key: PaintKey,
     el: NodeId,
     chain: Vec<NodeId>,
     is_pseudo: bool,
@@ -492,10 +495,10 @@ pub struct Layout {
     text: RefCell<Option<(u64, Rc<TextResult>)>>,
     /// The `position: sticky` elements' inputs, with the sync they were
     /// read at.
-    sticky: RefCell<Option<(u64, Rc<FxHashMap<NodeId, ExternalSticky>>)>>,
+    sticky: RefCell<Option<(u64, Rc<SlotNodeMap<ExternalSticky>>)>>,
     /// Sticky entries looked up one element at a time since the last sync
     /// ([`Layout::sticky_shift`]), `None` for elements that are not sticky.
-    sticky_lazy: RefCell<Option<(u64, FxHashMap<NodeId, Option<ExternalSticky>>)>>,
+    sticky_lazy: RefCell<Option<(u64, SlotNodeMap<Option<ExternalSticky>>)>>,
     anchor_sticky_deltas: RefCell<((u64,u64), FxHashMap<NodeId,(f64,f64)>)>,
     /// The hit-test index of the current layout and scroll position, and
     /// what decides when one is built (see [`HitIndex`]).
@@ -1370,7 +1373,7 @@ impl Layout {
     /// Every render snapshot asks it (each screenshot and screencast frame),
     /// and a layout of the whole document for it after each DOM change cost
     /// a capture about half a millisecond.
-    fn sticky_map(&self, dom: &Dom) -> Rc<FxHashMap<NodeId, ExternalSticky>> {
+    fn sticky_map(&self, dom: &Dom) -> Rc<SlotNodeMap<ExternalSticky>> {
         let styled_without_sticky = self.external.as_ref().filter(|s| s.active()).is_some_and(|source| {
             // (`None`: no styles to tell by now; the sync below decides.)
             self.style.engine_styled_for_layout(dom).is_some() && !source.has_sticky()
@@ -1385,8 +1388,12 @@ impl Layout {
                 return m.clone();
             }
         }
-        let map: FxHashMap<NodeId, ExternalSticky> =
-            source.sticky_elements().into_iter().filter_map(|(k, s)| Some((node_of(dom, k)?, s))).collect();
+        let mut map = SlotNodeMap::default();
+        for (k, s) in source.sticky_elements() {
+            if let Some(el) = node_of(dom, k) {
+                map.insert(el, s);
+            }
+        }
         let map = Rc::new(map);
         *self.sticky.borrow_mut() = Some((key, map.clone()));
         map
@@ -3559,7 +3566,7 @@ impl Layout {
         rect
     }
 
-    fn hit_test_scroll_offset(&self, dom: &Dom, el: NodeId, cache: &mut FxHashMap<NodeId, (f64, f64)>) -> (f64, f64) {
+    fn hit_test_scroll_offset(&self, dom: &Dom, el: NodeId, cache: &mut SlotNodeMap<(f64, f64)>) -> (f64, f64) {
         let Ok(mut current) = dom.check(el) else { return (0.0, 0.0) };
         let mut path = Vec::new();
         let mut offset = loop {
@@ -3849,7 +3856,7 @@ impl Layout {
         {
             let mut lazy = self.sticky_lazy.borrow_mut();
             if lazy.as_ref().is_none_or(|(k, _)| *k != key) {
-                *lazy = Some((key, FxHashMap::default()));
+                *lazy = Some((key, SlotNodeMap::default()));
             }
         }
         let sticky_of = |n: NodeId| -> Option<ExternalSticky> {
@@ -3869,20 +3876,20 @@ impl Layout {
         self.sticky_shift_with(dom, node, &sticky_of, &|n| self.layout_box(dom, n))
     }
 
-    fn sticky_shift_in(&self, dom: &Dom, sticky: &FxHashMap<NodeId, ExternalSticky>, node: NodeId) -> (f64, f64) {
+    fn sticky_shift_in(&self, dom: &Dom, sticky: &SlotNodeMap<ExternalSticky>, node: NodeId) -> (f64, f64) {
         let (x,y) = self.anchor_shift(dom,node);
         let (sx,sy) = self.sticky_only_shift_in(dom,sticky,node);
         (x+sx,y+sy)
     }
 
-    fn sticky_only_shift_in(&self, dom: &Dom, sticky: &FxHashMap<NodeId, ExternalSticky>, node: NodeId) -> (f64, f64) {
+    fn sticky_only_shift_in(&self, dom: &Dom, sticky: &SlotNodeMap<ExternalSticky>, node: NodeId) -> (f64, f64) {
         self.sticky_only_shift_until(dom, sticky, node, None)
     }
 
     fn sticky_only_shift_until(
         &self,
         dom: &Dom,
-        sticky: &FxHashMap<NodeId, ExternalSticky>,
+        sticky: &SlotNodeMap<ExternalSticky>,
         node: NodeId,
         stop_at: Option<NodeId>,
     ) -> (f64, f64) {
@@ -4182,25 +4189,22 @@ impl Layout {
 
     /// CSS stacking-context order, with source order breaking ties inside a
     /// layer. Computed once per box of `result` (see [`PaintChain`]).
-    fn paint_key(&self, dom: &Dom, result: &LayoutResult, el: NodeId) -> Rc<[PaintEntry]> {
+    fn paint_key(&self, dom: &Dom, result: &LayoutResult, el: NodeId) -> PaintKey {
         if let Some(key) = result.hit.borrow().keys.get(&el) {
             return key.clone();
         }
         let chain = self.paint_chain(dom, result, el);
         // Context backgrounds precede negative contexts, normal flow, positioned
         // zero-level content, then positive contexts. Nested contexts stay atomic.
-        let mut key: Vec<PaintEntry> = chain.contexts.to_vec();
-        if let Some(layer) = chain.positioned_layer {
-            key.push(layer);
-        }
-        if let Some(layer) = chain.float_layer {
-            key.push(layer);
-        }
         let own = chain.own_layer;
         // pyro: an in-flow box in the inline-content phase (`PaintChain::flow_phase`) paints over
         // the block backgrounds of its layer, after the boxes of the earlier phase.
-        key.push((if own { 0 } else { 2 }, if own { 0 } else { chain.flow_phase }, if own { 0 } else { result.get(el).map_or(0, |b| b.order) }));
-        let key: Rc<[PaintEntry]> = key.into();
+        let tail = (
+            if own { 0 } else { 2 },
+            if own { 0 } else { chain.flow_phase },
+            if own { 0 } else { result.get(el).map_or(0, |b| b.order) },
+        );
+        let key = chain.contexts.with_extra(chain.positioned_layer, chain.float_layer, tail);
         result.hit.borrow_mut().keys.insert(el, key.clone());
         key
     }
@@ -4214,7 +4218,7 @@ impl Layout {
         el: NodeId,
         order: u32,
         pstyle: &style::properties::ComputedValues,
-    ) -> Rc<[PaintEntry]> {
+    ) -> PaintKey {
         let mut state = self.paint_chain(dom, result, el);
         let pos = pstyle.get_box().position;
         let positioned = pos != PositionProperty::Static;
@@ -4242,9 +4246,7 @@ impl Layout {
                 z if z > 0 => 4,
                 _ => 3,
             };
-            let mut contexts = state.contexts.to_vec();
-            contexts.push((layer, z, order));
-            state.contexts = contexts.into();
+            state.contexts = state.contexts.push_entry((layer, z, order));
             state.positioned_layer = None;
             state.float_layer = None;
             state.own_layer = true;
@@ -4261,16 +4263,9 @@ impl Layout {
         } else {
             state.own_layer = false;
         }
-        let mut key: Vec<PaintEntry> = state.contexts.to_vec();
-        if let Some(layer) = state.positioned_layer {
-            key.push(layer);
-        }
-        if let Some(layer) = state.float_layer {
-            key.push(layer);
-        }
         let own = state.own_layer;
-        key.push((if own { 0 } else { 2 }, if own { 0 } else { state.flow_phase }, if own { 0 } else { order }));
-        key.into()
+        let tail = (if own { 0 } else { 2 }, if own { 0 } else { state.flow_phase }, if own { 0 } else { order });
+        state.contexts.with_extra(state.positioned_layer, state.float_layer, tail)
     }
 
     /// If `el` has a direct non-whitespace text child whose line boxes hold `(x, y)`, returns the
@@ -4285,7 +4280,7 @@ impl Layout {
         x: f64,
         y: f64,
         ignore_x: bool,
-    ) -> Option<Rc<[PaintEntry]>> {
+    ) -> Option<PaintKey> {
         let cached = result.hit.borrow().inline_text.get(&el).cloned();
         let entry = match cached {
             Some(v) => v,
@@ -4358,15 +4353,8 @@ impl Layout {
             return None;
         }
         let chain = self.paint_chain(dom, result, el);
-        let mut key: Vec<PaintEntry> = chain.contexts.to_vec();
-        if let Some(layer) = chain.positioned_layer {
-            key.push(layer);
-        }
-        if let Some(layer) = chain.float_layer {
-            key.push(layer);
-        }
-        key.push((2, 2, result.get(el).map_or(0, |b| b.order)));
-        Some(key.into())
+        let tail = (2, 2, result.get(el).map_or(0, |b| b.order));
+        Some(chain.contexts.with_extra(chain.positioned_layer, chain.float_layer, tail))
     }
 
     /// The paint-order state after `el`'s ancestor chain (up
@@ -4417,7 +4405,7 @@ impl Layout {
         // top layer, whatever its ancestors' stacking contexts. One empty
         // check when the top layer is empty.
         if let Some(rank) = dom.top_layer_rank(node).or_else(|| dom.open_select_picker_rank(node)) {
-            state.contexts = Rc::from([(5, rank as i32, 0)].as_slice());
+            state.contexts = PaintKey::from_slice(&[(5, rank as i32, 0)]);
             state.positioned_layer = None;
             state.float_layer = None;
             state.own_layer = true;
@@ -4425,12 +4413,11 @@ impl Layout {
         }
         let c = self.computed(dom, node);
         let positioned = c.position.is_positioned();
-        let floating = !positioned && self.style.stylo_style(dom, node).is_some_and(|s| s.get_box().float.is_floating());
-        let flex_or_grid_item = dom
-            .parent_element(node)
-            .ok()
-            .flatten()
-            .is_some_and(|parent| matches!(self.computed(dom, parent).display, Display::Flex | Display::Grid));
+        let floating = !positioned && c.floated;
+        let p = dom.w(node.idx).parent;
+        let flex_or_grid_item = p != NIL
+            && dom.n(p).is_element()
+            && matches!(self.computed(dom, dom.id_of(p)).display, Display::Flex | Display::Grid);
         let z = if positioned || flex_or_grid_item { c.z_index } else { None };
         let context = is_root
             || matches!(c.position, Position::Fixed | Position::Sticky)
@@ -4446,9 +4433,7 @@ impl Layout {
                     z if z > 0 => 4,
                     _ => 3,
                 };
-                let mut contexts = state.contexts.to_vec();
-                contexts.push((layer, z, order));
-                state.contexts = contexts.into();
+                state.contexts = state.contexts.push_entry((layer, z, order));
             }
             state.positioned_layer = None;
             state.float_layer = None;
@@ -4488,7 +4473,7 @@ impl Layout {
         x: f64,
         y: f64,
         ignore_x: bool,
-        no_clip_path: &mut rustc_hash::FxHashSet<NodeId>,
+        no_clip_path: &mut SlotNodeSet,
         mut client_rect: impl FnMut(NodeId) -> (Rect, (f64, f64)),
     ) -> bool {
         if no_clip_path.contains(&el) {
@@ -4593,7 +4578,9 @@ impl Layout {
             }
             current = dom.parent_element(node).ok().flatten();
         }
-        no_clip_path.extend(visited);
+        for id in visited {
+            no_clip_path.insert(id);
+        }
         false
     }
 
@@ -5266,7 +5253,7 @@ impl Layout {
         mut all: Option<&mut Vec<ListHit>>,
     ) -> Option<NodeId> {
         let inside = |r: &Rect| (ignore_x || (x >= r.x && x < r.x + r.width)) && y >= r.y && y < r.y + r.height;
-        let mut best: Option<(Rc<[PaintEntry]>, NodeId)> = None;
+        let mut best: Option<(PaintKey, NodeId)> = None;
         let mut best_depth: Option<(u64, f64)> = None;
         let source = self.external.as_ref().filter(|s| s.active());
         let may_pseudo = self.style.may_have_generated_before_after(dom);
@@ -5274,12 +5261,12 @@ impl Layout {
         let euler_guard = (dom.shadow_root_count() == 0)
             .then(|| dom.euler_cache.try_borrow().ok())
             .flatten();
-        let tv = dom.tree_version();
+        let tv = dom.topology_version();
         let doc_idx = self.document().idx;
         let euler = euler_guard
             .as_deref()
             .and_then(|opt| opt.as_ref())
-            .filter(|w| w.root == doc_idx && w.tree_version == tv);
+            .filter(|w| w.root == doc_idx && w.topology_version == tv);
         let contains = |a: NodeId, b: NodeId| -> bool {
             if let Some(w) = euler {
                 w.is_inclusive_ancestor(a, b)
@@ -5466,14 +5453,17 @@ impl Layout {
                     }
                 }
             }
-            if !ignore_x && !svg_viewport {
+            if !ignore_x && !svg_viewport && (may_pseudo || has_open_picker) {
                 for (which, pseudo) in [
                     (1u8, style::selector_parser::PseudoElement::Before),
                     (2u8, style::selector_parser::PseudoElement::After),
                     (3u8, style::selector_parser::PseudoElement::PickerSelect),
                 ] {
+                    if which < 3 && !may_pseudo {
+                        continue;
+                    }
                     if pseudo == style::selector_parser::PseudoElement::PickerSelect
-                        && !dom.is_select_picker_open(el)
+                        && (!has_open_picker || !dom.is_select_picker_open(el))
                     {
                         continue;
                     }
@@ -5547,7 +5537,7 @@ impl Layout {
         });
         if let (Some(list), Some(modal)) = (all, hit) {
             if list.is_empty() {
-                list.push(ListHit { key: Rc::from(Vec::<PaintEntry>::new()), el: modal, chain: vec![modal], is_pseudo: false, depth: None });
+                list.push(ListHit { key: PaintKey::default(), el: modal, chain: vec![modal], is_pseudo: false, depth: None });
             }
         }
         hit

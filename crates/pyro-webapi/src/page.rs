@@ -873,6 +873,9 @@ pub struct PageDom {
     load_layout_since: Cell<Option<std::time::Instant>>,
     /// pyro: the DOM version and style generation the load gate last laid the document out at.
     load_layout_version: Cell<(u64, u64)>,
+    pub(crate) has_animations_module: Cell<bool>,
+    pub(crate) has_view_transition_module: Cell<bool>,
+    pub(crate) named_fallback: RefCell<crate::window::NamedFallbackState>,
     /// pyro: when the document was made (its navigation committed): the load gate's safety cap
     /// counts from here.
     created: std::time::Instant,
@@ -2133,6 +2136,9 @@ impl PageDom {
             font_loads: Cell::new(0),
             load_layout_since: Cell::new(None),
             load_layout_version: Cell::new((0, 0)),
+            has_animations_module: Cell::new(false),
+            has_view_transition_module: Cell::new(false),
+            named_fallback: RefCell::new(crate::window::NamedFallbackState::default()),
             created: std::time::Instant::now(),
             used_font_families: RefCell::new(None),
             files: RefCell::new(FxHashMap::default()),
@@ -3927,6 +3933,41 @@ impl PageDom {
         pending && self.created.elapsed() < std::time::Duration::from_secs(10)
     }
 
+    fn has_layout_dependent_images(&self, dom: &Dom) -> bool {
+        let images = self.images.borrow();
+        if images.is_empty() {
+            return false;
+        }
+        let has_auto = |el: NodeId| {
+            dom.get_attribute(el, "sizes")
+                .ok()
+                .flatten()
+                .is_some_and(|s| s.split(',').next().is_some_and(|f| f.trim().eq_ignore_ascii_case("auto")))
+        };
+        images.keys().any(|&id| {
+            if !dom.is_alive(id) {
+                return false;
+            }
+            dom.get_attribute(id, "loading")
+                .ok()
+                .flatten()
+                .is_some_and(|l| l.eq_ignore_ascii_case("lazy"))
+                || has_auto(id)
+                || dom.parent(id).ok().flatten().is_some_and(|p| {
+                    dom.element(p).is_ok_and(|e| &*e.name.local == "picture")
+                        && dom.children(p).is_ok_and(|mut kids| {
+                            kids.any(|k| {
+                                dom.element(k).is_ok_and(|e| &*e.name.local == "source") && has_auto(k)
+                            })
+                        })
+                })
+        })
+    }
+
+    /// Whether the document may reference CSS images, `@font-face` fonts, or
+    /// CSS transitions/animations that require an eager pre-load layout pass.
+    /// When `false`, skipping `synced_geometry_source` avoids instantiating
+    /// Blitz/Stylo/Parley on pages that never query layout or take screenshots.
     /// Whether the document may reference CSS images, `@font-face` fonts, or
     /// CSS transitions/animations that require an eager pre-load layout pass.
     /// When `false`, skipping `synced_geometry_source` avoids instantiating

@@ -95,9 +95,9 @@ pub(crate) fn query_filtered(
         let req_any = filter.map_or(0, |f| f.required_any);
 
         if (req_all | req_any) != 0 {
-            let tv = dom.tree_version();
+            let tv = dom.topology_version();
             let euler_guard = dom.euler_cache.borrow();
-            if let Some(euler) = euler_guard.as_ref().filter(|w| w.root == root && w.tree_version == tv) {
+            if let Some(euler) = euler_guard.as_ref().filter(|w| w.root == root && w.topology_version == tv) {
                 let pre = euler.pre_order_slots();
                 let len = pre.len();
                 if len <= 1

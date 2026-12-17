@@ -47,13 +47,17 @@ impl DomAccess for DomRef {
         f(&self.borrow())
     }
 }
-struct Borrowed<'a>(RefCell<&'a mut Dom>);
-impl DomAccess for Borrowed<'_> {
+/// Exclusive zero-RefCell DOM access used by synchronous non-yielding parses
+/// (`parse_fragment_with`, `parse_document_with`), avoiding dynamic borrow
+/// checks on every `TreeSink` callback.
+struct DirectDom<'a>(Cell<Option<&'a mut Dom>>);
+impl DomAccess for DirectDom<'_> {
+    #[inline(always)]
     fn with<R>(&self, f: impl FnOnce(&mut Dom) -> R) -> R {
-        f(&mut self.0.borrow_mut())
-    }
-    fn with_ref<R>(&self, f: impl FnOnce(&Dom) -> R) -> R {
-        f(&*self.0.borrow())
+        let dom = self.0.take().expect("re-entrant DirectDom borrow");
+        let r = f(dom);
+        self.0.set(Some(dom));
+        r
     }
 }
 
@@ -93,8 +97,18 @@ struct Sink<A: DomAccess> {
     quirks: Cell<Option<QuirksMode>>,
     // html5ever keeps raw handles across script pauses, including detached elements.
     pins: RefCell<Vec<NodeId>>,
-    /// Real context document when the sink parses into a temporary arena document.
+    /// When false (non-yielding parses where no JS can run), skip per-node `add_ref` / `pins`.
+    pin_nodes: bool,
+    /// Per-slot cached element `(ns, local)` so `TreeSink::elem_name` avoids touching `Dom`.
+    elem_names: RefCell<Vec<Option<ElemNameRef>>>,
+    /// Per-template cached `template_contents` root so `get_template_contents` avoids touching `Dom`.
+    templates: RefCell<FxHashMap<u32, u32>>,
+    /// Real context document's registry for declarative shadow roots in fragments.
     fragment_document_registry: Option<RegistryAssociation>,
+    /// Direct fragment target `(frag_idx, synthetic_html_root, fragment_registry)` avoiding temp doc + `adopt_raw`.
+    fragment_target: Option<(u32, Rc<Cell<u32>>, RegistryAssociation)>,
+    /// Optional explicit declarative-shadow-root allowance (avoids querying `Dom`).
+    allow_dsd_override: Option<bool>,
     /// Open `<template shadowrootmode>` elements and the shadow roots their
     /// contents go to. Such a template stays out of the tree and keeps its
     /// own fragment, so collecting it never takes the host's root along.
@@ -108,11 +122,20 @@ struct Sink<A: DomAccess> {
 
 impl<A: DomAccess> Sink<A> {
     fn new(dom: A, doc: u32, elem_flags: u8, sync_custom: bool) -> Self {
-        let id = dom.with(|d| {
-            let id = d.id_of(doc);
-            d.add_ref(id).expect("parser document");
-            id
-        });
+        Self::new_with_pins(dom, doc, elem_flags, sync_custom, true)
+    }
+
+    fn new_with_pins(dom: A, doc: u32, elem_flags: u8, sync_custom: bool, pin_nodes: bool) -> Self {
+        let pins = if pin_nodes {
+            let id = dom.with(|d| {
+                let id = d.id_of(doc);
+                d.add_ref(id).expect("parser document");
+                id
+            });
+            vec![id]
+        } else {
+            Vec::new()
+        };
         Sink {
             dom,
             doc,
@@ -123,16 +146,31 @@ impl<A: DomAccess> Sink<A> {
             forwards: RefCell::new(FxHashMap::default()),
             patches: None,
             fragment_document_registry: None,
+            fragment_target: None,
+            allow_dsd_override: None,
             pending_custom: RefCell::new(Vec::new()),
             has_pending_custom: Cell::new(false),
             remapped_custom: RefCell::new(FxHashMap::default()),
             has_remapped_custom: Cell::new(false),
             quirks: Cell::new(None),
-            pins: RefCell::new(vec![id]),
+            pins: RefCell::new(pins),
+            pin_nodes,
+            elem_names: RefCell::new(Vec::new()),
+            templates: RefCell::new(FxHashMap::default()),
             declarative: RefCell::new(Vec::new()),
             selectedcontent: Cell::new(false),
             current_line: Cell::new(1),
         }
+    }
+
+    #[inline(always)]
+    fn cache_elem_name(&self, idx: u32, ns: &html5ever::Namespace, local: &html5ever::LocalName) {
+        let slot = idx as usize;
+        let mut names = self.elem_names.borrow_mut();
+        if slot >= names.len() {
+            names.resize_with(slot + 1, || None);
+        }
+        names[slot] = Some(ElemNameRef { ns: ns.clone(), local: local.clone() });
     }
 
     fn release_pins(&self) {
@@ -148,7 +186,9 @@ impl<A: DomAccess> Sink<A> {
             });
         }
         let pins = self.pins.take();
-        self.dom.with(|d| d.release_parser_pins(pins));
+        if !pins.is_empty() {
+            self.dom.with(|d| d.release_parser_pins(pins));
+        }
     }
 }
 
@@ -162,7 +202,7 @@ impl<A: DomAccess> Drop for Sink<A> {
 /// many times per token (scope and open-element checks). The two atoms are
 /// copied without the prefix: HTML's names are static atoms, so each copy
 /// and its drop is a tag test, inlined.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ElemNameRef {
     ns: html5ever::Namespace,
     local: html5ever::LocalName,
@@ -233,19 +273,39 @@ fn document_has_child(d: &Dom, doc: u32, pred: impl Fn(u32) -> bool) -> bool {
     false
 }
 
-fn assign_parser_registry(dom: &mut Dom, node: u32, parent: u32) {
+fn assign_parser_registry(
+    dom: &mut Dom,
+    node: u32,
+    parent: u32,
+    frag_reg: Option<(u32, RegistryAssociation)>,
+) {
     let Some(el) = dom.n_mut(node).element_mut() else { return };
     if el.take_parser_needs_registry() {
-        let registry = dom.parser_registry_for(node, parent);
+        let registry = match frag_reg {
+            Some((frag_idx, reg)) if parent == frag_idx => {
+                if el.attr("customelementregistry").is_some() {
+                    RegistryAssociation::Null
+                } else {
+                    reg
+                }
+            }
+            _ => dom.parser_registry_for(node, parent),
+        };
         dom.set_registry_idx(node, registry);
     }
 }
 
-fn insert_node(dom: &mut Dom, parent: u32, before: u32, child: NodeOrText<u32>) {
+fn insert_node(
+    dom: &mut Dom,
+    parent: u32,
+    before: u32,
+    child: NodeOrText<u32>,
+    frag_reg: Option<(u32, RegistryAssociation)>,
+) {
     match child {
         NodeOrText::AppendText(t) => append_text(dom, parent, before, &t),
         NodeOrText::AppendNode(n) => {
-            assign_parser_registry(dom, n, parent);
+            assign_parser_registry(dom, n, parent, frag_reg);
             if dom.n(n).parent != NIL {
                 dom.unlink_raw(n);
             }
@@ -319,10 +379,15 @@ impl<A: DomAccess> TreeSink for Sink<A> {
     }
     fn elem_name<'a>(&'a self, target: &'a u32) -> ElemNameRef {
         let target = self.resolve_handle(*target);
-        self.dom.with_ref(|d| {
+        if let Some(Some(cached)) = self.elem_names.borrow().get(target as usize) {
+            return cached.clone();
+        }
+        let fetched = self.dom.with_ref(|d| {
             let name = &d.n(target).element().expect("element").name;
             ElemNameRef { ns: name.ns.clone(), local: name.local.clone() }
-        })
+        });
+        self.cache_elem_name(target, &fetched.ns, &fetched.local);
+        fetched
     }
     fn create_element(&self, name: QualName, mut attrs: Vec<Attribute>, flags: ElementFlags) -> u32 {
         if let Some(filter) = &self.filter {
@@ -473,6 +538,9 @@ impl<A: DomAccess> TreeSink for Sink<A> {
         if let Some(d) = self.declarative.borrow().iter().rev().find(|d| d.0 == target) {
             return d.1;
         }
+        if let Some(&contents) = self.templates.borrow().get(&target) {
+            return contents;
+        }
         self.dom.with(|d| d.n(target).element().map(|e| e.template_contents()).unwrap_or(NIL))
     }
     fn same_node(&self, x: &u32, y: &u32) -> bool {
@@ -486,6 +554,9 @@ impl<A: DomAccess> TreeSink for Sink<A> {
             H5Quirks::NoQuirks => QuirksMode::NoQuirks,
         };
         self.quirks.set(Some(q));
+        if self.fragment_target.is_some() {
+            return;
+        }
         self.dom.with(|d| {
             if let NodeKind::Document(dd) = &mut d.n_mut(self.doc).kind {
                 dd.quirks = q;
@@ -547,7 +618,7 @@ impl<A: DomAccess> TreeSink for Sink<A> {
                     None => (parent, sibling),
                 };
                 if !cannot_insert(d, target, &new_node) {
-                    insert_node(d, target, before, new_node);
+                    insert_node(d, target, before, new_node, self.frag_reg_ctx());
                 }
             }
             d.custom_reactions_queued() || d.has_upgrade_candidates()
@@ -629,6 +700,9 @@ impl<A: DomAccess> TreeSink for Sink<A> {
             if d.n(target).parent != NIL {
                 d.unlink_raw(target);
             }
+            if !self.pin_nodes {
+                d.release_candidate(target);
+            }
         });
     }
     fn reparent_children(&self, node: &u32, new_parent: &u32) {
@@ -651,7 +725,8 @@ impl<A: DomAccess> TreeSink for Sink<A> {
         }
     }
     fn allow_declarative_shadow_roots(&self, _intended_parent: &u32) -> bool {
-        self.dom.insertion_position().is_some() || self.dom.with(|d| d.allows_declarative_shadow_roots(self.doc))
+        self.allow_dsd_override
+            .unwrap_or_else(|| self.dom.insertion_position().is_some() || self.dom.with(|d| d.allows_declarative_shadow_roots(self.doc)))
     }
     fn attach_declarative_shadow(&self, host: &u32, template: &u32, attrs: &[Attribute]) -> bool {
         if self.stream_invalid() { return false; }
@@ -711,6 +786,9 @@ impl<A: DomAccess> TreeSink for Sink<A> {
             }
             Some(sr)
         }) else { return false };
+        if !self.pin_nodes {
+            self.dom.with(|d| d.release_candidate(*template));
+        }
         self.declarative.borrow_mut().push((*template, root));
         true
     }
@@ -768,6 +846,17 @@ impl<A: DomAccess> Sink<A> {
                 before = position.before;
             }
         }
+        if let Some((frag, root, _)) = &self.fragment_target {
+            if parent == self.doc {
+                if let NodeOrText::AppendNode(node) = child {
+                    root.set(node);
+                }
+                return;
+            }
+            if parent == root.get() {
+                parent = *frag;
+            }
+        }
         if self.filter.is_some() && (parent != self.doc || self.filter_document) {
             match self.filter_child(&child) {
                 ChildFilter::Keep => {}
@@ -778,11 +867,16 @@ impl<A: DomAccess> Sink<A> {
                 }
             }
         }
+        let frag_reg = self.frag_reg_ctx();
+        let patches_doc = self.fragment_target.as_ref().map_or(self.doc, |(frag, _, _)| *frag);
         if let Some(patches) = &self.patches {
             let mut patches = patches.borrow_mut();
             (parent, before) = self.dom.with(|d| patches.insertion(d, parent, before));
             if let NodeOrText::AppendNode(node) = &child {
-                if self.dom.with(|d| patches.prepare(d, self.doc, parent, *node)) {
+                if self.dom.with(|d| patches.prepare(d, patches_doc, parent, *node)) {
+                    if !self.pin_nodes {
+                        self.dom.with(|d| d.release_candidate(*node));
+                    }
                     return;
                 }
             }
@@ -797,7 +891,7 @@ impl<A: DomAccess> Sink<A> {
             let before = if before != NIL && d.n(before).parent != parent { NIL } else { before };
             let _ = settled;
             if !cannot_insert(d, parent, &child) {
-                insert_node(d, parent, before, child);
+                insert_node(d, parent, before, child, frag_reg);
             }
             d.custom_reactions_queued() || d.has_upgrade_candidates()
         });
@@ -821,6 +915,9 @@ impl<A: DomAccess> Sink<A> {
                         // live document's registry or start document resources.
                         let inert = d.inert_doc_for_pub(d.n(*id).owner_doc);
                         d.adopt_raw(*id, inert);
+                    }
+                    if !self.pin_nodes {
+                        d.release_candidate(*id);
                     }
                     ChildFilter::Drop
                 }
@@ -871,13 +968,14 @@ impl<A: DomAccess> Sink<A> {
             return;
         }
         self.forwards.borrow_mut().insert(replaced, (parent, before));
+        let frag_reg = self.frag_reg_ctx();
         let queued = self.dom.with(|d| {
             let kids: Vec<u32> = d.child_idx_iter(replaced).collect();
             for kid in kids {
                 let child = NodeOrText::AppendNode(kid);
                 let before = if before != NIL && d.n(before).parent != parent { NIL } else { before };
                 if !cannot_insert(d, parent, &child) {
-                    insert_node(d, parent, before, child);
+                    insert_node(d, parent, before, child, frag_reg);
                 }
             }
             d.custom_reactions_queued() || d.has_upgrade_candidates()
@@ -890,6 +988,11 @@ impl<A: DomAccess> Sink<A> {
     #[inline]
     fn stream_invalid(&self) -> bool {
         self.dom.insertion_position().is_some_and(|p| self.dom.with(|d| p.invalid(d)))
+    }
+
+    #[inline(always)]
+    fn frag_reg_ctx(&self) -> Option<(u32, RegistryAssociation)> {
+        self.fragment_target.as_ref().map(|(frag, _, reg)| (*frag, *reg))
     }
 
     fn doc_owner(&self, d: &Dom) -> u32 {
@@ -994,12 +1097,16 @@ impl<A: DomAccess> Sink<A> {
             // Until `pop` (`Dom::resources_element_popped`).
             el.flags |= crate::node::element_flags::STYLE_PARSING;
         }
+        let cached_ns = el.name.ns.clone();
+        let cached_local = el.name.local.clone();
         let i = d.alloc_raw(NodeKind::Element(el), owner);
+        self.cache_elem_name(i, &cached_ns, &cached_local);
         d.track_removal_node(i, track_iframe, track_resource);
         if template {
             let inert = d.inert_doc_for_pub(owner);
             let frag = d.alloc_raw(NodeKind::Fragment(FragmentData::new(i, None, 0)), inert);
             d.n_mut(i).element_mut().unwrap().set_template_contents(frag);
+            self.templates.borrow_mut().insert(i, frag);
         }
         if has_inline_handler {
             d.note_inline_handlers(i);
@@ -1010,9 +1117,11 @@ impl<A: DomAccess> Sink<A> {
         if is_details {
             d.details_created(i);
         }
-        let id = d.id_of(i);
-        d.add_ref(id).expect("new parser element");
-        self.pins.borrow_mut().push(id);
+        if self.pin_nodes {
+            let id = d.id_of(i);
+            d.add_ref(id).expect("new parser element");
+            self.pins.borrow_mut().push(id);
+        }
         i
     }
 
@@ -1086,7 +1195,7 @@ impl<A: DomAccess> Sink<A> {
         };
         let attrs: Vec<(QualName, String)> = attrs.into_iter().map(|a| (a.name, a.value.to_string())).collect();
         let hooks = self.dom.with(|d| {
-            assign_parser_registry(d, placeholder, parent);
+            assign_parser_registry(d, placeholder, parent, self.frag_reg_ctx());
             // No registry (a `customelementregistry` attribute, or a parent without one): no definition to look up.
             if d.has_explicit_null_registry(placeholder) {
                 return None;
@@ -1544,7 +1653,7 @@ impl DocumentParser {
     /// no-quirks mode (html5ever's iframe srcdoc rule), for a synthesized document.
     fn new_with(dom: DomRef, doc: NodeId, scripting: bool, no_doctype_no_quirks: bool) -> DomResult<Self> {
         let d = dom.borrow().check(doc)?;
-        let sink = Sink::new(dom.clone(), d, element_flags::PARSER_INSERTED, scripting);
+        let sink = Sink::new_with_pins(dom.clone(), d, element_flags::PARSER_INSERTED, scripting, scripting);
         let tb_opts =
             TreeBuilderOpts { scripting_enabled: scripting, iframe_srcdoc: no_doctype_no_quirks, ..Default::default() };
         let tb = TreeBuilder::new(sink, tb_opts);
@@ -1966,46 +2075,62 @@ enum InertDocumentMode {
 }
 
 fn parse_document_with(dom: &DomRef, url: &str, html: &str, mode: InertDocumentMode, filter: Option<Rc<FragmentFilter>>) -> NodeId {
-    let doc = {
-        let mut d = dom.borrow_mut();
-        let doc = d.create_document(crate::node::DocumentKind::Html, url);
-        d.set_allow_declarative_shadow_roots(doc, mode == InertDocumentMode::DeclarativeShadowRoots).expect("fresh document");
-        if mode == InertDocumentMode::DomParser && html.as_bytes().windows(8).any(|w| w.eq_ignore_ascii_case(b"<details")) {
-            d.queue_details_toggles_of_parsed_document(doc);
-        }
-        doc
-    };
-    let mut p = DocumentParser::new(dom.clone(), doc, false).expect("fresh document");
+    let mut d = dom.borrow_mut();
+    let doc = d.create_document(crate::node::DocumentKind::Html, url);
+    d.set_allow_declarative_shadow_roots(doc, mode == InertDocumentMode::DeclarativeShadowRoots).expect("fresh document");
+    if mode == InertDocumentMode::DomParser && html.as_bytes().windows(8).any(|w| w.eq_ignore_ascii_case(b"<details")) {
+        d.queue_details_toggles_of_parsed_document(doc);
+    }
+    let doc_idx = doc.idx;
+    let html = html.strip_prefix('\u{feff}').unwrap_or(html);
+    let mut sink = Sink::new_with_pins(DirectDom(Cell::new(Some(&mut *d))), doc_idx, element_flags::PARSER_INSERTED, false, false);
     if filter.is_some() {
-        p.tok.sink.sink.filter = filter;
-        p.tok.sink.sink.filter_document = true;
-        install_formatting_filter(&mut p.tok.sink);
+        sink.filter = filter;
+        sink.filter_document = true;
+    }
+    let tb_opts = TreeBuilderOpts { scripting_enabled: false, iframe_srcdoc: false, ..Default::default() };
+    let mut tb = TreeBuilder::new(sink, tb_opts);
+    if sink_has_filter(&tb.sink) {
+        install_formatting_filter(&mut tb);
     }
     if mode == InertDocumentMode::DomParser && html.contains("<?") {
-        enable_inline_patches(&mut p.tok.sink, true);
+        enable_inline_patches(&mut tb, true);
+    }
+    let tok = Tokenizer::new(tb, TokenizerOpts { discard_bom: false, ..Default::default() });
+    let input = BufferQueue::default();
+    if !html.is_empty() {
+        input.push_back(StrTendril::from_slice(html));
     }
     // Scripts are not executed here; html5ever still yields after each
     // </script>, so keep resuming until the input is drained.
-    let mut step = p.feed(html);
-    while let ParseStep::Script(script) = step {
-        if mode == InertDocumentMode::DomParser {
-            // HTML's script preparation marks connected, nonempty scripts
-            // of a recognized type started before checking scripting enabled.
-            // A deep import copies this flag. Empty/data scripts remain reusable.
-            let mut d = dom.borrow_mut();
-            let info = d.script_info(script).expect("parser yielded script");
-            let supported = info.kind != crate::script::ScriptKind::Data
-                || d.element(script).unwrap().attr("type").is_some_and(|t| t.eq_ignore_ascii_case("speculationrules"));
-            if supported && (info.src.is_some() || !info.inline_text.is_empty()) && d.is_connected(script).unwrap() {
-                d.mark_script_started(script).unwrap();
-            } else {
-                d.clear_parser_inserted(script).unwrap();
+    loop {
+        match tok.feed(&input) {
+            TokenizerResult::Script(script) => {
+                if mode == InertDocumentMode::DomParser {
+                    let script_id = tok.sink.sink.dom.with(|d| d.id_of(script));
+                    tok.sink.sink.dom.with(|d| {
+                        let info = d.script_info(script_id).expect("parser yielded script");
+                        let supported = info.kind != crate::script::ScriptKind::Data
+                            || d.element(script_id).unwrap().attr("type").is_some_and(|t| t.eq_ignore_ascii_case("speculationrules"));
+                        if supported && (info.src.is_some() || !info.inline_text.is_empty()) && d.is_connected(script_id).unwrap() {
+                            d.mark_script_started(script_id).unwrap();
+                        } else {
+                            d.clear_parser_inserted(script_id).unwrap();
+                        }
+                    });
+                }
             }
+            TokenizerResult::EncodingIndicator(_) => continue,
+            TokenizerResult::Done => break,
         }
-        step = p.resume();
     }
-    p.end();
+    tok.end();
     doc
+}
+
+#[inline]
+fn sink_has_filter<A: DomAccess>(sink: &Sink<A>) -> bool {
+    sink.filter.is_some()
 }
 
 /// Parses response bytes into a new HTML document (no script execution), with
@@ -2198,40 +2323,27 @@ fn parse_fragment_with(
     if dom.n(ctx).element().is_some_and(|e| e.template_contents() != NIL) {
         opts.tree_builder.scripting_enabled = false;
     }
-    // Temporary document for the parser; nodes are adopted into `owner`.
-    let tmp_id = dom.create_document(crate::node::DocumentKind::Html, "about:blank");
-    if let Ok(owner_base) = dom.document_base_url(owner_id).map(str::to_owned) {
-        let _ = dom.set_document_base_url(tmp_id, Some(&owner_base));
-    }
-    dom.set_allow_declarative_shadow_roots(tmp_id, matches!(mode, FragmentMode::Modern { .. }))?;
-    let tmp = tmp_id.idx;
     let registry = if dom.n(ctx).element().is_some_and(|e| e.template_contents() != NIL) {
         RegistryAssociation::Null
     } else {
         dom.registry_association(registry_source)?
     };
-    // The parser's synthetic root receives this association. For the common
-    // global case this also avoids storing a registry on each temporary node.
-    if registry == RegistryAssociation::Default {
-        if let NodeKind::Document(d) = &mut dom.n_mut(tmp).kind { d.has_global_registry = true; }
-    }
-    dom.set_registry_idx(tmp, registry);
-    dom.make_fragment_parse_host(tmp);
     let flags = element_flags::FRAGMENT_PARSED | element_flags::SCRIPT_ALREADY_STARTED;
 
     // The fragment context is inspected by the tree builder but is never on
     // the stack of open elements. Its namespace, integration-point attributes
     // and nearest inclusive ancestor form all come from the caller's tree.
     let context = if body_context {
-        dom.create_element_raw(tmp_id, QualName::new(None, ns!(html), local_name!("body")))?.idx
+        dom.create_element_raw(owner_id, QualName::new(None, ns!(html), local_name!("body")))?.idx
     } else {
         ctx
     };
     let form = fragment_form(dom, context);
+    let frag = dom.create_fragment(owner_id)?;
+    let synth_root = Rc::new(Cell::new(NIL));
+    let prev_frag_owner = dom.fragment_parse_owner;
+    dom.fragment_parse_owner = owner;
     {
-        // The detached parser cannot see markers outside its output. Without
-        // a PI opener in the input there can be no target, so keep the ordinary
-        // parser path for fragments without processing instructions.
         let patches_enabled = ((matches!(
             mode,
             FragmentMode::Setter | FragmentMode::Insertion | FragmentMode::Range
@@ -2240,10 +2352,16 @@ fn parse_fragment_with(
             && (!scripts || mode == FragmentMode::Range)
             && (html.contains("<?") || html.contains("for"))
             && !dom.is_xml_document(owner_id);
+        let ctx_name = dom.n(context).element().map(|e| (e.name.ns.clone(), e.name.local.clone()));
         let document_registry = dom.registry_idx(owner);
-        let mut sink = Sink::new(Borrowed(RefCell::new(&mut *dom)), tmp, flags, false);
+        let mut sink = Sink::new_with_pins(DirectDom(Cell::new(Some(&mut *dom))), owner, flags, false, false);
         sink.fragment_document_registry = Some(document_registry);
+        sink.fragment_target = Some((frag.idx, synth_root.clone(), registry));
+        sink.allow_dsd_override = Some(matches!(mode, FragmentMode::Modern { .. }));
         sink.filter = filter;
+        if let Some((ns, local)) = ctx_name {
+            sink.cache_elem_name(context, &ns, &local);
+        }
         let scripting = opts.tree_builder.scripting_enabled;
         let mut parser = html5ever::driver::parse_fragment_for_element(sink, opts, context, scripting, form);
         install_formatting_filter(&mut parser.tokenizer.sink);
@@ -2271,19 +2389,12 @@ fn parse_fragment_with(
             parser.one(StrTendril::from_slice(html));
         }
     }
-    let root_html = dom.n(tmp).first_child;
-    let frag = dom.create_fragment(owner_id)?;
-    if root_html != NIL {
-        let kids: Vec<u32> = dom.child_idx_iter(root_html).collect();
-        for k in kids {
-            dom.unlink_raw(k);
-            dom.adopt_raw(k, owner);
-            dom.link_raw(k, frag.idx, NIL);
-        }
-    }
+    dom.fragment_parse_owner = prev_frag_owner;
+    let synthetic_root = synth_root.get();
     dom.upgrades_after_fragment_parse(frag.idx);
-    // Only the synthetic fallback context belongs to this parse.
-    dom.release_candidate(tmp);
+    if synthetic_root != NIL {
+        dom.release_candidate(synthetic_root);
+    }
     if body_context {
         dom.release_candidate(context);
     }

@@ -138,7 +138,7 @@ impl EulerEntry {
 #[derive(Debug)]
 pub struct EulerWalk {
     pub(crate) root: u32,
-    pub(crate) tree_version: u64,
+    pub(crate) topology_version: u64,
     entries: Vec<EulerEntry>,
     pre_order: Vec<u32>,
 }
@@ -195,7 +195,7 @@ impl EulerWalk {
             }
         }
 
-        EulerWalk { root, tree_version: dom.tree_version(), entries, pre_order }
+        EulerWalk { root, topology_version: dom.topology_version(), entries, pre_order }
     }
 
     /// Number of nodes in the rooted walk.
@@ -379,7 +379,7 @@ impl Dom {
         let Some(mut euler) = self.euler_cache.get_mut().take() else {
             return;
         };
-        if euler.tree_version != self.tree_version() {
+        if euler.topology_version != self.topology_version() {
             // Stale walk from an earlier tree structure: drop it instead of
             // walking live parent pointers against an outdated entries table.
             self.has_euler_cache.set(false);
@@ -406,14 +406,46 @@ impl Dom {
         *self.euler_cache.get_mut() = Some(euler);
     }
 
+    /// Incrementally updates cached `EulerWalk::subtree_mask` after a character-data edit on `i`.
+    #[inline]
+    pub(crate) fn euler_after_text(&mut self, i: u32, non_empty: bool) {
+        if !non_empty {
+            return;
+        }
+        let Some(mut euler) = self.euler_cache.get_mut().take() else {
+            return;
+        };
+        if euler.topology_version != self.topology_version() {
+            return;
+        }
+        if euler.entries.get(i as usize).is_some_and(|e| e.is_present()) {
+            let root = euler.root;
+            let mut cur = i;
+            while cur != NIL {
+                let Some(entry) = euler.entries.get_mut(cur as usize) else {
+                    break;
+                };
+                if (entry.subtree_mask & subtree_bits::HAS_TEXT) != 0 {
+                    break;
+                }
+                entry.subtree_mask |= subtree_bits::HAS_TEXT;
+                if cur == root {
+                    break;
+                }
+                cur = self.w(cur).parent;
+            }
+        }
+        *self.euler_cache.get_mut() = Some(euler);
+    }
+
     /// Returns a borrowed reference to the cached [`EulerWalk`] rooted at `root`,
-    /// building it lazily in O(N) if absent or stale (`tree_version` changed).
+    /// building it lazily in O(N) if absent or stale (`topology_version` changed).
     pub fn euler_walk(&self, root: NodeId) -> DomResult<std::cell::Ref<'_, EulerWalk>> {
         let r = self.check(root)?;
-        let tv = self.tree_version();
+        let tv = self.topology_version();
         let needs_build = {
             let guard = self.euler_cache.borrow();
-            !matches!(&*guard, Some(w) if w.root == r && w.tree_version == tv)
+            !matches!(&*guard, Some(w) if w.root == r && w.topology_version == tv)
         };
         if needs_build {
             let built = EulerWalk::build(self, r);
@@ -1960,10 +1992,10 @@ impl<'a> Cx<'a> {
                     }
                 }
             } else {
-                let tv = self.dom.tree_version();
+                let tv = self.dom.topology_version();
                 let euler_guard = self.dom.euler_cache.borrow();
                 if let Some(euler) = euler_guard.as_ref() {
-                    if euler.tree_version == tv {
+                    if euler.topology_version == tv {
                         if let Some(entry) = euler.entry_by_idx(idx) {
                             if (entry.subtree_mask & req_mask) != req_mask {
                                 return false;
@@ -2332,18 +2364,112 @@ impl Dom {
                         return;
                     }
                 }
+                SingleFast::TagAndAttrEq { mask, expected, local: Some(local), attr_name, attr_val } => {
+                    let (mask, expected) = (*mask, *expected);
+                    let want_val = &**attr_val;
+                    let local_str: &str = local;
+                    let lower_owned;
+                    let lower = if !local_str.bytes().any(|b| b.is_ascii_uppercase()) {
+                        local_str
+                    } else {
+                        lower_owned = local_str.to_ascii_lowercase();
+                        &lower_owned
+                    };
+                    let walk = self.walk_slice();
+                    if self
+                        .with_selector_index(start, |idx| {
+                            for &cur in idx.by_tag_lower(lower) {
+                                if (walk[cur as usize].sum & mask) == expected {
+                                    if let NodeKind::Element(e) = &self.n(cur).kind {
+                                        let tag_ok = e.name.local == *local
+                                            || (cx.html_doc
+                                                && e.name.ns == ns!(svg)
+                                                && e.name.local.eq_ignore_ascii_case(local));
+                                        if tag_ok
+                                            && e.attrs.iter().any(|a| {
+                                                a.name.local == *attr_name && a.name.ns == ns!() && &*a.value == want_val
+                                            })
+                                            && !found(cur)
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                        .is_some()
+                    {
+                        return;
+                    }
+                }
+                SingleFast::ChildTwo { subj_mask, subj_exp, parent_mask, parent_exp } => {
+                    let subj = &list.selectors[0].compounds[0];
+                    let subj_class = (!cx.quirks).then(|| subj.classes.first()).flatten();
+                    let subj_local = subj.local.as_ref().filter(|n| !n.mixed_case).map(|n| &n.lower);
+                    if subj_class.is_some() || subj_local.is_some() {
+                        let (subj_mask, subj_exp) = (*subj_mask, *subj_exp);
+                        let (parent_mask, parent_exp) = (*parent_mask, *parent_exp);
+                        let parent_c = &list.selectors[0].compounds[1];
+                        let walk = self.walk_slice();
+                        if self
+                            .with_selector_index(start, |idx| {
+                                let candidates: &[u32] = if let (Some(cls), Some(loc)) = (subj_class, subj_local) {
+                                    let by_c = idx.by_class(cls);
+                                    let by_t = idx.by_tag_lower(loc);
+                                    if by_c.len() <= by_t.len() { by_c } else { by_t }
+                                } else if let Some(cls) = subj_class {
+                                    idx.by_class(cls)
+                                } else {
+                                    idx.by_tag_lower(subj_local.unwrap())
+                                };
+                                let mut last_parent = NIL;
+                                let mut last_parent_ok = false;
+                                for &cur in candidates {
+                                    let w = walk[cur as usize];
+                                    if (w.sum & subj_mask) != subj_exp {
+                                        continue;
+                                    }
+                                    let p = w.parent;
+                                    if p == NIL {
+                                        continue;
+                                    }
+                                    let parent_ok = if p == last_parent {
+                                        last_parent_ok
+                                    } else {
+                                        let pw = walk[p as usize];
+                                        let ok = (pw.sum & parent_mask) == parent_exp
+                                            && matches!(&self.n(p).kind, NodeKind::Element(pe) if cx.compound(parent_c, p, pe));
+                                        last_parent = p;
+                                        last_parent_ok = ok;
+                                        ok
+                                    };
+                                    if parent_ok {
+                                        if let NodeKind::Element(se) = &self.n(cur).kind {
+                                            if cx.compound(subj, cur, se) && !found(cur) {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            })
+                            .is_some()
+                        {
+                            return;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
-        // If an `EulerWalk` is already warm for `start` at the current `tree_version` and
+        // If an `EulerWalk` is already warm for `start` at the current `topology_version` and
         // `required_all | required_any` can prune subtrees, walk `pre_order` linearly and
         // skip entire non-matching subtrees in O(1) with specialized register-hoisted loops.
         let req_all = list.required_all;
         let req_any = list.required_any;
         if (req_all | req_any) != 0 {
-            let tv = self.tree_version();
+            let tv = self.topology_version();
             let euler_guard = self.euler_cache.borrow();
-            if let Some(euler) = euler_guard.as_ref().filter(|w| w.root == start && w.tree_version == tv) {
+            if let Some(euler) = euler_guard.as_ref().filter(|w| w.root == start && w.topology_version == tv) {
                 self.fast_select_euler(start, list, &cx, euler, &mut found);
                 return;
             }
