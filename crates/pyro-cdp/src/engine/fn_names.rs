@@ -63,13 +63,13 @@ fn anonymous_functions(source: &str) -> Option<Vec<Func>> {
 
 // ---------------------------------------------------------------- lexer
 
-#[derive(Clone, Debug, PartialEq)]
-enum K {
-    Ident(String),
-    Private(String),
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum K<'a> {
+    Ident(&'a str),
+    Private(&'a str),
     Punct(&'static str),
-    Str(String),
-    Num(String),
+    Str(&'a str),
+    Num(&'a str),
     Regex,
     /// A template's text from its opening backtick (`head`) or a `}`, up to
     /// `${` or its closing backtick (`tail`).
@@ -80,9 +80,9 @@ enum K {
     Eof,
 }
 
-#[derive(Clone, Debug)]
-struct Tok {
-    k: K,
+#[derive(Clone, Copy, Debug)]
+struct Tok<'a> {
+    k: K<'a>,
     start: u32,
     /// Exclusive, UTF-16.
     end: u32,
@@ -90,191 +90,526 @@ struct Tok {
     nl: bool,
 }
 
-const PUNCTS: &[&str] = &[
-    ">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "??=", "=>", "==", "!=", "<=", ">=", "&&",
-    "||", "??", "?.", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "**", "<<", ">>", "{", "}", "(", ")",
-    "[", "]", ";", ",", "<", ">", "+", "-", "*", "/", "%", "&", "|", "^", "!", "~", "?", ":", "=", ".", "@",
-];
+#[inline]
+fn is_regex_after_word(w: &str) -> bool {
+    matches!(
+        w,
+        "return"
+            | "typeof"
+            | "instanceof"
+            | "in"
+            | "of"
+            | "new"
+            | "delete"
+            | "void"
+            | "throw"
+            | "case"
+            | "do"
+            | "else"
+            | "yield"
+            | "await"
+    )
+}
 
-const REGEX_AFTER_WORD: &[&str] = &[
-    "return",
-    "typeof",
-    "instanceof",
-    "in",
-    "of",
-    "new",
-    "delete",
-    "void",
-    "throw",
-    "case",
-    "do",
-    "else",
-    "yield",
-    "await",
-];
-
+#[inline]
 fn is_line_terminator(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
+#[inline]
+fn is_ascii_id_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'$' || b == b'_' || b == b'\\'
+}
+
+#[inline]
+fn is_ascii_id_part(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'$' || b == b'_' || b == b'\\'
+}
+
+#[inline]
 fn is_id_start(c: char) -> bool {
     c == '$' || c == '_' || c == '\\' || c.is_alphabetic()
 }
 
+#[inline]
 fn is_id_part(c: char) -> bool {
     is_id_start(c) || c.is_alphanumeric() || c == '\u{200c}' || c == '\u{200d}'
 }
 
-fn lex(source: &str) -> Option<Vec<Tok>> {
-    let chars: Vec<char> = source.chars().collect();
-    // UTF-16 offset of each char (and of the end).
-    let mut at = Vec::with_capacity(chars.len() + 1);
-    let mut o = 0u32;
-    for c in &chars {
-        at.push(o);
-        o += c.len_utf16() as u32;
-    }
-    at.push(o);
-    let mut out: Vec<Tok> = Vec::new();
+#[inline]
+fn match_punct(b: &[u8]) -> Option<&'static str> {
+    let c0 = *b.first()?;
+    let c1 = b.get(1).copied().unwrap_or(0);
+    let c2 = b.get(2).copied().unwrap_or(0);
+    let c3 = b.get(3).copied().unwrap_or(0);
+    Some(match c0 {
+        b'{' => "{",
+        b'}' => "}",
+        b'(' => "(",
+        b')' => ")",
+        b'[' => "[",
+        b']' => "]",
+        b';' => ";",
+        b',' => ",",
+        b':' => ":",
+        b'~' => "~",
+        b'@' => "@",
+        b'.' => {
+            if c1 == b'.' && c2 == b'.' {
+                "..."
+            } else {
+                "."
+            }
+        }
+        b'=' => match c1 {
+            b'=' => {
+                if c2 == b'=' {
+                    "==="
+                } else {
+                    "=="
+                }
+            }
+            b'>' => "=>",
+            _ => "=",
+        },
+        b'!' => {
+            if c1 == b'=' {
+                if c2 == b'=' {
+                    "!=="
+                } else {
+                    "!="
+                }
+            } else {
+                "!"
+            }
+        }
+        b'<' => match c1 {
+            b'<' => {
+                if c2 == b'=' {
+                    "<<="
+                } else {
+                    "<<"
+                }
+            }
+            b'=' => "<=",
+            _ => "<",
+        },
+        b'>' => match c1 {
+            b'>' => match c2 {
+                b'>' => {
+                    if c3 == b'=' {
+                        ">>>="
+                    } else {
+                        ">>>"
+                    }
+                }
+                b'=' => ">>=",
+                _ => ">>",
+            },
+            b'=' => ">=",
+            _ => ">",
+        },
+        b'+' => match c1 {
+            b'+' => "++",
+            b'=' => "+=",
+            _ => "+",
+        },
+        b'-' => match c1 {
+            b'-' => "--",
+            b'=' => "-=",
+            _ => "-",
+        },
+        b'*' => match c1 {
+            b'*' => {
+                if c2 == b'=' {
+                    "**="
+                } else {
+                    "**"
+                }
+            }
+            b'=' => "*=",
+            _ => "*",
+        },
+        b'/' => {
+            if c1 == b'=' {
+                "/="
+            } else {
+                "/"
+            }
+        }
+        b'%' => {
+            if c1 == b'=' {
+                "%="
+            } else {
+                "%"
+            }
+        }
+        b'&' => match c1 {
+            b'&' => {
+                if c2 == b'=' {
+                    "&&="
+                } else {
+                    "&&"
+                }
+            }
+            b'=' => "&=",
+            _ => "&",
+        },
+        b'|' => match c1 {
+            b'|' => {
+                if c2 == b'=' {
+                    "||="
+                } else {
+                    "||"
+                }
+            }
+            b'=' => "|=",
+            _ => "|",
+        },
+        b'^' => {
+            if c1 == b'=' {
+                "^="
+            } else {
+                "^"
+            }
+        }
+        b'?' => match c1 {
+            b'?' => {
+                if c2 == b'=' {
+                    "??="
+                } else {
+                    "??"
+                }
+            }
+            // `a?.5:b` is a conditional.
+            b'.' if !c2.is_ascii_digit() => "?.",
+            _ => "?",
+        },
+        _ => return None,
+    })
+}
+
+fn lex<'a>(source: &'a str) -> Option<Vec<Tok<'a>>> {
+    let b = source.as_bytes();
+    let len = b.len();
+    let mut out: Vec<Tok<'a>> = Vec::with_capacity((len / 4).max(16));
     // `true` for a `${` whose `}` resumes a template.
     let mut braces: Vec<bool> = Vec::new();
-    let mut i = 0;
+    let mut i = 0usize;
+    let mut u16_pos = 0u32;
     let mut nl = false;
-    // Scans template text from `i` (after a backtick or `}`): the index after
-    // the closing backtick or `${`, and whether it was the backtick.
-    let template = |mut i: usize| -> Option<(usize, bool)> {
-        while i < chars.len() {
-            match chars[i] {
-                '\\' => i += 2,
-                '`' => return Some((i + 1, true)),
-                '$' if chars.get(i + 1) == Some(&'{') => return Some((i + 2, false)),
-                _ => i += 1,
+
+    let next_char = |idx: usize| -> (char, usize, u32) {
+        let byte = b[idx];
+        if byte < 0x80 {
+            (byte as char, 1, 1)
+        } else {
+            let c = source[idx..].chars().next().expect("valid utf8");
+            (c, c.len_utf8(), c.len_utf16() as u32)
+        }
+    };
+
+    // Scans template text from `(i, u16_pos)` (after a backtick or `}`):
+    // returns `(new_i, new_u16, tail)`.
+    let scan_template = |mut idx: usize, mut u: u32| -> Option<(usize, u32, bool)> {
+        while idx < len {
+            let byte = b[idx];
+            if byte < 0x80 {
+                match byte {
+                    b'\\' => {
+                        idx += 1;
+                        u += 1;
+                        if idx < len {
+                            let (_, clen, ulen) = next_char(idx);
+                            idx += clen;
+                            u += ulen;
+                        }
+                    }
+                    b'`' => return Some((idx + 1, u + 1, true)),
+                    b'$' if b.get(idx + 1) == Some(&b'{') => return Some((idx + 2, u + 2, false)),
+                    _ => {
+                        idx += 1;
+                        u += 1;
+                    }
+                }
+            } else {
+                let (_, clen, ulen) = next_char(idx);
+                idx += clen;
+                u += ulen;
             }
         }
         None
     };
-    while i < chars.len() {
-        let c = chars[i];
-        if is_line_terminator(c) {
-            nl = true;
-            i += 1;
-            continue;
-        }
-        if c.is_whitespace() || c == '\u{feff}' {
-            i += 1;
-            continue;
-        }
-        let next = chars.get(i + 1).copied();
-        if c == '/' && next == Some('/') {
-            while i < chars.len() && !is_line_terminator(chars[i]) {
-                i += 1;
-            }
-            continue;
-        }
-        if c == '/' && next == Some('*') {
-            i += 2;
-            while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) {
-                nl |= is_line_terminator(chars[i]);
-                i += 1;
-            }
-            i = (i + 2).min(chars.len());
-            continue;
-        }
-        if c == '#' && i == 0 && next == Some('!') {
-            while i < chars.len() && !is_line_terminator(chars[i]) {
-                i += 1;
-            }
-            continue;
-        }
-        let start = i;
-        let k = if is_id_start(c) || (c == '#' && next.is_some_and(is_id_start)) {
-            i += 1;
-            while i < chars.len() && (is_id_part(chars[i]) || (chars[i - 1] == '\\')) {
-                i += 1;
-            }
-            let word: String = chars[start..i].iter().collect();
-            if c == '#' {
-                K::Private(word)
-            } else {
-                K::Ident(word)
-            }
-        } else if c.is_ascii_digit() || (c == '.' && next.is_some_and(|n| n.is_ascii_digit())) {
-            let hex = c == '0' && next.is_some_and(|n| n.is_ascii_alphabetic());
-            i += 1;
-            while i < chars.len() {
-                let d = chars[i];
-                let sign = (d == '+' || d == '-') && !hex && matches!(chars[i - 1], 'e' | 'E');
-                if d.is_ascii_alphanumeric() || d == '_' || (d == '.' && !hex) || sign {
+
+    while i < len {
+        let byte = b[i];
+        if byte < 0x80 {
+            match byte {
+                b'\n' | b'\r' => {
+                    nl = true;
                     i += 1;
+                    u16_pos += 1;
+                    continue;
+                }
+                b' ' | b'\t' | 0x0b | 0x0c => {
+                    i += 1;
+                    u16_pos += 1;
+                    continue;
+                }
+                b'/' if b.get(i + 1) == Some(&b'/') => {
+                    i += 2;
+                    u16_pos += 2;
+                    while i < len {
+                        let c = b[i];
+                        if c < 0x80 {
+                            if c == b'\n' || c == b'\r' {
+                                break;
+                            }
+                            i += 1;
+                            u16_pos += 1;
+                        } else {
+                            let (ch, clen, ulen) = next_char(i);
+                            if is_line_terminator(ch) {
+                                break;
+                            }
+                            i += clen;
+                            u16_pos += ulen;
+                        }
+                    }
+                    continue;
+                }
+                b'/' if b.get(i + 1) == Some(&b'*') => {
+                    i += 2;
+                    u16_pos += 2;
+                    while i < len {
+                        let c = b[i];
+                        if c == b'*' && b.get(i + 1) == Some(&b'/') {
+                            i += 2;
+                            u16_pos += 2;
+                            break;
+                        }
+                        if c < 0x80 {
+                            nl |= c == b'\n' || c == b'\r';
+                            i += 1;
+                            u16_pos += 1;
+                        } else {
+                            let (ch, clen, ulen) = next_char(i);
+                            nl |= is_line_terminator(ch);
+                            i += clen;
+                            u16_pos += ulen;
+                        }
+                    }
+                    continue;
+                }
+                b'#' if i == 0 && b.get(1) == Some(&b'!') => {
+                    while i < len {
+                        let c = b[i];
+                        if c < 0x80 {
+                            if c == b'\n' || c == b'\r' {
+                                break;
+                            }
+                            i += 1;
+                            u16_pos += 1;
+                        } else {
+                            let (ch, clen, ulen) = next_char(i);
+                            if is_line_terminator(ch) {
+                                break;
+                            }
+                            i += clen;
+                            u16_pos += ulen;
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        } else {
+            let (c, clen, ulen) = next_char(i);
+            if is_line_terminator(c) {
+                nl = true;
+                i += clen;
+                u16_pos += ulen;
+                continue;
+            }
+            if c.is_whitespace() || c == '\u{feff}' {
+                i += clen;
+                u16_pos += ulen;
+                continue;
+            }
+        }
+
+        let start_b = i;
+        let start_u16 = u16_pos;
+        let is_ident = if byte < 0x80 {
+            is_ascii_id_start(byte)
+                || (byte == b'#'
+                    && i + 1 < len
+                    && if b[i + 1] < 0x80 { is_ascii_id_start(b[i + 1]) } else { is_id_start(next_char(i + 1).0) })
+        } else {
+            is_id_start(next_char(i).0)
+        };
+
+        let k = if is_ident {
+            let is_private = byte == b'#';
+            let (_, clen, ulen) = next_char(i);
+            let mut prev_bs = byte == b'\\';
+            i += clen;
+            u16_pos += ulen;
+            while i < len {
+                let c = b[i];
+                if c < 0x80 {
+                    if is_ascii_id_part(c) || prev_bs {
+                        prev_bs = c == b'\\';
+                        i += 1;
+                        u16_pos += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    let (ch, clen, ulen) = next_char(i);
+                    if is_id_part(ch) || prev_bs {
+                        prev_bs = false;
+                        i += clen;
+                        u16_pos += ulen;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let word = &source[start_b..i];
+            if is_private { K::Private(word) } else { K::Ident(word) }
+        } else if byte.is_ascii_digit() || (byte == b'.' && b.get(i + 1).is_some_and(|n| n.is_ascii_digit())) {
+            let hex = byte == b'0' && b.get(i + 1).is_some_and(|n| n.is_ascii_alphabetic());
+            i += 1;
+            u16_pos += 1;
+            while i < len {
+                let d = b[i];
+                let sign = (d == b'+' || d == b'-') && !hex && matches!(b[i - 1], b'e' | b'E');
+                if d.is_ascii_alphanumeric() || d == b'_' || (d == b'.' && !hex) || sign {
+                    i += 1;
+                    u16_pos += 1;
                 } else {
                     break;
                 }
             }
-            K::Num(chars[start..i].iter().collect())
-        } else if c == '"' || c == '\'' {
+            K::Num(&source[start_b..i])
+        } else if byte == b'"' || byte == b'\'' {
+            let quote = byte;
             i += 1;
-            let mut value = String::new();
+            u16_pos += 1;
+            let content_start = i;
+            let content_end;
             loop {
-                let d = *chars.get(i)?;
-                i += 1;
-                if d == c {
-                    break;
+                if i >= len {
+                    return None;
                 }
-                if d == '\\' {
-                    value.push(d);
-                    value.push(*chars.get(i)?);
-                    i += 1;
+                let d = b[i];
+                if d < 0x80 {
+                    if d == quote {
+                        content_end = i;
+                        i += 1;
+                        u16_pos += 1;
+                        break;
+                    }
+                    if d == b'\\' {
+                        i += 1;
+                        u16_pos += 1;
+                        if i >= len {
+                            return None;
+                        }
+                        let (_, clen, ulen) = next_char(i);
+                        i += clen;
+                        u16_pos += ulen;
+                    } else {
+                        i += 1;
+                        u16_pos += 1;
+                    }
                 } else {
-                    value.push(d);
+                    let (_, clen, ulen) = next_char(i);
+                    i += clen;
+                    u16_pos += ulen;
                 }
             }
-            K::Str(value)
-        } else if c == '`' {
-            let (end, tail) = template(i + 1)?;
-            i = end;
+            K::Str(&source[content_start..content_end])
+        } else if byte == b'`' {
+            let (end_i, end_u, tail) = scan_template(i + 1, u16_pos + 1)?;
+            i = end_i;
+            u16_pos = end_u;
             if !tail {
                 braces.push(true);
             }
             K::Template { head: true, tail }
-        } else if c == '}' && braces.last() == Some(&true) {
+        } else if byte == b'}' && braces.last() == Some(&true) {
             braces.pop();
-            let (end, tail) = template(i + 1)?;
-            i = end;
+            let (end_i, end_u, tail) = scan_template(i + 1, u16_pos + 1)?;
+            i = end_i;
+            u16_pos = end_u;
             if !tail {
                 braces.push(true);
             }
             K::Template { head: false, tail }
-        } else if c == '/' && regex_allowed(out.last()) {
+        } else if byte == b'/' && regex_allowed(out.last()) {
             i += 1;
+            u16_pos += 1;
             let mut class = false;
             loop {
-                let d = *chars.get(i)?;
-                if is_line_terminator(d) {
+                if i >= len {
                     return None;
                 }
-                i += 1;
-                match d {
-                    '\\' => i += 1,
-                    '[' => class = true,
-                    ']' => class = false,
-                    '/' if !class => break,
-                    _ => {}
+                let d = b[i];
+                if d < 0x80 {
+                    if d == b'\n' || d == b'\r' {
+                        return None;
+                    }
+                    i += 1;
+                    u16_pos += 1;
+                    match d {
+                        b'\\' => {
+                            if i < len {
+                                let (_, clen, ulen) = next_char(i);
+                                i += clen;
+                                u16_pos += ulen;
+                            }
+                        }
+                        b'[' => class = true,
+                        b']' => class = false,
+                        b'/' if !class => break,
+                        _ => {}
+                    }
+                } else {
+                    let (ch, clen, ulen) = next_char(i);
+                    if is_line_terminator(ch) {
+                        return None;
+                    }
+                    i += clen;
+                    u16_pos += ulen;
                 }
             }
-            while i < chars.len() && is_id_part(chars[i]) {
-                i += 1;
+            while i < len {
+                let d = b[i];
+                if d < 0x80 {
+                    if is_ascii_id_part(d) {
+                        i += 1;
+                        u16_pos += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    let (ch, clen, ulen) = next_char(i);
+                    if is_id_part(ch) {
+                        i += clen;
+                        u16_pos += ulen;
+                    } else {
+                        break;
+                    }
+                }
             }
             K::Regex
         } else {
-            let rest = &chars[i..];
-            let p = PUNCTS.iter().find(|p| {
-                p.len() <= rest.len()
-                    && p.chars().zip(rest).all(|(a, b)| a == *b)
-                    // `a?.5:b` is a conditional.
-                    && !(**p == "?." && rest.get(2).is_some_and(|d| d.is_ascii_digit()))
-            })?;
+            let p = match_punct(&b[i..])?;
             i += p.len();
-            match *p {
+            u16_pos += p.len() as u32;
+            match p {
                 "{" => braces.push(false),
                 "}" => {
                     braces.pop();
@@ -283,18 +618,18 @@ fn lex(source: &str) -> Option<Vec<Tok>> {
             }
             K::Punct(p)
         };
-        out.push(Tok { k, start: at[start], end: at[i.min(chars.len())], nl });
+        out.push(Tok { k, start: start_u16, end: u16_pos, nl });
         nl = false;
     }
-    out.push(Tok { k: K::Eof, start: o, end: o, nl: true });
+    out.push(Tok { k: K::Eof, start: u16_pos, end: u16_pos, nl: true });
     Some(out)
 }
 
-fn regex_allowed(prev: Option<&Tok>) -> bool {
-    match prev.map(|t| &t.k) {
+fn regex_allowed(prev: Option<&Tok<'_>>) -> bool {
+    match prev.map(|t| t.k) {
         None => true,
-        Some(K::Punct(p)) => !matches!(*p, ")" | "]"),
-        Some(K::Ident(w)) => REGEX_AFTER_WORD.contains(&w.as_str()),
+        Some(K::Punct(p)) => !matches!(p, ")" | "]"),
+        Some(K::Ident(w)) => is_regex_after_word(w),
         Some(K::Template { tail, .. }) => !tail,
         _ => false,
     }
@@ -396,8 +731,8 @@ enum E {
 
 type R<T = ()> = Result<T, ()>;
 
-struct Parser {
-    t: Vec<Tok>,
+struct Parser<'a> {
+    t: Vec<Tok<'a>>,
     i: usize,
     fni: Fni,
     funcs: Vec<Func>,
@@ -409,67 +744,79 @@ struct Parser {
     pife: bool,
 }
 
-const RESERVED: &[&str] = &[
-    "break",
-    "case",
-    "catch",
-    "class",
-    "const",
-    "continue",
-    "debugger",
-    "default",
-    "delete",
-    "do",
-    "else",
-    "export",
-    "extends",
-    "finally",
-    "for",
-    "function",
-    "if",
-    "import",
-    "in",
-    "instanceof",
-    "new",
-    "return",
-    "super",
-    "switch",
-    "this",
-    "throw",
-    "try",
-    "typeof",
-    "var",
-    "void",
-    "while",
-    "with",
-    "null",
-    "true",
-    "false",
-];
+#[inline]
+fn is_reserved(w: &str) -> bool {
+    matches!(
+        w,
+        "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "export"
+            | "extends"
+            | "finally"
+            | "for"
+            | "function"
+            | "if"
+            | "import"
+            | "in"
+            | "instanceof"
+            | "new"
+            | "return"
+            | "super"
+            | "switch"
+            | "this"
+            | "throw"
+            | "try"
+            | "typeof"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+            | "null"
+            | "true"
+            | "false"
+    )
+}
 
-impl Parser {
-    fn peek(&self) -> &K {
+impl<'a> Parser<'a> {
+    #[inline]
+    fn peek(&self) -> &K<'a> {
         &self.t[self.i].k
     }
-    fn peek_at(&self, n: usize) -> &K {
+    #[inline]
+    fn peek_at(&self, n: usize) -> &K<'a> {
         &self.t[(self.i + n).min(self.t.len() - 1)].k
     }
+    #[inline]
     fn is(&self, p: &str) -> bool {
         matches!(self.peek(), K::Punct(q) if *q == p)
     }
+    #[inline]
     fn is_word(&self, w: &str) -> bool {
-        matches!(self.peek(), K::Ident(x) if x == w)
+        matches!(self.peek(), K::Ident(x) if *x == w)
     }
+    #[inline]
     fn word_at(&self, n: usize, w: &str) -> bool {
-        matches!(self.peek_at(n), K::Ident(x) if x == w)
+        matches!(self.peek_at(n), K::Ident(x) if *x == w)
     }
+    #[inline]
     fn punct_at(&self, n: usize, p: &str) -> bool {
         matches!(self.peek_at(n), K::Punct(q) if *q == p)
     }
+    #[inline]
     fn nl_before(&self) -> bool {
         self.t[self.i].nl
     }
-    fn bump(&mut self) -> R<&Tok> {
+    #[inline]
+    fn bump(&mut self) -> R<&Tok<'a>> {
         if self.peek() == &K::Eof {
             return Err(());
         }
@@ -494,9 +841,9 @@ impl Parser {
     fn last_end(&self) -> u32 {
         self.t[self.i.saturating_sub(1)].end
     }
-    fn ident(&self) -> Option<&str> {
-        match self.peek() {
-            K::Ident(w) if !RESERVED.contains(&w.as_str()) => Some(w),
+    fn ident(&self) -> Option<&'a str> {
+        match *self.peek() {
+            K::Ident(w) if !is_reserved(w) => Some(w),
             _ => None,
         }
     }
@@ -625,7 +972,7 @@ impl Parser {
                 self.bump()?;
                 Ok(())
             }
-            K::Ident(w) => match w.as_str() {
+            K::Ident(w) => match w {
                 "if" => {
                     self.bump()?;
                     self.paren_expression()?;
@@ -929,7 +1276,7 @@ impl Parser {
                 "**" => 12,
                 _ => return None,
             },
-            K::Ident(w) if w == "instanceof" || (w == "in" && !self.no_in) => 8,
+            K::Ident(w) if *w == "instanceof" || (*w == "in" && !self.no_in) => 8,
             _ => return None,
         })
     }
@@ -964,7 +1311,7 @@ impl Parser {
     fn unary_inner(&mut self) -> R<E> {
         let prefix = match self.peek() {
             K::Punct(p) => matches!(*p, "!" | "~" | "+" | "-" | "++" | "--"),
-            K::Ident(w) => matches!(w.as_str(), "typeof" | "void" | "delete") || (w == "await" && self.in_async),
+            K::Ident(w) => matches!(*w, "typeof" | "void" | "delete") || (*w == "await" && self.in_async),
             _ => false,
         };
         if prefix {
@@ -1020,20 +1367,20 @@ impl Parser {
 
     /// The name after `.`: pushed as a literal name.
     fn property_name_access(&mut self) -> R {
-        let name = match self.peek() {
-            K::Ident(w) | K::Private(w) => w.clone(),
+        let name = match *self.peek() {
+            K::Ident(w) | K::Private(w) => w,
             _ => return Err(()),
         };
         self.bump()?;
-        self.fni.push_literal(&name);
+        self.fni.push_literal(name);
         Ok(())
     }
 
     /// A `[key]`'s expression: its string when it is one.
-    fn computed_key(&mut self) -> R<Option<String>> {
+    fn computed_key(&mut self) -> R<Option<&'a str>> {
         let no_in = std::mem::replace(&mut self.no_in, false);
-        let single = match (&self.peek().clone(), self.punct_at(1, "]")) {
-            (K::Str(s), true) => Some(s.clone()),
+        let single = match (*self.peek(), self.punct_at(1, "]")) {
+            (K::Str(s), true) => Some(s),
             _ => None,
         };
         let r = self.expression();
@@ -1044,7 +1391,7 @@ impl Parser {
 
     /// `PushPropertyName`: a string key that is not an array index, else
     /// `<computed>`.
-    fn push_property_name(&mut self, key: Option<String>) {
+    fn push_property_name(&mut self, key: Option<&str>) {
         match key {
             Some(s) if !(s.parse::<u32>().is_ok_and(|n| n != u32::MAX && n.to_string() == s)) => {
                 self.fni.push_literal(&s)
@@ -1163,7 +1510,7 @@ impl Parser {
             p.i -= n;
             r
         };
-        let ident = |k: &K| matches!(k, K::Ident(x) if !RESERVED.contains(&x.as_str()));
+        let ident = |k: &K<'_>| matches!(*k, K::Ident(x) if !is_reserved(x));
         self.is_word("function")
             || (ident(self.peek()) && self.punct_at(1, "=>"))
             || at(self, 0)
@@ -1211,7 +1558,7 @@ impl Parser {
                     return self.arrow_body(start, false, eager);
                 }
                 if w == "async" && !self.t[self.i + 1].nl {
-                    if matches!(self.peek_at(1), K::Ident(x) if !RESERVED.contains(&x.as_str()))
+                    if matches!(self.peek_at(1), K::Ident(x) if !is_reserved(x))
                         && self.punct_at(2, "=>")
                     {
                         self.bump()?;
@@ -1231,7 +1578,7 @@ impl Parser {
                         return self.function_expression(start, true);
                     }
                 }
-                match w.as_str() {
+                match w {
                     "function" => self.function_expression(start, false),
                     "class" => {
                         self.bump()?;
@@ -1252,10 +1599,10 @@ impl Parser {
                         self.arguments()?;
                         Ok(E::Other)
                     }
-                    _ if RESERVED.contains(&w.as_str()) => Err(()),
+                    _ if is_reserved(w) => Err(()),
                     _ => {
                         self.bump()?;
-                        self.fni.push_variable(&w);
+                        self.fni.push_variable(w);
                         Ok(E::Ident)
                     }
                 }
@@ -1342,8 +1689,8 @@ impl Parser {
 
     /// A property key (`ParseProperty`): pushes its name. `None` for a
     /// computed key.
-    fn property_key(&mut self) -> R<Option<String>> {
-        let name = match self.peek().clone() {
+    fn property_key(&mut self) -> R<Option<&'a str>> {
+        let name = match *self.peek() {
             K::Ident(w) | K::Private(w) => w,
             K::Str(s) => s,
             K::Num(n) => n,
@@ -1356,7 +1703,7 @@ impl Parser {
             _ => return Err(()),
         };
         self.bump()?;
-        self.fni.push_literal(&name);
+        self.fni.push_literal(name);
         Ok(Some(name))
     }
 
@@ -1495,16 +1842,16 @@ impl Parser {
         }
         self.bump()?; // function
         let generator = self.eat("*");
-        let name = match self.peek().clone() {
+        let name = match *self.peek() {
             K::Ident(w) => {
                 self.bump()?;
                 w
             }
-            _ => String::new(),
+            _ => "",
         };
         let top = self.fni.open();
-        self.fni.push_enclosing(&name);
-        let r = self.function_rest(start, is_async, generator, Some(&name), false);
+        self.fni.push_enclosing(name);
+        let r = self.function_rest(start, is_async, generator, Some(name), false);
         self.fni.close(top);
         r.map(|_| ())
     }
@@ -1515,14 +1862,14 @@ impl Parser {
         self.bump()?; // function
         let generator = self.eat("*");
         let mut name = None;
-        if let K::Ident(w) = self.peek().clone() {
+        if let K::Ident(w) = *self.peek() {
             if !self.is("(") && (self.ident().is_some() || w == "yield" || w == "await") {
                 self.bump()?;
                 name = Some(w);
             }
         }
         let anonymous = name.is_none();
-        let f = self.function_rest(start, is_async, generator, name.as_deref(), eager)?;
+        let f = self.function_rest(start, is_async, generator, name, eager)?;
         self.funcs[f].eager = eager;
         if anonymous {
             self.funcs[f].anonymous = true;

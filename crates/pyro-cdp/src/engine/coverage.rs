@@ -558,6 +558,8 @@ impl EngineHost {
                 }
                 style.set_recalc_hook(Some(recalc_hook(shared.clone(), doc.page_dom_id, doc.document)));
             }
+            let mut doc_tokens: Option<DocTokens<'_>> = None;
+            let mut media_cache: HashMap<String, bool> = HashMap::new();
             for owner in style.sheet_owners() {
                 if !dom.is_alive(owner) || !dom.is_connected(owner).unwrap_or(false) {
                     continue;
@@ -610,8 +612,9 @@ impl EngineHost {
                 };
                 let sheet = &mut sheets.list[index];
                 sheet.live = true;
-                if due {
-                    sheet.sample(&dom, doc.document, |query| style.match_media(query));
+                if due && sheet.has_unused() {
+                    let tokens = doc_tokens.get_or_insert_with(|| DocTokens::collect(&dom, doc.document));
+                    sheet.sample(&dom, doc.document, tokens, &mut media_cache, |query| style.match_media(query));
                 }
             }
         }
@@ -664,8 +667,14 @@ fn recalc_hook(sheets: Weak<RefCell<Sheets>>, page_dom_id: u64, document: pyro_d
         if !sheets.tracking {
             return;
         }
+        let mut doc_tokens: Option<DocTokens<'_>> = None;
+        let mut media_cache: HashMap<String, bool> = HashMap::new();
         for sheet in sheets.list.iter_mut().filter(|s| s.live && s.key.0 == page_dom_id) {
-            sheet.sample(dom, document, |query| style.match_media(query));
+            if !sheet.has_unused() {
+                continue;
+            }
+            let tokens = doc_tokens.get_or_insert_with(|| DocTokens::collect(dom, document));
+            sheet.sample(dom, document, tokens, &mut media_cache, |query| style.match_media(query));
         }
     })
 }
@@ -686,12 +695,17 @@ fn since(script: &mut ScriptCoverage, before: &HashMap<(i32, i32), u64>) {
     for b in &mut script.blocks {
         b.2 = b.2.saturating_sub(before.get(&(b.0, b.1)).copied().unwrap_or(0));
     }
+    if !script.blocks.is_sorted_by_key(|b| b.0) {
+        script.blocks.sort_by_key(|b| b.0);
+    }
     for f in &mut script.functions {
         if !f.executed {
             continue;
         }
-        let entry = script.blocks.iter().filter(|b| b.0 >= f.start as i32 && b.0 <= f.end as i32).min_by_key(|b| b.0);
-        if let Some(entry) = entry {
+        let start = f.start as i32;
+        let end = f.end as i32;
+        let idx = script.blocks.partition_point(|b| b.0 < start);
+        if let Some(entry) = script.blocks.get(idx).filter(|b| b.0 <= end) {
             f.executed = entry.2 > 0;
         }
     }
@@ -727,10 +741,27 @@ fn page_url(url: &str) -> bool {
     }
 }
 
-/// `Debugger.scriptParsed` for `script`, in the frame `frame_id`.
-fn script_parsed(script: &Script, frame_id: String) -> Value {
-    let (mut end_line, mut end_column) = (0usize, 0usize);
-    for unit in script.source.encode_utf16() {
+/// Single-pass UTF-16 `(end_line, end_column, total_utf16_len)`.
+fn utf16_metrics(text: &str) -> (usize, usize, usize) {
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let mut lines = 0usize;
+        let mut last_nl = None;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'\n' {
+                lines += 1;
+                last_nl = Some(i);
+            }
+        }
+        let col = match last_nl {
+            Some(i) => bytes.len() - i - 1,
+            None => bytes.len(),
+        };
+        return (lines, col, bytes.len());
+    }
+    let (mut end_line, mut end_column, mut len) = (0usize, 0usize, 0usize);
+    for unit in text.encode_utf16() {
+        len += 1;
         if unit == u16::from(b'\n') {
             end_line += 1;
             end_column = 0;
@@ -738,6 +769,12 @@ fn script_parsed(script: &Script, frame_id: String) -> Value {
             end_column += 1;
         }
     }
+    (end_line, end_column, len)
+}
+
+/// `Debugger.scriptParsed` for `script`, in the frame `frame_id`.
+fn script_parsed(script: &Script, frame_id: String) -> Value {
+    let (end_line, end_column, length) = utf16_metrics(&script.source);
     json!({
         "scriptId": script.id.to_string(),
         "url": script.url,
@@ -752,7 +789,7 @@ fn script_parsed(script: &Script, frame_id: String) -> Value {
         "sourceMapURL": "",
         "hasSourceURL": false,
         "isModule": script.is_module,
-        "length": script.source.encode_utf16().count(),
+        "length": length,
         "scriptLanguage": "JavaScript",
         "embedderName": script.url,
     })
@@ -1102,15 +1139,7 @@ struct Sheet {
 
 impl Sheet {
     fn header(&self) -> Value {
-        let (mut end_line, mut end_column) = (0usize, 0usize);
-        for unit in self.text.encode_utf16() {
-            if unit == u16::from(b'\n') {
-                end_line += 1;
-                end_column = 0;
-            } else {
-                end_column += 1;
-            }
-        }
+        let (end_line, end_column, length) = utf16_metrics(&self.text);
         json!({
             "styleSheetId": self.id,
             "frameId": self.frame_id,
@@ -1123,31 +1152,265 @@ impl Sheet {
             "isConstructed": false,
             "startLine": 0,
             "startColumn": 0,
-            "length": self.text.encode_utf16().count(),
+            "length": length,
             "endLine": end_line,
             "endColumn": end_column,
         })
     }
 
+    fn has_unused(&self) -> bool {
+        self.used.iter().any(|u| !*u)
+    }
+
     /// Marks the rules not used yet that match an element of `document` now.
-    fn sample(&mut self, dom: &pyro_dom::Dom, document: pyro_dom::NodeId, media: impl Fn(&str) -> bool) {
-        let mut media_cache: HashMap<&str, bool> = HashMap::new();
+    fn sample(
+        &mut self,
+        dom: &pyro_dom::Dom,
+        document: pyro_dom::NodeId,
+        tokens: &DocTokens<'_>,
+        media_cache: &mut HashMap<String, bool>,
+        media: impl Fn(&str) -> bool,
+    ) {
         for (rule, used) in self.rules.iter_mut().zip(self.used.iter_mut()) {
             if *used {
                 continue;
             }
-            let applies = rule.media.iter().all(|q| *media_cache.entry(q.as_str()).or_insert_with(|| media(q)));
+            let applies = rule
+                .media
+                .iter()
+                .all(|q| media_cache.get(q.as_str()).copied().unwrap_or_else(|| {
+                    let v = media(q);
+                    media_cache.insert(q.clone(), v);
+                    v
+                }));
             if !applies {
                 continue;
             }
-            let queries = rule.queries.get_or_insert_with(|| {
-                rule.selectors
-                    .iter()
-                    .filter_map(|selector| pyro_dom::select::parse_query(selector).ok())
-                    .collect()
+            let hints = rule.hints.get_or_insert_with(|| {
+                rule.selectors.iter().map(|s| SelectorHint::extract(s)).collect()
             });
-            *used = queries.iter().any(|q| dom.query_first(document, q).ok().flatten().is_some());
+            if !hints.iter().any(|h| h.may_match(tokens)) {
+                continue;
+            }
+            let queries = rule.queries.get_or_insert_with(|| vec![None; rule.selectors.len()]);
+            for ((selector, hint), slot) in rule.selectors.iter().zip(hints.iter()).zip(queries.iter_mut()) {
+                if !hint.may_match(tokens) {
+                    continue;
+                }
+                let q = slot.get_or_insert_with(|| pyro_dom::select::parse_query(selector).ok());
+                if let Some(q) = q {
+                    if dom.query_first(document, q).ok().flatten().is_some() {
+                        *used = true;
+                        break;
+                    }
+                }
+            }
         }
+    }
+}
+
+/// Lowercased ASCII/UTF-8 tags, classes, and IDs currently present in a document,
+/// used to reject impossible CSS selectors in O(1) before running `dom.query_first`.
+struct DocTokens<'a> {
+    tags: super::driver::FxHashSet<std::borrow::Cow<'a, str>>,
+    classes: super::driver::FxHashSet<std::borrow::Cow<'a, str>>,
+    ids: super::driver::FxHashSet<std::borrow::Cow<'a, str>>,
+}
+
+impl<'a> DocTokens<'a> {
+    fn collect(dom: &'a pyro_dom::Dom, document: pyro_dom::NodeId) -> Self {
+        let mut tags = super::driver::FxHashSet::default();
+        let mut classes = super::driver::FxHashSet::default();
+        let mut ids = super::driver::FxHashSet::default();
+        let insert_ci = |set: &mut super::driver::FxHashSet<std::borrow::Cow<'a, str>>, s: &'a str| {
+            if s.bytes().all(|b| !b.is_ascii_uppercase()) {
+                set.insert(std::borrow::Cow::Borrowed(s));
+            } else {
+                set.insert(std::borrow::Cow::Owned(s.to_ascii_lowercase()));
+            }
+        };
+        let mut stack = Vec::with_capacity(64);
+        stack.push(document);
+        while let Some(id) = stack.pop() {
+            if let Ok(node) = dom.node(id) {
+                if let pyro_dom::NodeKind::Element(e) = &node.kind {
+                    insert_ci(&mut tags, &e.name.local);
+                    for a in &e.attrs {
+                        match &*a.name.local {
+                            "id" if !a.value.is_empty() => insert_ci(&mut ids, &a.value),
+                            "class" => {
+                                for cls in a.value.split_ascii_whitespace() {
+                                    insert_ci(&mut classes, cls);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if let Ok(children) = dom.children(id) {
+                for c in children {
+                    stack.push(c);
+                }
+            }
+        }
+        Self { tags, classes, ids }
+    }
+}
+
+/// Necessary (sound over-approximation) top-level ASCII tag/class/id tokens
+/// required for a single CSS selector to match any element in a document.
+struct SelectorHint {
+    ids: Vec<String>,
+    classes: Vec<String>,
+    tags: Vec<String>,
+}
+
+impl SelectorHint {
+    fn extract(sel: &str) -> Self {
+        let mut ids = Vec::new();
+        let mut classes = Vec::new();
+        let mut tags = Vec::new();
+        let b = sel.as_bytes();
+        let mut i = 0usize;
+        let mut paren = 0usize;
+        let mut bracket = 0usize;
+        let mut after_colon = false;
+        let mut prev_sep = true;
+        let is_ident_char = |c: u8| c.is_ascii_alphanumeric() || c == b'-' || c == b'_';
+        while i < b.len() {
+            let c = b[i];
+            if c == b'\\' {
+                // Escaped char: skip next byte and don't extract adjacent token.
+                i = (i + 2).min(b.len());
+                prev_sep = false;
+                after_colon = false;
+                continue;
+            }
+            if c == b'"' || c == b'\'' {
+                let q = c;
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\\' {
+                        i = (i + 2).min(b.len());
+                    } else if b[i] == q {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                prev_sep = false;
+                after_colon = false;
+                continue;
+            }
+            if paren > 0 {
+                if c == b'(' {
+                    paren += 1;
+                } else if c == b')' {
+                    paren -= 1;
+                }
+                i += 1;
+                continue;
+            }
+            if bracket > 0 {
+                if c == b'[' {
+                    bracket += 1;
+                } else if c == b']' {
+                    bracket -= 1;
+                }
+                i += 1;
+                continue;
+            }
+            match c {
+                b'(' => {
+                    paren += 1;
+                    after_colon = false;
+                    prev_sep = false;
+                    i += 1;
+                }
+                b'[' => {
+                    bracket += 1;
+                    after_colon = false;
+                    prev_sep = false;
+                    i += 1;
+                }
+                b',' => {
+                    // Unexpected top-level comma: bail conservatively.
+                    return Self { ids: Vec::new(), classes: Vec::new(), tags: Vec::new() };
+                }
+                b':' => {
+                    after_colon = true;
+                    prev_sep = false;
+                    i += 1;
+                }
+                b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b'>' | b'+' | b'~' => {
+                    after_colon = false;
+                    prev_sep = true;
+                    i += 1;
+                }
+                b'.' | b'#' => {
+                    after_colon = false;
+                    prev_sep = false;
+                    let kind = c;
+                    i += 1;
+                    let start = i;
+                    let mut clean = true;
+                    while i < b.len() && (is_ident_char(b[i]) || b[i] >= 0x80 || b[i] == b'\\') {
+                        if b[i] >= 0x80 || b[i] == b'\\' {
+                            clean = false;
+                            if b[i] == b'\\' && i + 1 < b.len() {
+                                i += 2;
+                                continue;
+                            }
+                        }
+                        i += 1;
+                    }
+                    if clean && i > start {
+                        let tok = sel[start..i].to_ascii_lowercase();
+                        if kind == b'#' {
+                            ids.push(tok);
+                        } else {
+                            classes.push(tok);
+                        }
+                    }
+                }
+                _ if is_ident_char(c) && !after_colon && prev_sep => {
+                    let start = i;
+                    let mut clean = true;
+                    while i < b.len() && (is_ident_char(b[i]) || b[i] >= 0x80 || b[i] == b'\\') {
+                        if b[i] >= 0x80 || b[i] == b'\\' {
+                            clean = false;
+                            if b[i] == b'\\' && i + 1 < b.len() {
+                                i += 2;
+                                continue;
+                            }
+                        }
+                        i += 1;
+                    }
+                    // Skip namespace prefixes (`svg|a`).
+                    if clean && i > start && b.get(i) != Some(&b'|') {
+                        tags.push(sel[start..i].to_ascii_lowercase());
+                    }
+                    prev_sep = false;
+                }
+                _ => {
+                    if !is_ident_char(c) {
+                        after_colon = false;
+                    }
+                    prev_sep = false;
+                    i += 1;
+                }
+            }
+        }
+        Self { ids, classes, tags }
+    }
+
+    #[inline]
+    fn may_match(&self, tokens: &DocTokens<'_>) -> bool {
+        self.ids.iter().all(|id| tokens.ids.contains(id.as_str()))
+            && self.classes.iter().all(|c| tokens.classes.contains(c.as_str()))
+            && self.tags.iter().all(|t| tokens.tags.contains(t.as_str()))
     }
 }
 
@@ -1158,7 +1421,8 @@ struct Rule {
     start: usize,
     end: usize,
     selectors: Vec<String>,
-    queries: Option<Vec<pyro_dom::select::Query>>,
+    hints: Option<Vec<SelectorHint>>,
+    queries: Option<Vec<Option<Option<pyro_dom::select::Query>>>>,
     media: Vec<String>,
 }
 
@@ -1216,6 +1480,7 @@ fn parse_block(b: &[u8], mut i: usize, end: usize, media: &mut Vec<String>, rule
                 start,
                 end: (close + 1).min(end),
                 selectors: split_selectors(prelude).into_iter().map(matchable).collect(),
+                hints: None,
                 queries: None,
                 media: media.clone(),
             });
@@ -1427,18 +1692,27 @@ fn matchable(selector: &str) -> String {
 /// UTF-16 offsets of byte offsets of a text.
 struct Utf16Offsets<'a> {
     text: &'a str,
+    is_ascii: bool,
+    cursor: std::cell::Cell<(usize, usize)>,
 }
 
 impl<'a> Utf16Offsets<'a> {
     fn new(text: &'a str) -> Self {
-        Utf16Offsets { text }
+        Utf16Offsets { text, is_ascii: text.is_ascii(), cursor: std::cell::Cell::new((0, 0)) }
     }
     fn at(&self, byte: usize) -> usize {
         let byte = byte.min(self.text.len());
-        if self.text.is_ascii() {
+        if self.is_ascii {
             return byte;
         }
-        self.text[..byte].encode_utf16().count()
+        let (cur_b, cur_u) = self.cursor.get();
+        let u = if byte >= cur_b {
+            cur_u + self.text[cur_b..byte].encode_utf16().count()
+        } else {
+            self.text[..byte].encode_utf16().count()
+        };
+        self.cursor.set((byte, u));
+        u
     }
 }
 

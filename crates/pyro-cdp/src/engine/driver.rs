@@ -1103,7 +1103,7 @@ struct Job {
     session: String,
     page: PageKey,
     pid: PageId,
-    steps: Vec<(Step, Duration)>,
+    steps: Vec<(Rc<Step>, Duration)>,
     index: usize,
     results: Vec<StepJson>,
     reads: std::collections::BTreeMap<String, StepJson>,
@@ -1230,7 +1230,7 @@ impl Job {
         if trace.active.take() == Some(self.index) {
             self.trace_post_eval_turn_finish(event);
             if trace.attempts_started.get() > 0 {
-                let stage = if matches!(step, Step::Request(_)) { "request_attempt" } else { "check_attempt" };
+                let stage = if matches!(step.as_ref(), Step::Request(_)) { "request_attempt" } else { "check_attempt" };
                 let mut record = self.trace_stage_context().expect("trace present").record(stage, "summary");
                 record["startedAttempts"] = json!(trace.attempts_started.get());
                 record["completedAttempts"] = json!(trace.attempts_completed.get());
@@ -1949,10 +1949,9 @@ impl Waiter {
     /// it waits on grows.
     fn waits_on_log(&self) -> bool {
         matches!(self.phase, Phase::Try)
-            && matches!(
-                self.job.steps.get(self.job.index),
-                Some((Step::Request(_) | Step::Download { .. } | Step::Popup { .. }, _))
-            )
+            && self.job.steps.get(self.job.index).is_some_and(|(s, _)| {
+                matches!(s.as_ref(), Step::Request(_) | Step::Download { .. } | Step::Popup { .. })
+            })
     }
 
     /// `PYRO_RUN_STEP_TRACE`: the run is parked from `now` on (or still is,
@@ -1984,7 +1983,11 @@ impl Waiter {
             // An action step also goes again as soon as the DOM changes.
             Phase::Try
                 if self.poll_at.is_some()
-                    && !matches!(self.job.steps.get(self.job.index), Some((Step::Act { .. }, _))) =>
+                    && !self
+                        .job
+                        .steps
+                        .get(self.job.index)
+                        .is_some_and(|(s, _)| matches!(s.as_ref(), Step::Act { .. })) =>
             {
                 false
             }
@@ -4413,6 +4416,24 @@ pub(super) fn accessible_name(dom: &Dom, layout: &Layout, doc: NodeId, id: NodeI
     accessible_name_in(dom, layout, doc, id, &PseudoContent::new())
 }
 
+/// Reusable visited-node set for accessible name computation across a tree walk.
+pub(super) type NameVisited = RefCell<FxHashSet<NodeId>>;
+
+/// Collapses runs of ASCII whitespace into single spaces and trims edges, without
+/// allocating an intermediate `Vec`.
+fn normalize_ascii(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut first = true;
+    for word in s.split_ascii_whitespace() {
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        out.push_str(word);
+    }
+    out
+}
+
 /// [`accessible_name`] for one of many elements named in one DOM state,
 /// sharing `pseudo_content`.
 pub(super) fn accessible_name_in(
@@ -4422,10 +4443,12 @@ pub(super) fn accessible_name_in(
     id: NodeId,
     pseudo_content: &PseudoContent,
 ) -> String {
-    name_in(dom, layout, doc, id, pseudo_content, &AriaOwnsCache::new(), false)
+    let visited = RefCell::new(FxHashSet::default());
+    name_in_with(dom, layout, doc, id, pseudo_content, &AriaOwnsCache::new(), &visited, false, false)
 }
 
-/// [`accessible_name_in`] sharing a prebuilt/lazy document `AriaOwnsCache` across an ARIA tree walk.
+/// [`accessible_name_in`] sharing a prebuilt/lazy document `AriaOwnsCache` and
+/// `visited` set across an ARIA tree walk.
 pub(super) fn accessible_name_in_with_owns(
     dom: &Dom,
     layout: &Layout,
@@ -4433,13 +4456,15 @@ pub(super) fn accessible_name_in_with_owns(
     id: NodeId,
     pseudo_content: &PseudoContent,
     aria_owns: &AriaOwnsCache,
+    visited: &NameVisited,
+    known_visible: bool,
 ) -> String {
-    name_in(dom, layout, doc, id, pseudo_content, aria_owns, false)
+    name_in_with(dom, layout, doc, id, pseudo_content, aria_owns, visited, false, known_visible)
 }
 
 /// [`accessible_name_in`] as Chromium's accessibility tree names the element (`Accessibility.getPartialAXTree`,
 /// WebDriver's computed label): the name keeps no-break spaces (only ASCII white space collapses) and the
-/// native sources Chromium has beyond Playwright's apply, sharing `aria_owns` across an entire AX tree build.
+/// native sources Chromium has beyond Playwright's apply, sharing `aria_owns` and `visited` across an entire AX tree build.
 pub(super) fn ax_name_with_owns(
     dom: &Dom,
     layout: &Layout,
@@ -4447,8 +4472,10 @@ pub(super) fn ax_name_with_owns(
     id: NodeId,
     pseudo_content: &PseudoContent,
     aria_owns: &AriaOwnsCache,
+    visited: &NameVisited,
+    known_visible: bool,
 ) -> String {
-    name_in(dom, layout, doc, id, pseudo_content, aria_owns, true)
+    name_in_with(dom, layout, doc, id, pseudo_content, aria_owns, visited, true, known_visible)
 }
 
 fn name_prohibited(role: Option<&str>, chrome: bool) -> bool {
@@ -4459,16 +4486,14 @@ fn name_prohibited(role: Option<&str>, chrome: bool) -> bool {
 }
 
 impl Names<'_> {
-    /// Compute accessible name for `id`, reusing `self.visited` across calls
-    /// and fast-pathing simple leaf text elements without touching `visited`.
-    fn name_for(&self, id: NodeId, role: Option<&str>, known_visible: bool) -> String {
+    fn name_for_with(&self, id: NodeId, role: Option<&str>, known_visible: bool, visited: &NameVisited) -> String {
         if name_prohibited(role, self.chrome) {
             return String::new();
         }
-        // Fast path for simple leaf text elements (e.g. `<button>Submit</button>`,
-        // `<a>Home</a>`, `<td>42</td>`, `<h1>Title</h1>`, `<li>Item</li>`) when
-        // already known visible and no generated `::before`/`::after` exist.
-        if known_visible && !self.chrome {
+        // Fast path for simple leaf text elements (e.g. `<a>Home</a>`, `<td>42</td>`,
+        // `<h1>Title</h1>`, `<li>Item</li>`) when already known visible and no
+        // generated `::before`/`::after` exist.
+        if known_visible {
             let dom = self.dom;
             let role_s = role.unwrap_or("");
             let tag = local(dom, id).unwrap_or("");
@@ -4479,12 +4504,56 @@ impl Names<'_> {
                 && dom.shadow_root(id).ok().flatten().is_none()
                 && aria_attr(dom, id, "aria-owns").is_none()
                 && !*self.pseudo_content.get_or_init(|| self.layout.style().may_have_generated_before_after(dom))
+                && (!self.chrome || self.layout.style().text_transform(dom, id) == pyro_dom::style::TextTransform::None)
             {
                 let mut children = dom.children(id).into_iter().flatten();
                 if let (Some(c), None) = (children.next(), children.next()) {
                     if let Ok(NodeKind::Text(t)) = dom.node(c).map(|n| &n.kind) {
                         if !t.trim().is_empty() {
-                            return normalize(t);
+                            return if self.chrome { normalize_ascii(t) } else { normalize(t) };
+                        }
+                    }
+                }
+            }
+        }
+        visited.borrow_mut().clear();
+        // Temporarily swap the shared visited set into `self.visited` to reuse its capacity.
+        let mut owned = visited.take();
+        owned.clear();
+        self.visited.replace(owned);
+        let name = self.alternative(id, NameOpts { target: Target::Own, ..NameOpts::default() });
+        visited.replace(self.visited.take());
+        if self.chrome {
+            normalize_ascii(&name)
+        } else {
+            normalize(&name)
+        }
+    }
+
+    /// Compute accessible name for `id`, reusing `self.visited` across calls
+    /// and fast-pathing simple leaf text elements without touching `visited`.
+    fn name_for(&self, id: NodeId, role: Option<&str>, known_visible: bool) -> String {
+        if name_prohibited(role, self.chrome) {
+            return String::new();
+        }
+        if known_visible {
+            let dom = self.dom;
+            let role_s = role.unwrap_or("");
+            let tag = local(dom, id).unwrap_or("");
+            if allows_name_from_content(role_s, false)
+                && !matches!(tag, "input" | "textarea" | "select" | "output" | "fieldset" | "table" | "figure" | "img" | "area" | "svg" | "button")
+                && !has_aria_labelledby(dom, id)
+                && aria_attr(dom, id, "aria-label").is_none()
+                && dom.shadow_root(id).ok().flatten().is_none()
+                && aria_attr(dom, id, "aria-owns").is_none()
+                && !*self.pseudo_content.get_or_init(|| self.layout.style().may_have_generated_before_after(dom))
+                && (!self.chrome || self.layout.style().text_transform(dom, id) == pyro_dom::style::TextTransform::None)
+            {
+                let mut children = dom.children(id).into_iter().flatten();
+                if let (Some(c), None) = (children.next(), children.next()) {
+                    if let Ok(NodeKind::Text(t)) = dom.node(c).map(|n| &n.kind) {
+                        if !t.trim().is_empty() {
+                            return if self.chrome { normalize_ascii(t) } else { normalize(t) };
                         }
                     }
                 }
@@ -4493,28 +4562,30 @@ impl Names<'_> {
         self.visited.borrow_mut().clear();
         let name = self.alternative(id, NameOpts { target: Target::Own, ..NameOpts::default() });
         if self.chrome {
-            name.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+            normalize_ascii(&name)
         } else {
             normalize(&name)
         }
     }
 }
 
-fn name_in(
+fn name_in_with(
     dom: &Dom,
     layout: &Layout,
     doc: NodeId,
     id: NodeId,
     pseudo_content: &PseudoContent,
     aria_owns: &AriaOwnsCache,
+    visited: &NameVisited,
     chrome: bool,
+    known_visible: bool,
 ) -> String {
     let role = role_of_str(dom, id);
     if name_prohibited(role, chrome) {
         return String::new();
     }
     let names = Names { dom, layout, doc, visited: RefCell::new(FxHashSet::default()), pseudo_content, chrome, aria_owns };
-    names.name_for(id, role, false)
+    names.name_for_with(id, role, known_visible, visited)
 }
 
 /// Playwright's `shouldSkipForTextMatching`: script, noscript and style
@@ -8277,19 +8348,13 @@ impl EngineHost {
             Some(n) if n > 0 => format!("f{n}"),
             _ => String::new(),
         };
-        let (mut tree, iframes) = match super::aria_snapshot::aria_tree_ai(page, el, &prefix) {
-            Ok(t) => t,
+        let raw = match super::aria_snapshot::aria_tree_ai_raw(page, el, &prefix, |owner| {
+            self.thread.browser.frame_of_owner(pid, owner).map(|id| id.0)
+        }) {
+            Ok(r) => r,
             Err(e) => return Ok(Attempt::Done(json!({ "error": e }))),
         };
-        let frames: Vec<Value> = iframes
-            .into_iter()
-            .filter_map(|(r, owner)| {
-                let id = self.thread.browser.frame_of_owner(pid, owner)?;
-                Some(json!({ "ref": r, "frameId": id.0 }))
-            })
-            .collect();
-        tree["iframes"] = Value::Array(frames);
-        Ok(Attempt::Done(tree))
+        Ok(Attempt::DoneRaw(raw))
     }
 
     fn read_aria_agent(
@@ -8593,7 +8658,7 @@ impl EngineHost {
             session: cmd.session_id.to_owned(),
             page: cmd.page,
             pid,
-            steps,
+            steps: steps.into_iter().map(|(s, t)| (Rc::new(s), t)).collect(),
             index: 0,
             results: Vec::new(),
             reads: Default::default(),
@@ -8869,8 +8934,9 @@ impl EngineHost {
                         let requests = self.logged_requests(&w.job);
                         return Ok(Drive::Done(w.job.reply(requests)));
                     };
-                    let (step, timeout) = (step.clone(), *timeout);
-                    if let Step::Goto { url, dom_ready } = &step {
+                    let (step_rc, timeout) = (Rc::clone(step), *timeout);
+                    let step: &Step = &step_rc;
+                    if let Step::Goto { url, dom_ready } = step {
                         let loader = self
                             .thread
                             .browser
@@ -9732,6 +9798,14 @@ impl EngineHost {
                         )));
                         Ok(None)
                     }
+                    Attempt::DoneRaw(raw) => {
+                        self.collector.push(Queued::Frame(msg::result_frame(
+                            cmd.command.id,
+                            &QueryValue { value: raw },
+                            Some(cmd.session_id),
+                        )));
+                        Ok(None)
+                    }
                     _ => Err(CdpError::server(format!("{} matched no element", p.locator.describe()))),
                 };
             }
@@ -9977,7 +10051,7 @@ impl EngineHost {
                 if matches!(
                     w.phase,
                     Phase::Act { .. } | Phase::Settle { navigating: false, .. } | Phase::Deliver { .. }
-                ) || matches!(step, Step::Idle)
+                ) || matches!(step.as_ref(), Step::Idle)
                 {
                     return None;
                 }

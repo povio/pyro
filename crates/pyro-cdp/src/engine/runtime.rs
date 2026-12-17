@@ -1384,6 +1384,18 @@ impl EngineHost {
         timestamp: f64,
         stack: Option<String>,
     ) {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ConsoleParams<'a> {
+            #[serde(rename = "type")]
+            ty: &'static str,
+            args: &'a [RemoteObject],
+            execution_context_id: i64,
+            timestamp: f64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            stack_trace: Option<&'a crate::runtime_protocol::StackTrace>,
+        }
+
         let sessions = self.sessions_of(page, |s| s.runtime_enabled);
         if sessions.is_empty() {
             return;
@@ -1391,6 +1403,37 @@ impl EngineHost {
         let Some(realm) = self.realm(page, realm_id) else { return };
         let Ok(scope) = realm.scope() else { return };
         let context = context_id(realm_id);
+        let stack_trace = stack.as_deref().map(console_stack);
+
+        if sessions.len() == 1 {
+            let session_id = &sessions[0];
+            let Some(session) = self.sessions.get(session_id) else { return };
+            let handles = session.handles.clone();
+            let mut remote_args = Vec::with_capacity(args.len());
+            for arg in &args {
+                let value = arg.get(&scope);
+                let remote = remote::describe(&scope, value, false)
+                    .map(|mut d| {
+                        if d.keep.is_some() {
+                            remote::add_preview(&scope, value, &mut d.remote);
+                        }
+                        d
+                    })
+                    .and_then(|d| remote::register(d, &handles, context, None))
+                    .unwrap_or_else(|_| RemoteObject::undefined());
+                remote_args.push(remote);
+            }
+            let params = ConsoleParams {
+                ty: level.cdp_type(),
+                args: &remote_args,
+                execution_context_id: context,
+                timestamp,
+                stack_trace: stack_trace.as_ref(),
+            };
+            self.event("Runtime.consoleAPICalled", &params, session_id);
+            return;
+        }
+
         // Described once for every session; objects carry a preview, as in
         // Chrome (Playwright renders console text for objects from it).
         let described: Vec<Option<(RemoteObject, Option<Rc<Persistent>>)>> = args
@@ -1404,8 +1447,6 @@ impl EngineHost {
                 Some((d.remote, d.keep.map(Rc::new)))
             })
             .collect();
-        // Parsed once for every session.
-        let stack_trace = stack.map(|s| console_stack(&s));
         for session_id in sessions {
             let Some(session) = self.sessions.get(&session_id) else { continue };
             let handles = session.handles.clone();
@@ -1417,20 +1458,25 @@ impl EngineHost {
                     .and_then(|(remote, keep)| remote::register_shared(remote, keep, &handles, context, None));
                 remote_args.push(remote.unwrap_or_else(|_| RemoteObject::undefined()));
             }
-            let mut params = json!({
-                "type": level.cdp_type(),
-                "args": remote_args,
-                "executionContextId": context,
-                "timestamp": timestamp,
-            });
-            if let Some(trace) = stack_trace.as_ref() {
-                params["stackTrace"] = json!(trace);
-            }
+            let params = ConsoleParams {
+                ty: level.cdp_type(),
+                args: &remote_args,
+                execution_context_id: context,
+                timestamp,
+                stack_trace: stack_trace.as_ref(),
+            };
             self.event("Runtime.consoleAPICalled", &params, &session_id);
         }
     }
 
     pub(super) fn on_exception(&mut self, page: PageKey, realm_id: RealmId, exception: JsException, timestamp: f64) {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ExceptionThrownParams<'a> {
+            timestamp: f64,
+            exception_details: &'a crate::runtime_protocol::ExceptionDetails,
+        }
+
         let sessions = self.sessions_of(page, |s| s.runtime_enabled);
         if sessions.is_empty() {
             return;
@@ -1439,13 +1485,8 @@ impl EngineHost {
         let Ok(scope) = realm.scope() else { return };
         let exception_id = self.next_exception_id();
         let details = remote::exception_details(&scope, &exception, exception_id, Some(context_id(realm_id)));
-        for session_id in sessions {
-            self.event(
-                "Runtime.exceptionThrown",
-                &json!({ "timestamp": timestamp, "exceptionDetails": details }),
-                &session_id,
-            );
-        }
+        let params = ExceptionThrownParams { timestamp, exception_details: &details };
+        self.event_to("Runtime.exceptionThrown", &params, &sessions);
     }
 }
 

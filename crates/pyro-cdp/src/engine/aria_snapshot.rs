@@ -26,7 +26,7 @@ use serde_json::Value;
 
 use super::driver::{
     accessible_name_in_with_owns, attr, hidden_for_aria, js_number, local, natively_disabled, role_of_str,
-    AriaOwnsCache, FxHashMap as HashMap, FxHashSet as HashSet, PseudoContent,
+    AriaOwnsCache, FxHashMap as HashMap, FxHashSet as HashSet, NameVisited, PseudoContent,
 };
 
 /// Most nodes one snapshot holds; past it the read fails instead of
@@ -309,6 +309,7 @@ struct Walk<'a, 'p> {
     ai: Option<Ai<'p>>,
     pseudo_content: PseudoContent,
     aria_owns: AriaOwnsCache,
+    name_visited: NameVisited,
     option_selected: RefCell<pyro_dom::OptionSelectedCache>,
     has_shadows: bool,
     /// AI mode: whether the element being walked is shown (its text
@@ -319,6 +320,38 @@ struct Walk<'a, 'p> {
     /// Inherited `aria-disabled` state from DOM ancestors (`None` inside
     /// `aria-owns` subtrees whose DOM ancestors were not walked).
     parent_aria_disabled: Option<bool>,
+}
+
+/// Like [`squash`], but returns `s` directly with zero allocations when it is
+/// already normalized ASCII.
+fn squash_owned(s: String) -> String {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return s;
+    }
+    if b[0] != b' ' && b[b.len() - 1] != b' ' {
+        let mut prev_space = false;
+        let mut clean = true;
+        for &c in b {
+            if c >= 0x80 || (c < 0x20) {
+                clean = false;
+                break;
+            }
+            if c == b' ' {
+                if prev_space {
+                    clean = false;
+                    break;
+                }
+                prev_space = true;
+            } else {
+                prev_space = false;
+            }
+        }
+        if clean {
+            return s;
+        }
+    }
+    squash(&s)
 }
 
 /// Playwright's `normalizeWhiteSpace`, single-pass without intermediate `Vec`.
@@ -463,17 +496,37 @@ fn walk_ai_with<R>(
     res
 }
 
-/// The AI-mode tree under `root` (`ariaSnapshot({ mode: "ai" })`), new refs
-/// named `{prefix}e{n}`, and the `<iframe>`s it gave a ref. It becomes the
-/// document's last snapshot for `ref_node`.
-pub(super) fn aria_tree_ai(
+#[derive(Serialize)]
+struct AriaIframeOut<'a> {
+    #[serde(rename = "ref")]
+    r: &'a str,
+    #[serde(rename = "frameId")]
+    frame_id: String,
+}
+
+#[derive(Serialize)]
+struct AriaAiOut<'a> {
+    #[serde(flatten)]
+    node: &'a AriaNode,
+    iframes: Vec<AriaIframeOut<'a>>,
+}
+
+/// Direct JSON serialization of the AI-mode tree + `iframes` without
+/// materializing an intermediate `serde_json::Value` tree.
+pub(super) fn aria_tree_ai_raw(
     page: &Rc<PageDom>,
     root: NodeId,
     prefix: &str,
-) -> Result<(Value, Vec<(String, NodeId)>), String> {
+    mut resolve_frame: impl FnMut(NodeId) -> Option<String>,
+) -> Result<Box<serde_json::value::RawValue>, String> {
     walk_ai_with(page, root, prefix, |node, _dom, _layout, ai| {
-        let tree = serde_json::to_value(node).unwrap_or(Value::Null);
-        (tree, ai.iframes.clone())
+        let iframes: Vec<AriaIframeOut<'_>> = ai
+            .iframes
+            .iter()
+            .filter_map(|(r, owner)| Some(AriaIframeOut { r: r.as_str(), frame_id: resolve_frame(*owner)? }))
+            .collect();
+        let out = AriaAiOut { node, iframes };
+        serde_json::value::to_raw_value(&out).unwrap_or_else(|_| serde_json::value::RawValue::from_string("null".into()).unwrap())
     })
 }
 
@@ -528,6 +581,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             ai,
             pseudo_content: PseudoContent::new(),
             aria_owns: AriaOwnsCache::new(),
+            name_visited: RefCell::new(Default::default()),
             option_selected: RefCell::new(Default::default()),
             has_shadows: dom.shadow_root_count() != 0,
             parent_visible: true,
@@ -566,13 +620,18 @@ impl<'a, 'p> Walk<'a, 'p> {
         }
         // AI mode ("ariaOrVisible"): an element hidden for ARIA but shown
         // on screen stays, and a hidden one's children are still walked.
-        let (visible, aria_visible) = if self.ai.is_some() {
+        let (visible, aria_visible, cached_box_visible) = if self.ai.is_some() {
             let aria_visible = !hidden_for_aria(dom, self.layout, id, !self.parent_aria_visible);
-            (aria_visible || self.box_visible(id), aria_visible)
+            if aria_visible {
+                (true, true, None)
+            } else {
+                let bv = self.box_visible(id);
+                (bv, false, Some(bv))
+            }
         } else if hidden_for_aria(dom, self.layout, id, false) {
             return;
         } else {
-            (true, true)
+            (true, true, None)
         };
         let owned: Vec<NodeId> = attr(dom, id, "aria-owns")
             .map(|v| v.split_whitespace().filter_map(|i| dom.get_element_by_id(self.doc, i).ok().flatten()).collect())
@@ -594,7 +653,7 @@ impl<'a, 'p> Walk<'a, 'p> {
         };
         (self.parent_visible, self.parent_aria_visible, self.parent_aria_disabled) =
             (visible, aria_visible, cur_aria_disabled);
-        match if visible { self.node_for(id) } else { None } {
+        match if visible { self.node_for(id, cached_box_visible) } else { None } {
             Some(mut node) => {
                 self.content(&mut node, id, &owned);
                 parent.children.push(Child::Node(node));
@@ -610,10 +669,10 @@ impl<'a, 'p> Walk<'a, 'p> {
 
     /// Playwright's `computeAriaRef` (refs "interactable"), `active` and
     /// the cursor, for a node of the AI tree.
-    fn ai_fields(&mut self, node: &mut AriaNode, id: NodeId, pointer_events: bool) {
+    fn ai_fields(&mut self, node: &mut AriaNode, id: NodeId, pointer_events: bool, cached_box_visible: Option<bool>) {
         let Some(ai) = &self.ai else { return };
         node.active = ai.active == Some(id);
-        if !pointer_events || !self.box_visible(id) {
+        if !pointer_events || !cached_box_visible.unwrap_or_else(|| self.box_visible(id)) {
             return;
         }
         let pointer = self.layout.computed_style_value(self.dom, id, "cursor") == "pointer";
@@ -637,13 +696,13 @@ impl<'a, 'p> Walk<'a, 'p> {
     }
 
     /// Playwright's `toAriaNode`: `None` for elements without a role.
-    fn node_for(&mut self, id: NodeId) -> Option<AriaNode> {
+    fn node_for(&mut self, id: NodeId, cached_box_visible: Option<bool>) -> Option<AriaNode> {
         let dom = self.dom;
         let tag = local(dom, id);
         if tag == Some("iframe") {
             let mut n = AriaNode::new("iframe", String::new());
             if self.ai.is_some() {
-                self.ai_fields(&mut n, id, true);
+                self.ai_fields(&mut n, id, true, cached_box_visible);
             }
             return Some(n);
         }
@@ -661,11 +720,20 @@ impl<'a, 'p> Walk<'a, 'p> {
         if r == "generic" && only_text_child(dom, id) && is_display_inline(style, dom, id) {
             return None;
         }
-        let name = squash(&accessible_name_in_with_owns(dom, self.layout, self.doc, id, &self.pseudo_content, &self.aria_owns));
+        let name = squash_owned(accessible_name_in_with_owns(
+            dom,
+            self.layout,
+            self.doc,
+            id,
+            &self.pseudo_content,
+            &self.aria_owns,
+            &self.name_visited,
+            self.parent_aria_visible,
+        ));
         let mut n = AriaNode::new(r, name);
         if self.ai.is_some() {
             let pointer_events = !style.has_pointer_events_none(dom, id);
-            self.ai_fields(&mut n, id, pointer_events);
+            self.ai_fields(&mut n, id, pointer_events, cached_box_visible);
         }
         if is_checked_role(r) {
             n.checked = Some(checked(dom, id, tag));

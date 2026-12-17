@@ -20,15 +20,17 @@ use std::rc::Rc;
 
 use pyro_dom::forms::InputType;
 use pyro_dom::layout::Layout;
+use pyro_dom::style::{BoxKind, ComputedStyle};
 use pyro_dom::{Dom, NodeId, NodeKind};
 use pyro_webapi::PageDom;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 
 use super::dom::NodeParams;
 use super::driver::{
     ax_name_with_owns, aria_attr, aria_true, attr, has_aria_labelledby, has_explicit_name, has_minimum_group_attr,
-    id_refs, implicit_role, labels, local, normalize, role_of, role_of_str, text_of, AriaOwnsCache,
+    id_refs, implicit_role, labels, local, normalize, role_of, role_of_str, text_of, AriaOwnsCache, FxHashMap,
+    NameVisited,
 };
 use super::{EngineHost, Queued};
 use crate::msg::{self, CdpError, CdpResult};
@@ -51,10 +53,68 @@ enum Ignored {
     NotRendered,
 }
 
+/// Typed CDP `AXValue` without intermediate `serde_json::Value` map allocations.
+enum AxVal {
+    Bool(bool),
+    BoolOrUndef(bool),
+    Token(Cow<'static, str>),
+    Tristate(&'static str),
+    Int(i64),
+    Num(f64),
+    Str(String),
+    TokenList(String),
+}
+
+impl Serialize for AxVal {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = s.serialize_map(Some(2))?;
+        match self {
+            AxVal::Bool(v) => {
+                map.serialize_entry("type", "boolean")?;
+                map.serialize_entry("value", v)?;
+            }
+            AxVal::BoolOrUndef(v) => {
+                map.serialize_entry("type", "booleanOrUndefined")?;
+                map.serialize_entry("value", v)?;
+            }
+            AxVal::Token(v) => {
+                map.serialize_entry("type", "token")?;
+                map.serialize_entry("value", v.as_ref())?;
+            }
+            AxVal::Tristate(v) => {
+                map.serialize_entry("type", "tristate")?;
+                map.serialize_entry("value", v)?;
+            }
+            AxVal::Int(v) => {
+                map.serialize_entry("type", "integer")?;
+                map.serialize_entry("value", v)?;
+            }
+            AxVal::Num(n) => {
+                map.serialize_entry("type", "number")?;
+                if n.fract() == 0.0 && n.abs() < 1e15 {
+                    map.serialize_entry("value", &(*n as i64))?;
+                } else {
+                    map.serialize_entry("value", n)?;
+                }
+            }
+            AxVal::Str(v) => {
+                map.serialize_entry("type", "string")?;
+                map.serialize_entry("value", v.as_str())?;
+            }
+            AxVal::TokenList(v) => {
+                map.serialize_entry("type", "tokenList")?;
+                map.serialize_entry("value", v.as_str())?;
+            }
+        }
+        map.end()
+    }
+}
+
 /// A property value that names other DOM nodes, resolved to backend ids when
 /// serialized.
 enum Prop {
-    Plain(Value),
+    Plain(AxVal),
     /// `nodeList`: related nodes with their text.
     Nodes(Vec<(NodeId, String)>),
     /// `idrefList`: the attribute value and the nodes its IDREFs name.
@@ -72,7 +132,7 @@ struct AxNode {
     custom_role: Option<String>,
     name: String,
     description: Option<String>,
-    value: Option<Value>,
+    value: Option<AxVal>,
     props: Vec<(&'static str, Prop)>,
     pending_ctx: Option<Ctx>,
 }
@@ -101,6 +161,16 @@ struct Ctx {
     label_text: bool,
     /// Parent has `visibility: hidden`.
     invisible: bool,
+    /// Inside sectioning content or an element with a sectioning role (`<header>`/`<footer>`).
+    in_sectioning: bool,
+    /// Inside an `<article>`, `<aside>`, `<nav>` or `<section>` element.
+    in_sectioning_element: bool,
+    /// Immediate parent element is a presentational `<ul>`/`<ol>`/`<menu>`.
+    parent_presentational_list: bool,
+    /// Nearest enclosing `<table>` is presentational.
+    presentational_table: bool,
+    /// Inside a `<map>` element.
+    in_map: bool,
     /// Number of enclosing lists.
     lists: u32,
 }
@@ -318,27 +388,19 @@ fn has_global_aria_attr(dom: &Dom, el: NodeId) -> bool {
 }
 
 fn boolean(v: bool) -> Prop {
-    Prop::Plain(json!({"type":"boolean","value":v}))
+    Prop::Plain(AxVal::Bool(v))
 }
 fn boolean_or_undefined(v: bool) -> Prop {
-    Prop::Plain(json!({"type":"booleanOrUndefined","value":v}))
+    Prop::Plain(AxVal::BoolOrUndef(v))
 }
 fn token(v: &str) -> Prop {
-    Prop::Plain(json!({"type":"token","value":v}))
+    Prop::Plain(AxVal::Token(Cow::Owned(v.to_owned())))
 }
-fn tristate(v: &str) -> Prop {
-    Prop::Plain(json!({"type":"tristate","value":v}))
-}
-/// A JSON number, integral values without a fraction (as Chromium sends them).
-fn number_value(n: f64) -> Value {
-    if n.fract() == 0.0 && n.abs() < 1e15 {
-        json!(n as i64)
-    } else {
-        json!(n)
-    }
+fn tristate(v: &'static str) -> Prop {
+    Prop::Plain(AxVal::Tristate(v))
 }
 fn number(n: f64) -> Prop {
-    Prop::Plain(json!({"type":"number","value":number_value(n)}))
+    Prop::Plain(AxVal::Num(n))
 }
 
 fn num_attr(dom: &Dom, id: NodeId, name: &str) -> Option<f64> {
@@ -391,6 +453,7 @@ struct Builder<'a> {
     /// Shared by every name the tree computes.
     pseudo_content: super::driver::PseudoContent,
     aria_owns: AriaOwnsCache,
+    name_visited: NameVisited,
     option_selected: std::cell::RefCell<pyro_dom::OptionSelectedCache>,
     describe_mode: DescribeMode,
     /// When set, only walk DOM nodes along this ancestor path (non-relative partial AX queries).
@@ -426,6 +489,7 @@ impl<'a> Builder<'a> {
             over_budget: false,
             pseudo_content: Default::default(),
             aria_owns: Default::default(),
+            name_visited: Default::default(),
             option_selected: Default::default(),
             describe_mode,
             only_path,
@@ -451,7 +515,7 @@ impl<'a> Builder<'a> {
             root.props.push(("focused", boolean_or_undefined(true)));
         }
         if let Some(url) = url {
-            root.props.push(("url", Prop::Plain(json!({"type":"string","value":url}))));
+            root.props.push(("url", Prop::Plain(AxVal::Str(url))));
         }
         let idx = self.push(None, root);
         self.children(idx, self.doc, Ctx::default());
@@ -626,9 +690,7 @@ impl<'a> Builder<'a> {
                 .flatten()
                 .is_some_and(|p| matches!(local(dom, p), Some("select" | "optgroup")));
         // An `<area>` of an image map is `display: none` and still an AX node (a link), as in Chromium.
-        let area_in_map = tag == Some("area")
-            && std::iter::successors(dom.parent_element(el).ok().flatten(), |a| dom.parent_element(*a).ok().flatten())
-                .any(|a| local(dom, a) == Some("map"));
+        let area_in_map = tag == Some("area") && ctx.in_map;
         // SVG elements that are never rendered: their text (a `<title>`) is not content of the tree.
         let svg_unrendered = self.is_svg_element(el)
             && dom.element(el).is_ok_and(|e| {
@@ -678,28 +740,59 @@ impl<'a> Builder<'a> {
             self.flatten(el, parent);
             return;
         }
-        if !in_select && style.has_visibility_hidden_inherited(dom, el) {
+        let computed = if !in_select { style.computed(dom, el) } else { None };
+        // Compute ancestor flags propagated to children of `el`.
+        let mut child_ctx = ctx;
+        if tag == Some("map") {
+            child_ctx.in_map = true;
+        }
+        if matches!(tag, Some("article" | "aside" | "nav" | "section")) {
+            child_ctx.in_sectioning_element = true;
+        }
+        if !child_ctx.in_sectioning {
+            let role_attr = attr(dom, el, "role");
+            let is_sec = (matches!(tag, Some("article" | "aside" | "main" | "nav" | "section"))
+                && role_attr.is_none())
+                || role_attr.is_some_and(|r| {
+                    r.eq_ignore_ascii_case("article")
+                        || r.eq_ignore_ascii_case("complementary")
+                        || r.eq_ignore_ascii_case("main")
+                        || r.eq_ignore_ascii_case("navigation")
+                        || r.eq_ignore_ascii_case("region")
+                });
+            if is_sec {
+                child_ctx.in_sectioning = true;
+            }
+        }
+        child_ctx.parent_presentational_list = matches!(tag, Some("ul" | "ol" | "menu"))
+            && self.is_presentational_container(el, tag);
+        if tag == Some("table") {
+            child_ctx.presentational_table = self.is_presentational_container(el, tag);
+        }
+        if !in_select && computed.is_some_and(|c| c.visibility_hidden) {
             // Not rendered itself; a `visibility: visible` descendant is.
             self.flatten(el, parent);
-            self.children(parent, el, Ctx { invisible: true, ..ctx });
+            self.children(parent, el, Ctx { invisible: true, ..child_ctx });
             return;
         }
         ctx.invisible = false;
+        child_ctx.invisible = false;
         let hidden_root = ctx.hidden.is_none()
             && (aria_true(dom, el, "aria-hidden") || attr(dom, el, "inert").is_some() || blocked_by_modal(dom, el));
         if hidden_root {
             ctx.hidden = Some(el);
+            child_ctx.hidden = Some(el);
         }
-        let (role, custom, internal_role, mut why) = match self.classify(el, tag) {
+        let (role, custom, internal_role, mut why) = match self.classify(el, tag, ctx, computed) {
             Class::Flatten => {
                 self.flatten(el, parent);
-                self.children(parent, el, ctx);
+                self.children(parent, el, child_ctx);
                 return;
             }
             Class::Node { role, custom, internal, ignored } => (role, custom, internal, ignored),
         };
         if let Some(Ignored::LabelFor(_)) = why {
-            ctx.label_text = true;
+            child_ctx.label_text = true;
         }
         if hidden_root {
             why = Some(Ignored::AriaHiddenElement);
@@ -721,13 +814,13 @@ impl<'a> Builder<'a> {
         let idx = self.push(Some(parent), n);
         let editable = attr(dom, el, "contenteditable").map(|v| v.trim().to_ascii_lowercase());
         match editable.as_deref() {
-            Some("false") => ctx.editable = None,
-            Some("plaintext-only") => ctx.editable = Some("plaintext"),
-            Some(_) => ctx.editable = Some("richtext"),
+            Some("false") => child_ctx.editable = None,
+            Some("plaintext-only") => child_ctx.editable = Some("plaintext"),
+            Some(_) => child_ctx.editable = Some("richtext"),
             None => {}
         }
         if self.nodes[idx].role() == "list" {
-            ctx.lists += 1;
+            child_ctx.lists += 1;
         }
         // Leaves: replaced elements and controls whose DOM children are not
         // rendered content.
@@ -757,11 +850,11 @@ impl<'a> Builder<'a> {
             // Closed: only the summary is rendered.
             let summary = dom.children(el).into_iter().flatten().find(|c| local(dom, *c) == Some("summary"));
             if let Some(s) = summary {
-                self.stack.push(Work::Element { parent: idx, id: s, ctx });
+                self.stack.push(Work::Element { parent: idx, id: s, ctx: child_ctx });
             }
             return;
         }
-        self.children(idx, el, ctx);
+        self.children(idx, el, child_ctx);
     }
 
     fn is_svg_root(&self, el: NodeId) -> bool {
@@ -785,7 +878,7 @@ impl<'a> Builder<'a> {
     }
 
     /// Chromium's role for an element (or that it is flattened / ignored).
-    fn classify(&self, el: NodeId, tag: Option<&str>) -> Class {
+    fn classify(&self, el: NodeId, tag: Option<&str>, ctx: Ctx, computed: Option<ComputedStyle>) -> Class {
         let dom = self.dom;
         // The first token naming a role Chromium knows, whatever its case (the rest are fallbacks); `region` and
         // `form` only count with a name. An element whose tokens are all unknown has its native role.
@@ -829,7 +922,9 @@ impl<'a> Builder<'a> {
                 "directory" => return node("list"),
                 other => return from_role(other),
             }
-        } else if self.inherits_presentational(el, tag) {
+        } else if (tag == Some("li") && ctx.parent_presentational_list)
+            || (matches!(tag, Some("tr" | "td" | "th" | "thead" | "tbody" | "tfoot")) && ctx.presentational_table)
+        {
             // A list item or table part of a presentational list or table has no role of its own.
             return Class::Flatten;
         }
@@ -861,10 +956,10 @@ impl<'a> Builder<'a> {
             Some("form") => return node("form"),
             Some("dir") => return node("list"),
             // `<header>`/`<footer>` of sectioning content are not landmarks: Chromium's own roles.
-            Some("header") if self.in_sectioning(el) => return node("sectionheader"),
-            Some("footer") if self.in_sectioning(el) => return node("sectionfooter"),
+            Some("header") if ctx.in_sectioning => return node("sectionheader"),
+            Some("footer") if ctx.in_sectioning => return node("sectionfooter"),
             // An `<aside>` in `<article>`, `<aside>`, `<nav>` or `<section>` is generic unless named (HTML-AAM).
-            Some("aside") if !has_aria_name(dom, el) && self.in_sectioning_element(el) => return node("generic"),
+            Some("aside") if !has_aria_name(dom, el) && ctx.in_sectioning_element => return node("generic"),
             Some("tbody") => return node("rowgroup"),
             _ => {}
         }
@@ -891,7 +986,7 @@ impl<'a> Builder<'a> {
             // The document role is the RootWebArea.
             Some("document") => ignored(Ignored::Uninteresting),
             Some(role) => from_role(role),
-            None => self.generic(el),
+            None => self.generic(el, computed),
         }
     }
 
@@ -960,49 +1055,20 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// An ancestor of `el` that makes `<header>`/`<footer>` sectioning-scoped: sectioning content, or an element
-    /// given one of its roles (Playwright's `isInsideSectioning`).
-    fn in_sectioning(&self, el: NodeId) -> bool {
+    /// Whether a list or table container has an un-overridden presentational role.
+    fn is_presentational_container(&self, container: NodeId, tag: Option<&str>) -> bool {
         let dom = self.dom;
-        std::iter::successors(dom.parent_element(el).ok().flatten(), |a| dom.parent_element(*a).ok().flatten()).any(|a| {
-            let role = attr(dom, a, "role").map(str::to_ascii_lowercase);
-            (matches!(local(dom, a), Some("article" | "aside" | "main" | "nav" | "section")) && role.is_none())
-                || matches!(role.as_deref(), Some("article" | "complementary" | "main" | "navigation" | "region"))
-        })
-    }
-
-    /// Whether `el` is inside an `<article>`, `<aside>`, `<nav>` or `<section>` element.
-    fn in_sectioning_element(&self, el: NodeId) -> bool {
-        let dom = self.dom;
-        std::iter::successors(dom.parent_element(el).ok().flatten(), |a| dom.parent_element(*a).ok().flatten())
-            .any(|a| matches!(local(dom, a), Some("article" | "aside" | "nav" | "section")))
-    }
-
-    /// A `<li>` of a list, or a table part of a table, whose container has the presentational role (`none` or
-    /// `presentation` that nothing overrules): the part is presentational too, a global attribute of its own
-    /// notwithstanding.
-    fn inherits_presentational(&self, el: NodeId, tag: Option<&str>) -> bool {
-        let dom = self.dom;
-        let container = match tag {
-            Some("li") => dom.parent_element(el).ok().flatten().filter(|p| matches!(local(dom, *p), Some("ul" | "ol" | "menu"))),
-            Some("tr" | "td" | "th" | "thead" | "tbody" | "tfoot") => {
-                std::iter::successors(dom.parent_element(el).ok().flatten(), |a| dom.parent_element(*a).ok().flatten())
-                    .find(|a| local(dom, *a) == Some("table"))
-            }
-            _ => None,
-        };
-        let Some(container) = container else { return false };
         let first = attr(dom, container, "role")
             .and_then(|r| r.split_ascii_whitespace().map(str::to_ascii_lowercase).find(|t| known_role(t)));
         matches!(first.as_deref(), Some("presentation" | "none"))
-            && !self.focusable(container, local(dom, container))
+            && !self.focusable(container, tag)
             && !has_global_aria_attr(dom, container)
     }
 
     /// An element with no role: a `generic` node when it carries anything an
     /// author could reference or a block holding inline content, flattened
     /// when inline, ignored otherwise.
-    fn generic(&self, el: NodeId) -> Class {
+    fn generic(&self, el: NodeId, computed: Option<ComputedStyle>) -> Class {
         let dom = self.dom;
         let Ok(e) = dom.element(el) else { return Class::Flatten };
         let keep = (local(dom, el) == Some("input") && !dom.input_type(el).is_ok_and(|t| t == InputType::Hidden))
@@ -1015,17 +1081,16 @@ impl<'a> Builder<'a> {
         if keep {
             return node("generic");
         }
-        let display = self.layout.computed_style_value(dom, el, "display");
-        if display == "inline" || display == "contents" {
+        let style = self.layout.style();
+        let cs = computed.or_else(|| style.computed(dom, el));
+        if cs.is_some_and(|c| c.display_contents || (c.box_kind == BoxKind::Inline && !c.atomic_inline)) {
             return Class::Flatten;
         }
         let inline_content = dom.children(el).into_iter().flatten().any(|c| match dom.node(c).map(|n| &n.kind) {
             Ok(NodeKind::Text(t) | NodeKind::CData(t)) => !t.trim().is_empty(),
             Ok(NodeKind::Element(_)) => {
-                local(dom, c) == Some("br") || {
-                    let d = self.layout.computed_style_value(dom, c, "display");
-                    d.starts_with("inline")
-                }
+                local(dom, c) == Some("br")
+                    || style.computed(dom, c).is_some_and(|cs| cs.box_kind == BoxKind::Inline)
             }
             _ => false,
         });
@@ -1053,15 +1118,23 @@ impl<'a> Builder<'a> {
     fn describe(&self, n: &mut AxNode, tag: Option<&str>, ctx: Ctx) {
         let dom = self.dom;
         let el = n.node;
-        let role = n.role().to_owned();
-        let role = role.as_str();
+        let role: &str = n.custom_role.as_deref().unwrap_or(n.role);
         n.name = match role {
             "LineBreak" => {
                 if aria_attr(dom, el, "aria-label").is_some()
                     || aria_attr(dom, el, "aria-labelledby").is_some()
                     || attr(dom, el, "title").is_some()
                 {
-                    ax_name_with_owns(dom, self.layout, self.doc, el, &self.pseudo_content, &self.aria_owns)
+                    ax_name_with_owns(
+                        dom,
+                        self.layout,
+                        self.doc,
+                        el,
+                        &self.pseudo_content,
+                        &self.aria_owns,
+                        &self.name_visited,
+                        true,
+                    )
                 } else {
                     "\n".into()
                 }
@@ -1086,7 +1159,16 @@ impl<'a> Builder<'a> {
             {
                 attr(dom, el, "title").map(normalize).unwrap_or_default()
             }
-            _ => ax_name_with_owns(dom, self.layout, self.doc, el, &self.pseudo_content, &self.aria_owns),
+            _ => ax_name_with_owns(
+                dom,
+                self.layout,
+                self.doc,
+                el,
+                &self.pseudo_content,
+                &self.aria_owns,
+                &self.name_visited,
+                true,
+            ),
         };
         let input_type = (tag == Some("input")).then(|| dom.input_type(el).unwrap_or(InputType::Text));
         let text_field =
@@ -1106,14 +1188,14 @@ impl<'a> Builder<'a> {
         n.value = if text_field {
             let v = dom.value(el).unwrap_or_default();
             let v = if input_type == Some(InputType::Password) { "•".repeat(v.chars().count()) } else { v };
-            (!v.is_empty()).then(|| json!({"type":"string","value":v}))
+            (!v.is_empty()).then_some(AxVal::Str(v))
         } else if tag == Some("select") && role == "combobox" {
             let selected = dom.selected_options(el).unwrap_or_default();
             let option = selected
                 .first()
                 .copied()
                 .or_else(|| dom.descendants(el).into_iter().flatten().find(|o| local(dom, *o) == Some("option")));
-            option.map(|o| json!({"type":"string","value":normalize(&text_of(dom, o))}))
+            option.map(|o| AxVal::Str(normalize(&text_of(dom, o))))
         } else if matches!(role, "slider" | "progressbar" | "meter" | "spinbutton" | "scrollbar") {
             num_attr(dom, el, "aria-valuenow")
                 .or_else(|| match tag {
@@ -1121,10 +1203,10 @@ impl<'a> Builder<'a> {
                     Some("progress" | "meter") => num_attr(dom, el, "value"),
                     _ => None,
                 })
-                .map(|v| json!({"type":"number","value":number_value(v)}))
+                .map(AxVal::Num)
         } else if attr(dom, el, "contenteditable").is_some_and(|v| !v.eq_ignore_ascii_case("false")) {
             let v = text_of(dom, el);
-            (!v.is_empty()).then(|| json!({"type":"string","value":v}))
+            (!v.is_empty()).then_some(AxVal::Str(v))
         } else {
             None
         };
@@ -1144,7 +1226,7 @@ impl<'a> Builder<'a> {
                 .unwrap_or(matches!(role, "status" | "alert"));
             props.push(("atomic", boolean(atomic)));
             let relevant = attr(dom, el, "aria-relevant").unwrap_or("additions text");
-            props.push(("relevant", Prop::Plain(json!({"type":"tokenList","value":relevant}))));
+            props.push(("relevant", Prop::Plain(AxVal::TokenList(relevant.to_owned()))));
         }
         if dom.is_disabled(el).unwrap_or(false) || aria_true(dom, el, "aria-disabled") {
             props.push(("disabled", boolean(true)));
@@ -1206,7 +1288,7 @@ impl<'a> Builder<'a> {
             _ => None,
         };
         if let Some(level) = level {
-            props.push(("level", Prop::Plain(json!({"type":"integer","value":level}))));
+            props.push(("level", Prop::Plain(AxVal::Int(level))));
         }
         if matches!(role, "listbox" | "tablist" | "grid" | "tree" | "treegrid") {
             let multi = aria_true(dom, el, "aria-multiselectable")
@@ -1262,7 +1344,7 @@ impl<'a> Builder<'a> {
                     String::new()
                 }
             });
-            props.push(("valuetext", Prop::Plain(json!({"type":"string","value":text}))));
+            props.push(("valuetext", Prop::Plain(AxVal::Str(text))));
         }
         if matches!(role, "checkbox" | "radio" | "switch" | "menuitemcheckbox" | "menuitemradio") {
             let is_menu_checkable = matches!(
@@ -1300,8 +1382,14 @@ impl<'a> Builder<'a> {
             props.push(("modal", boolean(aria_true(dom, el, "aria-modal"))));
         }
         if let Some(p) = attr(dom, el, "aria-pressed").map(|v| v.trim().to_ascii_lowercase()) {
-            if matches!(p.as_str(), "true" | "false" | "mixed") {
-                props.push(("pressed", tristate(&p)));
+            let tri = match p.as_str() {
+                "true" => Some("true"),
+                "false" => Some("false"),
+                "mixed" => Some("mixed"),
+                _ => None,
+            };
+            if let Some(tri) = tri {
+                props.push(("pressed", tristate(tri)));
             }
         }
         if tag == Some("option") && role == "option" && self.focusable(el, tag) {
@@ -1342,7 +1430,7 @@ impl<'a> Builder<'a> {
             _ => None,
         };
         if let Some(url) = url {
-            props.push(("url", Prop::Plain(json!({"type":"string","value":url}))));
+            props.push(("url", Prop::Plain(AxVal::Str(url))));
         }
     }
 }
@@ -1376,6 +1464,7 @@ fn describe_pending(
         over_budget: false,
         pseudo_content: std::mem::take(&mut built.pseudo_content),
         aria_owns: std::mem::take(&mut built.aria_owns),
+        name_visited: Default::default(),
         option_selected: Default::default(),
         describe_mode: DescribeMode::All,
         only_path: None,
@@ -1396,16 +1485,42 @@ struct Out<'h> {
     host: &'h mut EngineHost,
     key: crate::target::PageKey,
     page: Rc<PageDom>,
-    ids: HashMap<NodeId, Option<u64>>,
+    ids: FxHashMap<NodeId, Option<u64>>,
     /// The page's backend id table is full: stop asking (each failed
     /// `identify` sweeps the table).
     exhausted: bool,
 }
 
 /// The AX node id: the DOM node's slot and generation, stable while the
-/// node lives and needing no table.
-fn ax_id(node: NodeId) -> String {
-    ((u64::from(node.generation()) << 32) | u64::from(node.index())).to_string()
+/// node lives and needing no table. Serializes directly as a JSON string
+/// without per-node heap `String` allocation.
+#[derive(Clone, Copy)]
+struct AxId(u64);
+
+impl Serialize for AxId {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut buf = [0u8; 20];
+        let mut n = self.0;
+        let mut i = buf.len();
+        if n == 0 {
+            i -= 1;
+            buf[i] = b'0';
+        } else {
+            while n > 0 {
+                i -= 1;
+                buf[i] = b'0' + (n % 10) as u8;
+                n /= 10;
+            }
+        }
+        // SAFETY: `buf[i..]` contains only ASCII digits `b'0'..=b'9'`.
+        let text = unsafe { std::str::from_utf8_unchecked(&buf[i..]) };
+        s.serialize_str(text)
+    }
+}
+
+#[inline]
+fn ax_id(node: NodeId) -> AxId {
+    AxId((u64::from(node.generation()) << 32) | u64::from(node.index()))
 }
 
 #[derive(Serialize)]
@@ -1452,7 +1567,7 @@ enum AxIgnoredValueOut {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum AxPropValueOut<'a> {
-    Plain(&'a Value),
+    Plain(&'a AxVal),
     NodeList {
         #[serde(rename = "type")]
         ty: &'static str,
@@ -1477,7 +1592,7 @@ struct AxPropOut<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AxNodeOut<'a> {
-    node_id: String,
+    node_id: AxId,
     ignored: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     ignored_reasons: Option<[AxIgnoredReasonOut; 1]>,
@@ -1487,12 +1602,12 @@ struct AxNodeOut<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<AxTypedStr<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    value: Option<&'a Value>,
+    value: Option<&'a AxVal>,
     #[serde(skip_serializing_if = "Option::is_none")]
     properties: Option<Vec<AxPropOut<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    parent_id: Option<String>,
-    child_ids: Vec<String>,
+    parent_id: Option<AxId>,
+    child_ids: Vec<AxId>,
     #[serde(rename = "backendDOMNodeId", skip_serializing_if = "Option::is_none")]
     backend_dom_node_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1506,7 +1621,7 @@ struct AxTreeResult<'a> {
 
 impl<'h> Out<'h> {
     fn new(host: &'h mut EngineHost, key: crate::target::PageKey, page: Rc<PageDom>) -> Self {
-        Out { host, key, page, ids: HashMap::new(), exhausted: false }
+        Out { host, key, page, ids: FxHashMap::default(), exhausted: false }
     }
 
     /// The DOM domain's backend node id, or `None` once the page's backend id

@@ -130,6 +130,7 @@ struct QueueState {
 
 pub(super) struct FetchQueue {
     state: Mutex<QueueState>,
+    has_items: AtomicBool,
     auth: AtomicBool,
     wake: pyro_net::NetWake,
     out: Outbox,
@@ -168,6 +169,7 @@ impl FetchQueue {
             let empty = state.items.is_empty();
             state.bytes += bytes;
             state.items.push_back((item, bytes));
+            self.has_items.store(true, Ordering::Release);
             empty
         };
         if notify {
@@ -177,7 +179,11 @@ impl FetchQueue {
 
     fn pop(&self) -> Option<Queued> {
         let mut state = self.state.lock().unwrap();
-        let (item, bytes) = state.items.pop_front()?;
+        let popped = state.items.pop_front();
+        if state.items.is_empty() {
+            self.has_items.store(false, Ordering::Release);
+        }
+        let (item, bytes) = popped?;
         state.bytes -= bytes;
         Some(item)
     }
@@ -187,6 +193,7 @@ impl FetchQueue {
             let mut state = self.state.lock().unwrap();
             state.stopped = true;
             state.bytes = 0;
+            self.has_items.store(false, Ordering::Release);
             std::mem::take(&mut state.items)
         };
         for (item, _) in items {
@@ -293,6 +300,7 @@ impl EngineHost {
             if wanted && context.fetch.is_none() {
                 let queue = Arc::new(FetchQueue {
                     state: Mutex::default(),
+                    has_items: AtomicBool::new(false),
                     auth: AtomicBool::new(auth),
                     wake: self.network_wake.callback(self.thread.handle()),
                     out: self.out.clone(),
@@ -348,7 +356,7 @@ impl EngineHost {
 
     pub(super) fn flush_fetch(&mut self) {
         if !self.contexts.values().any(|c| {
-            c.fetch.as_ref().is_some_and(|q| !q.state.lock().unwrap().items.is_empty())
+            c.fetch.as_ref().is_some_and(|q| q.has_items.load(Ordering::Acquire))
         }) {
             return;
         }
@@ -357,7 +365,7 @@ impl EngineHost {
             .iter()
             .filter_map(|(key, c)| {
                 let q = c.fetch.as_ref()?;
-                (!q.state.lock().unwrap().items.is_empty()).then(|| (*key, q.clone()))
+                q.has_items.load(Ordering::Acquire).then(|| (*key, q.clone()))
             })
             .collect();
         for (context, queue) in queues {
@@ -761,7 +769,7 @@ mod tests {
     fn stopped_queue_resumes_queued_and_late_decisions_with_retained_interceptor() {
         let (out, _) = Outbox::channel(1024);
         let queue =
-            Arc::new(FetchQueue { state: Mutex::default(), auth: AtomicBool::new(true), wake: Arc::new(|| {}), out });
+            Arc::new(FetchQueue { state: Mutex::default(), has_items: AtomicBool::new(false), auth: AtomicBool::new(true), wake: Arc::new(|| {}), out });
         // The network hop keeps this Arc while awaiting either decision.
         let retained: Arc<dyn Interceptor> = queue.clone();
         let request = RequestInfo {
