@@ -26,7 +26,7 @@ pub fn annotate_png(png_bytes: &[u8], boxes: &[AnnotationBox]) -> Result<Vec<u8>
     let frame_len = info.buffer_size();
 
     // Convert to RGBA if needed (png EXPAND+ALPHA yields RGBA or GrayscaleAlpha), reusing `buf` when already RGBA.
-    let mut rgba = match info.color_type {
+    let rgba = match info.color_type {
         png::ColorType::Rgba => {
             buf.truncate(frame_len);
             buf
@@ -42,16 +42,38 @@ pub fn annotate_png(png_bytes: &[u8], boxes: &[AnnotationBox]) -> Result<Vec<u8>
         _ => return Ok(png_bytes.to_vec()),
     };
 
-    annotate_rgba(&mut rgba, w, h, boxes)
+    annotate_rgba_owned(rgba, w, h, boxes)
 }
 
 /// Draw red bounding boxes + high-contrast `@eN` badges directly onto an
 /// in-memory `w * h * 4` RGBA pixel buffer and encode as PNG.
 pub fn annotate_rgba(rgba: &mut [u8], w: usize, h: usize, boxes: &[AnnotationBox]) -> Result<Vec<u8>, String> {
-    if rgba.len() < w.saturating_mul(h).saturating_mul(4) {
+    let expected = w.saturating_mul(h).saturating_mul(4);
+    if rgba.len() < expected {
         return Err(format!("rgba buffer too small for {w}x{h}"));
     }
+    draw_annotations(rgba, w, h, boxes);
+    encode_rgba_slice(&rgba[..expected], w as u32, h as u32)
+}
 
+/// Owned variant of [`annotate_rgba`] that avoids copying the RGBA buffer when
+/// handing it to the parallel PNG encoder.
+pub fn annotate_rgba_owned(
+    mut rgba: Vec<u8>,
+    w: usize,
+    h: usize,
+    boxes: &[AnnotationBox],
+) -> Result<Vec<u8>, String> {
+    let expected = w.saturating_mul(h).saturating_mul(4);
+    if rgba.len() < expected {
+        return Err(format!("rgba buffer too small for {w}x{h}"));
+    }
+    draw_annotations(&mut rgba, w, h, boxes);
+    rgba.truncate(expected);
+    encode_rgba_owned(rgba, w as u32, h as u32)
+}
+
+fn draw_annotations(rgba: &mut [u8], w: usize, h: usize, boxes: &[AnnotationBox]) {
     for b in boxes {
         let x0 = (b.x.round() as isize).clamp(0, w.saturating_sub(1) as isize) as usize;
         let y0 = (b.y.round() as isize).clamp(0, h.saturating_sub(1) as isize) as usize;
@@ -69,7 +91,7 @@ pub fn annotate_rgba(rgba: &mut [u8], w: usize, h: usize, boxes: &[AnnotationBox
         let pad = 3usize;
         let badge_w = b.label.len() * (6 * scale) + pad * 2;
         let badge_h = 7 * scale + pad * 2;
-        let by = y0.saturating_sub(badge_h).max(0);
+        let by = y0.saturating_sub(badge_h);
         let bx = x0.min(w.saturating_sub(badge_w));
         fill_rect(rgba, w, h, bx, by, (bx + badge_w).min(w), (by + badge_h).min(h), border);
         draw_text(
@@ -83,16 +105,35 @@ pub fn annotate_rgba(rgba: &mut [u8], w: usize, h: usize, boxes: &[AnnotationBox
             [255, 255, 255, 255],
         );
     }
+}
 
-    let mut out = Vec::with_capacity((w * h) / 4);
+#[cfg(feature = "render")]
+fn encode_rgba_owned(data: Vec<u8>, width: u32, height: u32) -> Result<Vec<u8>, String> {
+    let img = pyro_render::RgbaImage { width, height, data };
+    Ok(pyro_render::encode_png(&img))
+}
+
+#[cfg(feature = "render")]
+fn encode_rgba_slice(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    encode_rgba_owned(data.to_vec(), width, height)
+}
+
+#[cfg(not(feature = "render"))]
+fn encode_rgba_owned(data: Vec<u8>, width: u32, height: u32) -> Result<Vec<u8>, String> {
+    encode_rgba_slice(&data, width, height)
+}
+
+#[cfg(not(feature = "render"))]
+fn encode_rgba_slice(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(((width as usize) * (height as usize)) / 4);
     {
-        let mut encoder = png::Encoder::new(&mut out, w as u32, h as u32);
+        let mut encoder = png::Encoder::new(&mut out, width, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         encoder.set_compression(png::Compression::Fast);
         encoder.set_filter(png::Filter::Sub);
         let mut writer = encoder.write_header().map_err(|e| format!("encode png header: {e}"))?;
-        writer.write_image_data(&rgba[..w * h * 4]).map_err(|e| format!("encode png data: {e}"))?;
+        writer.write_image_data(data).map_err(|e| format!("encode png data: {e}"))?;
     }
     Ok(out)
 }

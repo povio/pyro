@@ -1,15 +1,22 @@
-//! Minimal async RFC 6455 WebSocket + CDP JSON-RPC client over `tokio::net::TcpStream`.
-//!
-//! Used by the `pyro-agent` daemon to talk both to its in-process `pyro-cdp`
-//! loopback server (`ws://127.0.0.1:<port>/`) and to remote `--ws <url>`
-//! endpoints (`ws://...` or `http://host:port` via `/json/version`).
+//! Async CDP JSON-RPC client supporting both:
+//! - **Local in-process transport** (`CdpClient::connect_local` / `connect_local_with_handler`):
+//!   drives `pyro_cdp::target::Browser<EngineHost>` directly on a dedicated browser thread
+//!   via in-memory queues + `LoopHandle` wakeup (zero TCP, zero HTTP upgrade, zero RFC 6455
+//!   framing/masking).
+//! - **Remote WebSocket transport** (`CdpClient::connect` / `connect_with_handler`): minimal
+//!   RFC 6455 client over `tokio::net::TcpStream` for `--ws <url>` / `http://host:port`.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use pyro_cdp::engine::{DialogPump, EngineHost, PumpStep};
+use pyro_cdp::outbox::{Outbound, Outbox, DEFAULT_OUTBOUND_BUDGET};
+use pyro_cdp::target::Browser;
 use serde::de::{DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -22,6 +29,8 @@ use url::Url;
 const MAX_RETAINED_BUF: usize = 256 * 1024;
 const SHRINK_BUF_TO: usize = 64 * 1024;
 const FRAME_HEADER_SLACK: usize = 14;
+/// Stack size for the dedicated browser thread (matching `pyro serve`'s 8 MB).
+const BROWSER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Empty JSON object `{}` for parameterless CDP methods without allocating a `Value::Object`.
 #[derive(Serialize)]
@@ -49,14 +58,105 @@ struct OutboundFrame {
     start: usize,
 }
 
-/// Async handle to a CDP WebSocket connection.
+struct LocalInbound {
+    queue: Mutex<VecDeque<String>>,
+    cond: Condvar,
+    has_cmd: AtomicBool,
+    closed: AtomicBool,
+}
+
+struct LocalDropGuard {
+    inbound: Arc<LocalInbound>,
+    loop_handle: pyro_runtime::LoopHandle<pyro_browser::Browser>,
+}
+
+impl Drop for LocalDropGuard {
+    fn drop(&mut self) {
+        self.inbound.closed.store(true, Ordering::Release);
+        self.inbound.cond.notify_all();
+        let _ = self.loop_handle.post(|_| {});
+    }
+}
+
+#[derive(Clone)]
+struct LocalTransport {
+    inbound: Arc<LocalInbound>,
+    loop_handle: pyro_runtime::LoopHandle<pyro_browser::Browser>,
+    _guard: Option<Arc<LocalDropGuard>>,
+}
+
+impl LocalTransport {
+    #[inline]
+    fn enqueue(&self, text: String) -> Result<(), String> {
+        {
+            let mut q = self.inbound.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if self.inbound.closed.load(Ordering::Acquire) {
+                return Err("CDP connection closed".into());
+            }
+            q.push_back(text);
+            self.inbound.has_cmd.store(true, Ordering::Release);
+            self.inbound.cond.notify_one();
+        }
+        self.loop_handle
+            .post(|_| {})
+            .map_err(|_| "CDP connection closed".to_string())
+    }
+}
+
+#[derive(Clone)]
+struct WsTransport {
+    rng_state: Arc<AtomicU64>,
+    tx: mpsc::UnboundedSender<OutboundFrame>,
+}
+
+#[derive(Clone)]
+enum Transport {
+    Local(LocalTransport),
+    WebSocket(WsTransport),
+}
+
+/// Async handle to a CDP connection (either direct in-process or WebSocket).
 #[derive(Clone)]
 pub struct CdpClient {
     next_id: Arc<AtomicU64>,
-    rng_state: Arc<AtomicU64>,
-    tx: mpsc::UnboundedSender<OutboundFrame>,
+    transport: Transport,
     pending: Arc<Mutex<PendingList>>,
     events: broadcast::Sender<CdpEvent>,
+}
+
+#[inline]
+fn take_pending(pending: &Arc<Mutex<PendingList>>, id: u64) -> Option<PendingWaiter> {
+    let mut list = pending.lock().ok()?;
+    let pos = list.iter().position(|(k, _)| *k == id)?;
+    Some(list.swap_remove(pos).1)
+}
+
+#[inline]
+fn fail_all_pending(pending: &Arc<Mutex<PendingList>>) {
+    if let Ok(mut list) = pending.lock() {
+        for (_, waiter) in list.drain(..) {
+            let _ = waiter.send(Err("CDP connection closed".into()));
+        }
+    }
+}
+
+/// Strip the unmasked server WebSocket frame header (2, 4, or 10 bytes) produced by `Outbox`.
+#[inline]
+fn unwrap_server_ws_frame(frame: &[u8]) -> &[u8] {
+    if frame.len() < 2 {
+        return &[];
+    }
+    let len_byte = frame[1] & 0x7F;
+    let hdr = match len_byte {
+        126 => 4,
+        127 => 10,
+        _ => 2,
+    };
+    if frame.len() >= hdr {
+        &frame[hdr..]
+    } else {
+        &[]
+    }
 }
 
 #[derive(Serialize)]
@@ -69,6 +169,195 @@ struct CdpRequest<'a, P: Serialize> {
 }
 
 impl CdpClient {
+    /// Start an in-process `pyro-cdp` `Browser<EngineHost>` on a dedicated browser
+    /// thread and talk to it directly over memory queues (no TCP, no WebSocket).
+    pub fn connect_local() -> Result<Self, String> {
+        Self::connect_local_with_handler(None, None)
+    }
+
+    /// Start an in-process `pyro-cdp` `Browser<EngineHost>` with an optional event
+    /// method filter and direct synchronous raw-JSON event handler.
+    pub fn connect_local_with_handler(
+        event_filter: Option<fn(&str) -> bool>,
+        event_handler: Option<RawEventHandler>,
+    ) -> Result<Self, String> {
+        let next_id = Arc::new(AtomicU64::new(1));
+        let pending: Arc<Mutex<PendingList>> = Arc::new(Mutex::new(Vec::with_capacity(8)));
+        let (events, _) = broadcast::channel::<CdpEvent>(1024);
+        let inbound = Arc::new(LocalInbound {
+            queue: Mutex::new(VecDeque::with_capacity(16)),
+            cond: Condvar::new(),
+            has_cmd: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+        });
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<
+            Result<pyro_runtime::LoopHandle<pyro_browser::Browser>, String>,
+        >(1);
+
+        let next_id_bg = next_id.clone();
+        let inbound_bg = inbound.clone();
+        let pending_bg = pending.clone();
+        let events_bg = events.clone();
+
+        std::thread::Builder::new()
+            .name("pyro-agent-browser".into())
+            .stack_size(BROWSER_STACK_BYTES)
+            .spawn(move || {
+                let (outbox, mut rx) = Outbox::channel(DEFAULT_OUTBOUND_BUDGET);
+                let host = match EngineHost::new(outbox.clone()) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!("init local EngineHost: {}", e.message)));
+                        return;
+                    }
+                };
+                let loop_handle = host.thread.handle();
+                let wake_handle = loop_handle.clone();
+                outbox.set_waker(Box::new(move || {
+                    let _ = wake_handle.post(|_| {});
+                }));
+
+                // Install a DialogPump so blocking JS dialogs can be answered via
+                // `Page.handleJavaScriptDialog` on the same in-process queue.
+                let held_after_dialog =
+                    std::rc::Rc::new(std::cell::RefCell::new(VecDeque::<String>::new()));
+                {
+                    let inbound_dlg = inbound_bg.clone();
+                    let held_dlg = held_after_dialog.clone();
+                    let pump: DialogPump =
+                        std::rc::Rc::new(move |take: &mut dyn FnMut(&str) -> PumpStep| loop {
+                            let msg = {
+                                let mut q =
+                                    inbound_dlg.queue.lock().unwrap_or_else(|e| e.into_inner());
+                                loop {
+                                    if let Some(m) = q.pop_front() {
+                                        if q.is_empty() {
+                                            inbound_dlg.has_cmd.store(false, Ordering::Release);
+                                        }
+                                        break Some(m);
+                                    }
+                                    if inbound_dlg.closed.load(Ordering::Acquire) {
+                                        break None;
+                                    }
+                                    q = inbound_dlg
+                                        .cond
+                                        .wait(q)
+                                        .unwrap_or_else(|e| e.into_inner());
+                                }
+                            };
+                            let Some(msg) = msg else {
+                                return false;
+                            };
+                            let step = take(&msg);
+                            if step.hold {
+                                held_dlg.borrow_mut().push_back(msg);
+                            }
+                            if step.done {
+                                return true;
+                            }
+                        });
+                    host.set_dialog_pump(Some(pump));
+                }
+
+                let client_bg = CdpClient {
+                    next_id: next_id_bg,
+                    transport: Transport::Local(LocalTransport {
+                        inbound: inbound_bg.clone(),
+                        loop_handle: loop_handle.clone(),
+                        _guard: None,
+                    }),
+                    pending: pending_bg.clone(),
+                    events: events_bg,
+                };
+
+                let mut browser = Browser::new(host);
+                let _ = ready_tx.send(Ok(loop_handle));
+
+                let mut sink = outbox.clone();
+                let mut local_cmds: VecDeque<String> = VecDeque::with_capacity(8);
+
+                loop {
+                    // Drain any commands held during a dialog first, then inbound queue.
+                    if !held_after_dialog.borrow().is_empty() {
+                        local_cmds.extend(held_after_dialog.borrow_mut().drain(..));
+                    }
+                    if inbound_bg.has_cmd.load(Ordering::Acquire) {
+                        let mut q = inbound_bg.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        local_cmds.extend(q.drain(..));
+                        inbound_bg.has_cmd.store(false, Ordering::Release);
+                    }
+
+                    while let Some(text) = local_cmds.pop_front() {
+                        browser.handle_text(&text, &mut sink);
+                        browser.host_mut().flush();
+                        browser.adopt_popups(&mut sink);
+                        drain_outbox(
+                            &mut rx,
+                            &client_bg,
+                            event_filter,
+                            event_handler.as_deref(),
+                        );
+                    }
+
+                    // Flush any async completions (renders, timers, network).
+                    browser.host_mut().flush();
+                    browser.adopt_popups(&mut sink);
+                    drain_outbox(
+                        &mut rx,
+                        &client_bg,
+                        event_filter,
+                        event_handler.as_deref(),
+                    );
+
+                    if inbound_bg.closed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if inbound_bg.has_cmd.load(Ordering::Acquire) {
+                        continue;
+                    }
+
+                    browser.host_mut().run_until_work(
+                        Some(Instant::now() + Duration::from_millis(200)),
+                        || {
+                            inbound_bg.has_cmd.load(Ordering::Acquire)
+                                || inbound_bg.closed.load(Ordering::Acquire)
+                        },
+                    );
+                }
+
+                browser.shutdown();
+                fail_all_pending(&pending_bg);
+            })
+            .map_err(|e| format!("spawn local browser thread: {e}"))?;
+
+        let loop_handle = ready_rx
+            .recv()
+            .map_err(|_| "local browser thread exited during startup".to_string())??;
+
+        let guard = Arc::new(LocalDropGuard {
+            inbound: inbound.clone(),
+            loop_handle: loop_handle.clone(),
+        });
+
+        Ok(Self {
+            next_id,
+            transport: Transport::Local(LocalTransport {
+                inbound,
+                loop_handle,
+                _guard: Some(guard),
+            }),
+            pending,
+            events,
+        })
+    }
+
+    /// Returns `true` when backed by the direct in-process `Browser<EngineHost>` transport.
+    #[inline]
+    pub fn is_local(&self) -> bool {
+        matches!(self.transport, Transport::Local(_))
+    }
+
     /// Connect to a `ws://...` URL, or resolve `http://host:port` via `/json/version`.
     pub async fn connect(endpoint: &str) -> Result<Self, String> {
         Self::connect_with_handler(endpoint, None, None).await
@@ -163,8 +452,10 @@ impl CdpClient {
 
         let client = Self {
             next_id: Arc::new(AtomicU64::new(1)),
-            rng_state: rng_state.clone(),
-            tx,
+            transport: Transport::WebSocket(WsTransport {
+                rng_state: rng_state.clone(),
+                tx,
+            }),
             pending: pending.clone(),
             events: events.clone(),
         };
@@ -221,7 +512,7 @@ impl CdpClient {
                 match opcode {
                     0x8 => break, // Close
                     0x9 => {
-                        let mask = next_mask_atomic(&client_r.rng_state);
+                        let mask = next_mask_atomic(&rng_state);
                         let mut buf = Vec::with_capacity(FRAME_HEADER_SLACK + payload_buf.len());
                         buf.resize(FRAME_HEADER_SLACK, 0);
                         buf.extend_from_slice(&payload_buf);
@@ -268,11 +559,7 @@ impl CdpClient {
                 }
             }
             // Fail any in-flight waiters on disconnect.
-            if let Ok(mut list) = client_r.pending.lock() {
-                for (_, waiter) in list.drain(..) {
-                    let _ = waiter.send(Err("CDP connection closed".into()));
-                }
-            }
+            fail_all_pending(&client_r.pending);
         });
 
         Ok(client)
@@ -283,7 +570,7 @@ impl CdpClient {
     }
 
     fn build_request_frame<P: Serialize>(
-        &self,
+        rng_state: &AtomicU64,
         id: u64,
         method: &str,
         params: P,
@@ -298,7 +585,7 @@ impl CdpClient {
         let mut buf = Vec::with_capacity(512);
         buf.resize(FRAME_HEADER_SLACK, 0);
         serde_json::to_writer(&mut buf, &req).map_err(|e| format!("serialize CDP: {e}"))?;
-        let mask = next_mask_atomic(&self.rng_state);
+        let mask = next_mask_atomic(rng_state);
         let start = finalize_client_frame(&mut buf, 0x1, mask);
         Ok(OutboundFrame { buf, start })
     }
@@ -311,10 +598,24 @@ impl CdpClient {
         session_id: Option<&str>,
     ) -> Result<(), String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let frame = self.build_request_frame(id, method, params, session_id)?;
-        self.tx
-            .send(frame)
-            .map_err(|_| "CDP connection closed".to_string())
+        match &self.transport {
+            Transport::Local(local) => {
+                let req = CdpRequest {
+                    id,
+                    method,
+                    params,
+                    session_id,
+                };
+                let text = serde_json::to_string(&req).map_err(|e| format!("serialize CDP: {e}"))?;
+                local.enqueue(text)
+            }
+            Transport::WebSocket(ws) => {
+                let frame = Self::build_request_frame(&ws.rng_state, id, method, params, session_id)?;
+                ws.tx
+                    .send(frame)
+                    .map_err(|_| "CDP connection closed".to_string())
+            }
+        }
     }
 
     /// Send a CDP command and await the raw JSON-RPC reply envelope bytes (zero intermediate parse/copy).
@@ -325,21 +626,40 @@ impl CdpClient {
         session_id: Option<&str>,
     ) -> Result<Vec<u8>, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let frame = self.build_request_frame(id, method, params, session_id)?;
-        let (tx, rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .map_err(|_| "CDP pending lock poisoned".to_string())?
-            .push((id, tx));
-        if self.tx.send(frame).is_err() {
-            if let Ok(mut list) = self.pending.lock() {
-                if let Some(pos) = list.iter().position(|(k, _)| *k == id) {
-                    list.swap_remove(pos);
+        match &self.transport {
+            Transport::Local(local) => {
+                let req = CdpRequest {
+                    id,
+                    method,
+                    params,
+                    session_id,
+                };
+                let text = serde_json::to_string(&req).map_err(|e| format!("serialize CDP: {e}"))?;
+                let (tx, rx) = oneshot::channel();
+                self.pending
+                    .lock()
+                    .map_err(|_| "CDP pending lock poisoned".to_string())?
+                    .push((id, tx));
+                if local.enqueue(text).is_err() {
+                    let _ = take_pending(&self.pending, id);
+                    return Err("CDP connection closed".into());
                 }
+                rx.await.map_err(|_| "CDP connection closed".to_string())?
             }
-            return Err("CDP connection closed".into());
+            Transport::WebSocket(ws) => {
+                let frame = Self::build_request_frame(&ws.rng_state, id, method, params, session_id)?;
+                let (tx, rx) = oneshot::channel();
+                self.pending
+                    .lock()
+                    .map_err(|_| "CDP pending lock poisoned".to_string())?
+                    .push((id, tx));
+                if ws.tx.send(frame).is_err() {
+                    let _ = take_pending(&self.pending, id);
+                    return Err("CDP connection closed".into());
+                }
+                rx.await.map_err(|_| "CDP connection closed".to_string())?
+            }
         }
-        rx.await.map_err(|_| "CDP connection closed".to_string())?
     }
 
     /// Send a CDP command and await its raw JSON `result` without parsing into a `Value` tree.
@@ -593,13 +913,31 @@ fn peek_leading_event_method(data: &[u8]) -> Option<&str> {
     None
 }
 
+fn drain_outbox(
+    rx: &mut pyro_cdp::outbox::OutboundRx,
+    client: &CdpClient,
+    event_filter: Option<fn(&str) -> bool>,
+    event_handler: Option<&(dyn Fn(&CdpClient, &str, Option<&str>, &RawValue) + Send + 'static)>,
+) {
+    while let Some(item) = rx.try_recv() {
+        match item {
+            Outbound::Frame(frame) => {
+                let payload = unwrap_server_ws_frame(frame.as_ref());
+                if !payload.is_empty() {
+                    dispatch_cdp_message_slice(payload, client, event_filter, event_handler);
+                }
+            }
+            Outbound::Exceeded => {
+                fail_all_pending(&client.pending);
+                break;
+            }
+        }
+    }
+}
+
 #[inline]
 fn deliver_reply_bytes(payload: &mut Vec<u8>, client: &CdpClient, id: u64) {
-    let waiter = client.pending.lock().ok().and_then(|mut list| {
-        let pos = list.iter().position(|(k, _)| *k == id)?;
-        Some(list.swap_remove(pos).1)
-    });
-    if let Some(waiter) = waiter {
+    if let Some(waiter) = take_pending(&client.pending, id) {
         // Transfer large buffers (e.g. 120 KB snapshots) with zero memcpy;
         // clone tiny replies so the reader's 4 KB buffer stays warm.
         let owned = if payload.len() > 512 {
@@ -608,6 +946,86 @@ fn deliver_reply_bytes(payload: &mut Vec<u8>, client: &CdpClient, id: u64) {
             payload.clone()
         };
         let _ = waiter.send(Ok(owned));
+    }
+}
+
+#[inline]
+fn deliver_reply_slice(payload: &[u8], client: &CdpClient, id: u64) {
+    if let Some(waiter) = take_pending(&client.pending, id) {
+        let _ = waiter.send(Ok(payload.to_vec()));
+    }
+}
+
+#[inline]
+fn dispatch_cdp_event(
+    client: &CdpClient,
+    method: Cow<'_, str>,
+    params: Option<&RawValue>,
+    session_id: Option<Cow<'_, str>>,
+    has_broadcast: bool,
+    event_handler: Option<&(dyn Fn(&CdpClient, &str, Option<&str>, &RawValue) + Send + 'static)>,
+) {
+    let null_raw;
+    let raw_ref: &RawValue = match params {
+        Some(r) => r,
+        None => {
+            null_raw = RawValue::from_string("null".to_string()).unwrap();
+            null_raw.as_ref()
+        }
+    };
+    if let Some(handler) = event_handler {
+        handler(client, method.as_ref(), session_id.as_deref(), raw_ref);
+    }
+    if has_broadcast {
+        let params_val = serde_json::from_str::<Value>(raw_ref.get()).unwrap_or(Value::Null);
+        let _ = client.events.send(CdpEvent {
+            method: method.into_owned(),
+            params: params_val,
+            session_id: session_id.map(Cow::into_owned),
+        });
+    }
+}
+
+fn dispatch_cdp_message_slice(
+    payload: &[u8],
+    client: &CdpClient,
+    event_filter: Option<fn(&str) -> bool>,
+    event_handler: Option<&(dyn Fn(&CdpClient, &str, Option<&str>, &RawValue) + Send + 'static)>,
+) {
+    if let Some(id) = peek_leading_reply_id(payload) {
+        deliver_reply_slice(payload, client, id);
+        return;
+    }
+
+    let has_broadcast = client.events.receiver_count() > 0;
+    let want_events = event_handler.is_some() || has_broadcast;
+
+    if let Some(method) = peek_leading_event_method(payload) {
+        if !want_events || event_filter.is_some_and(|f| !f(method)) {
+            return;
+        }
+    }
+
+    let seed = CdpIncomingSeed {
+        want_events,
+        event_filter,
+    };
+    let mut de = serde_json::Deserializer::from_slice(payload);
+    let Ok(msg) = seed.deserialize(&mut de) else {
+        return;
+    };
+    match msg {
+        CdpIncoming::Reply { id } => {
+            deliver_reply_slice(payload, client, id);
+        }
+        CdpIncoming::Event {
+            method,
+            params,
+            session_id,
+        } => {
+            dispatch_cdp_event(client, method, params, session_id, has_broadcast, event_handler);
+        }
+        CdpIncoming::Ignored => {}
     }
 }
 
@@ -651,25 +1069,7 @@ fn dispatch_cdp_message(
             params,
             session_id,
         } => {
-            let null_raw;
-            let raw_ref: &RawValue = match params {
-                Some(r) => r,
-                None => {
-                    null_raw = RawValue::from_string("null".to_string()).unwrap();
-                    null_raw.as_ref()
-                }
-            };
-            if let Some(handler) = event_handler {
-                handler(client, method.as_ref(), session_id.as_deref(), raw_ref);
-            }
-            if has_broadcast {
-                let params_val = serde_json::from_str::<Value>(raw_ref.get()).unwrap_or(Value::Null);
-                let _ = client.events.send(CdpEvent {
-                    method: method.into_owned(),
-                    params: params_val,
-                    session_id: session_id.map(Cow::into_owned),
-                });
-            }
+            dispatch_cdp_event(client, method, params, session_id, has_broadcast, event_handler);
         }
         CdpIncoming::Ignored => {}
     }

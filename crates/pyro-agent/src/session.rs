@@ -13,7 +13,7 @@ use serde_json::value::RawValue;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::annotate::{annotate_png, annotate_rgba, AnnotationBox};
+use crate::annotate::{annotate_png, annotate_rgba_owned, AnnotationBox};
 use crate::cdp_client::{decode_cdp_reply, decode_cdp_reply_opt, CdpClient, EmptyParams};
 use crate::profiles::{
     default_profile_dir, delete_profile, list_profiles, load_profile, load_state_file, save_profile,
@@ -304,6 +304,23 @@ pub struct AgentSession {
 }
 
 impl AgentSession {
+    /// Start a local in-process `Browser<EngineHost>` session (no TCP / WebSocket).
+    pub async fn connect_local(
+        init: SessionInitConfig,
+        guard: SecurityGuard,
+    ) -> Result<Self, String> {
+        let live = Arc::new(Mutex::new(LiveEvents::default()));
+        let live_bg = live.clone();
+        let origins_bg = guard.origins.clone();
+        let cdp = CdpClient::connect_local_with_handler(
+            Some(is_handled_cdp_event),
+            Some(Box::new(move |cdp, method, sid, params| {
+                handle_cdp_event_raw(cdp, method, sid, params, &live_bg, &origins_bg);
+            })),
+        )?;
+        Self::init_with_cdp(cdp, init, guard, live).await
+    }
+
     pub async fn connect(
         ws_url: &str,
         init: SessionInitConfig,
@@ -320,6 +337,15 @@ impl AgentSession {
             })),
         )
         .await?;
+        Self::init_with_cdp(cdp, init, guard, live).await
+    }
+
+    async fn init_with_cdp(
+        cdp: CdpClient,
+        init: SessionInitConfig,
+        guard: SecurityGuard,
+        live: Arc<Mutex<LiveEvents>>,
+    ) -> Result<Self, String> {
 
         let mut viewport = init.viewport.unwrap_or((1280, 720));
         let mut dpr = init.device_scale_factor.unwrap_or(1.0);
@@ -1700,7 +1726,8 @@ impl AgentSession {
         let scale_mode = args.get("scale").and_then(Value::as_str).unwrap_or("device");
         let element = args.get("element").and_then(Value::as_str);
 
-        let use_raw_rgba = annotate && self.init.ws.is_none();
+        let is_local = self.cdp.is_local() || self.init.ws.is_none();
+        let use_raw_rgba = annotate && is_local;
         let mut params = json!({ "format": if use_raw_rgba { "rgba" } else { "png" } });
         if full_page {
             params["captureBeyondViewport"] = Value::Bool(true);
@@ -1743,7 +1770,7 @@ impl AgentSession {
 
         // Fast path for non-annotated in-process screenshots: let pyro-cdp write PNG directly to disk,
         // avoiding base64 encode + WebSocket transfer + JSON parse + base64 decode.
-        let direct_path = if !annotate && self.init.ws.is_none() {
+        let direct_path = if !annotate && is_local {
             let abs = if out_path.is_absolute() {
                 Some(out_path.clone())
             } else {
@@ -1764,7 +1791,7 @@ impl AgentSession {
                 .map_err(|e| format!("create '{}': {e}", abs.display()))?;
         }
 
-        let (bytes_len, sha) = if annotate && self.init.ws.is_none() {
+        let (bytes_len, sha) = if annotate && is_local {
             let scale = if scale_mode == "css" { 1.0 } else { self.dpr };
             let box_step = self.snapshot_read_step_with_opts(
                 None,
@@ -1817,7 +1844,7 @@ impl AgentSession {
                 }
             }
 
-            let mut bytes = if shot.data.is_empty() {
+            let bytes = if shot.data.is_empty() {
                 if let Some(ref tmp) = tmp_guard.0 {
                     std::fs::read(tmp).map_err(|e| format!("read raw rgba '{}': {e}", tmp.display()))?
                 } else {
@@ -1832,7 +1859,7 @@ impl AgentSession {
 
             let (w, h) = shot.pyro.map(|m| (m.width, m.height)).unwrap_or((0, 0));
             let png = if w > 0 && h > 0 {
-                annotate_rgba(&mut bytes, w, h, &boxes)?
+                annotate_rgba_owned(bytes, w, h, &boxes)?
             } else {
                 annotate_png(&bytes, &boxes)?
             };
@@ -2768,7 +2795,7 @@ fn handle_cdp_event_raw(
         "Fetch.requestPaused" => {
             if let Some(sid) = session_id {
                 if let Ok(ev) = serde_json::from_str::<EvFetchPaused<'_>>(params.get()) {
-                    if origins.check(ev.request.url.as_ref()).is_err() {
+                    if !origins.is_allowed(ev.request.url.as_ref()) {
                         {
                             let mut l = live.lock().unwrap();
                             l.pending_events.push(format!(
