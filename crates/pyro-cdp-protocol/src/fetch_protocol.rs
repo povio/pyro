@@ -7,10 +7,9 @@
 //! `Fetch.requestPaused` for every request (including the Document), answered
 //! by continue/fulfill/fail/continueWithAuth.
 
-use std::collections::HashMap;
-
 use serde::Deserialize;
 
+use crate::fast_hash::FastMap;
 use crate::msg::{CdpError, CdpResult};
 
 /// Resource types as the Fetch domain reports them. Chrome's Fetch domain
@@ -115,14 +114,73 @@ pub const MAX_PAUSED: usize = 4096;
 /// Interception state for the session that enabled `Fetch`.
 pub struct InterceptState<T> {
     patterns: Vec<RequestPattern>,
+    /// `patterns[i].url_pattern`, classified once at `enable`.
+    matchers: Vec<UrlMatcher>,
     pub handle_auth_requests: bool,
-    waiting: HashMap<u64, T>,
+    waiting: FastMap<u64, T>,
     next_id: u64,
 }
 
 impl<T> Default for InterceptState<T> {
     fn default() -> Self {
-        Self { patterns: Vec::new(), handle_auth_requests: false, waiting: HashMap::new(), next_id: 1 }
+        Self {
+            patterns: Vec::new(),
+            matchers: Vec::new(),
+            handle_auth_requests: false,
+            waiting: FastMap::default(),
+            next_id: 1,
+        }
+    }
+}
+
+/// How a `urlPattern` matches, decided once so each request does not rescan
+/// the pattern for wildcards and escapes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UrlMatcher {
+    /// `*`.
+    Any,
+    /// No wildcard: equality.
+    Exact,
+    /// `prefix*`.
+    Prefix,
+    /// `*suffix`.
+    Suffix,
+    /// `*middle*`.
+    Contains,
+    /// Anything else: [`wildcard_match`].
+    Glob,
+}
+
+impl UrlMatcher {
+    fn classify(pattern: &str) -> Self {
+        if pattern == "*" {
+            return UrlMatcher::Any;
+        }
+        let p = pattern.as_bytes();
+        if p.contains(&b'?') || p.contains(&b'\\') {
+            return UrlMatcher::Glob;
+        }
+        let stars = p.iter().filter(|&&c| c == b'*').count();
+        let (lead, trail) = (p.first() == Some(&b'*'), p.last() == Some(&b'*'));
+        match (stars, lead, trail) {
+            (0, _, _) => UrlMatcher::Exact,
+            (1, false, true) => UrlMatcher::Prefix,
+            (1, true, false) => UrlMatcher::Suffix,
+            (2, true, true) if p.len() >= 2 => UrlMatcher::Contains,
+            _ => UrlMatcher::Glob,
+        }
+    }
+
+    #[inline]
+    fn matches(self, pattern: &str, url: &str) -> bool {
+        match self {
+            UrlMatcher::Any => true,
+            UrlMatcher::Exact => pattern == url,
+            UrlMatcher::Prefix => url.starts_with(&pattern[..pattern.len() - 1]),
+            UrlMatcher::Suffix => url.ends_with(&pattern[1..]),
+            UrlMatcher::Contains => url.contains(&pattern[1..pattern.len() - 1]),
+            UrlMatcher::Glob => wildcard_match(pattern, url),
+        }
     }
 }
 
@@ -139,6 +197,7 @@ impl<T> InterceptState<T> {
         self.patterns = params.patterns.unwrap_or_else(|| {
             vec![RequestPattern { url_pattern: star(), resource_type: None, request_stage: RequestStage::Request }]
         });
+        self.matchers = self.patterns.iter().map(|p| UrlMatcher::classify(&p.url_pattern)).collect();
         self.handle_auth_requests = params.handle_auth_requests;
         Ok(())
     }
@@ -147,6 +206,7 @@ impl<T> InterceptState<T> {
     /// can resume them unmodified (as Chrome does on `Fetch.disable`).
     pub fn disable(&mut self) -> Vec<T> {
         self.patterns.clear();
+        self.matchers.clear();
         self.handle_auth_requests = false;
         self.waiting.drain().map(|(_, t)| t).collect()
     }
@@ -157,10 +217,10 @@ impl<T> InterceptState<T> {
 
     pub fn matches(&self, stage: RequestStage, url: &str, resource_type: ResourceType) -> bool {
         let reported = resource_type.fetch_reported();
-        self.patterns.iter().any(|p| {
+        self.patterns.iter().zip(&self.matchers).any(|(p, m)| {
             p.request_stage == stage
                 && p.resource_type.is_none_or(|rt| rt.fetch_reported() == reported)
-                && wildcard_match(&p.url_pattern, url)
+                && m.matches(&p.url_pattern, url)
         })
     }
 
@@ -173,7 +233,11 @@ impl<T> InterceptState<T> {
         let id = self.next_id;
         self.next_id += 1;
         self.waiting.insert(id, request);
-        Ok(format!("INT-{id}"))
+        let mut out = Vec::with_capacity(24);
+        out.extend_from_slice(b"INT-");
+        crate::msg::write_u64(&mut out, id);
+        // SAFETY: ASCII prefix and decimal digits.
+        Ok(unsafe { String::from_utf8_unchecked(out) })
     }
 
     /// Takes the paused request for a continue/fulfill/fail decision.

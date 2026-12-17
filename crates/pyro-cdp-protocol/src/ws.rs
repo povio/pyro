@@ -79,6 +79,11 @@ const OP_PONG: u8 = 0xA;
 
 const DECODER_SHRINK_THRESHOLD: usize = 256 * 1024;
 const DECODER_RETAIN_CAP: usize = 64 * 1024;
+/// An oversized buffer is shrunk only after this many consecutive drains
+/// that held no large message: a client sending one big script after
+/// another (Playwright's injected scripts, `setInputFiles`) keeps its buffer
+/// instead of reallocating and faulting in fresh pages every message.
+const DECODER_SMALL_DRAINS_BEFORE_SHRINK: u32 = 8;
 
 pub struct Decoder {
     config: WsConfig,
@@ -92,11 +97,33 @@ pub struct Decoder {
     /// Opcode and payload of a fragmented message in progress.
     partial: Option<(u8, Vec<u8>)>,
     failed: bool,
+    /// Consecutive drains of an oversized `buf` that held no large message.
+    small_drains: u32,
 }
 
 impl Decoder {
     pub fn new(config: WsConfig) -> Self {
-        Self { config, buf: Vec::new(), pos: 0, end: 0, partial: None, failed: false }
+        Self { config, buf: Vec::new(), pos: 0, end: 0, partial: None, failed: false, small_drains: 0 }
+    }
+
+    /// Every buffered byte was consumed: start over at the front, and give
+    /// back an oversized buffer once large messages have stopped coming.
+    fn reset_drained(&mut self) {
+        let consumed = self.end;
+        self.pos = 0;
+        self.end = 0;
+        if self.buf.len() > DECODER_SHRINK_THRESHOLD {
+            if consumed > DECODER_RETAIN_CAP {
+                self.small_drains = 0;
+            } else {
+                self.small_drains += 1;
+                if self.small_drains >= DECODER_SMALL_DRAINS_BEFORE_SHRINK {
+                    self.small_drains = 0;
+                    self.buf.truncate(DECODER_RETAIN_CAP);
+                    self.buf.shrink_to_fit();
+                }
+            }
+        }
     }
 
     fn compact(&mut self) {
@@ -104,12 +131,7 @@ impl Decoder {
             return;
         }
         if self.pos == self.end {
-            self.pos = 0;
-            self.end = 0;
-            if self.buf.len() > DECODER_SHRINK_THRESHOLD {
-                self.buf.truncate(DECODER_RETAIN_CAP);
-                self.buf.shrink_to_fit();
-            }
+            self.reset_drained();
         } else if self.pos * 2 >= self.end {
             self.buf.copy_within(self.pos..self.end, 0);
             self.end -= self.pos;
@@ -168,12 +190,7 @@ impl Decoder {
 
     fn reset_if_empty(&mut self) {
         if self.pos == self.end {
-            self.pos = 0;
-            self.end = 0;
-            if self.buf.len() > DECODER_SHRINK_THRESHOLD {
-                self.buf.truncate(DECODER_RETAIN_CAP);
-                self.buf.shrink_to_fit();
-            }
+            self.reset_drained();
         }
     }
 
@@ -305,13 +322,22 @@ fn parse_close(payload: &[u8]) -> Result<Option<(u16, String)>, WsError> {
 fn unmask(payload: &mut [u8], mask: [u8; 4]) {
     let word = u32::from_ne_bytes(mask);
     let wide = u64::from(word) | (u64::from(word) << 32);
-    let mut chunks = payload.chunks_exact_mut(8);
+    // 32-byte unrolled chunks auto-vectorize to 2x 128-bit XORs without
+    // per-call setup cost on short frames.
+    let mut chunks = payload.chunks_exact_mut(32);
     for chunk in &mut chunks {
-        let v = u64::from_ne_bytes(chunk.try_into().expect("8-byte chunk")) ^ wide;
-        chunk.copy_from_slice(&v.to_ne_bytes());
+        for slot in chunk.chunks_exact_mut(8) {
+            let v = u64::from_ne_bytes(slot.try_into().expect("8 bytes")) ^ wide;
+            slot.copy_from_slice(&v.to_ne_bytes());
+        }
+    }
+    let mut tail = chunks.into_remainder().chunks_exact_mut(8);
+    for slot in &mut tail {
+        let v = u64::from_ne_bytes(slot.try_into().expect("8 bytes")) ^ wide;
+        slot.copy_from_slice(&v.to_ne_bytes());
     }
     // Chunks of 8 keep the 4-byte mask phase aligned for the tail.
-    for (i, b) in chunks.into_remainder().iter_mut().enumerate() {
+    for (i, b) in tail.into_remainder().iter_mut().enumerate() {
         *b ^= mask[i & 3];
     }
 }
@@ -344,7 +370,9 @@ impl OutFrame {
                 return f;
             }
         }
-        Self::with_capacity(payload_capacity)
+        // A fresh pooled-size buffer is never smaller than the floor, so a
+        // buffer first used for an empty reply serves any small reply later.
+        Self::with_capacity(payload_capacity.max(FRAME_POOL_MIN_PAYLOAD))
     }
 
     /// A frame reusing `buf`'s allocation (its contents are discarded).
@@ -394,7 +422,11 @@ impl OutFrame {
 }
 
 const FRAME_POOL_LIMIT: usize = 16;
-const FRAME_POOL_MAX_CAP: usize = 16 * 1024;
+/// Buffers up to this size go back to the pool (bounds it at 1 MiB per
+/// thread): most replies (DOM/AX trees, by-value results) fit, and a reply
+/// that does no longer regrows from a few hundred bytes every time.
+const FRAME_POOL_MAX_CAP: usize = 64 * 1024;
+const FRAME_POOL_MIN_PAYLOAD: usize = 512;
 
 thread_local! {
     static FRAME_POOL: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };

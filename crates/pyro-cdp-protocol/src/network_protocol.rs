@@ -5,8 +5,6 @@
 //! Playwright 1.59's `crNetworkManager.js` reads. Wiring to a browser
 //! context's `NetClient` lives in the engine host.
 
-use std::collections::HashMap;
-
 use bytes::Bytes;
 use http::HeaderMap;
 use pyro_net::{NetEvent, RequestId, RequestInfo, ResponseHead};
@@ -48,31 +46,35 @@ pub struct Headers<'a>(pub &'a HeaderMap);
 
 impl Serialize for Headers<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // (name, value, position): ordering by (name, position) is the
+        // stable sort by name, done with the unstable sort, which (unlike
+        // the stable one past 20 elements) never allocates scratch space.
+        type Line<'a> = (&'a str, &'a [u8], u32);
         let len = self.0.len();
-        let mut stack: [(&str, &[u8]); 32] = [("", &[]); 32];
-        let mut heap: Vec<(&str, &[u8])>;
-        let lines: &mut [(&str, &[u8])] = if len <= 32 {
-            for (dst, (name, value)) in stack[..len].iter_mut().zip(self.0.iter()) {
-                *dst = (name.as_str(), value.as_bytes());
+        let mut stack: [Line<'_>; 32] = [("", &[], 0); 32];
+        let mut heap: Vec<Line<'_>>;
+        let lines: &mut [Line<'_>] = if len <= 32 {
+            for (i, (dst, (name, value))) in stack[..len].iter_mut().zip(self.0.iter()).enumerate() {
+                *dst = (name.as_str(), value.as_bytes(), i as u32);
             }
             &mut stack[..len]
         } else {
             heap = Vec::with_capacity(len);
-            heap.extend(self.0.iter().map(|(name, value)| (name.as_str(), value.as_bytes())));
+            heap.extend(self.0.iter().enumerate().map(|(i, (name, value))| (name.as_str(), value.as_bytes(), i as u32)));
             &mut heap[..]
         };
-        // Stable, and a header map yields a name's values one after another:
-        // a name's lines stay together and in order.
-        lines.sort_by(|a, b| a.0.cmp(b.0));
+        // A header map yields a name's values one after another: a name's
+        // lines stay together and in order.
+        lines.sort_unstable_by(|a, b| a.0.cmp(b.0).then(a.2.cmp(&b.2)));
         let mut map = serializer.serialize_map(None)?;
         let mut rest = &*lines;
-        while let [(name, first), tail @ ..] = rest {
-            let repeated = tail.iter().take_while(|(n, _)| n == name).count();
+        while let [(name, first, _), tail @ ..] = rest {
+            let repeated = tail.iter().take_while(|(n, _, _)| n == name).count();
             if repeated == 0 {
                 map.serialize_entry(name, &*String::from_utf8_lossy(first))?;
             } else {
                 let mut joined = String::from_utf8_lossy(first).into_owned();
-                for (_, value) in &tail[..repeated] {
+                for (_, value, _) in &tail[..repeated] {
                     joined.push('\n');
                     joined.push_str(&String::from_utf8_lossy(value));
                 }
@@ -147,7 +149,7 @@ struct RequestJson<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     post_data: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    post_data_entries: Option<[PostDataEntry; 1]>,
+    post_data_entries: Option<[PostDataEntry<'a>; 1]>,
     referrer_policy: &'static str,
     url: &'a str,
 }
@@ -177,7 +179,7 @@ pub struct PausedRequestJson<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     post_data: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    post_data_entries: Option<[PostDataEntry; 1]>,
+    post_data_entries: Option<[PostDataEntry<'a>; 1]>,
     url: &'a str,
 }
 
@@ -206,7 +208,7 @@ impl<'a> PausedRequestJson<'a> {
 struct PostData<'a> {
     has: bool,
     text: Option<&'a str>,
-    entries: Option<[PostDataEntry; 1]>,
+    entries: Option<[PostDataEntry<'a>; 1]>,
 }
 
 impl<'a> PostData<'a> {
@@ -215,18 +217,36 @@ impl<'a> PostData<'a> {
         PostData {
             has: body.is_some(),
             text: inline.and_then(|body| std::str::from_utf8(body).ok()),
-            entries: inline.map(|body| [PostDataEntry { bytes: base64_encode(body) }]),
+            entries: inline.map(|body| [PostDataEntry { bytes: body }]),
         }
     }
 }
 
-#[derive(Serialize)]
-struct PostDataEntry {
-    bytes: String,
+/// `{"bytes": base64}`: encoded while serializing (`collect_str` streams
+/// the base64 text into the output) instead of into a `String` first.
+struct PostDataEntry<'a> {
+    bytes: &'a [u8],
+}
+
+impl Serialize for PostDataEntry<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        struct B64<'a>(&'a [u8]);
+        impl Serialize for B64<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_str(&base64::display::Base64Display::new(
+                    self.0,
+                    &base64::engine::general_purpose::STANDARD,
+                ))
+            }
+        }
+        let mut map = serializer.serialize_map(Some(1))?;
+        map.serialize_entry("bytes", &B64(self.bytes))?;
+        map.end()
+    }
 }
 
 #[derive(Serialize)]
-struct Initiator {
+pub struct Initiator {
     #[serde(rename = "type")]
     kind: &'static str,
 }
@@ -298,9 +318,8 @@ pub struct LoadingFailed<'a> {
     resource_type: &'static str,
 }
 
-/// Params of a translated `Network.*` event. The events every request has
-/// are written straight from the event they translate; the others go
-/// through a `Value`.
+/// Params of a translated `Network.*` event, written straight from the
+/// event they translate.
 #[derive(Serialize)]
 #[serde(untagged)]
 pub enum NetworkParams<'a> {
@@ -309,7 +328,50 @@ pub enum NetworkParams<'a> {
     DataReceived(DataReceived<'a>),
     LoadingFinished(LoadingFinished),
     LoadingFailed(LoadingFailed<'a>),
+    WebSocket(WebSocketParams<'a>),
     Value(Value),
+}
+
+/// `Network.webSocket*` params in Chrome's shapes (what Playwright's
+/// `crPage.js` reads for `page.on('websocket')`). Fields in sorted order, see
+/// [`ResponseJson`].
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum WebSocketParams<'a> {
+    #[serde(rename_all = "camelCase")]
+    Created { initiator: Initiator, request_id: String, url: &'a str },
+    #[serde(rename_all = "camelCase")]
+    WillSendHandshakeRequest { request: WsHandshakeRequest<'a>, request_id: String, timestamp: f64, wall_time: f64 },
+    #[serde(rename_all = "camelCase")]
+    HandshakeResponseReceived { request_id: String, response: WsHandshakeResponse<'a>, timestamp: f64 },
+    #[serde(rename_all = "camelCase")]
+    Frame { request_id: String, response: WsFrame<'a>, timestamp: f64 },
+    #[serde(rename_all = "camelCase")]
+    FrameError { error_message: &'a str, request_id: String, timestamp: f64 },
+    #[serde(rename_all = "camelCase")]
+    Closed { request_id: String, timestamp: f64 },
+}
+
+#[derive(Serialize)]
+pub struct WsHandshakeRequest<'a> {
+    headers: Headers<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WsHandshakeResponse<'a> {
+    headers: Headers<'a>,
+    request_headers: Headers<'a>,
+    status: u16,
+    status_text: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WsFrame<'a> {
+    mask: bool,
+    opcode: u8,
+    payload_data: std::borrow::Cow<'a, str>,
 }
 
 impl NetworkParams<'_> {
@@ -354,7 +416,7 @@ fn is_attachment(head: &pyro_net::ResponseHead) -> bool {
 /// Translates network events for one page into CDP `Network.*` events.
 #[derive(Default)]
 pub struct NetworkTranslator {
-    inflight: HashMap<RequestId, Inflight>,
+    inflight: crate::fast_hash::FastMap<RequestId, Inflight>,
 }
 
 /// Most requests tracked between `requestWillBeSent` and completion.
@@ -371,7 +433,7 @@ impl NetworkTranslator {
         match event {
             NetEvent::RequestWillBeSent { id, request, redirect_response, timestamp, wall_time } => {
                 let resource_type = request.destination.cdp_type();
-                if !self.inflight.contains_key(id) && self.inflight.len() >= MAX_INFLIGHT {
+                if self.inflight.len() >= MAX_INFLIGHT && !self.inflight.contains_key(id) {
                     return None;
                 }
                 let request_id = protocol_request_id(*id, request.destination, request.loader_id.as_deref());
@@ -460,7 +522,7 @@ impl NetworkTranslator {
             }
             NetEvent::WebSocket { id, activity, timestamp } => {
                 let (method, params) = websocket_event(*id, activity, *timestamp);
-                Some((method, NetworkParams::Value(params)))
+                Some((method, NetworkParams::WebSocket(params)))
             }
         }
     }
@@ -470,56 +532,66 @@ impl NetworkTranslator {
     }
 }
 
-/// `Network.webSocket*` of a connection's activity, in Chrome's shapes (what
-/// Playwright's `crPage.js` reads for `page.on('websocket')`). Stateless: the
-/// request id is the connection's.
-fn websocket_event(id: RequestId, activity: &pyro_net::WebSocketActivity, timestamp: f64) -> (&'static str, Value) {
+/// `Network.webSocket*` of a connection's activity. Stateless: the request
+/// id is the connection's.
+fn websocket_event(
+    id: RequestId,
+    activity: &pyro_net::WebSocketActivity,
+    timestamp: f64,
+) -> (&'static str, WebSocketParams<'_>) {
     use pyro_net::WebSocketActivity as A;
     let request_id = id.to_string();
-    let frame = |opcode: u8, payload: &Bytes, mask: bool| {
-        let data = if opcode == 1 { String::from_utf8_lossy(payload).into_owned() } else { base64_encode(payload) };
-        json!({ "opcode": opcode, "mask": mask, "payloadData": data })
-    };
+    fn frame(opcode: u8, payload: &Bytes, mask: bool) -> WsFrame<'_> {
+        WsFrame {
+            mask,
+            opcode,
+            payload_data: if opcode == 1 {
+                String::from_utf8_lossy(payload)
+            } else {
+                std::borrow::Cow::Owned(base64_encode(payload))
+            },
+        }
+    }
     match activity {
         A::Created { url, .. } => (
             "Network.webSocketCreated",
-            json!({ "requestId": request_id, "url": url.as_str(), "initiator": { "type": "script" } }),
+            WebSocketParams::Created { initiator: Initiator { kind: "script" }, request_id, url: url.as_str() },
         ),
         A::WillSendHandshakeRequest { headers, wall_time } => (
             "Network.webSocketWillSendHandshakeRequest",
-            json!({
-                "requestId": request_id,
-                "timestamp": timestamp,
-                "wallTime": wall_time,
-                "request": { "headers": headers_json(headers) },
-            }),
+            WebSocketParams::WillSendHandshakeRequest {
+                request: WsHandshakeRequest { headers: Headers(headers) },
+                request_id,
+                timestamp,
+                wall_time: *wall_time,
+            },
         ),
         A::HandshakeResponseReceived { status, status_text, headers, request_headers } => (
             "Network.webSocketHandshakeResponseReceived",
-            json!({
-                "requestId": request_id,
-                "timestamp": timestamp,
-                "response": {
-                    "status": status,
-                    "statusText": status_text,
-                    "headers": headers_json(headers),
-                    "requestHeaders": headers_json(request_headers),
+            WebSocketParams::HandshakeResponseReceived {
+                request_id,
+                response: WsHandshakeResponse {
+                    headers: Headers(headers),
+                    request_headers: Headers(request_headers),
+                    status: *status,
+                    status_text,
                 },
-            }),
+                timestamp,
+            },
         ),
         A::FrameSent { opcode, payload } => (
             "Network.webSocketFrameSent",
-            json!({ "requestId": request_id, "timestamp": timestamp, "response": frame(*opcode, payload, true) }),
+            WebSocketParams::Frame { request_id, response: frame(*opcode, payload, true), timestamp },
         ),
         A::FrameReceived { opcode, payload } => (
             "Network.webSocketFrameReceived",
-            json!({ "requestId": request_id, "timestamp": timestamp, "response": frame(*opcode, payload, false) }),
+            WebSocketParams::Frame { request_id, response: frame(*opcode, payload, false), timestamp },
         ),
         A::FrameError { message } => (
             "Network.webSocketFrameError",
-            json!({ "requestId": request_id, "timestamp": timestamp, "errorMessage": message }),
+            WebSocketParams::FrameError { error_message: message, request_id, timestamp },
         ),
-        A::Closed => ("Network.webSocketClosed", json!({ "requestId": request_id, "timestamp": timestamp })),
+        A::Closed => ("Network.webSocketClosed", WebSocketParams::Closed { request_id, timestamp }),
     }
 }
 
@@ -630,8 +702,8 @@ pub const MAX_RETAINED_BODIES: usize = 4096;
 /// - Dropping or clearing the store returns its bytes to the budget.
 pub struct BodyStore {
     budget: BodyBudget,
-    bodies: HashMap<RequestId, Body>,
-    protocol_ids: HashMap<String, RequestId>,
+    bodies: crate::fast_hash::FastMap<RequestId, Body>,
+    protocol_ids: crate::fast_hash::FastMap<String, RequestId>,
     head: Option<RequestId>,
     tail: Option<RequestId>,
     retained: usize,
@@ -651,7 +723,14 @@ struct Body {
 
 impl BodyStore {
     pub fn new(budget: BodyBudget) -> Self {
-        Self { budget, bodies: HashMap::new(), protocol_ids: HashMap::new(), head: None, tail: None, retained: 0 }
+        Self {
+            budget,
+            bodies: Default::default(),
+            protocol_ids: Default::default(),
+            head: None,
+            tail: None,
+            retained: 0,
+        }
     }
 
     /// Feeds an event; only response/data/finish/fail events matter.
@@ -847,13 +926,22 @@ impl BodyStore {
             };
             return Ok(json!({ "body": encoded, "base64Encoded": true }));
         }
-        let mut bytes = Vec::with_capacity(body.len);
-        for chunk in &body.chunks {
-            bytes.extend_from_slice(chunk);
-        }
-        match String::from_utf8(bytes) {
-            Ok(text) => Ok(json!({ "body": text, "base64Encoded": false })),
-            Err(e) => Ok(json!({ "body": base64_encode(e.as_bytes()), "base64Encoded": true })),
+        match body.chunks.as_slice() {
+            [] => Ok(json!({ "body": "", "base64Encoded": false })),
+            [single] => match std::str::from_utf8(single) {
+                Ok(text) => Ok(json!({ "body": text, "base64Encoded": false })),
+                Err(_) => Ok(json!({ "body": base64_encode(single), "base64Encoded": true })),
+            },
+            chunks => {
+                let mut bytes = Vec::with_capacity(body.len);
+                for chunk in chunks {
+                    bytes.extend_from_slice(chunk);
+                }
+                match String::from_utf8(bytes) {
+                    Ok(text) => Ok(json!({ "body": text, "base64Encoded": false })),
+                    Err(e) => Ok(json!({ "body": base64_encode(e.as_bytes()), "base64Encoded": true })),
+                }
+            }
         }
     }
 }
@@ -868,19 +956,29 @@ impl Drop for BodyStore {
 pub fn base64_encode(input: &[u8]) -> String {
     let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
     base64_encode_into(input, &mut out);
-    String::from_utf8(out).expect("the base64 alphabet is ASCII")
+    // SAFETY: the standard base64 alphabet and its padding are ASCII.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
-/// Appends standard base64 with padding directly into `out`.
+/// Appends standard base64 with padding directly into `out` without
+/// zero-filling the destination first.
 pub fn base64_encode_into(input: &[u8], out: &mut Vec<u8>) {
     use base64::Engine as _;
     let add_len = input.len().div_ceil(3) * 4;
-    let start = out.len();
-    out.resize(start + add_len, 0);
-    let written = base64::engine::general_purpose::STANDARD
-        .encode_slice(input, &mut out[start..])
-        .expect("base64 output buffer sized to ceil(n/3)*4");
-    debug_assert_eq!(written, add_len);
+    if add_len == 0 {
+        return;
+    }
+    out.reserve(add_len);
+    // Encode in 3072-byte (4096-byte output) blocks on the stack so `out`
+    // is never zero-initialized before being overwritten.
+    const IN_CHUNK: usize = 3072;
+    let mut tmp = [0u8; IN_CHUNK / 3 * 4];
+    for chunk in input.chunks(IN_CHUNK) {
+        let written = base64::engine::general_purpose::STANDARD
+            .encode_slice(chunk, &mut tmp)
+            .expect("base64 stack buffer sized to ceil(n/3)*4");
+        out.extend_from_slice(&tmp[..written]);
+    }
 }
 
 #[cfg(test)]
@@ -1258,6 +1356,75 @@ mod tests {
         let (m, p) = tr(&mut t, &ws(A::Closed)).unwrap();
         assert_eq!((m, p["timestamp"].as_f64()), ("Network.webSocketClosed", Some(2.0)));
         assert_eq!(t.inflight(), 0, "connections keep no translator state");
+    }
+
+    #[test]
+    fn websocket_text_matches_value_translation() {
+        use pyro_net::WebSocketActivity as A;
+        // The `json!` translation the typed params replaced.
+        fn reference(id: RequestId, activity: &A, timestamp: f64) -> Value {
+            let request_id = id.to_string();
+            let frame = |opcode: u8, payload: &Bytes, mask: bool| {
+                let data =
+                    if opcode == 1 { String::from_utf8_lossy(payload).into_owned() } else { base64_encode(payload) };
+                json!({ "opcode": opcode, "mask": mask, "payloadData": data })
+            };
+            match activity {
+                A::Created { url, .. } => {
+                    json!({ "requestId": request_id, "url": url.as_str(), "initiator": { "type": "script" } })
+                }
+                A::WillSendHandshakeRequest { headers, wall_time } => json!({
+                    "requestId": request_id, "timestamp": timestamp, "wallTime": wall_time,
+                    "request": { "headers": headers_json(headers) },
+                }),
+                A::HandshakeResponseReceived { status, status_text, headers, request_headers } => json!({
+                    "requestId": request_id, "timestamp": timestamp,
+                    "response": {
+                        "status": status, "statusText": status_text,
+                        "headers": headers_json(headers), "requestHeaders": headers_json(request_headers),
+                    },
+                }),
+                A::FrameSent { opcode, payload } => {
+                    json!({ "requestId": request_id, "timestamp": timestamp, "response": frame(*opcode, payload, true) })
+                }
+                A::FrameReceived { opcode, payload } => {
+                    json!({ "requestId": request_id, "timestamp": timestamp, "response": frame(*opcode, payload, false) })
+                }
+                A::FrameError { message } => {
+                    json!({ "requestId": request_id, "timestamp": timestamp, "errorMessage": message })
+                }
+                A::Closed => json!({ "requestId": request_id, "timestamp": timestamp }),
+            }
+        }
+        let mut headers = HeaderMap::new();
+        headers.append("upgrade", "websocket".parse().unwrap());
+        headers.append("b", "1".parse().unwrap());
+        headers.append("b", "2".parse().unwrap());
+        headers.append("x-obs", http::HeaderValue::from_bytes(b"caf\xe9").unwrap());
+        let activities = [
+            A::Created { url: "wss://h/s".parse().unwrap(), frame_id: None },
+            A::WillSendHandshakeRequest { headers: headers.clone(), wall_time: 9.5 },
+            A::HandshakeResponseReceived {
+                status: 101,
+                status_text: "Switching \"P\"".into(),
+                headers: headers.clone(),
+                request_headers: HeaderMap::new(),
+            },
+            A::FrameSent { opcode: 1, payload: "hi \"there\"\n".into() },
+            A::FrameReceived { opcode: 1, payload: vec![b'a', 0xff, b'b'].into() },
+            A::FrameReceived { opcode: 2, payload: vec![0xff, 0].into() },
+            A::FrameError { message: "boom".into() },
+            A::Closed,
+        ];
+        for timestamp in [2.0, f64::NAN] {
+            for activity in &activities {
+                let (_, params) = websocket_event(RequestId(4), activity, timestamp);
+                assert_eq!(
+                    serde_json::to_string(&params).unwrap(),
+                    serde_json::to_string(&reference(RequestId(4), activity, timestamp)).unwrap()
+                );
+            }
+        }
     }
 
     #[test]

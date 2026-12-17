@@ -6,6 +6,7 @@
 //! pyro-webapi to compile. `pyro-cdp` re-exports every module here; use it from
 //! there, not this crate.
 
+mod fast_hash;
 pub mod fetch_protocol;
 mod handshake_crypto;
 pub mod http;
