@@ -911,6 +911,9 @@ pub(crate) struct LiveFbMeta {
     pub dom_version: u64,
     pub sheet_generation: u64,
     pub geometry_generation: u64,
+    /// Cached result of scanning for `position: fixed` / `background-attachment: fixed`
+    /// so consecutive scroll-blit frames skip walking the DOM.
+    pub scroll_blit_safe: Option<bool>,
 }
 
 /// A partial dirty-rect tile painted on the browser thread for blitting into
@@ -923,10 +926,145 @@ pub struct DirtyTile {
     pub full_height: u32,
     /// `(dx0, dy0, dw, dh)` in device pixels.
     pub rect: (u32, u32, u32, u32),
+    /// `(dx, dy)` device-pixel scroll shift to apply to the cached framebuffer before blitting `rect`.
+    /// `(0, 0)` for non-scroll dirty updates; `(0, dy)` for vertical scroll-blits.
+    pub scroll_delta: (i32, i32),
     pub scene: Scene,
     pub opaque: bool,
     pub tile_hash: u64,
     pub timings: Timings,
+}
+
+/// Zero-copy `PaintScene` adapter that composes a fixed `Affine` transform into every command
+/// pushed into `inner`, eliminating temporary `page_scene: Scene` allocation and `append_scene` copies.
+struct TransformPaintScene<'a, S: PaintScene> {
+    inner: &'a mut S,
+    transform: Affine,
+    has_backdrop_filter: bool,
+}
+
+impl<'a, S: PaintScene> TransformPaintScene<'a, S> {
+    #[inline]
+    fn new(inner: &'a mut S, transform: Affine) -> Self {
+        Self { inner, transform, has_backdrop_filter: false }
+    }
+}
+
+impl<S: PaintScene> anyrender::RenderContext for TransformPaintScene<'_, S> {}
+
+impl<S: PaintScene> PaintScene for TransformPaintScene<'_, S> {
+    #[inline]
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+    #[inline]
+    fn push_layer(
+        &mut self,
+        fill: Fill,
+        blend: impl Into<peniko::BlendMode>,
+        alpha: f32,
+        transform: Affine,
+        clip: &impl kurbo::Shape,
+        filter: Option<Arc<anyrender::Filter>>,
+        backdrop_filter: Option<Arc<anyrender::Filter>>,
+    ) {
+        if backdrop_filter.is_some() {
+            self.has_backdrop_filter = true;
+        }
+        self.inner.push_layer(fill, blend, alpha, self.transform * transform, clip, filter, backdrop_filter);
+    }
+    #[inline]
+    fn push_clip_layer(&mut self, fill: Fill, transform: Affine, clip: &impl kurbo::Shape) {
+        self.inner.push_clip_layer(fill, self.transform * transform, clip);
+    }
+    #[inline]
+    fn pop_layer(&mut self) {
+        self.inner.pop_layer();
+    }
+    #[inline]
+    fn stroke<'b>(
+        &mut self,
+        style: &kurbo::Stroke,
+        transform: Affine,
+        paint: impl Into<anyrender::PaintRef<'b>>,
+        brush_transform: Option<Affine>,
+        shape: &impl kurbo::Shape,
+    ) {
+        self.inner.stroke(style, self.transform * transform, paint, brush_transform, shape);
+    }
+    #[inline]
+    fn fill<'b>(
+        &mut self,
+        style: Fill,
+        transform: Affine,
+        paint: impl Into<anyrender::PaintRef<'b>>,
+        brush_transform: Option<Affine>,
+        shape: &impl kurbo::Shape,
+    ) {
+        self.inner.fill(style, self.transform * transform, paint, brush_transform, shape);
+    }
+    #[inline]
+    fn draw_glyphs<'b, 's: 'b>(
+        &'b mut self,
+        font: &'b peniko::FontData,
+        font_size: f32,
+        hint: bool,
+        normalized_coords: &'b [anyrender::NormalizedCoord],
+        embolden: kurbo::Vec2,
+        style: impl Into<peniko::StyleRef<'b>>,
+        paint: impl Into<anyrender::PaintRef<'b>>,
+        brush_alpha: f32,
+        transform: Affine,
+        glyph_transform: Option<Affine>,
+        glyphs: impl Iterator<Item = anyrender::Glyph> + Clone,
+    ) {
+        self.inner.draw_glyphs(
+            font,
+            font_size,
+            hint,
+            normalized_coords,
+            embolden,
+            style,
+            paint,
+            brush_alpha,
+            self.transform * transform,
+            glyph_transform,
+            glyphs,
+        );
+    }
+    #[inline]
+    fn draw_box_shadow(&mut self, transform: Affine, rect: Rect, color: Color, radius: f64, std_dev: f64) {
+        self.inner.draw_box_shadow(self.transform * transform, rect, color, radius, std_dev);
+    }
+    #[inline]
+    fn append_scene(&mut self, scene: Scene, scene_transform: Affine) {
+        self.inner.append_scene(scene, self.transform * scene_transform);
+    }
+}
+
+/// Thread-local pooled single-threaded `VelloCpuImageRenderer` for one-off SVG, canvas-filter,
+/// and element-scene rasterizations, avoiding repeated internal tile/strip buffer allocations.
+fn with_pooled_cpu_renderer<R>(
+    w: u32,
+    h: u32,
+    threshold: Option<u8>,
+    f: impl FnOnce(&mut VelloCpuImageRenderer) -> R,
+) -> R {
+    thread_local! {
+        static POOLED: std::cell::RefCell<Option<(VelloCpuImageRenderer, (u32, u32))>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    POOLED.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            let r = ensure_cpu(&mut slot, w, h, 0);
+            r.set_text_aliasing_threshold(threshold);
+            f(r)
+        } else {
+            let mut r = VelloCpuImageRenderer::with_threads(w, h, 0);
+            r.set_text_aliasing_threshold(threshold);
+            f(&mut r)
+        }
+    })
 }
 
 /// Result of painting a live `Area::Viewport` capture on the browser thread.
@@ -1369,6 +1507,8 @@ struct LiveFbCache {
     scene_hash: u64,
     pixels: Vec<u8>,
     encoded: Option<(worker::ImageFormat, Vec<u8>)>,
+    png_bands: Option<compare::CachedPngBands>,
+    jpeg_bands: Option<compare::CachedJpegBands>,
 }
 
 struct CachedFramebuffer {
@@ -1425,9 +1565,10 @@ fn svg_shape_alpha(tree: &anyrender_svg::usvg::Tree, width: u32, height: u32, pa
     let _scope = anyrender_svg::PageRasterScope::enter(page);
     let _rgba_charge = page.reserve(width as usize * height as usize * 4).ok()?;
     let scale = kurbo::Affine::scale_non_uniform(width as f64 / size.width() as f64, height as f64 / size.height() as f64);
-    let mut renderer = VelloCpuImageRenderer::with_threads(width, height, 0);
     let mut rgba = Vec::new();
-    anyrender::ImageRenderer::render_to_vec(&mut renderer, |scene| anyrender_svg::render_svg_tree(scene, tree, scale), &mut rgba);
+    with_pooled_cpu_renderer(width, height, None, |renderer| {
+        anyrender::ImageRenderer::render_to_vec(renderer, |scene| anyrender_svg::render_svg_tree(scene, tree, scale), &mut rgba);
+    });
     Some(rgba.chunks_exact(4).map(|px| px[3]).collect())
 }
 
@@ -1564,10 +1705,11 @@ fn render_svg_canvas_image(
         }
         anyrender_svg::render_svg_tree(&mut scene, &svg.tree, viewport);
     }
-    let mut renderer = VelloCpuImageRenderer::with_threads(w, h, 0);
     let mut rgba = Vec::new();
     let fit = kurbo::Affine::scale_non_uniform(f64::from(w) / f64::from(width), f64::from(h) / f64::from(height));
-    anyrender::ImageRenderer::render_to_vec(&mut renderer, |p| p.append_scene(scene, fit), &mut rgba);
+    with_pooled_cpu_renderer(w, h, None, |renderer| {
+        anyrender::ImageRenderer::render_to_vec(renderer, |p| p.append_scene(scene, fit), &mut rgba);
+    });
     Some((rgba, w, h, charge))
 }
 
@@ -1763,13 +1905,14 @@ fn canvas_filter(source: &pyro_canvas::Pixmap, filter: &pyro_canvas::CanvasFilte
             });
             anyrender::PaintScene::draw_image(&mut scene, brush.as_ref(), inv);
             anyrender::PaintScene::pop_layer(&mut scene);
-            let mut renderer = VelloCpuImageRenderer::with_threads(w, h, 0);
             let mut rgba = Vec::new();
-            anyrender::ImageRenderer::render_to_vec(
-                &mut renderer,
-                |p| p.append_scene(scene, kurbo::Affine::IDENTITY),
-                &mut rgba,
-            );
+            with_pooled_cpu_renderer(w, h, None, |renderer| {
+                anyrender::ImageRenderer::render_to_vec(
+                    renderer,
+                    |p| p.append_scene(scene, kurbo::Affine::IDENTITY),
+                    &mut rgba,
+                );
+            });
             return pyro_canvas::pixmap_from_premultiplied(rgba, w, h);
         }
     }
@@ -1800,9 +1943,10 @@ fn canvas_filter(source: &pyro_canvas::Pixmap, filter: &pyro_canvas::CanvasFilte
     let svg = blitz_dom::util::parse_svg_resources(source.as_bytes(), Some(&resources), &filter.page).ok()?;
     let mut scene = Scene::new();
     anyrender_svg::render_svg_tree(&mut scene, &svg.tree, kurbo::Affine::IDENTITY);
-    let mut renderer = VelloCpuImageRenderer::with_threads(w, h, 0);
     let mut rgba = Vec::new();
-    anyrender::ImageRenderer::render_to_vec(&mut renderer, |p| p.append_scene(scene, kurbo::Affine::IDENTITY), &mut rgba);
+    with_pooled_cpu_renderer(w, h, None, |renderer| {
+        anyrender::ImageRenderer::render_to_vec(renderer, |p| p.append_scene(scene, kurbo::Affine::IDENTITY), &mut rgba);
+    });
     pyro_canvas::pixmap_from_premultiplied(rgba, w, h)
 }
 
@@ -3119,7 +3263,7 @@ impl Renderer {
                 scene.pop_layer();
             }
         } else {
-            let mut page = Scene::new();
+            let bg_cmds = scene.commands.len();
             // (Painting knows where the page lands in the image's pixels: see `paint_scene_for_device`.)
             let clip_rect = Rect::new(
                 ((origin.0 * dpr).floor() - 2.0).max(0.0),
@@ -3127,33 +3271,32 @@ impl Renderer {
                 (origin.0 * dpr + (w as f64) * (dpr / scale)).ceil() + 2.0,
                 (origin.1 * dpr + (h as f64) * (dpr / scale)).ceil() + 2.0,
             );
+            let mut xform_scene = TransformPaintScene::new(&mut scene, transform);
             anyrender_svg::with_text_threshold(threshold, || {
                 blitz_paint::with_glyph_grid(transform, subpixel, || {
                     crate::color_profile::with_document_color_profiles(doc, |doc| {
                         transition_frame::apply_transitions(doc, &mut transitions, &mut timings.transition_live_recordings, threshold);
                         if transitions.is_empty() {
                             blitz_paint::paint_scene_for_device_clipped(
-                                &mut page, doc, dpr, extent_w, extent_h, 0, 0, transform, clip_rect,
+                                &mut xform_scene, doc, dpr, extent_w, extent_h, 0, 0, transform, clip_rect,
                             );
                         } else {
-                            blitz_paint::paint_scene_for_device(&mut page, doc, dpr, extent_w, extent_h, 0, 0, transform);
+                            blitz_paint::paint_scene_for_device(&mut xform_scene, doc, dpr, extent_w, extent_h, 0, 0, transform);
                         }
                     });
                 });
             });
+            let backdrops = xform_scene.has_backdrop_filter;
             for transition in &transitions { transition.clear(doc); }
             doc.set_dom_selection(None);
             doc.set_dom_highlights(Vec::new());
-            let backdrops = page.commands.iter().any(|command| {
-                matches!(command, anyrender::recording::RenderCommand::PushLayer(layer) if layer.backdrop_filter.is_some())
-            });
             if backdrops {
                 let frame = Rect::new(0.0, 0.0, w as f64, h as f64);
-                scene.push_layer(Fill::NonZero, peniko::BlendMode::default(), 1.0, Affine::IDENTITY, &frame, None, None);
-                scene.append_scene(page, transform);
+                let mut wrapper = Scene::new();
+                wrapper.push_layer(Fill::NonZero, peniko::BlendMode::default(), 1.0, Affine::IDENTITY, &frame, None, None);
+                let push = wrapper.commands.pop().expect("push layer");
+                scene.commands.insert(bg_cmds, push);
                 scene.pop_layer();
-            } else {
-                scene.append_scene(page, transform);
             }
         }
         let hash = scene_hash(&scene, w, h, &mut self.blob_hashes);
@@ -5859,7 +6002,491 @@ impl Renderer {
             scene_hash,
             pixels,
             encoded: None,
+            png_bands: None,
+            jpeg_bands: None,
         });
+    }
+
+    /// Fused strip-parallel CPU rasterize + encode for PNG and JPEG frames (`>= 250K` px)
+    /// without cross-band filter/backdrop-filter layers. Each worker rasterizes its horizontal
+    /// strip into an L2-hot buffer (or directly into `live_fb.pixels` when caching) and
+    /// immediately encodes its PNG/JPEG strip in the same worker task.
+    /// Returns `None` when the scene requires the standard full-frame path (e.g. filters,
+    /// GPU backend, or non-PNG/JPEG format).
+    pub(crate) fn try_raster_and_encode_fused(
+        &mut self,
+        painted: &Painted,
+        format: worker::ImageFormat,
+        backend: Backend,
+        cache_fb_page: Option<u64>,
+    ) -> Option<Result<(Vec<u8>, u64, u32, u32, Timings), String>> {
+        if backend != Backend::Cpu {
+            return None;
+        }
+        let is_png = matches!(format, worker::ImageFormat::Png);
+        let jpeg_quality = match format {
+            worker::ImageFormat::Jpeg(q) => Some(q.clamp(1, 100)),
+            _ => None,
+        };
+        if !is_png && jpeg_quality.is_none() {
+            return None;
+        }
+        let (width, height) = (painted.width, painted.height);
+        let pixels = width as usize * height as usize;
+        if pixels < 250_000 || width == 0 || height == 0 {
+            return None;
+        }
+        if jpeg_quality.is_some() && (width > 65535 || height > 65535) {
+            return None;
+        }
+        let workers = compare::num_cpus().min(if pixels >= 2_000_000 { 8 } else { 4 });
+        if workers < 2 {
+            return None;
+        }
+        // Cross-band filters/backdrop-filters sample pixels outside a horizontal strip.
+        if painted.scene.commands.iter().any(|cmd| {
+            matches!(
+                cmd,
+                anyrender::recording::RenderCommand::PushLayer(l)
+                    if l.filter.is_some() || l.backdrop_filter.is_some()
+            )
+        }) {
+            return None;
+        }
+
+        // Partition `painted.scene.commands` by Y-band in one O(Commands) pass so each worker
+        // only flattens/rasterizes the ~1/N commands that intersect its horizontal strip.
+        fn slice_scene_y_bands(scene: &Scene, y_ranges: &[(f64, f64)]) -> Vec<Scene> {
+            use anyrender::recording::RenderCommand;
+            use kurbo::Shape;
+            let n = y_ranges.len();
+            let mut out: Vec<Scene> = (0..n).map(|_| Scene::new()).collect();
+            struct LayerEntry {
+                cmd_idx: usize,
+                y0: f64,
+                y1: f64,
+                pushed: u16, // bitmask for up to 16 worker bands
+            }
+            let mut layers: Vec<LayerEntry> = Vec::new();
+            let cmds = &scene.commands;
+
+            #[inline]
+            fn emit(
+                cmd_idx: usize,
+                cmds: &[RenderCommand],
+                cy0: f64,
+                cy1: f64,
+                y_ranges: &[(f64, f64)],
+                layers: &mut [LayerEntry],
+                out: &mut [Scene],
+            ) {
+                let (mut y0, mut y1) = (cy0, cy1);
+                if let Some(top) = layers.last() {
+                    y0 = y0.max(top.y0);
+                    y1 = y1.min(top.y1);
+                }
+                if y1 < y0 {
+                    return;
+                }
+                for (b, &(by0, by1)) in y_ranges.iter().enumerate() {
+                    if y1 >= by0 - 2.0 && y0 <= by1 + 2.0 {
+                        let bit = 1u16 << b;
+                        for l in layers.iter_mut() {
+                            if (l.pushed & bit) == 0 {
+                                l.pushed |= bit;
+                                out[b].commands.push(cmds[l.cmd_idx].clone());
+                            }
+                        }
+                        out[b].commands.push(cmds[cmd_idx].clone());
+                    }
+                }
+            }
+
+            for (cmd_idx, cmd) in cmds.iter().enumerate() {
+                match cmd {
+                    RenderCommand::PushClipLayer(c) => {
+                        let r = c.transform.transform_rect_bbox(c.clip.bounding_box());
+                        let (y0, y1) = match layers.last() {
+                            Some(top) => (top.y0.max(r.y0), top.y1.min(r.y1)),
+                            None => (r.y0, r.y1),
+                        };
+                        layers.push(LayerEntry { cmd_idx, y0, y1, pushed: 0 });
+                    }
+                    RenderCommand::PushLayer(c) => {
+                        let r = c.transform.transform_rect_bbox(c.clip.bounding_box());
+                        let (y0, y1) = match layers.last() {
+                            Some(top) => (top.y0.max(r.y0), top.y1.min(r.y1)),
+                            None => (r.y0, r.y1),
+                        };
+                        layers.push(LayerEntry { cmd_idx, y0, y1, pushed: 0 });
+                    }
+                    RenderCommand::PopLayer => {
+                        if let Some(l) = layers.pop() {
+                            let mut mask = l.pushed;
+                            while mask != 0 {
+                                let b = mask.trailing_zeros() as usize;
+                                out[b].commands.push(RenderCommand::PopLayer);
+                                mask &= mask - 1;
+                            }
+                        }
+                    }
+                    RenderCommand::Fill(c) => {
+                        let r = c.transform.transform_rect_bbox(c.shape.bounding_box());
+                        emit(cmd_idx, cmds, r.y0, r.y1, y_ranges, &mut layers, &mut out);
+                    }
+                    RenderCommand::Stroke(c) => {
+                        let pad = c.style.width * c.style.miter_limit.max(1.0);
+                        let r = c.transform.transform_rect_bbox(c.shape.bounding_box().inflate(pad, pad));
+                        emit(cmd_idx, cmds, r.y0, r.y1, y_ranges, &mut layers, &mut out);
+                    }
+                    RenderCommand::GlyphRun(c) => {
+                        if c.glyphs.is_empty() {
+                            continue;
+                        }
+                        let size = c.font_size as f64;
+                        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+                        for g in &c.glyphs {
+                            x0 = x0.min(g.x as f64);
+                            y0 = y0.min(g.y as f64);
+                            x1 = x1.max(g.x as f64);
+                            y1 = y1.max(g.y as f64);
+                        }
+                        let r = c
+                            .transform
+                            .transform_rect_bbox(Rect::new(x0 - size, y0 - size * 1.5, x1 + size * 2.0, y1 + size));
+                        emit(cmd_idx, cmds, r.y0, r.y1, y_ranges, &mut layers, &mut out);
+                    }
+                    RenderCommand::BoxShadow(c) => {
+                        let pad = c.std_dev * 3.0 + c.radius;
+                        let r = c.transform.transform_rect_bbox(c.rect.inflate(pad, pad));
+                        emit(cmd_idx, cmds, r.y0, r.y1, y_ranges, &mut layers, &mut out);
+                    }
+                }
+            }
+            out
+        }
+
+        let threshold = (!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD);
+        let opaque = painted.opaque;
+        let scene_hash = painted.hash;
+        let mut timings = painted.timings;
+        let stride = width as usize * 4;
+        let h_usize = height as usize;
+        let w_usize = width as usize;
+        let t_start = Instant::now();
+
+        if is_png {
+            let use_cached_strips = cache_fb_page.is_some();
+            let (rows_per_band, n_bands) = if use_cached_strips {
+                let rpb = compare::CACHED_PNG_STRIP_ROWS.min(h_usize);
+                (rpb, h_usize.div_ceil(rpb))
+            } else {
+                let n = workers.min(h_usize);
+                (h_usize.div_ceil(n), n)
+            };
+            let n_workers = workers.min(n_bands);
+            let group_size = n_bands.div_ceil(n_workers);
+
+            let mut fb_pixels: Vec<u8> = if cache_fb_page.is_some() {
+                let mut v = self.live_fb.take().map(|fb| fb.pixels).unwrap_or_default();
+                let need = w_usize * h_usize * 4;
+                if v.len() != need {
+                    v.resize(need, 0);
+                }
+                v
+            } else {
+                Vec::new()
+            };
+
+            let mut results: Vec<Option<compare::PngBand>> = (0..n_bands).map(|_| None).collect();
+
+            if cache_fb_page.is_some() {
+                let band_bytes = rows_per_band * stride;
+                let group_bytes = group_size * band_bytes;
+                let y_ranges: Vec<(f64, f64)> = (0..n_bands.div_ceil(group_size))
+                    .map(|g| {
+                        let y0 = g * group_size * rows_per_band;
+                        let y1 = (y0 + group_size * rows_per_band).min(h_usize);
+                        (y0 as f64, y1 as f64)
+                    })
+                    .collect();
+                let mut band_scenes = slice_scene_y_bands(&painted.scene, &y_ranges);
+                let tasks: Vec<_> = fb_pixels
+                    .chunks_mut(group_bytes)
+                    .zip(results.chunks_mut(group_size))
+                    .zip(band_scenes.drain(..))
+                    .enumerate()
+                    .map(|(g, ((px_group, slot_group), band_scene))| {
+                        let start_band = g * group_size;
+                        let y0 = start_band * rows_per_band;
+                        let group_rows = px_group.len() / stride;
+                        move || {
+                            with_pooled_cpu_renderer(width, group_rows as u32, threshold, |r| {
+                                let xform = Affine::translate((0.0, -(y0 as f64)));
+                                r.render(
+                                    |p| {
+                                        p.reset();
+                                        p.append_scene(band_scene, xform);
+                                    },
+                                    px_group,
+                                );
+                            });
+                            if !opaque {
+                                unpremultiply(px_group);
+                            }
+                            for (offset, slot) in slot_group.iter_mut().enumerate() {
+                                let lo = offset * band_bytes;
+                                let hi = (lo + band_bytes).min(px_group.len());
+                                *slot = Some(compare::encode_png_band(&px_group[lo..hi], w_usize, false, false));
+                            }
+                        }
+                    })
+                    .collect();
+                compare::run_parallel(tasks);
+            } else {
+                let y_ranges: Vec<(f64, f64)> = (0..n_bands)
+                    .map(|bi| {
+                        let y0 = bi * rows_per_band;
+                        let y1 = (y0 + rows_per_band).min(h_usize);
+                        (y0 as f64, y1 as f64)
+                    })
+                    .collect();
+                let mut band_scenes = slice_scene_y_bands(&painted.scene, &y_ranges);
+                let tasks: Vec<_> = results
+                    .iter_mut()
+                    .zip(band_scenes.drain(..))
+                    .enumerate()
+                    .map(|(bi, (slot, band_scene))| {
+                        let y0 = bi * rows_per_band;
+                        let bh = rows_per_band.min(h_usize - y0);
+                        let is_first = bi == 0;
+                        let is_last = bi + 1 == n_bands;
+                        move || {
+                            thread_local! {
+                                static BAND_RGBA: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+                            }
+                            BAND_RGBA.with(|cell| {
+                                let mut buf = cell.borrow_mut();
+                                let need = w_usize * bh * 4;
+                                if buf.len() != need {
+                                    buf.resize(need, 0);
+                                }
+                                with_pooled_cpu_renderer(width, bh as u32, threshold, |r| {
+                                    let xform = Affine::translate((0.0, -(y0 as f64)));
+                                    r.render(
+                                        |p| {
+                                            p.reset();
+                                            p.append_scene(band_scene, xform);
+                                        },
+                                        &mut buf,
+                                    );
+                                });
+                                if !opaque {
+                                    unpremultiply(&mut buf);
+                                }
+                                *slot = Some(compare::encode_png_band(&buf, w_usize, is_first, is_last));
+                            });
+                        }
+                    })
+                    .collect();
+                compare::run_parallel(tasks);
+            }
+
+            let bands: Vec<compare::PngBand> = results.into_iter().map(|r| r.expect("png band")).collect();
+            let bytes = if use_cached_strips {
+                let bytes = compare::assemble_png_from_independent_bands(width, height, &bands);
+                if let Some(page) = cache_fb_page {
+                    self.live_fb = Some(LiveFbCache {
+                        page,
+                        width,
+                        height,
+                        scene_hash,
+                        pixels: fb_pixels,
+                        encoded: Some((format, bytes.clone())),
+                        png_bands: Some(compare::CachedPngBands {
+                            width,
+                            height,
+                            rows_per_band,
+                            bands,
+                        }),
+                        jpeg_bands: None,
+                    });
+                }
+                bytes
+            } else {
+                let mut parts = bands;
+                let mut combined_adler = parts[0].adler;
+                for part in &parts[1..] {
+                    combined_adler = compare::adler32_combine_pub(combined_adler, part.adler, part.raw_len);
+                }
+                if let Some(last) = parts.last_mut() {
+                    last.payload.extend_from_slice(&combined_adler.to_be_bytes());
+                    last.crc = compare::crc32_idat_pub(&last.payload);
+                }
+                compare::assemble_png_standard(width, height, &parts)
+            };
+            let elapsed = t_start.elapsed();
+            timings.raster = elapsed;
+            return Some(Ok((bytes, scene_hash, width, height, timings)));
+        }
+
+        // Fused strip-parallel CPU raster + JPEG encode.
+        let quality = jpeg_quality.unwrap();
+        let use_cached_strips = cache_fb_page.is_some();
+        let rows_per_band = if use_cached_strips {
+            32usize // 2 MCU rows per cached strip
+        } else {
+            let mcu_rows = h_usize.div_ceil(16);
+            let n = workers.min(4).min(mcu_rows);
+            mcu_rows.div_ceil(n.max(1)) * 16
+        };
+        let mcu_interval = (rows_per_band / 16) * w_usize.div_ceil(16);
+        if h_usize <= rows_per_band || mcu_interval > usize::from(u16::MAX) {
+            return None;
+        }
+        let n_bands = h_usize.div_ceil(rows_per_band);
+        let n_workers = workers.min(4).min(n_bands);
+        let group_size = n_bands.div_ceil(n_workers);
+
+        let mut fb_pixels: Vec<u8> = if cache_fb_page.is_some() {
+            let mut v = self.live_fb.take().map(|fb| fb.pixels).unwrap_or_default();
+            let need = w_usize * h_usize * 4;
+            if v.len() != need {
+                v.resize(need, 0);
+            }
+            v
+        } else {
+            Vec::new()
+        };
+
+        let mut raw_parts: Vec<Result<Vec<u8>, String>> = (0..n_bands).map(|_| Err("jpeg band".into())).collect();
+
+        if cache_fb_page.is_some() {
+            let band_bytes = rows_per_band * stride;
+            let group_bytes = group_size * band_bytes;
+            let y_ranges: Vec<(f64, f64)> = (0..n_bands.div_ceil(group_size))
+                .map(|g| {
+                    let y0 = g * group_size * rows_per_band;
+                    let y1 = (y0 + group_size * rows_per_band).min(h_usize);
+                    (y0 as f64, y1 as f64)
+                })
+                .collect();
+            let mut band_scenes = slice_scene_y_bands(&painted.scene, &y_ranges);
+            let tasks: Vec<_> = fb_pixels
+                .chunks_mut(group_bytes)
+                .zip(raw_parts.chunks_mut(group_size))
+                .zip(band_scenes.drain(..))
+                .enumerate()
+                .map(|(g, ((px_group, slot_group), band_scene))| {
+                    let start_band = g * group_size;
+                    let y0 = start_band * rows_per_band;
+                    let group_rows = px_group.len() / stride;
+                    move || {
+                        with_pooled_cpu_renderer(width, group_rows as u32, threshold, |r| {
+                            let xform = Affine::translate((0.0, -(y0 as f64)));
+                            r.render(
+                                |p| {
+                                    p.reset();
+                                    p.append_scene(band_scene, xform);
+                                },
+                                px_group,
+                            );
+                        });
+                        if !opaque {
+                            unpremultiply(px_group);
+                        }
+                        for (offset, slot) in slot_group.iter_mut().enumerate() {
+                            let lo = offset * band_bytes;
+                            let hi = (lo + band_bytes).min(px_group.len());
+                            let bh = (hi - lo) / stride;
+                            *slot = compare::compress_jpeg(&px_group[lo..hi], w_usize, bh, quality);
+                        }
+                    }
+                })
+                .collect();
+            compare::run_parallel(tasks);
+        } else {
+            let y_ranges: Vec<(f64, f64)> = (0..n_bands)
+                .map(|bi| {
+                    let y0 = bi * rows_per_band;
+                    let y1 = (y0 + rows_per_band).min(h_usize);
+                    (y0 as f64, y1 as f64)
+                })
+                .collect();
+            let mut band_scenes = slice_scene_y_bands(&painted.scene, &y_ranges);
+            let tasks: Vec<_> = raw_parts
+                .iter_mut()
+                .zip(band_scenes.drain(..))
+                .enumerate()
+                .map(|(bi, (slot, band_scene))| {
+                    let y0 = bi * rows_per_band;
+                    let bh = rows_per_band.min(h_usize - y0);
+                    move || {
+                        thread_local! {
+                            static BAND_RGBA: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+                        }
+                        BAND_RGBA.with(|cell| {
+                            let mut buf = cell.borrow_mut();
+                            let need = w_usize * bh * 4;
+                            if buf.len() != need {
+                                buf.resize(need, 0);
+                            }
+                            with_pooled_cpu_renderer(width, bh as u32, threshold, |r| {
+                                let xform = Affine::translate((0.0, -(y0 as f64)));
+                                r.render(
+                                    |p| {
+                                        p.reset();
+                                        p.append_scene(band_scene, xform);
+                                    },
+                                    &mut buf,
+                                );
+                            });
+                            if !opaque {
+                                unpremultiply(&mut buf);
+                            }
+                            *slot = compare::compress_jpeg(&buf, w_usize, bh, quality);
+                        });
+                    }
+                })
+                .collect();
+            compare::run_parallel(tasks);
+        }
+
+        let parts = match raw_parts.into_iter().collect::<Result<Vec<_>, String>>() {
+            Ok(p) => p,
+            Err(e) => return Some(Err(e)),
+        };
+        let header = match compare::build_jpeg_header(&parts[0], height as u16, mcu_interval as u16) {
+            Ok(h) => h,
+            Err(e) => return Some(Err(e)),
+        };
+        let ecs_parts: Vec<Vec<u8>> = match parts.iter().map(|p| compare::extract_jpeg_ecs(p)).collect() {
+            Ok(e) => e,
+            Err(e) => return Some(Err(e)),
+        };
+        let bytes = compare::assemble_jpeg_from_cached(&header, &ecs_parts);
+        if let Some(page) = cache_fb_page {
+            self.live_fb = Some(LiveFbCache {
+                page,
+                width,
+                height,
+                scene_hash,
+                pixels: fb_pixels,
+                encoded: Some((format, bytes.clone())),
+                png_bands: None,
+                jpeg_bands: Some(compare::CachedJpegBands {
+                    width,
+                    height,
+                    quality,
+                    rows_per_band,
+                    header,
+                    ecs_parts,
+                }),
+            });
+        }
+        let elapsed = t_start.elapsed();
+        timings.raster = elapsed;
+        Some(Ok((bytes, scene_hash, width, height, timings)))
     }
 
     /// Key `(scene_hash, width, height)` of the currently cached `live_fb`, if any.
@@ -5952,6 +6579,132 @@ impl Renderer {
         Some((RgbaImage { width: fb.width, height: fb.height, data }, painted.timings))
     }
 
+    /// Applies `tile`'s optional vertical scroll-blit and dirty-rect rasterization into
+    /// `self.live_fb`, then encodes in `format` — using O(dirty-band) incremental band
+    /// re-encoding for PNG and JPEG when cached bands exist.
+    pub(crate) fn raster_dirty_tile_encoded(
+        &mut self,
+        tile: DirtyTile,
+        format: worker::ImageFormat,
+    ) -> Result<(Vec<u8>, u64, Timings), String> {
+        let scroll_dy = tile.scroll_delta.1;
+        let (dx0, dy0, dw, dh) = tile.rect;
+        let mut timings = tile.timings;
+        {
+            let fb = self
+                .live_fb
+                .as_mut()
+                .filter(|fb| fb.page == tile.page && fb.width == tile.full_width && fb.height == tile.full_height)
+                .ok_or_else(|| "live framebuffer cache miss".to_string())?;
+            if scroll_dy != 0 || (dw > 0 && dh > 0) {
+                let t_raster = Instant::now();
+                let full_stride = tile.full_width as usize * 4;
+                let full_h = tile.full_height as usize;
+                if scroll_dy != 0 {
+                    let abs_dy = (scroll_dy.unsigned_abs() as usize).min(full_h);
+                    let shift_bytes = abs_dy * full_stride;
+                    let total_bytes = full_h * full_stride;
+                    if scroll_dy > 0 {
+                        // Scrolled down: move rows [abs_dy..full_h) up to [0..full_h - abs_dy).
+                        fb.pixels.copy_within(shift_bytes..total_bytes, 0);
+                    } else {
+                        // Scrolled up: move rows [0..full_h - abs_dy) down to [abs_dy..full_h).
+                        fb.pixels.copy_within(0..total_bytes - shift_bytes, shift_bytes);
+                    }
+                }
+                if dw > 0 && dh > 0 {
+                    let threshold = (!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD);
+                    let tile_len = dw as usize * dh as usize * 4;
+                    if self.dirty_rgba.len() != tile_len {
+                        self.dirty_rgba.resize(tile_len, 0);
+                    }
+                    let r_tile = ensure_cpu(&mut self.cpu_dirty, dw, dh, 0);
+                    r_tile.set_text_aliasing_threshold(threshold);
+                    r_tile.render(
+                        |p| {
+                            p.reset();
+                            p.append_scene(tile.scene, Affine::IDENTITY);
+                        },
+                        &mut self.dirty_rgba,
+                    );
+                    if !tile.opaque {
+                        unpremultiply(&mut self.dirty_rgba);
+                    }
+                    let row_bytes = dw as usize * 4;
+                    let x_off = dx0 as usize * 4;
+                    for row in 0..dh as usize {
+                        let src_start = row * row_bytes;
+                        let dst_start = (dy0 as usize + row) * full_stride + x_off;
+                        fb.pixels[dst_start..dst_start + row_bytes]
+                            .copy_from_slice(&self.dirty_rgba[src_start..src_start + row_bytes]);
+                    }
+                }
+                fb.scene_hash = fb.scene_hash.rotate_left(7) ^ tile.tile_hash ^ (scroll_dy as u64);
+                fb.encoded = None;
+                timings.raster = t_raster.elapsed();
+            }
+        }
+
+        let mut fb_owned = self.live_fb.take().expect("checked above");
+        let out_hash = fb_owned.scene_hash;
+        let image = RgbaImage {
+            width: fb_owned.width,
+            height: fb_owned.height,
+            data: std::mem::take(&mut fb_owned.pixels),
+        };
+        let t_enc = Instant::now();
+        let bytes_res: Result<Vec<u8>, String> = match format {
+            worker::ImageFormat::Png => {
+                if let Some(ref mut bands) = fb_owned.png_bands {
+                    if bands.width == image.width && bands.height == image.height {
+                        Ok(compare::update_png_bands(bands, &image, dy0, dy0 + dh, scroll_dy))
+                    } else {
+                        let (bytes, new_bands) = compare::encode_png_cached(&image);
+                        fb_owned.png_bands = Some(new_bands);
+                        Ok(bytes)
+                    }
+                } else {
+                    let (bytes, new_bands) = compare::encode_png_cached(&image);
+                    fb_owned.png_bands = Some(new_bands);
+                    Ok(bytes)
+                }
+            }
+            worker::ImageFormat::Jpeg(q) => {
+                let q = q.clamp(1, 100);
+                if let Some(ref mut bands) = fb_owned.jpeg_bands {
+                    if bands.width == image.width && bands.height == image.height && bands.quality == q {
+                        compare::update_jpeg_bands(bands, &image, dy0, dy0 + dh, scroll_dy)
+                    } else {
+                        match compare::encode_jpeg_cached(&image, q) {
+                            Ok((bytes, new_bands)) => {
+                                fb_owned.jpeg_bands = new_bands;
+                                Ok(bytes)
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                } else {
+                    match compare::encode_jpeg_cached(&image, q) {
+                        Ok((bytes, new_bands)) => {
+                            fb_owned.jpeg_bands = new_bands;
+                            Ok(bytes)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            }
+            _ => {
+                fb_owned.png_bands = None;
+                fb_owned.jpeg_bands = None;
+                format.encode_ref(&image)
+            }
+        };
+        timings.encode = t_enc.elapsed();
+        fb_owned.pixels = image.data;
+        self.live_fb = Some(fb_owned);
+        Ok((bytes_res?, out_hash, timings))
+    }
+
     /// Rasterizes a `DirtyTile` onto `self.cpu_dirty`, blits it into `self.live_fb`,
     /// and passes the full-viewport `&RgbaImage` to `f` without copying `fb.pixels`.
     pub fn raster_dirty_tile_with<R>(
@@ -5964,38 +6717,54 @@ impl Renderer {
             .as_mut()
             .filter(|fb| fb.page == tile.page && fb.width == tile.full_width && fb.height == tile.full_height)
             .ok_or_else(|| RenderError::BadArea("live framebuffer cache miss".into()))?;
+        let scroll_dy = tile.scroll_delta.1;
         let (dx0, dy0, dw, dh) = tile.rect;
         let mut timings = tile.timings;
-        if dw > 0 && dh > 0 {
+        if scroll_dy != 0 || (dw > 0 && dh > 0) {
             let t_raster = Instant::now();
-            let threshold = (!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD);
-            let tile_len = dw as usize * dh as usize * 4;
-            if self.dirty_rgba.len() != tile_len {
-                self.dirty_rgba.resize(tile_len, 0);
-            }
-            let r_tile = ensure_cpu(&mut self.cpu_dirty, dw, dh, 0);
-            r_tile.set_text_aliasing_threshold(threshold);
-            r_tile.render(
-                |p| {
-                    p.reset();
-                    p.append_scene(tile.scene, Affine::IDENTITY);
-                },
-                &mut self.dirty_rgba,
-            );
-            if !tile.opaque {
-                unpremultiply(&mut self.dirty_rgba);
-            }
-            let row_bytes = dw as usize * 4;
             let full_stride = tile.full_width as usize * 4;
-            let x_off = dx0 as usize * 4;
-            for row in 0..dh as usize {
-                let src_start = row * row_bytes;
-                let dst_start = (dy0 as usize + row) * full_stride + x_off;
-                fb.pixels[dst_start..dst_start + row_bytes]
-                    .copy_from_slice(&self.dirty_rgba[src_start..src_start + row_bytes]);
+            let full_h = tile.full_height as usize;
+            if scroll_dy != 0 {
+                let abs_dy = (scroll_dy.unsigned_abs() as usize).min(full_h);
+                let shift_bytes = abs_dy * full_stride;
+                let total_bytes = full_h * full_stride;
+                if scroll_dy > 0 {
+                    fb.pixels.copy_within(shift_bytes..total_bytes, 0);
+                } else {
+                    fb.pixels.copy_within(0..total_bytes - shift_bytes, shift_bytes);
+                }
             }
-            fb.scene_hash = fb.scene_hash.rotate_left(7) ^ tile.tile_hash;
+            if dw > 0 && dh > 0 {
+                let threshold = (!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD);
+                let tile_len = dw as usize * dh as usize * 4;
+                if self.dirty_rgba.len() != tile_len {
+                    self.dirty_rgba.resize(tile_len, 0);
+                }
+                let r_tile = ensure_cpu(&mut self.cpu_dirty, dw, dh, 0);
+                r_tile.set_text_aliasing_threshold(threshold);
+                r_tile.render(
+                    |p| {
+                        p.reset();
+                        p.append_scene(tile.scene, Affine::IDENTITY);
+                    },
+                    &mut self.dirty_rgba,
+                );
+                if !tile.opaque {
+                    unpremultiply(&mut self.dirty_rgba);
+                }
+                let row_bytes = dw as usize * 4;
+                let x_off = dx0 as usize * 4;
+                for row in 0..dh as usize {
+                    let src_start = row * row_bytes;
+                    let dst_start = (dy0 as usize + row) * full_stride + x_off;
+                    fb.pixels[dst_start..dst_start + row_bytes]
+                        .copy_from_slice(&self.dirty_rgba[src_start..src_start + row_bytes]);
+                }
+            }
+            fb.scene_hash = fb.scene_hash.rotate_left(7) ^ tile.tile_hash ^ (scroll_dy as u64);
             fb.encoded = None;
+            fb.png_bands = None;
+            fb.jpeg_bands = None;
             timings.raster = t_raster.elapsed();
         }
         let out_hash = fb.scene_hash;
@@ -6061,13 +6830,103 @@ impl Renderer {
             || meta.height != h
             || meta.dpr_bits != dpr.to_bits()
             || meta.scroll_x_bits != opts.scroll_x.to_bits()
-            || meta.scroll_y_bits != opts.scroll_y.to_bits()
             || meta.background != opts.background
             || meta.geometry_generation != current_geo_gen
             || meta.sheet_generation != sheet_generation
             || m.doc.has_animated_images()
         {
             return None;
+        }
+        // Fast path 0: pure vertical scroll-blit (DOM/layout unchanged, only `scroll_y` changed).
+        if meta.scroll_y_bits != opts.scroll_y.to_bits() {
+            if meta.dom_version != dom_version
+                || m.doc.tracks_scroll_states()
+                || m.doc.has_scroll_driven_animations()
+                || m.doc.uses_scroll_markers()
+                || m.doc.has_top_layer()
+                || m.doc.viewport_scrollbars.any()
+                || !m.doc.effect_nodes().is_empty()
+                || m.doc.has_sticky()
+            {
+                return None;
+            }
+            let old_sy = f64::from_bits(meta.scroll_y_bits);
+            let dy_f = (opts.scroll_y - old_sy) * dpr;
+            let dy = dy_f.round() as i32;
+            if (dy_f - dy as f64).abs() > 1e-4 || dy == 0 || dy.unsigned_abs() >= h {
+                return None;
+            }
+            // Bail if any element has `position: fixed` or fixed background attachment (cached per layout).
+            let scroll_safe = match meta.scroll_blit_safe {
+                Some(s) => s,
+                None => !m.doc.tree().iter().any(|(_, n)| {
+                    n.primary_styles().is_some_and(|s| {
+                        s.clone_position() == style::computed_values::position::T::Fixed
+                            || s.get_background().background_attachment.0.iter().any(|a| {
+                                *a == style::properties::generated::longhands::background_attachment::single_value::computed_value::T::Fixed
+                            })
+                    })
+                }),
+            };
+            if !scroll_safe {
+                m.live_fb_meta = Some(LiveFbMeta { scroll_blit_safe: Some(false), ..meta });
+                return None;
+            }
+            let t_scene = Instant::now();
+            let prev_scroll = m.doc.viewport_scroll();
+            m.doc.set_viewport_scroll(blitz_dom::Point { x: opts.scroll_x, y: opts.scroll_y });
+            let dh = dy.unsigned_abs();
+            let dy0 = if dy > 0 { h - dh } else { 0 };
+            let dy1 = dy0 + dh;
+            let default = if m.doc.page_color_scheme_is_dark() { [18, 18, 18, 255] } else { [255; 4] };
+            let [r, g, b, a] = opts.background.unwrap_or(default);
+            let mut scene = Scene::new();
+            if a > 0 {
+                let color = Color::from_rgba8(r, g, b, a);
+                scene.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    color,
+                    None,
+                    &Rect::new(0.0, 0.0, w as f64, dh as f64),
+                );
+            }
+            let transform = Affine::translate((0.0, -(dy0 as f64)));
+            let paint_clip = Rect::new(0.0, (dy0 as f64 - 2.0).max(0.0), w as f64, (dy1 as f64 + 2.0).min(h as f64));
+            let mut xform_scene = TransformPaintScene::new(&mut scene, transform);
+            anyrender_svg::with_text_threshold(threshold, || {
+                blitz_paint::with_glyph_grid(transform, subpixel, || {
+                    crate::color_profile::with_document_color_profiles(&mut m.doc, |doc| {
+                        blitz_paint::paint_scene_for_device_clipped(
+                            &mut xform_scene, doc, dpr, w, h, 0, 0, transform, paint_clip,
+                        );
+                    });
+                });
+            });
+            let has_backdrop = xform_scene.has_backdrop_filter;
+            m.doc.set_viewport_scroll(prev_scroll);
+            if has_backdrop {
+                return None;
+            }
+            let tile_hash = scene_hash(&scene, w, dh, &mut self.blob_hashes);
+            let new_geo_gen = m.doc.root_node().tree().geometry_generation();
+            m.live_fb_meta = Some(LiveFbMeta {
+                scroll_y_bits: opts.scroll_y.to_bits(),
+                geometry_generation: new_geo_gen,
+                scroll_blit_safe: Some(true),
+                ..meta
+            });
+            return Some(Ok(LiveCapturePaint::Tile(DirtyTile {
+                page,
+                full_width: w,
+                full_height: h,
+                rect: (0, dy0, w, dh),
+                scroll_delta: (0, dy),
+                scene,
+                opaque: a == 255,
+                tile_hash,
+                timings: Timings { scene: t_scene.elapsed(), ..Timings::default() },
+            })));
         }
         // Fast path 1: nothing changed since the cached viewport capture!
         if meta.dom_version == dom_version {
@@ -6076,6 +6935,7 @@ impl Renderer {
                 full_width: w,
                 full_height: h,
                 rect: (0, 0, 0, 0),
+                scroll_delta: (0, 0),
                 scene: Scene::new(),
                 opaque: meta.opaque,
                 tile_hash: 0,
@@ -6225,6 +7085,7 @@ impl Renderer {
                         full_width: w,
                         full_height: h,
                         rect: (0, 0, 0, 0),
+                        scroll_delta: (0, 0),
                         scene: Scene::new(),
                         opaque,
                         tile_hash: 0,
@@ -6251,18 +7112,17 @@ impl Renderer {
                         (dx1 as f64 + 2.0).min(w as f64),
                         (dy1 as f64 + 2.0).min(h as f64),
                     );
-                    let mut page_scene = Scene::new();
+                    let mut xform_scene = TransformPaintScene::new(&mut scene, transform);
                     anyrender_svg::with_text_threshold(threshold, || {
                         blitz_paint::with_glyph_grid(transform, subpixel, || {
                             crate::color_profile::with_document_color_profiles(&mut m.doc, |doc| {
                                 blitz_paint::paint_scene_for_device_clipped(
-                                    &mut page_scene, doc, dpr, w, h, 0, 0, transform, paint_clip,
+                                    &mut xform_scene, doc, dpr, w, h, 0, 0, transform, paint_clip,
                                 );
                             });
                         });
                     });
                     m.doc.set_viewport_scroll(prev_scroll);
-                    scene.append_scene(page_scene, transform);
                     let tile_hash = scene_hash(&scene, dw, dh, &mut self.blob_hashes);
                     let new_geo_gen = m.doc.root_node().tree().geometry_generation();
                     m.live_fb_meta = Some(LiveFbMeta {
@@ -6276,6 +7136,7 @@ impl Renderer {
                         full_width: w,
                         full_height: h,
                         rect: (dx0, dy0, dw, dh),
+                        scroll_delta: (0, 0),
                         scene,
                         opaque,
                         tile_hash,
@@ -6320,6 +7181,7 @@ impl Renderer {
                 dom_version,
                 sheet_generation,
                 geometry_generation: m.doc.root_node().tree().geometry_generation(),
+                scroll_blit_safe: None,
             });
         }
     }
@@ -6460,32 +7322,31 @@ impl Renderer {
                 scene.pop_layer();
             }
         } else {
-            let mut page_scene = Scene::new();
+            let bg_cmds = scene.commands.len();
             let clip_rect = Rect::new(
                 ((origin.0 * dpr).floor() - 2.0).max(0.0),
                 ((origin.1 * dpr).floor() - 2.0).max(0.0),
                 (origin.0 * dpr + (w as f64) * (dpr / scale)).ceil() + 2.0,
                 (origin.1 * dpr + (h as f64) * (dpr / scale)).ceil() + 2.0,
             );
+            let mut xform_scene = TransformPaintScene::new(&mut scene, transform);
             anyrender_svg::with_text_threshold(threshold, || {
                 blitz_paint::with_glyph_grid(transform, subpixel, || {
                     crate::color_profile::with_document_color_profiles(doc, |doc| {
                         blitz_paint::paint_scene_for_device_clipped(
-                            &mut page_scene, doc, dpr, extent_w, extent_h, 0, 0, transform, clip_rect,
+                            &mut xform_scene, doc, dpr, extent_w, extent_h, 0, 0, transform, clip_rect,
                         );
                     });
                 });
             });
-            let backdrops = page_scene.commands.iter().any(|command| {
-                matches!(command, anyrender::recording::RenderCommand::PushLayer(layer) if layer.backdrop_filter.is_some())
-            });
+            let backdrops = xform_scene.has_backdrop_filter;
             if backdrops {
                 let frame = Rect::new(0.0, 0.0, w as f64, h as f64);
-                scene.push_layer(Fill::NonZero, peniko::BlendMode::default(), 1.0, Affine::IDENTITY, &frame, None, None);
-                scene.append_scene(page_scene, transform);
+                let mut wrapper = Scene::new();
+                wrapper.push_layer(Fill::NonZero, peniko::BlendMode::default(), 1.0, Affine::IDENTITY, &frame, None, None);
+                let push = wrapper.commands.pop().expect("push layer");
+                scene.commands.insert(bg_cmds, push);
                 scene.pop_layer();
-            } else {
-                scene.append_scene(page_scene, transform);
             }
         }
         doc.set_viewport_scroll(prev_scroll);
@@ -7050,19 +7911,18 @@ impl Renderer {
                         (dx1 as f64 + 2.0).min(w as f64),
                         (dy1 as f64 + 2.0).min(h as f64),
                     );
-                    let mut page = Scene::new();
+                    let mut xform_scene = TransformPaintScene::new(&mut scene, transform);
                     anyrender_svg::with_text_threshold(threshold, || {
                         blitz_paint::with_glyph_grid(transform, subpixel, || {
                             crate::color_profile::with_document_color_profiles(doc, |doc| {
                                 blitz_paint::paint_scene_for_device_clipped(
-                                    &mut page, doc, dpr, w, h, 0, 0, transform, paint_clip,
+                                    &mut xform_scene, doc, dpr, w, h, 0, 0, transform, paint_clip,
                                 );
                             });
                         });
                     });
                     doc.set_dom_selection(None);
                     doc.set_dom_highlights(Vec::new());
-                    scene.append_scene(page, transform);
                     let tile_hash = scene_hash(&scene, dw, dh, &mut self.blob_hashes);
                     timings.scene = t_scene.elapsed();
 
@@ -8253,17 +9113,30 @@ fn pdf_extras(doc: &blitz_dom::BaseDocument, runs: &[blitz_paint::TextRun], dpr:
             _ => None,
         }
     };
+    let id_map: std::cell::OnceCell<rustc_hash::FxHashMap<&str, blitz_dom::NodeId>> = std::cell::OnceCell::new();
+    let target_bounds_cache: std::cell::RefCell<rustc_hash::FxHashMap<blitz_dom::NodeId, Option<Rect>>> =
+        std::cell::RefCell::new(rustc_hash::FxHashMap::default());
     let link_target = |id: blitz_dom::NodeId| -> Option<pdf::LinkTarget> {
         let href = doc.get_node(id)?.element_data()?.attr(local_name!("href"))?.trim();
         if let Some(fragment) = href.strip_prefix('#') {
             if fragment.is_empty() || fragment.eq_ignore_ascii_case("top") {
                 return Some(pdf::LinkTarget::Internal(0.0, 0.0));
             }
-            let target = doc
-                .tree()
-                .iter()
-                .find_map(|(tid, n)| (n.element_data()?.attr(local_name!("id"))? == fragment).then_some(tid))?;
-            let r = element_bounds(doc, target, dpr)?;
+            let map = id_map.get_or_init(|| {
+                let mut m = rustc_hash::FxHashMap::default();
+                for (tid, n) in doc.tree().iter() {
+                    if let Some(id_attr) = n.element_data().and_then(|e| e.attr(local_name!("id"))) {
+                        m.entry(id_attr).or_insert(tid);
+                    }
+                }
+                m
+            });
+            let target = *map.get(fragment)?;
+            let r = *target_bounds_cache
+                .borrow_mut()
+                .entry(target)
+                .or_insert_with(|| element_bounds(doc, target, dpr));
+            let r = r?;
             return Some(pdf::LinkTarget::Internal(r.x0, r.y0));
         }
         let url = doc.base_url().join(href).ok()?;
@@ -8951,17 +9824,17 @@ impl pyro_dom::geometry::ElementScene for CapturedElementScene {
             self.ink.y1 * scale,
         );
         let (ox, oy, width, height) = element_raster_bounds(scaled_size, scaled_ink)?;
-        let mut renderer = VelloCpuImageRenderer::new(width, height);
-        renderer.set_text_aliasing_threshold(self.threshold);
         let mut data = vec![0u8; width as usize * height as usize * 4];
         let xform = Affine::translate((-ox, -oy)) * Affine::scale(scale);
-        renderer.render(
-            |p| {
-                p.reset();
-                p.append_scene((*self.scene).clone(), xform);
-            },
-            &mut data,
-        );
+        with_pooled_cpu_renderer(width, height, self.threshold, |renderer| {
+            renderer.render(
+                |p| {
+                    p.reset();
+                    p.append_scene((*self.scene).clone(), xform);
+                },
+                &mut data,
+            );
+        });
         Some((width, height, data, ox / scale, oy / scale))
     }
 }

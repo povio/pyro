@@ -495,7 +495,9 @@ impl Bridge {
             *f = fetcher;
         }
         if let Ok(mut s) = self.provider.sheets.lock() {
-            s.clone_from(&snap.sheets);
+            if *s != snap.sheets {
+                s.clone_from(&snap.sheets);
+            }
         }
         self.set_frames(&snap.frames);
     }
@@ -503,6 +505,9 @@ impl Bridge {
     /// pyro: the frame table now (its frames' sheets).
     pub(crate) fn set_frames(&self, frames: &blitz_dom::FrameTable) {
         if let Ok(mut s) = self.provider.frame_sheets.lock() {
+            if frames.entries.is_empty() && s.is_empty() {
+                return;
+            }
             *s = frame_sheets(frames);
         }
     }

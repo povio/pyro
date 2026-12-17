@@ -268,12 +268,13 @@ impl LayoutBox {
 struct TransformSlot {
     epoch: u32,
     id: NodeId,
-    value: (Affine, bool, bool),
+    /// `(transform, fixed, projective, has_transform_or_3d)`
+    value: (Affine, bool, bool, bool),
 }
 
 impl Default for TransformSlot {
     fn default() -> Self {
-        Self { epoch: 0, id: NodeId::default(), value: (Affine::IDENTITY, false, false) }
+        Self { epoch: 0, id: NodeId::default(), value: (Affine::IDENTITY, false, false, false) }
     }
 }
 
@@ -327,14 +328,14 @@ impl TransformCache {
     }
 
     #[inline]
-    fn get(&self, id: NodeId) -> Option<(Affine, bool, bool)> {
+    fn get(&self, id: NodeId) -> Option<(Affine, bool, bool, bool)> {
         let slot = id.as_u64() as u32 as usize;
         let entry = self.slots.get(slot)?;
         (entry.epoch == self.epoch && entry.id == id).then_some(entry.value)
     }
 
     #[inline]
-    fn insert(&mut self, id: NodeId, value: (Affine, bool, bool)) {
+    fn insert(&mut self, id: NodeId, value: (Affine, bool, bool, bool)) {
         let slot = id.as_u64() as u32 as usize;
         self.max_slot = self.max_slot.max(slot);
         if slot >= self.slots.len() {
@@ -397,11 +398,32 @@ impl BoxCache {
 }
 
 #[derive(Default)]
+pub(crate) struct HitTableCache {
+    pub(crate) generation: u64,
+    pub(crate) scale_bits: u64,
+    pub(crate) entered: rustc_hash::FxHashSet<NodeId>,
+    pub(crate) rows: FxHashMap<NodeId, Rect>,
+}
+
+impl HitTableCache {
+    #[inline]
+    pub(crate) fn reset_if_stale(&mut self, generation: u64, scale_bits: u64) {
+        if self.generation != generation || self.scale_bits != scale_bits {
+            self.generation = generation;
+            self.scale_bits = scale_bits;
+            self.entered.clear();
+            self.rows.clear();
+        }
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct Geometry {
     inline_cache: std::cell::RefCell<InlineCache>,
     transform_cache: std::cell::RefCell<TransformCache>,
     box_cache: std::cell::RefCell<BoxCache>,
     table_row_cache: std::cell::RefCell<TableRowCache>,
+    pub(crate) hit_table_cache: std::cell::RefCell<HitTableCache>,
 }
 
 #[derive(Default)]
@@ -505,6 +527,13 @@ impl Geometry {
     /// the CSS transforms on it (scroll offsets and column shifts kept), when one has a
     /// transform. `None` when none has.
     fn untransformed_origin(&self, doc: &BaseDocument, id: NodeId) -> Option<[f64; 2]> {
+        // O(1) fast path: if `TransformCache` already proved no ancestor on the containing-block
+        // chain has a transform/3D plane, skip walking and allocating `chain`.
+        if let Some((_, _, _, has_transform)) = self.transform_and_planes_ext(doc, id) {
+            if !has_transform {
+                return None;
+            }
+        }
         let mut chain = Vec::new();
         let mut cur = Some(id);
         while let Some(i) = cur {
@@ -545,7 +574,11 @@ impl Geometry {
     /// through a perspective, or in a context element placed so; then [`Self::projective`] places
     /// the box). Cached per `(geometry_generation, scale)` so repeated queries on the same layout
     /// resolve in O(1) instead of walking the containing-block chain.
-    fn transform_and_planes(&self, doc: &BaseDocument, id: NodeId) -> Option<(Affine, bool, bool)> {
+    pub(crate) fn transform_and_planes(&self, doc: &BaseDocument, id: NodeId) -> Option<(Affine, bool, bool)> {
+        self.transform_and_planes_ext(doc, id).map(|(t, fixed, proj, _)| (t, fixed, proj))
+    }
+
+    fn transform_and_planes_ext(&self, doc: &BaseDocument, id: NodeId) -> Option<(Affine, bool, bool, bool)> {
         let generation = doc.root_node().tree().geometry_generation();
         let scale = doc.viewport().scale_f64();
         let scale_bits = scale.to_bits();
@@ -563,12 +596,12 @@ impl Geometry {
             // then compose downward and cache every node along the suffix.
             let mut chain: Vec<&blitz_dom::Node> = Vec::new();
             let mut cur = Some(id);
-            let mut base_state: Option<(NodeId, Affine, bool, bool)> = None;
+            let mut base_state: Option<(NodeId, Affine, bool, bool, bool)> = None;
             {
                 let cache = self.transform_cache.borrow();
                 while let Some(i) = cur {
-                    if let Some((t, fixed, proj)) = cache.get(i) {
-                        base_state = Some((i, t, fixed, proj));
+                    if let Some((t, fixed, proj, has_tf)) = cache.get(i) {
+                        base_state = Some((i, t, fixed, proj, has_tf));
                         break;
                     }
                     let node = doc.get_node(i)?;
@@ -576,9 +609,9 @@ impl Geometry {
                     cur = node.containing_block();
                 }
             }
-            let (mut t, mut fixed, mut projective, mut parent) = match base_state {
-                Some((pid, t, f, p)) => (t, f, p, Some(doc.get_node(pid)?)),
-                None => (Affine::IDENTITY, false, false, None),
+            let (mut t, mut fixed, mut projective, mut has_tf, mut parent) = match base_state {
+                Some((pid, t, f, p, tf)) => (t, f, p, tf, Some(doc.get_node(pid)?)),
+                None => (Affine::IDENTITY, false, false, false, None),
             };
             let mut cache = self.transform_cache.borrow_mut();
             for &node in chain.iter().rev() {
@@ -594,18 +627,25 @@ impl Geometry {
                         .primary_styles()
                         .is_some_and(|s| s.clone_position() == style::computed_values::position::T::Fixed);
                 projective |= node.plane_3d().is_some_and(is_projective_plane);
+                has_tf |= node.transform().is_some()
+                    || node.plane_3d().is_some()
+                    || node.flags.contains(blitz_dom::node::NodeFlags::TRANSFORM_HIDES);
                 t = base * placement(doc, node, scale);
-                cache.insert(node.id, (t, fixed, projective));
+                cache.insert(node.id, (t, fixed, projective, has_tf));
                 parent = Some(node);
             }
-            return Some((t, fixed, projective));
+            return Some((t, fixed, projective, has_tf));
         }
         let mut chain = Vec::new();
         let mut projective = false;
+        let mut has_tf = false;
         let mut cur = Some(id);
         while let Some(i) = cur {
             let node = doc.get_node(i)?;
             projective |= node.plane_3d().is_some_and(is_projective_plane);
+            has_tf |= node.transform().is_some()
+                || node.plane_3d().is_some()
+                || node.flags.contains(blitz_dom::node::NodeFlags::TRANSFORM_HIDES);
             chain.push(node);
             cur = node.containing_block();
         }
@@ -631,8 +671,8 @@ impl Geometry {
             t = base * placement(doc, node, scale);
             parent = Some(node);
         }
-        self.transform_cache.borrow_mut().insert(id, (t, fixed, projective));
-        Some((t, fixed, projective))
+        self.transform_cache.borrow_mut().insert(id, (t, fixed, projective, has_tf));
+        Some((t, fixed, projective, has_tf))
     }
 
     /// pyro (lane H2): `id`'s border box to the document as a homography (CSS px), when a plane
