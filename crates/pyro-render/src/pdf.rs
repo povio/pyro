@@ -773,7 +773,9 @@ pub fn write(
             ranges_buf: Vec::new(),
         };
         match &spatial {
-            Some((buckets, glyph_run_idx)) => replay.run_indexed(scene, &buckets[page_idx], glyph_run_idx),
+            Some((buckets, glyph_run_idx, cmd_bounds)) => {
+                replay.run_indexed(scene, &buckets[page_idx], glyph_run_idx, cmd_bounds)
+            }
             None => replay.run(scene),
         }
         s.pop();
@@ -1203,10 +1205,11 @@ fn bucket_commands(
     extras: Option<&Extras>,
     recorded: &Recorded<'_>,
     dpr: f64,
-) -> (Vec<Vec<usize>>, Vec<u32>) {
+) -> (Vec<Vec<usize>>, Vec<u32>, Vec<Rect>) {
     let cmds = &scene.commands;
     let mut buckets: Vec<Vec<usize>> = (0..pages.len()).map(|_| Vec::new()).collect();
     let mut glyph_run_idx: Vec<u32> = vec![0; cmds.len()];
+    let mut cmd_bounds: Vec<Rect> = vec![Rect::ZERO; cmds.len()];
     let mut layers: Vec<BucketLayer> = Vec::new();
     let mut glyph_runs: u32 = 0;
 
@@ -1285,6 +1288,7 @@ fn bucket_commands(
         match cmd {
             RenderCommand::PushClipLayer(c) => {
                 let local = c.transform.transform_rect_bbox(c.clip.bounding_box());
+                cmd_bounds[cmd_idx] = local;
                 let clip = match layers.last() {
                     Some(top) => top.clip.intersect(local),
                     None => local,
@@ -1305,6 +1309,7 @@ fn bucket_commands(
             }
             RenderCommand::PushLayer(c) => {
                 let local = c.transform.transform_rect_bbox(c.clip.bounding_box());
+                cmd_bounds[cmd_idx] = local;
                 let clip = match layers.last() {
                     Some(top) => top.clip.intersect(local),
                     None => local,
@@ -1357,15 +1362,16 @@ fn bucket_commands(
                 } else {
                     c.transform.transform_rect_bbox(c.rect.inflate(c.radius, c.radius))
                 };
+                cmd_bounds[cmd_idx] = bounds;
                 emit_for_bounds(bounds, &mut buckets, &mut layers);
             }
         }
     }
-    (buckets, glyph_run_idx)
+    (buckets, glyph_run_idx, cmd_bounds)
 }
 
 impl Replay<'_, '_> {
-    fn run_indexed(&mut self, scene: &Scene, indices: &[usize], glyph_run_idx: &[u32]) {
+    fn run_indexed(&mut self, scene: &Scene, indices: &[usize], glyph_run_idx: &[u32], cmd_bounds: &[Rect]) {
         let cmds = &scene.commands;
         for &cmd_idx in indices {
             let cmd = &cmds[cmd_idx];
@@ -1396,7 +1402,7 @@ impl Replay<'_, '_> {
             }
             match cmd {
                 RenderCommand::PushClipLayer(c) => {
-                    let clip = self.clip_with(c.transform.transform_rect_bbox(c.clip.bounding_box()));
+                    let clip = self.clip_with(cmd_bounds[cmd_idx]);
                     self.layers.push(Pending {
                         layer: Layer::Clip { path: to_path(&c.clip, c.transform), rule: rule(c.fill) },
                         pushed: None,
@@ -1410,7 +1416,7 @@ impl Replay<'_, '_> {
                     if c.blend.compose != peniko::Compose::SrcOver {
                         self.stats.compose_skipped += 1;
                     }
-                    let clip = self.clip_with(c.transform.transform_rect_bbox(c.clip.bounding_box()));
+                    let clip = self.clip_with(cmd_bounds[cmd_idx]);
                     self.layers.push(Pending {
                         clip,
                         layer: Layer::Group {
@@ -1468,8 +1474,7 @@ impl Replay<'_, '_> {
                 }
                 RenderCommand::BoxShadow(c) => {
                     if shadows_enabled() {
-                        let sigma = c.std_dev / 2.0 * self.dpr;
-                        let reach = c.transform.transform_rect_bbox(c.rect.inflate(sigma * 3.0, sigma * 3.0));
+                        let reach = cmd_bounds[cmd_idx];
                         if !self.visible(reach) {
                             continue;
                         }
@@ -1477,8 +1482,9 @@ impl Replay<'_, '_> {
                             self.stats.box_shadows_covered += 1;
                             continue;
                         }
+                        let sigma = c.std_dev / 2.0 * self.dpr;
                         self.box_shadow(c, sigma);
-                    } else if self.visible(c.transform.transform_rect_bbox(c.rect.inflate(c.radius, c.radius))) {
+                    } else if self.visible(cmd_bounds[cmd_idx]) {
                         self.stats.box_shadows_skipped += 1;
                     }
                 }

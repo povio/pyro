@@ -125,7 +125,7 @@ pub enum RawFormat {
 
 impl ImageFormat {
     /// Encodes a borrowed `image` without copying `image.data`.
-    fn encode_ref(self, image: &RgbaImage) -> Result<Vec<u8>, String> {
+    pub(crate) fn encode_ref(self, image: &RgbaImage) -> Result<Vec<u8>, String> {
         match self {
             ImageFormat::Png => Ok(encode_png(image)),
             ImageFormat::Jpeg(q) => encode_jpeg(image, q),
@@ -618,6 +618,18 @@ pub fn raster_capture(
     out: Option<&Path>,
 ) -> Result<Captured, String> {
     let cpu = process_cpu();
+    if let Some(res) = r.try_raster_and_encode_fused(&painted, format, backend, cache_fb_page) {
+        let (mut bytes, scene_hash, width, height, mut timings) = res?;
+        let size = bytes.len();
+        if let Some(path) = out {
+            let t = Instant::now();
+            append(path, &bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            timings.write = t.elapsed();
+            bytes = Vec::new();
+        }
+        timings.cpu = process_cpu().saturating_sub(cpu);
+        return Ok(Captured { bytes, size, width, height, scene_hash, timings });
+    }
     let (image, scene_hash, mut timings) = r.raster_live_capture(painted, backend, cache_fb_page);
     let (width, height) = (image.width, image.height);
     let t = Instant::now();
@@ -646,7 +658,7 @@ pub fn raster_dirty_tile(
     out: Option<&Path>,
 ) -> Result<Captured, String> {
     let cpu = process_cpu();
-    if tile.rect.2 == 0 || tile.rect.3 == 0 {
+    if tile.scroll_delta == (0, 0) && (tile.rect.2 == 0 || tile.rect.3 == 0) {
         if let Some((mut bytes, scene_hash)) =
             r.take_cached_live_fb_encoded(tile.page, tile.full_width, tile.full_height, format)
         {
@@ -681,16 +693,7 @@ pub fn raster_dirty_tile(
         timings.encode = t.elapsed();
         (bytes, scene_hash, timings)
     } else {
-        let (encoded, scene_hash, mut timings) = r
-            .raster_dirty_tile_with(tile, |image| {
-                let t = Instant::now();
-                let res = format.encode_ref(image);
-                (res, t.elapsed())
-            })
-            .map_err(|e| e.to_string())?;
-        let (res, encode_elapsed) = encoded;
-        timings.encode = encode_elapsed;
-        (res?, scene_hash, timings)
+        r.raster_dirty_tile_encoded(tile, format)?
     };
     let size = bytes.len();
     if let Some(path) = out {
