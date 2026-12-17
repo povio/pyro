@@ -219,6 +219,18 @@ fn main() {
         bench("3c. render_html (form with 400 inputs)", 50, || {
             black_box(fdom.render_html(fdoc, &opts).unwrap());
         });
+
+        let mut btn_html = String::from("<!doctype html><html><body><form>");
+        for i in 0..200 {
+            btn_html.push_str(&format!("<button type='submit' name='b{i}'>Submit {i}</button>"));
+        }
+        btn_html.push_str("</form></body></html>");
+        let bdom_ref: DomRef = Rc::new(RefCell::new(Dom::new()));
+        let bdoc = parse_document(&bdom_ref, "http://bench/", &btn_html);
+        let bdom = bdom_ref.borrow();
+        bench("3d. render_html (form with 200 submit buttons)", 50, || {
+            black_box(bdom.render_html(bdoc, &opts).unwrap());
+        });
     }
 
     // 4. Full-DOM scans: has_display_none, page_color_scheme, declares_web_fonts
@@ -465,6 +477,31 @@ fn main() {
         });
         bench("11b. xml_serialize (1k elements)", 100, || {
             black_box(dom.xml_serialize(wrap).unwrap());
+        });
+    }
+
+    // 12. inner_text on 1k elements with StyleEngine
+    {
+        let mut html = String::from("<!doctype html><html><body><div id='wrap'>");
+        for i in 0..500 {
+            html.push_str(&format!("<div class='row'><span>Item {i}</span> <b>value {i}</b></div>"));
+        }
+        html.push_str("</div></body></html>");
+        let dom_ref: DomRef = Rc::new(RefCell::new(Dom::new()));
+        let doc = parse_document(&dom_ref, "http://bench/", &html);
+        let dom = dom_ref.borrow();
+        let wrap = dom.query_first(doc, &parse_query("#wrap").unwrap()).unwrap().unwrap();
+        let cv = StyloComputedValues::initial_values_with_font_override(StyloFont::initial_values());
+        let mock = Rc::new(MockGeometry {
+            boxes: FxHashMap::default(),
+            order: Vec::new(),
+            style: cv,
+        });
+        let mut style = StyleEngine::new(doc);
+        style.set_style_engine(Some(mock));
+        bench("12. inner_text (1.5k elements w/ StyleEngine)", 50, || {
+            style.invalidate();
+            black_box(dom.inner_text(&style, wrap).unwrap());
         });
     }
 }

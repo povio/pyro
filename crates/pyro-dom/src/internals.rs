@@ -153,6 +153,11 @@ impl Dom {
 
     /// The custom states of element `i` for a renderer (`:state()`),
     /// separated by U+001F (a state may contain whitespace); `None` without.
+    #[inline]
+    pub(crate) fn has_internals(&self) -> bool {
+        !self.internals.map.is_empty()
+    }
+
     pub(crate) fn render_custom_states(&self, i: u32) -> Option<String> {
         if self.internals.map.is_empty() {
             return None;

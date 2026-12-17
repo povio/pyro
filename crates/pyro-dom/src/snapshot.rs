@@ -813,6 +813,10 @@ impl Dom {
         has_global_state: bool,
     ) {
         let needs_tag = sink.needs_tag();
+        let has_smil_classes = !self.smil_classes.is_empty();
+        let has_svg_pans = !self.svg_pans.is_empty();
+        let has_csp = !self.nonces.csp_documents.is_empty();
+        let has_custom_states = self.has_internals();
         // Shadow hosts entered: (host, the host's own scope).
         let mut hosts: Vec<(u32, Scope)> = Vec::new();
         // Tags of the open elements, for `close` (only populated when sink reads tag).
@@ -991,10 +995,13 @@ impl Dom {
                     // would fetch it at its first layout).
                     let image_deferred = html && local == "img" && self.image_deferred(id);
                     let image_source = (html && local == "img" && !image_deferred).then(|| self.image_source(id)).flatten();
-                    let smil_class = self
-                        .smil_classes
-                        .get(&n)
-                        .map(|atoms| atoms.as_slice().iter().map(|a| &**a).collect::<Vec<_>>().join(" "));
+                    let smil_class = if has_smil_classes {
+                        self.smil_classes
+                            .get(&n)
+                            .map(|atoms| atoms.as_slice().iter().map(|a| &**a).collect::<Vec<_>>().join(" "))
+                    } else {
+                        None
+                    };
                     attrs.clear();
                     for a in &e.attrs {
                         let name: &str = &a.name.local;
@@ -1058,7 +1065,7 @@ impl Dom {
                     // Keep the reflected attribute available to CSS attribute selectors.
                     // Only the declaration parser consumes this private snapshot value.
                     // pyro: a `style` attribute CSP blocked declares nothing in the renderer too.
-                    let blocked_style = self.style_attribute_blocked_idx(n);
+                    let blocked_style = has_csp && self.style_attribute_blocked_idx(n);
                     let cascade_style: Option<Cow<'_, str>> = if blocked_style {
                         Some(Cow::Borrowed(""))
                     } else if let Some(cascade) = e.cascade_inline_style() {
@@ -1190,12 +1197,14 @@ impl Dom {
                             valueless: false,
                         });
                     }
-                    if let Some(states) = self.render_custom_states(n) {
-                        attrs.push(RAttr {
-                            name: Cow::Owned(QualName::new(None, STATE_NS.into(), "custom-states".into())),
-                            value: Cow::Owned(states),
-                            valueless: false,
-                        });
+                    if has_custom_states {
+                        if let Some(states) = self.render_custom_states(n) {
+                            attrs.push(RAttr {
+                                name: Cow::Owned(QualName::new(None, STATE_NS.into(), "custom-states".into())),
+                                value: Cow::Owned(states),
+                                valueless: false,
+                            });
+                        }
                     }
                     let marker = |name: &str| RAttr {
                         name: Cow::Owned(QualName::new(None, walk_state_ns.clone(), name.into())),
@@ -1205,12 +1214,14 @@ impl Dom {
                     if slot_kids.as_ref().is_some_and(|(_, _, assigned)| *assigned) {
                         attrs.push(marker(ASSIGNED_SLOT_ATTR));
                     }
-                    if let Some(&(tx, ty, scale)) = self.svg_pans.get(&n).filter(|_| e.name.ns == ns!(svg) && local == "svg") {
-                        attrs.push(RAttr {
-                            name: Cow::Owned(QualName::new(None, STATE_NS.into(), SVG_PAN_ATTR.into())),
-                            value: Cow::Owned(format!("{tx} {ty} {scale}")),
-                            valueless: false,
-                        });
+                    if has_svg_pans && e.name.ns == ns!(svg) && local == "svg" {
+                        if let Some(&(tx, ty, scale)) = self.svg_pans.get(&n) {
+                            attrs.push(RAttr {
+                                name: Cow::Owned(QualName::new(None, STATE_NS.into(), SVG_PAN_ATTR.into())),
+                                value: Cow::Owned(format!("{tx} {ty} {scale}")),
+                                valueless: false,
+                            });
+                        }
                     }
                     // A light child of a shadow host (rendered under the slot it is assigned to).
                     // pyro: or of a `<details>` element (its user-agent shadow tree's slots).

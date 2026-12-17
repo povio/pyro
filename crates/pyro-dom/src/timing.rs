@@ -518,11 +518,89 @@ pub struct ElementTiming {
     pub transition_claims: Vec<Option<String>>,
 }
 
+/// Subject-selector inverted index for O(matching) rule lookup in [`TimingRules::lists_for_in`].
+/// Built lazily on first lookup when a `TimingRules` has many rules and the document is not in quirks mode.
+struct RuleIndex {
+    /// `(order, sheet_idx_or_max_for_own, rule_idx)`
+    by_id: rustc_hash::FxHashMap<crate::node::Atom, Vec<(usize, u32, u32)>>,
+    by_class: rustc_hash::FxHashMap<crate::node::Atom, Vec<(usize, u32, u32)>>,
+    by_tag: rustc_hash::FxHashMap<markup5ever::LocalName, Vec<(usize, u32, u32)>>,
+    universal: Vec<(usize, u32, u32)>,
+}
+
+impl RuleIndex {
+    fn build(rules: &TimingRules) -> Self {
+        use selectors::parser::Component;
+        let mut by_id: rustc_hash::FxHashMap<crate::node::Atom, Vec<(usize, u32, u32)>> = Default::default();
+        let mut by_class: rustc_hash::FxHashMap<crate::node::Atom, Vec<(usize, u32, u32)>> = Default::default();
+        let mut by_tag: rustc_hash::FxHashMap<markup5ever::LocalName, Vec<(usize, u32, u32)>> = Default::default();
+        let mut universal: Vec<(usize, u32, u32)> = Vec::new();
+        let mut index_rule = |order: usize, sheet_idx: u32, rule_idx: u32, rule: &Rule| {
+            let entry = (order, sheet_idx, rule_idx);
+            if !matches!(rule.shadow, Shadow::Own) || !rule.part.is_empty() {
+                universal.push(entry);
+                return;
+            }
+            for sel in rule.selectors.slice() {
+                let mut id_key: Option<crate::node::Atom> = None;
+                let mut class_key: Option<crate::node::Atom> = None;
+                let mut tag_key: Option<markup5ever::LocalName> = None;
+                for c in sel.iter_raw_match_order() {
+                    match c {
+                        Component::Combinator(_) => break,
+                        Component::ID(id) if id_key.is_none() => {
+                            id_key = Some(id.0.clone());
+                        }
+                        Component::Class(cls) if class_key.is_none() => {
+                            class_key = Some(cls.0.clone());
+                        }
+                        Component::LocalName(n) if tag_key.is_none() => {
+                            tag_key = Some(markup5ever::LocalName::from(&*n.lower_name.0));
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(k) = id_key {
+                    let v = by_id.entry(k).or_default();
+                    if v.last() != Some(&entry) {
+                        v.push(entry);
+                    }
+                } else if let Some(k) = class_key {
+                    let v = by_class.entry(k).or_default();
+                    if v.last() != Some(&entry) {
+                        v.push(entry);
+                    }
+                } else if let Some(k) = tag_key {
+                    let v = by_tag.entry(k).or_default();
+                    if v.last() != Some(&entry) {
+                        v.push(entry);
+                    }
+                } else if universal.last() != Some(&entry) {
+                    universal.push(entry);
+                }
+            }
+        };
+        let mut order = 0usize;
+        for (ri, rule) in rules.rules.iter().enumerate() {
+            index_rule(order, u32::MAX, ri as u32, rule);
+            order += 1;
+        }
+        for (si, sheet) in rules.sheets.iter().enumerate() {
+            for (ri, rule) in sheet.rules.iter().enumerate() {
+                index_rule(order, si as u32, ri as u32, rule);
+                order += 1;
+            }
+        }
+        RuleIndex { by_id, by_class, by_tag, universal }
+    }
+}
+
 /// The animation and transition rules of a document's sheets.
 #[derive(Default)]
 pub struct TimingRules {
     rules: Vec<Rule>,
     sheets: Vec<Rc<ParsedSheetRules>>,
+    rule_index: std::cell::OnceCell<RuleIndex>,
     pub(crate) geometry: Option<std::rc::Weak<dyn crate::geometry::GeometrySource>>,
     keyframes: FxHashSet<String>,
     /// The longhands each `@keyframes` rule declares, by name.
@@ -636,6 +714,20 @@ impl TimingRules {
 
     fn all_rules(&self) -> impl Iterator<Item = &Rule> {
         self.rules.iter().chain(self.sheets.iter().flat_map(|s| s.rules.iter()))
+    }
+
+    #[inline]
+    fn total_rule_count(&self) -> usize {
+        self.rules.len() + self.sheets.iter().map(|s| s.rules.len()).sum::<usize>()
+    }
+
+    #[inline]
+    fn rule_at(&self, sheet_idx: u32, rule_idx: u32) -> &Rule {
+        if sheet_idx == u32::MAX {
+            &self.rules[rule_idx as usize]
+        } else {
+            &self.sheets[sheet_idx as usize].rules[rule_idx as usize]
+        }
     }
 
     /// Merges pre-parsed per-sheet rules in cascade order into [`TimingRules`].
@@ -1165,39 +1257,89 @@ impl TimingRules {
         let matching: Vec<(u32, usize, &Rule)> = if !self.animates() {
             Vec::new()
         } else {
+            let doc_quirks = matches!(
+                &dom.n(dom.n(idx).owner_doc).kind,
+                crate::node::NodeKind::Document(d) if d.quirks == crate::node::QuirksMode::Quirks
+            );
+            let use_index = !doc_quirks && self.total_rule_count() >= 16;
             crate::stylo::select::with_matcher(dom, idx, |matcher| {
-                self.all_rules()
-                    .enumerate()
-                    .filter_map(|(order, rule)| {
-                        if rule.pseudo != pseudo {
-                            return None;
+                let mut eval_rule = |rule: &Rule| -> Option<u32> {
+                    if rule.pseudo != pseudo {
+                        return None;
+                    }
+                    // `:host` and `::slotted()` rules of a shadow tree's sheet match elements outside it.
+                    if !matches!(rule.shadow, Shadow::Own) {
+                        return rule.shadow_specificity(dom, idx);
+                    }
+                    let (target, target_tree) = if rule.part.is_empty() {
+                        (idx, tree)
+                    } else {
+                        let host = host.filter(|_| has_parts(dom, el, &rule.part))?;
+                        (host, dom.id_of(dom.root_idx(host)))
+                    };
+                    if !rule.scope.is_none_or(|scope| scope == target_tree) {
+                        return None;
+                    }
+                    if !rule.containers.is_empty()
+                        && !container_check.is_some_and(|check| rule.containers.iter().all(|c| check(el, c)))
+                    {
+                        return None;
+                    }
+                    matcher.max_matching_specificity(target, &rule.selectors, rule.filter.as_ref())
+                };
+                if use_index {
+                    let index = self.rule_index.get_or_init(|| RuleIndex::build(self));
+                    let e = dom.n(idx).element().unwrap();
+                    let mut out: Vec<(u32, usize, &Rule)> = Vec::new();
+                    let mut buckets_hit = 0u32;
+                    let mut check_bucket = |bucket: &[(usize, u32, u32)]| {
+                        let before = out.len();
+                        for &(order, si, ri) in bucket {
+                            let rule = self.rule_at(si, ri);
+                            if let Some(spec) = eval_rule(rule) {
+                                out.push((spec, order, rule));
+                            }
                         }
-                        // `:host` and `::slotted()` rules of a shadow tree's sheet match elements outside it.
-                        if !matches!(rule.shadow, Shadow::Own) {
-                            return rule.shadow_specificity(dom, idx).map(|specificity| (specificity, order, rule));
+                        if out.len() > before {
+                            buckets_hit += 1;
                         }
-                        let (target, target_tree) = if rule.part.is_empty() {
-                            (idx, tree)
+                    };
+                    if let Some(id_atom) = e.id_atom() {
+                        if let Some(b) = index.by_id.get(id_atom) {
+                            check_bucket(b);
+                        }
+                    }
+                    for cls in e.classes() {
+                        if let Some(b) = index.by_class.get(cls) {
+                            check_bucket(b);
+                        }
+                    }
+                    if !index.by_tag.is_empty() {
+                        let tag_bucket = if e.name.local.bytes().any(|b| b.is_ascii_uppercase()) {
+                            let lower = markup5ever::LocalName::from(e.name.local.to_ascii_lowercase());
+                            index.by_tag.get(&lower)
                         } else {
-                            let host = host.filter(|_| has_parts(dom, el, &rule.part))?;
-                            (host, dom.id_of(dom.root_idx(host)))
+                            index.by_tag.get(&e.name.local)
                         };
-                        if !rule.scope.is_none_or(|scope| scope == target_tree) {
-                            return None;
+                        if let Some(b) = tag_bucket {
+                            check_bucket(b);
                         }
-                        if !rule.containers.is_empty()
-                            && !container_check.is_some_and(|check| rule.containers.iter().all(|c| check(el, c)))
-                        {
-                            return None;
-                        }
-                        let specificity = matcher.max_matching_specificity(
-                            target,
-                            &rule.selectors,
-                            rule.filter.as_ref(),
-                        )?;
-                        Some((specificity, order, rule))
-                    })
-                    .collect()
+                    }
+                    if !index.universal.is_empty() {
+                        check_bucket(&index.universal);
+                    }
+                    drop(check_bucket);
+                    if buckets_hit > 1 && out.len() > 1 {
+                        out.sort_unstable_by_key(|&(_, order, _)| order);
+                        out.dedup_by_key(|&mut (_, order, _)| order);
+                    }
+                    out
+                } else {
+                    self.all_rules()
+                        .enumerate()
+                        .filter_map(|(order, rule)| eval_rule(rule).map(|spec| (spec, order, rule)))
+                        .collect()
+                }
             })
         };
         if inline.is_empty() && matching.is_empty() {

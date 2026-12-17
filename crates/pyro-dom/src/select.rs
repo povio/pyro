@@ -1192,11 +1192,11 @@ impl Dom {
                     self.descendants(id).is_ok_and(|mut d| {
                         d.all(|n| {
                             !self.will_validate(n).unwrap_or(false)
-                                || self.validity(n).map(|v| v.valid()).unwrap_or(true)
+                                || self.check(n).map(|ni| self.validity_for_candidate_idx(ni).valid()).unwrap_or(true)
                         })
                     })
                 } else {
-                    self.validity(id).map(|v| v.valid()).unwrap_or(true)
+                    self.validity_for_candidate_idx(idx).valid()
                 };
                 (*pc == Valid) == ok
             }

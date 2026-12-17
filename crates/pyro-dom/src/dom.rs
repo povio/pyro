@@ -280,6 +280,8 @@ pub struct Dom {
     pub(crate) has_euler_cache: std::cell::Cell<bool>,
     /// Lazy per-shadow-root slot lookup/assignment cache, keyed by `Dom::version`.
     slot_cache: std::cell::RefCell<Option<(u64, rustc_hash::FxHashMap<u32, ShadowSlotCache>)>>,
+    /// Lazy per-form default submit button cache, keyed by `Dom::version`.
+    pub(crate) default_button_cache: std::cell::RefCell<Option<(u64, rustc_hash::FxHashMap<u32, u32>)>>,
     /// Per-element connect generation for active CSS animations/transitions: bumped when an
     /// animated element (or any ancestor) is disconnected from the document, even if re-parented
     /// in the same task.
@@ -346,6 +348,10 @@ pub struct Dom {
     pub(crate) base_seen: bool,
     /// A `<meta>` element was created; until then `page_color_scheme` skips walking the DOM.
     pub(crate) meta_seen: bool,
+    /// A `<fieldset>` element was created; until then `is_disabled_idx` skips ancestor fieldset walks.
+    pub(crate) fieldset_seen: bool,
+    /// A `<datalist>` element was created; until then `will_validate` skips ancestor datalist walks.
+    pub(crate) datalist_seen: bool,
     /// Bumped whenever a document's viewport `<meta>` changes
     /// (`Dom::viewport_meta_version`).
     pub(crate) viewport_meta_version: u64,
@@ -599,6 +605,7 @@ impl Dom {
             euler_cache: std::cell::RefCell::new(None),
             has_euler_cache: std::cell::Cell::new(false),
             slot_cache: std::cell::RefCell::new(None),
+            default_button_cache: std::cell::RefCell::new(None),
             animated_nodes: std::cell::RefCell::new(rustc_hash::FxHashMap::default()),
             has_semantic_index: std::cell::Cell::new(false),
             free: Vec::new(),
@@ -664,6 +671,8 @@ impl Dom {
             pending_shadow_adopted: Vec::new(),
             base_seen: false,
             meta_seen: false,
+            fieldset_seen: false,
+            datalist_seen: false,
             viewport_meta_version: 0,
             parsing_written: false,
             media_seen: false,
@@ -2668,6 +2677,8 @@ impl Dom {
         let is_template = name.ns == ns!(html) && name.local == local_name!("template");
         self.base_seen |= name.local == local_name!("base");
         self.meta_seen |= name.local == local_name!("meta");
+        self.fieldset_seen |= name.local == local_name!("fieldset");
+        self.datalist_seen |= name.local == local_name!("datalist");
         let mut track_iframe = false;
         let mut track_resource = false;
         match name.local {

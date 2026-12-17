@@ -904,6 +904,8 @@ impl<A: DomAccess> Sink<A> {
         let owner = self.doc_owner(d);
         d.base_seen |= name.local == local_name!("base");
         d.meta_seen |= name.local == local_name!("meta");
+        d.fieldset_seen |= name.local == local_name!("fieldset");
+        d.datalist_seen |= name.local == local_name!("datalist");
         let is_html = name.ns == markup5ever::ns!(html);
         let is_details = is_html && name.local == local_name!("details");
         let is_style = is_html && name.local == local_name!("style");
