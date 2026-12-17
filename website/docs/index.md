@@ -48,6 +48,11 @@ features:
     details: Render narrated, captioned FHD MP4s from repo-tracked script.json files with 6K source shots, parallel raw yuv420p streaming, and local Kokoro or Edge-TTS narration — plus a ready-to-install agent skill.
     link: /video/overview
     linkText: Video & feature-video skill
+  - icon: 🔍
+    title: Site & app auditing (smoke, a11y, layout)
+    details: Crawl routes and interactive states (ARIA and non-ARIA clickables) across viewports — checking layout clipping, bundled axe-core WCAG, screen-reader AX transcripts, keyboard focus, SEO, and coverage with an interactive HTML report.
+    link: /audit/overview
+    linkText: Audit & Accessibility
   - icon: 🗂️
     title: Stored profiles for scrapers & agents
     details: Save signed-in cookies and localStorage per identity, give each its own proxy and user agent, and reuse them across runs and processes.
