@@ -55,6 +55,10 @@ harness = false
 name = "round1_perf_bench"
 harness = false
 
+[[bench]]
+name = "phase2_arch_bench"
+harness = false
+
 [lints]
 workspace = true
 

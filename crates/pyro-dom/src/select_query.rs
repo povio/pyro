@@ -2236,6 +2236,105 @@ impl Dom {
                 }
             }
         }
+        // Lazy scope-level class/tag index for repeated queries on a tree scope root (`doc` or
+        // shadow root) in non-quirks mode: O(hits) instead of O(N).
+        if !cx.quirks {
+            match &list.single_fast {
+                SingleFast::ClassOnly { class, .. } => {
+                    let cls: &str = class;
+                    if self
+                        .with_selector_index(start, |idx| {
+                            for &cur in idx.by_class(cls) {
+                                if !found(cur) {
+                                    break;
+                                }
+                            }
+                        })
+                        .is_some()
+                    {
+                        return;
+                    }
+                }
+                SingleFast::TagOnly { local, .. } => {
+                    let local_str: &str = local;
+                    let lower_owned;
+                    let lower = if !local_str.bytes().any(|b| b.is_ascii_uppercase()) {
+                        local_str
+                    } else {
+                        lower_owned = local_str.to_ascii_lowercase();
+                        &lower_owned
+                    };
+                    if self
+                        .with_selector_index(start, |idx| {
+                            for &cur in idx.by_tag_lower(lower) {
+                                if let NodeKind::Element(e) = &self.n(cur).kind {
+                                    if (e.name.local == *local
+                                        || (cx.html_doc
+                                            && e.name.ns == ns!(svg)
+                                            && e.name.local.eq_ignore_ascii_case(local)))
+                                        && !found(cur)
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        })
+                        .is_some()
+                    {
+                        return;
+                    }
+                }
+                SingleFast::TagAndClass { local, class, .. } => {
+                    let cls: &str = class;
+                    let local_str: &str = local;
+                    let lower_owned;
+                    let lower = if !local_str.bytes().any(|b| b.is_ascii_uppercase()) {
+                        local_str
+                    } else {
+                        lower_owned = local_str.to_ascii_lowercase();
+                        &lower_owned
+                    };
+                    if self
+                        .with_selector_index(start, |idx| {
+                            let by_cls = idx.by_class(cls);
+                            let by_tag = idx.by_tag_lower(lower);
+                            if by_cls.len() <= by_tag.len() {
+                                for &cur in by_cls {
+                                    if let NodeKind::Element(e) = &self.n(cur).kind {
+                                        if (e.name.local == *local
+                                            || (cx.html_doc
+                                                && e.name.ns == ns!(svg)
+                                                && e.name.local.eq_ignore_ascii_case(local)))
+                                            && !found(cur)
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                            } else {
+                                for &cur in by_tag {
+                                    if let NodeKind::Element(e) = &self.n(cur).kind {
+                                        if (e.name.local == *local
+                                            || (cx.html_doc
+                                                && e.name.ns == ns!(svg)
+                                                && e.name.local.eq_ignore_ascii_case(local)))
+                                            && e.classes().contains(class)
+                                            && !found(cur)
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                        .is_some()
+                    {
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
         // If an `EulerWalk` is already warm for `start` at the current `tree_version` and
         // `required_all | required_any` can prune subtrees, walk `pre_order` linearly and
         // skip entire non-matching subtrees in O(1) with specialized register-hoisted loops.

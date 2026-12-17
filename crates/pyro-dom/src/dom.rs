@@ -254,13 +254,6 @@ pub struct IntrinsicDims {
     pub ratio: Option<f64>,
 }
 
-/// Cached per-shadow-root slot lookup and assignment tables, invalidated on `Dom::version`.
-#[derive(Default)]
-struct ShadowSlotCache {
-    by_name: rustc_hash::FxHashMap<Box<str>, u32>,
-    assigned: Option<rustc_hash::FxHashMap<u32, Vec<u32>>>,
-}
-
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum SummaryUpdate {
     None,
@@ -278,8 +271,6 @@ pub struct Dom {
     /// Lazily-built Euler-tour `(enter, exit)` + `subtree_mask` cache (`select_query::EulerWalk`).
     pub(crate) euler_cache: std::cell::RefCell<Option<crate::select_query::EulerWalk>>,
     pub(crate) has_euler_cache: std::cell::Cell<bool>,
-    /// Lazy per-shadow-root slot lookup/assignment cache, keyed by `Dom::version`.
-    slot_cache: std::cell::RefCell<Option<(u64, rustc_hash::FxHashMap<u32, ShadowSlotCache>)>>,
     /// Lazy per-form default submit button cache, keyed by `Dom::version`.
     pub(crate) default_button_cache: std::cell::RefCell<Option<(u64, rustc_hash::FxHashMap<u32, u32>)>>,
     /// Per-element connect generation for active CSS animations/transitions: bumped when an
@@ -604,7 +595,6 @@ impl Dom {
             walk: Vec::new(),
             euler_cache: std::cell::RefCell::new(None),
             has_euler_cache: std::cell::Cell::new(false),
-            slot_cache: std::cell::RefCell::new(None),
             default_button_cache: std::cell::RefCell::new(None),
             animated_nodes: std::cell::RefCell::new(rustc_hash::FxHashMap::default()),
             has_semantic_index: std::cell::Cell::new(false),
@@ -3175,52 +3165,6 @@ impl Dom {
         r
     }
 
-    fn ensure_slot_cache_for<R>(&self, sr: u32, f: impl FnOnce(&mut ShadowSlotCache) -> R) -> R {
-        let ver = self.version;
-        let mut guard = self.slot_cache.borrow_mut();
-        let map = match &mut *guard {
-            Some((v, m)) if *v == ver => m,
-            slot => {
-                *slot = Some((ver, rustc_hash::FxHashMap::default()));
-                &mut slot.as_mut().unwrap().1
-            }
-        };
-        let entry = map.entry(sr).or_insert_with(|| {
-            let mut by_name = rustc_hash::FxHashMap::default();
-            let mut cur = self.n(sr).first_child;
-            while cur != NIL {
-                if self.is_slot(cur) {
-                    let sname = self.n(cur).element().and_then(|e| e.attr_local(&local_name!("name"))).unwrap_or("");
-                    if !by_name.contains_key(sname) {
-                        by_name.insert(Box::<str>::from(sname), cur);
-                    }
-                }
-                cur = self.following_in(cur, sr);
-            }
-            ShadowSlotCache { by_name, assigned: None }
-        });
-        f(entry)
-    }
-
-    fn ensure_slot_assigned_map<'a>(&self, host: u32, cache: &'a mut ShadowSlotCache) -> &'a rustc_hash::FxHashMap<u32, Vec<u32>> {
-        cache.assigned.get_or_insert_with(|| {
-            let mut assigned: rustc_hash::FxHashMap<u32, Vec<u32>> = rustc_hash::FxHashMap::default();
-            if !cache.by_name.is_empty() {
-                let mut c = self.n(host).first_child;
-                while c != NIL {
-                    if matches!(self.n(c).kind, NodeKind::Element(_) | NodeKind::Text(_)) {
-                        let sname = self.n(c).element().and_then(|e| e.attr_local(&local_name!("slot"))).unwrap_or("");
-                        if let Some(&slot_idx) = cache.by_name.get(sname) {
-                            assigned.entry(slot_idx).or_default().push(c);
-                        }
-                    }
-                    c = self.n(c).next;
-                }
-            }
-            assigned
-        })
-    }
-
     /// DOM "find a slot": by name, or (a root assigning manually) the slot whose manually
     /// assigned nodes hold `i` (`HTMLSlotElement.assign()`).
     pub(crate) fn find_slot(&self, i: u32, open_only: bool) -> Option<u32> {
@@ -3247,29 +3191,26 @@ impl Dom {
             });
         }
         let name = self.n(i).element().and_then(|e| e.attr_local(&local_name!("slot"))).unwrap_or("");
-        self.ensure_slot_cache_for(sr, |cache| cache.by_name.get(name).copied())
+        self.find_named_slot_cached(sr, name)
     }
 
     /// Those of `kids` (children of the shadow host `host`) no slot of its shadow tree takes, as
-    /// [`Self::find_slot`] finds them, with one walk of the shadow tree for all of them.
+    /// [`Self::find_slot`] finds them, using the cached shadow slot map.
     pub(crate) fn unassigned_children(&self, host: u32, kids: Vec<u32>) -> Vec<u32> {
         let sr = self.n(host).element().map_or(NIL, |e| e.shadow_root);
         let NodeKind::Fragment(f) = (if sr == NIL { return kids } else { &self.n(sr).kind }) else { return kids };
         if f.flags & shadow_flags::MANUAL_SLOTS != 0 {
             return kids.into_iter().filter(|&k| self.find_slot(k, false).is_none()).collect();
         }
-        let mut names: rustc_hash::FxHashSet<&str> = rustc_hash::FxHashSet::default();
-        let mut cur = self.n(sr).first_child;
-        while cur != NIL {
-            if self.is_slot(cur) {
-                names.insert(self.n(cur).element().and_then(|e| e.attr_local(&local_name!("name"))).unwrap_or(""));
-            }
-            cur = self.following_in(cur, sr);
-        }
         kids.into_iter()
             .filter(|&k| {
                 !matches!(self.n(k).kind, NodeKind::Element(_) | NodeKind::Text(_))
-                    || !names.contains(self.n(k).element().and_then(|e| e.attr_local(&local_name!("slot"))).unwrap_or(""))
+                    || self
+                        .find_named_slot_cached(
+                            sr,
+                            self.n(k).element().and_then(|e| e.attr_local(&local_name!("slot"))).unwrap_or(""),
+                        )
+                        .is_none()
             })
             .collect()
     }
@@ -3323,52 +3264,19 @@ impl Dom {
     }
 
     pub(crate) fn has_slot_assigned(&self, slot: u32) -> bool {
-        let sr = self.root_idx(slot);
-        let host = match &self.n(sr).kind {
-            NodeKind::Fragment(f) if f.shadow.is_some() && f.flags & shadow_flags::MANUAL_SLOTS != 0 => {
-                let Some(list) = self.slot_state.manual.get(&self.id_of(slot)) else { return false };
-                return list
-                    .iter()
-                    .filter_map(|&n| self.check(n).ok())
-                    .any(|n| self.n(n).parent == f.host && matches!(self.n(n).kind, NodeKind::Element(_) | NodeKind::Text(_)));
-            }
-            NodeKind::Fragment(f) if f.shadow.is_some() => f.host,
-            _ => return false,
-        };
-        if host == NIL {
-            return false;
+        let root = self.root_idx(slot);
+        match &self.n(root).kind {
+            NodeKind::Fragment(f) if f.shadow.is_some() => self.has_slot_assigned_cached(root, slot),
+            _ => false,
         }
-        self.ensure_slot_cache_for(sr, |cache| {
-            let assigned = self.ensure_slot_assigned_map(host, cache);
-            assigned.get(&slot).is_some_and(|v| !v.is_empty())
-        })
     }
 
     pub(crate) fn slot_assigned(&self, slot: u32) -> Vec<u32> {
-        let sr = self.root_idx(slot);
-        let host = match &self.n(sr).kind {
-            NodeKind::Fragment(f) if f.shadow.is_some() && f.flags & shadow_flags::MANUAL_SLOTS != 0 => {
-                // DOM "find slottables" of a manually assigning root: the slot's manually
-                // assigned nodes that are children of the host, in the order they were given.
-                let Some(list) = self.slot_state.manual.get(&self.id_of(slot)) else { return Vec::new() };
-                return list
-                    .iter()
-                    .filter_map(|&n| self.check(n).ok())
-                    .filter(|&n| {
-                        self.n(n).parent == f.host && matches!(self.n(n).kind, NodeKind::Element(_) | NodeKind::Text(_))
-                    })
-                    .collect();
-            }
-            NodeKind::Fragment(f) if f.shadow.is_some() => f.host,
-            _ => return Vec::new(),
-        };
-        if host == NIL {
-            return Vec::new();
+        let root = self.root_idx(slot);
+        match &self.n(root).kind {
+            NodeKind::Fragment(f) if f.shadow.is_some() => self.slot_assigned_cached(root, slot),
+            _ => Vec::new(),
         }
-        self.ensure_slot_cache_for(sr, |cache| {
-            let assigned = self.ensure_slot_assigned_map(host, cache);
-            assigned.get(&slot).cloned().unwrap_or_default()
-        })
     }
 
     /// DOM "find flattened slottables".
@@ -4332,8 +4240,7 @@ impl Dom {
                 || !self.has_any_listeners()
                 || (!self.has_node_listener_or_pin(k)
                     && (k_node.first_child == NIL || !self.has_node_listener_or_pin(k_node.first_child)));
-            if no_k_listeners
-                && k_node.owner_doc == p_node.owner_doc
+            if k_node.owner_doc == p_node.owner_doc
                 && matches!(
                     &p_node.kind,
                     NodeKind::Element(pe)
@@ -4402,6 +4309,9 @@ impl Dom {
                         && matches!(self.n(k_node.first_child).kind, NodeKind::Text(_))))
             {
                 self.link(k, parent, NIL);
+                if !no_k_listeners {
+                    self.note_connected_listeners(k);
+                }
                 self.bump_tree();
                 if self.journal_mode.get() == JournalMode::Active {
                     self.note(Change::Inserted(parent, k));
@@ -5908,6 +5818,37 @@ impl Dom {
                 self.resources_after_attr(i, &name.local, false);
             }
             return;
+        }
+        // Fast path for plain `data-*` attribute value updates when no observers/custom/semantic
+        // hooks are active: skips `QualName` clone, `edit_attrs_with_summary`, `resummarize`, and rare-map probes.
+        {
+            let el = self.n(i).element().unwrap();
+            let a_name = &el.attrs[k].name;
+            if a_name.ns == ns!()
+                && a_name.local.starts_with("data-")
+                && !self.has_semantic_index.get()
+                && self.attr_wtf16.is_empty()
+                && self.svg_numbers.is_empty()
+                && self.svg_lengths.is_empty()
+                && self.svg_transforms.is_empty()
+                && !self.mutation.any_registration()
+                && !self.touch_watch_on()
+                && !self.reactions.any_custom
+                && self.internals.faces == 0
+            {
+                let hash = if self.journal_mode.get() == JournalMode::Active {
+                    attr_name_hash(&a_name.local)
+                } else {
+                    0
+                };
+                self.n_mut(i).element_mut().unwrap().attrs[k].value = value.into();
+                self.euler_after_attr(i);
+                self.bump_tree();
+                if self.journal_mode.get() == JournalMode::Active {
+                    self.note(Change::Attr(i, hash, false));
+                }
+                return;
+            }
         }
         let name = self.n(i).element().unwrap().attrs[k].name.clone();
         if !self.attr_wtf16.is_empty() {
