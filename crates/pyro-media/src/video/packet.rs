@@ -371,16 +371,55 @@ fn remove_emulation_prevention(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     std::borrow::Cow::Owned(out)
 }
 
+/// Fast search for the Annex B 3-byte start code `[0, 0, 1]`.
+pub(super) fn find_start_code(data: &[u8]) -> Option<usize> {
+    let len = data.len();
+    if len < 3 {
+        return None;
+    }
+    let mut i = 2usize;
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let ones = unsafe { vdupq_n_u8(1) };
+        while i + 16 <= len {
+            // SAFETY: `i + 16 <= len` keeps the 16-byte load in bounds.
+            let has_one = unsafe {
+                let v = vld1q_u8(data.as_ptr().add(i));
+                vmaxvq_u8(vceqq_u8(v, ones)) != 0
+            };
+            if has_one {
+                let end = i + 16;
+                while i < end {
+                    if data[i] == 1 && data[i - 1] == 0 && data[i - 2] == 0 {
+                        return Some(i - 2);
+                    }
+                    i += 1;
+                }
+            } else {
+                i += 16;
+            }
+        }
+    }
+    while i < len {
+        if data[i] == 1 && data[i - 1] == 0 && data[i - 2] == 0 {
+            return Some(i - 2);
+        }
+        i += 1;
+    }
+    None
+}
+
 // ISO/IEC 14496-10 Annex B: the three-byte start-code prefix may be
 // preceded by zero bytes (including the zero_byte of a four-byte prefix).
 fn annex_b(mut data: &[u8], visit: &mut impl FnMut(&[u8]) -> Option<()>) -> Option<()> {
-    let first = data.windows(3).position(|w| w == [0, 0, 1])?;
+    let first = find_start_code(data)?;
     if data[..first].iter().any(|&b| b != 0) {
         return None;
     }
     data = &data[first + 3..];
     for _ in 0..MAX_UNITS {
-        let Some(next) = data.windows(3).position(|w| w == [0, 0, 1]) else { return visit(data) };
+        let Some(next) = find_start_code(data) else { return visit(data) };
         visit(&data[..next])?;
         data = &data[next + 3..];
     }

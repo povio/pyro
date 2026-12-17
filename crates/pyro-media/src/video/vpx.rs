@@ -16,7 +16,6 @@
 //!   the frame size, so each plane pointer and stride is compared with it exactly.
 //! * The decoder context is destroyed on every path (`Drop`), and the first error leaves the decoder waiting for a key frame.
 use std::alloc::{alloc_zeroed, dealloc, Layout};
-use std::collections::VecDeque;
 use std::ffi::{c_int, c_void, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
@@ -314,11 +313,13 @@ pub(super) fn vp9_is_key(data: &[u8]) -> Option<bool> {
 
 // ---- what the decoder knows about the stream so far --------------------------------------------------------------
 
-/// Size changes, each stamped with the packet it came in.
-#[derive(Clone, Default)]
+/// Size changes, each stamped with the packet it came in (inline ring buffer, zero heap allocs).
+#[derive(Clone, Copy, Default)]
 struct Resizes {
     packets: u64,
-    recent: VecDeque<u64>,
+    recent: [u64; MAX_RESIZES],
+    head: usize,
+    len: usize,
 }
 
 impl Resizes {
@@ -328,13 +329,18 @@ impl Resizes {
         if changes == 0 {
             return Ok(());
         }
-        while self.recent.front().is_some_and(|&p| p + RESIZE_WINDOW <= self.packets) {
-            self.recent.pop_front();
+        while self.len > 0 && self.recent[self.head] + RESIZE_WINDOW <= self.packets {
+            self.head = (self.head + 1) % MAX_RESIZES;
+            self.len -= 1;
         }
-        if self.recent.len() + changes > MAX_RESIZES {
+        if self.len + changes > MAX_RESIZES {
             return Err(format!("video changes size more than {MAX_RESIZES} times in {RESIZE_WINDOW} packets"));
         }
-        self.recent.extend(std::iter::repeat_n(self.packets, changes));
+        for _ in 0..changes {
+            let idx = (self.head + self.len) % MAX_RESIZES;
+            self.recent[idx] = self.packets;
+            self.len += 1;
+        }
         Ok(())
     }
 }
@@ -758,7 +764,7 @@ impl Vpx {
             // One frame, with an index that says so: libvpx decodes the range it names and nothing after it.
             let len = u32::try_from(sample.len()).map_err(|_| "video packet too large")?;
             self.scratch.clear();
-            self.scratch.try_reserve_exact(sample.len() + 6).map_err(|_| "video packet too large")?;
+            self.scratch.try_reserve(sample.len() + 6).map_err(|_| "video packet too large")?;
             self.scratch.extend_from_slice(sample);
             self.scratch.push(0xd8);
             self.scratch.extend_from_slice(&len.to_le_bytes());

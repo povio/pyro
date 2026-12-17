@@ -280,13 +280,21 @@ impl WebmParser {
                 (State::Cluster, ID_SIMPLE_BLOCK) => {
                     let samples = self.parse_block(body, true, None)?;
                     if !samples.is_empty() {
-                        events.push(Event::Samples(samples));
+                        if let Some(Event::Samples(prev)) = events.last_mut() {
+                            prev.extend(samples);
+                        } else {
+                            events.push(Event::Samples(samples));
+                        }
                     }
                 }
                 (State::Cluster, ID_BLOCK_GROUP) => {
                     let samples = self.parse_block_group(body)?;
                     if !samples.is_empty() {
-                        events.push(Event::Samples(samples));
+                        if let Some(Event::Samples(prev)) = events.last_mut() {
+                            prev.extend(samples);
+                        } else {
+                            events.push(Event::Samples(samples));
+                        }
                     }
                 }
                 (State::Cluster, _) => {

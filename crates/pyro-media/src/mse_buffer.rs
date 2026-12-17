@@ -1,5 +1,6 @@
 //! Coded frame processing for fragmented MP4 SourceBuffers. Packets retain
 //! the decoder configuration in effect when they were appended.
+use std::cell::RefCell;
 use std::mem::size_of;
 use std::sync::Arc;
 
@@ -191,6 +192,7 @@ pub struct TrackBuffer {
     /// the largest interbuffer distance seen (it never shrinks when frames are removed).
     max_duration: f64,
     max_reorder: f64,
+    cached_ranges: RefCell<Option<Vec<(f64, f64)>>>,
 }
 
 impl TrackBuffer {
@@ -205,6 +207,7 @@ impl TrackBuffer {
             sample_bytes: 0,
             max_duration: 0.,
             max_reorder: 0.,
+            cached_ranges: RefCell::new(None),
         }
     }
 
@@ -247,6 +250,7 @@ impl TrackBuffer {
             }
         }
         let Some(first) = first_match else { return };
+        self.cached_ranges.get_mut().take();
 
         // Compact only the affected slice `[first..]` until past `max_dts` and at a keyframe.
         let mut dependent = false;
@@ -285,6 +289,7 @@ impl TrackBuffer {
     }
 
     fn remove_matching(&mut self, mut remove: impl FnMut(&Sample) -> bool) {
+        self.cached_ranges.get_mut().take();
         // The following dependent pictures cannot be decoded without their
         // reference. Follow decode order, including for reordered pictures.
         let mut dependent = false;
@@ -323,6 +328,7 @@ impl TrackBuffer {
     }
 
     fn insert(&mut self, sample: Sample) {
+        self.cached_ranges.get_mut().take();
         let end = sample.pts + sample.duration;
         let start = self.group_highest.unwrap_or(sample.pts);
         if start < self.end - TIME_EPSILON && self.group_highest.is_none_or(|last| last <= sample.pts + TIME_EPSILON) {
@@ -360,11 +366,18 @@ impl TrackBuffer {
         self.max_duration = self.max_duration.max(sample.duration);
         self.max_reorder = self.max_reorder.max((sample.pts - sample.dts).abs());
         self.sample_bytes += sample.data.len();
-        let index = self.samples.partition_point(|v| v.sample.dts <= sample.dts);
-        self.samples.insert(index, BufferedSample { sample, config: self.config.clone() });
+        if self.samples.last().is_none_or(|v| v.sample.dts <= sample.dts) {
+            self.samples.push(BufferedSample { sample, config: self.config.clone() });
+        } else {
+            let index = self.samples.partition_point(|v| v.sample.dts <= sample.dts);
+            self.samples.insert(index, BufferedSample { sample, config: self.config.clone() });
+        }
     }
 
     fn ranges(&self) -> Vec<(f64, f64)> {
+        if let Some(cached) = self.cached_ranges.borrow().as_ref() {
+            return cached.clone();
+        }
         let mut sorted: Vec<_> =
             self.samples.iter().map(|s| (s.sample.pts, s.sample.pts + s.sample.duration)).collect();
         if !sorted.windows(2).all(|w| w[0].0 <= w[1].0) {
@@ -386,6 +399,7 @@ impl TrackBuffer {
                 ranges.push((start, end));
             }
         }
+        *self.cached_ranges.borrow_mut() = Some(ranges.clone());
         ranges
     }
 }
@@ -577,19 +591,68 @@ impl CodedBuffer {
                     if !self.can_append(bytes) {
                         return Err(BufferError::Quota);
                     }
-                    let mut suffix_min = vec![f64::INFINITY; samples.len()];
-                    let mut min_pts = f64::INFINITY;
-                    for (i, s) in samples.iter().enumerate().rev() {
-                        if s.pts.is_finite() {
-                            min_pts = min_pts.min(s.pts);
+                    let suffix_min = if self.mode == AppendMode::Sequence {
+                        let mut v = vec![f64::INFINITY; samples.len()];
+                        let mut min_pts = f64::INFINITY;
+                        for (i, s) in samples.iter().enumerate().rev() {
+                            if s.pts.is_finite() {
+                                min_pts = min_pts.min(s.pts);
+                            }
+                            v[i] = min_pts;
                         }
-                        suffix_min[i] = min_pts;
+                        v
+                    } else {
+                        Vec::new()
+                    };
+                    // In Segments mode, split off any untouched suffix past the batch's max timestamp
+                    // so overwriting/splicing in the middle of a large buffer is O(N + M) instead of O(M * N).
+                    let mut saved_tails: Vec<(usize, Vec<BufferedSample>, f64)> = Vec::new();
+                    if self.mode == AppendMode::Segments && samples.len() >= 4 {
+                        let offset = self.offset;
+                        for (ti, track) in self.tracks.iter_mut().enumerate() {
+                            let tid = track.config.id;
+                            let mut max_dts = f64::NEG_INFINITY;
+                            let mut max_end = f64::NEG_INFINITY;
+                            let mut batch_max_reorder = track.max_reorder;
+                            for s in &samples {
+                                if s.track_id == tid && s.pts.is_finite() && s.dts.is_finite() && s.duration.is_finite()
+                                {
+                                    let d = s.dts + offset;
+                                    let p = s.pts + offset;
+                                    max_dts = max_dts.max(d);
+                                    max_end = max_end.max(p + s.duration);
+                                    batch_max_reorder = batch_max_reorder.max((p - d).abs());
+                                }
+                            }
+                            if max_dts.is_finite() && track.samples.last().is_some_and(|v| v.sample.dts > max_dts) {
+                                let safe_dts = (max_end + batch_max_reorder + 1.0).max(max_dts);
+                                let start_idx = track.samples.partition_point(|v| v.sample.dts <= safe_dts);
+                                if let Some(rel) = track.samples[start_idx..].iter().position(|v| v.sample.key) {
+                                    let split_idx = start_idx + rel;
+                                    if split_idx < track.samples.len() {
+                                        let tail = track.samples.split_off(split_idx);
+                                        let tail_end = track.end;
+                                        saved_tails.push((ti, tail, tail_end));
+                                    }
+                                }
+                            }
+                        }
                     }
+                    let mut res = Ok(());
                     for (idx, sample) in samples.into_iter().enumerate() {
-                        let min_pts = suffix_min[idx];
-                        let min_pts = min_pts.is_finite().then_some(min_pts);
-                        self.process_sample_at(sample, min_pts)?;
+                        let min_pts = suffix_min.get(idx).copied().filter(|v| v.is_finite());
+                        if let Err(e) = self.process_sample_at(sample, min_pts) {
+                            res = Err(e);
+                            break;
+                        }
                     }
+                    for (ti, tail, tail_end) in saved_tails {
+                        let track = &mut self.tracks[ti];
+                        track.samples.extend(tail);
+                        track.end = track.end.max(tail_end);
+                        track.cached_ranges.get_mut().take();
+                    }
+                    res?;
                 }
             }
         }
@@ -731,9 +794,11 @@ impl CodedBuffer {
             return Ok(());
         }
         track.need_key = false;
-        // Parser samples are slices of an mdat box. Keep just this access
-        // unit so removing the others actually frees their quota and bytes.
-        s.data = bytes::Bytes::copy_from_slice(&s.data);
+        // Parser samples may be slices of an mdat box. Copy only when shared
+        // so removing other samples actually frees their quota and bytes.
+        if !s.data.is_unique() {
+            s.data = bytes::Bytes::copy_from_slice(&s.data);
+        }
         track.insert(s);
         self.group_end = self.group_end.max(end);
         Ok(())
