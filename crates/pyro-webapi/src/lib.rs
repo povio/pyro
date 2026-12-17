@@ -339,6 +339,7 @@ pub fn register(engine: &pyro_js::Engine) {
     engine.register::<cache_storage::CacheHandle>();
     engine.register::<cache_storage::PutOp>();
     engine.register::<headers::Headers>();
+    engine.register::<headers::HeadersIterator>();
     engine.register::<url::URL>();
     engine.register::<url_pattern::URLPattern>();
     engine.register::<url_search_params::URLSearchParams>();

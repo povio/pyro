@@ -607,8 +607,8 @@ where
     def.promise_method("scroll", 0, |s, w, a| window_scroll(s, w.page(), &a, "scroll", false));
     def.promise_method("scrollTo", 0, |s, w, a| window_scroll(s, w.page(), &a, "scrollTo", false));
     def.promise_method("scrollBy", 0, |s, w, a| window_scroll(s, w.page(), &a, "scrollBy", true));
-    def.method("atob", 1, |s, _w, a| Ok(s.string(&crate::encoding::atob(&arg_string(&a, 0, "Window.atob")?)?)));
-    def.method("btoa", 1, |s, _w, a| Ok(s.string(&crate::encoding::btoa(&arg_string(&a, 0, "Window.btoa")?)?)));
+    def.method("atob", 1, |s, _w, a| with_arg_str(&a, 0, "Window.atob", |input| Ok(s.string(&crate::encoding::atob(input)?))));
+    def.method("btoa", 1, |s, _w, a| with_arg_str(&a, 0, "Window.btoa", |input| Ok(s.string(&crate::encoding::btoa(input)?))));
     def.global_getter("frameElement", |s, _w| Ok(s.null()));
     def.global_getter("fence", |s, _w| Ok(s.null()));
     def.global_getter("opener", |s, _w| Ok(s.null()));

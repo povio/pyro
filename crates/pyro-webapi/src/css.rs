@@ -220,6 +220,71 @@ fn property_arg(name: String) -> String {
     }
 }
 
+/// Small direct-mapped thread-local cache for `declarations::declaration_text_with_quirks`.
+/// `declaration_text_with_quirks` is a pure function of `(name, value, important, quirks)`,
+/// so caching its output avoids invoking Stylo/cssparser on repeated inline style writes.
+fn cached_declaration_text<R>(
+    name: &str,
+    value: &str,
+    important: bool,
+    quirks: bool,
+    f: impl FnOnce(Option<&str>) -> R,
+) -> R {
+    use std::hash::{Hash, Hasher};
+    const SLOTS: usize = 2048;
+    struct Entry {
+        hash: u64,
+        name: String,
+        value: String,
+        important: bool,
+        quirks: bool,
+        result: Option<String>,
+    }
+    thread_local! {
+        static CACHE: RefCell<Box<[Option<Entry>]>> =
+            RefCell::new((0..SLOTS).map(|_| None).collect::<Vec<_>>().into_boxed_slice());
+    }
+    // Skip caching huge values (e.g. giant data URLs) to keep memory bounded.
+    if value.len() > 256 || name.len() > 64 {
+        let computed = declarations::declaration_text_with_quirks(name, value, important, quirks);
+        return f(computed.as_deref());
+    }
+    let mut h = rustc_hash::FxHasher::default();
+    name.hash(&mut h);
+    value.hash(&mut h);
+    important.hash(&mut h);
+    quirks.hash(&mut h);
+    let hash = h.finish();
+    let idx = (hash as usize) & (SLOTS - 1);
+    CACHE.with(|cell| {
+        {
+            let cache = cell.borrow();
+            if let Some(entry) = &cache[idx] {
+                if entry.hash == hash
+                    && entry.important == important
+                    && entry.quirks == quirks
+                    && entry.name == name
+                    && entry.value == value
+                {
+                    return f(entry.result.as_deref());
+                }
+            }
+        }
+        let computed = declarations::declaration_text_with_quirks(name, value, important, quirks);
+        let out = f(computed.as_deref());
+        let mut cache = cell.borrow_mut();
+        cache[idx] = Some(Entry {
+            hash,
+            name: name.to_owned(),
+            value: value.to_owned(),
+            important,
+            quirks,
+            result: computed,
+        });
+        out
+    })
+}
+
 pub struct StyleData {
     source: StyleSource,
     // Owned by a live CSSOM wrapper, never by ordinary DOM elements.
@@ -513,18 +578,35 @@ impl StyleData {
         }
         let edit = cache.as_mut().unwrap();
         let Some(slot) = edit.slot(name) else { return Ok(false) };
-        let Some(css) = declarations::declaration_text_with_quirks(name, value, important, self.quirks()) else { return Ok(true) };
-        if !css.strip_prefix(name).is_some_and(|tail| tail.starts_with(':')) { return Ok(false) }
-        if edit.canonical[edit.slots[slot].1.clone()] == css {
+        enum Action {
+            Invalid,
+            Unchanged,
+            NotIndependent,
+            Updated(String, Option<String>),
+        }
+        let action = cached_declaration_text(name, value, important, self.quirks(), |css| {
+            let Some(css) = css else { return Action::Invalid };
+            if !css.strip_prefix(name).is_some_and(|tail| tail.starts_with(':')) {
+                return Action::NotIndependent;
+            }
+            if edit.canonical[edit.slots[slot].1.clone()] == *css {
+                return Action::Unchanged;
+            }
+            edit.replace(slot, css);
+            Action::Updated(edit.canonical.clone(), edit.semantic.clone())
+        });
+        match action {
+            Action::Invalid => Ok(true),
+            Action::NotIndependent => Ok(false),
             // An unchanged public string may hide a typed-value change. Let the signed
             // path compare the parsed declaration as it does for uncached writes.
-            return Ok(!signed);
+            Action::Unchanged => Ok(!signed),
+            Action::Updated(canonical, semantic) => {
+                drop(cache);
+                self.write_semantic(canonical, semantic)?;
+                Ok(true)
+            }
         }
-        edit.replace(slot, &css);
-        let (canonical, semantic) = (edit.canonical.clone(), edit.semantic.clone());
-        drop(cache);
-        self.write_semantic(canonical, semantic)?;
-        Ok(true)
     }
 
     /// Computes an updated cascade-only declaration block and current document base URL
@@ -533,6 +615,13 @@ impl StyleData {
         let StyleSource::Inline(el) = &self.source else {
             return None;
         };
+        {
+            let dom = el.page.dom.borrow();
+            let Ok(e) = dom.element(el.id) else { return None };
+            if e.cascade_inline_style().is_none() && e.inline_style_base_url().is_none() {
+                return None;
+            }
+        }
         let (source, cascade, old_base, cur_base) = el.page.dom.borrow().inline_style_url_state(el.id).ok()?;
         let base_differs = old_base.as_deref().is_some_and(|b| b != cur_base);
         if cascade.is_none() && !base_differs {
@@ -975,14 +1064,66 @@ impl StyleData {
                 el.page.note_image_animation(el.id, value);
             }
         }
-        let inline_cascade = self.compute_inline_url_cascade(name, value, important);
-        let (text, known, typed) = self.text_and_backing();
-        if typed.is_some() { self.edit_typed(&text, name, value, important, typed, false)?; return Ok(()) }
+        // Fast path for warm inline `style` edits: avoid cloning the full `style`
+        // attribute string when `self.edits` already matches the element's inline
+        // style and there is no semantic/cascade/typed backing.
         let may_need_backing = declarations::may_need_signed_zero_backing(value)
             || ((name.eq_ignore_ascii_case("page-break-before")
                 || name.eq_ignore_ascii_case("page-break-after")
                 || name.eq_ignore_ascii_case("page-break-inside"))
                 && value.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"var(")));
+        if !may_need_backing && !unparsed(name) {
+            if let StyleSource::Inline(el) = &self.source {
+                crate::csp::resolve_inline_styles(&el.page);
+                let mut cache = self.edits.borrow_mut();
+                if let Some(edit) = cache.as_mut() {
+                    if edit.semantic.is_none() {
+                        let matched = {
+                            let dom = el.page.dom.borrow();
+                            !dom.style_attribute_blocked(el.id)
+                                && dom.element(el.id).is_ok_and(|e| {
+                                    !e.has_inline_style_backing()
+                                        && e.checked_inline_style_backing() == Some(false)
+                                        && e.attr_local(&markup5ever::local_name!("style")).unwrap_or("")
+                                            == edit.canonical.as_str()
+                                })
+                        };
+                        if matched && edit.canonical.len() <= 8192 {
+                            if let Some(slot) = edit.slot(name) {
+                                let quirks = self.quirks();
+                                enum FastAction {
+                                    Done,
+                                    Fallback,
+                                    Updated(String),
+                                }
+                                let action = cached_declaration_text(name, value, important, quirks, |css| {
+                                    let Some(css) = css else { return FastAction::Done };
+                                    if !css.strip_prefix(name).is_some_and(|tail| tail.starts_with(':')) {
+                                        return FastAction::Fallback;
+                                    }
+                                    if edit.canonical[edit.slots[slot].1.clone()] == *css {
+                                        return FastAction::Done;
+                                    }
+                                    edit.replace(slot, css);
+                                    FastAction::Updated(edit.canonical.clone())
+                                });
+                                match action {
+                                    FastAction::Done => return Ok(()),
+                                    FastAction::Updated(canonical) => {
+                                        drop(cache);
+                                        return self.write_semantic(canonical, None);
+                                    }
+                                    FastAction::Fallback => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let inline_cascade = self.compute_inline_url_cascade(name, value, important);
+        let (text, known, typed) = self.text_and_backing();
+        if typed.is_some() { self.edit_typed(&text, name, value, important, typed, false)?; return Ok(()) }
         if inline_cascade.is_none() {
             if let Some(signed) = known {
                 if !may_need_backing && text.len() <= 8192 && !unparsed(name)
@@ -1042,7 +1183,7 @@ impl StyleData {
         }
         let declaration = match incoming {
             Some(block) => block.css_text(),
-            None => match declarations::declaration_text_with_quirks(name, value, important, quirks) {
+            None => match cached_declaration_text(name, value, important, quirks, |c| c.map(str::to_owned)) {
                 Some(css) => css,
                 None => return Ok(()),
             },

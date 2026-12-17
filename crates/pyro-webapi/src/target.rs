@@ -879,7 +879,10 @@ impl ListenerInvoker for Invoker<'_> {
             }
         }
         // The relatedTarget as this invocation target sees it (DOM "invoke").
-        self.event.fields.borrow_mut().related_target = self.event.state.borrow().related_target;
+        let rt = self.event.state.borrow().related_target;
+        if rt.is_some() || self.event.fields.is_allocated() {
+            self.event.fields.borrow_mut().related_target = rt;
+        }
         let realm_id = RealmId((callback.0 >> 32) as u32);
         let is_handler = callback.0 as u32 & HANDLER_SLOT != 0;
         let slot = callback.0 as u32 & !HANDLER_SLOT;
@@ -1183,14 +1186,13 @@ fn dispatch_at(
         // Dispatch retargets the relatedTarget for each invocation target.
         let mut state = event.state.borrow_mut();
         state.target = Some(target);
-        let fields = event.fields.borrow();
         // Use the source visible to the initial target when trimming an
         // interest event's path. A host can itself receive interest from its
         // shadow tree. The IDL getter retains the original source.
         state.related_target = if event.iface == crate::event::EventInterface::InterestEvent {
-            fields.submitter.map(|key| page.dom.borrow().retarget_live(key, target))
+            event.fields.with(|f| f.submitter).flatten().map(|key| page.dom.borrow().retarget_live(key, target))
         } else {
-            fields.related_target
+            event.fields.with(|f| f.related_target).flatten()
         };
     }
     event.refresh_wrappers();
@@ -1269,7 +1271,10 @@ fn dispatch_at(
     crate::perf::dispatch_end(page, event, perf_tokens);
     // The relatedTarget stays as the outermost invocation target saw it, or
     // is reset with the target ("clearTargets").
-    event.fields.borrow_mut().related_target = event.state.borrow().related_target;
+    let rt = event.state.borrow().related_target;
+    if rt.is_some() || event.fields.is_allocated() {
+        event.fields.borrow_mut().related_target = rt;
+    }
     event.refresh_wrappers();
     result
 }

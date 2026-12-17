@@ -217,57 +217,55 @@
     return apply(wmGet, storageBacking, [v]);
   };
 
-  // headers: [helpers, the step completing Headers.prototype once its
-  // members are installed].
-  const headersPopulated = (proto) => {
-    const entries = proto.entries;
-    defineProperty(proto, symbolIterator, { __proto__: null, value: entries, writable: true, configurable: true });
-    defineProperty(proto, 'forEach', { __proto__: null, value: forEachOf(entries), writable: true, enumerable: true, configurable: true });
-  };
-  // WebIDL default iterator objects: one "Headers Iterator" prototype per
-  // realm inheriting %IteratorPrototype%, whose `next` runs the iterator's
-  // own native step (kept out of reach of page script).
   const weakMapGet = WeakMap.prototype.get, weakMapSet = WeakMap.prototype.set;
-  const headersIteratorSteps = new WeakMap();
-  const headersIteratorPrototype = create(iteratorPrototypeOfArrays);
-  defineProperty(headersIteratorPrototype, 'next', { __proto__: null, value: {
-    next() {
-      const step = apply(weakMapGet, headersIteratorSteps, [this]);
-      if (step === undefined) throw new TypeError_('next called on an object that is not a Headers Iterator');
-      return step();
-    },
-  }.next, writable: true, enumerable: true, configurable: true });
-  defineProperty(headersIteratorPrototype, toStringTag, { __proto__: null, value: 'Headers Iterator', configurable: true });
-  const headersHelpers = {
-    iterator(next) {
-      const iterator = create(headersIteratorPrototype);
-      apply(weakMapSet, headersIteratorSteps, [iterator, next]);
-      return iterator;
-    },
-    fill(init, convert) {
-      const result = [];
-      if ((typeof init !== 'object' && typeof init !== 'function') || init === null)
-        throw new TypeError_('Headers init must be an object');
-      const method = init[symbolIterator];
-      if (method !== undefined && method !== null) {
-        if (typeof method !== 'function') throw new TypeError_('Invalid iterator');
-        for (const pair of { [symbolIterator]() { return apply(method, init, []); } }) {
-          if ((typeof pair !== 'object' && typeof pair !== 'function') || pair === null)
-            throw new TypeError_('Header entry must be an iterable pair');
-          const values = [];
-          for (const value of pair) append(values, convert(value));
-          append(result, values);
-        }
-      } else {
-        for (const key of ownKeys(init)) {
-          if (getOwnPropertyDescriptor(init, key)?.enumerable) {
-            const name = convert(key);
-            append(result, [name, convert(init[key])]);
+  // headers: factory(convert) -> [helpers, headersPopulated, headersIteratorPopulated]
+  const headers = (convert) => {
+    const populated = (proto) => {
+      const entries = proto.entries;
+      defineProperty(proto, symbolIterator, { __proto__: null, value: entries, writable: true, configurable: true });
+      defineProperty(proto, 'forEach', { __proto__: null, value: forEachOf(entries), writable: true, enumerable: true, configurable: true });
+    };
+    const iteratorPopulated = (iteratorPrototype) => {
+      delete iteratorPrototype.constructor;
+      setPrototypeOf(iteratorPrototype, iteratorPrototypeOfArrays);
+      defineProperty(iteratorPrototype, toStringTag, { __proto__: null, value: 'Headers Iterator', configurable: true });
+    };
+    const isByteStr = (s) => {
+      for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) > 255) return false;
+      return true;
+    };
+    const asByteStr = (v) => (typeof v === 'string' && isByteStr(v) ? v : convert(v));
+    const helpers = {
+      fill(init) {
+        const result = [];
+        if ((typeof init !== 'object' && typeof init !== 'function') || init === null)
+          throw new TypeError_('Headers init must be an object');
+        const method = init[symbolIterator];
+        if (method !== undefined && method !== null) {
+          if (typeof method !== 'function') throw new TypeError_('Invalid iterator');
+          for (const pair of { [symbolIterator]() { return apply(method, init, []); } }) {
+            if ((typeof pair !== 'object' && typeof pair !== 'function') || pair === null)
+              throw new TypeError_('Header entry must be an iterable pair');
+            const values = [];
+            for (const value of pair) append(values, asByteStr(value));
+            if (values.length !== 2) throw new TypeError_('Header entry must have two items');
+            append(result, values[0]);
+            append(result, values[1]);
+          }
+        } else {
+          for (const key of ownKeys(init)) {
+            if (getOwnPropertyDescriptor(init, key)?.enumerable) {
+              const name = asByteStr(key);
+              const value = asByteStr(init[key]);
+              append(result, name);
+              append(result, value);
+            }
           }
         }
-      }
-      return result;
-    },
+        return result;
+      },
+    };
+    return [helpers, populated, iteratorPopulated];
   };
 
   const fontFeatureMap = (proto) => {
@@ -1482,7 +1480,7 @@
     formData: [formDataPopulated, formDataIteratorPopulated],
     eventCountsPopulated,
     storage: [storagePopulated, storageProxyFactory, unwrapStorage],
-    headers: [headersHelpers, headersPopulated],
+    headers,
     urlSearchParams,
     fontFeatureMap,
     mediaSourceStatics(_prototype, constructor) {
