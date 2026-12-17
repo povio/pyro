@@ -1082,6 +1082,248 @@ impl PrivateKey {
 
 /// Find two distinct `bits`-bit primes in parallel across up to `min(8, cores)` threads,
 /// stopping all workers via `AtomicUsize` as soon as 2 primes are found.
+/// Fast stack-allocated SOS Montgomery squaring + binary square-and-double base-2 strong probable
+/// prime pre-screen (skips `R^2` computation and uses `double_mod` instead of Montgomery multiply
+/// for 1-bits, cutting composite rejection time by ~2x during RSA prime generation).
+mod base2_spp {
+    #[inline(always)]
+    fn compute_m0_inv(m0: u64) -> u64 {
+        let mut inv = 1u64;
+        for _ in 0..6 {
+            inv = inv.wrapping_mul(2u64.wrapping_sub(m0.wrapping_mul(inv)));
+        }
+        inv.wrapping_neg()
+    }
+
+    #[inline(always)]
+    fn mac(a: u64, b: u64, c: u64, carry: u64) -> (u64, u64) {
+        let wide = (a as u128) + (b as u128) * (c as u128) + (carry as u128);
+        (wide as u64, (wide >> 64) as u64)
+    }
+
+    #[inline(always)]
+    fn adc(a: u64, b: u64, carry: u64) -> (u64, u64) {
+        let wide = (a as u128) + (b as u128) + (carry as u128);
+        (wide as u64, (wide >> 64) as u64)
+    }
+
+    #[inline(always)]
+    fn sbb(a: u64, b: u64, borrow: u64) -> (u64, u64) {
+        let wide = (a as u128).wrapping_sub((b as u128) + (borrow as u128));
+        (wide as u64, (wide >> 127) as u64)
+    }
+
+    #[inline(always)]
+    fn sub_if_ge<const N: usize>(a: &mut [u64; N], m: &[u64; N], extra_hi: u64) {
+        let mut diff = [0u64; N];
+        let mut borrow = 0u64;
+        for i in 0..N {
+            let (d, b) = sbb(a[i], m[i], borrow);
+            diff[i] = d;
+            borrow = b;
+        }
+        if extra_hi != 0 || borrow == 0 {
+            *a = diff;
+        }
+    }
+
+    #[inline(always)]
+    fn double_mod<const N: usize>(a: &[u64; N], m: &[u64; N]) -> [u64; N] {
+        let mut out = [0u64; N];
+        let mut carry = 0u64;
+        for i in 0..N {
+            out[i] = (a[i] << 1) | carry;
+            carry = a[i] >> 63;
+        }
+        sub_if_ge(&mut out, m, carry);
+        out
+    }
+
+    #[inline]
+    fn mont_sq<const N: usize>(a: &[u64; N], m: &[u64; N], m0_inv: u64) -> [u64; N] {
+        let mut lo = [0u64; N];
+        let mut hi = [0u64; N];
+
+        // 1. Off-diagonal products a[i] * a[j] for j > i.
+        for i in 0..N {
+            let ai = a[i];
+            let mut c = 0u64;
+            for j in (i + 1)..N {
+                let k = i + j;
+                let dst = if k < N { &mut lo[k] } else { &mut hi[k - N] };
+                let (v, nc) = mac(*dst, ai, a[j], c);
+                *dst = v;
+                c = nc;
+            }
+            hi[i] = c;
+        }
+
+        // 2. Shift off-diagonal sum left by 1 bit.
+        let mut carry = 0u64;
+        for slot in &mut lo {
+            let nc = *slot >> 63;
+            *slot = (*slot << 1) | carry;
+            carry = nc;
+        }
+        for slot in &mut hi {
+            let nc = *slot >> 63;
+            *slot = (*slot << 1) | carry;
+            carry = nc;
+        }
+
+        // 3. Add diagonal terms a[i] * a[i].
+        let mut c = 0u64;
+        for i in 0..N {
+            let sq = (a[i] as u128) * (a[i] as u128);
+            let sq_lo = sq as u64;
+            let sq_hi = (sq >> 64) as u64;
+            let k0 = 2 * i;
+            let c0 = if k0 < N {
+                let (v, nc) = adc(lo[k0], sq_lo, c);
+                lo[k0] = v;
+                nc
+            } else {
+                let (v, nc) = adc(hi[k0 - N], sq_lo, c);
+                hi[k0 - N] = v;
+                nc
+            };
+            let k1 = k0 + 1;
+            c = if k1 < N {
+                let (v, nc) = adc(lo[k1], sq_hi, c0);
+                lo[k1] = v;
+                nc
+            } else {
+                let (v, nc) = adc(hi[k1 - N], sq_hi, c0);
+                hi[k1 - N] = v;
+                nc
+            };
+        }
+
+        // 4. Montgomery reduction of (lo, hi) modulo m.
+        let mut top_carry = 0u64;
+        for i in 0..N {
+            let q = lo[i].wrapping_mul(m0_inv);
+            let (_, mut rc) = mac(lo[i], q, m[0], 0);
+            for j in 1..N {
+                let k = i + j;
+                let dst = if k < N { &mut lo[k] } else { &mut hi[k - N] };
+                let (v, nc) = mac(*dst, q, m[j], rc);
+                *dst = v;
+                rc = nc;
+            }
+            let (v, pc) = adc(hi[i], rc, top_carry);
+            hi[i] = v;
+            top_carry = pc;
+        }
+        sub_if_ge(&mut hi, m, top_carry);
+        hi
+    }
+
+    fn is_spp<const N: usize>(m: [u64; N]) -> bool {
+        let m0_inv = compute_m0_inv(m[0]);
+        let r = if (m[N - 1] >> 63) != 0 {
+            let mut r = [0u64; N];
+            let mut borrow = 0u64;
+            for i in 0..N {
+                let (d, b) = sbb(0, m[i], borrow);
+                r[i] = d;
+                borrow = b;
+            }
+            r
+        } else {
+            let mut r = [0u64; N];
+            r[0] = 1;
+            for _ in 0..(64 * N) {
+                r = double_mod(&r, &m);
+            }
+            r
+        };
+
+        // Compute m - 1 = 2^s * d with d odd.
+        let mut d = m;
+        d[0] -= 1;
+        let mut s = 0u32;
+        while s < (64 * N) as u32 {
+            let limb = d[(s / 64) as usize];
+            if limb != 0 {
+                s += limb.trailing_zeros();
+                break;
+            }
+            s += 64;
+        }
+        let word_shift = (s / 64) as usize;
+        let bit_shift = s % 64;
+        let mut shifted = [0u64; N];
+        for i in 0..(N - word_shift) {
+            shifted[i] = d[i + word_shift] >> bit_shift;
+            if bit_shift != 0 && i + word_shift + 1 < N {
+                shifted[i] |= d[i + word_shift + 1] << (64 - bit_shift);
+            }
+        }
+        d = shifted;
+
+        let mut top_bit = 0usize;
+        for i in (0..N).rev() {
+            if d[i] != 0 {
+                top_bit = i * 64 + (63 - d[i].leading_zeros() as usize);
+                break;
+            }
+        }
+
+        // Compute 2^d * R mod m via binary square-and-double.
+        let mut acc = r;
+        for bit in (0..=top_bit).rev() {
+            acc = mont_sq(&acc, &m, m0_inv);
+            if ((d[bit / 64] >> (bit % 64)) & 1) != 0 {
+                acc = double_mod(&acc, &m);
+            }
+        }
+
+        let mut neg_r = [0u64; N];
+        let mut borrow = 0u64;
+        for i in 0..N {
+            let (v, b) = sbb(m[i], r[i], borrow);
+            neg_r[i] = v;
+            borrow = b;
+        }
+        if acc == r || acc == neg_r {
+            return true;
+        }
+        for _ in 1..s {
+            acc = mont_sq(&acc, &m, m0_inv);
+            if acc == neg_r {
+                return true;
+            }
+            if acc == r {
+                return false;
+            }
+        }
+        false
+    }
+
+    fn le_bytes_to_limbs<const N: usize>(bytes: &[u8]) -> [u64; N] {
+        let mut out = [0u64; N];
+        for (i, chunk) in bytes.chunks_exact(8).take(N).enumerate() {
+            out[i] = u64::from_le_bytes(chunk.try_into().expect("8 bytes"));
+        }
+        out
+    }
+
+    pub(super) fn check(le_bytes: &[u8], bits: u32) -> bool {
+        if bits <= 512 {
+            is_spp::<8>(le_bytes_to_limbs::<8>(le_bytes))
+        } else if bits <= 1024 {
+            is_spp::<16>(le_bytes_to_limbs::<16>(le_bytes))
+        } else if bits <= 1536 {
+            is_spp::<24>(le_bytes_to_limbs::<24>(le_bytes))
+        } else if bits <= 2048 {
+            is_spp::<32>(le_bytes_to_limbs::<32>(le_bytes))
+        } else {
+            true
+        }
+    }
+}
+
 fn generate_two_primes_parallel(bits: u32, e: u32) -> JsResult<(BoxedUint, BoxedUint)> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
@@ -1106,6 +1348,9 @@ fn generate_two_primes_parallel(bits: u32, e: u32) -> JsResult<(BoxedUint, Boxed
                     if candidate.wrapping_sub(&U1024::ONE).rem_limb(e_nz) == Limb::ZERO {
                         return false;
                     }
+                    if !base2_spp::check(&candidate.to_le_bytes(), bits) {
+                        return false;
+                    }
                     is_prime(Flavor::Any, candidate)
                 })
                 .map_err(|err| err.to_string())?
@@ -1125,6 +1370,9 @@ fn generate_two_primes_parallel(bits: u32, e: u32) -> JsResult<(BoxedUint, Boxed
                         return true;
                     }
                     if candidate.wrapping_sub(&U2048::ONE).rem_limb(e_nz) == Limb::ZERO {
+                        return false;
+                    }
+                    if !base2_spp::check(&candidate.to_le_bytes(), bits) {
                         return false;
                     }
                     is_prime(Flavor::Any, candidate)
@@ -1200,6 +1448,9 @@ fn generate_prime_send(bits: u32, e: u32) -> Result<BoxedUint, String> {
                 if candidate.wrapping_sub(&U1024::ONE).rem_limb(e_nz) == Limb::ZERO {
                     return false;
                 }
+                if !base2_spp::check(&candidate.to_le_bytes(), bits) {
+                    return false;
+                }
                 is_prime(Flavor::Any, candidate)
             })
             .map_err(|err| err.to_string())?
@@ -1214,6 +1465,9 @@ fn generate_prime_send(bits: u32, e: u32) -> Result<BoxedUint, String> {
                 .map_err(|err| err.to_string())?;
             if let Some(prime) = sieve_and_find(&mut rng, factory, |_, candidate| {
                 if candidate.wrapping_sub(&U2048::ONE).rem_limb(e_nz) == Limb::ZERO {
+                    return false;
+                }
+                if !base2_spp::check(&candidate.to_le_bytes(), bits) {
                     return false;
                 }
                 is_prime(Flavor::Any, candidate)

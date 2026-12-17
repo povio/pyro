@@ -644,19 +644,75 @@ fn kangaroo_twelve(bits: usize, message: &[u8], customization: &[u8], length: us
     let mut cv1 = [0u8; 64];
     let cv_len = bits / 4;
 
-    // Fast path: full 8192-byte leaves directly from `message` processed 2 at a time via SpongeX2.
+    // Fast path: full 8192-byte leaves directly from `message` processed 2 at a time via SpongeX2,
+    // and multi-threaded across CPU cores for large inputs (>= 64 full leaves, i.e., >= 512 KiB).
     if part_idx == 0 {
-        while message.len() - part_off >= 2 * CHUNK {
-            let c0 = &message[part_off..part_off + CHUNK];
-            let c1 = &message[part_off + CHUNK..part_off + 2 * CHUNK];
-            let mut leaves = SpongeX2::new(rate, 12);
-            leaves.absorb_pair(c0, c1);
-            leaves.finish(0x0b);
-            leaves.squeeze(&mut cv0[..cv_len], &mut cv1[..cv_len]);
-            node.absorb(&cv0[..cv_len]);
-            node.absorb(&cv1[..cv_len]);
-            part_off += 2 * CHUNK;
-            count += 2;
+        let full_msg_leaves = (message.len() - part_off) / CHUNK;
+        let n_threads = if full_msg_leaves >= 64 {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(full_msg_leaves / 16)
+                .min(8)
+        } else {
+            1
+        };
+        if n_threads > 1 {
+            let parallel_leaves = full_msg_leaves & !1; // even count so every worker uses SpongeX2
+            let mut all_cvs = vec![0u8; parallel_leaves * cv_len];
+            let base_off = part_off;
+            let leaves_per_thread = (parallel_leaves / n_threads).max(2) & !1;
+            let compute_range = |start_leaf: usize, end_leaf: usize, out_cvs: &mut [u8]| {
+                let mut idx = start_leaf;
+                while idx + 1 < end_leaf {
+                    let off0 = base_off + idx * CHUNK;
+                    let c0 = &message[off0..off0 + CHUNK];
+                    let c1 = &message[off0 + CHUNK..off0 + 2 * CHUNK];
+                    let mut leaves = SpongeX2::new(rate, 12);
+                    leaves.absorb_pair(c0, c1);
+                    leaves.finish(0x0b);
+                    let out_off = (idx - start_leaf) * cv_len;
+                    let (dst0, dst1) = out_cvs[out_off..out_off + 2 * cv_len].split_at_mut(cv_len);
+                    leaves.squeeze(dst0, dst1);
+                    idx += 2;
+                }
+            };
+            std::thread::scope(|scope| {
+                let mut rest = all_cvs.as_mut_slice();
+                let mut start_leaf = 0usize;
+                let mut spawned = 0usize;
+                while start_leaf < parallel_leaves {
+                    let rem = parallel_leaves - start_leaf;
+                    let take = if spawned + 1 == n_threads { rem } else { rem.min(leaves_per_thread) };
+                    let (chunk, next) = rest.split_at_mut(take * cv_len);
+                    rest = next;
+                    let end_leaf = start_leaf + take;
+                    if end_leaf == parallel_leaves {
+                        compute_range(start_leaf, end_leaf, chunk);
+                    } else {
+                        let s = start_leaf;
+                        scope.spawn(move || compute_range(s, end_leaf, chunk));
+                        spawned += 1;
+                    }
+                    start_leaf = end_leaf;
+                }
+            });
+            node.absorb(&all_cvs);
+            part_off += parallel_leaves * CHUNK;
+            count += parallel_leaves;
+        } else {
+            while message.len() - part_off >= 2 * CHUNK {
+                let c0 = &message[part_off..part_off + CHUNK];
+                let c1 = &message[part_off + CHUNK..part_off + 2 * CHUNK];
+                let mut leaves = SpongeX2::new(rate, 12);
+                leaves.absorb_pair(c0, c1);
+                leaves.finish(0x0b);
+                leaves.squeeze(&mut cv0[..cv_len], &mut cv1[..cv_len]);
+                node.absorb(&cv0[..cv_len]);
+                node.absorb(&cv1[..cv_len]);
+                part_off += 2 * CHUNK;
+                count += 2;
+            }
         }
         if part_off == message.len() {
             part_idx = 1;
@@ -849,5 +905,30 @@ mod tests {
         let key: Vec<u8> = (0x40..0x60).collect();
         let cached = CachedKmac::new(128, &key, b"");
         assert_eq!(cached.compute(&big[..1024], 32), compute("KMAC128", &big[..1024], 32, &key, b"", 0).unwrap());
+
+        // 67 * 8192 + 123 bytes exercises the multi-threaded >= 64 full-leaf path + odd trailing leaf + partial leaf.
+        let huge = pattern(67 * 8192 + 123);
+        let got = compute("KT128", &huge, 32, b"cust", &[], 0).unwrap();
+        let mut expected_node = Sponge::new(168, 12);
+        expected_node.absorb(&huge[..8192]);
+        expected_node.absorb(&[3, 0, 0, 0, 0, 0, 0, 0]);
+        let mut stream = Vec::with_capacity(huge.len() - 8192 + 5);
+        stream.extend_from_slice(&huge[8192..]);
+        stream.extend_from_slice(b"cust");
+        let mut lb = [0u8; 9];
+        stream.extend_from_slice(length_encode(4, &mut lb));
+        let mut leaf_count = 0usize;
+        for chunk in stream.chunks(8192) {
+            let mut leaf = Sponge::new(168, 12);
+            leaf.absorb(chunk);
+            leaf.finish(0x0b);
+            let mut cv = [0u8; 32];
+            leaf.squeeze(&mut cv);
+            expected_node.absorb(&cv);
+            leaf_count += 1;
+        }
+        expected_node.absorb(length_encode(leaf_count, &mut lb));
+        expected_node.absorb(&[0xff, 0xff]);
+        assert_eq!(got, expected_node.output(0x06, 32));
     }
 }
