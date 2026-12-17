@@ -30,25 +30,40 @@
 //! Allocations made before `main` and by the profiler itself are not counted;
 //! JavaScriptCore's own heap is not Rust's and is not seen at all.
 
+use rustc_hash::FxHashMap;
 use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-/// Lock-free bitset filter for sampled live pointers so `freed()` can skip
+/// Lock-free counting filter for sampled live pointers so `freed()` can skip
 /// `BUSY` TLS and `STATE` mutex locking for the >99% of allocations that were
-/// never sampled.
-const FILTER_WORDS: usize = 8192; // 524,288 bits (64 KiB)
-static SAMPLED_FILTER: [AtomicU64; FILTER_WORDS] = [const { AtomicU64::new(0) }; FILTER_WORDS];
+/// never sampled — and stays unsaturated over long runs because counters are
+/// decremented when sampled allocations are freed.
+const FILTER_BUCKETS: usize = 65_536; // 128 KiB (2 bytes per bucket)
+static SAMPLED_FILTER: [AtomicU16; FILTER_BUCKETS] = [const { AtomicU16::new(0) }; FILTER_BUCKETS];
 
 #[inline]
-fn filter_slot(addr: usize) -> (usize, u64) {
+fn filter_bucket(addr: usize) -> usize {
     let h = addr.wrapping_mul(0x9e37_79b9_7f4a_7c15_u64 as usize) >> 4;
-    let word = h & (FILTER_WORDS - 1);
-    let bit = 1u64 << ((h >> 13) & 63);
-    (word, bit)
+    h & (FILTER_BUCKETS - 1)
+}
+
+#[inline]
+fn filter_inc(addr: usize) {
+    let slot = &SAMPLED_FILTER[filter_bucket(addr)];
+    // Saturate at u16::MAX rather than wrapping back to 0.
+    let _ = slot.fetch_update(Ordering::Release, Ordering::Relaxed, |v| v.checked_add(1));
+}
+
+#[inline]
+fn filter_dec(addr: usize) {
+    let slot = &SAMPLED_FILTER[filter_bucket(addr)];
+    // Leave saturated buckets pinned at u16::MAX so live entries are never hidden.
+    let _ = slot.fetch_update(Ordering::Release, Ordering::Relaxed, |v| {
+        if v == 0 || v == u16::MAX { None } else { Some(v - 1) }
+    });
 }
 
 /// The global allocator of a `heap-profile` build: mimalloc, watched.
@@ -58,21 +73,34 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static DUMP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static INTERVAL: AtomicUsize = AtomicUsize::new(4096);
 
-thread_local! {
+/// Per-thread sampler state collapsed into one TLS cell so the hot allocation
+/// path does a single TLS lookup and a single countdown subtraction.
+#[derive(Clone, Copy)]
+struct ThreadSampler {
+    /// Bytes remaining until the next sample (`<= 0` triggers a sample).
+    remaining: isize,
+    /// The drawn gap for the current sampling window (used to compute the
+    /// bytes this sample stands for).
+    gap: usize,
+    /// Per-thread xorshift64* PRNG state (0 = unseeded).
+    seed: u64,
     /// Set while the profiler itself runs: what it allocates is not sampled.
-    static BUSY: Cell<bool> = const { Cell::new(false) };
-    /// Bytes this thread allocated since its last sample.
-    static SINCE: Cell<usize> = const { Cell::new(0) };
-    /// The gap to this thread's next sample (0: not drawn yet) and the state
-    /// of the generator that draws it.
-    static GAP: Cell<(usize, u64)> = const { Cell::new((0, 0)) };
+    busy: bool,
+}
+
+impl ThreadSampler {
+    const INIT: Self = Self { remaining: 0, gap: 0, seed: 0, busy: false };
+}
+
+thread_local! {
+    static SAMPLER: Cell<ThreadSampler> = const { Cell::new(ThreadSampler::INIT) };
 }
 
 /// The bytes until a thread's next sample: `interval` on average, uniform
 /// between half and one and a half times it.
 fn next_gap(interval: usize, seed: u64) -> (usize, u64) {
     // xorshift64*, seeded per thread from the address of its counter.
-    let mut x = if seed == 0 { 0x9e37_79b9_7f4a_7c15 ^ GAP.with(|g| g as *const _ as u64) } else { seed };
+    let mut x = if seed == 0 { 0x9e37_79b9_7f4a_7c15 ^ SAMPLER.with(|s| s as *const _ as u64) } else { seed };
     x ^= x >> 12;
     x ^= x << 25;
     x ^= x >> 27;
@@ -87,8 +115,8 @@ struct State {
     prefix: String,
     dumps: u32,
     /// Sampled live block → (call stack, bytes it stands for).
-    live: HashMap<usize, (u32, u32)>,
-    stacks: HashMap<Box<[usize]>, u32>,
+    live: FxHashMap<usize, (u32, u32)>,
+    stacks: FxHashMap<Box<[usize]>, u32>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -100,7 +128,7 @@ pub fn init() {
         INTERVAL.store(interval, Ordering::Relaxed);
     }
     *STATE.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some(State { prefix, dumps: 0, live: HashMap::new(), stacks: HashMap::new() });
+        Some(State { prefix, dumps: 0, live: FxHashMap::default(), stacks: FxHashMap::default() });
     extern "C" fn request_dump(_signal: libc::c_int) {
         DUMP_REQUESTED.store(true, Ordering::Relaxed);
     }
@@ -109,11 +137,17 @@ pub fn init() {
     ENABLED.store(true, Ordering::Relaxed);
 }
 
+#[inline]
 fn guarded(f: impl FnOnce()) {
-    let _ = BUSY.try_with(|busy| {
-        if !busy.replace(true) {
+    let _ = SAMPLER.try_with(|cell| {
+        let mut s = cell.get();
+        if !s.busy {
+            s.busy = true;
+            cell.set(s);
             f();
-            busy.set(false);
+            let mut s = cell.get();
+            s.busy = false;
+            cell.set(s);
         }
     });
 }
@@ -123,49 +157,85 @@ fn allocated(ptr: *mut u8, size: usize) {
     if !ENABLED.load(Ordering::Relaxed) || ptr.is_null() {
         return;
     }
-    let Ok(since) = SINCE.try_with(|since| {
-        let bytes = since.get() + size;
-        since.set(bytes);
-        bytes
-    }) else {
-        return;
-    };
-    let Ok(gap) = GAP.try_with(|gap| {
-        let (bytes, seed) = gap.get();
-        if bytes == 0 {
-            gap.set(next_gap(INTERVAL.load(Ordering::Relaxed), seed));
+    let trigger = SAMPLER.try_with(|cell| {
+        let mut s = cell.get();
+        if s.busy {
+            return None;
         }
-        gap.get().0
-    }) else {
-        return;
-    };
-    let sample = since >= gap;
-    if !sample && !DUMP_REQUESTED.load(Ordering::Relaxed) {
-        return;
-    }
-    guarded(|| {
-        if sample {
-            let _ = SINCE.try_with(|since| since.set(0));
-            let _ = GAP.try_with(|gap| gap.set(next_gap(INTERVAL.load(Ordering::Relaxed), gap.get().1)));
-            let mut frames = [std::ptr::null_mut::<libc::c_void>(); DEPTH + 3];
-            // SAFETY: `backtrace` writes at most the given number of frames.
-            let count = unsafe { libc::backtrace(frames.as_mut_ptr(), frames.len() as libc::c_int) } as usize;
-            // The first three frames are this function's callers inside the allocator.
-            let stack: Box<[usize]> = frames[3.min(count)..count].iter().map(|f| *f as usize).collect();
-            let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(state) = state.as_mut() {
-                let next = state.stacks.len() as u32;
-                let id = *state.stacks.entry(stack).or_insert(next);
-                let addr = ptr as usize;
-                let (word, bit) = filter_slot(addr);
-                SAMPLED_FILTER[word].fetch_or(bit, Ordering::Release);
-                state.live.insert(addr, (id, since.min(u32::MAX as usize) as u32));
+        if s.gap == 0 {
+            let (gap, seed) = next_gap(INTERVAL.load(Ordering::Relaxed), s.seed);
+            s.gap = gap;
+            s.seed = seed;
+            s.remaining = gap as isize;
+        }
+        let rem = s.remaining.saturating_sub(size.min(isize::MAX as usize) as isize);
+        if rem > 0 {
+            s.remaining = rem;
+            cell.set(s);
+            return None;
+        }
+        let sampled_bytes = s.gap.saturating_add(rem.unsigned_abs());
+        let (next, seed) = next_gap(INTERVAL.load(Ordering::Relaxed), s.seed);
+        s.gap = next;
+        s.seed = seed;
+        s.remaining = next as isize;
+        s.busy = true;
+        cell.set(s);
+        Some(sampled_bytes)
+    });
+    match trigger {
+        Ok(Some(sampled_bytes)) => {
+            record_sample(ptr, sampled_bytes);
+            if DUMP_REQUESTED.swap(false, Ordering::Relaxed) {
+                dump();
+            }
+            let _ = SAMPLER.try_with(|cell| {
+                let mut s = cell.get();
+                s.busy = false;
+                cell.set(s);
+            });
+        }
+        Ok(None) => {
+            if DUMP_REQUESTED.load(Ordering::Relaxed) {
+                guarded(|| {
+                    if DUMP_REQUESTED.swap(false, Ordering::Relaxed) {
+                        dump();
+                    }
+                });
             }
         }
-        if DUMP_REQUESTED.swap(false, Ordering::Relaxed) {
-            dump();
+        Err(_) => {}
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn record_sample(ptr: *mut u8, sampled_bytes: usize) {
+    let mut frames = [std::ptr::null_mut::<libc::c_void>(); DEPTH + 4];
+    // SAFETY: `backtrace` writes at most the given number of frames.
+    let count = unsafe { libc::backtrace(frames.as_mut_ptr(), frames.len() as libc::c_int) } as usize;
+    // Skip profiler frames (record_sample, allocated, GlobalAlloc::alloc, __rust_alloc).
+    let skip = 4.min(count);
+    let mut raw_addrs = [0usize; DEPTH];
+    let n = (count - skip).min(DEPTH);
+    for i in 0..n {
+        raw_addrs[i] = frames[skip + i] as usize;
+    }
+    let slice = &raw_addrs[..n];
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(state) = state.as_mut() {
+        let id = if let Some(&existing) = state.stacks.get(slice) {
+            existing
+        } else {
+            let next = state.stacks.len() as u32;
+            state.stacks.insert(slice.into(), next);
+            next
+        };
+        let addr = ptr as usize;
+        if state.live.insert(addr, (id, sampled_bytes.min(u32::MAX as usize) as u32)).is_none() {
+            filter_inc(addr);
         }
-    });
+    }
 }
 
 #[inline]
@@ -174,13 +244,14 @@ fn freed(ptr: *mut u8) {
         return;
     }
     let addr = ptr as usize;
-    let (word, bit) = filter_slot(addr);
-    if (SAMPLED_FILTER[word].load(Ordering::Acquire) & bit) == 0 {
+    if SAMPLED_FILTER[filter_bucket(addr)].load(Ordering::Acquire) == 0 {
         return;
     }
     guarded(|| {
         if let Some(state) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            state.live.remove(&addr);
+            if state.live.remove(&addr).is_some() {
+                filter_dec(addr);
+            }
         }
     });
 }
@@ -203,7 +274,7 @@ fn load_address() -> usize {
 fn dump() {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(state) = state.as_mut() else { return };
-    let mut by_stack: HashMap<u32, (u64, u64)> = HashMap::new();
+    let mut by_stack: FxHashMap<u32, (u64, u64)> = FxHashMap::default();
     for (id, bytes) in state.live.values() {
         let entry = by_stack.entry(*id).or_default();
         entry.0 += u64::from(*bytes);
@@ -220,7 +291,7 @@ fn dump() {
     // than half of its committed bytes in use: who keeps the allocator's
     // mostly free pages. A second profile in the same format.
     pages.sort_unstable_by_key(|row| row[5]);
-    let mut sparse: HashMap<u32, (u64, u64)> = HashMap::new();
+    let mut sparse: FxHashMap<u32, (u64, u64)> = FxHashMap::default();
     for (at, (id, bytes)) in &state.live {
         let next = pages.partition_point(|row| row[5] <= *at);
         let Some(&[size, reserved, committed, used, _, start]) = next.checked_sub(1).map(|i| &pages[i]) else { continue };
