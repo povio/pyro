@@ -552,7 +552,7 @@ impl Dom {
             None
         };
         let start_len = state.out.len();
-        self.collect_inner_text(idx, &mut state, saw_row_arg);
+        self.collect_inner_text(idx, &mut state, saw_row_arg, None);
         self.apply_first_line_and_letter_transforms(el, &mut state, start_len);
         Ok(state.out)
     }
@@ -611,7 +611,7 @@ impl Dom {
             turkish: is_turkish_locale(self.language_idx(idx).as_deref()),
             preserve_cr,
         };
-        self.collect_inner_text(idx, &mut state, None);
+        self.collect_inner_text(idx, &mut state, None, None);
         Ok(state.out)
     }
 
@@ -693,7 +693,13 @@ impl Dom {
     }
 
     /// collectInnerText (Html.zig:746-810).
-    fn collect_inner_text(&self, idx: u32, state: &mut State<'_>, inherited_saw_row: Option<&mut bool>) {
+    fn collect_inner_text(
+        &self,
+        idx: u32,
+        state: &mut State<'_>,
+        inherited_saw_row: Option<&mut bool>,
+        precomputed: Option<crate::style::ComputedStyle>,
+    ) {
         let e = self.n(idx).element().expect("element");
         let self_tag: &str = &e.name.local;
         // Inside table containers, inter-cell/row whitespace text is not rendered.
@@ -703,7 +709,16 @@ impl Dom {
         if state.clip.is_some() && state.range_started && state.left == 0 {
             return;
         }
-        if !state.detached && state.style.skips_own_contents(self, self.id_of(idx)) {
+        let cs = if state.detached {
+            None
+        } else {
+            precomputed.or_else(|| state.style.computed(self, self.id_of(idx)))
+        };
+        let skips_contents = match cs {
+            Some(c) => c.skips_contents,
+            None => !state.detached && state.style.skips_own_contents(self, self.id_of(idx)),
+        };
+        if skips_contents {
             self.consume_skipped_clip(idx, state);
             return;
         }
@@ -715,7 +730,11 @@ impl Dom {
         let mut saw_cell = false;
         // The text of an invisible element isn't included, but its children
         // are still walked: they can make themselves visible again.
-        let text_hidden = state.hidden_text || (!state.detached && state.style.has_visibility_hidden_inherited(self, self.id_of(idx)));
+        let text_hidden = state.hidden_text
+            || match cs {
+                Some(c) => c.visibility_hidden,
+                None => !state.detached && state.style.has_visibility_hidden_inherited(self, self.id_of(idx)),
+            };
 
         let mut c = self.n(idx).first_child;
         while c != NIL {
@@ -810,10 +829,17 @@ impl Dom {
             None
         };
         let declaration = |name| inline.as_ref().and_then(|style| style.get(name)).map(|(v, _)| v);
-        if state.detached && (matches!(tag, "script" | "style" | "noscript" | "noframes" | "title" | "head" | "template")
-            || self.element(id).ok().is_some_and(|el| el.attr("hidden").is_some())
-            || declaration("display").as_deref() == Some("none"))
-            || !state.detached && state.style.has_display_none(self, id) {
+        let computed = if state.detached { None } else { state.style.computed(self, id) };
+        let display_none = if state.detached {
+            matches!(tag, "script" | "style" | "noscript" | "noframes" | "title" | "head" | "template")
+                || self.element(id).ok().is_some_and(|el| el.attr("hidden").is_some())
+                || declaration("display").as_deref() == Some("none")
+        } else if let Some(c) = computed {
+            c.display == crate::style::Display::None
+        } else {
+            state.style.has_display_none(self, id)
+        };
+        if display_none {
             self.consume_skipped_clip(idx, state);
             return;
         }
@@ -838,7 +864,6 @@ impl Dom {
             return;
         }
         let is_svg = self.n(idx).element().is_some_and(|e| e.name.ns == ns!(svg));
-        let computed = if state.detached { None } else { state.style.computed(self, id) };
         let display = if is_svg {
             TextDisplay::Inline
         } else if state.in_select && !state.in_option && !matches!(tag, "option" | "optgroup") {
@@ -949,7 +974,7 @@ impl Dom {
                 let saved_breaks = state.pending_breaks;
                 let saved_wrote = state.wrote_any;
                 state.pending_breaks = 0;
-                self.collect_inner_text(idx, state, None);
+                self.collect_inner_text(idx, state, None, computed);
                 state.pending_breaks = if state.wrote_any == saved_wrote { saved_breaks } else { 0 };
                 // A trailing space inside the box collapses; the one after it renders.
                 state.pre_w = false;
@@ -958,16 +983,16 @@ impl Dom {
             TextDisplay::Transparent => {
                 // Row groups (`thead`/`tbody`/`tfoot`) and `display:contents` share
                 // the enclosing `<table>`'s `saw_row` state.
-                self.collect_inner_text(idx, state, Some(saw_row));
+                self.collect_inner_text(idx, state, Some(saw_row), computed);
             }
-            TextDisplay::Inline => self.collect_inner_text(idx, state, None),
+            TextDisplay::Inline => self.collect_inner_text(idx, state, None, computed),
             TextDisplay::Block => {
                 if !self_hidden {
                     state.require_breaks(1);
                 }
                 let start_len = state.out.len();
                 let mut child_saw_row = false;
-                self.collect_inner_text(idx, state, is_table.then_some(&mut child_saw_row));
+                self.collect_inner_text(idx, state, is_table.then_some(&mut child_saw_row), computed);
                 self.apply_first_line_and_letter_transforms(id, state, start_len);
                 if !self_hidden {
                     state.require_breaks(1);
@@ -977,7 +1002,7 @@ impl Dom {
                 if !self_hidden {
                     state.require_breaks(2);
                 }
-                self.collect_inner_text(idx, state, None);
+                self.collect_inner_text(idx, state, None, computed);
                 if !self_hidden {
                     state.require_breaks(2);
                 }
@@ -987,14 +1012,14 @@ impl Dom {
                     state.write_separator('\t');
                 }
                 *saw_cell = true;
-                self.collect_inner_text(idx, state, None);
+                self.collect_inner_text(idx, state, None, computed);
             }
             TextDisplay::TableRow => {
                 if *saw_row {
                     state.write_separator('\n');
                 }
                 *saw_row = true;
-                self.collect_inner_text(idx, state, None);
+                self.collect_inner_text(idx, state, None, computed);
             }
         }
         state.transform = parent_transform;

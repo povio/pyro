@@ -841,7 +841,10 @@ impl SelectorCache {
         Ok(match self.latin1.get_key_value(chars) {
             Some((key, q)) => (key.clone(), q.clone()),
             None => {
-                let q = Rc::new(self.get(&chars.iter().map(|&c| char::from(c)).collect::<String>())?);
+                let q = Rc::new(match std::str::from_utf8(chars) {
+                    Ok(ascii) => self.get(ascii)?,
+                    Err(_) => self.get(&chars.iter().map(|&c| char::from(c)).collect::<String>())?,
+                });
                 self.make_room(self.latin1.len());
                 let key: Rc<[u8]> = chars.into();
                 self.latin1.insert(key.clone(), q.clone());
@@ -1189,11 +1192,11 @@ impl Dom {
                     self.descendants(id).is_ok_and(|mut d| {
                         d.all(|n| {
                             !self.will_validate(n).unwrap_or(false)
-                                || self.validity(n).map(|v| v.valid()).unwrap_or(true)
+                                || self.check(n).map(|ni| self.validity_for_candidate_idx(ni).valid()).unwrap_or(true)
                         })
                     })
                 } else {
-                    self.validity(id).map(|v| v.valid()).unwrap_or(true)
+                    self.validity_for_candidate_idx(idx).valid()
                 };
                 (*pc == Valid) == ok
             }

@@ -838,16 +838,38 @@ impl Dom {
         if form == NIL {
             return false;
         }
+        let ver = self.version_raw();
+        {
+            let guard = self.default_button_cache.borrow();
+            if let Some((v, map)) = guard.as_ref() {
+                if *v == ver {
+                    if let Some(&first_btn) = map.get(&form) {
+                        return first_btn == idx;
+                    }
+                }
+            }
+        }
         let root = self.reference_scope_idx(form);
         let cross_scope = root != self.root_idx(form);
         let mut node = root;
+        let mut found = NIL;
         while node != NIL {
             if submit(node) && self.form_owner_idx(node) == form {
-                return node == idx;
+                found = node;
+                break;
             }
             node = if cross_scope { self.next_shadow_including(node, root) } else { self.following_in(node, root) };
         }
-        false
+        let mut guard = self.default_button_cache.borrow_mut();
+        let map = match &mut *guard {
+            Some((v, m)) if *v == ver => m,
+            slot => {
+                *slot = Some((ver, rustc_hash::FxHashMap::default()));
+                &mut slot.as_mut().unwrap().1
+            }
+        };
+        map.insert(form, found);
+        found == idx
     }
 
     pub(crate) fn is_form_control_idx(&self, idx: u32) -> bool {
@@ -899,6 +921,9 @@ impl Dom {
             "input" | "button" | "select" | "textarea" | "fieldset" => {
                 if e.attr_local(&local_name!("disabled")).is_some() {
                     return true;
+                }
+                if !self.fieldset_seen {
+                    return false;
                 }
                 // Descendant of a disabled fieldset, unless inside its first legend.
                 let mut child = idx;
@@ -3134,12 +3159,14 @@ impl Dom {
             return Ok(false);
         }
         // Not inside a <datalist>.
-        let mut p = self.n(i).parent;
-        while p != NIL {
-            if self.html_local(p).is_some_and(|l| &**l == "datalist") {
-                return Ok(false);
+        if self.datalist_seen {
+            let mut p = self.n(i).parent;
+            while p != NIL {
+                if self.html_local(p).is_some_and(|l| &**l == "datalist") {
+                    return Ok(false);
+                }
+                p = self.n(p).parent;
             }
-            p = self.n(p).parent;
         }
         Ok(true)
     }
@@ -3201,39 +3228,78 @@ impl Dom {
         self.validity_flags(id)
     }
 
+    /// `ValidityState` flags for a node already known to satisfy `will_validate` (avoids
+    /// re-running `will_validate` and `is_disabled_idx`).
+    pub(crate) fn validity_for_candidate_idx(&self, i: u32) -> Validity {
+        self.validity_flags_inner(i, true)
+    }
+
     /// The flags a `ValidityState` object reports: computed for a disabled,
     /// read-only or `<datalist>` control too (it suffers from a mismatch
     /// whether or not it is barred), except that only a mutable control
     /// suffers from being missing.
     pub fn validity_flags(&self, id: NodeId) -> DomResult<Validity> {
-        let mut v = Validity::default();
         let i = self.check(id)?;
-        if self.is_face_idx(i) {
-            return Ok(if self.will_validate(id)? { self.face_validity_idx(i) } else { v });
+        Ok(self.validity_flags_inner(i, false))
+    }
+
+    fn value_cow_idx(&self, i: u32) -> std::borrow::Cow<'_, str> {
+        if let Some(e) = self.n(i).element() {
+            if e.is_html() && e.name.local == local_name!("input") {
+                let ty = self.input_type_idx(i);
+                if ty.value_mode() == ValueMode::Value && ty.has_length_limits() {
+                    if let Some(v) = e.control().and_then(|c| c.value.as_ref()) {
+                        return std::borrow::Cow::Borrowed(v.as_str());
+                    }
+                    let raw = e.attr_local(&local_name!("value")).unwrap_or("");
+                    if !raw.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n') {
+                        return std::borrow::Cow::Borrowed(raw);
+                    }
+                }
+            }
         }
-        let Some(local) = self.html_local(i) else { return Ok(v) };
+        std::borrow::Cow::Owned(self.value(self.id_of(i)).unwrap_or_default())
+    }
+
+    fn validity_flags_inner(&self, i: u32, known_candidate: bool) -> Validity {
+        let mut v = Validity::default();
+        if self.is_face_idx(i) {
+            return if known_candidate || self.will_validate(self.id_of(i)).unwrap_or(false) {
+                self.face_validity_idx(i)
+            } else {
+                v
+            };
+        }
+        let Some(local) = self.html_local(i) else { return v };
         let e = self.n(i).element().unwrap();
         // Any element with `setCustomValidity` suffers from a custom error, also one that is
         // never a candidate (`<output>`, `<object>`, `<fieldset>`, a hidden input).
         v.custom_error =
             e.control().is_some_and(|c| c.custom_validity.as_deref().is_some_and(|m| !m.is_empty()));
-        let listed = match &**local {
-            "input" => !matches!(self.input_type_idx(i), InputType::Hidden | InputType::Reset | InputType::Button),
-            "select" | "textarea" => true,
-            "button" => self.button_type_is_submit_idx(i),
-            _ => false,
-        };
-        if !listed {
-            return Ok(v);
+        if !known_candidate {
+            let listed = match &**local {
+                "input" => !matches!(self.input_type_idx(i), InputType::Hidden | InputType::Reset | InputType::Button),
+                "select" | "textarea" => true,
+                "button" => self.button_type_is_submit_idx(i),
+                _ => false,
+            };
+            if !listed {
+                return v;
+            }
         }
-        let mutable = !self.is_disabled_idx(i) && !self.readonly_applies_and_set_idx(i);
-        let local = self.html_local(i).map(|l| l.to_string()).unwrap_or_default();
+        let mutable = if known_candidate {
+            !self.readonly_applies_and_set_idx(i)
+        } else {
+            !self.is_disabled_idx(i) && !self.readonly_applies_and_set_idx(i)
+        };
+        let local_str: &str = &**local;
         // HTML: a text-like control or textarea is suffering from being missing only when it is
         // mutable; a checkbox, radio group, file input or select also when disabled.
         let required_attr = e.attr_local(&local_name!("required")).is_some();
         let required = mutable && required_attr;
-        let value = self.value(id)?;
-        match local.as_str() {
+        let value = self.value_cow_idx(i);
+        let value: &str = &value;
+        match local_str {
             "input" => {
                 let ty = self.input_type_idx(i);
                 match ty {
@@ -3306,10 +3372,10 @@ impl Dom {
         }
         // tooLong/tooShort only apply after user edits (dirty value flag),
         // and only where maxlength/minlength do.
-        let limited = local == "textarea" || (local == "input" && self.input_type_idx(i).has_length_limits());
+        let limited = local_str == "textarea" || (local_str == "input" && self.input_type_idx(i).has_length_limits());
         let dirty = limited && e.control().is_some_and(|c| c.dirty_value && c.user_edited);
         if dirty && !value.is_empty() {
-            let len = crate::dom::utf16_len(&value) as i64;
+            let len = crate::dom::utf16_len(value) as i64;
             if let Some(max) = e.attr_local(&local_name!("maxlength")).and_then(|m| m.trim().parse::<i64>().ok()) {
                 v.too_long = len > max;
             }
@@ -3317,7 +3383,7 @@ impl Dom {
                 v.too_short = len < min;
             }
         }
-        Ok(v)
+        v
     }
 
     /// `setCustomValidity(message)`.

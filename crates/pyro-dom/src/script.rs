@@ -552,6 +552,24 @@ impl Dom {
     /// subtree is itself. That case is checked without the subtree walks and
     /// their two stacks per parsed node.
     pub(crate) fn resources_after_parser_insert(&mut self, node: u32) {
+        let n = self.n(node);
+        if n.first_child == NIL {
+            if let Some(e) = n.element() {
+                if e.shadow_root == NIL
+                    && e.is_html()
+                    && matches!(
+                        &*e.name.local,
+                        "div" | "span" | "p" | "li" | "ul" | "ol" | "tr" | "td" | "th" | "tbody" | "thead" | "tfoot"
+                            | "table" | "section" | "article" | "header" | "footer" | "nav" | "main" | "aside" | "h1"
+                            | "h2" | "h3" | "h4" | "h5" | "h6" | "strong" | "em" | "b" | "i" | "small" | "code" | "pre"
+                            | "blockquote" | "br" | "hr" | "label" | "dt" | "dd" | "dl" | "figure" | "figcaption"
+                            | "button" | "option" | "optgroup"
+                    )
+                {
+                    return;
+                }
+            }
+        }
         if self.is_html_meta(node) {
             self.note_client_hints_meta(node);
         }

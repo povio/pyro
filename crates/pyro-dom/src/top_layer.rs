@@ -116,6 +116,16 @@ pub(crate) struct TopLayer {
 }
 
 impl TopLayer {
+    pub(crate) fn has_any_remove_state(&self) -> bool {
+        !self.modal.is_empty()
+            || !self.popovers.is_empty()
+            || !self.pending.is_empty()
+            || !self.pickers.is_empty()
+            || !self.fullscreen.is_empty()
+            || !self.interest.is_empty()
+            || !self.granted.is_empty()
+    }
+
     /// Puts `el` on top of the top layer (out of its place first, if in it).
     fn enter(&mut self, el: NodeId) {
         self.pending.remove(&el);
@@ -653,6 +663,32 @@ impl Dom {
 
     pub(crate) fn is_navigation_source_idx(&self, idx: u32) -> bool {
         self.navigation_source == Some(self.id_of(idx))
+    }
+
+    /// True if any rare global render-state table (top-layer, popovers, view transitions,
+    /// fullscreen, PiP, interest, granted, XR overlay, animated images, WebMCP tools,
+    /// filtered/active options, navigation source) is non-empty.
+    #[inline]
+    pub(crate) fn has_any_global_render_state(&self) -> bool {
+        let tl = &self.top_layer;
+        !tl.popovers.is_empty()
+            || !tl.modal.is_empty()
+            || !tl.pending.is_empty()
+            || !tl.fullscreen.is_empty()
+            || !tl.picture_in_picture.is_empty()
+            || !tl.interest.is_empty()
+            || !tl.granted.is_empty()
+            || tl.xr_overlay.is_some()
+            || !tl.animated_images.is_empty()
+            || !tl.tool_forms.is_empty()
+            || !tl.tool_submits.is_empty()
+            || !tl.filtered_options.is_empty()
+            || !tl.active_options.is_empty()
+            || !tl.pickers.is_empty()
+            || !tl.input_pickers.is_empty()
+            || !self.view_transition_scopes.is_empty()
+            || !self.view_transition_actives.is_empty()
+            || self.navigation_source.is_some()
     }
 
     /// The target `invoker` has interest in.

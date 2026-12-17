@@ -366,6 +366,10 @@ trait Sink {
     fn preserves_void_children(&self) -> bool {
         false
     }
+    /// Whether this sink reads the serialized `tag` string in `open()`/`close()`.
+    fn needs_tag(&self) -> bool {
+        false
+    }
 }
 
 struct HtmlSink<'a> {
@@ -419,6 +423,9 @@ fn escape_render(out: &mut String, s: &str, attr: bool) {
 }
 
 impl Sink for HtmlSink<'_> {
+    fn needs_tag(&self) -> bool {
+        true
+    }
     fn doctype(&mut self, name: &str) {
         self.out.push_str("<!DOCTYPE ");
         self.out.push_str(name);
@@ -769,16 +776,53 @@ impl Dom {
     /// `single`: stop after the first node written to `sink` (its own
     /// content, no subtree).
     fn render_walk_from(&self, roots: &[u32], opts: &RenderHtml<'_>, sink: &mut dyn Sink, root: u32, single: bool) {
-        // pyro: the nonce of the document walked (its engine attributes' names, [`state_ns`]).
         let walk_doc = roots.first().map(|&r| self.n(r).owner_doc).unwrap_or(NIL);
         let walk_nonce = if walk_doc != NIL { self.snapshot_nonce(walk_doc) } else { String::new() };
         let walk_state_ns_str = state_ns(&walk_nonce);
         let walk_state_ns = markup5ever::Namespace::from(walk_state_ns_str.as_str());
         let mark = opts.mark.and_then(|(id, _)| self.check(id).ok());
+        let has_global_state = self.has_any_global_render_state();
+        self.render_walk_with_ctx(
+            roots,
+            opts,
+            sink,
+            root,
+            single,
+            walk_doc,
+            &walk_nonce,
+            &walk_state_ns_str,
+            &walk_state_ns,
+            mark,
+            has_global_state,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_walk_with_ctx(
+        &self,
+        roots: &[u32],
+        opts: &RenderHtml<'_>,
+        sink: &mut dyn Sink,
+        root: u32,
+        single: bool,
+        walk_doc: u32,
+        walk_nonce: &str,
+        walk_state_ns_str: &str,
+        walk_state_ns: &markup5ever::Namespace,
+        mark: Option<u32>,
+        has_global_state: bool,
+    ) {
+        let needs_tag = sink.needs_tag();
+        let has_smil_classes = !self.smil_classes.is_empty();
+        let has_svg_pans = !self.svg_pans.is_empty();
+        let has_csp = !self.nonces.csp_documents.is_empty();
+        let has_custom_states = self.has_internals();
         // Shadow hosts entered: (host, the host's own scope).
         let mut hosts: Vec<(u32, Scope)> = Vec::new();
-        // Tags of the open elements, for `close`.
-        let mut tags: Vec<String> = Vec::with_capacity(if single { 0 } else { 32 });
+        // Tags of the open elements, for `close` (only populated when sink reads tag).
+        let mut tags: Vec<Cow<'_, str>> = Vec::with_capacity(if single || !needs_tag { 0 } else { 32 });
+        // Reused per-element attribute buffer to avoid heap allocation on every element.
+        let mut attrs: Vec<RAttr<'_>> = Vec::with_capacity(16);
         // Adopted sheets rendered so far.
         let mut emitted = 0usize;
         // The element index of each light child of a shadow host or `<details>` (`LIGHT_INDEX_ATTR`),
@@ -798,8 +842,12 @@ impl Dom {
                     continue;
                 }
                 Step::Close => {
-                    let tag = tags.pop().unwrap_or_default();
-                    sink.close(&tag);
+                    if needs_tag {
+                        let tag = tags.pop().unwrap_or(Cow::Borrowed(""));
+                        sink.close(&tag);
+                    } else {
+                        sink.close("");
+                    }
                     continue;
                 }
                 Step::Adopted(key, text) => {
@@ -947,11 +995,14 @@ impl Dom {
                     // would fetch it at its first layout).
                     let image_deferred = html && local == "img" && self.image_deferred(id);
                     let image_source = (html && local == "img" && !image_deferred).then(|| self.image_source(id)).flatten();
-                    let smil_class = self
-                        .smil_classes
-                        .get(&n)
-                        .map(|atoms| atoms.as_slice().iter().map(|a| &**a).collect::<Vec<_>>().join(" "));
-                    let mut attrs: Vec<RAttr<'_>> = Vec::with_capacity(e.attrs.len() + 1);
+                    let smil_class = if has_smil_classes {
+                        self.smil_classes
+                            .get(&n)
+                            .map(|atoms| atoms.as_slice().iter().map(|a| &**a).collect::<Vec<_>>().join(" "))
+                    } else {
+                        None
+                    };
+                    attrs.clear();
                     for a in &e.attrs {
                         let name: &str = &a.name.local;
                         // pyro: a page attribute in the state namespace is the page's own: the
@@ -1014,7 +1065,7 @@ impl Dom {
                     // Keep the reflected attribute available to CSS attribute selectors.
                     // Only the declaration parser consumes this private snapshot value.
                     // pyro: a `style` attribute CSP blocked declares nothing in the renderer too.
-                    let blocked_style = self.style_attribute_blocked_idx(n);
+                    let blocked_style = has_csp && self.style_attribute_blocked_idx(n);
                     let cascade_style: Option<Cow<'_, str>> = if blocked_style {
                         Some(Cow::Borrowed(""))
                     } else if let Some(cascade) = e.cascade_inline_style() {
@@ -1139,19 +1190,21 @@ impl Dom {
                     if html && local == "option" && self.option_selected_cached(n, &mut selected_options) {
                         attrs.push(RAttr { name: plain("selected"), value: Cow::Borrowed(""), valueless: true });
                     }
-                    if let Some(states) = self.render_states(n) {
+                    if let Some(states) = self.render_states_fast(n, has_global_state) {
                         attrs.push(RAttr {
                             name: Cow::Owned(QualName::new(None, STATE_NS.into(), "state".into())),
                             value: Cow::Owned(states),
                             valueless: false,
                         });
                     }
-                    if let Some(states) = self.render_custom_states(n) {
-                        attrs.push(RAttr {
-                            name: Cow::Owned(QualName::new(None, STATE_NS.into(), "custom-states".into())),
-                            value: Cow::Owned(states),
-                            valueless: false,
-                        });
+                    if has_custom_states {
+                        if let Some(states) = self.render_custom_states(n) {
+                            attrs.push(RAttr {
+                                name: Cow::Owned(QualName::new(None, STATE_NS.into(), "custom-states".into())),
+                                value: Cow::Owned(states),
+                                valueless: false,
+                            });
+                        }
                     }
                     let marker = |name: &str| RAttr {
                         name: Cow::Owned(QualName::new(None, walk_state_ns.clone(), name.into())),
@@ -1161,12 +1214,14 @@ impl Dom {
                     if slot_kids.as_ref().is_some_and(|(_, _, assigned)| *assigned) {
                         attrs.push(marker(ASSIGNED_SLOT_ATTR));
                     }
-                    if let Some(&(tx, ty, scale)) = self.svg_pans.get(&n).filter(|_| e.name.ns == ns!(svg) && local == "svg") {
-                        attrs.push(RAttr {
-                            name: Cow::Owned(QualName::new(None, STATE_NS.into(), SVG_PAN_ATTR.into())),
-                            value: Cow::Owned(format!("{tx} {ty} {scale}")),
-                            valueless: false,
-                        });
+                    if has_svg_pans && e.name.ns == ns!(svg) && local == "svg" {
+                        if let Some(&(tx, ty, scale)) = self.svg_pans.get(&n) {
+                            attrs.push(RAttr {
+                                name: Cow::Owned(QualName::new(None, STATE_NS.into(), SVG_PAN_ATTR.into())),
+                                value: Cow::Owned(format!("{tx} {ty} {scale}")),
+                                valueless: false,
+                            });
+                        }
                     }
                     // A light child of a shadow host (rendered under the slot it is assigned to).
                     // pyro: or of a `<details>` element (its user-agent shadow tree's slots).
@@ -1245,7 +1300,7 @@ impl Dom {
                         }
                         attrs.extend(page.into_iter().filter(|a| page_attribute_allowed(&a.name, &engine, nonce)));
                     }
-                    let tag = self.serialized_tag(n);
+                    let tag = if needs_tag { self.serialized_tag_cow(n) } else { Cow::Borrowed("") };
                     let void = html
                         && is_void(local)
                         && (!sink.preserves_void_children()
@@ -1258,7 +1313,9 @@ impl Dom {
                     if void {
                         continue;
                     }
-                    tags.push(tag);
+                    if needs_tag {
+                        tags.push(tag);
+                    }
                     stack.push(Step::Close);
                     if is_script || childless {
                         continue;
@@ -1828,6 +1885,11 @@ impl Dom {
         changed.extend(dependents);
         changed.sort_unstable();
         changed.dedup();
+        let walk_nonce = if !changed.is_empty() { self.snapshot_nonce(d) } else { String::new() };
+        let walk_state_ns_str = state_ns(&walk_nonce);
+        let walk_state_ns = markup5ever::Namespace::from(walk_state_ns_str.as_str());
+        let mark = opts.mark.and_then(|(id, _)| self.check(id).ok());
+        let has_global_state = self.has_any_global_render_state();
         for i in changed {
             // Removed since: nothing to render.
             if !self.slot_live(i) {
@@ -1872,7 +1934,19 @@ impl Dom {
             // The node alone: the walk stops at the first node it writes
             // (the node's own content, not its subtree).
             let mut sink = TreeSink::default();
-            self.render_walk_from(&[i], opts, &mut sink, NIL, true);
+            self.render_walk_with_ctx(
+                &[i],
+                opts,
+                &mut sink,
+                NIL,
+                true,
+                d,
+                &walk_nonce,
+                &walk_state_ns_str,
+                &walk_state_ns,
+                mark,
+                has_global_state,
+            );
             let Some(first) = sink.tree.nodes.into_iter().next() else { continue };
             if first.key != render_key(self.id_of(i)) {
                 return None;
@@ -1922,11 +1996,42 @@ impl Dom {
     /// space-separated value of the [`STATE_NS`] `state` attribute; `None`
     /// for elements without any.
     fn render_states(&self, n: u32) -> Option<String> {
+        self.render_states_fast(n, self.has_any_global_render_state())
+    }
+
+    fn render_states_fast(&self, n: u32, has_global_state: bool) -> Option<String> {
         use crate::select::PseudoClass::*;
         let e = self.n(n).element()?;
         let local: &str = &e.name.local;
+        let is_html = e.is_html();
+        // Fast path for common non-control HTML elements when no rare global render state is active.
+        if !has_global_state
+            && is_html
+            && e.flags == 0
+            && matches!(
+                local,
+                "div" | "span" | "p" | "td" | "tr" | "th" | "li" | "ul" | "ol" | "a" | "table" | "tbody" | "thead"
+                    | "tfoot" | "section" | "article" | "header" | "footer" | "nav" | "main" | "aside" | "h1" | "h2"
+                    | "h3" | "h4" | "h5" | "h6" | "strong" | "em" | "b" | "i" | "small" | "code" | "pre" | "br" | "hr"
+                    | "label" | "dt" | "dd" | "dl" | "figure" | "figcaption" | "blockquote" | "html" | "body" | "head"
+                    | "meta" | "link" | "style" | "script" | "title" | "slot"
+            )
+        {
+            let mut has_special_attr = false;
+            for a in &e.attrs {
+                if a.name.ns == ns!()
+                    && matches!(&*a.name.local, "popover" | "contenteditable" | "dir")
+                {
+                    has_special_attr = true;
+                    break;
+                }
+            }
+            if !has_special_attr {
+                return None;
+            }
+        }
         let control = matches!(local, "input" | "textarea" | "select" | "button" | "output");
-        let kind = e.is_html()
+        let kind = is_html
             && (control
                 || matches!(
                     local,
@@ -1944,16 +2049,17 @@ impl Dom {
                         | "menuitemradio"
                 )
                 || e.attr("popover").is_some()
-                || self.is_popover_showing_idx(n)
-                // An interest invoker and its target (any element) carry their state.
-                || self.is_interest_source_idx(n)
-                || self.is_interest_target_idx(n)
-                || self.is_granted_idx(n)
-                || self.is_xr_overlay_idx(n)
-                || self.is_animated_image_idx(n)
-                || self.is_tool_form_active_idx(n)
-                || self.is_tool_submit_active_idx(n)
-                || self.is_navigation_source_idx(n)
+                || (has_global_state
+                    && (self.is_popover_showing_idx(n)
+                        // An interest invoker and its target (any element) carry their state.
+                        || self.is_interest_source_idx(n)
+                        || self.is_interest_target_idx(n)
+                        || self.is_granted_idx(n)
+                        || self.is_xr_overlay_idx(n)
+                        || self.is_animated_image_idx(n)
+                        || self.is_tool_form_active_idx(n)
+                        || self.is_tool_submit_active_idx(n)
+                        || self.is_navigation_source_idx(n)))
                 || e.flags & crate::node::element_flags::FORM_ASSOCIATED != 0);
         let editable = e.attr("contenteditable").is_some();
         // An image button (`<input type=image>`) is laid out like `<img>`:
@@ -1963,22 +2069,28 @@ impl Dom {
             || local == "video"
             || local == "object"
             || (local == "input" && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("image")));
-        let natural = (e.is_html() && is_image).then(|| self.natural_size(self.id_of(n))).flatten();
+        let natural = (is_html && is_image).then(|| self.natural_size(self.id_of(n))).flatten();
         // The directionality of an element whose content decides it (`dir=auto`, `<bdi>`).
         let auto_dir = self.has_auto_directionality(n).then(|| self.directionality_idx(n));
         // A custom element not defined yet is not `:defined`.
         let undefined = !e.is_defined();
         // pyro: the scope of an active element-scoped view transition (`Dom::set_view_transition_scope`).
-        let scope = self.view_transition_scope_idx(n);
+        let scope = if has_global_state { self.view_transition_scope_idx(n) } else { None };
         // pyro: a root whose view transition is active, and its types (`Dom::set_view_transition_active`).
-        let vt_active = self.view_transition_active_idx(n);
-        let fullscreen = self.is_fullscreen_idx(n);
-        let picture_in_picture = self.is_picture_in_picture_idx(n);
-        let is_media = e.is_html() && matches!(local, "audio" | "video");
+        let vt_active = if has_global_state { self.view_transition_active_idx(n) } else { None };
+        let fullscreen = has_global_state && self.is_fullscreen_idx(n);
+        let picture_in_picture = has_global_state && self.is_picture_in_picture_idx(n);
+        let is_media = is_html && matches!(local, "audio" | "video");
         if !kind && !editable && natural.is_none() && auto_dir.is_none() && !undefined && scope.is_none() && vt_active.is_none() && !fullscreen && !picture_in_picture && !is_media {
             return None;
         }
         let mut out = String::new();
+        let push_state = |out: &mut String, s: &str| {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(s);
+        };
         if undefined {
             out.push_str("undefined");
         }
@@ -1989,59 +2101,118 @@ impl Dom {
             out.push_str(&format!("natural={w},{h}"));
         }
         if let Some(dir) = auto_dir {
-            if !out.is_empty() {
-                out.push(' ');
-            }
-            out.push_str(match dir {
-                crate::direction::Direction::Ltr => "dir=ltr",
-                crate::direction::Direction::Rtl => "dir=rtl",
-            });
+            push_state(
+                &mut out,
+                match dir {
+                    crate::direction::Direction::Ltr => "dir=ltr",
+                    crate::direction::Direction::Rtl => "dir=rtl",
+                },
+            );
         }
-        for (pc, name) in [
-            (Valid, "valid"),
-            (Invalid, "invalid"),
-            (Indeterminate, "indeterminate"),
-            (Required, "required"),
-            (Optional, "optional"),
-            (ReadWrite, "read-write"),
-            (PlaceholderShown, "placeholder-shown"),
-            (Default, "default"),
-            (Open, "open"),
-            (Modal, "modal"),
-            (PopoverOpen, "popover-open"),
-            (InterestSource, "interest-source"),
-            (InterestTarget, "interest-target"),
-            (Granted, "granted"),
-            (XrOverlay, "xr-overlay"),
-            (AnimatedImage, "animated-image"),
-            (ToolFormActive, "tool-form-active"),
-            (ToolSubmitActive, "tool-submit-active"),
-            (Filtered, "filtered"),
-            (ActiveOption, "active-option"),
-            (NavigationSource, "navigation-source"),
-            (InRange, "in-range"),
-            (OutOfRange, "out-of-range"),
-            (UserValid, "user-valid"),
-            (UserInvalid, "user-invalid"),
-            // `:enabled`/`:disabled` with what Blitz cannot derive from the element alone: options
-            // and optgroups, fieldsets, and controls a disabled fieldset or optgroup disables.
-            (Enabled, "enabled"),
-            (Disabled, "disabled"),
-        ] {
-            if self.matches_state(n, &pc) {
-                if !out.is_empty() {
-                    out.push(' ');
+        // Mutually exclusive & tag-gated pseudo-class checks to avoid redundant constraint
+        // validation / descendant walks and global-table probes on every form control.
+        let form_or_ctrl = is_html
+            && (control
+                || matches!(local, "form" | "fieldset")
+                || e.flags & crate::node::element_flags::FORM_ASSOCIATED != 0);
+        if form_or_ctrl {
+            let mut is_valid = false;
+            let mut is_invalid = false;
+            if self.matches_state(n, &Valid) {
+                is_valid = true;
+                push_state(&mut out, "valid");
+            } else if self.matches_state(n, &Invalid) {
+                is_invalid = true;
+                push_state(&mut out, "invalid");
+            }
+            if local == "input" || local == "progress" {
+                if self.matches_state(n, &Indeterminate) {
+                    push_state(&mut out, "indeterminate");
                 }
-                out.push_str(name);
+            }
+            if matches!(local, "input" | "textarea" | "select") {
+                if self.matches_state(n, &Required) {
+                    push_state(&mut out, "required");
+                } else if self.matches_state(n, &Optional) {
+                    push_state(&mut out, "optional");
+                }
+            }
+            if matches!(local, "input" | "textarea") {
+                if self.matches_state(n, &PlaceholderShown) {
+                    push_state(&mut out, "placeholder-shown");
+                }
+            }
+            if local == "input" {
+                if self.matches_state(n, &InRange) {
+                    push_state(&mut out, "in-range");
+                } else if self.matches_state(n, &OutOfRange) {
+                    push_state(&mut out, "out-of-range");
+                }
+            }
+            if e.control().is_some_and(|c| c.user_validity) {
+                if is_valid {
+                    push_state(&mut out, "user-valid");
+                } else if is_invalid {
+                    push_state(&mut out, "user-invalid");
+                }
+            }
+        } else if is_html && local == "progress" && self.matches_state(n, &Indeterminate) {
+            push_state(&mut out, "indeterminate");
+        }
+        if editable || (is_html && matches!(local, "input" | "textarea")) {
+            if self.matches_state(n, &ReadWrite) {
+                push_state(&mut out, "read-write");
+            }
+        }
+        if is_html
+            && (matches!(local, "input" | "button" | "option" | "menuitemcheckbox" | "menuitemradio")
+                || e.flags & crate::node::element_flags::FORM_ASSOCIATED != 0)
+            && self.matches_state(n, &Default)
+        {
+            push_state(&mut out, "default");
+        }
+        if is_html && matches!(local, "details" | "dialog" | "select" | "input" | "menuitem") {
+            if self.matches_state(n, &Open) {
+                push_state(&mut out, "open");
+            }
+        }
+        if has_global_state {
+            for (pc, name) in [
+                (Modal, "modal"),
+                (PopoverOpen, "popover-open"),
+                (InterestSource, "interest-source"),
+                (InterestTarget, "interest-target"),
+                (Granted, "granted"),
+                (XrOverlay, "xr-overlay"),
+                (AnimatedImage, "animated-image"),
+                (ToolFormActive, "tool-form-active"),
+                (ToolSubmitActive, "tool-submit-active"),
+                (Filtered, "filtered"),
+                (ActiveOption, "active-option"),
+                (NavigationSource, "navigation-source"),
+            ] {
+                if self.matches_state(n, &pc) {
+                    push_state(&mut out, name);
+                }
+            }
+        }
+        // `:enabled`/`:disabled` with what Blitz cannot derive from the element alone: options
+        // and optgroups, fieldsets, and controls a disabled fieldset or optgroup disables.
+        if is_html
+            && (control
+                || matches!(local, "fieldset" | "option" | "optgroup")
+                || e.flags & crate::node::element_flags::FORM_ASSOCIATED != 0)
+        {
+            if self.matches_state(n, &Enabled) {
+                push_state(&mut out, "enabled");
+            } else if self.matches_state(n, &Disabled) {
+                push_state(&mut out, "disabled");
             }
         }
         // pyro: a dialog in the top layer, modal or kept there for its `overlay` transition: the
         // UA sheet lays it out as a modal dialog (`:-moz-topmost-modal`).
-        if self.is_dialog_in_top_layer_idx(n) {
-            if !out.is_empty() {
-                out.push(' ');
-            }
-            out.push_str("dialog-in-top-layer");
+        if has_global_state && self.is_dialog_in_top_layer_idx(n) {
+            push_state(&mut out, "dialog-in-top-layer");
         }
         if fullscreen {
             if !out.is_empty() {

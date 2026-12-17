@@ -224,6 +224,68 @@ pub(crate) fn query_any_filtered(
     });
 }
 
+/// Reusable single-element Stylo matcher context for matching many rules against one
+/// element (e.g. `TimingRules::lists_for_in`) without re-creating `Cx`/`SelectorCaches`
+/// or cloning `Selector`s.
+pub(crate) struct SingleMatcher<'a, 'b> {
+    dom: &'a Dom,
+    cx: &'a Cx<'a>,
+    ctx: selectors::matching::MatchingContext<'b, SelectorImpl>,
+    quirks: bool,
+}
+
+impl<'a, 'b> SingleMatcher<'a, 'b> {
+    pub(crate) fn max_matching_specificity(
+        &mut self,
+        target: u32,
+        list: &List,
+        filter: Option<&crate::select_query::FallbackFilter>,
+    ) -> Option<u32> {
+        if let Some(f) = filter {
+            let sum_bits = (if self.quirks { 0 } else { f.sum_classes }) | f.sum_attrs;
+            let (mask, exp) = crate::select_query::sum_mask_expected(f.sum_name, sum_bits);
+            if (self.dom.w(target).sum & mask) != exp {
+                return None;
+            }
+        }
+        let node = SNode::with_cx(self.cx, target);
+        self.ctx.scope_element = Some(selectors::Element::opaque(&node));
+        self.ctx.current_host = selectors::Element::containing_shadow_host(&node)
+            .map(|h| selectors::Element::opaque(&h));
+        let mut best: Option<u32> = None;
+        for s in list.slice() {
+            let spec = s.specificity();
+            if best.is_some_and(|b| spec <= b) {
+                continue;
+            }
+            if selectors::matching::matches_selector(s, 0, None, node, &mut self.ctx) {
+                best = Some(spec);
+            }
+        }
+        best
+    }
+}
+
+pub(crate) fn with_matcher<R>(dom: &Dom, idx: u32, f: impl FnOnce(&mut SingleMatcher<'_, '_>) -> R) -> R {
+    with_cx(dom, idx, |cx| {
+        use selectors::matching::{
+            MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags, SelectorCaches,
+        };
+        let mut caches = SelectorCaches::default();
+        let ctx = MatchingContext::new(
+            MatchingMode::Normal,
+            None,
+            &mut caches,
+            cx.quirks,
+            NeedsSelectorFlags::No,
+            MatchingForInvalidation::No,
+        );
+        let quirks = cx.quirks == style::context::QuirksMode::Quirks;
+        let mut matcher = SingleMatcher { dom, cx, ctx, quirks };
+        f(&mut matcher)
+    })
+}
+
 /// `Element.matches`.
 pub(crate) fn matches(dom: &Dom, el: u32, list: &List) -> bool {
     with_cx(dom, el, |cx| dom_apis::element_matches(&SNode::with_cx(cx, el), list, cx.quirks))
