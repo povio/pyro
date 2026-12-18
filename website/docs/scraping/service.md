@@ -23,12 +23,12 @@ Also supports `--proxy`, `--proxy-bypass`, `--local-storage` (`PYRO_LOCAL_STORAG
 
 ## Binary and system requirements
 
-`@povio/pyro` bundles binaries under `node_modules/@povio/pyro/native/<platform>/` (`linux-x64`, `linux-arm64` with `lib/` ICU—keep `pyro` and `lib/` together; `darwin-arm64`, `darwin-x64`). Linux requires `glibc` 2.39+ (e.g. Ubuntu 24.04), `libstdc++6`, `libatomic1`, and fonts (fontconfig and Mozilla root CAs are built in; no GPU or display server needed).
+`@povio/pyro` bundles binaries under `node_modules/@povio/pyro/native/<platform>/` (`linux-x64`, `linux-arm64` with `lib/` ICU—keep `pyro` and `lib/` together; `darwin-arm64`, `darwin-x64`). Linux requires `glibc` 2.39+ (e.g. Ubuntu 24.04), `libstdc++6`, and fonts (fontconfig and Mozilla root CAs are built in; no GPU or display server needed).
 
 ## systemd (Ubuntu 24.04)
 
 ```sh
-sudo apt-get install -y nodejs npm libatomic1 fonts-dejavu-core fonts-liberation
+sudo apt-get install -y nodejs npm fonts-dejavu-core fonts-liberation
 sudo mkdir -p /opt/pyro && cd /opt/pyro && sudo npm install --omit=dev @povio/pyro@X.Y.Z
 sudo useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin pyro
 ```
@@ -77,7 +77,7 @@ RUN bun add @povio/pyro@X.Y.Z
 RUN cp -r "node_modules/@povio/pyro/native/linux-$(uname -m | sed 's/x86_64/x64/;s/aarch64/arm64/')" /pyro
 
 FROM ubuntu:24.04
-RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 fonts-dejavu-core fonts-liberation curl \
+RUN apt-get update && apt-get install -y --no-install-recommends fonts-dejavu-core fonts-liberation curl \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=fetch /pyro /opt/pyro
 RUN useradd --system --uid 10001 --home-dir /nonexistent --shell /usr/sbin/nologin pyro

@@ -622,13 +622,11 @@ pub fn parse_local_storage(text: &str) -> Result<pyro_webapi::StorageSeed, Strin
 }
 
 fn validate_proxy(options: &ServeOptions) -> Result<Option<pyro_net::ProxyConfig>, String> {
-    if let Some(server) = &options.proxy {
-        pyro_net::ProxyConfig::parse(server, options.proxy_bypass.as_deref()).map_err(|e| format!("--proxy: {e}"))
-    } else if options.proxy_bypass.is_some() {
-        Err("--proxy-bypass needs --proxy".into())
-    } else {
-        Ok(None)
+    if options.proxy.is_none() && options.proxy_bypass.is_some() {
+        return Err("--proxy-bypass needs --proxy".into());
     }
+    pyro_net::ProxyConfig::resolve(options.proxy.as_deref(), options.proxy_bypass.as_deref())
+        .map_err(|e| format!("--proxy: {e}"))
 }
 
 fn validate_local_storage(options: &ServeOptions) -> Result<Option<pyro_webapi::StorageSeed>, String> {
@@ -706,7 +704,7 @@ pub fn browser_profile(options: &ServeOptions) -> Result<BrowserProfile, String>
 /// Entry point for `pyro serve`.
 pub fn serve_main(args: &[String]) -> ExitCode {
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        print!("{USAGE}");
+        let _ = std::io::Write::write_all(&mut std::io::stdout().lock(), USAGE.as_bytes());
         return ExitCode::SUCCESS;
     }
     let options = match parse_args(args) {

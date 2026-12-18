@@ -1,4 +1,4 @@
-# Native Agent CLI (`agent-browser` compatible)
+# Native Agent CLI (`agent-browser`-compatible core workflow)
 
 Coding agents with shell access (Claude Code, Codex, Cursor, OpenCode, Antigravity) can drive Pyro directly from bash without loading 24 MCP tool schemas into every turn.
 
@@ -15,8 +15,9 @@ pyro close
 ```
 
 - **Auto-starting per-session daemon:** The first command spawns a detached Rust daemon for `--session <name>` (default `"default"`, or `PYRO_SESSION` / `AGENT_BROWSER_SESSION`) over `~/.pyro/sessions/<name>.sock` and shuts down automatically after an idle timeout (default 30 min) or `pyro close`.
-- **Concise output by default:** Actions wait for Pyro's native quiet/idle settle and print a short status line. Pass `--snapshot` on any action to include a fresh interactive snapshot, or `--json` on any command for structured output.
-- **Agent skill included:** Point your coding agent at `node_modules/@povio/pyro/SKILL.md`.
+- **Concise output by default:** Actions wait for navigation and requests they trigger to settle and print a short status line (use `pyro wait` for complex async UI, or `pyro screenshot --animations disabled` for animations). Pass `--snapshot` on any action to include a fresh interactive snapshot, or `--json` on any command for structured output.
+- **Console, errors & JS engine:** `console` and `errors` are cleared on main-frame navigation (`errors` includes both `console.error` calls and uncaught exceptions; `--clear` prints the cleared count). Pyro runs JavaScriptCore rather than V8/Chrome, so JS error wording differs (e.g., `"null is not an object"` instead of `"Cannot read properties of null"`).
+- **Agent skill included:** Point your coding agent at `node_modules/@povio/pyro/SKILL.md` (`pyro skills` is not a command).
 
 ## Commands
 

@@ -1566,6 +1566,13 @@ fn agent_write_node_line(out: &mut String, node: &AriaNode, depth: usize, ref_fi
         open_attr(out, &mut has_attr);
         out.push_str("focused");
     }
+    if ref_first {
+        if let Some(val) = agent_extract_interactive_value(node) {
+            open_attr(out, &mut has_attr);
+            out.push_str("value=");
+            agent_push_quoted(out, &val);
+        }
+    }
     if let Some(ref ph) = node.placeholder {
         if !ph.is_empty() {
             open_attr(out, &mut has_attr);
@@ -1602,3 +1609,114 @@ fn agent_push_quoted(out: &mut String, s: &str) {
     }
     out.push('"');
 }
+
+fn agent_extract_interactive_value(node: &AriaNode) -> Option<String> {
+        if !matches!(
+            node.role,
+            "textbox" | "searchbox" | "spinbutton" | "slider" | "combobox"
+        ) {
+            return None;
+        }
+        if node.role == "combobox" {
+            let mut selected_names = Vec::new();
+            for child in &node.children {
+                match child {
+                    Child::Text(s) => {
+                        let t = s.trim();
+                        if !t.is_empty() {
+                            return Some(t.to_string());
+                        }
+                    }
+                    Child::Node(cnode) => {
+                        if cnode.role == "option" && cnode.selected == Some(true) {
+                            if !cnode.name.is_empty() {
+                                selected_names.push(cnode.name.as_str());
+                            }
+                        } else if cnode.role == "listbox" {
+                            for lc in &cnode.children {
+                                if let Child::Node(lopt) = lc {
+                                    if lopt.role == "option"
+                                        && lopt.selected == Some(true)
+                                        && !lopt.name.is_empty()
+                                    {
+                                        selected_names.push(lopt.name.as_str());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Child::Space => {}
+                }
+            }
+            if !selected_names.is_empty() {
+                return Some(selected_names.join(", "));
+            }
+            return None;
+        }
+        let mut parts = Vec::new();
+        for child in &node.children {
+            if let Child::Text(s) = child {
+                if !s.is_empty() {
+                    parts.push(s.as_str());
+                }
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.concat())
+        }
+    }
+
+    #[cfg(test)]
+    mod interactive_value_tests {
+        use super::*;
+
+        fn leaf_node(role: &'static str, name: &str, r: &str, children: Vec<Child>) -> AriaNode {
+            let mut node = AriaNode::new(role, name.to_string());
+            node.aria_ref = Some(r.to_string());
+            node.children = children;
+            node
+        }
+
+        fn option_node(name: &str, selected: bool) -> AriaNode {
+            let mut node = AriaNode::new("option", name.to_string());
+            node.selected = Some(selected);
+            node
+        }
+
+        #[test]
+        fn agent_collect_interactive_renders_live_values() {
+            let mut root = AriaNode::new("fragment", String::new());
+            root.children = vec![
+                Child::Node(leaf_node(
+                    "spinbutton",
+                    "Quantity",
+                    "e1",
+                    vec![Child::Text("3".to_string())],
+                )),
+                Child::Node(leaf_node(
+                    "textbox",
+                    "Name",
+                    "e2",
+                    vec![Child::Text("Alice".to_string())],
+                )),
+                Child::Node(leaf_node(
+                    "combobox",
+                    "Color",
+                    "e3",
+                    vec![
+                        Child::Node(option_node("Red", false)),
+                        Child::Node(option_node("Blue", true)),
+                    ],
+                )),
+            ];
+            let mut out = String::new();
+            let mut refs = std::collections::HashMap::new();
+            let mut truncated = false;
+            agent_collect_interactive(&root, None, 0, 8000, &mut out, &mut refs, &mut truncated);
+            assert!(out.contains(r#"@e1 [spinbutton] "Quantity" [value="3"]"#), "{out}");
+            assert!(out.contains(r#"@e2 [textbox] "Name" [value="Alice"]"#), "{out}");
+            assert!(out.contains(r#"@e3 [combobox] "Color" [value="Blue"]"#), "{out}");
+        }
+    }

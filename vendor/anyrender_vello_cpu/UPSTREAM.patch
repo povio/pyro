@@ -1,3 +1,15 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 80cd518..35cdac9 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -85,6 +85,7 @@ version = "0.3"
+ [dependencies.vello_cpu]
+ version = "0.3"
+ features = [
++    "png",
+     "std",
+     "text",
+     "u8_pipeline",
 diff --git b/src/backdrop.rs b/src/backdrop.rs
 new file mode 100644
 index 0000000..d9f4a6a

@@ -94,6 +94,7 @@ struct ShotWait {
     deadline: Instant,
     /// The lazy content this capture started: what it waits for.
     lazy: pyro_browser::LazyStarted,
+    settle_animations: bool,
 }
 
 /// Longest a screenshot waits for a lazy iframe it started to navigate (a hung navigation must
@@ -599,6 +600,9 @@ struct CaptureParams {
     clip: Option<ClipParams>,
     #[serde(default)]
     capture_beyond_viewport: bool,
+    #[serde(default)]
+    settle_animations: bool,
+    animations: Option<String>,
     /// pyro: append the image to this file (or FIFO) instead of replying with it.
     path: Option<String>,
 }
@@ -994,6 +998,15 @@ impl EngineHost {
             }
             path => path.map(std::path::PathBuf::from),
         };
+        let settle_animations = match p.animations.as_deref() {
+            None | Some("allow") => p.settle_animations,
+            Some("disabled") => true,
+            Some(other) => {
+                return Err(CdpError::invalid_params(format!(
+                    "animations must be allow or disabled, got '{other}'"
+                )))
+            }
+        };
         let pid = self.pages.get(&cmd.page).ok_or_else(|| CdpError::server("page is gone"))?.id;
         let area = match (p.clip, p.capture_beyond_viewport) {
             (Some(clip), beyond_viewport) => clip.area(beyond_viewport)?,
@@ -1009,11 +1022,11 @@ impl EngineHost {
         let lazy = self.thread.browser.approve_lazy_content(pid, whole);
         if !lazy.is_empty() && self.thread.browser.lazy_loading(&lazy, true) {
             let deadline = started + PDF_FETCH_WAIT;
-            self.renders.shot_waits.push(ShotWait { id, session, pid, area, format, out, started, deadline, lazy });
+            self.renders.shot_waits.push(ShotWait { id, session, pid, area, format, out, started, deadline, lazy, settle_animations });
             self.poll_waits();
             return Ok(None);
         }
-        self.start_capture(id, session, pid, area, format, out, started).map(|()| None)
+        self.start_capture(id, session, pid, area, format, out, started, settle_animations).map(|()| None)
     }
 
     /// Checks the waiting captures and prints again every 10 ms on the browser event loop
@@ -1056,8 +1069,8 @@ impl EngineHost {
                 continue;
             }
             let (id, session) = (w.id, w.session.clone());
-            let ShotWait { id: wid, session: wsession, pid, area, format, out, started, .. } = w;
-            if let Err(e) = self.start_capture(wid, wsession, pid, area, format, out, started) {
+            let ShotWait { id: wid, session: wsession, pid, area, format, out, started, settle_animations, .. } = w;
+            if let Err(e) = self.start_capture(wid, wsession, pid, area, format, out, started, settle_animations) {
                 self.out.push(msg::error_frame(Some(id), &e, Some(&session)));
             }
         }
@@ -1169,8 +1182,9 @@ impl EngineHost {
         format: ImageFormat,
         out: Option<std::path::PathBuf>,
         started: Instant,
+        settle_animations: bool,
     ) -> CdpResult<()> {
-        if matches!(area, Area::Viewport) {
+        if !settle_animations && matches!(area, Area::Viewport) {
             if let Some(live_paint) = self.try_paint_live_viewport(pid) {
                 let live_paint = live_paint.map_err(CdpError::server)?;
                 let token = self.renders.token();
@@ -1196,7 +1210,8 @@ impl EngineHost {
                 self.renders.captures.insert(token, wait);
                 return Ok(());
             }
-        } else if let Some(painted) = self.try_paint_live(pid, area, None) {
+        } else if !settle_animations {
+            if let Some(painted) = self.try_paint_live(pid, area, None) {
             let painted = painted.map_err(CdpError::server)?;
             let token = self.renders.token();
             let deliver = self.renders.deliver(self.thread.handle());
@@ -1211,9 +1226,16 @@ impl EngineHost {
             self.renders.worker()?.submit(job).map_err(|_| CdpError::server("the render thread is gone"))?;
             let wait = CaptureWait { id, session, started, snapshot_ms: 0.0, stream: false };
             self.renders.captures.insert(token, wait);
-            return Ok(());
+                return Ok(());
+            }
         }
-        let snapshot = self.snapshot(pid, None)?;
+        let mut snapshot = self.snapshot(pid, None)?;
+        if settle_animations {
+            let dom = self.thread.browser.page(pid).and_then(|p| p.main_frame.page_dom.clone());
+            if let Some(dom) = dom {
+                snapshot.animations = Some(Arc::new(pyro_layout::animation_frame(&dom.settled_animation_frame())));
+            }
+        }
         let snapshot_ms = ms(started.elapsed());
         let fetcher = self.fetcher(pid);
         let token = self.renders.token();
@@ -1962,5 +1984,13 @@ mod tests {
         for bad in ["0", "3-1", "a", "1-2-3", "1,,2", "-"] {
             assert_eq!(parse_page_ranges(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn capture_params_parse_settle_animations() {
+        let p: super::CaptureParams = serde_json::from_str(r#"{"settleAnimations":true}"#).unwrap();
+        assert!(p.settle_animations);
+        let p2: super::CaptureParams = serde_json::from_str(r#"{"animations":"disabled"}"#).unwrap();
+        assert_eq!(p2.animations.as_deref(), Some("disabled"));
     }
 }

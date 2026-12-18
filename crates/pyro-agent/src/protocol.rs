@@ -33,6 +33,9 @@ pub struct SecurityConfig {
     /// If true, never write to `~/.pyro/profiles` and disable profile mutation.
     #[serde(default)]
     pub isolated: bool,
+    /// If true, wrap untrusted page content in a randomized fence.
+    #[serde(default)]
+    pub fence: bool,
 }
 
 /// Initial session configuration passed when spawning a daemon.
@@ -53,6 +56,8 @@ pub struct SessionInitConfig {
     #[serde(default)]
     pub proxy: Option<String>,
     #[serde(default)]
+    pub proxy_bypass: Option<String>,
+    #[serde(default)]
     pub profile_dir: Option<String>,
     #[serde(default)]
     pub profile: Option<String>,
@@ -64,6 +69,23 @@ pub struct SessionInitConfig {
     pub navigation_timeout_ms: Option<u64>,
     #[serde(default)]
     pub security: SecurityConfig,
+}
+
+/// Session-level flags explicitly passed on a CLI invocation (checked against
+/// the running daemon's active configuration for mismatch warnings).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplicitInitOptions {
+    #[serde(default)]
+    pub proxy: Option<String>,
+    #[serde(default)]
+    pub proxy_bypass: Option<String>,
+    #[serde(default)]
+    pub viewport: Option<(u32, u32)>,
+    #[serde(default)]
+    pub device_scale_factor: Option<f64>,
+    #[serde(default)]
+    pub user_agent: Option<String>,
 }
 
 /// One CLI command request sent over the Unix domain socket.
@@ -79,6 +101,9 @@ pub struct CommandRequest {
     /// immutability against the running daemon's locked security config).
     #[serde(default)]
     pub explicit_security: Option<SecurityConfig>,
+    /// Session-level options explicitly supplied on this CLI invocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_init: Option<ExplicitInitOptions>,
     /// Working directory of the CLI caller (for relative output/upload paths).
     #[serde(default)]
     pub cwd: Option<String>,
@@ -138,6 +163,12 @@ pub struct CommandResponse {
     /// Active modal state (open JS dialog or file chooser).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modal: Option<String>,
+    /// Whether the daemon requires fencing untrusted output.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fence: bool,
+    /// Non-fatal warnings (e.g., session flag mismatch with running daemon).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -159,6 +190,10 @@ struct WireCommandResponse<'a> {
     errors: &'a Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     modal: Option<&'a str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    fence: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: &'a Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -195,6 +230,8 @@ impl CommandResponse {
             events: Vec::new(),
             errors: Vec::new(),
             modal: None,
+            fence: false,
+            warnings: Vec::new(),
         }
     }
 
@@ -230,6 +267,8 @@ impl CommandResponse {
             events: Vec::new(),
             errors: Vec::new(),
             modal: None,
+            fence: false,
+            warnings: Vec::new(),
         }
     }
 
@@ -293,6 +332,8 @@ impl CommandResponse {
             events: &self.events,
             errors: &self.errors,
             modal: self.modal.as_deref(),
+            fence: self.fence,
+            warnings: &self.warnings,
         };
         serde_json::to_writer(out, &wire)
     }

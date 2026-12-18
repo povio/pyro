@@ -725,3 +725,30 @@ fn a_focused_button_turned_text_field_matches_focus_visible() {
     assert_eq!(eval(r, "i.type = 'text'; i.matches(':focus-visible')"), "true");
     assert_eq!(eval(r, "i.type = 'button'; i.matches(':focus-visible')"), "false");
 }
+
+/// Clicking a focusable link, removing it (e.g. client-side navigation), clicking a non-focusable
+/// element, and then programmatically calling `.focus()` keeps pointer modality (`:focus-visible`
+/// stays false), because nothing was focused when the non-focusable element was clicked (#588).
+#[test]
+fn click_non_focusable_after_removing_focused_link_keeps_pointer_modality() {
+    let e = env("<!DOCTYPE html><style>body{margin:0} a,div{position:absolute;left:0;width:80px;height:30px}</style>\
+         <body><a id=nav href='#next' style='top:0'>next</a>\
+         <div id=content style='top:40px'>content</div>\
+         <div id=dialogHandle tabindex=-1 style='top:80px'>dialog</div></body>");
+    let r = &e.main;
+    // 1. Click focusable <a>.
+    mouse(&e.page, input::MouseKind::Pressed, 10.0, 10.0, 1);
+    mouse(&e.page, input::MouseKind::Released, 10.0, 10.0, 0);
+    assert_eq!(eval(r, "document.activeElement.id"), "nav");
+    // 2. Remove <a> from DOM (e.g. client-side route swap).
+    eval(r, "nav.remove()");
+    assert_eq!(eval(r, "document.activeElement === document.body"), "true");
+    // 3. Click non-focusable <div>.
+    mouse(&e.page, input::MouseKind::Pressed, 10.0, 50.0, 1);
+    mouse(&e.page, input::MouseKind::Released, 10.0, 50.0, 0);
+    // 4. Programmatic dialogHandle.focus() should not show :focus-visible.
+    assert_eq!(
+        eval(r, "dialogHandle.focus(); [document.activeElement === dialogHandle, dialogHandle.matches(':focus-visible')].join()"),
+        "true,false"
+    );
+}

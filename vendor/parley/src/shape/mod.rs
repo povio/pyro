@@ -905,8 +905,7 @@ impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
 
 /// pyro: whether `cluster` asks for emoji presentation (`Some(true)`), text presentation
 /// (`Some(false)`) or neither: a variation selector in it decides, else `font-variant-emoji`
-/// (`text`, `emoji`, and `unicode`: the default presentation), else none (`normal`: each font's
-/// own glyph, as before).
+/// (`text`, `emoji`, `unicode`, or `normal` where emoji clusters prefer emoji presentation).
 fn emoji_presentation(cluster: &CharCluster, variant: crate::style::FontVariantEmoji) -> Option<bool> {
     use crate::style::FontVariantEmoji;
     if cluster.chars().iter().any(|c| c.ch == '\u{FE0F}') {
@@ -924,6 +923,7 @@ fn emoji_presentation(cluster: &CharCluster, variant: crate::style::FontVariantE
         FontVariantEmoji::Unicode if is_emoji_char => {
             Some(cluster.chars().first().is_some_and(|c| parley_engine::is_emoji_presentation_char(c.ch)))
         }
+        FontVariantEmoji::Normal if cluster.is_emoji() => Some(true),
         _ => None,
     }
 }
@@ -1024,4 +1024,38 @@ fn hidden_default_ignorable(ch: char) -> bool {
 /// `break-spaces`), where a line or paragraph separator breaks the line.
 fn preserves_breaks<B: Brush>(style: &ResolvedStyle<B>) -> bool {
     style.white_space_collapse != crate::WhiteSpaceCollapse::Collapse
+}
+
+#[cfg(test)]
+mod tests {
+    use super::emoji_presentation;
+    use crate::style::FontVariantEmoji;
+    use parley_engine::swash::text::cluster::{CharCluster, Parser, Token};
+    use parley_engine::swash::text::Script;
+
+    fn cluster_for(s: &str) -> CharCluster {
+        let mut cluster = CharCluster::new();
+        let mut parser = Parser::new(
+            Script::Latin,
+            s.char_indices().map(|(offset, ch)| Token {
+                ch,
+                offset: offset as u32,
+                len: ch.len_utf8() as u8,
+                info: parley_engine::swash::text::Properties::from(ch).into(),
+                data: 0,
+            }),
+        );
+        assert!(parser.next(&mut cluster));
+        cluster
+    }
+
+    #[test]
+    fn normal_variant_prefers_emoji_presentation_for_emoji_clusters() {
+        let emoji = cluster_for("😀");
+        assert_eq!(emoji_presentation(&emoji, FontVariantEmoji::Normal), Some(true));
+        let text_vs = cluster_for("❤\u{FE0E}");
+        assert_eq!(emoji_presentation(&text_vs, FontVariantEmoji::Normal), Some(false));
+        let latin = cluster_for("A");
+        assert_eq!(emoji_presentation(&latin, FontVariantEmoji::Normal), None);
+    }
 }

@@ -136,7 +136,7 @@ index 5ee14db..7b1dc7c 100644
      if prefer_ui_font
          && let Some(font) =
 diff --git a/src/backend/fontconfig.rs b/src/backend/fontconfig.rs
-index 093093a..d5da1c3 100644
+index 093093a..dda3b70 100644
 --- a/src/backend/fontconfig.rs
 +++ b/src/backend/fontconfig.rs
 @@ -600,6 +600,47 @@ pub(crate) struct SystemFonts {
@@ -198,12 +198,148 @@ index 093093a..d5da1c3 100644
          let config =
              unsafe { ffi_dispatch!(feature = "fontconfig-dlopen", LIB, FcInitLoadConfig,) };
          // fontconfig returns a new config object each time we call FcInitLoadConfig
+@@ -681,6 +726,17 @@ impl SystemFonts {
+ 
+             config.substitute(&mut pattern, FcMatchPattern);
+ 
++            // If fontconfig's config (e.g. a minimal FONTCONFIG_FILE without generic aliases)
++            // left the generic name unexpanded, append built-in fallback families so generic
++            // families still differentiate.
++            if pattern.get_c_string(FC_FAMILY, 1).is_err()
++                && pattern.get_c_string(FC_FAMILY, 0).ok() == Some(name)
++            {
++                for &fallback in builtin_generic_fallbacks(generic_family) {
++                    pattern.add_string(FC_FAMILY, fallback);
++                }
++            }
++
+             // We enable the "trim" option here which ignores later fonts if
+             // they provide no new Unicode coverage. On error this generic
+             // family simply has no members; in particular `font_sort` errors
+@@ -842,3 +898,117 @@ const GENERIC_FAMILY_NAMES: &[(GenericFamily, &CStr)] = &[
+     (GenericFamily::Emoji, c"emoji"),
+     (GenericFamily::Math, c"math"),
+ ];
++
++fn builtin_generic_fallbacks(generic_family: GenericFamily) -> &'static [&'static CStr] {
++    match generic_family {
++        GenericFamily::Serif => &[
++            c"DejaVu Serif",
++            c"Bitstream Vera Serif",
++            c"Times New Roman",
++            c"Liberation Serif",
++            c"Noto Serif",
++            c"Nimbus Roman",
++            c"Times",
++        ],
++        GenericFamily::SansSerif | GenericFamily::SystemUi => &[
++            c"DejaVu Sans",
++            c"Bitstream Vera Sans",
++            c"Verdana",
++            c"Arial",
++            c"Liberation Sans",
++            c"Noto Sans",
++            c"Nimbus Sans",
++            c"Helvetica",
++        ],
++        GenericFamily::Monospace => &[
++            c"DejaVu Sans Mono",
++            c"Bitstream Vera Sans Mono",
++            c"Inconsolata",
++            c"Courier New",
++            c"Liberation Mono",
++            c"Noto Sans Mono",
++            c"Nimbus Mono PS",
++            c"Courier",
++        ],
++        GenericFamily::Emoji => &[c"Noto Color Emoji", c"Twemoji", c"Noto Emoji"],
++        GenericFamily::Math => &[
++            c"XITS Math",
++            c"STIX Two Math",
++            c"Cambria Math",
++            c"Latin Modern Math",
++            c"DejaVu Math TeX Gyre",
++            c"Noto Sans Math",
++            c"STIXGeneral",
++        ],
++        _ => &[],
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn builtin_generic_fallbacks_cover_core_families() {
++        for family in [
++            GenericFamily::Serif,
++            GenericFamily::SansSerif,
++            GenericFamily::SystemUi,
++            GenericFamily::Monospace,
++            GenericFamily::Emoji,
++            GenericFamily::Math,
++        ] {
++            assert!(
++                !builtin_generic_fallbacks(family).is_empty(),
++                "expected built-in fallbacks for {family:?}"
++            );
++        }
++        assert_eq!(
++            builtin_generic_fallbacks(GenericFamily::SystemUi),
++            builtin_generic_fallbacks(GenericFamily::SansSerif),
++        );
++    }
++
++    #[test]
++    fn minimal_fontconfig_file_differentiates_generic_families() {
++        let dir = std::env::temp_dir().join(format!("fontique-test-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let conf = dir.join("fonts.conf");
++        std::fs::write(
++            &conf,
++            r#"<?xml version="1.0"?>
++<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
++<fontconfig>
++  <dir>/usr/share/fonts</dir>
++  <dir>/usr/local/share/fonts</dir>
++</fontconfig>
++"#,
++        )
++        .unwrap();
++
++        let prev = std::env::var_os("FONTCONFIG_FILE");
++        unsafe { std::env::set_var("FONTCONFIG_FILE", &conf) };
++        let fonts = SystemFonts::new();
++        match prev {
++            Some(v) => unsafe { std::env::set_var("FONTCONFIG_FILE", v) },
++            None => unsafe { std::env::remove_var("FONTCONFIG_FILE") },
++        }
++        let _ = std::fs::remove_dir_all(&dir);
++
++        let serif = fonts.generic_families.get(GenericFamily::Serif).first().copied();
++        let sans = fonts.generic_families.get(GenericFamily::SansSerif).first().copied();
++        let mono = fonts.generic_families.get(GenericFamily::Monospace).first().copied();
++        let system_ui = fonts.generic_families.get(GenericFamily::SystemUi).first().copied();
++        assert_eq!(system_ui, sans);
++        if let (Some(s), Some(ss), Some(m)) = (serif, sans, mono) {
++            if fonts.name_map.get("DejaVu Serif").is_some()
++                && fonts.name_map.get("DejaVu Sans").is_some()
++                && fonts.name_map.get("DejaVu Sans Mono").is_some()
++            {
++                assert_ne!(s, ss, "serif and sans-serif should not collapse");
++                assert_ne!(ss, m, "sans-serif and monospace should not collapse");
++                assert_ne!(s, m, "serif and monospace should not collapse");
++            }
++        }
++    }
++}
 diff --git a/src/backend/fontconfig_builtin.conf b/src/backend/fontconfig_builtin.conf
 new file mode 100644
-index 0000000..6167b74
+index 0000000..236b730
 --- /dev/null
 +++ b/src/backend/fontconfig_builtin.conf
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,110 @@
 +<?xml version="1.0"?>
 +<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
 +<!--
@@ -295,8 +431,20 @@ index 0000000..6167b74
 +    </prefer>
 +  </alias>
 +  <alias>
++    <family>system-ui</family>
++    <prefer><family>sans-serif</family></prefer>
++  </alias>
++  <alias>
 +    <family>emoji</family>
 +    <prefer><family>Noto Color Emoji</family><family>Twemoji</family><family>Noto Emoji</family></prefer>
++  </alias>
++  <alias>
++    <family>math</family>
++    <prefer>
++      <family>XITS Math</family><family>STIX Two Math</family><family>Cambria Math</family>
++      <family>Latin Modern Math</family><family>DejaVu Math TeX Gyre</family><family>Noto Sans Math</family>
++      <family>STIXGeneral</family>
++    </prefer>
 +  </alias>
 +
 +  <cachedir>/var/cache/fontconfig</cachedir>

@@ -18,11 +18,11 @@ Releases `<= 0.0.33` used `@povio/lightning-panda` / `lightningpanda`. All names
 | Component | Requirement |
 | --- | --- |
 | Browser (macOS) | macOS 14+ (Apple silicon or Intel) |
-| Browser (Linux) | x64 or arm64 with glibc 2.39+ (Ubuntu 24.04, Debian 13, Fedora 40+) |
+| Browser (Linux) | x64 or arm64 with glibc 2.39+ (Ubuntu 24.04, Debian 13 / `trixie`, Fedora 40+; excludes `node:22` / `node:22-bookworm` (glibc 2.36) and `ubuntu:22.04` (glibc 2.35)) |
 | Client SDK | Node.js 22+ or Bun |
 | `pyro run` / `pyro e2e` | [Bun](https://bun.sh) on `PATH` |
 
-Every bundled binary ships under `native/` with rendering enabled:
+Every bundled binary ships under `native/` with rendering enabled (~168 MB unpacked install on Linux: ~131 MB binary + ICU `lib/`):
 
 | Directory | Platform | JavaScriptCore | Fork mode |
 | --- | --- | --- | --- |
@@ -37,7 +37,7 @@ The package has no `os` restriction in `package.json` so it installs anywhere fo
 bunx pyro version
 # pyro X.Y.Z
 # engine: JavaScriptCore; capabilities: Capabilities { ..., fork: true, ... }
-bunx pyro eval -e 'console.log(navigator.userAgent)'
+bunx pyro run-js -e 'console.log(navigator.userAgent)'
 ```
 
 ## Binary resolution order
@@ -71,12 +71,12 @@ For Playwright tests, set `PYRO_WS=ws://browser.internal:9222/` or `use: { pyro:
 
 ## CI
 
-GitHub-hosted `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15`, and `macos-15-intel` runners work out of the box (no Linux performance numbers are published yet). For containers (`ubuntu:24.04` / `debian:trixie`), install `ca-certificates`, `libatomic1`, and a font package (`libfontconfig1` too for `<= 0.0.50-rc.17`):
+GitHub-hosted `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15`, and `macos-15-intel` runners work out of the box (no Linux performance numbers are published yet). For containers (`ubuntu:24.04`, `debian:trixie`, or `node:22-trixie` — not `node:22-bookworm` or `ubuntu:22.04`), install `ca-certificates` and a font package (`libfontconfig1` too for `<= 0.0.50-rc.17`):
 
 ```dockerfile
 FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends \
-  ca-certificates libatomic1 fonts-dejavu-core && rm -rf /var/lib/apt/lists/*
+  ca-certificates fonts-dejavu-core && rm -rf /var/lib/apt/lists/*
 ```
 
 See [CI recipes](/e2e/ci) for GitHub Actions and sharding, or the [repository README](https://github.com/povio/pyro) for Cargo source builds and optional PGO.

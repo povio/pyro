@@ -1,10 +1,10 @@
 # AI Agents with Pyro
 
-Pyro is built to be the browser for AI coding assistants and autonomous agents — a single native Rust + JavaScriptCore binary with zero Chromium download, compact accessibility snapshots with `@eN` refs, native quiet/idle settling, locked origin policies, and stored signed-in identities.
+Pyro is built to be the browser for AI coding assistants and autonomous agents — a single native Rust + JavaScriptCore binary with zero Chromium download, compact accessibility snapshots with `@eN` refs, settling for action-triggered navigation and requests, locked origin policies, and stored signed-in identities.
 
 There are three ways an agent can drive Pyro:
 
-- **[Native Agent CLI](/agents/cli)** (`pyro open`, `snapshot -i`, `click @e1`, `diff snapshot`, `batch`) — shell-first, drop-in compatible with [agent-browser](https://agent-browser.dev/), backed by an auto-starting per-session Rust daemon with zero MCP schema overhead. Ships `SKILL.md` and `pyro-agent-browser`.
+- **[Native Agent CLI](/agents/cli)** (`pyro open`, `snapshot -i`, `click @e1`, `diff snapshot`, `batch`) — shell-first, `agent-browser`-compatible core workflow, backed by an auto-starting per-session Rust daemon with zero MCP schema overhead. Ships `SKILL.md` and `pyro-agent-browser`.
 - **[MCP Server (`pyro mcp`)](/agents/mcp)** — Model Context Protocol server (`stdio` and Streamable HTTP) for Claude Code, Claude Desktop, Cursor, Codex, VS Code, and other MCP clients.
 - **[Tool-Calling SDK (`@povio/pyro/agent`)](/agents/sdk)** — provider-neutral browser tools for your own Claude / OpenAI / Gemini agent loop.
 
@@ -26,9 +26,9 @@ There are three ways an agent can drive Pyro:
 | **Stored identities** | `~/.pyro/profiles` + `state save/load` | `state save/load` & Chrome profiles |
 | **Headed mode** | Headless only | `--headed` (opens Chrome window) |
 
-## Drop-in `agent-browser` compatibility
+## `agent-browser`-compatible core workflow
 
-Switch an existing `agent-browser` workflow, skill, or script to Pyro without rewriting commands:
+Switch an existing `agent-browser` core workflow or script to Pyro without rewriting common commands (note: `pyro skills` is not a command; point agents at `SKILL.md`):
 
 ```sh
 # Option 1: use the bundled compat binary

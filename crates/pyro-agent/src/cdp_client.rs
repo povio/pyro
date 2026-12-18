@@ -448,7 +448,7 @@ impl CdpClient {
         let (tx, mut rx) = mpsc::unbounded_channel::<OutboundFrame>();
         let (pong_tx, mut pong_rx) = mpsc::unbounded_channel::<OutboundFrame>();
         let pending: Arc<Mutex<PendingList>> = Arc::new(Mutex::new(Vec::with_capacity(8)));
-        let (events, _) = broadcast::channel::<CdpEvent>(1024);
+        let (events, _) = broadcast::channel::<CdpEvent>(16_384);
 
         let client = Self {
             next_id: Arc::new(AtomicU64::new(1)),
@@ -1069,6 +1069,9 @@ fn dispatch_cdp_message(
             params,
             session_id,
         } => {
+            if method == "Network.dataReceived" {
+                return;
+            }
             dispatch_cdp_event(client, method, params, session_id, has_broadcast, event_handler);
         }
         CdpIncoming::Ignored => {}

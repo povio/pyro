@@ -827,7 +827,8 @@ For release candidates, install `@povio/pyro@next`.
 
 The package bundles browsers for **macOS 14+ on Apple Silicon and Intel** and
 **Linux x64 and arm64 (glibc 2.39+, e.g. Ubuntu 24.04)**, with
-layout, screenshots and PDF rendering enabled. No Rust toolchain, install
+layout, screenshots and PDF rendering enabled (~168 MB unpacked install size:
+~131 MB binary plus bundled ICU libraries on Linux). No Rust toolchain, install
 scripts or binary downloads are needed. The API supports Node.js 22+ and Bun;
 Bun loads TypeScript sources, while Node loads compiled JavaScript and types.
 On other operating systems, use `Pyro.connect()` with a remote

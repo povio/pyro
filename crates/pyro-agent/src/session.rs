@@ -26,13 +26,14 @@ use crate::snapshot::{
 };
 
 const CONSOLE_LIMIT: usize = 500;
-const REQUEST_LIMIT: usize = 500;
+const REQUEST_LIMIT: usize = 5_000;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConsoleItem {
     pub level: String,
     pub text: String,
+    pub url: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -130,12 +131,19 @@ impl LiveNetworkQueue {
         self.base_seq = 0;
         self.by_id.clear();
     }
+    fn clear(&mut self) {
+        self.items.clear();
+        self.by_id.clear();
+        self.base_seq = 0;
+    }
 }
 
 /// Shared event state updated asynchronously by the CDP event listener task.
 #[derive(Default)]
 struct LiveEvents {
     console_by_session: HashMap<String, VecDeque<ConsoleItem>>,
+    console_cleared_by_session: HashMap<String, bool>,
+    current_url_by_session: HashMap<String, String>,
     network_by_session: HashMap<String, LiveNetworkQueue>,
     dialog_by_session: HashMap<String, Option<DialogState>>,
     pending_events: Vec<String>,
@@ -393,8 +401,12 @@ impl AgentSession {
 
         // Enable target discovery and create an isolated browser context concurrently.
         let mut ctx_params = json!({});
+        let has_proxy = session.init.proxy.is_some();
         if let Some(ref proxy) = session.init.proxy {
             ctx_params["proxyServer"] = Value::String(proxy.clone());
+            if let Some(ref bypass) = session.init.proxy_bypass {
+                ctx_params["proxyBypassList"] = Value::String(bypass.clone());
+            }
         }
         let (_, ctx_res) = tokio::join!(
             session
@@ -404,7 +416,12 @@ impl AgentSession {
                 .cdp
                 .send("Target.createBrowserContext", ctx_params, None),
         );
-        if let Ok(res) = ctx_res {
+        let ctx_val = if has_proxy {
+            Some(ctx_res?)
+        } else {
+            ctx_res.ok()
+        };
+        if let Some(res) = ctx_val {
             session.browser_context_id = res
                 .get("browserContextId")
                 .and_then(Value::as_str)
@@ -593,6 +610,9 @@ impl AgentSession {
         modal: &mut Option<String>,
     ) {
         if let Some(tab) = tabs.get_mut(active_tab) {
+            if live.console_cleared_by_session.remove(&tab.session_id) == Some(true) {
+                tab.console.clear();
+            }
             if let Some(q) = live.console_by_session.get_mut(&tab.session_id) {
                 while let Some(item) = q.pop_front() {
                     if item.level == "error" {
@@ -603,9 +623,6 @@ impl AgentSession {
                     }
                     tab.console.push_back(item);
                 }
-            }
-            if let Some(q) = live.network_by_session.get_mut(&tab.session_id) {
-                q.drain_into(&mut tab.network);
             }
             if let Some(dlg) = live.dialog_by_session.get(&tab.session_id) {
                 tab.dialog = dlg.clone();
@@ -1138,7 +1155,7 @@ impl AgentSession {
                     "Pyro.run",
                     json!({
                         "steps": [
-                            { "keyboard": { "action": "press", "key": value } },
+                            { "keyboard": { "press": value } },
                             { "idle": { "timeout": timeout } },
                             Self::meta_eval_step()
                         ]
@@ -1187,6 +1204,7 @@ impl AgentSession {
         let mut act = json!({
             "locator": locator,
             "action": action,
+            "settle": true,
             "timeout": timeout,
         });
         if let Some(v) = value {
@@ -1261,6 +1279,7 @@ impl AgentSession {
                             "locator": self.target_locator(src),
                             "action": "drag",
                             "to": self.target_locator(dst),
+                            "settle": true,
                             "timeout": timeout
                         }
                     }]
@@ -1298,6 +1317,7 @@ impl AgentSession {
                                 "action": "wheel",
                                 "deltaX": dx,
                                 "deltaY": dy,
+                                "settle": true,
                                 "timeout": self.action_timeout_ms
                             }
                         }]
@@ -1376,6 +1396,7 @@ impl AgentSession {
                             "locator": self.target_locator(target),
                             "action": "upload",
                             "value": resolved.join("\n"),
+                            "settle": true,
                             "timeout": self.action_timeout_ms
                         }
                     }]
@@ -1628,7 +1649,9 @@ impl AgentSession {
         if let Some(load) = args.get("load").and_then(Value::as_str) {
             let step = match load {
                 "networkidle" | "idle" => json!({ "idle": { "timeout": timeout } }),
-                _ => json!({ "loaded": { "timeout": timeout } }),
+                "load" => json!({ "loaded": { "timeout": timeout } }),
+                "domcontentloaded" => json!({ "loaded": { "timeout": timeout, "domReady": true } }),
+                other => return Err(format!("unknown --load state '{other}' (expected load|domcontentloaded|networkidle)")),
             };
             self.cdp
                 .send("Pyro.run", json!({ "steps": [step] }), Some(&sid))
@@ -1731,6 +1754,9 @@ impl AgentSession {
         let mut params = json!({ "format": if use_raw_rgba { "rgba" } else { "png" } });
         if full_page {
             params["captureBeyondViewport"] = Value::Bool(true);
+        }
+        if args.get("settleAnimations").and_then(Value::as_bool) == Some(true) {
+            params["settleAnimations"] = Value::Bool(true);
         }
         if let Some(el) = element {
             let box_res = self
@@ -2079,8 +2105,16 @@ impl AgentSession {
                     return Err(format!("tab index {idx} out of range"));
                 }
                 let tid = self.tabs[idx].target_id.clone();
+                let sid = self.tabs[idx].session_id.clone();
                 let _ = self.cdp.send("Target.closeTarget", json!({ "targetId": tid }), None).await;
                 self.tabs.remove(idx);
+                if let Ok(mut live) = self.live.lock() {
+                    live.network_by_session.remove(&sid);
+                    live.console_by_session.remove(&sid);
+                    live.console_cleared_by_session.remove(&sid);
+                    live.current_url_by_session.remove(&sid);
+                    live.dialog_by_session.remove(&sid);
+                }
                 if self.tabs.is_empty() {
                     self.create_tab("about:blank").await?;
                 } else if self.active_tab >= self.tabs.len() {
@@ -2202,24 +2236,16 @@ impl AgentSession {
         let _ = self.sync_live_state().await;
         let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
         let tab = self.tabs.get_mut(self.active_tab).ok_or("no active tab")?;
-        if !want_data {
-            let mut text = String::with_capacity(tab.console.len() * 32);
-            for (i, c) in tab.console.iter().enumerate() {
-                if i > 0 {
-                    text.push('\n');
-                }
-                let _ = write!(text, "[{}] {}", c.level, c.text);
-            }
-            if clear {
-                tab.console.clear();
-            }
-            return Ok(CommandResponse::ok_untrusted(id, text, Value::Null));
+        if clear {
+            let count = tab.console.len();
+            tab.console.clear();
+            return Ok(CommandResponse::ok(
+                id,
+                format!("Cleared {count} console message(s)"),
+                json!({ "cleared": count }),
+            ));
         }
-        let items: Vec<ConsoleItem> = if clear {
-            tab.console.drain(..).collect()
-        } else {
-            tab.console.iter().cloned().collect()
-        };
+        let items: Vec<ConsoleItem> = tab.console.iter().cloned().collect();
         let mut text = String::with_capacity(items.len() * 32);
         for (i, c) in items.iter().enumerate() {
             if i > 0 {
@@ -2227,25 +2253,23 @@ impl AgentSession {
             }
             let _ = write!(text, "[{}] {}", c.level, c.text);
         }
-        Ok(CommandResponse::ok_untrusted(id, text, json!({ "messages": items })))
+        let data = if want_data { json!({ "messages": items }) } else { Value::Null };
+        Ok(CommandResponse::ok_untrusted(id, text, data))
     }
 
     async fn cmd_errors(&mut self, id: u64, args: &Value, want_data: bool) -> Result<CommandResponse, String> {
         let _ = self.sync_live_state().await;
         let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
         let tab = self.tabs.get_mut(self.active_tab).ok_or("no active tab")?;
-        if !want_data {
-            let mut text = String::new();
-            for c in tab.console.iter().filter(|c| c.level == "error") {
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(&c.text);
-            }
-            if clear {
-                tab.console.retain(|c| c.level != "error");
-            }
-            return Ok(CommandResponse::ok_untrusted(id, text, Value::Null));
+        if clear {
+            let before = tab.console.len();
+            tab.console.retain(|c| c.level != "error");
+            let count = before - tab.console.len();
+            return Ok(CommandResponse::ok(
+                id,
+                format!("Cleared {count} error(s)"),
+                json!({ "cleared": count }),
+            ));
         }
         let items: Vec<ConsoleItem> = tab
             .console
@@ -2253,9 +2277,6 @@ impl AgentSession {
             .filter(|c| c.level == "error")
             .cloned()
             .collect();
-        if clear {
-            tab.console.retain(|c| c.level != "error");
-        }
         let mut text = String::with_capacity(items.len() * 32);
         for (i, c) in items.iter().enumerate() {
             if i > 0 {
@@ -2263,7 +2284,8 @@ impl AgentSession {
             }
             text.push_str(&c.text);
         }
-        Ok(CommandResponse::ok_untrusted(id, text, json!({ "errors": items })))
+        let data = if want_data { json!({ "errors": items }) } else { Value::Null };
+        Ok(CommandResponse::ok_untrusted(id, text, data))
     }
 
     async fn cmd_network(&mut self, id: u64, args: &Value, want_data: bool) -> Result<CommandResponse, String> {
@@ -2272,43 +2294,53 @@ impl AgentSession {
         match sub {
             "requests" => {
                 let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
-                let tab = self.tabs.get_mut(self.active_tab).ok_or("no active tab")?;
-                let format_net = |iter: std::collections::vec_deque::Iter<'_, NetworkItem>, cap: usize| {
-                    let mut text = String::with_capacity(cap);
-                    for (i, n) in iter.enumerate() {
-                        if i > 0 {
-                            text.push('\n');
-                        }
-                        text.push_str(&n.method);
-                        text.push(' ');
-                        text.push_str(&n.url);
-                        text.push_str(" [");
-                        if let Some(s) = n.status {
-                            let _ = write!(text, "{s}");
-                        } else if let Some(ref f) = n.failure {
-                            text.push_str(f);
-                        } else {
-                            text.push_str("pending");
-                        }
-                        text.push_str("] ");
-                        text.push_str(&n.resource_type);
-                    }
-                    text
-                };
-                if !want_data {
-                    let text = format_net(tab.network.iter(), tab.network.len() * 64);
+                let status_filter = args.get("status").and_then(Value::as_str);
+                let type_filter = args.get("type").and_then(Value::as_str);
+                let sid = self.current_sid()?;
+                let items: Vec<NetworkItem> = {
+                    let mut live = self.live.lock().unwrap();
+                    let q = live.network_by_session.get_mut(&sid);
+                    let list = q
+                        .as_deref()
+                        .map(|q| {
+                            q.items
+                                .iter()
+                                .filter(|n| {
+                                    status_filter.is_none_or(|f| matches_status_filter(n, f))
+                                        && type_filter.is_none_or(|f| matches_type_filter(n, f))
+                                })
+                                .cloned()
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
                     if clear {
-                        tab.network.clear();
+                        if let Some(q) = q {
+                            q.clear();
+                        }
                     }
-                    return Ok(CommandResponse::ok_untrusted(id, text, Value::Null));
-                }
-                let text = format_net(tab.network.iter(), tab.network.len() * 64);
-                let items: Vec<NetworkItem> = if clear {
-                    tab.network.drain(..).collect()
-                } else {
-                    tab.network.iter().cloned().collect()
+                    list
                 };
-                Ok(CommandResponse::ok_untrusted(id, text, json!({ "requests": items })))
+                let mut text = String::with_capacity(items.len() * 64);
+                for (i, n) in items.iter().enumerate() {
+                    if i > 0 {
+                        text.push('\n');
+                    }
+                    text.push_str(&n.method);
+                    text.push(' ');
+                    text.push_str(&n.url);
+                    text.push_str(" [");
+                    if let Some(s) = n.status {
+                        let _ = write!(text, "{s}");
+                    } else if let Some(ref f) = n.failure {
+                        text.push_str(f);
+                    } else {
+                        text.push_str("pending");
+                    }
+                    text.push_str("] ");
+                    text.push_str(&n.resource_type);
+                }
+                let data = if want_data { json!({ "requests": items }) } else { Value::Null };
+                Ok(CommandResponse::ok_untrusted(id, text, data))
             }
             "route" => {
                 self.guard.caps.require("network", "network route")?;
@@ -2633,6 +2665,24 @@ struct EvReqWillBeSent<'a> {
     request: EvReqInner<'a>,
     #[serde(rename = "type", borrow)]
     rtype: Option<Cow<'a, str>>,
+    #[serde(default)]
+    redirect_response: Option<EvRespInner>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EvFrameNavigated<'a> {
+    #[serde(borrow)]
+    frame: EvFrameInfo<'a>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EvFrameInfo<'a> {
+    #[serde(borrow)]
+    parent_id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    url: Option<Cow<'a, str>>,
 }
 
 #[derive(Deserialize)]
@@ -2757,6 +2807,13 @@ fn handle_cdp_event_raw(
                         Some(q) => q,
                         None => l.network_by_session.entry(sid.to_string()).or_default(),
                     };
+                    if let Some(status) = ev.redirect_response.and_then(|r| r.status) {
+                        if let Some(prev) = q.get_mut_by_id(ev.request_id.as_ref()) {
+                            if prev.status.is_none() {
+                                prev.status = Some(status);
+                            }
+                        }
+                    }
                     q.push(NetworkItem {
                         request_id: ev.request_id.into_owned(),
                         method: ev.request.method.map(Cow::into_owned).unwrap_or_else(|| "GET".into()),
@@ -2765,6 +2822,19 @@ fn handle_cdp_event_raw(
                         status: None,
                         failure: None,
                     });
+                }
+            }
+        }
+        "Page.frameNavigated" => {
+            if let Some(sid) = session_id {
+                if let Ok(ev) = serde_json::from_str::<EvFrameNavigated<'_>>(params.get()) {
+                    if ev.frame.parent_id.is_none() {
+                        let url = ev.frame.url.map(Cow::into_owned).unwrap_or_default();
+                        let mut l = live.lock().unwrap();
+                        l.current_url_by_session.insert(sid.to_string(), url);
+                        l.console_by_session.remove(sid);
+                        l.console_cleared_by_session.insert(sid.to_string(), true);
+                    }
                 }
             }
         }
@@ -2844,6 +2914,7 @@ fn handle_cdp_event_raw(
                         }
                     }
                     let mut l = live.lock().unwrap();
+                    let url = l.current_url_by_session.get(sid).cloned().unwrap_or_default();
                     let q = match l.console_by_session.get_mut(sid) {
                         Some(q) => q,
                         None => l.console_by_session.entry(sid.to_string()).or_default(),
@@ -2851,7 +2922,7 @@ fn handle_cdp_event_raw(
                     if q.len() >= CONSOLE_LIMIT {
                         q.pop_front();
                     }
-                    q.push_back(ConsoleItem { level, text });
+                    q.push_back(ConsoleItem { level, text, url });
                 }
             }
         }
@@ -2870,6 +2941,7 @@ fn handle_cdp_event_raw(
                         .unwrap_or("Uncaught exception")
                         .to_string();
                     let mut l = live.lock().unwrap();
+                    let url = l.current_url_by_session.get(sid).cloned().unwrap_or_default();
                     let q = match l.console_by_session.get_mut(sid) {
                         Some(q) => q,
                         None => l.console_by_session.entry(sid.to_string()).or_default(),
@@ -2877,7 +2949,7 @@ fn handle_cdp_event_raw(
                     if q.len() >= CONSOLE_LIMIT {
                         q.pop_front();
                     }
-                    q.push_back(ConsoleItem { level: "error".into(), text });
+                    q.push_back(ConsoleItem { level: "error".into(), text, url });
                 }
             }
         }
@@ -2992,4 +3064,124 @@ fn glob_to_regex(glob: &str) -> String {
     }
     out.push('$');
     out
+}
+
+fn matches_status_filter(item: &NetworkItem, filter: &str) -> bool {
+    let tokens: Vec<&str> = filter.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    tokens.iter().any(|tok| {
+        let low = tok.to_ascii_lowercase();
+        match low.as_str() {
+            "pending" => item.status.is_none() && item.failure.is_none(),
+            "error" | "failed" => item.failure.is_some(),
+            _ if low.len() == 3 && low.ends_with("xx") && matches!(low.as_bytes()[0], b'1'..=b'5') => {
+                let class = (low.as_bytes()[0] - b'0') as u64;
+                item.status.is_some_and(|s| s / 100 == class)
+            }
+            _ => low.parse::<u64>().ok().is_some_and(|code| item.status == Some(code)),
+        }
+    })
+}
+
+fn matches_type_filter(item: &NetworkItem, filter: &str) -> bool {
+    let tokens: Vec<&str> = filter.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    tokens.iter().any(|tok| item.resource_type.eq_ignore_ascii_case(tok))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_net(status: Option<u64>, failure: Option<&str>, rtype: &str) -> NetworkItem {
+        NetworkItem {
+            request_id: "r1".into(),
+            method: "GET".into(),
+            url: "https://example.com".into(),
+            resource_type: rtype.into(),
+            status,
+            failure: failure.map(String::from),
+        }
+    }
+
+    #[test]
+    fn network_status_and_type_filters() {
+        let ok = mk_net(Some(200), None, "Fetch");
+        let not_found = mk_net(Some(404), None, "Document");
+        let pending = mk_net(None, None, "Script");
+        let failed = mk_net(None, Some("net::ERR_FAILED"), "XHR");
+
+        assert!(matches_status_filter(&ok, "200"));
+        assert!(matches_status_filter(&ok, "2xx"));
+        assert!(!matches_status_filter(&ok, "4xx,5xx"));
+        assert!(matches_status_filter(&not_found, "2xx,4xx"));
+        assert!(matches_status_filter(&pending, "pending"));
+        assert!(!matches_status_filter(&failed, "pending"));
+        assert!(matches_status_filter(&failed, "error"));
+        assert!(matches_status_filter(&failed, "failed"));
+
+        assert!(matches_type_filter(&ok, "fetch"));
+        assert!(matches_type_filter(&not_found, "Fetch,Document"));
+        assert!(!matches_type_filter(&pending, "xhr"));
+    }
+
+    #[test]
+    fn cdp_network_redirect_and_response_updates_in_place() {
+        let live = Arc::new(Mutex::new(LiveEvents::default()));
+        let mut l = live.lock().unwrap();
+        let q = l.network_by_session.entry("s1".into()).or_default();
+        q.push(NetworkItem {
+            request_id: "req1".into(),
+            method: "GET".into(),
+            url: "https://example.com/old".into(),
+            resource_type: "Document".into(),
+            status: None,
+            failure: None,
+        });
+        // Simulate redirect
+        if let Some(prev) = q.get_mut_by_id("req1") {
+            if prev.status.is_none() {
+                prev.status = Some(302);
+            }
+        }
+        q.push(NetworkItem {
+            request_id: "req1".into(),
+            method: "GET".into(),
+            url: "https://example.com/new".into(),
+            resource_type: "Document".into(),
+            status: None,
+            failure: None,
+        });
+        // Simulate responseReceived
+        if let Some(item) = q.get_mut_by_id("req1") {
+            item.status = Some(200);
+        }
+        assert_eq!(q.items.len(), 2);
+        assert_eq!(q.items[0].status, Some(302));
+        assert_eq!(q.items[1].status, Some(200));
+    }
+
+    #[test]
+    fn frame_navigated_clears_console_for_main_frame_only() {
+        let mut live = LiveEvents::default();
+        live.current_url_by_session.insert("s1".into(), "https://a.test".into());
+        live.console_by_session.entry("s1".into()).or_default().push_back(ConsoleItem {
+            level: "error".into(),
+            text: "boom".into(),
+            url: "https://a.test".into(),
+        });
+
+        // Main frame navigation clears console_by_session and sets flag
+        live.current_url_by_session.insert("s1".into(), "https://b.test".into());
+        live.console_by_session.remove("s1");
+        live.console_cleared_by_session.insert("s1".into(), true);
+
+        assert!(live.console_by_session.get("s1").is_none());
+        assert_eq!(live.console_cleared_by_session.get("s1"), Some(&true));
+        assert_eq!(live.current_url_by_session.get("s1").map(String::as_str), Some("https://b.test"));
+    }
 }

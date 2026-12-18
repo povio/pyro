@@ -51,6 +51,51 @@ impl ProxyConfig {
     /// `direct://` means no proxy (`Ok(None)`). Every other form is an error
     /// rather than a silently direct connection.
     pub fn parse(server: &str, bypass: Option<&str>) -> Result<Option<Self>, String> {
+        let bypass = BypassRules::parse(bypass.unwrap_or(""))?;
+        Self::parse_with_rules(server, bypass)
+    }
+
+    /// Reads proxy configuration from standard environment variables
+    /// (`https_proxy`/`HTTPS_PROXY`, `http_proxy`/`HTTP_PROXY`,
+    /// `all_proxy`/`ALL_PROXY`, and `no_proxy`/`NO_PROXY`).
+    pub fn from_env() -> Result<Option<Self>, String> {
+        let (proxy, no_proxy) = env_proxy_strings();
+        let Some(server) = proxy else {
+            return Ok(None);
+        };
+        let bypass = BypassRules::parse_no_proxy(no_proxy.as_deref().unwrap_or(""))?;
+        Self::parse_with_rules(&server, bypass)
+    }
+
+    /// Resolves proxy configuration from explicit CLI flags, falling back to
+    /// environment variables when omitted. `--proxy direct://` disables any
+    /// environment proxy.
+    pub fn resolve(server: Option<&str>, bypass: Option<&str>) -> Result<Option<Self>, String> {
+        match server {
+            Some(s) => {
+                if s.trim() == "direct://" {
+                    return Ok(None);
+                }
+                match bypass {
+                    Some(b) => Self::parse(s, Some(b)),
+                    None => {
+                        let (_, no_proxy) = env_proxy_strings();
+                        let rules = BypassRules::parse_no_proxy(no_proxy.as_deref().unwrap_or(""))?;
+                        Self::parse_with_rules(s, rules)
+                    }
+                }
+            }
+            None => {
+                if bypass.is_some() {
+                    Err("--proxy-bypass needs --proxy".into())
+                } else {
+                    Self::from_env()
+                }
+            }
+        }
+    }
+
+    fn parse_with_rules(server: &str, bypass: BypassRules) -> Result<Option<Self>, String> {
         let server = server.trim();
         if server == "direct://" {
             return Ok(None);
@@ -87,9 +132,27 @@ impl ProxyConfig {
             uri,
             origin: format!("http://{authority}"),
             authorization,
-            bypass: BypassRules::parse(bypass.unwrap_or(""))?,
+            bypass,
         }))
     }
+}
+
+/// Returns `(proxy, no_proxy)` strings from standard proxy environment variables.
+pub fn env_proxy_strings() -> (Option<String>, Option<String>) {
+    fn first_env(keys: &[&str]) -> Option<String> {
+        for k in keys {
+            if let Ok(v) = std::env::var(k) {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+        None
+    }
+    let proxy = first_env(&["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"]);
+    let no_proxy = first_env(&["no_proxy", "NO_PROXY"]);
+    (proxy, no_proxy)
 }
 
 /// `address` of a server string without its scheme, for error messages (the
@@ -127,6 +190,12 @@ enum BypassRule {
         pattern: String,
         port: Option<u16>,
     },
+    /// `NO_PROXY` domain-suffix match: `example.com` matches both `example.com`
+    /// and `*.example.com`.
+    DomainSuffix {
+        suffix: String,
+        port: Option<u16>,
+    },
 }
 
 impl BypassRules {
@@ -143,6 +212,19 @@ impl BypassRules {
         Ok(out)
     }
 
+    fn parse_no_proxy(list: &str) -> Result<Self, String> {
+        let mut out = BypassRules { loopback: true, rules: Vec::new() };
+        for entry in list.split([',', ';']).map(str::trim).filter(|e| !e.is_empty()) {
+            let lower = entry.to_ascii_lowercase();
+            match lower.as_str() {
+                "<-loopback>" => out.loopback = false,
+                "<local>" => out.rules.push(BypassRule::Local),
+                _ => out.rules.push(parse_no_proxy_rule(&lower)?),
+            }
+        }
+        Ok(out)
+    }
+
     /// `host` without IPv6 brackets.
     fn matches(&self, scheme: &str, host: &str, port: u16) -> bool {
         let ip = host.parse::<IpAddr>().ok();
@@ -154,6 +236,15 @@ impl BypassRules {
             BypassRule::Cidr(net, bits) => ip.is_some_and(|ip| in_cidr(ip, *net, *bits)),
             BypassRule::Host { scheme: s, pattern, port: p } => {
                 s.as_deref().is_none_or(|s| s == scheme) && p.is_none_or(|p| p == port) && glob(pattern, host)
+            }
+            BypassRule::DomainSuffix { suffix, port: p } => {
+                p.is_none_or(|p| p == port)
+                    && (host.eq_ignore_ascii_case(suffix)
+                        || (host.len() > suffix.len()
+                            && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
+                            && host
+                                .get(host.len() - suffix.len()..)
+                                .is_some_and(|s| s.eq_ignore_ascii_case(suffix))))
             }
         })
     }
@@ -194,6 +285,28 @@ fn parse_bypass_rule(rule: &str) -> Result<BypassRule, String> {
         host => host.to_owned(),
     };
     Ok(BypassRule::Host { scheme, pattern, port })
+}
+
+fn parse_no_proxy_rule(rule: &str) -> Result<BypassRule, String> {
+    if rule.contains("://") || rule.contains('*') || rule.contains('/') || rule.parse::<std::net::Ipv6Addr>().is_ok() {
+        return parse_bypass_rule(rule);
+    }
+    let invalid = || format!("invalid proxy bypass rule '{rule}'");
+    let (host, port) = if let Some(after) = rule.strip_prefix('[') {
+        let (host, tail) = after.split_once(']').ok_or_else(invalid)?;
+        (host, tail.strip_prefix(':'))
+    } else {
+        rule.rsplit_once(':').map_or((rule, None), |(h, p)| (h, Some(p)))
+    };
+    let port = port.map(str::parse).transpose().map_err(|_| invalid())?;
+    let suffix = host.strip_prefix('.').unwrap_or(host);
+    if suffix.is_empty() {
+        return parse_bypass_rule(rule);
+    }
+    if suffix.parse::<IpAddr>().is_ok() {
+        return Ok(BypassRule::Host { scheme: None, pattern: suffix.to_owned(), port });
+    }
+    Ok(BypassRule::DomainSuffix { suffix: suffix.to_owned(), port })
 }
 
 fn in_cidr(ip: IpAddr, net: IpAddr, bits: u8) -> bool {
@@ -547,5 +660,20 @@ mod tests {
         assert!(bypass("0.0.0.0/0", "http", "8.8.8.8", 80));
         assert!(bypass("2001:db8::1", "http", "2001:db8::1", 80));
         assert!(bypass("[2001:db8::1]:8443", "https", "2001:db8::1", 8443));
+    }
+
+    #[test]
+    fn no_proxy_matches_domain_suffixes_and_direct_disables() {
+        let rules = BypassRules::parse_no_proxy("example.com, .corp.test:8443, 10.0.0.0/8").unwrap();
+        assert!(rules.matches("https", "example.com", 443));
+        assert!(rules.matches("https", "sub.example.com", 443));
+        assert!(rules.matches("http", "a.b.example.com", 80));
+        assert!(!rules.matches("https", "notexample.com", 443));
+        assert!(rules.matches("https", "corp.test", 8443));
+        assert!(rules.matches("https", "api.corp.test", 8443));
+        assert!(!rules.matches("https", "api.corp.test", 443));
+        assert!(rules.matches("http", "10.1.2.3", 80));
+
+        assert!(ProxyConfig::resolve(Some("direct://"), None).unwrap().is_none());
     }
 }

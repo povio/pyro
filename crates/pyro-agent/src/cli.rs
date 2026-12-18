@@ -5,8 +5,8 @@ use std::process::ExitCode;
 
 use serde_json::{json, Value};
 
-use crate::client::{close_all, list_sessions, run_command, OutputOptions};
-use crate::protocol::{SecurityConfig, SessionInitConfig};
+use crate::client::{close_all, list_sessions, run_command, write_stdout_line, OutputOptions};
+use crate::protocol::{ExplicitInitOptions, SecurityConfig, SessionInitConfig};
 
 pub const AGENT_COMMANDS_HELP: &str = "\
 agent browser commands (persistent per-session daemon, agent-browser compatible):
@@ -27,15 +27,15 @@ agent browser commands (persistent per-session daemon, agent-browser compatible)
   get <text|html|value|attr|title|url|count|box> [<@ref|css>] [attr]
   is <visible|enabled|checked> <@ref|css>
   wait [<@ref|css|ms>] [--text S] [--url P] [--load L] [--fn JS]
-  eval <js>                    evaluate JavaScript in the active session page
-  screenshot [path] [--full] [--clip x,y,w,h] [--element T] [--scale css|device] [--annotate]
+  eval|js <js>                 evaluate JavaScript in the active session page
+  screenshot [path] [--full] [--clip x,y,w,h] [--element T] [--scale css|device] [--annotate] [--animations allow|disabled] [--settle-animations]
   pdf [path]                   save page as PDF
   tab [list|new [url]|close [n]|<n>]
   frame <css|main>             scope commands to an iframe or return to main
   resize <w> <h> [--dpr N]     resize viewport (and optional deviceScaleFactor)
   set <viewport|media|ua|headers|offline> ...
   console [--clear] | errors [--clear]
-  network [requests [--clear] | route <url> [--abort|--status N|--body S|--json] | unroute [url]]
+  network [requests [--clear] [--status S] [--type T] | route <url> [--abort|--status N|--body S|--json] | unroute [url]]
   cookies [get | set <name> <val> [--url U] | clear]
   storage <local|session> [get [key] | set <key> <val> | clear]
   state <save|load> <file>     save/load Playwright storageState JSON
@@ -45,7 +45,7 @@ agent browser commands (persistent per-session daemon, agent-browser compatible)
   close [--all]                close the current session (or all sessions)
 
 session & security flags (locked when the session daemon starts):
-  --session <name>             isolated session name (default: 'default', env PYRO_SESSION)
+  -s, --session <name>         isolated session name (default: 'default', env PYRO_SESSION)
   --json                       structured JSON output
   --fence                      fence untrusted page content (env PYRO_FENCE=1)
   --ws <url>                   attach to an existing `pyro serve` (env PYRO_WS)
@@ -60,7 +60,8 @@ session & security flags (locked when the session daemon starts):
   --viewport <w>x<h>           initial viewport (default 1280x720)
   --device-scale-factor <n>    device pixels per CSS pixel (default 1)
   --user-agent <str>           initial User-Agent override
-  --proxy <url>                HTTP forward proxy for the session
+  --proxy <url>                HTTP forward proxy for the session (env HTTP_PROXY/HTTPS_PROXY)
+  --proxy-bypass <list>        comma-separated proxy bypass list (env NO_PROXY)
   --idle-timeout <secs>        daemon idle auto-shutdown seconds (default 1800)
 ";
 
@@ -95,6 +96,7 @@ const AGENT_COMMANDS: &[&str] = &[
     "is",
     "wait",
     "eval",
+    "js",
     "screenshot",
     "pdf",
     "tab",
@@ -132,13 +134,15 @@ fn find_command_token(args: &[String]) -> Option<&str> {
         let a = args[i].as_str();
         if matches!(
             a,
-            "--session"
+            "-s"
+                | "--session"
                 | "--ws"
                 | "--viewport"
                 | "--device-scale-factor"
                 | "--dpr"
                 | "--user-agent"
                 | "--proxy"
+                | "--proxy-bypass"
                 | "--profile"
                 | "--profile-dir"
                 | "--allowed-origins"
@@ -166,6 +170,7 @@ fn find_command_token(args: &[String]) -> Option<&str> {
 struct ParsedGlobal {
     init: SessionInitConfig,
     explicit_security: Option<SecurityConfig>,
+    explicit_init: Option<ExplicitInitOptions>,
     out: OutputOptions,
     timeout: Option<u64>,
     cmd: String,
@@ -173,6 +178,7 @@ struct ParsedGlobal {
 }
 
 fn parse_global(args: &[String]) -> Result<ParsedGlobal, String> {
+    let fence_env = env_bool("PYRO_FENCE");
     let mut init = SessionInitConfig {
         session: std::env::var("PYRO_SESSION")
             .or_else(|_| std::env::var("AGENT_BROWSER_SESSION"))
@@ -188,16 +194,19 @@ fn parse_global(args: &[String]) -> Result<ParsedGlobal, String> {
             file_roots: env_csv("PYRO_FILE_ROOTS"),
             caps: std::env::var("PYRO_CAPS").ok().filter(|s| !s.is_empty()),
             isolated: env_bool("PYRO_ISOLATED"),
+            fence: fence_env,
         },
         ..Default::default()
     };
 
     let mut explicit_sec = SecurityConfig::default();
     let mut has_explicit_sec = false;
+    let mut explicit_init = ExplicitInitOptions::default();
+    let mut has_explicit_init = false;
 
     let mut out = OutputOptions {
         json: false,
-        fence: env_bool("PYRO_FENCE"),
+        fence: fence_env,
     };
     let mut timeout: Option<u64> = None;
     let mut cmd: Option<String> = None;
@@ -208,19 +217,22 @@ fn parse_global(args: &[String]) -> Result<ParsedGlobal, String> {
         let a = args[i].as_str();
         // Global flags accepted anywhere (before or after command).
         match a {
-            "--session" => {
+            "-s" | "--session" => {
                 i += 1;
-                init.session = next_val(args, i, "--session")?;
+                init.session = next_val(args, i, a)?;
             }
             "--json" => {
-                // Note: `network route --json` means JSON body; keep `--json` in rest if cmd == "network".
-                if cmd.as_deref() == Some("network") {
+                // Note: `network route --json` means JSON body; keep `--json` in rest for `network route`.
+                if cmd.as_deref() == Some("network") && rest.first().map(String::as_str) == Some("route") {
                     rest.push(a.to_string());
                 } else {
                     out.json = true;
                 }
             }
-            "--fence" => out.fence = true,
+            "--fence" => {
+                out.fence = true;
+                init.security.fence = true;
+            }
             "--ws" => {
                 i += 1;
                 init.ws = Some(next_val(args, i, "--ws")?);
@@ -229,20 +241,39 @@ fn parse_global(args: &[String]) -> Result<ParsedGlobal, String> {
             "--viewport" => {
                 i += 1;
                 let v = next_val(args, i, "--viewport")?;
-                init.viewport = Some(parse_viewport(&v)?);
+                let vp = parse_viewport(&v)?;
+                init.viewport = Some(vp);
+                explicit_init.viewport = Some(vp);
+                has_explicit_init = true;
             }
             "--device-scale-factor" => {
                 i += 1;
                 let v = next_val(args, i, "--device-scale-factor")?;
-                init.device_scale_factor = Some(v.parse().map_err(|_| format!("invalid dpr '{v}'"))?);
+                let dpr = v.parse().map_err(|_| format!("invalid dpr '{v}'"))?;
+                init.device_scale_factor = Some(dpr);
+                explicit_init.device_scale_factor = Some(dpr);
+                has_explicit_init = true;
             }
             "--user-agent" => {
                 i += 1;
-                init.user_agent = Some(next_val(args, i, "--user-agent")?);
+                let ua = next_val(args, i, "--user-agent")?;
+                init.user_agent = Some(ua.clone());
+                explicit_init.user_agent = Some(ua);
+                has_explicit_init = true;
             }
             "--proxy" => {
                 i += 1;
-                init.proxy = Some(next_val(args, i, "--proxy")?);
+                let p = next_val(args, i, "--proxy")?;
+                init.proxy = Some(p.clone());
+                explicit_init.proxy = Some(p);
+                has_explicit_init = true;
+            }
+            "--proxy-bypass" => {
+                i += 1;
+                let b = next_val(args, i, "--proxy-bypass")?;
+                init.proxy_bypass = Some(b.clone());
+                explicit_init.proxy_bypass = Some(b);
+                has_explicit_init = true;
             }
             "--profile" => {
                 i += 1;
@@ -323,10 +354,24 @@ fn parse_global(args: &[String]) -> Result<ParsedGlobal, String> {
         i += 1;
     }
 
+    if init.proxy.is_none() {
+        let (env_proxy, env_bypass) = env_proxy_strings();
+        init.proxy = env_proxy;
+        if init.proxy_bypass.is_none() {
+            init.proxy_bypass = env_bypass;
+        }
+    } else if init.proxy.as_deref() == Some("direct://") {
+        init.proxy = None;
+    } else if init.proxy_bypass.is_none() {
+        let (_, env_bypass) = env_proxy_strings();
+        init.proxy_bypass = env_bypass;
+    }
+
     let cmd = cmd.ok_or_else(|| "missing command".to_string())?;
     Ok(ParsedGlobal {
         init,
         explicit_security: has_explicit_sec.then_some(explicit_sec),
+        explicit_init: has_explicit_init.then_some(explicit_init),
         out,
         timeout,
         cmd,
@@ -354,7 +399,7 @@ fn dispatch(args: &[String]) -> ExitCode {
         Ok(v) => v,
         Err(e) => {
             if parsed.out.json {
-                println!("{}", json!({ "ok": false, "exitCode": 2, "error": e }));
+                write_stdout_line(json!({ "ok": false, "exitCode": 2, "error": e }));
             } else {
                 eprintln!("pyro {}: {e}", parsed.cmd);
             }
@@ -362,10 +407,12 @@ fn dispatch(args: &[String]) -> ExitCode {
         }
     };
 
+    let cmd_name = if parsed.cmd == "js" { "eval" } else { parsed.cmd.as_str() };
     run_command(
         &parsed.init,
         parsed.explicit_security,
-        &parsed.cmd,
+        parsed.explicit_init,
+        cmd_name,
         cmd_args,
         &parsed.out,
     )
@@ -593,7 +640,7 @@ pub fn build_command_args(cmd: &str, rest: &[String], timeout: Option<u64>) -> R
                 i += 1;
             }
         }
-        "eval" => {
+        "eval" | "js" => {
             if rest.is_empty() {
                 return Err("eval requires a JS expression".into());
             }
@@ -605,6 +652,16 @@ pub fn build_command_args(cmd: &str, rest: &[String], timeout: Option<u64>) -> R
                 match rest[i].as_str() {
                     "--full" | "--full-page" => { obj.insert("full".into(), json!(true)); }
                     "--annotate" => { obj.insert("annotate".into(), json!(true)); }
+                    "--settle-animations" => { obj.insert("settleAnimations".into(), json!(true)); }
+                    "--animations" => {
+                        i += 1;
+                        let v = next_val(rest, i, "--animations")?;
+                        match v.as_str() {
+                            "disabled" => { obj.insert("settleAnimations".into(), json!(true)); }
+                            "allow" => { obj.insert("settleAnimations".into(), json!(false)); }
+                            _ => return Err(format!("invalid --animations '{v}' (expected allow|disabled)")),
+                        }
+                    }
                     "--clip" => {
                         i += 1;
                         obj.insert("clip".into(), json!(next_val(rest, i, "--clip")?));
@@ -696,12 +753,20 @@ pub fn build_command_args(cmd: &str, rest: &[String], timeout: Option<u64>) -> R
                     match rest[i].as_str() {
                         "--clear" => { obj.insert("clear".into(), json!(true)); }
                         "--abort" => { obj.insert("abort".into(), json!(true)); }
-                        "--json" => { obj.insert("jsonBody".into(), json!(true)); }
+                        "--json" if sub == "route" => { obj.insert("jsonBody".into(), json!(true)); }
                         "--status" => {
                             i += 1;
                             let v = next_val(rest, i, "--status")?;
-                            let st: u64 = v.parse().map_err(|_| format!("invalid status '{v}'"))?;
-                            obj.insert("status".into(), json!(st));
+                            if sub == "route" {
+                                let st: u64 = v.parse().map_err(|_| format!("invalid status '{v}'"))?;
+                                obj.insert("status".into(), json!(st));
+                            } else {
+                                obj.insert("status".into(), json!(v));
+                            }
+                        }
+                        "--type" => {
+                            i += 1;
+                            obj.insert("type".into(), json!(next_val(rest, i, "--type")?));
                         }
                         "--body" => {
                             i += 1;
@@ -924,4 +989,98 @@ fn env_bool(key: &str) -> bool {
         std::env::var(key).ok().as_deref(),
         Some("1") | Some("true") | Some("yes")
     )
+}
+
+fn env_proxy_strings() -> (Option<String>, Option<String>) {
+    fn first_env(keys: &[&str]) -> Option<String> {
+        for k in keys {
+            if let Ok(v) = std::env::var(k) {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+        None
+    }
+    let proxy = first_env(&["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"]);
+    let no_proxy = first_env(&["no_proxy", "NO_PROXY"]);
+    (proxy, no_proxy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strs(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn short_session_flag_and_js_alias() {
+        let p = parse_global(&strs(&["-s", "mysess", "js", "1+1"])).unwrap();
+        assert_eq!(p.init.session, "mysess");
+        assert_eq!(p.cmd, "js");
+        let args = build_command_args(&p.cmd, &p.rest, p.timeout).unwrap();
+        assert_eq!(args["expression"], "1+1");
+    }
+
+    #[test]
+    fn network_requests_filters_and_json_flag() {
+        let p = parse_global(&strs(&[
+            "network", "requests", "--status", "4xx", "--type", "xhr", "--json",
+        ]))
+        .unwrap();
+        assert!(p.out.json);
+        let args = build_command_args(&p.cmd, &p.rest, p.timeout).unwrap();
+        assert_eq!(args["sub"], "requests");
+        assert_eq!(args["status"], "4xx");
+        assert_eq!(args["type"], "xhr");
+        assert!(args.get("jsonBody").is_none());
+
+        let route = parse_global(&strs(&[
+            "network", "route", "https://a.test", "--status", "200", "--json",
+        ]))
+        .unwrap();
+        assert!(!route.out.json);
+        let rargs = build_command_args(&route.cmd, &route.rest, route.timeout).unwrap();
+        assert_eq!(rargs["sub"], "route");
+        assert_eq!(rargs["status"], 200);
+        assert_eq!(rargs["jsonBody"], true);
+    }
+
+    #[test]
+    fn screenshot_animations_flags() {
+        let a = build_command_args("screenshot", &strs(&["out.png", "--animations", "disabled"]), None)
+            .unwrap();
+        assert_eq!(a["settleAnimations"], true);
+        let b = build_command_args("screenshot", &strs(&["out.png", "--settle-animations"]), None)
+            .unwrap();
+        assert_eq!(b["settleAnimations"], true);
+        let c = build_command_args("screenshot", &strs(&["out.png", "--animations", "allow"]), None)
+            .unwrap();
+        assert_eq!(c["settleAnimations"], false);
+        assert!(build_command_args("screenshot", &strs(&["--animations", "bad"]), None).is_err());
+    }
+
+    #[test]
+    fn fence_and_proxy_bypass_recorded_in_init() {
+        let p = parse_global(&strs(&[
+            "--fence",
+            "--proxy",
+            "http://127.0.0.1:8080",
+            "--proxy-bypass",
+            "*.local",
+            "get",
+            "url",
+        ]))
+        .unwrap();
+        assert!(p.out.fence);
+        assert!(p.init.security.fence);
+        assert_eq!(p.init.proxy.as_deref(), Some("http://127.0.0.1:8080"));
+        assert_eq!(p.init.proxy_bypass.as_deref(), Some("*.local"));
+        let exp = p.explicit_init.unwrap();
+        assert_eq!(exp.proxy.as_deref(), Some("http://127.0.0.1:8080"));
+        assert_eq!(exp.proxy_bypass.as_deref(), Some("*.local"));
+    }
 }
