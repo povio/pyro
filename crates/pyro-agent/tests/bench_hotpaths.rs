@@ -374,6 +374,7 @@ fn bench_hotpaths() {
             cmd: "snapshot".into(),
             args: json!({ "interactive": true }),
             explicit_security: None,
+            explicit_init: None,
             cwd: None,
             want_data: true,
         };
@@ -394,6 +395,7 @@ fn bench_hotpaths() {
             cmd: "snapshot".into(),
             args: json!({ "interactive": true }),
             explicit_security: None,
+            explicit_init: None,
             cwd: None,
             want_data: false,
         };
@@ -416,6 +418,7 @@ fn bench_hotpaths() {
             cmd: "eval".into(),
             args: json!({ "expression": "__bench_network_burst__" }),
             explicit_security: None,
+            explicit_init: None,
             cwd: None,
             want_data: true,
         };
@@ -434,6 +437,7 @@ fn bench_hotpaths() {
                 cmd: "network".into(),
                 args: json!({ "sub": "requests", "clear": true }),
                 explicit_security: None,
+                explicit_init: None,
                 cwd: None,
                 want_data: false,
             })
@@ -449,6 +453,7 @@ fn bench_hotpaths() {
             cmd: "eval".into(),
             args: json!({ "expression": "__bench_noisy_events__" }),
             explicit_security: None,
+            explicit_init: None,
             cwd: None,
             want_data: true,
         };
