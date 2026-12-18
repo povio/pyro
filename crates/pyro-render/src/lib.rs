@@ -2112,6 +2112,11 @@ impl Renderer {
     }
 
     fn invalidate_fb(&mut self, page: u64) {
+        // Whatever invalidates the framebuffer, the fast changes judged since the last paint
+        // no longer describe the document (`sync_dom_fast` records its own after this).
+        if let Some(m) = self.mirrors.get_mut(&page) {
+            m.pending_tile = mirror::PendingTile::Poisoned;
+        }
         if self.cached_fb.as_ref().is_some_and(|fb| fb.page == page) {
             self.cached_fb = None;
         }
@@ -2148,6 +2153,15 @@ impl Renderer {
     /// animated element, keyed as the page's tree. Elements left out lose
     /// theirs.
     pub fn set_animations(&mut self, page: u64, frame: Arc<AnimationFrame>) {
+        // An empty frame over a document with no animated values (and none pending) changes
+        // nothing (`apply_animations` returns at once): the framebuffer stays what it was, as
+        // does the dirty tile's bookkeeping. Every sync of a page brings such a frame.
+        if frame.is_empty()
+            && self.animations.get(&page).is_none()
+            && self.mirrors.get(&page).is_some_and(|m| !m.doc.has_sampled_animations())
+        {
+            return;
+        }
         self.invalidate_fb(page);
         self.animations.insert(page, frame);
     }
@@ -2651,6 +2665,16 @@ impl Renderer {
 
     /// Whether `page` currently has a persistent Blitz mirror.
     #[inline]
+    /// Forgets that `page`'s live framebuffer (on the render thread, not this one) holds its last
+    /// viewport paint: the next [`Self::try_paint_live_viewport_dirty`] declines, and a full paint
+    /// refills it. For when the render thread dropped it (idle) or another job replaced it.
+    pub fn clear_live_fb_meta(&mut self, page: u64) {
+        if let Some(m) = self.mirrors.get_mut(&page) {
+            m.live_fb_meta = None;
+            m.pending_tile = mirror::PendingTile::Poisoned;
+        }
+    }
+
     pub fn has_mirror(&self, page: u64) -> bool {
         self.mirrors.get(&page).is_some()
     }
@@ -3480,12 +3504,38 @@ impl Renderer {
         style_only: bool,
         anchors: &[(u64, u64)],
     ) -> Result<Timings, RenderError> {
+        let prev_pending = self.mirrors.get(&page).map(|m| m.pending_tile);
         self.invalidate_fb(page);
         let started = Instant::now();
         let mut timings = Timings::default();
         let m = self.mirrors.get_mut(&page).ok_or(RenderError::NoElement)?;
         let vp_changed = update_mirror_viewport(m, viewport);
-        let mut fast_style_tracked: Option<(u64, Vec<blitz_dom::NodeId>, Vec<(blitz_dom::NodeId, usize, bool)>)> = None;
+        // The dirty tile of these changes is judged here, around their style and layout: a task's
+        // end syncs the document (resources its styles ask for) before the next frame's paint,
+        // which then sees the changes only as already applied. Full layout syncs and style-only
+        // ones alike; the paint adds what it still resolves.
+        let dpr_t = viewport.2.clamp(0.1, 16.0);
+        let scroll_t = {
+            let at = m.doc.viewport_scroll();
+            (at.x, at.y)
+        };
+        let pending_tracked = match (prev_pending, m.live_fb_meta) {
+            (Some(mirror::PendingTile::Clean(_)), Some(meta))
+                if !vp_changed
+                    && !changes.is_empty()
+                    && changes.len() <= 16
+                    && meta.scroll_x_bits == scroll_t.0.to_bits()
+                    && meta.scroll_y_bits == scroll_t.1.to_bits()
+                    && meta.dpr_bits == dpr_t.to_bits() =>
+            {
+                track_fast_targets(m, changes, dpr_t, scroll_t).map(|(tracked, mutated)| {
+                    let styles = collect_dirty_tracked_styles(&m.doc, &mutated);
+                    (tracked, mutated, styles, blitz_restyles())
+                })
+            }
+            _ => None,
+        };
+        let mut fast_style_tracked: Option<(u64, Vec<blitz_dom::NodeId>, DirtyTrackedStyles)> = None;
         if !vp_changed
             && style_only
             && m.live_fb_meta.is_some()
@@ -3510,9 +3560,11 @@ impl Renderer {
         m.set_popover_anchors(anchors);
         m.doc.clear_content_visibility_forcing();
         self.apply_animations(page);
+        let mut interaction_changed = false;
         if let Some(states) = self.pending_interaction.remove(&page) {
             if self.apply_interaction_to_mirror(page, states) {
                 fast_style_tracked = None;
+                interaction_changed = true;
             }
         }
         let need_layout = !style_only
@@ -3561,6 +3613,31 @@ impl Renderer {
             sync_profile::record(mirrored, total.saturating_sub(mirrored + resolved), resolved);
             timings.layout = total.saturating_sub(fetch);
         }
+        if let (Some(mirror::PendingTile::Clean(before)), Some((tracked, mutated, styles, pre_restyles))) =
+            (prev_pending, pending_tracked)
+        {
+            if let Some(m) = self.mirrors.get_mut(&page) {
+                let delta = blitz_restyles().saturating_sub(pre_restyles);
+                let judged = fast_subtree_styles_safe(&m.doc, &styles, &mutated, delta)
+                    .then(|| verify_fast_targets(m, &tracked, dpr_t, scroll_t))
+                    .flatten();
+                m.pending_tile = match judged {
+                    Some(now) => mirror::PendingTile::Clean(match (before, now) {
+                        (Some(a), Some(b)) => Some(a.union(b)),
+                        (a, b) => a.or(b),
+                    }),
+                    None => mirror::PendingTile::Poisoned,
+                };
+            }
+        } else if let (true, false, false, Some(prev)) =
+            (changes.is_empty(), vp_changed, interaction_changed, prev_pending)
+        {
+            // (No changes, for a style, layout or anchor pass, leave the fast changes judged since
+            // the last paint as they were, as an empty `sync_delta` does.)
+            if let Some(m) = self.mirrors.get_mut(&page) {
+                m.pending_tile = prev;
+            }
+        }
         Ok(timings)
     }
 
@@ -3582,6 +3659,9 @@ impl Renderer {
         style_only: bool,
         anchors: &[(u64, u64)],
     ) -> Result<Timings, RenderError> {
+        // (A delta of nothing, for a style or interaction pass, leaves the fast changes judged
+        // since the last paint as they were.)
+        let prev_pending = self.mirrors.get(&page).map(|m| m.pending_tile);
         self.invalidate_fb(page);
         let started = Instant::now();
         let mut timings = Timings::default();
@@ -3600,9 +3680,9 @@ impl Renderer {
             }
         }
         self.apply_animations(page);
-        if let Some(states) = self.pending_interaction.remove(&page) {
-            self.apply_interaction_to_mirror(page, states);
-        }
+        // (An interaction that changed something poisons the pending tile: kept so below.)
+        let interaction_changed =
+            self.pending_interaction.remove(&page).is_some_and(|states| self.apply_interaction_to_mirror(page, states));
         // (Scroll-driven animations' values follow the layout: a style read lays the document out
         // too, else a new view timeline subject samples the last layout, which lacks it. So do the
         // active scroll marker's and the buttons' states.)
@@ -3642,6 +3722,11 @@ impl Renderer {
             let total = started.elapsed();
             sync_profile::record(mirrored, total.saturating_sub(mirrored + resolved), resolved);
             timings.layout = total.saturating_sub(fetch);
+        }
+        if let (true, false, Some(prev)) = (ops.is_empty(), interaction_changed, prev_pending) {
+            if let Some(m) = self.mirrors.get_mut(&page) {
+                m.pending_tile = prev;
+            }
         }
         Ok(timings)
     }
@@ -3716,7 +3801,14 @@ impl Renderer {
         };
         let changed = self.mark_interaction(page, hovered, focused) || changed;
         // (The selection moved relevance: laid out again, as a focus does.)
-        self.cv_selection_changed.remove(&page) || changed
+        let changed = self.cv_selection_changed.remove(&page) || changed;
+        if changed {
+            // (Hover, focus and the like restyle outside the fast changes' elements.)
+            if let Some(m) = self.mirrors.get_mut(&page) {
+                m.pending_tile = mirror::PendingTile::Poisoned;
+            }
+        }
+        changed
     }
 
     fn apply_interaction_to_mirror(&mut self, page: u64, states: InteractionStates) -> bool {
@@ -6897,6 +6989,34 @@ impl Renderer {
         tile: DirtyTile,
         f: impl FnOnce(&RgbaImage) -> R,
     ) -> Result<(R, u64, Timings), RenderError> {
+        let (_, out_hash, timings) = self.raster_dirty_tile_in_place(tile)?;
+        let mut fb_owned = self.live_fb.take().expect("checked by raster_dirty_tile_in_place");
+        let image = RgbaImage {
+            width: fb_owned.width,
+            height: fb_owned.height,
+            data: std::mem::take(&mut fb_owned.pixels),
+        };
+        let res = f(&image);
+        fb_owned.pixels = image.data;
+        self.live_fb = Some(fb_owned);
+        Ok((res, out_hash, timings))
+    }
+
+    /// Rasterizes a `DirtyTile` onto `self.cpu_dirty`, blits it into `self.live_fb`,
+    /// and returns the updated full-viewport `RgbaImage`.
+    pub fn raster_dirty_tile(&mut self, tile: DirtyTile) -> Result<(RgbaImage, u64, Timings), RenderError> {
+        let mut scratch = std::mem::take(&mut self.scratch_rgba);
+        let (image, hash, timings) = self.raster_dirty_tile_with(tile, |image| {
+            scratch.resize(image.data.len(), 0);
+            scratch.copy_from_slice(&image.data);
+            RgbaImage { width: image.width, height: image.height, data: scratch }
+        })?;
+        Ok((image, hash, timings))
+    }
+
+    /// [`Self::raster_dirty_tile`] without the copy out of `self.live_fb`:
+    /// the framebuffer's hash before and after, and the timings.
+    pub fn raster_dirty_tile_in_place(&mut self, tile: DirtyTile) -> Result<(u64, u64, Timings), RenderError> {
         let fb = self
             .live_fb
             .as_mut()
@@ -6904,6 +7024,7 @@ impl Renderer {
             .ok_or_else(|| RenderError::BadArea("live framebuffer cache miss".into()))?;
         let scroll_dy = tile.scroll_delta.1;
         let (dx0, dy0, dw, dh) = tile.rect;
+        let base_hash = fb.scene_hash;
         let mut timings = tile.timings;
         if scroll_dy != 0 || (dw > 0 && dh > 0) {
             let t_raster = Instant::now();
@@ -6952,32 +7073,35 @@ impl Renderer {
             fb.jpeg_bands = None;
             timings.raster = t_raster.elapsed();
         }
-        let out_hash = fb.scene_hash;
-        let mut fb_owned = self.live_fb.take().expect("checked above");
-        let image = RgbaImage {
-            width: fb_owned.width,
-            height: fb_owned.height,
-            data: std::mem::take(&mut fb_owned.pixels),
-        };
-        let res = f(&image);
-        fb_owned.pixels = image.data;
-        self.live_fb = Some(fb_owned);
-        Ok((res, out_hash, timings))
+        Ok((base_hash, fb.scene_hash, timings))
     }
 
-    /// Rasterizes a `DirtyTile` onto `self.cpu_dirty`, blits it into `self.live_fb`,
-    /// and returns the updated full-viewport `RgbaImage`.
-    pub fn raster_dirty_tile(&mut self, tile: DirtyTile) -> Result<(RgbaImage, u64, Timings), RenderError> {
-        let mut scratch = std::mem::take(&mut self.scratch_rgba);
-        let res = self.raster_dirty_tile_with(tile, |image| {
-            scratch.resize(image.data.len(), 0);
-            scratch.copy_from_slice(&image.data);
-            RgbaImage { width: image.width, height: image.height, data: scratch }
-        });
-        match res {
-            Ok((image, hash, timings)) => Ok((image, hash, timings)),
-            Err(e) => Err(e),
+    /// A live viewport paint into `self.live_fb`, nothing copied out
+    /// ([`worker::Job::RasterLive`]): the framebuffer's hash before (a dirty
+    /// tile only) and after, the damage in device pixels and the timings.
+    #[allow(clippy::type_complexity)]
+    pub fn raster_live(
+        &mut self,
+        paint: LiveCapturePaint,
+    ) -> Result<(Option<u64>, u64, (u32, u32, u32, u32), Timings), String> {
+        match paint {
+            LiveCapturePaint::Full { page, painted } => {
+                let (width, height) = (painted.width, painted.height);
+                let (image, scene_hash, timings) = self.raster_live_capture(painted, Backend::Cpu, Some(page));
+                self.recycle_rgba(image.data);
+                Ok((None, scene_hash, (0, 0, width, height), timings))
+            }
+            LiveCapturePaint::Tile(tile) => {
+                let damage = tile.rect;
+                let (base, hash, timings) = self.raster_dirty_tile_in_place(tile).map_err(|e| e.to_string())?;
+                Ok((Some(base), hash, damage, timings))
+            }
         }
+    }
+
+    /// `self.live_fb`'s pixels (straight RGBA8), width and height.
+    pub fn live_fb_pixels(&self) -> Option<(&[u8], u32, u32)> {
+        self.live_fb.as_ref().map(|fb| (fb.pixels.as_slice(), fb.width, fb.height))
     }
 
     /// Tries to produce a `DirtyTile` for an `Area::Viewport` capture directly from the
@@ -7011,12 +7135,18 @@ impl Renderer {
         let m = self.mirrors.get_mut(&page)?;
         let meta = m.live_fb_meta?;
         let current_geo_gen = m.doc.root_node().tree().geometry_generation();
+        // Changes a sync already applied and judged (`sync_dom_fast`) moved the geometry
+        // generation without moving a box they repaint; the paint re-checks those boxes below.
+        let pending = match m.pending_tile {
+            mirror::PendingTile::Clean(rect) if already_style_synced => Some(rect),
+            _ => None,
+        };
         if meta.width != w
             || meta.height != h
             || meta.dpr_bits != dpr.to_bits()
             || meta.scroll_x_bits != opts.scroll_x.to_bits()
             || meta.background != opts.background
-            || meta.geometry_generation != current_geo_gen
+            || (meta.geometry_generation != current_geo_gen && pending.is_none())
             || meta.sheet_generation != sheet_generation
             || m.doc.has_animated_images()
         {
@@ -7133,7 +7263,7 @@ impl Renderer {
         if changes.is_empty() || changes.len() > 16 {
             return None;
         }
-        if already_style_synced && !m.last_fast_style_only_safe {
+        if already_style_synced && pending.is_none() {
             return None;
         }
         let started = Instant::now();
@@ -7193,7 +7323,7 @@ impl Renderer {
         let tracked_styles = if !already_style_synced {
             collect_dirty_tracked_styles(&m.doc, &mutated_els)
         } else {
-            Vec::new()
+            DirtyTrackedStyles::default()
         };
         let pre_restyles = blitz_restyles();
         if !already_style_synced {
@@ -7209,7 +7339,7 @@ impl Renderer {
         let post_restyles = blitz_restyles();
         let restyle_delta = post_restyles.saturating_sub(pre_restyles);
         let style_safe = if already_style_synced {
-            m.last_fast_style_only_safe
+            pending.is_some()
         } else {
             fast_subtree_styles_safe(&m.doc, &tracked_styles, &mutated_els, restyle_delta)
         };
@@ -7250,6 +7380,10 @@ impl Renderer {
                 true
             });
 
+        // What the syncs before this paint changed on screen comes with the boxes judged now.
+        if let Some(Some(synced)) = pending {
+            dirty = Some(dirty.map_or(synced, |d| d.union(synced)));
+        }
         if safe {
             if let Some(dirty_rect) = dirty {
                 let dx0 = dirty_rect.x0.floor().max(0.0).min(w as f64) as u32;
@@ -7260,6 +7394,7 @@ impl Renderer {
                 let dh = dy1.saturating_sub(dy0);
                 if dw == 0 || dh == 0 {
                     m.doc.set_viewport_scroll(prev_scroll);
+                    m.pending_tile = mirror::PendingTile::Clean(None);
                     m.live_fb_meta = Some(LiveFbMeta {
                         dom_version,
                         sheet_generation,
@@ -7312,6 +7447,7 @@ impl Renderer {
                     m.doc.set_viewport_scroll(prev_scroll);
                     let tile_hash = scene_hash(&scene, dw, dh, &mut self.blob_hashes);
                     let new_geo_gen = m.doc.root_node().tree().geometry_generation();
+                    m.pending_tile = mirror::PendingTile::Clean(None);
                     m.live_fb_meta = Some(LiveFbMeta {
                         dom_version,
                         sheet_generation,
@@ -7356,6 +7492,7 @@ impl Renderer {
     ) {
         if let Some(m) = self.mirrors.get_mut(&page) {
             let dpr = opts.dpr.clamp(0.1, 16.0);
+            m.pending_tile = mirror::PendingTile::Clean(None);
             m.live_fb_meta = Some(LiveFbMeta {
                 width: painted.width,
                 height: painted.height,
@@ -7808,7 +7945,7 @@ impl Renderer {
             }
             _ => {
                 let threads =
-                    if width as usize * height as usize >= THREADED_RASTER_PIXELS { raster_threads() } else { 0 };
+                    if width as usize * height as usize >= threaded_raster_pixels() { raster_threads() } else { 0 };
                 let slot = if threads > 0 { &mut self.cpu_threaded } else { &mut self.cpu };
                 let r = ensure_cpu(slot, width, height, threads);
                 r.set_text_aliasing_threshold((!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD));
@@ -9813,7 +9950,32 @@ fn style_is_dirty_safe(style: &style::properties::ComputedValues, is_target: boo
 }
 
 /// Captures `(node_id, style_ptr, had_bg_image)` for every node in `mutated_els`'s subtrees.
-fn collect_dirty_tracked_styles(
+/// The styles a dirty tile's safety is judged by, as they were before its changes applied.
+#[derive(Default)]
+struct DirtyTrackedStyles {
+    /// `(node, style, had a background image)` of the mutated elements and their descendants.
+    subtree: Vec<(blitz_dom::NodeId, usize, bool)>,
+    /// `(node, style)` of the mutated elements' ancestors: the style traversal visits them on
+    /// its way down, and must leave them as they were.
+    ancestors: Vec<(blitz_dom::NodeId, usize)>,
+}
+
+fn collect_dirty_tracked_styles(doc: &blitz_dom::BaseDocument, mutated_els: &[blitz_dom::NodeId]) -> DirtyTrackedStyles {
+    let mut ancestors: Vec<(blitz_dom::NodeId, usize)> = Vec::new();
+    for &el_id in mutated_els {
+        let mut cur = doc.get_node(el_id).and_then(|n| n.parent);
+        while let Some(id) = cur {
+            let Some(node) = doc.get_node(id) else { break };
+            if node.element_data().is_some() && !mutated_els.contains(&id) && !ancestors.iter().any(|&(a, _)| a == id) {
+                ancestors.push((id, node.primary_styles().map_or(0, |s| (&*s) as *const _ as usize)));
+            }
+            cur = node.parent;
+        }
+    }
+    DirtyTrackedStyles { subtree: collect_dirty_subtree_styles(doc, mutated_els), ancestors }
+}
+
+fn collect_dirty_subtree_styles(
     doc: &blitz_dom::BaseDocument,
     mutated_els: &[blitz_dom::NodeId],
 ) -> Vec<(blitz_dom::NodeId, usize, bool)> {
@@ -9848,19 +10010,39 @@ fn collect_dirty_tracked_styles(
 /// ancestor selector invalidated an untracked node outside the dirty region).
 fn fast_subtree_styles_safe(
     doc: &blitz_dom::BaseDocument,
-    tracked_styles: &[(blitz_dom::NodeId, usize, bool)],
+    tracked_styles: &DirtyTrackedStyles,
     mutated_els: &[blitz_dom::NodeId],
     restyle_delta: u64,
 ) -> bool {
     if mutated_els.is_empty() {
         return restyle_delta == 0;
     }
+    // The traversal's way down to the mutated elements: visited, and styled as before. An
+    // ancestor outside the subtree that is not a tile's to repaint has no slack: one whose
+    // style changed (a `:has()` rule) refuses the tile, and any node visited beyond these and
+    // the subtree's own (a sibling, a popover) exceeds the count below.
     let mut known_inside_styled = 0u64;
-    for &(nid, old_ptr, had_bg) in tracked_styles {
+    for &(nid, old_ptr) in &tracked_styles.ancestors {
+        if tracked_styles.subtree.iter().any(|&(id, ..)| id == nid) {
+            continue;
+        }
+        let Some(node) = doc.get_node(nid) else {
+            return false;
+        };
+        if node.primary_styles().map_or(0, |s| (&*s) as *const _ as usize) != old_ptr {
+            return false;
+        }
+        known_inside_styled += 1;
+    }
+    for &(nid, old_ptr, had_bg) in &tracked_styles.subtree {
         let Some(node) = doc.get_node(nid) else {
             return false;
         };
         let Some(style) = node.primary_styles() else {
+            // A node that has no style of its own, before and after (a text node).
+            if old_ptr == 0 && node.element_data().is_none() {
+                continue;
+            }
             return false;
         };
         if !style_is_dirty_safe(&style, mutated_els.contains(&nid)) {
@@ -9999,10 +10181,94 @@ fn find_safe_inline_root(doc: &blitz_dom::BaseDocument, text_id: blitz_dom::Node
     inline_root
 }
 
+/// A node a fast change repaints: it, whether it is an inline root, its layout size and
+/// location, its bounds and its ink on screen, as they were before the change.
+type FastTarget = (blitz_dom::NodeId, bool, (f32, f32), (f32, f32), Rect, Rect);
+
+/// The nodes `changes` repaint, as they are now, and the elements they mutate. `None`: a
+/// change is not one a dirty tile can show.
+fn track_fast_targets(
+    m: &mirror::Mirror,
+    changes: &[pyro_dom::snapshot::FastDomChange<'_>],
+    dpr: f64,
+    (scroll_x, scroll_y): (f64, f64),
+) -> Option<(Vec<FastTarget>, Vec<blitz_dom::NodeId>)> {
+    let mut tracked: Vec<FastTarget> = Vec::new();
+    let mut mutated_els: Vec<blitz_dom::NodeId> = Vec::new();
+    for change in changes {
+        let target_id = match *change {
+            pyro_dom::snapshot::FastDomChange::Text { key, .. } => {
+                let text_id = m.node(key)?;
+                let text_node = m.doc.get_node(text_id)?;
+                if text_node.text_data().is_none_or(|t| t.content.is_empty()) {
+                    return None;
+                }
+                find_safe_inline_root(&m.doc, text_id)?
+            }
+            pyro_dom::snapshot::FastDomChange::PlainElementAttrs { key, attrs, .. } => {
+                if attrs.iter().any(|a| matches!(&*a.name.local, "lang" | "start" | "reversed" | "value")) {
+                    return None;
+                }
+                let el_id = m.node(key)?;
+                if !mutated_els.contains(&el_id) {
+                    mutated_els.push(el_id);
+                }
+                find_safe_dirty_target(&m.doc, el_id)?
+            }
+            // (The text node itself is replaced: not judged as a tile; a full paint.)
+            pyro_dom::snapshot::FastDomChange::ReplaceSingleText { .. } => return None,
+        };
+        if tracked.iter().any(|t| t.0 == target_id) {
+            continue;
+        }
+        let node = m.doc.get_node(target_id)?;
+        let layout = *node.final_layout();
+        let bounds = element_bounds(&m.doc, target_id, dpr)?;
+        let ink = node_ink_screen_bbox(&m.doc, target_id, dpr, scroll_x, scroll_y)?;
+        tracked.push((
+            target_id,
+            node.flags.is_inline_root(),
+            (layout.size.width, layout.size.height),
+            (layout.location.x, layout.location.y),
+            bounds,
+            ink,
+        ));
+    }
+    Some((tracked, mutated_els))
+}
+
+/// After the change and its layout: the union of each target's ink before and now, or `None`
+/// when a target's layout, bounds or inline-root status moved (a tile cannot show that).
+fn verify_fast_targets(
+    m: &mirror::Mirror,
+    tracked: &[FastTarget],
+    dpr: f64,
+    (scroll_x, scroll_y): (f64, f64),
+) -> Option<Option<Rect>> {
+    let mut dirty: Option<Rect> = None;
+    for &(target_id, was_inline_root, old_size, old_loc, old_bounds, old_ink) in tracked {
+        let node = m.doc.get_node(target_id)?;
+        if node.flags.is_inline_root() != was_inline_root {
+            return None;
+        }
+        let layout = *node.final_layout();
+        if (layout.size.width, layout.size.height) != old_size || (layout.location.x, layout.location.y) != old_loc {
+            return None;
+        }
+        if element_bounds(&m.doc, target_id, dpr)? != old_bounds {
+            return None;
+        }
+        let u = old_ink.union(node_ink_screen_bbox(&m.doc, target_id, dpr, scroll_x, scroll_y)?);
+        dirty = Some(dirty.map_or(u, |d| d.union(u)));
+    }
+    Some(dirty)
+}
+
 /// Screen-space (viewport-scrolled) ink bounding box of `id` in device pixels,
 /// expanded for scrollable overflow, box-shadow, outline, text-shadow, and AA margin.
-/// Returns `None` if `id` or any containing block is `position: fixed` or has a
-/// non-finite transform.
+/// Returns `None` if `id` or any containing block is `position: fixed` while the viewport is
+/// scrolled (unscrolled, a fixed box is where its layout says, as any other; an app shell is
+/// often one fixed box around the whole page), or has a non-finite transform.
 fn node_ink_screen_bbox(
     doc: &blitz_dom::BaseDocument,
     id: blitz_dom::NodeId,
@@ -10019,6 +10285,7 @@ fn node_ink_screen_bbox(
         if current_node
             .primary_styles()
             .is_some_and(|s| s.get_box().position == style::computed_values::position::T::Fixed)
+            && (scroll_x != 0.0 || scroll_y != 0.0)
         {
             return None;
         }
@@ -10157,6 +10424,19 @@ fn media_type(print: bool) -> style::media_queries::MediaType {
 /// extra CPU and IPC contention, so 2M+ px frames use threads while 720p stays
 /// single-threaded.
 const THREADED_RASTER_PIXELS: usize = 2_000_000;
+
+/// [`THREADED_RASTER_PIXELS`], or `PYRO_THREADED_RASTER_PIXELS`: an interactive host with a few
+/// pages (Pyro Studio) rasterizes every frame on threads, since a frame's latency matters there
+/// more than the CPU spent on hand-offs.
+fn threaded_raster_pixels() -> usize {
+    static PIXELS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PIXELS.get_or_init(|| {
+        std::env::var("PYRO_THREADED_RASTER_PIXELS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(THREADED_RASTER_PIXELS)
+    })
+}
 
 /// Raster threads for large frames: `PYRO_RASTER_THREADS` (0: none, every
 /// frame on the render thread), else vello_cpu's default, one less than the

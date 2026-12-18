@@ -1,0 +1,47 @@
+# A sample GitHub Actions workflow: re-render the stale Demos of a repository on every push to
+# main and keep the videos as a build artifact. Copy it to `.github/workflows/` to use it
+# (it lives in docs/ here on purpose). Nothing is uploaded anywhere but the Actions artifact.
+#
+# `studio-demos` replays each demo (.pyro-studio/demos/**) against the app started below,
+# compares it with its last render and, with `render --stale`, exports script.json + captures
+# and runs the feature-video skill (bun render.mjs). Narration is the skill's edge-tts, which
+# needs the network and sends the narration text to Microsoft's speech service; use `--silent`
+# for a quiet preview track.
+name: demos
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  rerender:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - uses: dtolnay/rust-toolchain@stable
+      # Pyro and the studio CLI (or download a release build of both).
+      - run: cargo build --release -p pyro -p pyro-studio --bin studio-demos
+      - run: bun install --frozen-lockfile
+      - name: Start the app
+        run: |
+          bun run dev --port 5173 &
+          npx --yes wait-on http://127.0.0.1:5173
+      - name: Is any demo stale?
+        id: check
+        continue-on-error: true
+        run: |
+          target/release/studio-demos check \
+            --repo . --app-url http://127.0.0.1:5173/ --pyro target/release/pyro
+      - name: Re-render the stale demos
+        if: steps.check.outcome == 'failure'
+        run: |
+          target/release/studio-demos render --stale \
+            --repo . --app-url http://127.0.0.1:5173/ --pyro target/release/pyro \
+            --skill .claude/skills/feature-video --out demo-videos
+      - uses: actions/upload-artifact@v4
+        if: steps.check.outcome == 'failure'
+        with:
+          name: demo-videos
+          path: demo-videos/*/work/*.mp4

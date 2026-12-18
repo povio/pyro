@@ -1,0 +1,370 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pyro Studio · Agentic Builder Environment</title>
+<meta name="description" content="Pyro Studio is an ABE, an Agentic Builder Environment: one desktop tool where product, design, development and QA build the same app with agents. Everything follows the workspace, and everything is code in the repo.">
+<!--chrome:head-->
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Cpath%20d%3D%22M32%203c5%206%207%2011%203%2016-1-3-2-4-3-5-1%201-2%202-3%205-4-5-2-10%203-16z%22%20fill%3D%22%23dc1f26%22/%3E%3Cpath%20d%3D%22M5%2028%207%204q15%202%2022%2015z%22%20fill%3D%22%23fff4ec%22/%3E%3Cpath%20d%3D%22M10%2023l1.5-13q9%202%2013%209z%22%20fill%3D%22%23341109%22/%3E%3Cpath%20d%3D%22M59%2028%2057%204q-15%202-22%2015z%22%20fill%3D%22%23fff4ec%22/%3E%3Cpath%20d%3D%22M54%2023l-1.5-13q-9%202-13%209z%22%20fill%3D%22%23341109%22/%3E%3Cellipse%20cx%3D%2232%22%20cy%3D%2238%22%20rx%3D%2229%22%20ry%3D%2224%22%20fill%3D%22%23d9441f%22/%3E%3Cellipse%20cx%3D%2213%22%20cy%3D%2246%22%20rx%3D%229.5%22%20ry%3D%227.5%22%20fill%3D%22%23fff4ec%22/%3E%3Cellipse%20cx%3D%2251%22%20cy%3D%2246%22%20rx%3D%229.5%22%20ry%3D%227.5%22%20fill%3D%22%23fff4ec%22/%3E%3Cellipse%20cx%3D%2232%22%20cy%3D%2248%22%20rx%3D%2212.5%22%20ry%3D%229.5%22%20fill%3D%22%23fff4ec%22/%3E%3Cellipse%20cx%3D%2222%22%20cy%3D%2227.5%22%20rx%3D%225%22%20ry%3D%222.8%22%20fill%3D%22%23fff4ec%22/%3E%3Cellipse%20cx%3D%2242%22%20cy%3D%2227.5%22%20rx%3D%225%22%20ry%3D%222.8%22%20fill%3D%22%23fff4ec%22/%3E%3Ccircle%20cx%3D%2223%22%20cy%3D%2236%22%20r%3D%224.3%22%20fill%3D%22%231a0b08%22/%3E%3Ccircle%20cx%3D%2241%22%20cy%3D%2236%22%20r%3D%224.3%22%20fill%3D%22%231a0b08%22/%3E%3Cpath%20d%3D%22M27.5%2043q4.5-2.8%209%200-1.5%204-4.5%204.4-3-.4-4.5-4.4z%22%20fill%3D%22%231a0b08%22/%3E%3C/svg%3E">
+<script>(function(){try{var t=localStorage.getItem('pyro-studio-theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)}catch(e){}})();</script>
+<style>
+/* Shared by every page. Edit it in index.html, then run: bun docs/plans/studio/tools/sync-chrome.ts
+   VOICE a product presentation for the team and clients: plain, few colours
+   COLOUR graphite ground in dark, warm paper in light, Pyro red-orange from the panda logo, one colour per role
+   TYPE Inter, heavy and tight for headings; JetBrains Mono for branches, files and addresses */
+@font-face{font-family:Inter;font-style:normal;font-weight:100 900;font-display:swap;src:url(fonts/inter-latin.woff2) format("woff2")}
+@font-face{font-family:"JetBrains Mono";font-style:normal;font-weight:100 800;font-display:swap;src:url(fonts/jetbrains-mono-latin.woff2) format("woff2")}
+:root{color-scheme:light dark;--bg:light-dark(#fbfaf7,#0f1012);--bg2:light-dark(#f3f0ea,#16171a);--bg3:light-dark(#ffffff,#1c1d21);--ink:light-dark(#17181b,#f3efe9);--mute:light-dark(#5f5b55,#a7a29b);--line:light-dark(#e1dcd3,#2a2b2f);--fire:#e8501f;--fire-ink:light-dark(#c2410c,#ff8a4c);--pm:light-dark(#a16207,#f0b429);--de:light-dark(#be185d,#f472b6);--dv:light-dark(#1d4ed8,#60a5fa);--qa:light-dark(#15803d,#4ade80);--st:light-dark(#6d28d9,#a78bfa);--wx:light-dark(#0f766e,#2dd4bf);--shadow:light-dark(rgb(40 30 20/.14),rgb(0 0 0/.55));--hl:light-dark(#fdeee6,#2b1a13)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.55 Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow-x:clip}
+h1,h2,h3,h4{font-family:Inter,system-ui,sans-serif;font-weight:800;letter-spacing:-.035em;line-height:1.06;margin:0}
+h2{font-size:clamp(30px,4vw,48px);margin-bottom:14px}
+h3{font-size:22px;letter-spacing:-.025em;line-height:1.15}
+p{margin:0 0 14px;max-width:66ch}
+a{color:inherit}
+code,.mono{font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.86em;overflow-wrap:anywhere}
+.band{padding:clamp(44px,6.5vw,96px) max(5vw,16px)}
+.band.alt{background:var(--bg2)}
+.band.tight{padding-block:clamp(32px,4.5vw,60px)}
+.in{max-width:1240px;margin:0 auto}
+.lead{color:var(--mute);font-size:clamp(17px,1.5vw,19px)}
+nav.top{position:sticky;top:0;z-index:20;background:color-mix(in srgb,var(--bg) 90%,transparent);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border-bottom:1px solid var(--line);padding:10px max(5vw,16px)}
+nav.top .in{display:flex;align-items:center;gap:8px 16px;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:9px;font:700 16px Inter,system-ui,sans-serif;letter-spacing:-.02em;text-decoration:none;color:var(--ink)}
+.brand svg{width:28px;height:28px;flex:none}
+.abe-b{font-size:11px;font-weight:800;letter-spacing:.08em;line-height:1;padding:4px 6px 3px;border-radius:5px;background:var(--fire);color:#fff}
+.tabs{display:flex;gap:4px;margin-left:auto;flex-wrap:wrap}
+.tabs a{text-decoration:none;padding:7px 12px;border-radius:8px;color:var(--mute);font-size:14px;font-weight:500;white-space:nowrap}
+.tabs a:hover{color:var(--ink)}
+[data-page=index] .tabs [data-p=index],[data-page=model] .tabs [data-p=model],[data-page=plan] .tabs [data-p=plan],[data-page=stories] .tabs [data-p=stories]{background:var(--bg2);color:var(--ink);box-shadow:inset 0 0 0 1px var(--line)}
+.nav-act{display:flex;gap:8px;align-items:center}
+.btn{display:inline-flex;align-items:center;gap:8px;padding:12px 18px;border-radius:10px;font-weight:600;text-decoration:none;border:1px solid var(--line);background:var(--bg3);color:var(--ink);font-size:16px;line-height:1.2}
+.btn:hover{border-color:var(--mute)}
+.btn.p{background:var(--fire);border-color:var(--fire);color:#fff}
+.btn.p:hover{background:#d14415;border-color:#d14415}
+.btn.sm{padding:8px 13px;font-size:14px;border-radius:8px}
+.theme{display:grid;place-items:center;width:36px;height:36px;border-radius:8px;border:1px solid var(--line);background:var(--bg3);color:var(--mute);cursor:pointer;padding:0}
+.theme:hover{color:var(--ink)}
+.theme svg{width:17px;height:17px}
+.cta{display:flex;gap:10px;flex-wrap:wrap}
+.kicker{display:inline-flex;gap:8px;align-items:center;border:1px solid var(--line);border-radius:99px;padding:6px 14px;font-size:14px;color:var(--mute);margin-bottom:22px;background:var(--bg3)}
+.kicker b{color:var(--fire-ink);white-space:nowrap}
+.tag{display:inline-block;font-size:12.5px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;padding:4px 10px;border-radius:6px;background:color-mix(in srgb,var(--c,var(--fire-ink)) 14%,transparent);color:var(--c,var(--fire-ink));margin-bottom:14px}
+.win{border-radius:12px;overflow:hidden;border:1px solid var(--line);box-shadow:0 24px 70px var(--shadow);background:var(--bg3);margin:0}
+.win .bar{display:flex;gap:7px;padding:9px 12px;background:var(--bg3);border-bottom:1px solid var(--line)}
+.win .bar i{width:10px;height:10px;border-radius:50%;background:var(--line)}
+.win img{display:block;width:100%;height:auto}
+figure{margin:0}
+figcaption{color:var(--mute);font-size:14.5px;margin-top:10px}
+.scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:15px}
+th,td{text-align:left;vertical-align:top;padding:10px 12px;border-bottom:1px solid var(--line)}
+th{font-size:13px;color:var(--mute);font-weight:600}
+td:first-child{font-weight:600}
+.dia{margin:24px 0 0;border:1px solid var(--line);border-radius:14px;background:var(--bg3);padding:14px;overflow-x:auto}
+.dia svg{display:block;width:100%;height:auto;min-width:720px}
+.dia text{font:500 14px Inter,system-ui,sans-serif;fill:var(--ink)}
+.dia .m{fill:var(--mute)}.dia .s{font-size:12.5px}.dia .b{font-weight:700}.dia .big{font-size:17px;font-weight:700;letter-spacing:-.02em}
+.dia .mono{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:12.5px}
+.dia .cap{font-size:11.5px;letter-spacing:.07em;fill:var(--mute);font-weight:700}
+.dia .box{fill:var(--bg);stroke:var(--line);stroke-width:1.5}
+.dia .soft{fill:var(--bg2);stroke:none}
+.dia .hl{fill:var(--hl);stroke:var(--fire);stroke-width:2}
+.dia .ln{stroke:var(--mute);stroke-width:1.6;fill:none}
+.dia .dash{stroke-dasharray:5 4}
+.dia .hd{fill:var(--mute)}
+.dia .fire{fill:var(--fire-ink)}
+.dia .onfire{fill:#fff}
+.dia .chip{fill:var(--fire);stroke:none}
+footer{border-top:1px solid var(--line);color:var(--mute);font-size:14px;padding:26px max(5vw,16px)}
+footer .in{display:flex;gap:10px 24px;flex-wrap:wrap;align-items:center;justify-content:space-between}
+footer p{margin:0;max-width:70ch}
+footer nav{display:flex;gap:6px 18px;flex-wrap:wrap}
+footer a{color:var(--mute);text-decoration:none}
+footer a:hover{color:var(--ink)}
+.swipe{display:none;font-size:13px;color:var(--mute);margin:8px 0 0}
+@media(max-width:860px){.swipe{display:block}nav.top{position:static}.tabs{order:3;margin-left:0;width:100%}.nav-act{margin-left:auto}.tabs a{padding:6px 9px;font-size:13.5px}}
+@media(max-width:700px){.tbl table{min-width:0!important}.tbl thead{display:none}.tbl tr{display:block;padding:12px 14px;border-bottom:1px solid var(--line)}.tbl tr:last-child{border-bottom:0}.tbl td{display:block;border:0;padding:0;white-space:normal!important}.tbl td+td{margin-top:7px}.tbl td+td[data-l]::before,.tbl.pair td[data-l]::before{content:attr(data-l);display:block;font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--mute);margin-bottom:1px}.tbl td:first-child{font-size:16px}.tbl.pair td:first-child{font-size:inherit}}
+@media(max-width:600px){body{font-size:16px}.band{padding-block:40px}table{font-size:14px}th,td{padding:8px 8px}}
+</style>
+<!--/chrome:head-->
+<style>
+.hero{text-align:center;padding-top:clamp(48px,7vw,96px)}
+.hero h1.abe{display:flex;flex-direction:column;align-items:center;gap:clamp(8px,1.2vw,16px)}
+.abe .mark{font-size:clamp(112px,21vw,272px);font-weight:900;letter-spacing:-.065em;line-height:.8;color:var(--fire);padding-right:.065em}
+.abe .full{font-size:clamp(28px,4.4vw,58px);letter-spacing:-.04em;line-height:1.05}
+.abe .full b{color:var(--fire-ink);font-weight:900}
+.hero .sub{font-size:clamp(18px,1.9vw,22px);color:var(--mute);margin:20px auto 28px;max-width:60ch}
+.hero .cta{justify-content:center}
+.hero .win{margin:44px auto 0;max-width:1180px;text-align:left}
+.three{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:22px;margin-top:34px}
+.pt{border-top:3px solid var(--fire);padding-top:16px}
+.pt h3{margin-bottom:8px}
+.pt p{color:var(--mute);font-size:16px}
+.note{margin-top:26px;border:1px solid var(--line);border-left:4px solid var(--fire);border-radius:10px;background:var(--bg3);padding:14px 18px;font-size:15.5px;color:var(--mute)}
+.note b{color:var(--ink)}
+.note p{margin:0;max-width:none}
+.idea{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:22px;margin-top:22px}
+.idea p{margin:0;font-size:16.5px}
+.idea b{color:var(--fire-ink)}
+.mode{display:grid;grid-template-columns:minmax(0,.82fr) minmax(0,1.5fr);gap:clamp(24px,4vw,52px);align-items:center}
+.mode.flip{grid-template-columns:minmax(0,1.5fr) minmax(0,.82fr)}
+.mode.flip .txt{order:2}
+.mode h2{font-size:clamp(28px,3.4vw,42px)}
+.mode .lead{font-size:17px}
+.go{display:inline-flex;align-items:center;gap:6px;margin-top:6px;font-size:15px;font-weight:600;color:var(--fire-ink);text-decoration:none}
+.go:hover{text-decoration:underline}
+.go svg{width:14px;height:14px}
+.sub-shots{display:grid;grid-template-columns:repeat(var(--n,2),minmax(0,1fr));gap:16px;margin-top:16px}
+.sub-shots .win{box-shadow:0 10px 30px var(--shadow)}
+.sub-shots .win .bar{padding:6px 9px;gap:5px}
+.sub-shots .win .bar i{width:7px;height:7px}
+.sub-shots figcaption{font-size:13.5px;margin-top:8px}
+.roles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;margin-top:30px}
+.rolec{background:var(--bg3);border:1px solid var(--line);border-top:4px solid var(--c);border-radius:12px;padding:18px}
+.rolec h3{font-size:19px;margin-bottom:6px}
+.rolec p{margin:0;font-size:15px;color:var(--mute)}
+.rolec .where{display:block;margin-top:10px;font-size:13px;font-weight:600;color:var(--c)}
+.walk{list-style:none;padding:0;margin:40px 0 0;display:grid;gap:clamp(28px,4vw,48px);counter-reset:w}
+.walk li{display:grid;grid-template-columns:minmax(0,.8fr) minmax(0,1.2fr);gap:clamp(20px,3.5vw,44px);align-items:center;counter-increment:w}
+.walk li:nth-child(even) .wt{order:2}
+.walk li:nth-child(even){grid-template-columns:minmax(0,1.2fr) minmax(0,.8fr)}
+.walk .n{display:inline-grid;place-items:center;width:34px;height:34px;border-radius:50%;border:3px solid var(--c);font:800 15px Inter,sans-serif;margin-right:10px;vertical-align:middle}
+.walk .n::before{content:counter(w)}
+.walk .who{font-size:13px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--c);vertical-align:middle}
+.walk h3{margin:12px 0 8px;font-size:24px}
+.walk p{color:var(--mute);font-size:16px;margin:0}
+.walk .win{box-shadow:0 14px 40px var(--shadow)}
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:clamp(24px,4vw,48px);align-items:start}
+.tree{font:13.5px/1.5 "JetBrains Mono",ui-monospace,monospace;background:var(--bg3);border:1px solid var(--line);border-radius:14px;padding:18px 20px;margin:0;display:grid;gap:6px}
+.tr{--ind:0em;display:grid;padding-left:var(--ind);grid-template-columns:minmax(0,calc(19em - var(--ind))) minmax(0,1fr);gap:2px 14px;overflow-wrap:anywhere}
+.tr.r1{--ind:1.3em}.tr.r2{--ind:2.6em}
+.tree em{color:var(--fire-ink);font-style:normal;font-weight:600}.tree i{color:var(--mute);font-style:normal;font-family:Inter,system-ui,sans-serif;font-size:14px}
+.share{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;margin-top:28px}
+.sh{background:var(--bg3);border:1px solid var(--line);border-radius:12px;padding:18px}
+.sh.me{border-style:dashed;border-color:var(--mute)}
+.sh small{display:block;font-size:12px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--mute);margin-bottom:6px}
+.sh h3{font-size:19px;margin-bottom:8px}
+.sh ul{margin:0;padding-left:18px;font-size:15px;color:var(--mute)}
+.sh li{margin-bottom:3px}
+.end{text-align:center}
+.end .lead{margin:0 auto 26px}
+.end .cta{justify-content:center}
+@media(max-width:980px){.roles,.share{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:900px){.three,.idea{grid-template-columns:1fr;gap:16px}.mode,.mode.flip,.two,.walk li,.walk li:nth-child(even){grid-template-columns:1fr}.mode.flip .txt,.walk li:nth-child(even) .wt{order:0}}
+@media(max-width:600px){.roles,.share{grid-template-columns:1fr}.sub-shots{grid-template-columns:1fr}.hero .win{margin-top:30px}.tr{grid-template-columns:1fr}}
+</style>
+</head><body data-page="index">
+<!--chrome:nav-->
+<nav class="top" aria-label="Site"><div class="in">
+  <a class="brand" href="index.html"><svg viewBox="0 0 64 64" aria-hidden="true"><path d="M32 3c5 6 7 11 3 16-1-3-2-4-3-5-1 1-2 2-3 5-4-5-2-10 3-16z" fill="#dc1f26"/><path d="M5 28 7 4q15 2 22 15z" fill="#fff4ec"/><path d="M10 23l1.5-13q9 2 13 9z" fill="#341109"/><path d="M59 28 57 4q-15 2-22 15z" fill="#fff4ec"/><path d="M54 23l-1.5-13q-9 2-13 9z" fill="#341109"/><ellipse cx="32" cy="38" rx="29" ry="24" fill="#d9441f"/><ellipse cx="13" cy="46" rx="9.5" ry="7.5" fill="#fff4ec"/><ellipse cx="51" cy="46" rx="9.5" ry="7.5" fill="#fff4ec"/><ellipse cx="32" cy="48" rx="12.5" ry="9.5" fill="#fff4ec"/><ellipse cx="22" cy="27.5" rx="5" ry="2.8" fill="#fff4ec"/><ellipse cx="42" cy="27.5" rx="5" ry="2.8" fill="#fff4ec"/><circle cx="23" cy="36" r="4.3" fill="#1a0b08"/><circle cx="41" cy="36" r="4.3" fill="#1a0b08"/><path d="M27.5 43q4.5-2.8 9 0-1.5 4-4.5 4.4-3-.4-4.5-4.4z" fill="#1a0b08"/></svg>Pyro Studio<span class="abe-b">ABE</span></a>
+  <div class="tabs"><a data-p="index" href="index.html">Presentation</a><a data-p="model" href="model.html">How it works</a><a data-p="plan" href="plan.html">Plan &amp; architecture</a><a data-p="stories" href="stories.html">User stories</a></div>
+  <div class="nav-act"><a class="btn p sm" href="app/index.html">Open the app</a><button class="theme" type="button" aria-label="Switch between light and dark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.4M12 19.1v2.4M2.5 12h2.4M19.1 12h2.4M5.3 5.3l1.7 1.7M17 17l1.7 1.7M5.3 18.7 7 17M17 7l1.7-1.7"/></svg></button></div>
+</div></nav>
+<!--/chrome:nav-->
+
+<section class="band hero"><div class="in">
+  <span class="kicker"><b>Pyro Studio</b> prototype</span>
+  <h1 class="abe"><span class="mark">ABE</span> <span class="full"><b>A</b>gentic <b>B</b>uilder <b>E</b>nvironment</span></h1>
+  <p class="sub">Pyro Studio is where product, design, development and QA build one app together, with agents as teammates. Pick a ticket and everything you see follows its branch. Everything anyone does is code in the repo.</p>
+  <div class="cta"><a class="btn p" href="app/index.html">Open the app</a><a class="btn" href="stories.html">Watch the user stories</a><a class="btn" href="model.html">How it works</a></div>
+  <figure class="win"><div class="bar"><i></i><i></i><i></i></div><img src="img/build-chat.jpg" width="1440" height="900" alt="Pyro Studio in Build mode on ticket ACME-151. The top bar shows the ticket, its branch and the modes. On the left the list of work, in the middle the chat with Claude Code with one summary per turn, on the right a live preview of the Team page."></figure>
+</div></section>
+
+<section class="band"><div class="in">
+  <h2>What an ABE is</h2>
+  <p class="lead">An IDE is where one developer writes code. An ABE, an Agentic Builder Environment, is where a whole team builds an app with agents: product, design, development and QA work on the same tickets, the same branches and the same running app. It is not a website builder and not a mock-up tool: the source of truth is the app's own repo.</p>
+  <div class="three">
+    <div class="pt"><h3>The real app, not a picture</h3><p>Pyro, our own browser engine, renders the actual app in every frame: live, clickable, in any state and size.</p></div>
+    <div class="pt"><h3>Agents are teammates</h3><p>Claude Code, Codex and the Robodev agent work on a ticket in its own workspace. Each turn ends in a commit you can read, preview and undo.</p></div>
+    <div class="pt"><h3>Everything is code</h3><p>Edits become source changes. Plans, states, demos and tests are files on the branch. Git carries them, so there is nothing else to keep in sync.</p></div>
+  </div>
+  <div class="note"><p><b>What you can open today is a prototype.</b> It runs in the browser on one demo project, Acme web. Git, the agents, Povio Boards, the backend and rendering are simulated. The desktop app replaces them with the real thing behind the same screens. The <a href="plan.html">plan</a> says in what order.</p></div>
+</div></section>
+
+<section class="band alt" id="idea"><div class="in">
+  <h2>Everything follows the workspace</h2>
+  <p class="lead">The first prototype had one page per mode, and nothing followed the branch you were on. This one is built around a single idea.</p>
+  <figure class="dia" role="img" aria-label="Diagram. Overview looks across every ticket. Each ticket has one branch, and each branch has one workspace. For the current ticket, ACME-151, the workspace has its own worktree, running app and local database, and Build, Design, Test and Backend are four views of it.">
+  <svg viewBox="0 0 960 432" xmlns="http://www.w3.org/2000/svg">
+    <defs><marker id="i-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 10 5 0 10z" class="hd"/></marker></defs>
+    <rect x="12" y="12" width="936" height="50" rx="12" class="hl"/>
+    <text x="30" y="43" class="big fire">Overview</text><text x="124" y="43" class="m">looks at the whole project: every ticket, across all branches</text>
+    <text x="34" y="92" class="cap">TICKET</text><text x="92" y="92" class="s m">a card on Povio Boards</text>
+    <text x="284" y="92" class="cap">BRANCH</text><text x="346" y="92" class="s m">on GitHub</text>
+    <text x="604" y="92" class="cap">WORKSPACE</text><text x="692" y="92" class="s m">on your machine, or in the cloud</text>
+    <path d="M22 62v322" class="ln dash"/>
+    <!-- row 1 -->
+    <path d="M22 132h12" class="ln dash"/>
+    <rect x="34" y="108" width="200" height="48" rx="10" class="box"/><text x="48" y="128" class="mono m">ACME-142</text><text x="48" y="146" class="s">Annual billing toggle</text>
+    <path d="M234 132h46" class="ln" marker-end="url(#i-a)"/>
+    <rect x="284" y="108" width="270" height="48" rx="10" class="box"/><text x="298" y="137" class="mono">studio/acme-142-annual-billing</text>
+    <path d="M554 132h46" class="ln" marker-end="url(#i-a)"/>
+    <rect x="604" y="108" width="344" height="48" rx="10" class="box"/><text x="618" y="137" class="s">Local, shared as pull request #128</text>
+    <!-- row 2: current -->
+    <path d="M22 262h12" class="ln dash"/>
+    <rect x="34" y="176" width="200" height="172" rx="12" class="hl"/><text x="48" y="204" class="mono fire b">ACME-151</text><text x="48" y="228" class="b">Invite several</text><text x="48" y="247" class="b">teammates at once</text><text x="48" y="330" class="s m">Start work makes the rest</text>
+    <path d="M234 262h46" class="ln" marker-end="url(#i-a)"/>
+    <rect x="284" y="176" width="270" height="172" rx="12" class="hl"/><text x="298" y="204" class="mono b">studio/acme-151-bulk-invites</text><text x="298" y="232" class="s m">One ticket has one branch.</text><text x="298" y="252" class="s m">Agents commit on it each turn.</text><text x="298" y="272" class="s m">Save commits your edits on it.</text><text x="298" y="330" class="s m">Share opens its pull request</text>
+    <path d="M554 262h46" class="ln" marker-end="url(#i-a)"/>
+    <rect x="604" y="176" width="344" height="172" rx="12" class="hl"/><text x="618" y="204" class="b">The current workspace</text><text x="618" y="226" class="s m">its own worktree, running app and local database</text>
+    <g>
+      <rect x="618" y="244" width="74" height="40" rx="8" class="chip"/><text x="655" y="269" text-anchor="middle" class="b onfire">Build</text>
+      <rect x="700" y="244" width="76" height="40" rx="8" class="chip"/><text x="738" y="269" text-anchor="middle" class="b onfire">Design</text>
+      <rect x="784" y="244" width="64" height="40" rx="8" class="chip"/><text x="816" y="269" text-anchor="middle" class="b onfire">Test</text>
+      <rect x="856" y="244" width="82" height="40" rx="8" class="chip"/><text x="897" y="269" text-anchor="middle" class="b onfire">Backend</text>
+    </g>
+    <text x="618" y="310" class="s">Four views of the same workspace.</text><text x="618" y="330" class="s m">Switching mode never changes the branch.</text>
+    <!-- row 3 -->
+    <path d="M22 392h12" class="ln dash"/>
+    <rect x="34" y="368" width="200" height="48" rx="10" class="box"/><text x="48" y="388" class="mono m">ACME-163</text><text x="48" y="406" class="s">Usage page with meters</text>
+    <path d="M234 392h46" class="ln" marker-end="url(#i-a)"/>
+    <rect x="284" y="368" width="270" height="48" rx="10" class="box"/><text x="298" y="397" class="mono">robodev/acme-163</text>
+    <path d="M554 392h46" class="ln" marker-end="url(#i-a)"/>
+    <rect x="604" y="368" width="344" height="48" rx="10" class="box"/><text x="618" y="397" class="s">Cloud, a Robodev agent is working</text>
+  </svg></figure>
+  <p class="swipe">The diagram scrolls sideways on a small screen.</p>
+  <div class="idea">
+    <p><b>One ticket, one branch, one workspace.</b> Starting work on a ticket creates its branch and its workspace: a worktree, a running app and a local database of its own.</p>
+    <p><b>Every mode shows the current workspace.</b> A renamed button, a new column or a new screen exists on that branch only, and it shows in Build, Design, Test and Backend at once.</p>
+    <p><b>Only Projects and Overview look wider.</b> Overview lists every ticket across all branches, and opening one switches to its workspace.</p>
+  </div>
+  <p style="margin:22px 0 0"><a class="go" href="model.html">The whole model, with what each button does<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4"/></svg></a></p>
+</div></section>
+
+<section class="band" id="modes"><div class="in">
+  <h2>The modes</h2>
+  <p class="lead">One app, one top bar. The top bar always says where you are: the ticket, the branch, unsaved changes, and how far the branch is ahead of or behind main.</p>
+</div></section>
+
+<section class="band tight"><div class="in mode">
+  <div class="txt"><span class="tag">Projects</span><h2>Start from your projects</h2><p class="lead">Your projects, and the accounts Studio uses: GitHub, Claude Code, Codex, Robodev and Povio Boards. Add a project from a local folder, a GitHub clone or a Robodev project. Each card says how many workspaces are active and what is waiting for you.</p><a class="go" href="app/index.html#/">Open Projects<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4"/></svg></a></div>
+  <figure class="win"><div class="bar"><i></i><i></i><i></i></div><img loading="lazy" src="img/projects.jpg" width="1440" height="900" alt="Projects: three project cards in two groups. Acme web shows 6 active workspaces and 5 items waiting for you. The top bar shows the connected accounts and an Add project button."></figure>
+</div></section>
+
+<section class="band tight alt"><div class="in mode flip">
+  <div class="txt"><span class="tag">Overview</span><h2>See what needs you</h2><p class="lead">Overview is the one mode that looks at the whole project. Every ticket from Povio Boards carries its Studio state: plan, agent, branch, pull request, tests and design. Waiting for you lists what needs an answer, an approval, a review or a sign off, and opening an item switches to that ticket's workspace.</p><a class="go" href="app/index.html#/p/acme-web/overview">Open Overview<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4"/></svg></a></div>
+  <figure class="win"><div class="bar"><i></i><i></i><i></i></div><img loading="lazy" src="img/overview.jpg" width="1440" height="900" alt="Overview: five items under Waiting for you, tiles for agents working, open pull requests and failing tests, the board with To Do, Planning, In Progress, Review and Done, and the activity list on the right."></figure>
+</div></section>
+
+<section class="band tight"><div class="in">
+  <div class="mode">
+    <div class="txt"><span class="tag">Build</span><h2>Plan it, then watch it get built</h2><p class="lead">Build shows the current workspace's ticket. The chat comes first: plain messages, and one collapsed summary per agent turn, tied to its commit. Brief and Plan say what will change, layer by layer. Compare shows every affected screen as Now · Planned · Built and marks where the two differ.</p><a class="go" href="app/index.html#/p/acme-web/w/acme-151/build">Open Build on ACME-151<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4"/></svg></a></div>
+    <div>
+      <div class="sub-shots" style="margin-top:0">
+        <figure><div class="win"><div class="bar"><i></i><i></i><i></i></div><img loading="lazy" src="img/build-plan.jpg" width="1440" height="900" alt="Build, Plan tab on ACME-142: the change plan approved by Ana, 8 of 8 items built, grouped as Data, API, Routes, Flows, Screens and Tests, next to a live preview of the pricing page."></div><figcaption>Plan: what will change, by layer. It is a file on the ticket's branch.</figcaption></figure>
+        <figure><div class="win"><div class="bar"><i></i><i></i><i></i></div><img loading="lazy" src="img/build-compare.jpg" width="1440" height="900" alt="Build, Compare tab on ACME-142: the pricing, checkout and payment complete screens, each shown three times as Now, Planned and Built, with numbered callouts. One built change is marked as not planned."></div><figcaption>Compare: Now · Planned · Built for every affected screen.</figcaption></figure>
+      </div>
+    </div>
+  </div>
+</div></section>
+
+<section class="band tight alt"><div class="in">
+  <div class="mode flip">
+    <div class="txt"><span class="tag">Design</span><h2>Design on the branch, in every state</h2><p class="lead">Design is the canvas of the current branch. A screen is a grid: sizes are columns, states are rows, and every frame is the live app. Select an element to change it in the inspector, or change a token and every screen follows. Select anything and make a variant of it: the variant is drawn beside the original on the same canvas, from its own branch, until you keep or discard it. Save commits here, on the ticket's branch.</p><a class="go" href="app/index.html#/p/acme-web/w/acme-142/design">Open Design on ACME-142<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4"/></svg></a></div>
+    <figure class="win"><div class="bar"><i></i><i></i><i></i></div><img loading="lazy" src="img/design-canvas.jpg" width="1440" height="900" alt="Design canvas on ACME-142: the pricing screen as a grid of twelve live frames, three sizes (phone, tablet, desktop) by four states (default, signed in, server error, no plans). The top bar counts 2 unsaved changes."></figure>
+  </div>
+  <div class="sub-shots" style="margin-top:28px">
+    <figure><div class="win"><div class="bar"><i></i><i></i><i></i></div><img loading="lazy" src="img/design-tokens.jpg" width="1440" height="900" alt="Design, Tokens tab: colours, typography, spacing, radius, sizing and effects read from styles/theme.css, next to the canvas and the layers of the pricing screen."></div><figcaption>Tokens: read from the app's theme file. One change restyles every screen.</figcaption></figure>
+    <figure><div class="win"><div class="bar"><i></i><i></i><i></i></div><img loading="lazy" src="img/design-variants.jpg" width="1440" height="900" alt="Design canvas on ACME-142: the pricing screen and, beside it, the variant Dense cards on branch variant/dense-cards with 5 changes made with the assistant, and the buttons Keep, Park, Discard and Open."></div><figcaption>Variants: select anything on the canvas and make a variant. It is drawn beside the original, from its own branch, with Keep, Park and Discard.</figcaption></figure>
+  </div>
+</div></section>
+
+<section class="band tight"><div class="in mode">
+  <div class="txt"><span class="tag">Test</span><h2>Tests you can read and replay</h2><p class="lead">Test shows this branch's test plans: steps in plain words, each mapped to one line of Playwright code. Every run is stamped with its branch, commit and target, and you can scrub it step by step. A failing step names its cause and the commit behind it.</p><a class="go" href="app/index.html#/p/acme-web/w/main/test">Open Test on main<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4"/></svg></a></div>
+  <figure class="win"><div class="bar"><i></i><i></i><i></i></div><img loading="lazy" src="img/test.jpg" width="1440" height="900" alt="Test on main: six test plans, one failing. The plan Upgrade to Pro from pricing fails at step 3. Studio explains that the button was renamed in commit a1b2c3d and that ACME-155 is fixing it, next to a filmstrip of the run."></figure>
+</div></section>
+
+<section class="band tight alt"><div class="in mode flip">
+  <div class="txt"><span class="tag">Demo</span><h2>Demos that stay true to the branch</h2><p class="lead">Demo shows this branch's demos: walkthroughs of the app, step by step over screens, states and sizes, with narration and notes of your own. Play one live, or export it as a narrated video. A demo is a file on the branch, so it changes with the feature it shows: on ACME-142 it plays the yearly prices, on main the monthly ones.</p><a class="go" href="app/index.html#/p/acme-web/w/acme-142/demo">Open Demo<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4"/></svg></a></div>
+  <figure class="win"><div class="bar"><i></i><i></i><i></i></div><img loading="lazy" src="img/demo.jpg" width="1440" height="900" alt="Demo on ACME-142: the demo Upgrade to Pro with five steps on the left, step 1 on the pricing screen with its caption in the middle, and the step's screen, state, size, focus, narration and internal notes on the right, with Export video and Play at the top."></figure>
+</div></section>
+
+<section class="band tight"><div class="in mode">
+  <div class="txt"><span class="tag">Backend</span><h2>A database for every workspace</h2><p class="lead">Backend shows this branch's schema and pending migrations, its own local database and its preview. A migration on one ticket cannot break another, because each workspace has its own database. Staging and production look the same from every workspace and are read-only.</p><a class="go" href="app/index.html#/p/acme-web/w/acme-151/backend">Open Backend on ACME-151<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4"/></svg></a></div>
+  <figure class="win"><div class="bar"><i></i><i></i><i></i></div><img loading="lazy" src="img/backend.jpg" width="1440" height="900" alt="Backend on ACME-151: the schema of the branch with seven tables. The invites table is marked new, added on this branch, with its columns, relations, the APIs, screens and tests it reaches, and the migration that creates it, applied on the local database."></figure>
+</div></section>
+
+<section class="band tight alt"><div class="in">
+  <span class="tag">Everywhere</span><h2>Cmd K and the workspace switcher</h2>
+  <p class="lead">Two controls work in every mode. Cmd K opens the spotlight: go to a ticket, screen, test, table or file, run an action, or ask the assistant. The switcher is the button after the project name. It lists every workspace with its ticket, branch, unsaved count, agent status and pull request. Switching is instant and nothing is stashed.</p>
+  <div class="sub-shots" style="margin-top:26px">
+    <figure><div class="win"><div class="bar"><i></i><i></i><i></i></div><img loading="lazy" src="img/spotlight.jpg" width="1440" height="900" alt="The Cmd K spotlight with the search invite: it finds the invites table, files, a test and the ACME-151 workspace, offers the action Run all tests, and ends with a row to ask the assistant."></div><figcaption>Cmd K: results are of the current workspace. The last row asks the assistant.</figcaption></figure>
+    <figure><div class="win"><div class="bar"><i></i><i></i><i></i></div><img loading="lazy" src="img/switcher.jpg" width="1440" height="900" alt="The workspace switcher: workspaces grouped as Waiting for you, On this machine, Cloud agents, Not started and main. Each row shows the ticket, branch, agent status, pull request and which other tickets change the same file."></div><figcaption>The switcher: every workspace of the project, and what each one needs.</figcaption></figure>
+  </div>
+</div></section>
+
+<section class="band alt" id="roles"><div class="in">
+  <h2>Four roles, one ticket</h2>
+  <p class="lead">Product, design, development and QA do not hand files to each other. They open the same workspace, each in the mode that fits their work.</p>
+  <div class="roles">
+    <div class="rolec" style="--c:var(--pm)"><h3>Product</h3><p>Reads the brief, approves the change plan before anyone codes, and signs off on what was built against what was planned.</p><span class="where">Overview and Build</span></div>
+    <div class="rolec" style="--c:var(--de)"><h3>Design</h3><p>Changes the real app in every state and size, on the ticket's branch. There is no separate design file.</p><span class="where">Design and Demo</span></div>
+    <div class="rolec" style="--c:var(--dv)"><h3>Development</h3><p>Lets an agent build the ticket and reviews the result: one commit per turn, the preview and the diffs.</p><span class="where">Build and Backend</span></div>
+    <div class="rolec" style="--c:var(--qa)"><h3>QA</h3><p>Writes tests in plain words, runs them on the branch and sees why a step fails.</p><span class="where">Test</span></div>
+  </div>
+
+  <h3 style="margin-top:56px;font-size:clamp(24px,2.6vw,32px)">How ACME-142 passes through all four</h3>
+  <p class="lead" style="margin-top:10px">The ticket is "Annual billing toggle on pricing". Its workspace is on the branch <code>studio/acme-142-annual-billing</code>. Nobody leaves that workspace until it is merged.</p>
+  <ol class="walk">
+    <li style="--c:var(--pm)"><div class="wt"><span class="n"></span><span class="who">Product</span><h3>Agree on the plan</h3><p>The card from Povio Boards is the brief: the problem, the user stories and four acceptance criteria. The change plan lists what will change in data, API, screens and tests. It is a file on the branch, and Ana approves it before anyone codes.</p></div>
+      <figure class="win"><div class="bar"><i></i><i></i><i></i></div><img loading="lazy" src="img/walk-brief.jpg" width="1440" height="900" alt="Build, Brief tab on ACME-142: the problem, three user stories, four acceptance criteria with two covered by a test, and what is out of scope, next to the preview of the pricing page."></figure></li>
+    <li style="--c:var(--dv)"><div class="wt"><span class="n"></span><span class="who">Development</span><h3>Let the agent build it</h3><p>Claude Code works in the ticket's workspace. Each turn ends in a commit on the branch: yearly prices and billing interval, the billing toggle on pricing, tests for yearly billing. The chat keeps one summary per turn and says plainly what went beyond the plan.</p></div>
+      <figure class="win"><div class="bar"><i></i><i></i><i></i></div><img loading="lazy" src="img/walk-chat.jpg" width="1440" height="900" alt="Build, Chat tab on ACME-142: Claude Code's turns as collapsed summaries with file counts, a test result with 3 passed and 1 failed, the note that pull request #128 was opened, and the agent's closing message. The bar at the bottom says Ready to sign off."></figure></li>
+    <li style="--c:var(--de)"><div class="wt"><span class="n"></span><span class="who">Design</span><h3>Polish it in every state</h3><p>The designer opens the same workspace in Design. The pricing screen is laid out in three sizes and four states, and the Pro card is selected once and checked in all twelve frames. Save commits on the same branch, so the change reaches the same pull request.</p></div>
+      <figure class="win"><div class="bar"><i></i><i></i><i></i></div><img loading="lazy" src="img/walk-design.jpg" width="1440" height="900" alt="Design on ACME-142 with the Pro card selected: it is outlined in every frame that shows it, the layers list highlights it, the states list shows four states, and the inspector shows its file, padding 24 and the choice between this one and all 3 plan cards."></figure></li>
+    <li style="--c:var(--qa)"><div class="wt"><span class="n"></span><span class="who">QA</span><h3>Run the tests on this branch</h3><p>Test shows this branch's test plans, with the ones that are new or changed here marked. Of the four related ones, three pass and one fails: Upgrade to Pro from pricing, which also fails on main. The failing step names the renamed button and the commit that renamed it.</p></div>
+      <figure class="win"><div class="bar"><i></i><i></i><i></i></div><img loading="lazy" src="img/walk-test.jpg" width="1440" height="900" alt="Test on ACME-142: eight test plans stamped with the branch and commit 9b2c74e. Two are marked new on this branch. Upgrade to Pro from pricing fails at step 3 and is marked as also failing on main."></figure></li>
+    <li style="--c:var(--fire-ink)"><div class="wt"><span class="n"></span><span class="who">Everyone</span><h3>Sign off</h3><p>Sign off first lists what to know: a failing check, a failing test and one change that was not in the plan. Then it merges pull request #128 into main as one change, moves the card to Done and removes the workspace. Other workspaces see that main has moved and can update when they choose.</p></div>
+      <figure class="win"><div class="bar"><i></i><i></i><i></i></div><img loading="lazy" src="img/walk-signoff.jpg" width="1440" height="900" alt="The Sign off dialog for ACME-142: three warnings (the E2E check fails, one test fails, one change is not in the plan) and what happens next: the pull request is merged into main, the card moves to Done and the workspace is closed."></figure></li>
+  </ol>
+</div></section>
+
+<section class="band" id="code"><div class="in two">
+  <div><h2>Everything is code in the repo</h2>
+    <p class="lead">Whatever a person or an agent does in Studio ends up as files in the app's own repository. There is no private database.</p>
+    <p class="lead">These files are per branch, like any other file. A state, a demo, a page or a plan made in a workspace exists on that branch, travels with its pull request and reaches main at Sign off. A teammate who opens the branch sees exactly the same project.</p>
+    <p class="lead">Studio keeps its own files in one folder, <code>.pyro-studio/</code>. The app never imports it and production builds ignore it.</p></div>
+  <div class="tree" role="group" aria-label="Where things live in the repo">
+    <div class="tr r0"><em>acme-web/</em></div>
+    <div class="tr r1"><span>apps/fe/src/</span><i>source edits land here</i></div>
+    <div class="tr r1"><span>apps/fe/src/styles/theme.css</span><i>design tokens</i></div>
+    <div class="tr r1"><span>robodev/database.ts</span><i>the schema of this branch</i></div>
+    <div class="tr r1"><span>tests/e2e/</span><i>test plans as Playwright code</i></div>
+    <div class="tr r1"><em>.pyro-studio/</em><i>the one folder only Studio uses</i></div>
+    <div class="tr r2"><span>plans/</span><i>one change plan per ticket</i></div>
+    <div class="tr r2"><span>pages/</span><i>canvas pages and frames</i></div>
+    <div class="tr r2"><span>states/</span><i>signed in, no plans, server error</i></div>
+    <div class="tr r2"><span>flows/</span><i>states linked into flows</i></div>
+    <div class="tr r2"><span>demos/</span><i>walkthroughs and narration</i></div>
+    <div class="tr r2"><span>skills/</span><i>what the assistant can do</i></div>
+  </div>
+</div></section>
+
+<section class="band alt" id="server"><div class="in">
+  <h2>No Studio server</h2>
+  <p class="lead">Studio has no server of its own. What teammates see comes from what the team already shares. For a teammate's ticket you see the branch, commits, pull request and preview, never their local chat.</p>
+  <div class="share">
+    <div class="sh"><small>Shared through</small><h3>GitHub</h3><ul><li>Branches and commits</li><li>Pull requests and checks</li><li>Everything in <code>.pyro-studio/</code> once it is committed</li></ul></div>
+    <div class="sh"><small>Shared through</small><h3>Povio Boards</h3><ul><li>Cards and columns</li><li>Comments</li><li>Cloud agent runs</li></ul></div>
+    <div class="sh"><small>Shared through</small><h3>Robodev</h3><ul><li>A preview for each pull request</li><li>Staging</li><li>Production</li></ul></div>
+    <div class="sh me"><small>Stays on</small><h3>Your machine</h3><ul><li>Unsaved edits</li><li>Local agent threads and their transcripts</li><li>Worktrees, dev servers, local databases</li><li>Which workspace is open, canvas zoom, panel sizes</li></ul></div>
+  </div>
+</div></section>
+
+<section class="band end"><div class="in">
+  <h2>Try it</h2>
+  <p class="lead">Open the app and click around the demo project, or watch each role do its work in the user stories.</p>
+  <div class="cta"><a class="btn p" href="app/index.html">Open the app</a><a class="btn" href="stories.html">Watch the user stories</a><a class="btn" href="model.html">How it works</a><a class="btn" href="plan.html">Plan &amp; architecture</a></div>
+</div></section>
+
+<!--chrome:foot-->
+<footer><div class="in">
+  <p>Pyro Studio, the Agentic Builder Environment, is a prototype. The demo project, the people and the numbers in the screens are made up.</p>
+  <nav aria-label="Pages"><a href="index.html">Presentation</a><a href="model.html">How it works</a><a href="plan.html">Plan &amp; architecture</a><a href="stories.html">User stories</a><a href="app/index.html">Open the app</a></nav>
+</div></footer>
+<script>document.querySelectorAll('.theme').forEach(function(b){b.addEventListener('click',function(){var r=document.documentElement,c=r.getAttribute('data-theme')||(window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'),n=c==='dark'?'light':'dark';r.setAttribute('data-theme',n);try{localStorage.setItem('pyro-studio-theme',n)}catch(e){}})});
+/* On a phone a table becomes a list: each cell takes its column heading as a label. */
+document.querySelectorAll('.tbl table').forEach(function(t){var h=[].map.call(t.querySelectorAll('thead th'),function(x){return x.textContent});t.querySelectorAll('tbody tr').forEach(function(r){[].forEach.call(r.children,function(c,i){if(h[i])c.setAttribute('data-l',h[i])})})});</script>
+<!--/chrome:foot-->
+</body></html>

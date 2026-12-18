@@ -102,6 +102,17 @@ pub(crate) struct CachedSceneHash {
     pub hash: u64,
 }
 
+/// The damage of the fast changes ([`crate::Renderer::sync_dom_fast`]) applied since the
+/// mirror's last live viewport paint, judged at each sync (its layout and styles, which a
+/// paint after a task-end sync can no longer compare with before the change).
+#[derive(Clone, Copy)]
+pub(crate) enum PendingTile {
+    /// Something other than a verified fast change touched the document: no tile.
+    Poisoned,
+    /// Only verified fast changes did: the union of their ink on screen before and after.
+    Clean(Option<kurbo::Rect>),
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct ListMarkerHitBox {
     pub(crate) x0: f64,
@@ -151,6 +162,8 @@ pub(crate) struct Mirror {
     /// Whether the most recent `sync_dom_fast(..., style_only=true)` restyled only within
     /// the mutated elements/subtrees without adding background images.
     pub(crate) last_fast_style_only_safe: bool,
+    /// What the fast changes synced since the last live viewport paint repaint.
+    pub(crate) pending_tile: PendingTile,
     /// Whether `doc` (or a sub-document) may currently have VTT cue overlays attached.
     pub(crate) has_vtt_overlays: bool,
     /// Cached `Painted` scene hash for `Area::Viewport` / `Area::FullPage` / `Area::Element`
@@ -589,6 +602,7 @@ impl Mirror {
             print_layout_size: None,
             live_fb_meta: None,
             last_fast_style_only_safe: false,
+            pending_tile: PendingTile::Poisoned,
             has_vtt_overlays: false,
             cached_scene_hash: None,
             top,
@@ -763,6 +777,7 @@ impl Mirror {
             print_layout_size: None,
             live_fb_meta: None,
             last_fast_style_only_safe: false,
+            pending_tile: PendingTile::Poisoned,
             has_vtt_overlays: false,
             cached_scene_hash: None,
             top,

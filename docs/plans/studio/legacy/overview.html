@@ -1,0 +1,866 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Pyro Studio Overview</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+/* VOICE overview: one calm page that answers "where is every ticket, and what does it need from me?"
+   IDEA Povio Boards is the source of truth for columns; Studio adds its own state per card (plan, agent, PR, preview, tests, design)
+   PICTURE waiting strip on top, summary tiles, then Board / Table / Milestones; activity on the right; details in a drawer
+   COLOUR graphite/paper chrome, Pyro orange accent, Boards column colours on the board
+   TYPE Inter for UI, JetBrains Mono for keys, branches, PR numbers
+   LAYOUT laptop: main flexible, activity 300; panes scroll on their own, never the page */
+:root{color-scheme:light dark;--bg:light-dark(#eceef1,#121316);--panel:light-dark(#ffffff,#1b1c20);--panel2:light-dark(#f5f6f8,#232429);--line:light-dark(#dfe2e7,#2e3036);--ink:light-dark(#16181d,#e9eaee);--mute:light-dark(#646a75,#9a9fab);--acc:#ff5a1f;--accs:light-dark(#fff0e9,#3a2116);--ok:#1f9d55;--oks:light-dark(#e6f6ec,#15301f);--bad:#d8432f;--bads:light-dark(#fdecea,#3a1a16);--warn:#b7791f;--warns:light-dark(#fdf3e1,#33270f);--mrg:#7c5cff;--mrgs:light-dark(#f0ecff,#251f3d);--blue:#2f6bff;--blues:light-dark(#eaf0ff,#17213d)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:13px/1.45 Inter,system-ui,sans-serif;overflow:hidden}
+button{font:inherit;color:inherit;cursor:pointer}
+a{color:inherit}
+.mono{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:11.5px}
+svg.i{width:14px;height:14px;flex:none;vertical-align:-2px}
+.app{height:100%;display:grid;grid-template-rows:48px minmax(0,1fr);grid-template-columns:minmax(0,1fr) 300px}
+.app.actoff{grid-template-columns:minmax(0,1fr)}
+.app.actoff .act{display:none}
+.app.nolink{grid-template-columns:minmax(0,1fr)}
+.app.nolink .act{display:none}
+
+/* top bar (shared contract) */
+.top{grid-column:1/-1;display:flex;align-items:center;gap:12px;padding:0 14px;background:var(--panel);border-bottom:1px solid var(--line)}
+.logo{display:flex;align-items:center;gap:8px;font-weight:700;text-decoration:none;color:inherit}.logo svg{width:24px;height:24px}
+.sp{flex:1}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border-radius:99px;background:var(--panel2);border:1px solid var(--line);font-size:12px;white-space:nowrap}
+.pill .dot{width:7px;height:7px;border-radius:50%;background:var(--ok);flex:none;display:inline-block}
+button.pill:hover{border-color:var(--mute)}
+.btn{border:1px solid var(--line);background:var(--panel);border-radius:7px;padding:6px 11px;font-weight:500;white-space:nowrap;display:inline-flex;align-items:center;gap:6px;text-decoration:none}
+.btn:hover{background:var(--panel2)}
+.btn.p{background:var(--acc);border-color:var(--acc);color:#fff}
+.btn.p:hover{filter:brightness(1.06)}
+.btn.sm{padding:3px 8px;font-size:12px}
+.btn:disabled,.btn[aria-disabled=true]{opacity:.5;cursor:default;pointer-events:none}
+.btn.proj{font-weight:600}
+.btn.on{border-color:var(--acc);background:var(--accs)}
+.btn.icon{padding:5px;width:28px;height:28px;justify-content:center}
+.mode{display:flex;gap:2px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:2px}
+.mode a,.mode b{padding:3px 10px;border-radius:6px;font-weight:500;text-decoration:none;color:var(--mute)}
+.mode b{background:var(--panel);color:var(--ink);box-shadow:0 0 0 1px var(--line)}
+.mode a:hover{color:var(--ink)}
+.menuwrap{position:relative}
+.menu{position:absolute;left:0;top:calc(100% + 6px);z-index:60;min-width:190px;background:var(--panel);border:1px solid var(--line);border-radius:9px;box-shadow:0 8px 24px rgb(0 0 0/.18);padding:4px;display:grid}
+.menu.r{left:auto;right:0}
+.menu.fl{position:fixed}
+.menu button{border:0;background:none;text-align:left;padding:7px 10px;border-radius:6px;white-space:nowrap;display:flex;gap:8px;align-items:center}
+.menu button>span{display:grid}
+.menu button:hover{background:var(--panel2)}
+.menu button.on{font-weight:600;color:var(--acc)}
+.menu button small{display:block;color:var(--mute);font-weight:400}
+.menu hr{border:0;border-top:1px solid var(--line);margin:4px 0;width:100%}
+.menu .ck{width:14px;display:inline-flex}
+.seg{display:inline-flex;gap:2px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:2px}
+.seg button{border:0;background:none;padding:3px 10px;border-radius:6px;font-weight:500;color:var(--mute);display:inline-flex;align-items:center;gap:5px}
+.seg button.on{background:var(--panel);color:var(--ink);box-shadow:0 0 0 1px var(--line),inset 0 -2px 0 var(--acc)}
+.seg button:hover{color:var(--ink)}
+.n{font-size:10.5px;background:var(--panel2);border:1px solid var(--line);border-radius:99px;padding:0 6px;color:var(--mute);font-weight:600}
+.n.a{background:var(--acc);border-color:var(--acc);color:#fff}
+
+/* main */
+.main{display:grid;grid-template-rows:auto auto auto minmax(0,1fr);overflow:hidden;position:relative}
+.main.nolink{grid-template-rows:minmax(0,1fr)}
+.wait{background:var(--panel);border-bottom:1px solid var(--line);padding:10px 16px 12px;display:grid;gap:8px}
+.wait h2,.act h2{font-size:12.5px;margin:0;display:flex;align-items:center;gap:8px;font-weight:600}
+.wait h2 small{color:var(--mute);font-weight:400}
+.wrow{display:flex;gap:10px;overflow-x:auto;padding-bottom:2px}
+.wi{flex:0 0 250px;border:1px solid var(--line);border-left:3px solid var(--acc);border-radius:9px;background:var(--panel);padding:8px 10px;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 8px;align-items:center;cursor:pointer}
+.wi:hover{background:var(--panel2)}
+.wi.k-plan{border-left-color:var(--mrg)}.wi.k-question{border-left-color:var(--warn)}.wi.k-signoff{border-left-color:var(--ok)}.wi.k-design{border-left-color:#d6409f}.wi.k-tests{border-left-color:var(--bad)}.wi.k-triage{border-left-color:var(--bad)}
+.wi .key{font:600 11px "JetBrains Mono",monospace;color:var(--mute);display:flex;gap:6px;align-items:center}
+.wi .why{grid-column:1;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wi .t{grid-column:1;font-size:11.5px;color:var(--mute);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wi .btn{grid-column:2;grid-row:1/4}
+.wempty{color:var(--mute);display:flex;gap:8px;align-items:center;padding:6px 2px}
+.tiles{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px;padding:12px 16px 0}
+.tile{border:1px solid var(--line);background:var(--panel);border-radius:10px;padding:8px 12px;text-align:left;display:grid;gap:1px}
+.tile:hover{border-color:var(--mute)}
+.tile.on{border-color:var(--acc);background:var(--accs);box-shadow:0 0 0 1px var(--acc)}
+.tile .l{font-size:11.5px;color:var(--mute);font-weight:500;display:flex;align-items:center;gap:6px}
+.tile b{font-size:20px;line-height:1.2}
+.tile small{font-size:11px;color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bar{display:flex;align-items:center;gap:8px;padding:12px 16px 10px;flex-wrap:wrap}
+.bar .seg button{padding:3px 9px}
+.fchip{border:1px solid var(--line);background:var(--panel);border-radius:99px;padding:3px 9px;font-size:12px;font-weight:500;display:inline-flex;gap:6px;align-items:center;white-space:nowrap}
+.fchip:hover{border-color:var(--mute)}
+.fchip.on{border-color:var(--acc);background:var(--accs);color:var(--ink)}
+.fchip .x{display:inline-flex;opacity:.7}
+.filters{display:flex;gap:5px;align-items:center;flex-wrap:wrap}
+.search{display:flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:7px;padding:4px 8px;color:var(--mute);background:var(--panel);width:170px}
+.search input{border:0;outline:0;background:none;font:inherit;color:var(--ink);width:100%}
+.search input::-webkit-search-cancel-button{display:none}
+.lnk{border:0;background:none;color:var(--mute);text-decoration:underline;padding:0;font-size:12px}
+.lnk:hover{color:var(--ink)}
+.view{overflow:hidden;position:relative;padding:0 16px 14px}
+.cnt{color:var(--mute);font-size:12px;white-space:nowrap}
+
+/* board */
+.board{height:100%;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px}
+.col{display:grid;grid-template-rows:auto minmax(0,1fr);background:light-dark(#e4e7eb,#17181c);border-radius:10px;border-top:3px solid var(--cc);overflow:hidden}
+.col header{display:flex;align-items:center;gap:7px;padding:8px 10px;font-weight:600;font-size:12.5px}
+.col header .dot{width:8px;height:8px;border-radius:50%;background:var(--cc)}
+.col header small{color:var(--mute);font-weight:400;font-size:11px}
+.col .cards{overflow-y:auto;padding:2px 8px 10px;display:grid;gap:8px;align-content:start;min-height:60px;border-radius:0 0 10px 10px;transition:background .1s}
+.col.over .cards{background:color-mix(in srgb,var(--cc) 14%,transparent);outline:2px dashed var(--cc);outline-offset:-4px}
+.col .none{color:var(--mute);font-size:12px;text-align:center;padding:14px 4px}
+.kc{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:8px 9px;display:grid;gap:6px;cursor:grab;user-select:none;touch-action:none}
+.kc:hover{border-color:var(--mute)}
+.kc.sel{border-color:var(--acc);box-shadow:0 0 0 1px var(--acc)}
+.kc.dragging{opacity:.35}
+.kc.ghost{position:fixed;z-index:90;pointer-events:none;box-shadow:0 14px 34px rgb(0 0 0/.28);transform:rotate(2deg);cursor:grabbing;opacity:.96}
+.kc .r1{display:flex;align-items:center;gap:6px}
+.kc .key{font:600 11px "JetBrains Mono",monospace;color:var(--mute)}
+.kc .tt{font-weight:500;line-height:1.35}
+.kc .r3{display:flex;align-items:center;gap:6px;justify-content:space-between}
+.av{display:inline-flex}
+.av span{width:20px;height:20px;border-radius:50%;display:inline-grid;place-items:center;font-size:9.5px;font-weight:700;color:#fff;border:2px solid var(--panel);margin-left:-5px}
+.av span:first-child{margin-left:0}
+.av.lg span{width:24px;height:24px;font-size:10px}
+.rbchip{display:inline-flex;align-items:center;gap:4px;font-size:10.5px;font-weight:600;padding:1px 6px;border-radius:99px;background:var(--mrgs);color:var(--mrg)}
+.unas{font-size:11px;color:var(--mute)}
+.st{display:flex;flex-wrap:wrap;gap:4px}
+.si{display:inline-flex;align-items:center;gap:3px;font-size:10.5px;font-weight:600;padding:1px 5px;border-radius:5px;background:var(--panel2);color:var(--mute);white-space:nowrap}
+.si svg{width:12px;height:12px}
+.si.ok{background:var(--oks);color:var(--ok)}.si.bad{background:var(--bads);color:var(--bad)}.si.warn{background:var(--warns);color:var(--warn)}.si.mrg{background:var(--mrgs);color:var(--mrg)}.si.blue{background:var(--blues);color:var(--blue)}.si.acc{background:var(--accs);color:var(--acc)}
+.chip{font-size:10.5px;font-weight:600;border-radius:4px;padding:1px 5px;white-space:nowrap;background:var(--panel2);color:var(--mute)}
+.chip.feature{background:var(--blues);color:var(--blue)}.chip.bug{background:var(--bads);color:var(--bad)}.chip.error{background:light-dark(#fde7f2,#3a1529);color:#c2257a}.chip.plan{background:var(--mrgs);color:var(--mrg)}
+.pr{display:inline-flex;align-items:center}
+.pr svg{width:14px;height:14px}
+
+/* table */
+.tablewrap{height:100%;overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:10px}
+table.tb{border-collapse:separate;border-spacing:0;width:100%;font-size:12.5px}
+.tb th{position:sticky;top:0;background:var(--panel2);z-index:2;text-align:left;font-weight:600;font-size:11.5px;color:var(--mute);border-bottom:1px solid var(--line);padding:0;white-space:nowrap}
+.tb th button{border:0;background:none;padding:8px 9px;width:100%;text-align:left;display:flex;align-items:center;gap:4px;color:inherit;font-weight:600}
+.tb th button:hover{color:var(--ink)}
+.tb th.on button{color:var(--ink)}
+.tb th svg{width:12px;height:12px;opacity:.35}
+.tb th.on svg{opacity:1;color:var(--acc)}
+.tb td{padding:7px 9px;border-bottom:1px solid var(--line);white-space:nowrap;vertical-align:middle}
+.tb tr:last-child td{border-bottom:0}
+.tb tbody tr{cursor:pointer}
+.tb tbody tr:hover td{background:var(--panel2)}
+.tb tbody tr.sel td{background:var(--accs)}
+.tb td.title{white-space:normal;min-width:200px;font-weight:500}
+.cdot{display:inline-flex;align-items:center;gap:6px}
+.cdot i{width:8px;height:8px;border-radius:50%;display:inline-block}
+.dim{color:var(--mute)}
+
+/* milestones */
+.ms{height:100%;overflow:auto;display:grid;gap:14px;align-content:start}
+.phase{display:flex;align-items:center;gap:8px;font-size:11px;font-weight:600;color:var(--mute);text-transform:uppercase;letter-spacing:.04em}
+.mcard{background:var(--panel);border:1px solid var(--line);border-radius:11px;overflow:hidden}
+.mhead{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:16px;padding:12px 14px;border-bottom:1px solid var(--line);align-items:center}
+.mhead h3{margin:0;font-size:14px;display:flex;align-items:center;gap:8px}
+.ready{font-size:12px;color:var(--mute);margin-top:3px;display:flex;align-items:center;gap:6px}
+.ready.okk{color:var(--ok)}
+.pbar{display:flex;height:9px;border-radius:99px;overflow:hidden;background:var(--panel2)}
+.pbar i{display:block;height:100%}
+.plg{display:flex;gap:12px;font-size:11px;color:var(--mute);margin-top:5px}
+.plg span{display:inline-flex;align-items:center;gap:5px}
+.plg i{width:8px;height:8px;border-radius:2px;display:inline-block}
+.mrow{display:grid;grid-template-columns:76px minmax(0,1fr) 110px 380px 64px;gap:10px;align-items:center;padding:7px 14px;border-bottom:1px solid var(--line);cursor:pointer}
+.mrow:last-child{border-bottom:0}
+.mrow:hover{background:var(--panel2)}
+.mrow .key{font:600 11px "JetBrains Mono",monospace;color:var(--mute)}
+.mrow .st{justify-content:flex-end;flex-wrap:nowrap;overflow:hidden}
+.mrow .tt{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* activity */
+.act{background:var(--panel);border-left:1px solid var(--line);display:grid;grid-template-rows:auto minmax(0,1fr);overflow:hidden}
+.act header{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--line)}
+.alist{overflow:auto;padding:6px 6px 12px}
+.ev{display:grid;grid-template-columns:24px minmax(0,1fr);gap:8px;padding:7px 8px;border-radius:8px;border:0;background:none;text-align:left;width:100%}
+.ev:hover{background:var(--panel2)}
+.ev .ic{width:24px;height:24px;border-radius:50%;display:grid;place-items:center;background:var(--panel2);color:var(--mute)}
+.ev .ic.ok{background:var(--oks);color:var(--ok)}.ev .ic.bad{background:var(--bads);color:var(--bad)}.ev .ic.mrg{background:var(--mrgs);color:var(--mrg)}.ev .ic.warn{background:var(--warns);color:var(--warn)}.ev .ic.blue{background:var(--blues);color:var(--blue)}.ev .ic.acc{background:var(--accs);color:var(--acc)}
+.ev .tx{font-size:12.5px;line-height:1.4}
+.ev .tx small{display:block;color:var(--mute);font-size:11px;margin-top:1px}
+.ev .mono{font-size:11px;font-weight:600}
+
+/* drawer */
+.scrim{position:absolute;inset:0;background:rgb(10 11 14/.18);z-index:30}
+.drawer{position:absolute;top:0;right:0;bottom:0;width:470px;max-width:100%;background:var(--panel);border-left:1px solid var(--line);box-shadow:-14px 0 40px rgb(0 0 0/.18);z-index:31;display:grid;grid-template-rows:auto minmax(0,1fr) auto}
+.drawer>header{display:grid;gap:6px;padding:12px 14px;border-bottom:1px solid var(--line)}
+.drawer .dh1{display:flex;align-items:center;gap:8px}
+.drawer .dh1 .key{font:600 12px "JetBrains Mono",monospace;color:var(--mute)}
+.drawer h2{margin:0;font-size:16px;line-height:1.3}
+.drawer .dbody{overflow:auto;padding:12px 14px;display:grid;gap:14px;align-content:start}
+.drawer h3{font-size:11px;font-weight:600;color:var(--mute);margin:0 0 6px;text-transform:uppercase;letter-spacing:.04em}
+.kv{display:grid;grid-template-columns:96px 1fr;gap:6px 10px;font-size:12.5px;align-items:center}
+.kv dt{color:var(--mute)}.kv dd{margin:0;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.desc{font-size:13px;line-height:1.5;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:9px 11px;margin:0}
+.srows{border:1px solid var(--line);border-radius:9px;overflow:hidden}
+.srow{display:grid;grid-template-columns:76px minmax(0,1fr);gap:10px;padding:8px 10px;border-bottom:1px solid var(--line);align-items:start}
+.srow:last-child{border-bottom:0}
+.srow .lab{font-size:11.5px;color:var(--mute);font-weight:600;padding-top:2px}
+.srow .val{display:grid;gap:3px}
+.srow .val small{color:var(--mute);font-size:12px}
+.tl{display:grid;gap:0;margin:0;padding:0;list-style:none}
+.tl li{display:grid;grid-template-columns:14px minmax(0,1fr);gap:8px;font-size:12.5px;padding-bottom:9px;position:relative}
+.tl li::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--line);border:2px solid var(--panel);box-shadow:0 0 0 1px var(--mute);margin-top:4px;justify-self:center}
+.tl li::after{content:"";position:absolute;left:6.5px;top:16px;bottom:0;width:1px;background:var(--line)}
+.tl li:last-child::after{display:none}
+.tl small{color:var(--mute);display:block;font-size:11px}
+.drawer footer .btn{padding:5px 9px;font-size:12.5px;flex:0 0 auto;white-space:nowrap;min-width:max-content;overflow:visible}
+.drawer footer{display:flex;gap:6px;flex-wrap:wrap;padding:10px 14px;border-top:1px solid var(--line);background:var(--panel2)}
+
+/* not linked */
+.empty{display:grid;place-items:center;height:100%;padding:24px}
+.empty .box{max-width:460px;text-align:center;display:grid;gap:12px;justify-items:center;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:30px 28px}
+.empty h1{margin:0;font-size:18px}
+.empty p{margin:0;color:var(--mute)}
+.bico{width:46px;height:46px;border-radius:12px;background:var(--accs);color:var(--acc);display:grid;place-items:center}
+.bico svg{width:24px;height:24px}
+
+.toast{position:fixed;left:50%;top:60px;transform:translateX(-50%);background:var(--ink);color:var(--panel);border-radius:9px;padding:9px 14px;z-index:95;font-weight:500;box-shadow:0 10px 30px rgb(0 0 0/.25);max-width:min(600px,calc(100vw - 32px))}
+.modal{position:fixed;inset:0;background:rgb(10 11 14/.42);display:grid;place-items:center;z-index:80;padding:16px}
+.modal .box{background:var(--panel);border:1px solid var(--line);border-radius:14px;width:min(480px,100%);box-shadow:0 24px 64px rgb(0 0 0/.3);overflow:hidden}
+.modal header{display:flex;align-items:center;gap:8px;padding:12px 16px;border-bottom:1px solid var(--line)}
+.modal .bd{padding:14px 16px;display:grid;gap:10px}
+.modal footer{display:flex;gap:8px;justify-content:flex-end;padding:10px 16px;border-top:1px solid var(--line);background:var(--panel2)}
+.fld{border:1px solid var(--line);border-radius:7px;padding:7px 9px;font:inherit;background:var(--panel);color:var(--ink);width:100%}
+.blist{display:grid;gap:6px}
+.bopt{display:grid;grid-template-columns:34px minmax(0,1fr) auto;gap:10px;align-items:center;border:1px solid var(--line);border-radius:9px;padding:8px 10px;background:var(--panel);text-align:left}
+.bopt:hover{background:var(--panel2)}
+.bopt.on{border-color:var(--acc);background:var(--accs);box-shadow:0 0 0 1px var(--acc)}
+.bopt .bk{width:34px;height:34px;border-radius:8px;display:grid;place-items:center;font:700 11px "JetBrains Mono",monospace;color:#fff}
+.bopt small{display:block;color:var(--mute)}
+@media(max-width:1100px){.app{grid-template-columns:minmax(0,1fr)}.act{display:none}.tiles{grid-template-columns:repeat(3,minmax(0,1fr))}}
+</style>
+</head>
+<body>
+<div class="app" id="app">
+  <header class="top">
+    <a class="logo" id="logo" href="home.html" aria-label="Pyro Studio home"></a>
+    <div class="menuwrap"><button class="btn proj" id="projBtn" aria-haspopup="true" aria-expanded="false"></button><div class="menu" id="projMenu" hidden></div></div>
+    <nav class="mode" aria-label="Studio modes"><b aria-current="page">Overview</b><a id="mBuild" href="build.html">Build</a><a id="mDesign" href="studio.html">Design</a><a id="mTest" href="e2e.html">Test</a><a id="mBackend" href="backend.html" hidden>Backend</a></nav>
+    <span class="pill" id="branchPill" title="Your work branch"></span>
+    <span class="sp"></span>
+    <div class="menuwrap"><button class="pill" id="boardBtn" aria-haspopup="true" aria-expanded="false"></button><div class="menu r" id="boardMenu" hidden></div></div>
+    <button class="btn" id="askBtn"></button>
+    <button class="btn" id="shareBtn">Share</button>
+  </header>
+  <main class="main" id="main">
+    <section class="wait" id="wait" aria-label="Waiting for you"></section>
+    <section class="tiles" id="tiles" aria-label="Summary"></section>
+    <div class="bar" id="bar">
+      <div class="seg" role="group" aria-label="View" id="viewSeg"><button data-view="board">Board</button><button data-view="table">Table</button><button data-view="milestones">Milestones</button></div>
+      <div class="filters" id="filters"></div>
+      <span class="sp"></span>
+      <span class="cnt" id="cnt"></span>
+      <label class="search"><span id="qIcon"></span><input id="q" type="search" placeholder="Search tickets" aria-label="Search tickets" autocomplete="off"></label>
+      <button class="btn icon" id="actBtn" aria-pressed="true" aria-label="Activity"></button>
+    </div>
+    <div class="view" id="view"></div>
+    <div class="empty" id="empty" hidden></div>
+    <div class="scrim" id="scrim" hidden></div>
+    <aside class="drawer" id="drawer" hidden aria-label="Ticket details"></aside>
+  </main>
+  <aside class="act" id="act" aria-label="Activity">
+    <header><h2 id="actH"></h2><span class="sp"></span><button class="btn icon" id="actClose" aria-label="Hide activity"></button></header>
+    <div class="alist" id="alist"></div>
+  </aside>
+</div>
+<div class="menu fl" id="fmenu" hidden></div>
+<div class="toast" id="toast" role="status" hidden></div>
+<div class="modal" id="modal" hidden></div>
+<script src="studio-data.js"></script>
+<script>
+{
+const LOGO=`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><path d="M32 3c5 6 7 11 3 16-1-3-2-4-3-5-1 1-2 2-3 5-4-5-2-10 3-16z" fill="#dc1f26"/><path d="M5 28 7 4q15 2 22 15z" fill="#fff4ec"/><path d="M10 23l1.5-13q9 2 13 9z" fill="#341109"/><path d="M59 28 57 4q-15 2-22 15z" fill="#fff4ec"/><path d="M54 23l-1.5-13q-9 2-13 9z" fill="#341109"/><ellipse cx="32" cy="38" rx="29" ry="24" fill="#d9441f"/><ellipse cx="13" cy="46" rx="9.5" ry="7.5" fill="#fff4ec"/><ellipse cx="51" cy="46" rx="9.5" ry="7.5" fill="#fff4ec"/><ellipse cx="32" cy="48" rx="12.5" ry="9.5" fill="#fff4ec"/><ellipse cx="22" cy="27.5" rx="5" ry="2.8" fill="#fff4ec"/><ellipse cx="42" cy="27.5" rx="5" ry="2.8" fill="#fff4ec"/><circle cx="23" cy="36" r="4.3" fill="#1a0b08"/><circle cx="41" cy="36" r="4.3" fill="#1a0b08"/><path d="M27.5 43q4.5-2.8 9 0-1.5 4-4.5 4.4-3-.4-4.5-4.4z" fill="#1a0b08"/></svg>`;
+const $=id=>document.getElementById(id);
+const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const sv=(p,w)=>`<svg class="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="${w||1.6}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${p}</svg>`;
+const IC={
+ down:sv('<path d="m4.5 6.5 3.5 3.5 3.5-3.5"/>',1.8),
+ branch:sv('<circle cx="4.5" cy="3.5" r="1.6"/><circle cx="4.5" cy="12.5" r="1.6"/><circle cx="11.5" cy="5.5" r="1.6"/><path d="M4.5 5.1v5.8M11.5 7.1c0 2.6-3 2.4-6.2 4"/>'),
+ search:sv('<circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/>',1.8),
+ x:sv('<path d="m4 4 8 8M12 4l-8 8"/>',1.8),
+ check:sv('<path d="m3.5 8.5 3 3 6-7"/>',2),
+ spark:sv('<path d="M8 2.5 9.3 6.7 13.5 8 9.3 9.3 8 13.5 6.7 9.3 2.5 8 6.7 6.7z"/>'),
+ board:sv('<rect x="2" y="2.5" width="12" height="11" rx="1.6"/><path d="M6 2.5v11M10 2.5v7"/>'),
+ doc:sv('<path d="M4 2h5.5L12 4.5V14H4z"/><path d="M9.5 2v2.5H12M6 8h4M6 10.5h4"/>'),
+ bot:sv('<rect x="3" y="5" width="10" height="8" rx="2"/><path d="M8 2.5V5M6 9h.01M10 9h.01M1.5 9v2M14.5 9v2"/>',1.7),
+ cloud:sv('<path d="M4.5 12.5h7a3 3 0 0 0 .3-6 4 4 0 0 0-7.6 1A2.5 2.5 0 0 0 4.5 12.5z"/>'),
+ laptop:sv('<rect x="3" y="3.5" width="10" height="7" rx="1"/><path d="M1.5 12.5h13"/>'),
+ pr:sv('<circle cx="4.5" cy="3.5" r="1.6"/><circle cx="4.5" cy="12.5" r="1.6"/><circle cx="11.5" cy="12.5" r="1.6"/><path d="M4.5 5.1v5.8M11.5 10.9V6.5a2 2 0 0 0-2-2H7.5M9 3 7.5 4.5 9 6"/>'),
+ globe:sv('<circle cx="8" cy="8" r="5.5"/><path d="M2.5 8h11M8 2.5c1.6 1.6 2.3 3.4 2.3 5.5S9.6 11.9 8 13.5C6.4 11.9 5.7 10.1 5.7 8S6.4 4.1 8 2.5"/>'),
+ test:sv('<path d="M6 2.5h4M6.5 2.5v4L3 12.5a1 1 0 0 0 .9 1.5h8.2a1 1 0 0 0 .9-1.5L9.5 6.5v-4M4.8 10h6.4"/>'),
+ pen:sv('<path d="m10.5 3 2.5 2.5-7 7H3.5V10z"/><path d="m9 4.5 2.5 2.5"/>'),
+ pause:sv('<path d="M6 4v8M10 4v8"/>',2),
+ q:sv('<circle cx="8" cy="8" r="5.5"/><path d="M6.4 6.3a1.7 1.7 0 1 1 2.3 1.6c-.5.2-.7.6-.7 1.1M8 11.2h.01"/>'),
+ merge:sv('<circle cx="4.5" cy="3.5" r="1.6"/><circle cx="4.5" cy="12.5" r="1.6"/><circle cx="11.5" cy="8" r="1.6"/><path d="M4.5 5.1v5.8M4.5 5.1c0 2 2.5 2.9 5.4 2.9"/>'),
+ play:sv('<path d="M5 3.5v9l7-4.5z"/>'),
+ dot:sv('<circle cx="8" cy="8" r="2.6" fill="currentColor"/>'),
+ alert:sv('<path d="M8 2.5 14 13H2z"/><path d="M8 6.5v3M8 11.3h.01"/>'),
+ move:sv('<path d="M2.5 8h11M10 4.5 13.5 8 10 11.5"/>'),
+ user:sv('<circle cx="8" cy="5.5" r="2.5"/><path d="M3 13.5c.6-2.5 2.6-3.7 5-3.7s4.4 1.2 5 3.7"/>'),
+ flag:sv('<path d="M3.5 14V2.5M3.5 3h8l-1.5 3 1.5 3h-8"/>'),
+ link:sv('<path d="M6.5 9.5 9.5 6.5M7 4.5l1.2-1.2a2.5 2.5 0 0 1 3.5 3.5L10.5 8M9 11.5l-1.2 1.2a2.5 2.5 0 0 1-3.5-3.5L5.5 8"/>'),
+ ext:sv('<path d="M9 2.5h4.5V7M13.5 2.5 7.5 8.5M12 9.5v3.5H3V4h3.5"/>'),
+ side:sv('<rect x="2" y="2.5" width="12" height="11" rx="1.6"/><path d="M10 2.5v11"/>'),
+ sortN:sv('<path d="m5 6 3-3 3 3M5 10l3 3 3-3"/>',1.6),
+ sortA:sv('<path d="m4.5 9.5 3.5-4 3.5 4"/>',2),
+ sortD:sv('<path d="m4.5 6.5 3.5 4 3.5-4"/>',2),
+ refresh:sv('<path d="M13 8a5 5 0 1 1-1.5-3.5M13 2.5v3h-3"/>')
+};
+const PRIO={
+ highest:{n:'Highest',o:0,svg:`<svg class="i" viewBox="0 0 16 16" fill="none" stroke="#d8432f" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m4 8 4-4 4 4M4 12.5l4-4 4 4"/></svg>`},
+ high:{n:'High',o:1,svg:`<svg class="i" viewBox="0 0 16 16" fill="none" stroke="#e8590c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m4 10 4-4 4 4"/></svg>`},
+ medium:{n:'Medium',o:2,svg:`<svg class="i" viewBox="0 0 16 16" fill="none" stroke="#b7791f" stroke-width="2" stroke-linecap="round"><path d="M4 6.5h8M4 9.5h8"/></svg>`},
+ low:{n:'Low',o:3,svg:`<svg class="i" viewBox="0 0 16 16" fill="none" stroke="#2f6bff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 4 4 4-4"/></svg>`}
+};
+const TYPES={feature:'Feature',bug:'Bug',error:'Error',plan:'Plan'};
+const AVC={'u-urban':'#ff5a1f','u-ana':'#2f6bff','u-maya':'#d6409f','u-jon':'#14803d'};
+const BOARDS=[
+ {key:'ACME',title:'Acme web',sub:'Povio · 10 cards',color:'#2f6bff'},
+ {key:'TINY',title:'Tiny',sub:'Tiny Template · 24 cards',color:'#14803d'},
+ {key:'PYRO',title:'Pyro',sub:'Povio · 131 cards',color:'#d9441f'},
+ {key:'ROBO',title:'Robodev',sub:'Povio · 58 cards',color:'#7c5cff'},
+ {key:'POV',title:'Povio website',sub:'Povio · 17 cards',color:'#b7791f'}
+];
+const STAGE_BY_COL={'c-todo':'idea','c-planning':'planned','c-progress':'building','c-review':'review','c-done':'shipped'};
+const LOAD=Date.now();
+const QS=(()=>{try{return new URLSearchParams(location.search)}catch(e){return new URLSearchParams('')}})();
+const lsGet=k=>{try{return localStorage.getItem(k)}catch(e){return null}};
+const lsSet=(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}};
+const jget=k=>{try{return JSON.parse(lsGet(k)||'null')}catch(e){return null}};
+const PROJECT=QS.get('project')||lsGet('pyro-studio-current')||'acme-web';
+lsSet('pyro-studio-current',PROJECT);
+const P=encodeURIComponent(PROJECT);
+const PSLUG=String(PROJECT).toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'');
+const BASE=PROJECT==='acme-web'?'design/pricing-polish':'studio/'+PSLUG;
+const BUILTIN=['acme-web','acme-dashboard'];
+const ACT_KEY='pyro-studio-activity:'+PROJECT, OV_KEY='pyro-studio-cards:'+PROJECT, UI_KEY='pyro-studio-overview:'+PROJECT, BL_KEY='pyro-studio-boards:'+PROJECT;
+const D0=window.STUDIO_DATA||{board:{key:'ACME',title:'Acme web',url:'#'},columns:[],milestones:[],members:[],cards:[]};
+const ME=(D0.members.find(m=>m.me)||{id:'u-urban',name:'Urban L.'});
+const CUR_MS=(D0.milestones[0]||{}).id;
+
+/* base "updated" minutes and activity, relative to page load */
+const UPD={'k-142':12,'k-151':5,'k-155':20,'k-160':60,'k-163':2,'k-158':2880,'k-166':180,'k-167':1440,'k-169':35,'k-149':240};
+const BASE_EV=[
+ {ago:2,card:'k-163',ic:'bot',tone:'mrg',t:c=>`Robodev agent pushed 3 commits on ${c}`},
+ {ago:5,card:'k-151',ic:'play',tone:'blue',t:c=>`Claude Code started building ${c} on your machine`},
+ {ago:12,card:'k-142',ic:'refresh',tone:'warn',t:()=>`Checks re-running on PR #128`},
+ {ago:14,card:'k-142',ic:'check',tone:'ok',t:c=>`Claude Code finished ${c} and asked for sign-off`},
+ {ago:18,card:'k-142',ic:'x',tone:'bad',t:()=>`Checks failed on PR #128`},
+ {ago:20,card:'k-155',ic:'q',tone:'warn',t:c=>`Agent asked a question on ${c}`},
+ {ago:35,card:'k-169',ic:'alert',tone:'bad',t:c=>`Backend logs filed ${c}: 500 on /api/plans`},
+ {ago:60,card:'k-160',ic:'doc',tone:'mrg',t:c=>`Ana Lopez drafted a change plan on ${c}`},
+ {ago:75,card:'k-163',ic:'check',tone:'ok',t:c=>`Urban L. approved the plan on ${c}`},
+ {ago:90,card:'k-163',ic:'doc',tone:'mrg',t:c=>`Robodev agent opened a plan on ${c}`},
+ {ago:240,card:'k-149',ic:'pen',tone:'acc',t:c=>`Maya requested design review on ${c}`},
+ {ago:300,card:'k-151',ic:'pen',tone:'acc',t:c=>`Design review requested on ${c}`},
+ {ago:2880,card:'k-158',ic:'merge',tone:'mrg',t:c=>`${c} merged (PR #121)`}
+];
+
+/* ---------- state ---------- */
+const UI=Object.assign({view:'board',f:{mine:false,ms:'all',type:'all',prio:'all',who:'all',attn:false},q:'',tile:null,act:true,events:[]},jget(UI_KEY)||{});
+UI.f=Object.assign({mine:false,ms:'all',type:'all',prio:'all',who:'all',attn:false},UI.f||{});
+if(!Array.isArray(UI.events))UI.events=[];
+const saveUI=()=>lsSet(UI_KEY,JSON.stringify(UI));
+let SEL=null, D=null;
+
+function boardLink(){
+  if(BUILTIN.includes(PROJECT))return {key:PROJECT==='acme-dashboard'?'ACME':'ACME',title:'Acme web',builtin:true};
+  const j=jget(BL_KEY);return j&&j.linked?j:null;
+}
+function robodevLinked(){if(BUILTIN.includes(PROJECT))return true;const j=jget('pyro-studio-backend:'+PROJECT);return !!(j&&j.linked)}
+
+function load(){
+  const BL=boardLink();
+  const key=(BL&&BL.key)||D0.board.key;
+  const ov=jget(OV_KEY)||{};
+  const cards=D0.cards.map(c0=>{
+    const c=JSON.parse(JSON.stringify(c0));
+    c.ticketKey=c.ticketKey.replace(/^[A-Z]+-/,key+'-');
+    const o=Object.assign({},ov[c0.id]||{},ov[c0.ticketKey]||{});
+    if(o.columnId&&D0.columns.some(x=>x.id===o.columnId))c.columnId=o.columnId;
+    if(o.stage)c.stage=o.stage;
+    if(o.studio&&typeof o.studio==='object')c.studio=Object.assign({},c.studio,o.studio);
+    c.updated=o.updatedAt||(LOAD-(UPD[c0.id]||600)*60000);
+    return c;
+  });
+  D={board:Object.assign({},D0.board,{key,title:(BL&&BL.title)||D0.board.title}),columns:D0.columns,milestones:D0.milestones,members:D0.members,cards};
+}
+const col=id=>D.columns.find(c=>c.id===id)||{title:'?',color:'#999',statusGroup:'todo'};
+const mem=id=>D.members.find(m=>m.id===id);
+const msOf=id=>D.milestones.find(m=>m.id===id);
+const cardById=id=>D.cards.find(c=>c.id===id);
+const mine=c=>(c.assignees||[]).includes(ME.id);
+
+/* what a card needs, in priority order */
+function needs(c){
+  const s=c.studio||{},r=[];
+  if(s.thread&&s.thread.status==='needs-input')r.push({k:'question',why:s.waiting||'The agent has a question',btn:'Answer',tab:null});
+  if(s.plan==='draft')r.push({k:'plan',why:s.waiting||'Approve the change plan',btn:'Review plan',tab:'plan'});
+  if(s.thread&&s.thread.status==='ready')r.push({k:'signoff',why:s.waiting||'Sign off the work',btn:'Review',tab:'compare'});
+  if(s.design==='requested')r.push({k:'design',why:(c.studio.waiting&&/design/i.test(c.studio.waiting))?c.studio.waiting:'Design review requested',btn:'Review design',tab:'compare'});
+  if(s.e2e&&s.e2e.fail>0&&!(s.thread&&s.thread.status==='needs-input'))r.push({k:'tests',why:`${s.e2e.fail} failing test${s.e2e.fail>1?'s':''}`,btn:'See tests',tab:null});
+  if(c.workflowType==='error'&&!(c.assignees||[]).length&&!c.agentAssignee)r.push({k:'triage',why:s.waiting||'Untriaged error, no assignee',btn:'Triage',tab:null});
+  if(col(c.columnId).statusGroup==='done')return[];
+  return r;
+}
+const attention=c=>needs(c).length>0||(c.studio.pr&&c.studio.pr.checks==='fail');
+const buildUrl=(c,tab)=>`build.html?project=${P}&card=${encodeURIComponent(c.ticketKey)}`+(tab?`&tab=${tab}`:'');
+
+/* ---------- filters ---------- */
+const TILES=[
+ {id:'progress',l:'In progress',ic:'play',f:c=>c.columnId==='c-progress'},
+ {id:'review',l:'In review',ic:'check',f:c=>c.columnId==='c-review'},
+ {id:'agents',l:'Agents running',ic:'bot',f:c=>c.studio.thread&&c.studio.thread.status==='running'},
+ {id:'prs',l:'PRs open',ic:'pr',f:c=>c.studio.pr&&!(c.studio.thread&&c.studio.thread.status==='merged')&&col(c.columnId).statusGroup!=='done'},
+ {id:'e2e',l:'E2E failing',ic:'test',f:c=>c.studio.e2e&&c.studio.e2e.fail>0},
+ {id:'shipped',l:'Shipped this milestone',ic:'flag',f:c=>col(c.columnId).statusGroup==='done'&&c.milestoneId===CUR_MS}
+];
+function visible(){
+  const f=UI.f,q=UI.q.trim().toLowerCase(),t=TILES.find(x=>x.id===UI.tile);
+  return D.cards.filter(c=>{
+    if(f.mine&&!mine(c))return false;
+    if(f.ms!=='all'&&(c.milestoneId||'none')!==f.ms)return false;
+    if(f.type!=='all'&&c.workflowType!==f.type)return false;
+    if(f.prio!=='all'&&c.priority!==f.prio)return false;
+    if(f.who!=='all'){
+      if(f.who==='robodev'){if(!c.agentAssignee)return false}
+      else if(f.who==='none'){if((c.assignees||[]).length||c.agentAssignee)return false}
+      else if(!(c.assignees||[]).includes(f.who))return false;
+    }
+    if(f.attn&&!attention(c))return false;
+    if(t&&!t.f(c))return false;
+    if(q&&!(c.ticketKey.toLowerCase().includes(q)||c.title.toLowerCase().includes(q)||(c.descriptionPlain||'').toLowerCase().includes(q)))return false;
+    return true;
+  });
+}
+
+/* ---------- small renderers ---------- */
+function rel(t){const m=Math.max(0,Math.round((Date.now()-t)/60000));if(m<1)return'just now';if(m<60)return m+' min ago';const h=Math.round(m/60);if(h<24)return h+' h ago';const d=Math.round(h/24);return d===1?'yesterday':d+' days ago'}
+const prio=c=>{const p=PRIO[c.priority]||PRIO.medium;return`<span class="pr" title="${p.n} priority">${p.svg}</span>`};
+const typeChip=c=>`<span class="chip ${esc(c.workflowType)}">${esc(TYPES[c.workflowType]||c.workflowType)}</span>`;
+function people(c,lg){
+  const a=(c.assignees||[]).map(mem).filter(Boolean);
+  let h='';
+  if(a.length)h+=`<span class="av${lg?' lg':''}" title="${esc(a.map(m=>m.name).join(', '))}">${a.map(m=>`<span style="background:${AVC[m.id]||'#666'}">${esc(m.initials)}</span>`).join('')}</span>`;
+  if(c.agentAssignee)h+=`<span class="rbchip" title="Assigned to the ${esc(c.agentAssignee)} agent">${IC.bot}${esc(c.agentAssignee)}</span>`;
+  return h||'<span class="unas">Unassigned</span>';
+}
+function peopleText(c){const a=(c.assignees||[]).map(mem).filter(Boolean).map(m=>m.name);if(c.agentAssignee)a.push(c.agentAssignee);return a.join(', ')||'Unassigned'}
+/* studio state descriptors: [{k,label,cls,icon,short,tip,explain}] */
+function states(c){
+  const s=c.studio||{},o=[];
+  const pl={none:['No plan','',IC.doc,'No change plan yet. Build drafts one before any code changes.'],draft:['Plan draft','mrg',IC.doc,'A change plan is ready. Approve it so the agent can start.'],approved:['Plan ok','ok',IC.doc,'Plan approved. The agent works from it.']}[s.plan||'none'];
+  o.push({k:'plan',label:'Plan',cls:pl[1],icon:pl[2],short:pl[0],tip:'Plan: '+(s.plan||'none'),explain:pl[3],full:{none:'None',draft:'Draft, waiting for approval',approved:'Approved'}[s.plan||'none']});
+  if(s.thread){
+    const t=s.thread,cloud=t.kind==='robodev';
+    const st={running:['Running','blue',IC.play],'needs-input':['Needs input','warn',IC.q],ready:['Ready','ok',IC.check],parked:['Parked','',IC.pause],merged:['Merged','mrg',IC.merge]}[t.status]||['?','',IC.dot];
+    const where=cloud?'in the cloud on Robodev':'locally on your machine';
+    const ex={running:`${t.agent} is working ${where}.`,'needs-input':`${t.agent} paused with a question for you.`,ready:`${t.agent} finished. The work is waiting for your sign-off.`,parked:`Parked. Pick it up again from Build when you are ready.`,merged:`Merged into the work branch.`}[t.status]||'';
+    o.push({k:'agent',label:'Agent',cls:st[1],icon:cloud?IC.cloud:IC.laptop,short:st[0],tip:`${t.agent} (${cloud?'Robodev, cloud':'local'}): ${st[0]}`,explain:ex+` Branch <span class="mono">${esc(t.branch)}</span>.`,full:`${esc(t.agent)} · ${cloud?'Robodev (cloud)':'Local'} · ${st[0]}`});
+  }
+  if(s.pr){
+    const ck={pass:['ok','checks passing'],pending:['warn','checks running'],fail:['bad','checks failing']}[s.pr.checks]||['','checks'];
+    o.push({k:'pr',label:'PR',cls:ck[0],icon:IC.pr,short:'#'+s.pr.n,tip:`PR #${s.pr.n}, ${ck[1]}`,explain:`Pull request #${s.pr.n} on GitHub, ${ck[1]}.`,full:`#${s.pr.n} · ${ck[1]}`});
+  }
+  if(s.preview)o.push({k:'preview',label:'Preview',cls:'acc',icon:IC.globe,short:'Preview',tip:'Preview: '+s.preview,explain:`<b>${esc(s.preview)}</b> is up with this change. Anyone on the team can open it.`,full:esc(s.preview)});
+  if(s.e2e){const bad=s.e2e.fail>0;o.push({k:'e2e',label:'E2E',cls:bad?'bad':'ok',icon:IC.test,short:bad?`${s.e2e.fail} fail`:`${s.e2e.pass} pass`,tip:`E2E: ${s.e2e.pass} passing, ${s.e2e.fail} failing`,explain:bad?`${s.e2e.fail} of ${s.e2e.pass+s.e2e.fail} tests fail. Open Test mode to see the failing step.`:`All ${s.e2e.pass} tests pass.`,full:`${s.e2e.pass} passing, ${s.e2e.fail} failing`})}
+  if(s.design&&s.design!=='none'){const req=s.design==='requested';o.push({k:'design',label:'Design',cls:req?'warn':'ok',icon:IC.pen,short:req?'Design review':'Design ok',tip:'Design: '+s.design,explain:req?'A designer review is requested before sign-off.':'Design signed off.',full:req?'Review requested':'Approved'})}
+  return o;
+}
+const stateRow=c=>`<div class="st">${states(c).map(x=>`<span class="si ${x.cls}" title="${esc(x.tip)}">${x.icon}${esc(x.short)}</span>`).join('')}</div>`;
+
+/* ---------- top bar ---------- */
+function renderTop(){
+  $('logo').innerHTML=LOGO+'<span>Pyro Studio</span>';
+  $('mBuild').href='build.html?project='+P;$('mDesign').href='studio.html?project='+P;$('mTest').href='e2e.html?project='+P;$('mBackend').href='backend.html?project='+P;
+  $('mBackend').hidden=!robodevLinked();
+  $('branchPill').innerHTML=IC.branch+`<span class="mono">${esc(BASE)}</span>`;
+  document.title=PROJECT+' · Overview · Pyro Studio';
+  let names=[];
+  try{const j=jget('pyro-studio-home-v1');if(j&&Array.isArray(j.projects))names=j.projects.map(x=>x&&x.n).filter(n=>typeof n==='string'&&n)}catch(e){}
+  if(!names.length)names=['acme-web','acme-dashboard','design-system'];
+  if(!names.includes(PROJECT))names.unshift(PROJECT);
+  $('projBtn').innerHTML=esc(PROJECT)+IC.down;
+  $('projMenu').innerHTML=names.map(n=>`<button data-pn="${esc(n)}" class="${n===PROJECT?'on':''}">${esc(n)}</button>`).join('')+'<hr><button data-all="1">All projects</button>';
+  const BL=boardLink();
+  $('boardBtn').innerHTML=BL?`<span class="dot"></span>Boards · ${esc(D.board.key)}${IC.down}`:`<span class="dot" style="background:var(--mute)"></span>Boards · not linked${IC.down}`;
+  $('boardMenu').innerHTML=BL?`<button data-bm="open">${IC.ext}<span>Open board<small>${esc(D.board.title)} on boards.povio.dev</small></span></button><button data-bm="sync">${IC.refresh}<span>Sync now<small>Pull columns and cards from Boards</small></span></button>`+(BL.builtin?'':`<hr><button data-bm="unlink">${IC.x}<span>Unlink board</span></button>`):`<button data-bm="connect">${IC.link}<span>Connect Povio Boards<small>Pick a board for ${esc(PROJECT)}</small></span></button>`;
+  $('askBtn').innerHTML=IC.spark+'Ask AI';
+}
+
+/* ---------- waiting ---------- */
+function renderWait(){
+  const items=D.cards.map(c=>({c,n:needs(c)})).filter(x=>x.n.length);
+  items.sort((a,b)=>(mine(b.c)-mine(a.c))||((PRIO[a.c.priority]||PRIO.medium).o-(PRIO[b.c.priority]||PRIO.medium).o));
+  $('wait').innerHTML=`<h2>Waiting for you <span class="n${items.length?' a':''}" id="waitN">${items.length}</span><small>Plans to approve, questions, sign-offs and reviews across ${esc(D.board.key)}</small></h2>`+
+   (items.length?`<div class="wrow" id="wrow">${items.map(({c,n})=>{const p=n[0],more=n.length>1?` · also ${n.slice(1).map(x=>x.why.toLowerCase()).join(', ')}`:'';
+    return`<div class="wi k-${p.k}" data-open="${c.id}" title="${esc(c.title)}"><span class="key">${esc(c.ticketKey)}${mine(c)?'':` <span class="dim" style="font-family:Inter;font-weight:500">· ${esc(peopleText(c))}</span>`}</span><span class="why">${esc(p.why)}</span><span class="t">${esc(c.title)}${esc(more)}</span><a class="btn sm p" data-wait="${c.id}" href="${esc(buildUrl(c,p.tab))}">${esc(p.btn)}</a></div>`}).join('')}</div>`
+   :`<div class="wempty">${IC.check}Nothing waiting for you</div>`);
+}
+
+/* ---------- tiles ---------- */
+function renderTiles(){
+  const all=D.cards;
+  const sub={
+   progress:()=>{const n=all.filter(c=>c.columnId==='c-progress'&&c.studio.thread).length;return `${n} with an agent thread`},
+   review:()=>{const n=all.filter(c=>c.columnId==='c-review'&&needs(c).length).length;return n?`${n} waiting on review`:'Nothing blocked'},
+   agents:()=>{const r=all.filter(TILES[2].f);const l=r.filter(c=>c.studio.thread.kind==='local').length;return `${l} local · ${r.length-l} Robodev`},
+   prs:()=>{const r=all.filter(TILES[3].f);const ck={pass:0,pending:0,fail:0};r.forEach(c=>ck[c.studio.pr.checks]=(ck[c.studio.pr.checks]||0)+1);return r.length?[ck.pass&&`${ck.pass} passing`,ck.pending&&`${ck.pending} running`,ck.fail&&`${ck.fail} failing`].filter(Boolean).join(' · '):'None open'},
+   e2e:()=>{const r=all.filter(TILES[4].f);const f=r.reduce((a,c)=>a+c.studio.e2e.fail,0);return r.length?`${f} test${f>1?'s':''} on ${r.length} card${r.length>1?'s':''}`:'All green'},
+   shipped:()=>{const m=msOf(CUR_MS);const tot=all.filter(c=>c.milestoneId===CUR_MS).length;return `of ${tot} in ${m?m.name:'milestone'}`}
+  };
+  $('tiles').innerHTML=TILES.map(t=>`<button class="tile${UI.tile===t.id?' on':''}" data-tile="${t.id}" aria-pressed="${UI.tile===t.id}"><span class="l">${IC[t.ic]}${esc(t.l)}</span><b>${all.filter(t.f).length}</b><small>${esc(sub[t.id]())}</small></button>`).join('');
+}
+
+/* ---------- filter bar ---------- */
+const MENUS={
+ ms:()=>[['all','All milestones'],...D.milestones.map(m=>[m.id,m.name,m.phaseName]),['none','No milestone']],
+ type:()=>[['all','All types'],...Object.entries(TYPES)],
+ prio:()=>[['all','Any priority'],...Object.entries(PRIO).map(([k,v])=>[k,v.n])],
+ who:()=>[['all','Anyone'],...D.members.map(m=>[m.id,m.name+(m.me?' (you)':''),m.role]),['robodev','Robodev agent'],['none','Unassigned']]
+};
+const MLAB={ms:'Milestone',type:'Type',prio:'Priority',who:'Assignee'};
+function fLabel(k){const v=UI.f[k];if(v==='all')return MLAB[k];const it=MENUS[k]().find(x=>x[0]===v);return it?it[1].replace(' (you)',''):MLAB[k]}
+function renderBar(){
+  document.querySelectorAll('#viewSeg button').forEach(b=>{b.classList.toggle('on',b.dataset.view===UI.view);b.setAttribute('aria-pressed',b.dataset.view===UI.view)});
+  const f=UI.f;
+  let h=`<button class="fchip${f.mine?' on':''}" data-fx="mine" aria-pressed="${f.mine}">${IC.user}Mine</button>`;
+  for(const k of ['ms','type','prio','who'])h+=`<button class="fchip${f[k]!=='all'?' on':''}" data-fm="${k}" aria-haspopup="true">${esc(fLabel(k))}${IC.down}</button>`;
+  h+=`<button class="fchip${f.attn?' on':''}" data-fx="attn" aria-pressed="${f.attn}">${IC.alert}Needs attention</button>`;
+  const t=TILES.find(x=>x.id===UI.tile);
+  if(t)h+=`<button class="fchip on" data-fx="tile" title="Clear tile filter">${esc(t.l)}<span class="x">${IC.x}</span></button>`;
+  const any=f.mine||f.attn||t||UI.q||['ms','type','prio','who'].some(k=>f[k]!=='all');
+  if(any)h+=`<button class="lnk" data-fx="clear">Clear</button>`;
+  $('filters').innerHTML=h;
+  $('qIcon').innerHTML=IC.search;
+  if($('q').value!==UI.q)$('q').value=UI.q;
+  const v=visible().length;$('cnt').textContent=v===D.cards.length?'':`${v} of ${D.cards.length}`;
+  $('actBtn').innerHTML=IC.side;$('actBtn').title=UI.act?'Hide activity':'Show activity';$('actBtn').classList.toggle('on',UI.act);$('actBtn').setAttribute('aria-pressed',UI.act);
+}
+
+/* ---------- views ---------- */
+function renderView(){
+  const V=$('view');
+  const keep={};V.querySelectorAll('[data-scroll]').forEach(e=>keep[e.dataset.scroll]=e.scrollTop);
+  const cards=visible();
+  if(UI.view==='board')V.innerHTML=boardHtml(cards);
+  else if(UI.view==='table')V.innerHTML=tableHtml(cards);
+  else V.innerHTML=msHtml(cards);
+  V.querySelectorAll('[data-scroll]').forEach(e=>{if(keep[e.dataset.scroll])e.scrollTop=keep[e.dataset.scroll]});
+}
+function boardHtml(cards){
+  return`<div class="board" id="board">${D.columns.map(co=>{
+    const cs=cards.filter(c=>c.columnId===co.id);
+    return`<section class="col" data-col="${co.id}" style="--cc:${co.color}" aria-label="${esc(co.title)}"><header><span class="dot"></span>${esc(co.title)}<span class="n">${cs.length}</span><span class="sp"></span><small>${esc({todo:'To do',in_progress:'In progress',done:'Done'}[co.statusGroup])}</small></header>
+     <div class="cards" data-scroll="col-${co.id}">${cs.map(cardTile).join('')||'<div class="none">No cards</div>'}</div></section>`}).join('')}</div>`;
+}
+function cardTile(c){
+  return`<div class="kc${SEL===c.id?' sel':''}" data-card="${c.id}" role="button" tabindex="0" aria-label="${esc(c.ticketKey+' '+c.title)}">
+   <div class="r1"><span class="key">${esc(c.ticketKey)}</span>${prio(c)}<span class="sp"></span>${typeChip(c)}</div>
+   <div class="tt">${esc(c.title)}</div>
+   ${stateRow(c)}
+   <div class="r3">${people(c)}<span class="dim" style="font-size:11px">${esc(rel(c.updated))}</span></div></div>`;
+}
+const COLS=[
+ ['key','Key',c=>c.ticketKey,c=>+c.ticketKey.split('-')[1]],
+ ['title','Title',null,c=>c.title.toLowerCase()],
+ ['col','Column',null,c=>D.columns.findIndex(x=>x.id===c.columnId)],
+ ['prio','Priority',null,c=>(PRIO[c.priority]||PRIO.medium).o],
+ ['type','Type',null,c=>c.workflowType],
+ ['who','Assignee',null,c=>peopleText(c)],
+ ['ms','Milestone',null,c=>(msOf(c.milestoneId)||{name:'zz'}).name],
+ ['plan','Plan',null,c=>({draft:0,approved:1,none:2})[c.studio.plan||'none']],
+ ['agent','Agent',null,c=>c.studio.thread?({'needs-input':0,running:1,ready:2,parked:3,merged:4})[c.studio.thread.status]:9],
+ ['pr','PR',null,c=>c.studio.pr?c.studio.pr.n:9999],
+ ['checks','Checks',null,c=>c.studio.pr?({fail:0,pending:1,pass:2})[c.studio.pr.checks]:9],
+ ['e2e','E2E',null,c=>c.studio.e2e?-c.studio.e2e.fail*100-c.studio.e2e.pass:1],
+ ['design','Design',null,c=>({requested:0,approved:1,none:2})[c.studio.design||'none']],
+ ['upd','Updated',null,c=>-c.updated]
+];
+function tableHtml(cards){
+  const s=UI.sort||{k:'key',d:1};
+  const def=COLS.find(x=>x[0]===s.k)||COLS[0];
+  const rows=cards.slice().sort((a,b)=>{const x=def[3](a),y=def[3](b);return (x<y?-1:x>y?1:0)*s.d||(+a.ticketKey.split('-')[1]-+b.ticketKey.split('-')[1])});
+  const cell=(k,c)=>{const st=c.studio,S=states(c);const g=n=>S.find(x=>x.k===n);
+    switch(k){
+     case'key':return`<td class="mono">${esc(c.ticketKey)}</td>`;
+     case'title':return`<td class="title">${esc(c.title)}</td>`;
+     case'col':{const co=col(c.columnId);return`<td><span class="cdot"><i style="background:${co.color}"></i>${esc(co.title)}</span></td>`}
+     case'prio':return`<td><span class="cdot">${prio(c)}${esc((PRIO[c.priority]||PRIO.medium).n)}</span></td>`;
+     case'type':return`<td>${typeChip(c)}</td>`;
+     case'who':return`<td>${people(c)}</td>`;
+     case'ms':return`<td>${esc((msOf(c.milestoneId)||{name:'None'}).name)}</td>`;
+     case'plan':{const x=g('plan');return`<td><span class="si ${x.cls}" title="${esc(x.tip)}">${x.icon}${esc(x.short)}</span></td>`}
+     case'agent':{const x=g('agent');return`<td>${x?`<span class="si ${x.cls}" title="${esc(x.tip)}">${x.icon}${esc(x.short)} · ${esc(st.thread.kind==='robodev'?'Robodev':'Local')}</span>`:'<span class="dim">None</span>'}</td>`}
+     case'pr':return`<td class="mono">${st.pr?'#'+st.pr.n:'<span class="dim">None</span>'}</td>`;
+     case'checks':return`<td>${st.pr?`<span class="si ${({pass:'ok',pending:'warn',fail:'bad'})[st.pr.checks]}">${st.pr.checks==='pass'?IC.check:st.pr.checks==='fail'?IC.x:IC.refresh}${esc({pass:'Passing',pending:'Running',fail:'Failing'}[st.pr.checks])}</span>`:'<span class="dim">None</span>'}</td>`;
+     case'e2e':return`<td>${st.e2e?`<span class="si ${st.e2e.fail?'bad':'ok'}">${IC.test}${st.e2e.pass} pass · ${st.e2e.fail} fail</span>`:'<span class="dim">None</span>'}</td>`;
+     case'design':{const x=g('design');return`<td>${x?`<span class="si ${x.cls}">${x.icon}${esc(x.full)}</span>`:'<span class="dim">None</span>'}</td>`}
+     case'upd':return`<td class="dim">${esc(rel(c.updated))}</td>`;
+    }};
+  return`<div class="tablewrap" data-scroll="table"><table class="tb"><thead><tr>${COLS.map(([k,l])=>`<th class="${s.k===k?'on':''}" aria-sort="${s.k===k?(s.d>0?'ascending':'descending'):'none'}"><button data-sort="${k}">${esc(l)}${s.k===k?(s.d>0?IC.sortA:IC.sortD):IC.sortN}</button></th>`).join('')}</tr></thead>
+   <tbody>${rows.map(c=>`<tr data-open="${c.id}" class="${SEL===c.id?'sel':''}">${COLS.map(([k])=>cell(k,c)).join('')}</tr>`).join('')||`<tr><td colspan="${COLS.length}" class="dim" style="text-align:center;padding:30px">No cards match these filters</td></tr>`}</tbody></table></div>`;
+}
+function readiness(cs){
+  const rv=cs.filter(c=>c.columnId==='c-review').length;
+  const ft=cs.reduce((a,c)=>a+(c.studio.e2e?c.studio.e2e.fail:0),0);
+  const ue=cs.filter(c=>c.workflowType==='error'&&!(c.assignees||[]).length&&col(c.columnId).statusGroup!=='done').length;
+  const pl=cs.filter(c=>c.studio.plan==='draft').length;
+  const qs=cs.filter(c=>c.studio.thread&&c.studio.thread.status==='needs-input').length;
+  const open=cs.filter(c=>col(c.columnId).statusGroup!=='done').length;
+  const parts=[rv&&`${rv} card${rv>1?'s':''} in review`,ft&&`${ft} failing test${ft>1?'s':''}`,ue&&`${ue} untriaged error${ue>1?'s':''}`,pl&&`${pl} plan${pl>1?'s':''} to approve`,qs&&`${qs} agent question${qs>1?'s':''}`].filter(Boolean);
+  if(!cs.length)return{ok:true,t:'No cards'};
+  if(!open)return{ok:true,t:'Everything is shipped'};
+  return parts.length?{ok:false,t:parts.join(', ')}:{ok:true,t:`${open} card${open>1?'s':''} still open, nothing blocking`};
+}
+function msHtml(cards){
+  const phases=[...new Set(D.milestones.map(m=>m.phaseName))];
+  const SG=[['done','Done','var(--ok)'],['in_progress','In progress','var(--blue)'],['todo','To do','light-dark(#c3c8d0,#3a3c43)']];
+  const block=(m,cs,all)=>{
+    const cnt={todo:0,in_progress:0,done:0};all.forEach(c=>cnt[col(c.columnId).statusGroup]++);
+    const tot=all.length||1,r=readiness(all);
+    return`<div class="mcard"><div class="mhead"><div><h3>${IC.flag}${esc(m.name)}<span class="n">${cnt.done} of ${all.length} done</span></h3><div class="ready${r.ok?' okk':''}">${r.ok?IC.check:IC.alert}<b style="font-weight:600">Release readiness:</b> ${esc(r.t)}</div></div>
+     <div><div class="pbar" role="img" aria-label="${cnt.done} done, ${cnt.in_progress} in progress, ${cnt.todo} to do">${SG.map(([k,,c])=>cnt[k]?`<i style="width:${cnt[k]/tot*100}%;background:${c}"></i>`:'').join('')}</div><div class="plg">${SG.map(([k,l,c])=>`<span><i style="background:${c}"></i>${l} ${cnt[k]}</span>`).join('')}</div></div></div>
+     ${cs.map(c=>{const co=col(c.columnId);return`<div class="mrow" data-open="${c.id}"><span class="key">${esc(c.ticketKey)}</span><span class="tt">${prio(c)} ${esc(c.title)}</span><span class="cdot"><i style="background:${co.color}"></i>${esc(co.title)}</span>${stateRow(c)}<span style="justify-self:end">${people(c)}</span></div>`}).join('')||'<div class="mrow" style="cursor:default"><span></span><span class="dim">No cards match these filters</span></div>'}</div>`};
+  let h='';
+  for(const ph of phases){
+    h+=`<div class="phase">${IC.flag}Phase · ${esc(ph)}</div>`;
+    for(const m of D.milestones.filter(x=>x.phaseName===ph))h+=block(m,cards.filter(c=>c.milestoneId===m.id),D.cards.filter(c=>c.milestoneId===m.id));
+  }
+  const nm=cards.filter(c=>!msOf(c.milestoneId));
+  if(nm.length)h+=block({name:'No milestone'},nm,D.cards.filter(c=>!msOf(c.milestoneId)));
+  return`<div class="ms" data-scroll="ms">${h}</div>`;
+}
+
+/* ---------- activity ---------- */
+function events(){
+  const base=BASE_EV.map(e=>({t:LOAD-e.ago*60000,card:e.card,ic:e.ic,tone:e.tone,text:e.t(cardById(e.card)?cardById(e.card).ticketKey:'')}));
+  const own=UI.events.map(e=>({t:e.t,card:e.card,ic:'move',tone:'blue',text:`${ME.name} moved ${(cardById(e.card)||{}).ticketKey} to ${col(e.to).title}`}));
+  let sh=jget(ACT_KEY);if(!Array.isArray(sh))sh=[];
+  const byKey=k=>{const n=String(k||'').split('-').pop();return D.cards.find(c=>c.ticketKey===k)||D.cards.find(c=>c.ticketKey.split('-').pop()===n)};
+  const shared=sh.filter(e=>e&&typeof e.text==='string'&&+e.t).map(e=>{const c=byKey(e.cardKey),x=e.text.toLowerCase();
+    const [ic,tone]=/fixed|pass/.test(x)?['check','ok']:/signed off|merged/.test(x)?['merge','mrg']:/approved/.test(x)?['check','ok']:/answered/.test(x)?['q','blue']:/started/.test(x)?['play','blue']:/plan/.test(x)?['doc','mrg']:/sign-off|finished/.test(x)?['check','ok']:['dot','blue'];
+    let text=e.text;if(c&&e.cardKey&&e.cardKey!==c.ticketKey)text=text.split(e.cardKey).join(c.ticketKey);
+    return {t:+e.t,card:c?c.id:'',ic,tone,text}});
+  return shared.concat(own).sort((a,b)=>b.t-a.t).concat(base.sort((a,b)=>b.t-a.t));
+}
+function renderAct(){
+  const ev=events();
+  $('actH').innerHTML=`Activity <span class="n">${ev.length}</span>`;
+  $('actClose').innerHTML=IC.x;
+  $('alist').innerHTML=ev.map(e=>{
+    const key=(cardById(e.card)||{}).ticketKey||'';
+    const tx=esc(e.text).replace(esc(key),`<span class="mono">${esc(key)}</span>`);
+    return`<button class="ev" data-open="${e.card}"><span class="ic ${e.tone}">${IC[e.ic]||IC.dot}</span><span class="tx">${tx}<small>${esc(rel(e.t))}</small></span></button>`}).join('');
+}
+
+/* ---------- drawer ---------- */
+function openDrawer(id){SEL=id;renderDrawer();renderView()}
+function closeDrawer(){SEL=null;renderDrawer();renderView()}
+function renderDrawer(){
+  const c=SEL&&cardById(SEL),Dr=$('drawer');
+  if(!c){Dr.hidden=true;$('scrim').hidden=true;Dr.innerHTML='';return}
+  const co=col(c.columnId),m=msOf(c.milestoneId),n=needs(c),s=c.studio;
+  const tl=events().filter(e=>e.card===c.id).map(e=>({t:e.t,x:e.text}));
+  tl.push({t:LOAD-((UPD[c.id]||600)+1440*3)*60000,x:`Card created on Boards by ${c.workflowType==='error'?'Backend logs':(mem((c.assignees||[])[0])||{name:'Ana Lopez'}).name}`});
+  tl.sort((a,b)=>b.t-a.t);
+  const S=states(c);
+  const preview=s.preview;
+  Dr.hidden=false;$('scrim').hidden=false;
+  Dr.innerHTML=`<header><div class="dh1"><span class="key">${esc(c.ticketKey)}</span>${typeChip(c)}<span class="sp"></span><div class="menuwrap"><button class="pill" data-a="movemenu" aria-haspopup="true"><span class="dot" style="background:${co.color}"></span>${esc(co.title)}${IC.down}</button></div><button class="btn icon" data-a="close" aria-label="Close details">${IC.x}</button></div><h2>${esc(c.title)}</h2></header>
+   <div class="dbody">
+    ${n.length?`<div class="desc" style="background:var(--accs);border-color:color-mix(in srgb,var(--acc) 40%,var(--line));display:flex;gap:10px;align-items:center"><span style="flex:1"><b>${esc(n[0].why)}</b>${n.length>1?`<br><span class="dim">Also: ${esc(n.slice(1).map(x=>x.why).join(', '))}</span>`:''}</span><a class="btn sm p" href="${esc(buildUrl(c,n[0].tab))}">${esc(n[0].btn)}</a></div>`:''}
+    <dl class="kv"><dt>Column</dt><dd><span class="cdot"><i style="background:${co.color}"></i>${esc(co.title)}</span><span class="dim">on Boards</span></dd>
+     <dt>Priority</dt><dd>${prio(c)}${esc((PRIO[c.priority]||PRIO.medium).n)}</dd>
+     <dt>Assignees</dt><dd>${people(c,true)}<span>${esc(peopleText(c))}</span></dd>
+     <dt>Milestone</dt><dd>${m?`${esc(m.name)} <span class="dim">· ${esc(m.phaseName)}</span>`:'<span class="dim">None</span>'}</dd>
+     <dt>Comments</dt><dd>${c.commentCount||0} on Boards</dd></dl>
+    <div><h3>Description</h3><p class="desc">${esc(c.descriptionPlain||'No description yet.')}</p></div>
+    <div><h3>Studio state</h3><div class="srows">${S.map(x=>`<div class="srow"><span class="lab">${esc(x.label)}</span><span class="val"><span><span class="si ${x.cls}">${x.icon}${x.full}</span></span><small>${x.explain}</small></span></div>`).join('')}
+     ${S.some(x=>x.k==='agent')?'':`<div class="srow"><span class="lab">Agent</span><span class="val"><span class="dim">No thread yet</span><small>Start one from Build, locally with Claude Code or in the cloud with Robodev.</small></span></div>`}</div></div>
+    <div><h3>Recent activity</h3><ul class="tl">${tl.map(e=>`<li><span>${esc(e.x)}<small>${esc(rel(e.t))}</small></span></li>`).join('')}</ul></div>
+   </div>
+   <footer><a class="btn p" href="${esc(buildUrl(c))}" data-link="build">${IC.play}Open in Build</a><a class="btn" href="${esc(D.board.url+'/c/'+c.ticketKey)}" target="_blank" rel="noopener" data-link="boards">${IC.board}Open in Boards</a><button class="btn" data-a="preview" ${preview?'':'disabled'} title="${preview?esc(preview):'No preview for this card'}">${IC.globe}Open preview</button><a class="btn" href="e2e.html?project=${P}&card=${encodeURIComponent(c.ticketKey)}" data-link="tests">${IC.test}Open tests</a></footer>`;
+}
+
+/* ---------- moves ---------- */
+function moveCard(id,to){
+  const c=cardById(id);if(!c||c.columnId===to)return;
+  const ov=jget(OV_KEY)||{};
+  const k=ov[c.ticketKey]&&!ov[id]?c.ticketKey:id;
+  ov[k]=Object.assign({},ov[k]||{},{columnId:to,stage:STAGE_BY_COL[to]||c.stage,updatedAt:Date.now()});
+  if(ov[c.ticketKey]&&k!==c.ticketKey)delete ov[c.ticketKey].columnId;
+  lsSet(OV_KEY,JSON.stringify(ov));
+  UI.events.unshift({t:Date.now(),card:id,to});UI.events=UI.events.slice(0,30);saveUI();
+  load();render();
+  toast(`Moved <b>${esc(c.ticketKey)}</b> to ${esc(col(to).title)} on Boards`);
+}
+
+/* ---------- not linked ---------- */
+function renderEmpty(){
+  $('empty').innerHTML=`<div class="box"><span class="bico">${IC.board}</span><h1>Connect Povio Boards</h1><p>${esc(PROJECT)} is not linked to a board yet. Link one to see every ticket here, with Studio's plan, agent, PR, preview and test state next to it.</p><button class="btn p" id="connectBtn">${IC.link}Connect a board</button><small class="dim">Columns and cards stay on Boards. Studio only reads them and moves cards when you do.</small></div>`;
+}
+function connectFlow(){
+  let sel=null;
+  modal(`<header>${IC.board}<b>Connect Povio Boards</b><span class="sp"></span><button class="btn icon" data-m="x" aria-label="Close">${IC.x}</button></header><div class="bd"><div class="dim">Boards you can see in the Povio org</div><div class="blist">${BOARDS.map(b=>`<button class="bopt" data-bk="${b.key}"><span class="bk" style="background:${b.color}">${esc(b.key.slice(0,4))}</span><span><b>${esc(b.title)}</b><small>${esc(b.key)} · ${esc(b.sub)}</small></span><span class="ck"></span></button>`).join('')}</div></div><footer><button class="btn" data-m="x">Cancel</button><button class="btn p" data-m="ok" disabled>Link board</button></footer>`,box=>{
+    box.addEventListener('click',e=>{
+      const b=e.target.closest('[data-bk]');
+      if(b){sel=b.dataset.bk;box.querySelectorAll('.bopt').forEach(x=>{x.classList.toggle('on',x===b);x.querySelector('.ck').innerHTML=x===b?IC.check:''});box.querySelector('[data-m=ok]').disabled=false;return}
+      const m=e.target.closest('[data-m]');if(!m)return;
+      if(m.dataset.m==='x')modal(null);
+      else if(m.dataset.m==='ok'&&sel){const bd=BOARDS.find(x=>x.key===sel);lsSet(BL_KEY,JSON.stringify({linked:true,key:bd.key,title:bd.title}));modal(null);load();render();toast(`Linked to <b>${esc(bd.title)}</b>. ${D.cards.length} cards synced.`)}
+    });
+  });
+}
+
+/* ---------- shell ---------- */
+function toast(html){const t=$('toast');t.innerHTML=html;t.hidden=false;clearTimeout(toast.h);toast.h=setTimeout(()=>{t.hidden=true},4200)}
+function modal(html,wire){const M=$('modal');if(!html){M.hidden=true;M.innerHTML='';return}M.innerHTML=`<div class="box" role="dialog" aria-modal="true">${html}</div>`;M.hidden=false;if(wire)wire(M.firstChild)}
+function render(){
+  renderTop();
+  const linked=!!boardLink();
+  $('app').classList.toggle('nolink',!linked);$('app').classList.toggle('actoff',!UI.act);
+  $('main').classList.toggle('nolink',!linked);
+  ['wait','tiles','bar','view'].forEach(id=>$(id).hidden=!linked);
+  $('empty').hidden=linked;
+  if(!linked){renderEmpty();SEL=null;renderDrawer();return}
+  renderWait();renderTiles();renderBar();renderView();renderAct();renderDrawer();
+}
+
+/* menus */
+let FM=null;
+function closeMenus(){document.querySelectorAll('.menu').forEach(m=>{if(!m.hidden){m.hidden=true}});document.querySelectorAll('[aria-expanded=true]').forEach(b=>b.setAttribute('aria-expanded','false'));FM=null}
+function floatMenu(btn,html,onPick){
+  closeMenus();const M=$('fmenu');M.innerHTML=html;M.hidden=false;
+  const r=btn.getBoundingClientRect();const w=M.offsetWidth;
+  M.style.left=Math.max(8,Math.min(r.left,innerWidth-w-8))+'px';M.style.top=(r.bottom+6)+'px';
+  FM={btn,onPick};
+}
+function toggleMenu(btn,menu){const open=menu.hidden;closeMenus();if(open){menu.hidden=false;btn.setAttribute('aria-expanded','true')}}
+
+document.addEventListener('click',e=>{
+  const t=e.target;
+  if(dragJust){dragJust=false;if(t.closest('.kc'))return}
+  let b;
+  if(FM&&(b=t.closest('#fmenu [data-pick]'))){const f=FM.onPick;closeMenus();f(b.dataset.pick);return}
+  if(t.closest('#fmenu'))return;
+  if(t.closest('#projBtn')){toggleMenu($('projBtn'),$('projMenu'));return}
+  if(t.closest('#boardBtn')){toggleMenu($('boardBtn'),$('boardMenu'));return}
+  if(b=t.closest('[data-pn]')){lsSet('pyro-studio-current',b.dataset.pn);location.href='overview.html?project='+encodeURIComponent(b.dataset.pn);return}
+  if(t.closest('[data-all]')){location.href='home.html';return}
+  if(b=t.closest('[data-bm]')){const k=b.dataset.bm;closeMenus();
+    if(k==='open'){try{window.open(D.board.url,'_blank','noopener')}catch(err){}toast(`Opening ${esc(D.board.title)} on boards.povio.dev`)}
+    else if(k==='sync'){load();render();toast(`Synced ${D.cards.length} cards`)}
+    else if(k==='connect')connectFlow();
+    else if(k==='unlink'){try{localStorage.removeItem(BL_KEY)}catch(err){}load();render();toast('Board unlinked. Cards on Boards are not changed.')}
+    return}
+  if(!t.closest('.menu'))closeMenus();
+  if(t.closest('#shareBtn')){const url='https://studio.pyro.dev/'+PSLUG+'/overview';
+    modal(`<header><b>Share ${esc(PROJECT)} overview</b><span class="sp"></span><button class="btn icon" data-m="x" aria-label="Close">${IC.x}</button></header><div class="bd"><div>Teammates with access see the same board, Studio state and activity. Moving a card moves it on Boards for everyone.</div><input class="fld mono" readonly value="${esc(url)}" aria-label="Share link"></div><footer><button class="btn" data-m="x">Close</button><button class="btn p" data-m="copy">Copy link</button></footer>`,box=>box.addEventListener('click',ev=>{const m=ev.target.closest('[data-m]');if(!m)return;if(m.dataset.m==='copy'){try{navigator.clipboard&&navigator.clipboard.writeText(url).catch(()=>{})}catch(err){}toast('Link copied')}modal(null)}));return}
+  if(t.closest('#connectBtn')){connectFlow();return}
+  if(b=t.closest('[data-view]')){UI.view=b.dataset.view;saveUI();renderBar();renderView();return}
+  if(b=t.closest('[data-tile]')){UI.tile=UI.tile===b.dataset.tile?null:b.dataset.tile;saveUI();renderTiles();renderBar();renderView();return}
+  if(b=t.closest('[data-fx]')){const k=b.dataset.fx;
+    if(k==='mine'||k==='attn')UI.f[k]=!UI.f[k];else if(k==='tile')UI.tile=null;
+    else if(k==='clear'){UI.f={mine:false,ms:'all',type:'all',prio:'all',who:'all',attn:false};UI.tile=null;UI.q='';}
+    saveUI();renderTiles();renderBar();renderView();return}
+  if(b=t.closest('[data-fm]')){const k=b.dataset.fm;
+    floatMenu(b,MENUS[k]().map(([v,l,sub])=>`<button data-pick="${esc(v)}" class="${UI.f[k]===v?'on':''}"><span class="ck">${UI.f[k]===v?IC.check:''}</span><span>${esc(l)}${sub?`<small>${esc(sub)}</small>`:''}</span></button>`).join(''),v=>{UI.f[k]=v;saveUI();renderBar();renderView()});return}
+  if(b=t.closest('[data-sort]')){const k=b.dataset.sort,s=UI.sort||{k:'key',d:1};UI.sort={k,d:s.k===k?-s.d:1};saveUI();renderView();return}
+  if(t.closest('#actBtn')||t.closest('#actClose')){UI.act=!UI.act;saveUI();render();return}
+  if(b=t.closest('[data-wait]')){/* real navigation into Build */return}
+  if(t.closest('#drawer a'))return;
+  if(b=t.closest('#drawer [data-a]')){const a=b.dataset.a,c=cardById(SEL);
+    if(a==='close')closeDrawer();
+    else if(a==='preview'&&c)toast(`Opening <b>${esc(c.studio.preview)}</b> in a new tab`);
+    else if(a==='movemenu'&&c)floatMenu(b,`<div class="dim" style="padding:4px 10px;font-size:11px">Move on Boards</div>`+D.columns.map(co=>`<button data-pick="${co.id}" class="${co.id===c.columnId?'on':''}"><span class="ck">${co.id===c.columnId?IC.check:`<span style="width:8px;height:8px;border-radius:50%;background:${co.color};display:inline-block;margin:3px"></span>`}</span>${esc(co.title)}</button>`).join(''),v=>moveCard(c.id,v));
+    return}
+  if(t.closest('#scrim')){closeDrawer();return}
+  if(b=t.closest('[data-card],[data-open]')){if(t.closest('a'))return;openDrawer(b.dataset.card||b.dataset.open);return}
+});
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape'){if(!$('modal').hidden)modal(null);else if(FM||document.querySelector('.menu:not([hidden])'))closeMenus();else if(SEL)closeDrawer();return}
+  if((e.key==='Enter'||e.key===' ')&&e.target.matches&&e.target.matches('.kc')){e.preventDefault();openDrawer(e.target.dataset.card)}
+});
+$('q').addEventListener('input',e=>{UI.q=e.target.value;saveUI();renderBar();renderView()});
+
+/* drag between columns (pointer events) */
+let drag=null,dragJust=false;
+document.addEventListener('pointerdown',e=>{
+  if(e.button!==0)return;const k=e.target.closest('.kc[data-card]');if(!k||k.classList.contains('ghost'))return;
+  drag={id:k.dataset.card,el:k,x:e.clientX,y:e.clientY,on:false,ghost:null,over:null};
+});
+document.addEventListener('pointermove',e=>{
+  if(!drag)return;
+  if(!drag.on){if(Math.hypot(e.clientX-drag.x,e.clientY-drag.y)<5)return;
+    drag.on=true;const r=drag.el.getBoundingClientRect();drag.dx=drag.x-r.left;drag.dy=drag.y-r.top;
+    const g=drag.el.cloneNode(true);g.classList.add('ghost');g.classList.remove('sel');g.style.width=r.width+'px';document.body.appendChild(g);drag.ghost=g;drag.el.classList.add('dragging');document.body.style.cursor='grabbing'}
+  drag.ghost.style.left=(e.clientX-drag.dx)+'px';drag.ghost.style.top=(e.clientY-drag.dy)+'px';
+  const under=document.elementFromPoint(e.clientX,e.clientY);const c=under&&under.closest('.col[data-col]');
+  if(drag.over&&drag.over!==c)drag.over.classList.remove('over');
+  if(c)c.classList.add('over');drag.over=c;
+  e.preventDefault();
+});
+function endDrag(e,cancel){
+  if(!drag)return;const d=drag;drag=null;
+  if(!d.on)return;
+  dragJust=true;setTimeout(()=>{dragJust=false},50);
+  d.ghost&&d.ghost.remove();d.el.classList.remove('dragging');document.body.style.cursor='';
+  if(d.over)d.over.classList.remove('over');
+  if(!cancel&&d.over){const to=d.over.dataset.col;const c=cardById(d.id);if(c&&c.columnId!==to)moveCard(d.id,to)}
+}
+document.addEventListener('pointerup',e=>endDrag(e,false));
+document.addEventListener('pointercancel',e=>endDrag(e,true));
+
+/* stay in sync with Build */
+const refresh=()=>{if(drag)return;const u=jget(UI_KEY);if(u&&Array.isArray(u.events))UI.events=u.events;load();render()};
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')refresh()});
+window.addEventListener('pageshow',e=>{if(e.persisted)refresh()});
+window.addEventListener('storage',e=>{if(!e.key||e.key===OV_KEY||e.key===ACT_KEY||e.key===BL_KEY||e.key===UI_KEY||e.key.startsWith('pyro-studio-backend:'))refresh()});
+setInterval(()=>{if(!drag&&document.visibilityState==='visible'&&boardLink()){renderAct();if(UI.view!=='milestones'&&!SEL)renderView()}},60000);
+
+/* Cmd K spotlight: Overview actions, card drawer and answers about cards */
+(window.__spotlightQ=window.__spotlightQ||[]).push(SP=>{
+  const re=()=>{saveUI();renderTiles();renderBar();renderView()};
+  const keyL=c=>c.ticketKey+' '+c.title;
+  const line=c=>{const s=c.studio||{},n=needs(c),th=s.thread;return keyL(c)+' ('+col(c.columnId).title+(th?', '+th.agent+' '+th.status:'')+(n.length?', '+n[0].why:'')+')'};
+  const list=(cs,max)=>cs.slice(0,max||5).map(line).join('; ')+(cs.length>(max||5)?'; and '+(cs.length-(max||5))+' more':'');
+  SP.configure({dictation:'What is waiting for me today?',suggest:['o:board','o:table','o:ms','o:mine','o:sync']});
+  SP.registerActions(()=>[
+    {id:'o:board',title:'Board view',hint:UI.view==='board'?'Current view':'View',run:()=>{UI.view='board';saveUI();renderBar();renderView()}},
+    {id:'o:table',title:'Table view',hint:UI.view==='table'?'Current view':'View',run:()=>{UI.view='table';saveUI();renderBar();renderView()}},
+    {id:'o:ms',title:'Milestones view',hint:UI.view==='milestones'?'Current view':'View',run:()=>{UI.view='milestones';saveUI();renderBar();renderView()}},
+    {id:'o:mine',title:UI.f.mine?'Show everyone\'s cards':'Mine filter',hint:'Cards assigned to you',run:()=>{UI.f.mine=!UI.f.mine;re()}},
+    {id:'o:attn',title:UI.f.attn?'Show all cards':'Needs attention filter',hint:'Cards waiting on someone',run:()=>{UI.f.attn=!UI.f.attn;re()}},
+    {id:'o:clear',title:'Clear filters',hint:'Filters',run:()=>{UI.f={mine:false,ms:'all',type:'all',prio:'all',who:'all',attn:false};UI.tile=null;UI.q='';$('q').value='';re()}},
+    {id:'o:sync',title:'Sync Boards',hint:'Pull columns and cards',run:()=>{load();render();toast(`Synced ${D.cards.length} cards`)}},
+    {id:'o:act',title:UI.act?'Hide activity':'Show activity',hint:'Side panel',run:()=>{UI.act=!UI.act;saveUI();render()}}
+  ]);
+  SP.registerItems(()=>D.cards.map(c=>({id:'card:'+c.ticketKey,kind:'card',title:keyL(c),hint:col(c.columnId).title,kw:c.workflowType+' '+(c.descriptionPlain||''),href:buildUrl(c)})));
+  SP.onAsk(text=>{const q=text.toLowerCase();const open=D.cards.filter(c=>col(c.columnId).statusGroup!=='done');
+    const k=(text.match(/\b([A-Za-z]{2,10}-\d+)\b/)||[])[1];
+    if(k){const c=D.cards.find(x=>x.ticketKey.toLowerCase()===k.toLowerCase());if(!c)return {answer:'There is no card '+k.toUpperCase()+' on '+D.board.title+'.',done:true};
+      const s=c.studio,n=needs(c),who=peopleText(c);
+      return {answer:keyL(c)+' is in '+col(c.columnId).title+(c.milestoneId&&msOf(c.milestoneId)?' for '+msOf(c.milestoneId).name:'')+'. '+(s.thread?s.thread.agent+' is '+s.thread.status+' on '+s.thread.branch+'. ':'No agent yet. ')+(s.pr?'PR #'+s.pr.n+', checks '+s.pr.checks+'. ':'')+(s.e2e?'E2E '+s.e2e.pass+' pass, '+s.e2e.fail+' fail. ':'')+(n.length?'Waiting: '+n.map(x=>x.why).join(', ')+'. ':'Nothing waits on anyone. ')+'Assigned to '+who+'.',action:()=>openDrawer(c.id),actionLabel:'Open '+c.ticketKey}}
+    if(/wait|for me|my |mine|to do|todo|should i/.test(q)){const cs=open.filter(c=>mine(c)&&needs(c).length);
+      return {answer:cs.length?cs.length+' card'+(cs.length>1?'s wait':' waits')+' for you: '+list(cs)+'.':'Nothing waits for you right now.',done:true,action:cs.length?()=>{UI.f.mine=true;UI.f.attn=true;re()}:null,actionLabel:'Filter to these'}}
+    if(/block|stuck|attention|needs? input|question/.test(q)){const cs=open.filter(attention);
+      return {answer:cs.length?cs.length+' card'+(cs.length>1?'s need':' needs')+' attention: '+list(cs)+'.':'Nothing is blocked.',done:true,action:cs.length?()=>{UI.f.attn=true;re()}:null,actionLabel:'Filter to these'}}
+    if(/running|agent|working on/.test(q)){const cs=open.filter(c=>c.studio.thread&&c.studio.thread.status==='running');return {answer:cs.length?cs.length+' agent'+(cs.length>1?'s are':' is')+' running: '+list(cs)+'.':'No agent is running.',done:true}}
+    if(/fail|test|e2e|red/.test(q)){const cs=D.cards.filter(c=>c.studio.e2e&&c.studio.e2e.fail>0);return {answer:cs.length?'Failing E2E on '+list(cs)+'.':'No card has failing E2E tests.',done:true}}
+    if(/release|milestone|ship/.test(q)){const m=D.milestones.find(x=>q.includes(x.name.toLowerCase()))||msOf(CUR_MS);const cs=D.cards.filter(c=>c.milestoneId===m.id);const by={};cs.forEach(c=>{const t=col(c.columnId).title;by[t]=(by[t]||0)+1});const bl=cs.filter(c=>col(c.columnId).statusGroup!=='done'&&attention(c));
+      return {answer:m.name+': '+cs.length+' cards, '+Object.entries(by).map(([t,n])=>n+' '+t).join(', ')+'. '+(bl.length?'Waiting on: '+list(bl,4)+'.':'Nothing waits on anyone.'),done:true}}
+    return null});
+});
+load();render();
+}
+</script>
+<script src="spotlight.js" defer></script>
+</body>
+</html>

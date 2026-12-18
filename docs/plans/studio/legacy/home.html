@@ -1,0 +1,496 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Pyro Studio Projects</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+/* VOICE work: the desktop app's home, calm and dense like a shipped tool
+   IDEA a project library: folders on the left, live thumbnails of each app, one clear way to add more
+   PICTURE the grid of project cards with real thumbnails, and the add / GitHub flow as modals over it
+   COLOUR same graphite/paper chrome as the editor, Pyro red-orange for primary actions, green for success
+   TYPE Inter for UI, JetBrains Mono for repo names, codes and commands
+   LAYOUT laptop: top bar, sidebar, grid; modals centred; phone: sidebar becomes a row above the grid */
+:root{color-scheme:light dark;--bg:light-dark(#eceef1,#121316);--panel:light-dark(#ffffff,#1b1c20);--panel2:light-dark(#f5f6f8,#232429);--line:light-dark(#dfe2e7,#2e3036);--ink:light-dark(#16181d,#e9eaee);--mute:light-dark(#646a75,#9a9fab);--acc:#ff5a1f;--accs:light-dark(#fff0e9,#3a2116);--ok:#1f9d55;--oks:light-dark(#e6f6ec,#15301f)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:13px/1.45 Inter,system-ui,sans-serif;overflow-x:clip}
+button{font:inherit;color:inherit;cursor:pointer}
+code,.mono{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:12px}
+.app{height:100%;display:grid;grid-template-rows:48px 1fr;grid-template-columns:232px 1fr}
+.top{grid-column:1/-1;display:flex;align-items:center;gap:12px;padding:0 max(14px,env(safe-area-inset-left,0px));background:var(--panel);border-bottom:1px solid var(--line)}
+.logo{display:flex;align-items:center;gap:8px;font-weight:700}
+.logo svg{width:24px;height:24px}
+.sp{flex:1}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border-radius:99px;background:var(--panel2);border:1px solid var(--line);font-size:12px;white-space:nowrap}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--ok)}
+.dot.off{background:var(--mute)}
+.btn{border:1px solid var(--line);background:var(--panel);border-radius:7px;padding:6px 11px;font-weight:500;white-space:nowrap}
+.btn:hover{background:var(--panel2)}
+.btn.p{background:var(--acc);border-color:var(--acc);color:#fff}
+.btn.ok{background:var(--ok);border-color:var(--ok);color:#fff}
+.side{background:var(--panel);border-right:1px solid var(--line);padding:12px 10px;overflow:auto}
+.side .h{font-size:11px;font-weight:600;color:var(--mute);margin:14px 6px 6px}
+.nav div{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:6px;cursor:pointer}
+.nav div:hover{background:var(--panel2)}
+.nav div.on{background:var(--accs);color:var(--acc);font-weight:600}
+.nav span{margin-left:auto;color:var(--mute);font-size:11px}
+.fold{width:14px;height:11px;border-radius:2px;background:var(--c,var(--mute));opacity:.8;flex:none}
+.acct{margin-top:16px;border-top:1px solid var(--line);padding-top:10px}
+.acct div{display:flex;align-items:center;gap:8px;padding:5px 6px;font-size:12px}
+.acct small{margin-left:auto;color:var(--mute)}
+.main{overflow:auto;padding:18px max(18px,env(safe-area-inset-right,0px)) 24px 22px}
+.bar{display:flex;align-items:center;gap:10px;margin-bottom:14px;flex-wrap:wrap}
+.bar h1{font-size:20px;margin:0;letter-spacing:-.01em}
+.search{display:flex;align-items:center;gap:6px;border:1px solid var(--line);background:var(--panel);border-radius:8px;padding:6px 10px;width:240px;color:var(--mute);cursor:text}
+.grp{margin-bottom:18px}
+.grp h2{font-size:12px;font-weight:600;color:var(--mute);margin:0 0 8px;display:flex;gap:8px;align-items:center}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:14px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden;cursor:pointer;position:relative}
+.card:hover{border-color:color-mix(in srgb,var(--acc) 45%,var(--line))}
+.card.drag{opacity:.45}
+.card.target{box-shadow:0 0 0 2px var(--acc)}
+.thumb{height:128px;background:#f4f5f7;position:relative;overflow:hidden;border-bottom:1px solid var(--line)}
+.thumb .nav2{height:14px;background:#fff;border-bottom:1px solid #e6e8ec}
+.thumb .hero{margin:12px auto 8px;width:60%;height:10px;border-radius:3px;background:#1d1f24}
+.thumb .sub{margin:0 auto;width:40%;height:5px;border-radius:3px;background:#c4c8cf}
+.thumb .cards{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:12px 14px 0}
+.thumb .cards i{height:46px;border-radius:5px;background:#fff;border:1px solid #e3e5ea}
+.thumb .cards i:nth-child(2){border:2px solid var(--tc)}
+.meta{padding:10px 12px;display:grid;gap:3px}
+.meta b{font-size:13.5px}
+.meta .r{display:flex;gap:6px;align-items:center;color:var(--mute);font-size:12px;flex-wrap:wrap}
+.tag{font-size:11px;padding:1px 6px;border-radius:4px;background:var(--panel2);border:1px solid var(--line);color:var(--mute);white-space:nowrap}
+.tag.a{color:var(--acc);border-color:color-mix(in srgb,var(--acc) 40%,var(--line));background:var(--accs)}
+.tag.g{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 40%,var(--line));background:var(--oks)}
+.pin{position:absolute;top:8px;right:8px;background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:1px 6px;font-size:11px}
+.menu{position:fixed;z-index:6;background:var(--panel);border:1px solid var(--line);border-radius:10px;box-shadow:0 12px 32px rgb(0 0 0/.2);padding:5px;width:210px}
+.menu div{padding:6px 9px;border-radius:6px;display:flex;justify-content:space-between}
+.menu div:hover,.menu div.on{background:var(--panel2)}
+.menu span{color:var(--mute)}
+.scrim{position:fixed;inset:0;background:rgb(10 11 14/.42);display:grid;place-items:center;z-index:9;padding:16px}
+.scrim[hidden]{display:none}
+.modal{background:var(--panel);border:1px solid var(--line);border-radius:14px;width:min(640px,100%);box-shadow:0 24px 64px rgb(0 0 0/.3);overflow:hidden}
+.modal header{display:flex;align-items:center;gap:10px;padding:14px 18px;border-bottom:1px solid var(--line)}
+.modal header b{font-size:16px}
+.modal .body{padding:16px 18px;display:grid;gap:12px}
+.modal footer{display:flex;gap:8px;justify-content:flex-end;padding:12px 18px;border-top:1px solid var(--line);background:var(--panel2)}
+.opts{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.opt{border:1px solid var(--line);border-radius:10px;padding:14px;display:grid;gap:6px;cursor:pointer;text-align:left;background:var(--panel)}
+.opt:hover,.opt.on{border-color:var(--acc);box-shadow:0 0 0 1px var(--acc) inset}
+.opt i{font-style:normal;width:32px;height:32px;border-radius:8px;display:grid;place-items:center;background:var(--panel2);font-weight:700}
+.opt small{color:var(--mute)}
+.code{font:600 30px/1 "JetBrains Mono",monospace;letter-spacing:.12em;text-align:center;padding:16px;border:1px dashed var(--line);border-radius:10px;background:var(--panel2)}
+.steps{display:grid;gap:8px}
+.st{display:grid;grid-template-columns:22px 1fr auto;gap:10px;align-items:center}
+.st i{width:22px;height:22px;border-radius:50%;display:grid;place-items:center;font-style:normal;font-size:11px;font-weight:700;background:var(--panel2);border:1px solid var(--line);color:var(--mute)}
+.st.done i{background:var(--ok);border-color:var(--ok);color:#fff}
+.st.run i{background:var(--acc);border-color:var(--acc);color:#fff}
+.st span{color:var(--mute);font-size:12px}
+.repos{border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.repo{display:grid;grid-template-columns:1fr auto;gap:2px 10px;padding:9px 12px;border-bottom:1px solid var(--line);cursor:pointer}
+.repo:last-child{border-bottom:0}
+.repo:hover,.repo.on{background:var(--accs)}
+.repo small{color:var(--mute);grid-column:1}
+.repo .tags{grid-row:1/3;grid-column:2;display:flex;gap:4px;align-items:center}
+.row2{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.field{border:1px solid var(--line);border-radius:8px;padding:7px 10px;background:var(--panel2);font-size:14px;display:flex;gap:8px;align-items:center}
+.bar2{height:6px;border-radius:3px;background:var(--panel2);overflow:hidden}
+.bar2 i{display:block;height:100%;background:var(--acc);width:var(--w)}
+.search input,.field input{flex:1;border:0;outline:0;background:transparent;color:var(--ink);font:inherit;min-width:0}
+.search:focus-within{border-color:var(--acc)}
+.search svg{flex:none}
+.inl{font:inherit;border:1px solid var(--acc);background:var(--panel);color:var(--ink);border-radius:5px;padding:2px 6px;width:100%;outline:0}
+.nav .inl{flex:1}
+.nav .newf{color:var(--mute)}
+.nav div.dt{background:var(--accs);box-shadow:0 0 0 2px var(--acc) inset}
+.grp.dt{outline:2px dashed var(--acc);outline-offset:6px;border-radius:8px}
+.card:focus-visible{outline:2px solid var(--acc)}
+.hint,.empty{border:1px dashed var(--line);border-radius:12px;padding:14px;color:var(--mute);text-align:center}
+.empty{padding:36px 16px;display:grid;gap:10px;justify-items:center}
+.empty b{color:var(--ink);font-size:15px}
+.menu{max-height:calc(100vh - 16px);overflow:auto}
+.menu .sep{height:1px;padding:0;margin:4px 2px;background:var(--line);pointer-events:none}
+.menu .danger{color:#d92d20}
+.menu .mf{display:flex;gap:8px;align-items:center;color:var(--ink)}
+.menu div{cursor:pointer;align-items:center}
+.btn.danger{background:#d92d20;border-color:#d92d20;color:#fff}
+.sel{border:1px solid var(--line);background:var(--panel);color:var(--ink);border-radius:7px;padding:6px 8px;font:inherit;max-width:100%}
+.linkbtn{background:none;border:0;padding:0;color:var(--mute);text-decoration:underline;font-size:12px}
+.linkbtn:hover{color:var(--acc)}
+.foot{margin-top:10px;padding:0 6px}
+.chip{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--mute);white-space:nowrap;padding:0 2px}
+.chip.link{cursor:pointer}
+.chip.link:hover{color:var(--ink);text-decoration:underline}
+.chip.link:focus-visible{outline:2px solid var(--acc);outline-offset:2px;border-radius:4px}
+.err{color:#d92d20;font-size:12px;margin-top:-6px}
+.err[hidden]{display:none}
+.field.bad{border-color:#d92d20}
+.repo.dis{cursor:default;background:var(--panel2)}
+.repo.dis:hover{background:var(--panel2)}
+.repo.dis b{color:var(--mute)}
+.btn.sm{padding:3px 9px;font-size:12px}
+.btn[disabled]{opacity:.5;cursor:default}
+.sortbtn{display:inline-flex;align-items:center;gap:6px}
+.menu .ck{width:12px;display:inline-flex;color:var(--acc)}
+.st i svg{display:block}
+#toasts{position:fixed;left:50%;bottom:max(16px,env(safe-area-inset-bottom,0px));transform:translateX(-50%);z-index:20;display:grid;gap:8px;pointer-events:none;width:max-content;max-width:calc(100vw - 32px)}
+.toast{background:var(--ink);color:var(--bg);padding:8px 14px;border-radius:8px;box-shadow:0 8px 24px rgb(0 0 0/.25);font-weight:500}
+@media(max-width:760px){html,body{height:auto}.app{height:auto;grid-template-columns:1fr;grid-template-rows:48px auto 1fr}.side{border-right:0;border-bottom:1px solid var(--line)}.opts{grid-template-columns:1fr}.search{width:100%}}
+</style>
+</head><body>
+<div class="app">
+  <header class="top">
+    <div class="logo" id="logo"></div>
+    <span class="sp"></span>
+    <span class="chip"><span class="dot"></span>Claude Code</span>
+    <span class="chip" id="ghPill"><span class="dot"></span>GitHub</span>
+    <button class="btn p" id="addBtn">Add project</button>
+  </header>
+  <aside class="side">
+    <div class="nav" id="nav"></div>
+    <div class="h">Folders</div>
+    <div class="nav" id="folders"></div>
+    <div class="acct" id="acct"></div>
+  </aside>
+  <main class="main" id="main"><div class="bar"><h1 id="title">All projects</h1><span class="sp"></span><label class="search"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg><input id="q" type="search" placeholder="Search projects" autocomplete="off" aria-label="Search projects"></label><button class="btn sortbtn" id="sortBtn" type="button" aria-haspopup="menu" aria-expanded="false">Sort: Recent</button></div><div id="list"></div></main>
+</div>
+<div class="scrim" id="scrim" hidden><div class="modal" id="modal"></div></div>
+<div id="toasts" role="status" aria-live="polite"></div>
+
+<script>
+{
+const LOGO=`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><path d="M32 3c5 6 7 11 3 16-1-3-2-4-3-5-1 1-2 2-3 5-4-5-2-10 3-16z" fill="#dc1f26"/><path d="M5 28 7 4q15 2 22 15z" fill="#fff4ec"/><path d="M10 23l1.5-13q9 2 13 9z" fill="#341109"/><path d="M59 28 57 4q-15 2-22 15z" fill="#fff4ec"/><path d="M54 23l-1.5-13q-9 2-13 9z" fill="#341109"/><ellipse cx="32" cy="38" rx="29" ry="24" fill="#d9441f"/><ellipse cx="13" cy="46" rx="9.5" ry="7.5" fill="#fff4ec"/><ellipse cx="51" cy="46" rx="9.5" ry="7.5" fill="#fff4ec"/><ellipse cx="32" cy="48" rx="12.5" ry="9.5" fill="#fff4ec"/><ellipse cx="22" cy="27.5" rx="5" ry="2.8" fill="#fff4ec"/><ellipse cx="42" cy="27.5" rx="5" ry="2.8" fill="#fff4ec"/><circle cx="23" cy="36" r="4.3" fill="#1a0b08"/><circle cx="41" cy="36" r="4.3" fill="#1a0b08"/><path d="M27.5 43q4.5-2.8 9 0-1.5 4-4.5 4.4-3-.4-4.5-4.4z" fill="#1a0b08"/></svg>`;
+const SV=(d,w)=>`<svg width="${w||12}" height="${w||12}" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
+const CHK=SV('<path d="M2.5 6.5l2.2 2.2L9.5 3.5"/>'),CHV=SV('<path d="M4.5 2.5L8 6l-3.5 3.5"/>'),CHD=SV('<path d="M2.5 4.5L6 8l3.5-3.5"/>');
+document.getElementById('logo').innerHTML=LOGO+'Pyro Studio';
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const $=id=>document.getElementById(id);
+const clone=o=>JSON.parse(JSON.stringify(o));
+const PALETTE=['#2f6bff','#0f9d58','#7c3aed','#e8590c','#0891b2','#c026d3','#ca8a04','#dc2626'];
+const DEF_F=[['Acme','#2f6bff'],['Client work','#0f9d58'],['Experiments','#7c3aed']];
+const DEF_P=[
+  {n:'acme-web',f:'Acme',fw:['Tiny Template','Povio UI'],b:'main',ch:2,st:'3 states · 2 tours',c:'#2f6bff',pin:1,when:'2 min ago',t:2},
+  {n:'acme-dashboard',f:'Acme',fw:['Tiny Template','Expo'],b:'explore/new-nav',ch:0,st:'7 states · 1 flow',c:'#0f172a',when:'yesterday',t:1440},
+  {n:'design-system',f:'Acme',fw:['Vite','React','Povio UI'],b:'main',ch:0,st:'tokens · 42 components',c:'#d9441f',when:'3 days ago',t:4320},
+  {n:'harbor-booking',f:'Client work',fw:['Astro','Tailwind'],b:'main',ch:5,st:'4 states',c:'#0f9d58',when:'last week',t:10080},
+  {n:'landing-experiments',f:'Experiments',fw:['HTML','CSS'],b:'main',ch:0,st:'2 variants open',c:'#7c3aed',when:'last week',t:10100}];
+const REPOS=[['acme-inc/acme-checkout','Tiny Template · Povio UI','updated 3 hours ago'],['acme-inc/acme-web','Vite · React · Tailwind','updated 2 days ago'],['acme-inc/marketing-site','Astro','updated yesterday'],['acme-inc/mobile-web','Next.js','updated 4 days ago'],['maja-design/portfolio','HTML · CSS','updated last month']];
+const OPEN=[{path:'~/Projects/acme-admin',name:'acme-admin',fw:['Tiny Template','Povio UI']},{path:'~/Projects/harbor-portal',name:'harbor-portal',fw:['Vite','React','Tailwind']},{path:'~/Code/notes-site',name:'notes-site',fw:['Astro']}];
+const RD=[['harbor-booking','Robodev Lite','harbor-booking.robodev.povio.dev'],['pyro-docs','Robodev Lite','pyro.robodev.povio.dev'],['acme-onboarding','Robodev','acme-onboarding.robodev.povio.dev']];
+const STARTERS=['Vite · React · Tailwind','Astro','Plain HTML'];
+const KEY='pyro-studio-home-v1';
+const colorFor=n=>{let h=0;for(const ch of n)h=(h*31+ch.charCodeAt(0))>>>0;return PALETTE[h%PALETTE.length]};
+/* The editor may register projects here (opened by URL), possibly before this page ever saved:
+   missing fields get defaults, unknown folders go to "Other". */
+function load(){try{const r=localStorage.getItem(KEY);if(!r)return null;const d=JSON.parse(r);if(!d||!Array.isArray(d.projects))return null;
+  let folders=Array.isArray(d.folders)?d.folders.filter(f=>Array.isArray(f)&&typeof f[0]==='string'&&f[0]&&typeof f[1]==='string'):[];
+  const hadF=folders.length>0;if(!hadF)folders=clone(DEF_F);
+  let raw=d.projects;
+  if(!hadF){const names=new Set(raw.filter(p=>p&&typeof p.n==='string').map(p=>p.n));raw=clone(DEF_P).filter(p=>!names.has(p.n)).concat(raw)}
+  const seen=new Set(),projects=[];
+  raw.forEach(p=>{if(!p||typeof p.n!=='string'||!p.n.trim()||seen.has(p.n))return;seen.add(p.n);
+    let f=typeof p.f==='string'&&p.f?p.f:folders[0][0];
+    if(!folders.some(x=>x[0]===f)){if(!folders.some(x=>x[0]==='Other'))folders.push(['Other','#646a75']);f='Other'}
+    projects.push({n:p.n,f,fw:Array.isArray(p.fw)?p.fw.map(String):(typeof p.fw==='string'&&p.fw?[p.fw]:[]),b:String(p.b||'main'),ch:+p.ch||0,st:String(p.st||''),c:String(p.c||colorFor(p.n)),pin:p.pin?1:0,when:String(p.when||''),t:typeof p.t==='number'?p.t:9999})});
+  return {projects,folders,gh:!!d.gh}}catch(e){return null}}
+function save(){try{localStorage.setItem(KEY,JSON.stringify({projects:S.projects,folders:S.folders,gh:!!S.gh}))}catch(e){}}
+const D=load();
+const S={view:'home',modal:null,folder:'all',q:'',sort:'recent',projects:D?D.projects:clone(DEF_P),folders:D?D.folders:clone(DEF_F),
+  gh:D?D.gh:false,rd:true,rdNew:false,rdName:'Spring campaign',starter:0,rdSel:2,pick:0,flow:'clone',info:null,cloneStep:0,run:0,flowAdded:false,
+  repo:'acme-inc/acme-checkout',repoQ:'',target:null,menu:null,drag:null,renaming:null,renF:null,newF:false,confirmP:null,lastF:null,lastT:0};
+const tgt=()=>S.folders.some(f=>f[0]===S.target)?S.target:S.folders[0][0];
+const slug=s=>String(s).toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'');
+const nextColor=()=>PALETTE[S.folders.length%PALETTE.length];
+const folderColor=f=>{const x=S.folders.find(y=>y[0]===f);return x?x[1]:'#646a75'};
+const sel=()=>`<select class="sel" data-target aria-label="Folder">${S.folders.map(([f])=>`<option value="${esc(f)}"${f===tgt()?' selected':''}>${esc(f)}</option>`).join('')}</select>`;
+function toast(m){const d=document.createElement('div');d.className='toast';d.textContent=m;$('toasts').appendChild(d);setTimeout(()=>d.remove(),2800)}
+function thumb(c){return `<div class="thumb" style="--tc:${c}"><div class="nav2"></div><div class="hero"></div><div class="sub"></div><div class="cards"><i></i><i></i><i></i></div></div>`}
+
+/* ---------- data helpers ---------- */
+const cmp=(a,b)=>{if(!!a.pin!==!!b.pin)return (b.pin?1:0)-(a.pin?1:0);return S.sort==='name'?a.n.localeCompare(b.n):a.t-b.t};
+function visible(){
+  const q=S.q.trim().toLowerCase();let rec=null;
+  if(S.folder==='recent')rec=new Set([...S.projects].sort((a,b)=>a.t-b.t).slice(0,3).map(p=>p.n));
+  return S.projects.filter(p=>{
+    if(rec&&!rec.has(p.n))return false;
+    if(S.folder==='review'&&!prOpen(p))return false;
+    if(S.folder.startsWith('f:')&&p.f!==S.folder.slice(2))return false;
+    if(q&&!(p.n.toLowerCase().includes(q)||p.fw.some(x=>x.toLowerCase().includes(q))))return false;
+    return true}).sort(cmp)}
+function moveProject(n,f){const p=S.projects.find(x=>x.n===n);S.drag=null;if(!p||!S.folders.some(x=>x[0]===f))return;
+  if(p.f===f){toast(n+' is already in '+f);render();return}
+  p.f=f;save();toast('Moved '+n+' to '+f);render()}
+function openProject(n){const p=S.projects.find(x=>x.n===n);if(p){p.t=0;p.when='just now';save()}try{localStorage.setItem('pyro-studio-current',n)}catch(e){}try{location.href='overview.html?project='+encodeURIComponent(n)}catch(e){}}
+/* per-project doc written by the editor: pyro-studio-doc:<name> */
+function docOf(n){try{const d=JSON.parse(localStorage.getItem('pyro-studio-doc:'+n)||'null');return d&&typeof d==='object'&&!Array.isArray(d)?d:null}catch(e){return null}}
+const prOpen=p=>{const d=docOf(p.n);return !!(d&&d.prOpen)};
+const unsavedOf=p=>{const d=docOf(p.n);return d&&typeof d.edits==='number'?d.edits:(+p.ch||0)};
+const inStudio=n=>S.projects.some(p=>p.n===n);
+function upsert(info){const p=S.projects.find(x=>x.n===info.name);
+  if(p){p.f=info.folder;p.t=0;p.when='just now'}
+  else S.projects.unshift({n:info.name,f:info.folder,fw:info.fw,b:'main',ch:0,st:'new',c:info.c,pin:0,when:'just now',t:0})}
+
+/* ---------- flows ---------- */
+function flowInfo(){
+  const folder=tgt();
+  if(S.flow==='open'){const o=OPEN[S.pick]||OPEN[0];
+    return {name:o.name,fw:o.fw,c:colorFor(o.name),folder,steps:[['Detect the stack',o.fw.join(' · ')],['Install dependencies','bun install · 1,284 packages'],['Add .pyro-studio and the Vite plugin','2 files, on branch studio/setup'],['Start the app','bun dev · API + web'],['Open in Studio','3 live frames']]}}
+  if(S.flow==='rdnew'){const name=slug(S.rdName)||'new-project',st=STARTERS[S.starter];
+    return {name,fw:st.split(' · '),c:colorFor(name),folder,steps:[['Create Robodev Lite project',name+' · Povio org'],['Clone the new repo','starter: '+st],['Install dependencies','bun install'],['Add .pyro-studio and the Vite plugin','2 files, on branch studio/setup'],['Start the dev server','localhost:5175'],['Open in Studio','preview: '+name+'.robodev.povio.dev']]}}
+  if(S.flow==='rdopen'){const r=RD[S.rdSel]||RD[0],name=r[0];
+    return {name,fw:[r[1]],c:colorFor(name),folder,steps:[['Fetch project from Robodev',name+' · Povio org'],['Clone the repo','gh repo clone · 18 MB'],['Install dependencies','bun install'],['Add .pyro-studio and the Vite plugin','2 files, on branch studio/setup'],['Start the dev server','localhost:5175'],['Open in Studio','preview: '+r[2]]]}}
+  const r=REPOS.find(x=>x[0]===S.repo)||REPOS[0],name=r[0].split('/')[1];
+  return {name,fw:r[1].split(' · '),c:colorFor(name),folder,steps:[['Clone '+r[0],'gh repo clone · 24 MB'],['Detect the stack',r[1]],['Install dependencies','bun install · 1,284 packages'],['Add .pyro-studio and the Vite plugin','2 files, on branch studio/setup'],['Start the app','bun dev:web · API + web'],['Open in Studio','3 live frames']]}}
+function startFlow(flow){const info=flowInfo();
+  /* already in Studio: never re-run setup */
+  if(inStudio(info.name)){
+    if(flow==='rdnew'){toast('A project named '+info.name+' already exists');return}
+    S.modal=null;toast(info.name+' is already in Studio');render();openProject(info.name);return}
+  S.flow=flow;S.info=info;S.modal='clone';S.cloneStep=0;S.flowAdded=false;S.run++;tick(S.run);render()}
+function tick(run){const total=S.info.steps.length;setTimeout(()=>{if(run!==S.run)return;S.cloneStep++;if(S.modal==='clone')modal();if(S.cloneStep>=total){finishFlow();return}tick(run)},700)}
+function finishFlow(){if(S.flowAdded||!S.info)return;S.flowAdded=true;upsert(S.info);save();toast(S.info.name+' added to '+S.info.folder);render()}
+
+/* ---------- sidebar ---------- */
+function side(){
+  const rec=Math.min(3,S.projects.length),rev=S.projects.filter(prOpen).length;
+  $('nav').innerHTML=[['all','All projects',S.projects.length],['recent','Recent',rec],['review','Waiting for review',rev]].map(([k,t,n])=>`<div class="${S.folder===k?'on':''}" data-f="${k}">${t}<span>${n}</span></div>`).join('');
+  $('folders').innerHTML=S.folders.map(([f,c])=>S.renF===f
+    ?`<div><i class="fold" style="--c:${c}"></i><input class="inl" data-kind="renf" value="${esc(f)}" maxlength="32" aria-label="Folder name"></div>`
+    :`<div class="${S.folder==='f:'+f?'on':''}" data-f="f:${esc(f)}" data-drop="${esc(f)}"><i class="fold" style="--c:${c}"></i>${esc(f)}<span>${S.projects.filter(p=>p.f===f).length}</span></div>`).join('')
+    +(S.newF?`<div><i class="fold" style="--c:${nextColor()}"></i><input class="inl" data-kind="newf" placeholder="Folder name" maxlength="32" aria-label="New folder name"></div>`:`<div class="newf" data-newf>+ New folder</div>`);
+  $('acct').innerHTML=`<div><span class="dot"></span>Claude Code<small>signed in</small></div><div><span class="dot"></span>Codex<small>signed in</small></div><div><span class="dot${S.gh?'':' off'}"></span>GitHub<small>${S.gh?'maja-design':'not signed in'}</small></div><div><span class="dot${S.rd?'':' off'}"></span>Robodev<small>${S.rd?'Povio org':'not connected'}</small></div><div><span class="dot"></span>bun 1.3<small>found</small></div><div class="foot"><button class="linkbtn" id="reset" type="button">Reset demo</button></div>`;
+  $('reset').onclick=resetDemo;
+  const i=$('folders').querySelector('input.inl');if(i){i.focus();i.select()}
+}
+function resetDemo(){try{localStorage.removeItem(KEY)}catch(e){}
+  S.projects=clone(DEF_P);S.folders=clone(DEF_F);S.gh=false;S.folder='all';S.q='';$('q').value='';S.sort='recent';S.menu=null;S.renaming=null;S.renF=null;S.newF=false;S.modal=null;S.run++;
+  toast('Demo reset');render()}
+function navClick(e){
+  if(e.target.closest('input'))return;
+  if(e.target.closest('[data-newf]')){S.newF=true;S.renF=null;side();return}
+  const d=e.target.closest('[data-f]');if(!d)return;const v=d.dataset.f;
+  if(v.startsWith('f:')){const now=Date.now();
+    if(S.lastF===v&&now-S.lastT<450){S.lastF=null;S.renF=v.slice(2);S.newF=false;side();return}
+    S.lastF=v;S.lastT=now}
+  S.folder=v;render()}
+function commitFolder(kind,v){v=v.trim().replace(/\s+/g,' ');
+  if(kind==='newf'){S.newF=false;
+    if(v&&S.folders.some(f=>f[0].toLowerCase()===v.toLowerCase()))toast('A folder named '+v+' already exists');
+    else if(v){S.folders.push([v,nextColor()]);save();toast('Folder '+v+' created')}}
+  else{const old=S.renF;S.renF=null;
+    if(v&&v!==old){if(S.folders.some(f=>f[0].toLowerCase()===v.toLowerCase()&&f[0]!==old))toast('A folder named '+v+' already exists');
+      else{S.folders.forEach(f=>{if(f[0]===old)f[0]=v});S.projects.forEach(p=>{if(p.f===old)p.f=v});if(S.folder==='f:'+old)S.folder='f:'+v;if(S.target===old)S.target=v;save();toast('Renamed folder to '+v)}}}
+  render()}
+$('nav').onclick=navClick;$('folders').onclick=navClick;
+$('folders').ondblclick=e=>{const d=e.target.closest('[data-f]');if(!d||e.target.closest('input'))return;const v=d.dataset.f;if(v.startsWith('f:')&&S.renF!==v.slice(2)){S.renF=v.slice(2);S.newF=false;side()}};
+$('folders').onkeydown=e=>{const t=e.target;if(!t.matches||!t.matches('input.inl'))return;
+  if(e.key==='Enter'){e.preventDefault();commitFolder(t.dataset.kind,t.value)}
+  else if(e.key==='Escape'){e.stopPropagation();S.newF=false;S.renF=null;side()}};
+$('folders').addEventListener('focusout',e=>{const t=e.target;if(!t.matches||!t.matches('input.inl'))return;
+  if(S.newF||S.renF){const k=t.dataset.kind;if(k==='newf'&&t.value.trim()){commitFolder(k,t.value)}else{S.newF=false;S.renF=null;side()}}});
+
+/* ---------- main list ---------- */
+function card(p){const rn=S.renaming===p.n;const d=docOf(p.n);const ch=unsavedOf(p),br=d&&typeof d.branch==='string'&&d.branch?d.branch:p.b,pr=!!(d&&d.prOpen);const st=d?`${(d.pagesList||[]).length} page${(d.pagesList||[]).length===1?'':'s'} · ${(d.custom||[]).length+(d.minimal?1:5)} state${(d.custom||[]).length+(d.minimal?1:5)===1?'':'s'} · ${(d.comments||[]).length} comment${(d.comments||[]).length===1?'':'s'}${(d.saved||[]).length?' · '+d.saved.length+' saved':''}`:p.st;
+  return `<div class="card${S.drag===p.n?' drag':''}" data-p="${esc(p.n)}" draggable="${rn?'false':'true'}" tabindex="0">${thumb(p.c)}${p.pin?'<span class="pin">Pinned</span>':''}<div class="meta">${rn?`<input class="inl mono" data-kind="rn" value="${esc(p.n)}" maxlength="60" aria-label="Project name">`:`<b class="mono" style="font-size:13px">${esc(p.n)}</b>`}<div class="r">${p.fw.map(x=>`<span class="tag">${esc(x)}</span>`).join('')}</div><div class="r"><span>on ${esc(br)}</span>${ch?`<span class="tag a">${ch} unsaved</span>`:'<span class="tag g">saved</span>'}${pr?'<span class="tag g">PR open</span>':''}${p.when?`<span>· ${esc(p.when)}</span>`:''}</div>${st?`<div class="r">${esc(st)}</div>`:''}</div></div>`}
+const emptyBox=(t,d,btn)=>`<div class="empty"><b>${t}</b><span>${d}</span>${btn||''}</div>`;
+function renderList(){
+  const list=visible(),q=S.q.trim(),isAll=S.folder==='all';
+  $('title').textContent=isAll?'All projects':S.folder==='recent'?'Recent':S.folder==='review'?'Waiting for review':S.folder.slice(2);
+  $('sortBtn').innerHTML='Sort: '+(S.sort==='name'?'Name':'Recent')+' '+CHD;
+  const noMatch=emptyBox('No projects match "'+esc(q)+'"','Try a different name or stack, like Astro or Povio UI.','<button class="btn" data-clearq>Clear search</button>');
+  let h='';
+  if(!S.projects.length)h=emptyBox('No projects yet','Add a folder, clone a repo or open a Robodev project.','<button class="btn p" data-add>Add project</button>');
+  else if(isAll){
+    h=S.folders.map(([f,c])=>{const ps=list.filter(p=>p.f===f);if(!ps.length&&q)return'';
+      return `<div class="grp" data-dropg="${esc(f)}"><h2><i class="fold" style="--c:${c}"></i>${esc(f)}</h2>${ps.length?`<div class="grid">${ps.map(card).join('')}</div>`:'<div class="hint">Empty folder. Drag a project here.</div>'}</div>`}).join('');
+    if(q&&!list.length)h=noMatch}
+  else if(!list.length)h=q?noMatch:emptyBox(S.folder==='review'?'Nothing waiting for review':S.folder==='recent'?'No recent projects':'This folder is empty',S.folder.startsWith('f:')?'Drag a project onto this folder in the sidebar, or use Move to folder.':'You are all caught up.');
+  else h=`<div class="grp"><div class="grid">${list.map(card).join('')}</div></div>`;
+  $('list').innerHTML=h;
+  const i=$('list').querySelector('input.inl');if(i){i.focus();i.select()}
+}
+function commitRename(v){const old=S.renaming;S.renaming=null;v=v.trim().replace(/\s+/g,'-');
+  if(v&&v!==old){if(S.projects.some(p=>p.n===v))toast('A project named '+v+' already exists');
+    else{const p=S.projects.find(x=>x.n===old);if(p){p.n=v;
+      try{const dk=localStorage.getItem('pyro-studio-doc:'+old);if(dk!==null){localStorage.setItem('pyro-studio-doc:'+v,dk);localStorage.removeItem('pyro-studio-doc:'+old)}}catch(e){}
+      save();toast('Renamed '+old+' to '+v)}}}
+  renderList();side()}
+const L=$('list');
+L.onclick=e=>{
+  if(e.target.closest('input'))return;
+  if(S.menu){S.menu=null;menu();return}
+  if(e.target.closest('[data-add]')){openAdd();return}
+  if(e.target.closest('[data-clearq]')){S.q='';$('q').value='';renderList();return}
+  const c=e.target.closest('.card');if(c)openProject(c.dataset.p)};
+L.oncontextmenu=e=>{const c=e.target.closest('.card');if(!c)return;e.preventDefault();S.menu={p:c.dataset.p,x:e.clientX,y:e.clientY,sub:false};menu()};
+L.onkeydown=e=>{const t=e.target;
+  if(t.matches&&t.matches('input.inl')){if(e.key==='Enter'){e.preventDefault();commitRename(t.value)}else if(e.key==='Escape'){e.stopPropagation();S.renaming=null;renderList()}return}
+  if(e.key==='Enter'&&t.classList&&t.classList.contains('card'))openProject(t.dataset.p)};
+L.addEventListener('focusout',e=>{const t=e.target;if(t.matches&&t.matches('input.inl')&&S.renaming){S.renaming=null;renderList()}});
+$('q').oninput=e=>{S.q=e.target.value;renderList()};
+/* sort dropdown: custom menu, not a native select */
+function sortMenu(){document.querySelectorAll('.menu.sortm').forEach(m=>m.remove());$('sortBtn').setAttribute('aria-expanded',S.sortOpen?'true':'false');if(!S.sortOpen)return;
+  const m=document.createElement('div');m.className='menu sortm';m.setAttribute('role','menu');m.style.width='150px';
+  m.innerHTML=[['recent','Recent'],['name','Name']].map(([k,t])=>`<div role="menuitemradio" aria-checked="${S.sort===k}" tabindex="0" data-sort="${k}"><span class="mf"><span class="ck">${S.sort===k?CHK:''}</span>${t}</span></div>`).join('');
+  const r=$('sortBtn').getBoundingClientRect();m.style.left=Math.max(8,Math.min(r.right-150,innerWidth-158))+'px';m.style.top=(r.bottom+4)+'px';
+  m.onclick=e=>{e.stopPropagation();const d=e.target.closest('[data-sort]');if(d)pickSort(d.dataset.sort)};
+  m.onkeydown=e=>{const d=e.target.closest&&e.target.closest('[data-sort]');if(d&&(e.key==='Enter'||e.key===' ')){e.preventDefault();pickSort(d.dataset.sort)}};
+  document.body.appendChild(m)}
+function pickSort(k){S.sort=k;S.sortOpen=false;sortMenu();renderList();$('sortBtn').focus()}
+$('sortBtn').onclick=e=>{e.stopPropagation();S.menu=null;menu();S.sortOpen=!S.sortOpen;sortMenu()};
+
+/* ---------- drag and drop ---------- */
+const clearDt=()=>document.querySelectorAll('.dt').forEach(x=>x.classList.remove('dt'));
+function bindDrop(box,selr,attr){
+  box.addEventListener('dragover',e=>{const g=e.target.closest(selr);if(!g||!S.drag)return;e.preventDefault();try{e.dataTransfer.dropEffect='move'}catch(_){}g.classList.add('dt')});
+  box.addEventListener('dragleave',e=>{const g=e.target.closest(selr);if(g&&!g.contains(e.relatedTarget))g.classList.remove('dt')});
+  box.addEventListener('drop',e=>{const g=e.target.closest(selr);if(!g)return;e.preventDefault();let n=S.drag;if(!n){try{n=e.dataTransfer.getData('text/plain')}catch(_){}}clearDt();if(n)moveProject(n,g.dataset[attr])})}
+bindDrop(L,'[data-dropg]','dropg');bindDrop($('folders'),'[data-drop]','drop');
+L.addEventListener('dragstart',e=>{const c=e.target.closest&&e.target.closest('.card');if(!c)return;S.drag=c.dataset.p;S.menu=null;menu();
+  try{e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',c.dataset.p)}catch(_){}
+  setTimeout(()=>c.classList.add('drag'),0)});
+L.addEventListener('dragend',()=>{S.drag=null;clearDt();document.querySelectorAll('.card.drag').forEach(c=>c.classList.remove('drag'))});
+
+/* ---------- context menu ---------- */
+function menu(){document.querySelectorAll('.menu:not(.sortm)').forEach(m=>m.remove());if(!S.menu)return;if(S.sortOpen){S.sortOpen=false;sortMenu()}
+  const p=S.projects.find(x=>x.n===S.menu.p);if(!p){S.menu=null;return}
+  const m=document.createElement('div');m.className='menu';m.setAttribute('role','menu');
+  if(S.menu.sub)m.innerHTML=`<div data-act="back">Back<span>${CHV}</span></div><div class="sep"></div>`+S.folders.map(([f,c])=>`<div data-act="movein" data-folder="${esc(f)}"><span class="mf"><i class="fold" style="--c:${c}"></i>${esc(f)}</span>${p.f===f?'<span>current</span>':''}</div>`).join('');
+  else m.innerHTML=[['open','Open'],['newwin','Open in new window'],['pin',p.pin?'Unpin':'Pin'],['move','Move to folder',CHV],['rename','Rename'],['finder','Show in Finder'],['gh','Open on GitHub'],['sep'],['remove','Remove from Studio','','danger']].map(([a,t,k,c])=>a==='sep'?'<div class="sep"></div>':`<div data-act="${a}"${c?` class="${c}"`:''}>${t}<span>${k||''}</span></div>`).join('');
+  m.style.left=Math.max(8,Math.min(S.menu.x,innerWidth-220))+'px';m.style.top=S.menu.y+'px';
+  document.body.appendChild(m);m.style.top=Math.max(8,Math.min(S.menu.y,innerHeight-m.offsetHeight-8))+'px';
+  m.onclick=e=>{e.stopPropagation();const d=e.target.closest('[data-act]');if(d)act(d.dataset.act,p.n,d.dataset.folder)}}
+function act(a,n,folder){
+  const p=S.projects.find(x=>x.n===n);if(!p)return;
+  if(a==='move'){S.menu.sub=true;menu();return}
+  if(a==='back'){S.menu.sub=false;menu();return}
+  S.menu=null;menu();
+  if(a==='open')openProject(n);
+  else if(a==='newwin'){try{window.open('overview.html?project='+encodeURIComponent(n),'_blank')}catch(e){}toast('Opening '+n+' in a new window')}
+  else if(a==='pin'){p.pin=p.pin?0:1;save();toast((p.pin?'Pinned ':'Unpinned ')+n);render()}
+  else if(a==='movein')moveProject(n,folder);
+  else if(a==='rename'){S.renaming=n;renderList()}
+  else if(a==='finder')toast('Would reveal ~/Projects/'+n+' in Finder')
+  else if(a==='gh')toast('Would open github.com/acme-inc/'+n+' in your browser')
+  else if(a==='remove'){S.confirmP=n;S.modal='remove';render()}}
+
+/* ---------- modals ---------- */
+function openAdd(){S.modal='add';S.menu=null;if(S.folder.startsWith('f:'))S.target=S.folder.slice(2);render()}
+function repoList(){const q=S.repoQ.trim().toLowerCase(),rs=REPOS.filter(r=>!q||r[0].toLowerCase().includes(q)||r[1].toLowerCase().includes(q));
+  return rs.length?rs.map(([r,f,u])=>{const nm=r.split('/')[1];
+    if(inStudio(nm))return `<div class="repo dis" data-in="${esc(nm)}" aria-disabled="true"><b class="mono">${esc(r)}</b><small>Already in Studio</small><div class="tags"><button class="btn sm" type="button" data-openp="${esc(nm)}">Open</button></div></div>`;
+    return `<div class="repo${r===S.repo?' on':''}" data-r="${esc(r)}"><b class="mono">${esc(r)}</b><small>${esc(u)}</small><div class="tags">${f.split(' · ').map(x=>`<span class="tag">${esc(x)}</span>`).join('')}</div></div>`}).join(''):'<div class="hint" style="border:0">No repositories match.</div>'}
+function modal(){
+  const sc=$('scrim'),M=$('modal');sc.hidden=!S.modal;if(!S.modal)return;
+  const X='<button class="btn" data-close>Esc</button>';
+  if(S.modal==='add')M.innerHTML=`<header><b>Add a project</b><span class="sp"></span>${X}</header><div class="body"><div class="opts">
+    <button class="opt" data-go="folder"><i>F</i><b>Open a folder</b><small>A repo already on this Mac</small></button>
+    <button class="opt on" data-go="${S.gh?'repos':'github'}"><i>G</i><b>Clone from GitHub</b><small>${S.gh?'Signed in as maja-design':'Sign in once, then pick a repo'}</small></button>
+    <button class="opt" data-go="${S.rd?'robodev':'rdconnect'}"><i>R</i><b>Robodev project</b><small>${S.rd?'Open one, or create a Robodev Lite project':'Connect Robodev to use your projects'}</small></button></div>
+    <label class="field" id="urlField"><span class="mono" style="color:var(--mute)">or paste a URL</span><input id="urlIn" placeholder="github.com/acme-inc/acme-checkout" autocomplete="off" aria-describedby="urlErr"></label><div class="err" id="urlErr" role="alert" hidden></div></div>`;
+  if(S.modal==='folder')M.innerHTML=`<header><b>Open a folder</b><span class="sp"></span>${X}</header><div class="body">
+    <div style="color:var(--mute)">Pick a project folder on this Mac. Studio detects the stack and sets it up.</div>
+    <div class="repos">${OPEN.map((o,i)=>`<div class="repo${i===S.pick?' on':''}" data-pick="${i}"><b class="mono">${esc(o.path)}</b><small>Detected: ${esc(o.fw.join(' · '))}</small><div class="tags">${o.fw.map(x=>`<span class="tag">${esc(x)}</span>`).join('')}</div></div>`).join('')}</div>
+    <div class="row2"><span style="color:var(--mute)">Add to folder</span>${sel()}</div></div>
+    <footer><button class="btn" data-go="add">Back</button><button class="btn p" data-go="clone" data-flow="open">Open folder</button></footer>`;
+  if(S.modal==='github')M.innerHTML=`<header><b>Sign in to GitHub</b><span class="sp"></span>${X}</header><div class="body">
+    <p style="margin:0">Studio uses the GitHub CLI (<code>gh auth login</code>) so your sign-in works in Terminal too. Enter this code on GitHub:</p>
+    <div class="code">WDJB-MJHT</div>
+    <div class="row2"><button class="btn p" id="ghOpen">Copy code and open github.com</button><span style="color:var(--mute)">Waiting for GitHub...</span></div>
+    <div class="steps"><div class="st done"><i>${CHK}</i><b>GitHub CLI found</b><span>gh 2.74</span></div><div class="st run"><i>2</i><b>Approve Pyro Studio in the browser</b><span>scopes: repo, read:org</span></div><div class="st"><i>3</i><b>Pick a repository</b><span></span></div></div></div>
+    <footer><button class="btn" data-close>Cancel</button><button class="btn p" data-go="repos">I've approved it</button></footer>`;
+  if(S.modal==='repos'&&(!S.repo||inStudio(S.repo.split('/')[1]||''))){const a=REPOS.find(r=>!inStudio(r[0].split('/')[1]));S.repo=a?a[0]:''}
+  if(S.modal==='repos')M.innerHTML=`<header><b>Clone from GitHub</b><span class="pill"><span class="dot"></span>maja-design</span><span class="sp"></span>${X}</header><div class="body">
+    <div class="row2"><label class="field" style="flex:1"><input id="repoQ" aria-label="Search repositories" placeholder="Search repositories" value="${esc(S.repoQ)}" autocomplete="off"></label><button class="btn">Org: acme-inc ${CHD}</button></div>
+    <div class="repos" id="repoList">${repoList()}</div>
+    <div class="row2"><span style="color:var(--mute)">Clone to</span><span class="field mono" style="flex:1">~/Projects/${esc((S.repo.split('/')[1]||''))}</span><span style="color:var(--mute)">Folder</span>${sel()}</div></div>
+    <footer><button class="btn" data-close>Cancel</button><button class="btn p" data-go="clone" data-flow="clone"${S.repo?'':' disabled'}>Clone and open</button></footer>`;
+  if(S.modal==='rdconnect')M.innerHTML=`<header><b>Connect Robodev</b><span class="sp"></span>${X}</header><div class="body"><p style="margin:0">Studio signs in with the Robodev CLI (<code>robodev auth</code>), so your projects and deploy keys work in Terminal too.</p><div class="steps"><div class="st done"><i>${CHK}</i><b>Robodev CLI found</b><span></span></div><div class="st run"><i>2</i><b>Sign in in the browser</b><span>Povio account</span></div></div></div><footer><button class="btn" data-close>Cancel</button><button class="btn p" data-go="robodev">Continue</button></footer>`;
+  if(S.modal==='robodev'){const nm=slug(S.rdName)||'new-project';
+    M.innerHTML=`<header><b>Robodev project</b><span class="pill"><span class="dot"></span>Povio org</span><span class="sp"></span>${X}</header><div class="body">
+    <div class="seg2 row2"><button class="btn${S.rdNew?'':' p'}" data-rdtab="open">Open existing</button><button class="btn${S.rdNew?' p':''}" data-rdtab="new">Create Robodev Lite project</button></div>
+    ${S.rdNew?`<div class="row2"><label for="rdName" style="color:var(--mute);width:70px">Name</label><span class="field" style="flex:1"><input id="rdName" aria-label="Project name" value="${esc(S.rdName)}" maxlength="40" autocomplete="off"></span></div>
+      <div class="row2"><span style="color:var(--mute);width:70px">Address</span><span class="field mono" style="flex:1" id="rdAddr">${esc(nm)}.robodev.povio.dev</span></div>
+      <div class="row2"><span style="color:var(--mute);width:70px">Starter</span>${STARTERS.map((s,i)=>`<button class="btn${i===S.starter?' p':''}" data-starter="${i}">${esc(s)}</button>`).join('')}</div>
+      <div style="color:var(--mute)">Robodev creates the project and its repo; Studio clones it, adds <code>.pyro-studio/</code>, and every Share for review also deploys a preview link.</div>`
+    :`<div class="repos">${RD.map(([n,k,u],i)=>inStudio(n)
+      ?`<div class="repo dis" data-rd="${i}" aria-disabled="true"><b class="mono">${esc(n)}</b><small class="mono">Already in Studio</small><div class="tags"><button class="btn sm" type="button" data-openp="${esc(n)}">Open</button></div></div>`
+      :`<div class="repo${i===S.rdSel?' on':''}" data-rd="${i}"><b class="mono">${esc(n)}</b><small class="mono">${esc(u)}</small><div class="tags"><span class="tag">${esc(k)}</span></div></div>`).join('')}</div>`}
+    <div class="row2"><span style="color:var(--mute);width:70px">Folder</span>${sel()}</div>
+    </div><footer><button class="btn" data-close>Cancel</button><button class="btn p" data-go="clone" data-flow="${S.rdNew?'rdnew':'rdopen'}">${S.rdNew?'Create and open':'Open in Studio'}</button></footer>`}
+  if(S.modal==='clone'){const info=S.info||(S.info=flowInfo()),steps=info.steps,total=steps.length,cur=Math.min(S.cloneStep,total);
+    M.innerHTML=`<header><b>Setting up ${esc(info.name)}</b><span class="sp"></span><span class="pill">${cur} of ${total}</span></header><div class="body"><div class="bar2" style="--w:${cur/total*100}%"><i></i></div><div class="steps">${steps.map(([t,d],i)=>`<div class="st ${i<S.cloneStep?'done':i===S.cloneStep?'run':''}"><i>${i<S.cloneStep?CHK:i+1}</i><b>${esc(t)}</b><span class="mono">${esc(d)}</span></div>`).join('')}</div>
+    <div style="color:var(--mute)">Nothing is pushed until you share. Studio's own files go in <code>.pyro-studio/</code>.</div></div>
+    <footer>${S.cloneStep>=total?'<button class="btn p" data-done>Open project</button>':'<button class="btn" data-close>Run in background</button>'}</footer>`}
+  if(S.modal==='remove'){const rp=S.projects.find(x=>x.n===S.confirmP),rc=rp?unsavedOf(rp):0;
+    M.innerHTML=`<header><b>Remove from Studio</b><span class="sp"></span>${X}</header><div class="body"><p style="margin:0">Remove <b class="mono">${esc(S.confirmP||'')}</b> from Studio? Its folder and files on disk stay where they are, and you can add it again any time.</p>${rc?`<p style="margin:0;color:#d92d20"><b>${rc} unsaved change${rc===1?'':'s'}</b> in Studio will be discarded.</p>`:''}</div><footer><button class="btn" data-close>Cancel</button><button class="btn danger" data-rm>Remove</button></footer>`}
+  const q=s=>M.querySelectorAll(s);
+  q('[data-close]').forEach(b=>b.onclick=()=>{S.modal=null;render()});
+  q('[data-go]').forEach(b=>b.onclick=()=>{const g=b.dataset.go;
+    if(g==='clone'){startFlow(b.dataset.flow||'clone');return}
+    S.modal=g;if(g==='repos'){S.gh=true;save()}if(g==='robodev')S.rd=true;render()});
+  q('[data-rdtab]').forEach(b=>b.onclick=()=>{S.rdNew=b.dataset.rdtab==='new';modal()});
+  q('[data-starter]').forEach(b=>b.onclick=()=>{S.starter=+b.dataset.starter;modal()});
+  q('[data-rd]').forEach(r=>r.onclick=()=>{if(r.classList.contains('dis'))return;S.rdSel=+r.dataset.rd;modal()});
+  q('[data-rd] [data-openp]').forEach(b=>b.onclick=e=>{e.stopPropagation();openProject(b.dataset.openp)});
+  q('[data-pick]').forEach(r=>r.onclick=()=>{S.pick=+r.dataset.pick;modal()});
+  q('[data-target]').forEach(s=>s.onchange=()=>{S.target=s.value});
+  const rl=M.querySelector('#repoList');if(rl)rl.onclick=e=>{const o=e.target.closest('[data-openp]');if(o){openProject(o.dataset.openp);return}
+  const r=e.target.closest('[data-r]');if(r){S.repo=r.dataset.r;modal()}};
+  const rq=M.querySelector('#repoQ');if(rq)rq.oninput=()=>{S.repoQ=rq.value;rl.innerHTML=repoList()};
+  const rn=M.querySelector('#rdName');if(rn)rn.oninput=()=>{S.rdName=rn.value;const a=M.querySelector('#rdAddr');if(a)a.textContent=(slug(rn.value)||'new-project')+'.robodev.povio.dev'};
+  const u=M.querySelector('#urlIn');if(u){const ue=M.querySelector('#urlErr'),uf=M.querySelector('#urlField');
+    const showErr=t=>{ue.textContent=t;ue.hidden=!t;uf.classList.toggle('bad',!!t);u.setAttribute('aria-invalid',t?'true':'false')};
+    u.oninput=()=>showErr('');
+    u.onkeydown=e=>{if(e.key!=='Enter')return;e.preventDefault();const raw=u.value.trim(),v=raw.toLowerCase();
+      if(!v){showErr('Paste a GitHub repository URL, like github.com/acme-inc/acme-checkout.');return}
+      const m=REPOS.find(r=>v.includes(r[0].toLowerCase()))||REPOS.find(r=>v.includes(r[0].split('/')[1]));
+      if(m){S.repo=m[0];S.gh=true;save();startFlow('clone')}else showErr('No repository found at "'+raw+'". Check the URL, or pick one from Clone from GitHub.')}}
+  q('[data-done]').forEach(b=>b.onclick=()=>{if(S.info){upsert(S.info);save();S.flowAdded=true;S.modal=null;openProject(S.info.name)}});
+  q('[data-rm]').forEach(b=>b.onclick=()=>{const n=S.confirmP;S.projects=S.projects.filter(p=>p.n!==n);try{localStorage.removeItem('pyro-studio-doc:'+n)}catch(e){}S.modal=null;S.confirmP=null;save();toast('Removed '+n+' from Studio');render()});
+}
+$('scrim').onclick=e=>{if(e.target===$('scrim')){S.modal=null;render()}};
+
+/* ---------- shell ---------- */
+function render(){const gp=$('ghPill');gp.innerHTML=`<span class="dot${S.gh?'':' off'}"></span>GitHub${S.gh?'':' (signed out)'}`;
+  gp.classList.toggle('link',!S.gh);if(S.gh){gp.removeAttribute('role');gp.removeAttribute('tabindex')}else{gp.setAttribute('role','button');gp.setAttribute('tabindex','0')}
+  side();renderList();modal();menu();sortMenu();try{const h=S.modal||S.view;if(location.hash.slice(1)!==h&&!S.fixed)history.replaceState(null,'','#'+h)}catch(e){}}
+$('addBtn').onclick=openAdd;
+const ghSignIn=()=>{if(!S.gh){S.modal='github';S.menu=null;render()}};
+$('ghPill').onclick=ghSignIn;
+$('ghPill').onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();ghSignIn()}};
+addEventListener('keydown',e=>{
+  const t=e.target,typing=t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.tagName==='SELECT'||t.isContentEditable);
+  if(e.key==='Escape'){S.modal=null;S.menu=null;S.sortOpen=false;S.renaming=null;S.renF=null;S.newF=false;S.confirmP=null;if(t===$('q'))$('q').blur();render();return}
+  if((e.metaKey||e.ctrlKey)&&!e.shiftKey&&!e.altKey&&e.key.toLowerCase()==='n'){e.preventDefault();openAdd();return}
+  if(e.key==='/'&&!typing&&!e.metaKey&&!e.ctrlKey&&!e.altKey&&!S.modal){e.preventDefault();$('q').focus()}});
+addEventListener('click',e=>{if(S.menu&&!e.target.closest('.menu')){S.menu=null;menu()}if(S.sortOpen&&!e.target.closest('.sortm')){S.sortOpen=false;sortMenu()}});
+/* pick up projects the editor registered while this page sat in the back-forward cache or another tab */
+function refresh(){const d=load();if(!d)return;S.projects=d.projects;S.folders=d.folders;S.gh=d.gh;render()}
+addEventListener('pageshow',e=>{if(e.persisted)refresh()});
+addEventListener('storage',e=>{if(e.key===KEY)refresh()});
+function route(){const h=location.hash.slice(1);S.fixed=1;
+  if(h==='add')S.modal='add';
+  else if(h==='folder')S.modal='folder';
+  else if(h==='github')S.modal='github';
+  else if(h==='repos'){S.gh=true;S.modal='repos'}
+  else if(h==='clone'){S.gh=true;S.modal='clone';S.flow='clone';S.info=flowInfo();S.cloneStep=3}
+  else if(h==='cloned'){S.gh=true;S.modal='clone';S.flow='clone';S.info=flowInfo();S.cloneStep=S.info.steps.length}
+  else if(h==='robodev'){S.gh=true;S.modal='robodev'}
+  else if(h==='robodev-new'){S.gh=true;S.modal='robodev';S.rdNew=true}
+  else if(h==='organize'){S.gh=true;S.menu={p:'harbor-booking',x:700,y:360,sub:false};S.drag='landing-experiments'}
+  else if(h==='added'){S.gh=true;S.flow='clone';upsert(flowInfo())}
+}
+/* Cmd K spotlight: projects only, plus Ask */
+(window.__spotlightQ=window.__spotlightQ||[]).push(SP=>{
+  SP.configure({scope:'home',slash:false,dictation:'Which project has failing tests?'});
+  SP.registerItems(()=>S.projects.map(p=>({id:'project:'+p.n,kind:'project',title:p.n,hint:[(p.fw||[]).join(' · '),p.when].filter(Boolean).join(' · ')||'Project',kw:'project '+(p.fw||[]).join(' '),run:()=>openProject(p.n)})));
+  SP.onAsk((text)=>{if(/add|new|clone|create/i.test(text)&&/project|repo/i.test(text)){openAdd();return {answer:'Opened Add a project. Pick a folder, clone from GitHub or start from Tiny Template.',done:true}}return null});
+});
+route();render();
+}
+</script>
+<script src="spotlight.js" defer></script>
+</body></html>

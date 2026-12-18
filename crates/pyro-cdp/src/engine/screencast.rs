@@ -29,6 +29,17 @@
 //! the client listens on ([`RawSink`]), written on a thread of their own, and
 //! the client acks each with a byte on the socket. No `Page.screencastFrame`
 //! events.
+//!
+//! Pyro's own format `rgba` with `shm` (Pyro Studio's frames of forked
+//! pages) skips the transport as well: the client makes a file and maps it,
+//! and so does the process that serves the connection, a fork included
+//! ([`ShmTarget`]). Each frame is the whole viewport at device pixels,
+//! straight RGBA8, written after a fixed header ([`SHM_MAGIC`]) on the render
+//! thread, from its framebuffer: only the damaged rows of a dirty-tile frame
+//! are copied when the file holds the frame before. A small
+//! `Pyro.screencastFrame` event then names the frame and its damage, and the
+//! next is not written before `Page.screencastFrameAck`, so the client never
+//! reads half a frame. `minInterval` (ms) sets the cap for this output.
 
 #[cfg(unix)]
 use std::io::Write;
@@ -36,7 +47,7 @@ use std::io::Write;
 use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::sync::mpsc::{channel, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pyro_browser::{Browser, PageId};
@@ -150,6 +161,177 @@ impl RawSink {
     fn send(&self, _timestamp: f64, _frame: Vec<u8>) {}
 }
 
+/// Leads a shared-memory screencast's file ([`ShmTarget`]). Little-endian,
+/// [`SHM_HEADER`] bytes: magic, version (u32, 1), seq (u64, from 1; 0: no
+/// frame yet), width, height, stride (u32, bytes a row), flags (u32, bit 0:
+/// the whole frame was written), damage x, y, width, height (u32, device
+/// px), the pixels' offset (u32), zeros. Straight RGBA8 pixels follow.
+const SHM_MAGIC: &[u8; 4] = b"PYSF";
+const SHM_VERSION: u32 = 1;
+const SHM_HEADER: usize = 64;
+
+/// A file mapped shared and writable, whole.
+struct ShmMap {
+    ptr: *mut u8,
+    len: usize,
+}
+
+// SAFETY: the mapping is this struct's alone and lives until it drops; it is
+// used behind `ShmTarget`'s mutex.
+unsafe impl Send for ShmMap {}
+
+impl ShmMap {
+    #[cfg(unix)]
+    fn open(path: &str) -> std::io::Result<ShmMap> {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+        let len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
+        if len < SHM_HEADER {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("the file is {len} bytes: size it for the header ({SHM_HEADER}) and width * height * 4"),
+            ));
+        }
+        // SAFETY: a valid descriptor and its length; the mapping outlives the descriptor.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(ShmMap { ptr: ptr.cast(), len })
+    }
+
+    #[cfg(not(unix))]
+    fn open(_path: &str) -> std::io::Result<ShmMap> {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "shared-memory screencast is not supported on Windows"))
+    }
+
+    fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: `ptr` maps `len` writable bytes until drop.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl Drop for ShmMap {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        // SAFETY: the mapping made in `open`.
+        unsafe {
+            libc::munmap(self.ptr.cast(), self.len);
+        }
+    }
+}
+
+struct ShmState {
+    map: ShmMap,
+    seq: u64,
+    /// The frame the file holds: scene hash, width, height.
+    held: Option<(u64, u32, u32)>,
+}
+
+/// A frame written to a shared-memory screencast's file.
+pub(super) struct ShmFrame {
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub damage: (u32, u32, u32, u32),
+    /// Every row was copied (else the damage's only).
+    pub full: bool,
+    pub raster_ms: f64,
+    pub copy_ms: f64,
+}
+
+pub(super) enum ShmWritten {
+    Frame(ShmFrame),
+    /// The file holds these pixels already.
+    Same,
+    /// The frame does not fit the file: nothing was written.
+    TooLarge { width: u32, height: u32, needed: usize, size: usize },
+}
+
+/// A shared-memory screencast's output: the client's file, mapped in this
+/// process. Written on the render thread (`Job::RasterLive`).
+#[derive(Clone)]
+pub(super) struct ShmTarget(Arc<Mutex<ShmState>>);
+
+impl ShmTarget {
+    fn open(path: &str) -> std::io::Result<ShmTarget> {
+        let mut map = ShmMap::open(path)?;
+        let head = &mut map.bytes()[..SHM_HEADER];
+        head.fill(0);
+        head[..4].copy_from_slice(SHM_MAGIC);
+        head[4..8].copy_from_slice(&SHM_VERSION.to_le_bytes());
+        Ok(ShmTarget(Arc::new(Mutex::new(ShmState { map, seq: 0, held: None }))))
+    }
+
+    /// Writes a frame: `pixels` is the whole viewport (`width * 4` a row),
+    /// `damage` what changed since the frame hashed `base` (`None`: all).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn write(
+        &self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        base: Option<u64>,
+        hash: u64,
+        damage: (u32, u32, u32, u32),
+        raster_ms: f64,
+    ) -> Result<ShmWritten, String> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let stride = width as usize * 4;
+        let len = stride * height as usize;
+        if pixels.len() < len {
+            return Err("the frame is shorter than its size".into());
+        }
+        let size = state.map.len;
+        if SHM_HEADER + len > size {
+            state.held = None;
+            return Ok(ShmWritten::TooLarge { width, height, needed: SHM_HEADER + len, size });
+        }
+        if state.held == Some((hash, width, height)) {
+            return Ok(ShmWritten::Same);
+        }
+        let (x, y, w, h) = damage;
+        let within = u64::from(x) + u64::from(w) <= u64::from(width) && u64::from(y) + u64::from(h) <= u64::from(height);
+        let partial = within && base.is_some_and(|base| state.held == Some((base, width, height)));
+        if partial && (w == 0 || h == 0) {
+            state.held = Some((hash, width, height));
+            return Ok(ShmWritten::Same);
+        }
+        let started = Instant::now();
+        state.seq += 1;
+        let seq = state.seq;
+        let damage = if partial { damage } else { (0, 0, width, height) };
+        let out = state.map.bytes();
+        let (head, body) = out.split_at_mut(SHM_HEADER);
+        if partial {
+            let (x, row) = (x as usize * 4, w as usize * 4);
+            for line in y as usize..(y + h) as usize {
+                let at = line * stride + x;
+                body[at..at + row].copy_from_slice(&pixels[at..at + row]);
+            }
+        } else {
+            body[..len].copy_from_slice(&pixels[..len]);
+        }
+        let fields = [width, height, stride as u32, u32::from(!partial), damage.0, damage.1, damage.2, damage.3, SHM_HEADER as u32];
+        head[8..16].copy_from_slice(&seq.to_le_bytes());
+        for (i, v) in fields.iter().enumerate() {
+            head[16 + i * 4..20 + i * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        state.held = Some((hash, width, height));
+        let copy_ms = started.elapsed().as_secs_f64() * 1000.0;
+        Ok(ShmWritten::Frame(ShmFrame { seq, width, height, damage, full: !partial, raster_ms, copy_ms }))
+    }
+}
+
 /// Shortest time between the starts of two frames of a screencast.
 pub(crate) const FRAME_INTERVAL: Duration = Duration::from_millis(40);
 
@@ -219,6 +401,8 @@ struct Rendering {
     /// When the snapshot was taken (seconds since the epoch).
     timestamp: f64,
     metadata: Value,
+    /// A shared-memory frame: its paint on the browser thread.
+    paint_ms: f64,
 }
 
 struct Screencast {
@@ -231,6 +415,8 @@ struct Screencast {
     format: ImageFormat,
     /// Where `yuv420p` frames go (instead of events).
     sink: Option<RawSink>,
+    /// Where `rgba` frames go (announced by `Pyro.screencastFrame`).
+    shm: Option<ShmTarget>,
     /// `maxWidth`, `maxHeight` (device px).
     max: (Option<u32>, Option<u32>),
     interval: Duration,
@@ -320,6 +506,8 @@ impl EngineHost {
             max_height: Option<i64>,
             every_nth_frame: Option<i64>,
             socket: Option<String>,
+            shm: Option<String>,
+            min_interval: Option<f64>,
         }
         let p = cmd.command.params::<Option<P>>()?.unwrap_or_default();
         let positive = |v: Option<i64>| v.filter(|v| *v > 0).map(|v| v.min(i64::from(u32::MAX)) as u32);
@@ -341,9 +529,10 @@ impl EngineHost {
                     )))
                 }
             },
+            Some("rgba") => ImageFormat::Raw(pyro_render::worker::RawFormat::Rgba),
             Some(other) => {
                 return Err(CdpError::invalid_params(format!(
-                    "format '{other}' is not supported (jpeg, png, and pyro's yuv420p)"
+                    "format '{other}' is not supported (jpeg, png, and pyro's yuv420p and rgba)"
                 )))
             }
         };
@@ -366,6 +555,22 @@ impl EngineHost {
             }
             _ => None,
         };
+        let shm = match (format, p.shm.as_deref()) {
+            (ImageFormat::Raw(_), Some(path)) => Some(ShmTarget::open(path).map_err(|e| {
+                CdpError::server(format!("Page.startScreencast: cannot map the shared-memory file {path}: {e}"))
+            })?),
+            (ImageFormat::Raw(_), None) => {
+                return Err(CdpError::invalid_params(
+                    "format 'rgba' needs shm, the path of a file the client made and sized for its frames",
+                ))
+            }
+            _ => None,
+        };
+        // The shared-memory output's own cap; the others keep Chromium's.
+        let interval = match (&shm, p.min_interval) {
+            (Some(_), Some(ms)) if ms.is_finite() => Duration::from_secs_f64(ms.clamp(0.0, 60_000.0) / 1000.0),
+            _ => FRAME_INTERVAL,
+        };
         let casts = &mut self.screencasts;
         casts.list.push(Screencast {
             session: cmd.session_id.to_owned(),
@@ -374,8 +579,9 @@ impl EngineHost {
             id,
             format,
             sink,
+            shm,
             max,
-            interval: FRAME_INTERVAL * every,
+            interval: interval * every,
             seen: None,
             hash: None,
             rendering: None,
@@ -430,6 +636,22 @@ impl EngineHost {
             let (max, format, unless) = (s.max, s.format, s.hash);
             // When the snapshot is taken.
             let timestamp = epoch_seconds();
+            if let Some(shm) = s.shm.clone() {
+                let started = self.render_shm_frame(pid, shm);
+                let s = &mut self.screencasts.list[i];
+                s.next = now + s.interval;
+                match started {
+                    Ok((token, paint_ms)) => {
+                        s.rendering = Some(Rendering { token, look, background, timestamp, metadata: Value::Null, paint_ms });
+                    }
+                    Err(e) => {
+                        s.seen = Some((look, background));
+                        let (session, id) = (s.session.clone(), s.id);
+                        self.event("Pyro.screencastError", &json!({ "sessionId": id, "message": e.message }), &session);
+                    }
+                }
+                continue;
+            }
             let started = self.render_frame(pid, max, format, unless);
             let s = &mut self.screencasts.list[i];
             s.next = now + s.interval;
@@ -441,7 +663,7 @@ impl EngineHost {
                         "scrollOffsetX": view.scroll_x, "scrollOffsetY": view.scroll_y,
                         "timestamp": timestamp,
                     });
-                    s.rendering = Some(Rendering { token, look, background, timestamp, metadata });
+                    s.rendering = Some(Rendering { token, look, background, timestamp, metadata, paint_ms: 0.0 });
                 }
                 // Not retried until the page changes again.
                 Err(_) => s.seen = Some((look, background)),
@@ -470,6 +692,50 @@ impl EngineHost {
         let params = json!({ "data": base64_encode(&frame.bytes), "metadata": r.metadata, "sessionId": s.id });
         let session = s.session.clone();
         self.event("Page.screencastFrame", &params, &session);
+    }
+
+    /// A shared-memory frame left the render thread, written to the file:
+    /// announced (`Pyro.screencastFrame`) and not followed by another until
+    /// the client acks it. A frame that does not fit the file, or failed, is
+    /// a `Pyro.screencastError` and is not retried until the page changes.
+    pub(super) fn screencast_shm_rendered(&mut self, token: u64, result: Result<ShmWritten, String>) {
+        let Some(s) = self.screencasts.list.iter_mut().find(|s| s.rendering.as_ref().is_some_and(|r| r.token == token))
+        else {
+            return;
+        };
+        let Some(r) = s.rendering.take() else { return };
+        s.seen = Some((r.look, r.background));
+        let (session, id) = (s.session.clone(), s.id);
+        // A dirty tile with no framebuffer under it (the render thread dropped it when idle, or
+        // another job replaced it): the next frame is painted whole, at once.
+        if matches!(&result, Err(m) if m.contains("live framebuffer cache miss")) {
+            s.seen = None;
+            let pid = s.pid;
+            if let Some(dom) = self.thread.browser.page(pid).and_then(|p| p.main_frame.page_dom.clone()) {
+                super::blitz_geometry::forget_live_viewport(&dom);
+            }
+            return;
+        }
+        let (method, params) = match result {
+            Ok(ShmWritten::Same) => return,
+            Ok(ShmWritten::Frame(f)) => {
+                s.unacked = true;
+                let (x, y, w, h) = f.damage;
+                let params = json!({
+                    "sessionId": id, "seq": f.seq, "width": f.width, "height": f.height,
+                    "damage": [x, y, w, h], "full": f.full, "timestamp": r.timestamp,
+                    "paintMs": r.paint_ms, "rasterMs": f.raster_ms, "copyMs": f.copy_ms,
+                });
+                ("Pyro.screencastFrame", params)
+            }
+            Ok(ShmWritten::TooLarge { width, height, needed, size }) => {
+                let message = format!("a {width}x{height} frame needs {needed} bytes and the shared-memory file is {size}");
+                let params = json!({ "sessionId": id, "message": message, "width": width, "height": height, "needed": needed, "size": size });
+                ("Pyro.screencastError", params)
+            }
+            Err(message) => ("Pyro.screencastError", json!({ "sessionId": id, "message": message })),
+        };
+        self.event(method, &params, &session);
     }
 
     /// A raw frame of screencast `id` was written to its socket and acked

@@ -1,0 +1,5 @@
+Build the screen "Annual pricing" at route /pricing/annual for PYRO-1.
+It does not exist yet. Sections, top to bottom:
+- Hero: Heading {"text":"Save 20%"}
+- Plans: PricingCard
+Use the project's own components where they exist. Save a State for the screen when it works.

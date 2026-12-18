@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pyro Studio Build</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#eceef1,#121316);--panel:light-dark(#fff,#1b1c20);--line:light-dark(#dfe2e7,#2e3036);--ink:light-dark(#16181d,#e9eaee);--mute:light-dark(#646a75,#9a9fab);--acc:#ff5a1f}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 Inter,system-ui,sans-serif;display:grid;place-items:center;padding:16px;box-sizing:border-box}
+.box{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:22px 26px;max-width:440px;display:grid;gap:10px}
+.box b{font-size:16px}.box span{color:var(--mute)}
+a.go{justify-self:start;background:var(--acc);color:#fff;text-decoration:none;font-weight:600;border-radius:8px;padding:8px 14px}
+</style>
+<script src="studio-data.js"></script>
+<script>
+/* Product mode is now part of Build: briefs are Boards cards, diagrams live in Build's Map. */
+var TARGET=(function(){
+  try{
+    var u=new URLSearchParams(location.search),p=u.get('project')||localStorage.getItem('pyro-studio-current')||'acme-web';
+    var q='?project='+encodeURIComponent(p),v=u.get('view')||'',cards=(window.STUDIO_DATA&&window.STUDIO_DATA.cards)||[];
+    if(v.indexOf('brief:')===0){var id=v.slice(6),c=null;for(var i=0;i<cards.length;i++)if(cards[i].briefId===id){c=cards[i];break}
+      q+=c?'&card='+encodeURIComponent(c.ticketKey)+'&tab=brief':'&from='+encodeURIComponent(id)}
+    else if(v.indexOf('diagram:')===0)q+='&map=1&diag='+encodeURIComponent(v.slice(8));
+    else if(v.indexOf('screen:')===0)q+='&map=1';
+    return 'build.html'+q;
+  }catch(e){return 'build.html'}
+})();
+location.replace(TARGET);
+</script>
+</head><body>
+<div class="box"><b>Product mode is now part of Build</b><span>Briefs, change plans and Compare live on each Boards card in Build. Diagrams and the whiteboard are under Map.</span><a class="go" id="go" href="build.html">Open Build</a></div>
+<script>document.getElementById('go').href=TARGET;</script>
+</body></html>

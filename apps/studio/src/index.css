@@ -1,0 +1,248 @@
+@import 'tailwindcss';
+@import '@fontsource-variable/inter';
+@import '@fontsource-variable/jetbrains-mono';
+
+/*
+  Pyro Studio theme. One scale, defined here, used everywhere.
+
+  Colours switch with light-dark(): the page follows the system unless <html data-theme="light|dark">
+  says otherwise. Use the Tailwind colours (bg-panel, text-muted, border-line, bg-accent, text-ok-ink,
+  bg-bad-soft ...). Do not write colour values in components.
+
+  Every tone (accent, blue, ok, warn, bad, violet) has four steps:
+    <tone>        the fill: dots, icons, bars, solid backgrounds (white text goes on it)
+    <tone>-ink    the same tone as text, readable on panel and on <tone>-soft
+    <tone>-soft   a tinted background
+    <tone>-line   a tinted border for <tone>-soft surfaces
+*/
+
+@custom-variant dark {
+  &:where([data-theme='dark'], [data-theme='dark'] *) {
+    @slot;
+  }
+  @media (prefers-color-scheme: dark) {
+    &:where(:not([data-theme='light'], [data-theme='light'] *)) {
+      @slot;
+    }
+  }
+}
+
+@theme {
+  --font-sans: 'Inter Variable', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono Variable', ui-monospace, monospace;
+
+  /* Surfaces */
+  --color-bg: light-dark(#eceef1, #121316);
+  --color-canvas: light-dark(#e3e6ea, #0d0e10);
+  --color-panel: light-dark(#ffffff, #1b1c20);
+  --color-panel-2: light-dark(#f5f6f8, #232429);
+  --color-panel-3: light-dark(#eceef2, #2c2e34);
+  --color-field: light-dark(#ffffff, #151619);
+  --color-line: light-dark(#dfe2e7, #2e3036);
+  --color-line-strong: light-dark(#cbd0d8, #40434b);
+  --color-hover: light-dark(rgb(22 24 29 / 0.055), rgb(233 234 238 / 0.07));
+  --color-press: light-dark(rgb(22 24 29 / 0.1), rgb(233 234 238 / 0.12));
+  --color-scrim: light-dark(rgb(22 24 29 / 0.34), rgb(0 0 0 / 0.58));
+
+  /* Text */
+  --color-ink: light-dark(#16181d, #e9eaee);
+  --color-muted: light-dark(#5f6571, #9a9fab);
+  --color-faint: light-dark(#8b919d, #6d727d);
+  --color-on-solid: #ffffff;
+
+  /* Accent: Pyro orange. Primary action and brand mark only. */
+  --color-accent: #ff5a1f;
+  --color-accent-hover: light-dark(#ee4b10, #ff6f3b);
+  --color-accent-ink: light-dark(#c23e0c, #ff8f66);
+  --color-accent-soft: light-dark(#fff0e9, #3a2116);
+  --color-accent-line: light-dark(#ffcfba, #6b3620);
+
+  /* Blue: selection, links, info, focus. */
+  --color-blue: #2f6bff;
+  --color-blue-hover: light-dark(#1f59ea, #4a7fff);
+  --color-blue-ink: light-dark(#1f56e0, #86abff);
+  --color-blue-soft: light-dark(#eaf0ff, #18254a);
+  --color-blue-line: light-dark(#c5d5ff, #2b407c);
+  --color-ring: light-dark(rgb(47 107 255 / 0.3), rgb(91 140 255 / 0.45));
+
+  --color-ok: #1f9d55;
+  --color-ok-ink: light-dark(#167a3e, #4cc98a);
+  --color-ok-soft: light-dark(#e6f6ec, #15301f);
+  --color-ok-line: light-dark(#bce4cb, #24553a);
+
+  --color-warn: #b7791f;
+  --color-warn-ink: light-dark(#8a5a0f, #e0aa4c);
+  --color-warn-soft: light-dark(#fdf3e0, #33270f);
+  --color-warn-line: light-dark(#f0dbab, #5c4518);
+
+  --color-bad: #d8432f;
+  --color-bad-hover: light-dark(#c23523, #e55a47);
+  --color-bad-ink: light-dark(#bd3320, #ff8371);
+  --color-bad-soft: light-dark(#fdecea, #3a1a16);
+  --color-bad-line: light-dark(#f5c6bf, #6b2b23);
+
+  --color-violet: #7c3aed;
+  --color-violet-ink: light-dark(#6a2fd6, #b69cff);
+  --color-violet-soft: light-dark(#f1ebff, #281d47);
+  --color-violet-line: light-dark(#d9c9ff, #45327a);
+
+  /* Diff */
+  --color-diff-add: light-dark(#e3f6ea, #142c1e);
+  --color-diff-add-strong: light-dark(#c9ecd6, #1c4a30);
+  --color-diff-del: light-dark(#fdebe8, #351a17);
+  --color-diff-del-strong: light-dark(#f8cfc9, #5a2620);
+
+  /* Type: 11 12 13 14 16 20. 13 (text-sm) is the base. */
+  --text-2xs: 11px;
+  --text-2xs--line-height: 16px;
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 13px;
+  --text-sm--line-height: 18px;
+  --text-base: 14px;
+  --text-base--line-height: 20px;
+  --text-lg: 16px;
+  --text-lg--line-height: 22px;
+  --text-xl: 20px;
+  --text-xl--line-height: 26px;
+
+  /* Radii: 6 controls, 8 surfaces, 12 dialogs. 4 for tiny things (checkbox, kbd, tag). */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+
+  /* Shadows: raise (segmented thumb, cards on canvas), pop (popovers, menus, toasts), dialog. */
+  --shadow-raise: 0 1px 2px light-dark(rgb(22 24 29 / 0.12), rgb(0 0 0 / 0.5));
+  --shadow-pop:
+    0 0 0 1px light-dark(rgb(22 24 29 / 0.04), rgb(0 0 0 / 0.4)),
+    0 8px 24px -6px light-dark(rgb(22 24 29 / 0.2), rgb(0 0 0 / 0.65));
+  --shadow-dialog:
+    0 0 0 1px light-dark(rgb(22 24 29 / 0.05), rgb(0 0 0 / 0.5)),
+    0 24px 64px -12px light-dark(rgb(22 24 29 / 0.34), rgb(0 0 0 / 0.75));
+}
+
+@layer base {
+  :root {
+    color-scheme: light dark;
+  }
+  [data-theme='light'] {
+    color-scheme: light;
+  }
+  [data-theme='dark'] {
+    color-scheme: dark;
+  }
+
+  *,
+  ::before,
+  ::after {
+    border-color: var(--color-line);
+    min-width: 0;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    margin: 0;
+    background: var(--color-bg);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    line-height: var(--text-sm--line-height);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  button,
+  [role='button'],
+  [role='tab'],
+  [role='menuitem'],
+  [role='option'] {
+    cursor: default;
+  }
+
+  button:disabled,
+  [aria-disabled='true'] {
+    cursor: not-allowed;
+  }
+
+  input::placeholder,
+  textarea::placeholder {
+    color: var(--color-faint);
+    opacity: 1;
+  }
+
+  ::selection {
+    background: color-mix(in srgb, var(--color-blue) 28%, transparent);
+  }
+
+  code,
+  kbd,
+  pre,
+  samp {
+    font-family: var(--font-mono);
+  }
+}
+
+/*
+  Focus ring: blue, keyboard focus only. Every focusable element gets it by default.
+  Pyro matches :focus-visible but does not repaint for it, so the kit (src/ui/focus.ts) also marks the
+  element that has keyboard focus with [data-focus-visible]; both selectors are styled here, and the
+  Tailwind `focus-visible:` variant is redefined below to cover both.
+  focus-ring-inset  draws the ring inside the element (rows in lists, menus, tabs: an outer ring is clipped)
+  field-ring        for text fields: blue border and a soft halo whenever the field has focus
+*/
+@custom-variant focus-visible {
+  &:focus-visible,
+  &[data-focus-visible] {
+    @slot;
+  }
+}
+
+@layer base {
+  :focus {
+    outline: none;
+  }
+  :focus-visible,
+  [data-focus-visible] {
+    outline: 2px solid var(--color-blue);
+    outline-offset: 1px;
+  }
+}
+
+@utility focus-ring-inset {
+  &:focus-visible,
+  &[data-focus-visible] {
+    outline: 2px solid var(--color-blue);
+    outline-offset: -2px;
+  }
+}
+
+@utility field-ring {
+  &:focus-within {
+    border-color: var(--color-blue);
+    box-shadow: 0 0 0 3px var(--color-ring);
+  }
+}
+
+/* Thin, quiet scrollbars for panes. */
+@utility scroll-thin {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-line-strong) transparent;
+}
+
+/* Numbers that line up in columns (counts, sizes, timings). */
+@utility tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+/* The dotted canvas behind frames. */
+@utility canvas-dots {
+  background-color: var(--color-canvas);
+  background-image: radial-gradient(var(--color-line-strong) 1px, transparent 1px);
+  background-size: 20px 20px;
+}

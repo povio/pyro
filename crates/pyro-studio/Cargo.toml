@@ -1,0 +1,40 @@
+[package]
+name = "pyro-studio"
+description = "Pyro Studio's core: Pyro embedded in-process for an interactive canvas (engine spike)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+rust-version.workspace = true
+
+[lib]
+crate-type = ["lib", "cdylib"]
+
+[dependencies]
+pyro-cdp.workspace = true
+pyro-browser.workspace = true
+pyro-js.workspace = true
+pyro-runtime.workspace = true
+pyro-dom.workspace = true
+pyro-webapi.workspace = true
+pyro-layout.workspace = true
+pyro-render.workspace = true
+serde_json.workspace = true
+serde = { version = "1", features = ["derive"] }
+libc = "0.2"
+uniffi = { version = "0.33", features = ["cli"] }
+# The codecs the pyro binary has: pyro-media does not build without one.
+pyro-media = { workspace = true, features = ["av1", "h264", "vpx"] }
+png = "0.18"
+flate2 = "1.1.10"
+sha2 = "0.10"
+oxc_parser = "0.75.0"
+oxc_allocator = "0.75.0"
+oxc_ast = "0.75.0"
+oxc_span = "0.75.0"
+oxc_ast_visit = "0.75.0"
+oxc_syntax = "0.75"
+oxc_semantic = "0.75.0"
+
+[lints]
+workspace = true

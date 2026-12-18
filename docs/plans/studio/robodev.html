@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Robodev for Pyro Studio</title>
+<meta name="description" content="What needs to be done on Robodev so Pyro Studio can use it for real: links, videos, the backend of each workspace and the cloud agent.">
+<script>(function(){try{var t=localStorage.getItem('pyro-studio-theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)}catch(e){}})();</script>
+<style>
+@font-face{font-family:Inter;font-style:normal;font-weight:100 900;font-display:swap;src:url(fonts/inter-latin.woff2) format("woff2")}
+@font-face{font-family:"JetBrains Mono";font-style:normal;font-weight:100 800;font-display:swap;src:url(fonts/jetbrains-mono-latin.woff2) format("woff2")}
+:root{color-scheme:light dark;--bg:light-dark(#fbfaf7,#0f1012);--bg2:light-dark(#f3f0ea,#16171a);--bg3:light-dark(#ffffff,#1c1d21);--ink:light-dark(#17181b,#f3efe9);--mute:light-dark(#5f5b55,#a7a29b);--line:light-dark(#e1dcd3,#2a2b2f);--fire:#e8501f;--fire-ink:light-dark(#c2410c,#ff8a4c);--miss:light-dark(#b91c1c,#f87171);--part:light-dark(#a16207,#f0b429);--conf:light-dark(#1d4ed8,#60a5fa)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+a{color:var(--fire-ink)}
+code{font-family:"JetBrains Mono",ui-monospace,Menlo,monospace;font-size:.84em;background:var(--bg2);border:1px solid var(--line);border-radius:5px;padding:1px 5px;overflow-wrap:anywhere}
+header{border-bottom:1px solid var(--line);padding:12px max(5vw,16px);display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header b{font-weight:700;letter-spacing:-.02em}
+.abe-b{font-size:11px;font-weight:800;letter-spacing:.08em;padding:4px 6px 3px;border-radius:5px;background:var(--fire);color:#fff}
+header a{margin-left:auto;font-size:14px;text-decoration:none}
+main{max-width:980px;margin:0 auto;padding:40px max(5vw,16px) 64px}
+h1{font-size:clamp(32px,5vw,48px);font-weight:800;letter-spacing:-.035em;line-height:1.05;margin:0 0 14px}
+h2{font-size:24px;font-weight:800;letter-spacing:-.025em;margin:44px 0 6px}
+.lead{color:var(--mute);font-size:17.5px;max-width:68ch;margin:0 0 10px}
+.sec{color:var(--mute);margin:0 0 14px;max-width:70ch}
+.legend{display:flex;gap:8px 18px;flex-wrap:wrap;font-size:13.5px;color:var(--mute);margin:18px 0 0}
+.pill{display:inline-block;font-size:11.5px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;padding:3px 8px;border-radius:6px;white-space:nowrap;vertical-align:2px}
+.pill.miss{color:var(--miss);background:color-mix(in srgb,var(--miss) 13%,transparent)}
+.pill.part{color:var(--part);background:color-mix(in srgb,var(--part) 15%,transparent)}
+.pill.conf{color:var(--conf);background:color-mix(in srgb,var(--conf) 13%,transparent)}
+ol.items{list-style:none;counter-reset:i;padding:0;margin:0;display:grid;gap:10px}
+ol.items>li{counter-increment:i;background:var(--bg3);border:1px solid var(--line);border-radius:12px;padding:14px 16px 14px 52px;position:relative}
+ol.items>li::before{content:attr(data-n);position:absolute;left:14px;top:14px;font:700 13px "JetBrains Mono",monospace;color:var(--mute)}
+li h3{font-size:16.5px;font-weight:700;letter-spacing:-.01em;margin:0 0 4px;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
+li p{margin:4px 0 0;font-size:15px}
+li .k{font-weight:600;color:var(--mute)}
+.now{color:var(--mute)}
+footer{color:var(--mute);font-size:13.5px;border-top:1px solid var(--line);padding:20px max(5vw,16px)}
+@media(max-width:600px){ol.items>li{padding-left:16px;padding-top:38px}ol.items>li::before{top:12px;left:16px}}
+</style></head>
+<body>
+<header><b>Pyro Studio</b><span class="abe-b">ABE</span><span style="color:var(--mute)">· what Robodev needs to do</span><a href="https://pyro-studio.robodev.povio.dev">The Pyro Studio site</a></header>
+<main>
+  <h1>What Robodev needs for Pyro Studio</h1>
+  <p class="lead">Pyro Studio, the Agentic Builder Environment, uses Robodev for four things: links to share work in progress, videos, the backend of every workspace (its local database, its pull request preview, staging and production) and the cloud agent. The prototype simulates all of it. This is the list of what Robodev needs so the real app can use it, in order of importance within each part.</p>
+  <p class="sec">Mapped from the Robodev code (robodev-lite, master, 4 December 2026). An item marked <span class="pill conf">confirm</span> may already work: say so and it comes off the list.</p>
+  <div class="legend"><span><span class="pill miss">missing</span> not in Robodev</span><span><span class="pill part">partial</span> part of it exists</span><span><span class="pill conf">confirm</span> may exist; needs a check</span></div>
+
+  <h2>1. Links: Robodev Artifacts</h2>
+  <p class="sec">Studio's <b>Get a link</b> publishes a snapshot of something in a workspace (a variant, a change plan, a canvas page, a demo, a test run, what is new at sign off) for people who do not open Studio or GitHub, and brings their comments back to where they belong.</p>
+  <ol class="items">
+    <li data-n="1.1"><h3>Update an artifact in place <span class="pill conf">confirm</span></h3><p>Publishing again under the same name keeps the address, the shares and the comment threads, and swaps the files at once, so a failed upload leaves the old version up.</p><p class="now"><span class="k">Today:</span> we delete and deploy again. A failed deploy leaves the site down, and comments would be lost.</p></li>
+    <li data-n="1.2"><h3>Project, branch and commit on an artifact <span class="pill miss">missing</span></h3><p>Deploy takes metadata (project, branch, commit, kind such as variant or plan); list and the dashboard filter and group by it. Studio marks a link outdated when its branch moves.</p><p class="now"><span class="k">Today:</span> artifacts belong to an account, with a name only.</p></li>
+    <li data-n="1.3"><h3>Comments that point at something <span class="pill part">partial</span></h3><p>A comment can carry an anchor: an element (for example its <code>data-node</code> id) or an area of a frame. The API returns anchors, and they survive an update in place. Studio pins them to the frame, plan item or demo step.</p><p class="now"><span class="k">Today:</span> comments per artifact exist (<code>/v1/comments</code>); section and area comments are being built.</p></li>
+    <li data-n="1.4"><h3>New comment events <span class="pill miss">missing</span></h3><p>A webhook, or a "since" cursor on the comments list, so Studio can put new feedback under <b>Waiting for you</b> without reading every thread.</p></li>
+    <li data-n="1.5"><h3>Comments from guests <span class="pill conf">confirm</span></h3><p>A client without a Robodev account can comment on a shared link with a name and email, and the owner is notified.</p><p class="now"><span class="k">Today:</span> there is a comment token for artifacts; it may already cover this.</p></li>
+    <li data-n="1.6"><h3>Larger uploads <span class="pill part">partial</span></h3><p>A page of screens in every size and state is many images. Either a higher limit, or the content-addressed blobs project deploys already use, so an update uploads only what changed.</p><p class="now"><span class="k">Today:</span> about 20 MB per artifact deploy works reliably.</p></li>
+    <li data-n="1.7"><h3>Sharing defaults <span class="pill part">partial</span></h3><p>"Everyone on this project" as a share option, and links that expire.</p><p class="now"><span class="k">Today:</span> sharing by email and by password exist.</p></li>
+    <li data-n="1.8"><h3>The same through MCP <span class="pill part">partial</span></h3><p>Agents publish and update links, and read their comments, with the same options as the CLI ("three variants, links below").</p><p class="now"><span class="k">Today:</span> <code>deploy_artifact</code>, <code>list_artifacts</code>, <code>delete_artifact</code> and comment and share tools exist on the hosted connector.</p></li>
+  </ol>
+
+  <h2>2. Robodev Videos</h2>
+  <p class="sec">Studio's Demo mode publishes narrated videos of the app (steps become chapters). Pull requests get a short walkthrough, the cloud agent's demo video is signed off from Studio, and a failing test run can be published as a video.</p>
+  <ol class="items">
+    <li data-n="2.1"><h3>Replace a video in place <span class="pill conf">confirm</span></h3><p>Rendering a demo again after the branch changed replaces the file and keeps the address, the comments and the shares.</p></li>
+    <li data-n="2.2"><h3>Chapters on upload <span class="pill conf">confirm</span></h3><p>Upload takes chapters with the file (Studio's demo steps) and keeps them when the file is replaced. The feature-video skill already writes chapters and captions.</p></li>
+    <li data-n="2.3"><h3>Comments with timestamps, readable <span class="pill part">partial</span></h3><p>The comments API returns each comment's time, so Studio shows a comment at 0:42 on the demo step playing at 0:42.</p><p class="now"><span class="k">Today:</span> <code>robodev comments add video … --at m:ss</code> writes them.</p></li>
+    <li data-n="2.4"><h3>Project, branch and commit on a video <span class="pill miss">missing</span></h3><p>The same metadata as artifacts (1.2), plus the demo it came from, so a video says which commit it shows.</p></li>
+    <li data-n="2.5"><h3>An embeddable player and a poster address <span class="pill conf">confirm</span></h3><p>An embed that works inside an artifact page, and a poster image address that GitHub shows in a pull request description.</p></li>
+  </ol>
+
+  <h2>3. The backend of every workspace</h2>
+  <p class="sec">Studio's Backend mode shows the branch's schema and pending migrations, its local database, its pull request preview, staging and production, logs, secrets and backups. In the desktop app it reads and acts through the <code>robodev</code> CLI and <code>robodev mcp</code>.</p>
+  <ol class="items">
+    <li data-n="3.1"><h3>A published contract for the platform API <span class="pill miss">missing</span></h3><p>A versioned OpenAPI description of <code>/v1</code>, so Studio's adapters are generated and checked instead of guessed.</p><p class="now"><span class="k">Today:</span> each app has <code>/openapi.json</code>; the platform API has none.</p></li>
+    <li data-n="3.2"><h3>"What would a deploy change here" without deploying <span class="pill part">partial</span></h3><p>For a branch and an environment: the schema difference, which changes destroy data, and the SQL migrations still to run. Studio shows this per environment before anyone deploys.</p><p class="now"><span class="k">Today:</span> deploy answers 409 for destructive changes; <code>robodev migrations status</code> lists applied files.</p></li>
+    <li data-n="3.3"><h3>Sample data <span class="pill miss">missing</span></h3><p>A seed file in the app (for example <code>robodev/seed.ts</code>) that fills the local database or a preview on demand. Previews start with empty app tables, so a preview of a pricing page shows an empty state until someone adds rows.</p></li>
+    <li data-n="3.4"><h3>Logs for tools and agents <span class="pill part">partial</span></h3><p>An MCP tool that reads request, handler and deploy logs, and every log line names the deploy and commit that served it, so a 500 from before a fix is not shown as coming from the fix.</p><p class="now"><span class="k">Today:</span> <code>robodev logs</code> and the API read logs; no MCP tool does.</p></li>
+    <li data-n="3.5"><h3>Deploy and preview events <span class="pill miss">missing</span></h3><p>A webhook or stream for deploy started, succeeded and failed, and preview created, updated and expired, each with environment, branch, commit and pull request.</p></li>
+    <li data-n="3.6"><h3>Which environment a branch deploys to <span class="pill part">partial</span></h3><p>The branch-to-environment mapping as a CLI command and MCP tool, so Studio can say "main deploys to staging".</p><p class="now"><span class="k">Today:</span> <code>GET /environments/resolve</code> exists in the API.</p></li>
+    <li data-n="3.7"><h3>Machine-readable output everywhere <span class="pill conf">confirm</span></h3><p><code>--json</code> on every list and status command (env, db, migrations, backup, secrets, members), for the desktop app's adapters.</p></li>
+    <li data-n="3.8"><h3>Editing local data <span class="pill conf">confirm</span></h3><p>Studio's Data tab edits rows in the workspace's local database. Either the local <code>/_robodev</code> dashboard gets an API for it, or Robodev confirms that the database URL from <code>robodev dev</code> is the supported way.</p><p class="now"><span class="k">Today:</span> hosted data browsing is read-only by design; that stays.</p></li>
+    <li data-n="3.9"><h3>Restore into something you can throw away <span class="pill miss">missing</span></h3><p>Restore a backup into a new environment to look at it, not only into a new project.</p><p class="now"><span class="k">Today:</span> a restore always creates a new project.</p></li>
+  </ol>
+
+  <h2>4. The cloud agent</h2>
+  <p class="sec">The Robodev agent works on Povio Boards cards. Studio shows its plan, messages, commits, pull request and preview in Build, and its sign off.</p>
+  <ol class="items">
+    <li data-n="4.1"><h3>The plan in Studio's shape <span class="pill miss">missing</span></h3><p>The agent writes its change plan as a file on the branch, <code>.pyro-studio/plans/&lt;ticket&gt;.ts</code>: items by layer (data, API, routes, flows, screens, tests) with what each changes. Then Build shows Now · Planned · Built for the agent's work too, and approving the plan is a commit, as it is for people.</p></li>
+    <li data-n="4.2"><h3>Run events as a stream <span class="pill part">partial</span></h3><p>Status, questions, commits and the pull request as events, so Studio's chat updates as the agent works.</p><p class="now"><span class="k">Today:</span> the Boards MCP has <code>get_agent_run</code>, read by polling.</p></li>
+    <li data-n="4.3"><h3>The demo video as a Robodev Video <span class="pill conf">confirm</span></h3><p>The video the agent asks you to sign off is a Robodev Video with chapters, linked from the run, so Studio plays it in Build and in the Sign off dialog.</p><p class="now"><span class="k">Today:</span> <code>sign_off</code> covers the demo video, the start and the merge.</p></li>
+  </ol>
+
+  <h2>5. Small fixes found on the way</h2>
+  <ol class="items">
+    <li data-n="5.1"><h3>Out-of-date docs <span class="pill part">partial</span></h3><p><code>robodev create</code> is still documented but was removed. The README still describes the platform API as Fastify. The dashboard's Code, Preview and Build pages redirect to Overview.</p></li>
+  </ol>
+</main>
+<footer>Made for the Pyro Studio prototype. Questions and corrections: comment on this page.</footer>
+</body></html>

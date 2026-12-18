@@ -1,0 +1,23 @@
+this branch differs from base in 8 ways.
+- Add table `authors` with 2 columns.
+- Add column `notes.author_id` (uuid, optional).
+- Add column `notes.pinned` (boolean, required, default false).
+- Change the type of `notes.text` from text to character varying(500).
+- Add unique index `authors_name_key` on `authors` (name).
+- Add index `notes_pinned_idx` on `notes` (pinned).
+- Link `notes` (author_id) to `authors` (id).
+- Drop column `notes.legacy` and the data in it.
+
+-- SQL
+CREATE TABLE "authors" (
+  "id" uuid NOT NULL DEFAULT gen_random_uuid(),
+  "name" text NOT NULL,
+  PRIMARY KEY ("id")
+);
+ALTER TABLE "notes" ADD COLUMN "author_id" uuid;
+ALTER TABLE "notes" ADD COLUMN "pinned" boolean NOT NULL DEFAULT false;
+ALTER TABLE "notes" ALTER COLUMN "text" TYPE character varying(500);
+CREATE UNIQUE INDEX authors_name_key ON public.authors USING btree (name);
+CREATE INDEX notes_pinned_idx ON public.notes USING btree (pinned);
+ALTER TABLE "notes" ADD CONSTRAINT "notes_author_id_fkey" FOREIGN KEY ("author_id") REFERENCES "authors" ("id") ON UPDATE NO ACTION ON DELETE SET NULL;
+ALTER TABLE "notes" DROP COLUMN "legacy";

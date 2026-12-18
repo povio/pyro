@@ -175,6 +175,22 @@ pub struct MatchOutcome {
     pub diff: Option<Vec<u8>>,
 }
 
+/// What [`Job::RasterLive`] hands its `done`: the viewport's framebuffer
+/// (straight RGBA8, `width * 4` a row), borrowed from the render thread.
+pub struct LiveFrame<'a> {
+    pub pixels: &'a [u8],
+    pub width: u32,
+    pub height: u32,
+    /// The framebuffer's hash before this frame, when this frame was a dirty
+    /// tile over it: a reader that holds that frame needs `damage` only.
+    pub base_hash: Option<u64>,
+    pub scene_hash: u64,
+    /// `(x, y, width, height)` in device pixels; the whole frame when
+    /// `base_hash` is `None`. Empty: the pixels are `base_hash`'s.
+    pub damage: (u32, u32, u32, u32),
+    pub timings: Timings,
+}
+
 pub enum Job {
     Capture {
         snapshot: Snapshot,
@@ -232,6 +248,13 @@ pub enum Job {
         format: ImageFormat,
         out: Option<PathBuf>,
         done: Box<dyn FnOnce(Result<Captured, String>) + Send>,
+    },
+    /// A live viewport frame for a reader of pixels (the shared-memory
+    /// screencast): a [`Job::RasterCapture`] or [`Job::RasterDirtyTile`] that
+    /// hands `done` the cached framebuffer itself, nothing encoded or copied.
+    RasterLive {
+        paint: crate::LiveCapturePaint,
+        done: Box<dyn for<'a> FnOnce(Result<LiveFrame<'a>, String>) + Send>,
     },
     /// Rasterizes and encodes a screencast frame already painted on the browser thread.
     RasterFrame {
@@ -352,6 +375,7 @@ impl RenderWorker {
                 | Job::Capture { .. }
                 | Job::RasterCapture { .. }
                 | Job::RasterDirtyTile { .. }
+                | Job::RasterLive { .. }
                 | Job::Match { .. }
         ) {
             *self.live_fb_key.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -416,6 +440,19 @@ fn run(r: &mut Renderer, job: Job) {
             let res = catch_unwind(AssertUnwindSafe(|| raster_dirty_tile(r, tile, format, out.as_deref())))
                 .unwrap_or_else(|_| Err("the rasterizer panicked".into()));
             done(res);
+        }
+        Job::RasterLive { paint, done } => {
+            let res = catch_unwind(AssertUnwindSafe(|| r.raster_live(paint)))
+                .unwrap_or_else(|_| Err("the rasterizer panicked".into()));
+            match res {
+                Ok((base_hash, scene_hash, damage, timings)) => {
+                    let Some((pixels, width, height)) = r.live_fb_pixels() else {
+                        return done(Err("live framebuffer cache miss".into()));
+                    };
+                    done(Ok(LiveFrame { pixels, width, height, base_hash, scene_hash, damage, timings }));
+                }
+                Err(e) => done(Err(e)),
+            }
         }
         Job::RasterFrame { painted, format, unless, done } => {
             let res = catch_unwind(AssertUnwindSafe(|| raster_frame(r, painted, format, unless)))

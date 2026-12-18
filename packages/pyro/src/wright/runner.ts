@@ -332,6 +332,16 @@ async function sharedBrowser(o: { wsEndpoint?: string; bin?: string; args?: stri
   return (await b).browser;
 }
 
+/** A browser on its own connection to the fork server `ws`, opened as `?profile=<id>`: every page of it is a fork of the profile's. */
+async function forkBrowser(ws: string | undefined, profileId: number): Promise<Browser> {
+  if (!Number.isInteger(profileId) || profileId < 0) throw new Error(`pyroProfile: "${profileId}" is not a profile id (the number Pyro.registerPreparedPage answers)`);
+  if (!ws) throw new Error('pyroProfile needs a running `pyro serve --fork`: set use.pyro.wsEndpoint or $PYRO_WS');
+  const url = new URL(ws);
+  url.searchParams.set('profile', String(profileId));
+  const lp = await Pyro.connect(url.toString());
+  return new Browser(lp, true, [], profileId);
+}
+
 const CONTEXT_OPTIONS = [
   'acceptDownloads', 'bypassCSP', 'colorScheme', 'deviceScaleFactor', 'extraHTTPHeaders', 'geolocation', 'hasTouch', 'httpCredentials',
   'ignoreHTTPSErrors', 'isMobile', 'javaScriptEnabled', 'locale', 'offline', 'permissions', 'proxy', 'storageState', 'timezoneId',
@@ -378,12 +388,13 @@ const builtins: Record<string, unknown> = {
   // As Playwright's: `$PLAYWRIGHT_TEST_BASE_URL` when nothing sets it.
   baseURL: [async ({}, use: any) => use(process.env.PLAYWRIGHT_TEST_BASE_URL), { option: true }],
   contextOptions: [{}, { option: true }],
+  pyroProfile: [undefined, { option: true }],
   actionTimeout: [0, { option: true }],
   navigationTimeout: [0, { option: true }],
   testIdAttribute: ['data-testid', { option: true }],
   // The use options `browser.newContext()` starts from, as in Playwright (set below); in beforeAll/afterAll hooks too.
   _contextDefaults: [undefined, { auto: true }],
-  context: async ({ browser, _contextDefaults, video }: any, use: any, info: TestInfo) => {
+  context: async ({ browser: workerBrowser, _contextDefaults, video, pyroProfile, pyro }: any, use: any, info: TestInfo) => {
     void _contextDefaults;
     if (info?._hook) {
       throw new Error(
@@ -398,8 +409,13 @@ const builtins: Record<string, unknown> = {
     const recording = mode === 'on' || mode === 'retain-on-failure' || (mode === 'on-first-retry' && info.retry === 1);
     const size = typeof video === 'object' ? video?.size : undefined;
     // `contextOptions.recordVideo` wins, as in Playwright.
-    const own = (browser as Browser)._defaults.recordVideo;
-    const context = await (browser as Browser).newContext(recording ? { recordVideo: { ...(size ? { size } : {}), ...own } } : {});
+    const own = (workerBrowser as Browser)._defaults.recordVideo;
+    // `pyroProfile`: a connection of its own, opened for the profile, which the server forks for it.
+    const browser: Browser = pyroProfile === undefined ? workerBrowser : await forkBrowser(pyro?.wsEndpoint ?? process.env.PYRO_WS, pyroProfile);
+    const context = await browser.newContext(recording ? { recordVideo: { ...(size ? { size } : {}), ...own } } : {}).catch(async (e) => {
+      if (browser !== workerBrowser) await browser.close();
+      throw e;
+    });
     // Videos this mode may throw away wait as JPEG frames, encoded only when kept.
     if (context._recorder && mode === 'retain-on-failure' && !own) context._recorder.live = false;
     await use(context);
@@ -409,6 +425,7 @@ const builtins: Record<string, unknown> = {
     // Not kept, and not asked for by the test's own options: not encoded at all.
     if (recording && !keep && !own) for (const v of videos) v._discard();
     await context.close();
+    if (pyroProfile !== undefined) await browser.close();
     if (!keep) return;
     let n = 0;
     for (const v of videos) {
@@ -420,7 +437,12 @@ const builtins: Record<string, unknown> = {
       } catch {}
     }
   },
-  page: async ({ context }: any, use: any) => use(await context.newPage()),
+  page: async ({ context, pyroProfile }: any, use: any) => {
+    const page = await context.newPage();
+    // A profile's page is taken now, so `page.url()` is the profile's from the first line of the test.
+    if (pyroProfile !== undefined) await page._attach();
+    await use(page);
+  },
   request: async ({ baseURL, extraHTTPHeaders, httpCredentials, ignoreHTTPSErrors, userAgent, storageState }: any, use: any) => {
     const r = new APIRequestContext({ baseURL, extraHTTPHeaders, httpCredentials, ignoreHTTPSErrors, userAgent, storageState });
     await use(r);

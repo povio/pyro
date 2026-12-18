@@ -2887,6 +2887,21 @@ pub fn print_pdf(
     })
 }
 
+/// Forgets that the render thread's framebuffer holds `layout`'s page as last painted by
+/// [`paint_viewport_capture`] (it dropped it, or another job replaced it): the next paint of
+/// the viewport is a whole one.
+pub fn forget_live_viewport(layout: &Layout) {
+    let Some(source) = layout.geometry_source() else { return };
+    let Some(blitz) = source.as_any().downcast_ref::<BlitzGeometry>() else { return };
+    RENDERER.with(|r| {
+        if let Ok(mut r) = r.try_borrow_mut() {
+            if let Some(r) = r.as_mut() {
+                r.clear_live_fb_meta(blitz.page);
+            }
+        }
+    });
+}
+
 /// Paints `dom`'s `Area::Viewport` capture directly on the browser thread's single Blitz
 /// document: tries the zero-copy dirty-rect `DirtyTile` path first (handling both unchanged
 /// frames and small in-place text/class edits without a full paint or full raster), falling
