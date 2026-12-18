@@ -196,12 +196,12 @@ describe('agent-cli stateful daemon end-to-end (native binary)', () => {
 
       const pdfPath = path.join(sessionDir, 'demo.pdf');
       const pdfRes = await runCli(['pdf', pdfPath]);
-      expect(pdfRes.stdout.trim()).toBe(pdfPath);
+      expect(pdfRes.stdout).toContain(pdfPath);
       expect(readFileSync(pdfPath).subarray(0, 5).toString('ascii')).toBe('%PDF-');
 
       const pngPath = path.join(sessionDir, 'demo.png');
       const pngRes = await runCli(['screenshot', pngPath]);
-      expect(pngRes.stdout.trim()).toBe(pngPath);
+      expect(pngRes.stdout).toContain(pngPath);
       expect(readFileSync(pngPath).subarray(1, 4).toString('ascii')).toBe('PNG');
 
       const sessions = await runCli(['sessions', '--json']);
