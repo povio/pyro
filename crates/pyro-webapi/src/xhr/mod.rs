@@ -1218,22 +1218,11 @@ pub(crate) fn detach_page(page: &PageDom) {
 }
 pub(crate) fn stop_document(page: &Rc<PageDom>) {
     let jobs: Vec<Rc<Pending>> = page.xhr_state.jobs.borrow().values().cloned().collect();
-    if jobs.is_empty() {
-        return;
+    for job in jobs {
+        if job.xhr.active.get().is_some() {
+            job.xhr.fail("abort");
+        }
     }
-    let Some(poster) = page.remote_poster() else { return };
-    let page_id = page.id();
-    poster(Box::new(move || {
-        PAGES.with(|p| {
-            let Some(page) = p.borrow().get(&page_id).and_then(Weak::upgrade) else { return };
-            let active: Vec<Rc<Pending>> = page.xhr_state.jobs.borrow().values().cloned().collect();
-            for job in active {
-                if job.xhr.active.get().is_some() {
-                    job.xhr.fail("abort");
-                }
-            }
-        });
-    }));
 }
 
 fn parse_content_length(headers: &HeaderMap) -> Option<u64> {

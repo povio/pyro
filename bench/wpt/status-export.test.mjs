@@ -28,6 +28,10 @@ test('manifestUrls: own path for null urls, variants by url, leading slash dropp
     testharness: ['dom/a.html', 'dom/b.any.html', 'dom/b.any.worker.html'],
     reftest: ['css/x/r1.html', 'css/x/r2.html'],
     crashtest: ['svg/crashtests/c.html'],
+    'print-reftest': [],
+    aamtest: [],
+    wdspec: [],
+    test262: [],
   });
 });
 
@@ -210,4 +214,32 @@ test('the testharness gate baseline is the Linux one when it exists', async () =
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('rollup and siteData include print-reftest, wdspec, aamtest, and test262 kinds', () => {
+  const m = {
+    version: 9,
+    items: {
+      'print-reftest': { css: { 'p-print.html': ['h', [null, [['/css/p-ref.html', '==']], {}]] } },
+      wdspec: { webdriver: { 'wd.py': ['h', [null, {}]] } },
+      aamtest: { 'core-aam': { aamtests: { 'a.py': ['h', [null, {}]] } } },
+      test262: { third_party: { test262: { 't.js': ['h', ['/third_party/test262/t.test262.html', {}]] } } },
+    },
+  };
+  const uni = { revision: 'rev', kinds: manifestUrls(m) };
+  const bs = {
+    'print-reftest': { ...head, tests: { 'css/p-print.html': { status: 'complete', ms: 10, n: 1, fail: [], h: '0' } } },
+    wdspec: { ...head, tests: { 'webdriver/wd.py': { status: 'complete', ms: 10, n: 3, fail: ['test_b'], h: '0' } } },
+    aamtest: { ...head, tests: { 'core-aam/aamtests/a.py': { status: 'complete', ms: 10, n: 2, pass: ['test_ax'] } } },
+    test262: { ...head, tests: { 'third_party/test262/t.test262.html': { status: 'complete', ms: 5, n: 1, fail: [], h: '0' } } },
+  };
+  const run = runFromBaselines(bs, { sha: 'a'.repeat(40), date: '2026-12-16' });
+  const r = rollup(run, uni, null).get('');
+  expect(r['print-reftest'].slice(0, 5)).toEqual([1, 1, 1, 1, 1]);
+  expect(r.wdspec.slice(0, 5)).toEqual([1, 1, 0, 2, 3]);
+  expect(r.aamtest.slice(0, 5)).toEqual([1, 1, 0, 1, 2]);
+  expect(r.test262.slice(0, 5)).toEqual([1, 1, 1, 1, 1]);
+  const pages = siteData([run], { rev: uni }, {});
+  expect(pages.get('webdriver').tests).toEqual([{ n: 'wd.py', k: 'wdspec', s: 'complete', p: 2, t: 3, f: ['test_b'] }]);
+  expect(pages.get('third_party/test262').tests).toEqual([{ n: 't.test262.html', k: 'test262', s: 'complete', p: 1, t: 1 }]);
 });

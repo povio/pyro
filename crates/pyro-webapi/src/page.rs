@@ -116,6 +116,7 @@ pub struct PageDom {
     pub(crate) use_hosts: RefCell<Vec<(NodeId, u64)>>,
     /// HTML `<form>` past names map: `(form -> (name -> element))`.
     pub(crate) form_past_names: RefCell<rustc_hash::FxHashMap<NodeId, rustc_hash::FxHashMap<String, NodeId>>>,
+    pub(crate) form_named_cache: RefCell<rustc_hash::FxHashMap<NodeId, (u64, std::rc::Rc<crate::collections::FormNamedIndex>)>>,
     /// [`PageDom::detach`] ran (`dispose` sets it too).
     detached: Cell<bool>,
     /// The document is a child frame's initial about:blank one, whose Window
@@ -174,6 +175,8 @@ pub struct PageDom {
     /// Schemeful site of this environment's top-level document at creation.
     cookie_partition_key: RefCell<Option<String>>,
     cookie_site_context: Cell<pyro_net::cookies::SiteContext>,
+    /// Inherited by dedicated workers from an iframe with cross-origin ancestors.
+    notifications_denied_by_ancestors: Cell<bool>,
     /// The document's `Document-Isolation-Policy` (0 none, 1 `isolate-and-require-corp`, 2
     /// `isolate-and-credentialless`), which keys its agent cluster with its origin.
     isolation: Cell<u8>,
@@ -298,6 +301,8 @@ pub struct PageDom {
     /// Per-realm plain object holding Window listeners (page realms use the
     /// default JSC global, which cannot carry private properties).
     pub(crate) window_holders: RefCell<FxHashMap<RealmId, Persistent>>,
+    /// Rust-side mirror of each realm's Window listener array slots for O(1) lookup.
+    pub(crate) window_listeners: RefCell<FxHashMap<RealmId, crate::target::ListenerFns>>,
     /// Per-realm private holder (null-prototype object, next free index)
     /// keeping Window [SameObject] wrappers (navigator, crypto, ...) alive:
     /// the identity map is weak, and script expandos / defineProperty
@@ -395,6 +400,8 @@ pub struct PageDom {
     /// The DOM version scroll offsets were last re-clamped at, and whether a
     /// re-clamp is queued for the next frame (`layout_api::clamp_scrolls`).
     pub(crate) scroll_clamp: Cell<(Option<u64>, bool)>,
+    pub(crate) pending_focus_fixup: Cell<bool>,
+    pub(crate) submit_behaviors: RefCell<FxHashMap<NodeId, Rc<crate::internals::SubmitButtonBehaviorState>>>,
     pub(crate) mutations: crate::mutation_observer::BindingState,
     /// `<img>` `currentSrc` between a relevant mutation and the microtask it queues
     /// (`html::current_src_checkpoint`).
@@ -513,6 +520,8 @@ pub struct PageDom {
     /// paired with the post-paint `(render_stamp, base_url)` so synchronous invalidations inside
     /// `onpaint` (`elementsFromPoint`) do not affect the current presented frame.
     pub(crate) pre_paint_render: RefCell<Option<(crate::render_snapshot::RenderSnapshot, (u64, u64, u64), String)>>,
+    /// Frozen render snapshot captured when a view transition begins rendering suppression.
+    pub(crate) suppressed_render: RefCell<Option<crate::render_snapshot::RenderSnapshot>>,
     /// ARIA element reflection (`ariaLabelledByElements`, ...): per element and attribute, the
     /// elements set explicitly and the frozen array last returned (html.rs `AriaRefs`).
     pub(crate) aria_refs: RefCell<FxHashMap<(NodeId, &'static str), crate::html::AriaRefs>>,
@@ -621,6 +630,8 @@ pub struct PageDom {
     pub(crate) hover_update_queued: Cell<bool>,
     /// `moveBefore` moved a node while a pointer was hovering: refresh `:hover` at the next frame.
     pub(crate) hover_dirty_on_frame: Cell<bool>,
+    /// Observation stamp `(document, (obs_stamp), x_bits, y_bits)` at the last hover hit-test.
+    pub(crate) hover_check_stamp: Cell<Option<(NodeId, ((u64, u64, u32, u32), u64), u64, u64)>>,
     /// The hovered node's ancestor chain, for boundary events after it was removed.
     pub(crate) hover_trail: RefCell<crate::input::HoverTrail>,
     press_targets: Cell<[Option<NodeId>; 5]>,
@@ -652,6 +663,8 @@ pub struct PageDom {
     /// The node a text directive scrolled to: where the next Tab starts from when nothing is
     /// focused (HTML "sequential focus navigation starting point").
     pub(crate) sequential_start: Cell<Option<NodeId>>,
+    /// Live DOM boundary point left behind when a focused element (or its ancestor) is removed.
+    pub(crate) sequential_start_range: RefCell<Option<Rc<pyro_dom::live_range::LiveRange>>>,
     /// Positive `tabindex` of a removed focused element whose removal left `sequential_start`.
     pub(crate) sequential_start_tabindex: Cell<Option<i32>>,
     /// Column sequential focus starting point (`(multicol, column_index)`) set on
@@ -720,6 +733,9 @@ pub struct PageDom {
     /// over: a later attribute change wins, as it updates the internal slot.
     nonces: RefCell<FxHashMap<NodeId, (Option<String>, String)>>,
     pub(crate) sheet_models: RefCell<FxHashMap<NodeId, Rc<crate::css::SheetModel>>>,
+    pub(crate) dirty_style_sheets: RefCell<Vec<NodeId>>,
+    pub(crate) dirty_constructed_sheets: RefCell<Vec<std::rc::Weak<crate::css::Constructed>>>,
+    pub(crate) has_dirty_cssom_sheets: Cell<bool>,
     /// pyro: the `disabled` flag of each node's CURRENT sheet object (its association): one entry
     /// per node, the cell every wrapper of that sheet object shares (`css::sheet_flag`). A detached
     /// sheet object's flag lives only in its wrappers and goes with them.
@@ -772,6 +788,8 @@ pub struct PageDom {
     input_activation: Cell<Option<std::time::Instant>>,
     /// WICG Capability Delegation: transient fullscreen token granted by a `postMessage`.
     delegated_fullscreen: Cell<Option<std::time::Instant>>,
+    /// WICG Capability Delegation: transient payment token granted by a `postMessage`.
+    delegated_payment: Cell<Option<std::time::Instant>>,
     debugger_gesture: Cell<bool>,
     /// Fullscreen API: the document's fullscreen elements, the topmost last (`crate::fullscreen`).
     pub(crate) fullscreen_stack: RefCell<Vec<NodeId>>,
@@ -855,6 +873,9 @@ pub struct PageDom {
     load_layout_since: Cell<Option<std::time::Instant>>,
     /// pyro: the DOM version and style generation the load gate last laid the document out at.
     load_layout_version: Cell<(u64, u64)>,
+    pub(crate) has_animations_module: Cell<bool>,
+    pub(crate) has_view_transition_module: Cell<bool>,
+    pub(crate) named_fallback: RefCell<crate::window::NamedFallbackState>,
     /// pyro: when the document was made (its navigation committed): the load gate's safety cap
     /// counts from here.
     created: std::time::Instant,
@@ -1053,6 +1074,9 @@ pub struct NavigationRequest {
     /// The navigation is the activation behavior of a trusted click (a followed link, a
     /// submitted form): `NavigateEvent.userInitiated`.
     pub user_initiated: bool,
+    /// Creator document's base URL when the initiator (`window.open` entry realm)
+    /// differs from the page dispatching the request (e.g. `iframe[srcdoc]` calling `window.top.open`).
+    pub creator_base_url: Option<String>,
 }
 
 /// The navigable a form submission plans to navigate, for [`PageDom::plan_form_navigation`]:
@@ -1794,6 +1818,7 @@ impl PageDom {
             has_claimable_preload: Cell::new(false),
             use_hosts: RefCell::new(Vec::new()),
             form_past_names: RefCell::default(),
+            form_named_cache: RefCell::default(),
             detached: Cell::new(false),
             reusable_window: Cell::new(false),
             blank_requested: Cell::new(false),
@@ -1820,6 +1845,7 @@ impl PageDom {
                 pyro_net::cookies::SiteContext::CrossSite
             }),
             cookie_partition_key: RefCell::new(cookie_partition_key),
+            notifications_denied_by_ancestors: Cell::new(false),
             isolation: Cell::new(0),
             anonymous: RefCell::new(None),
             credentialless_root: std::cell::OnceCell::new(),
@@ -1868,6 +1894,7 @@ impl PageDom {
             window_keys: RefCell::new(Vec::new()),
             retired_window_keys: RefCell::new(Vec::new()),
             window_holders: RefCell::new(FxHashMap::default()),
+            window_listeners: RefCell::new(FxHashMap::default()),
             same_objects: RefCell::new(FxHashMap::default()),
             viewport_targets: RefCell::new(Vec::new()),
             media_queries: RefCell::new(Vec::new()),
@@ -1904,6 +1931,8 @@ impl PageDom {
             cv_auto_states: Default::default(),
             cv_auto_check: Default::default(),
             scroll_clamp: Default::default(),
+            pending_focus_fixup: Cell::new(false),
+            submit_behaviors: RefCell::new(FxHashMap::default()),
             fetch_state: Default::default(),
             xhr_state: Default::default(),
             file_readers: Default::default(),
@@ -1949,6 +1978,7 @@ impl PageDom {
             dispose_hooks: RefCell::new(Vec::new()),
             html_in_canvas: Default::default(),
             pre_paint_render: RefCell::new(None),
+            suppressed_render: RefCell::new(None),
             aria_refs: RefCell::new(FxHashMap::default()),
             focus_transition: RefCell::new(None),
             editing_target: Cell::new(None),
@@ -1996,6 +2026,7 @@ impl PageDom {
             wheel_latch: Cell::new(None),
             hover_update_queued: Cell::new(false),
             hover_dirty_on_frame: Cell::new(false),
+            hover_check_stamp: Cell::new(None),
             hover_trail: RefCell::new(Default::default()),
             press_targets: Cell::new([None; 5]),
             pressed_pseudo: Cell::new(None),
@@ -2012,6 +2043,7 @@ impl PageDom {
             target_text: RefCell::new(Vec::new()),
             pending_fragment: RefCell::new(None),
             sequential_start: Cell::new(None),
+            sequential_start_range: RefCell::new(None),
             sequential_start_tabindex: Cell::new(None),
             sequential_start_column: Cell::new(None),
             undo: RefCell::new(Default::default()),
@@ -2043,6 +2075,9 @@ impl PageDom {
             permission_elements: Default::default(),
             nonces: RefCell::new(FxHashMap::default()),
             sheet_models: RefCell::new(FxHashMap::default()),
+            dirty_style_sheets: RefCell::new(Vec::new()),
+            dirty_constructed_sheets: RefCell::new(Vec::new()),
+            has_dirty_cssom_sheets: Cell::new(false),
             sheet_flags: RefCell::new(FxHashMap::default()),
             imported_sheets: RefCell::new(FxHashMap::default()),
             sheet_responses: RefCell::default(),
@@ -2063,6 +2098,7 @@ impl PageDom {
             completely_loaded: Cell::new(false),
             input_activation: Cell::new(None),
             delegated_fullscreen: Cell::new(None),
+            delegated_payment: Cell::new(None),
             debugger_gesture: Cell::new(false),
             fullscreen_stack: RefCell::new(Vec::new()),
             fullscreen_keyboard_locks: RefCell::new(Vec::new()),
@@ -2100,6 +2136,9 @@ impl PageDom {
             font_loads: Cell::new(0),
             load_layout_since: Cell::new(None),
             load_layout_version: Cell::new((0, 0)),
+            has_animations_module: Cell::new(false),
+            has_view_transition_module: Cell::new(false),
+            named_fallback: RefCell::new(crate::window::NamedFallbackState::default()),
             created: std::time::Instant::now(),
             used_font_families: RefCell::new(None),
             files: RefCell::new(FxHashMap::default()),
@@ -2536,6 +2575,7 @@ impl PageDom {
     /// reset): with nothing focused, the next Tab starts from the top of the document.
     pub fn clear_sequential_focus_start(&self) {
         self.sequential_start.set(None);
+        self.sequential_start_range.borrow_mut().take();
         self.sequential_start_tabindex.set(None);
         self.sequential_start_column.set(None);
     }
@@ -2586,6 +2626,7 @@ impl PageDom {
         if !self.detached.replace(true) {
             crate::popup::close_document_pips(self);
             crate::popup::document_pip_left(self);
+            crate::image_decode::reject_all_in_document(self);
             self.release_activity();
         }
         crate::custom::release_document(self);
@@ -2640,6 +2681,7 @@ impl PageDom {
         // record of it when it is a Picture-in-Picture window's document that a navigation replaced.
         crate::popup::close_document_pips(self);
         crate::popup::document_pip_left(self);
+        crate::image_decode::reject_all_in_document(self);
         crate::webmcp::release_document(self);
         self.release_activity();
     }
@@ -2742,6 +2784,7 @@ impl PageDom {
         drop(self.pinned.take());
         self.unkeep_all_nodes();
         drop(self.window_holders.take());
+        drop(self.window_listeners.take());
         drop(self.same_objects.take());
         drop(self.permission_watchers.take());
         drop(self.structured_clones.take());
@@ -2765,8 +2808,10 @@ impl PageDom {
         drop(self.highlights.take());
         drop(self.target_text.take());
         self.pre_paint_render.take();
+        self.suppressed_render.take();
         self.pending_fragment.take();
         self.sequential_start.take();
+        self.sequential_start_range.take();
         self.sequential_start_tabindex.take();
         self.sequential_start_column.take();
         self.opaque_storage.clear();
@@ -2863,6 +2908,13 @@ impl PageDom {
     }
     pub fn origin_keyed(&self) -> bool {
         self.origin_keyed.get()
+    }
+    pub fn set_notifications_denied_by_ancestors(&self, denied: bool) {
+        self.notifications_denied_by_ancestors.set(denied);
+    }
+    pub fn notifications_denied_by_ancestors(&self) -> bool {
+        self.notifications_denied_by_ancestors.get()
+            || self.hooks().is_some_and(|h| !h.autofocus_same_origin_ancestors())
     }
     pub fn same_object_id(&self) -> u64 {
         let id = self.same_object_id.get();
@@ -3214,6 +3266,18 @@ impl PageDom {
     /// Consumes the delegated fullscreen capability token.
     pub fn consume_delegated_fullscreen(&self) {
         self.delegated_fullscreen.set(None);
+    }
+    /// Grants a short-lived delegated payment capability token received via `postMessage`.
+    pub fn grant_delegated_payment(&self) {
+        self.delegated_payment.set(Some(std::time::Instant::now()));
+    }
+    /// Whether a delegated payment capability token is currently active (1s TTL).
+    pub fn has_delegated_payment(&self) -> bool {
+        self.delegated_payment.get().is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1))
+    }
+    /// Consumes the delegated payment capability token.
+    pub fn consume_delegated_payment(&self) {
+        self.delegated_payment.set(None);
     }
     /// HTML "consume user activation": the transient activation ends (sticky activation stays), in
     /// every document of the top-level frame tree ([`PageHooks::frame_tree`]), so that another
@@ -3869,6 +3933,41 @@ impl PageDom {
         pending && self.created.elapsed() < std::time::Duration::from_secs(10)
     }
 
+    fn has_layout_dependent_images(&self, dom: &Dom) -> bool {
+        let images = self.images.borrow();
+        if images.is_empty() {
+            return false;
+        }
+        let has_auto = |el: NodeId| {
+            dom.get_attribute(el, "sizes")
+                .ok()
+                .flatten()
+                .is_some_and(|s| s.split(',').next().is_some_and(|f| f.trim().eq_ignore_ascii_case("auto")))
+        };
+        images.keys().any(|&id| {
+            if !dom.is_alive(id) {
+                return false;
+            }
+            dom.get_attribute(id, "loading")
+                .ok()
+                .flatten()
+                .is_some_and(|l| l.eq_ignore_ascii_case("lazy"))
+                || has_auto(id)
+                || dom.parent(id).ok().flatten().is_some_and(|p| {
+                    dom.element(p).is_ok_and(|e| &*e.name.local == "picture")
+                        && dom.children(p).is_ok_and(|mut kids| {
+                            kids.any(|k| {
+                                dom.element(k).is_ok_and(|e| &*e.name.local == "source") && has_auto(k)
+                            })
+                        })
+                })
+        })
+    }
+
+    /// Whether the document may reference CSS images, `@font-face` fonts, or
+    /// CSS transitions/animations that require an eager pre-load layout pass.
+    /// When `false`, skipping `synced_geometry_source` avoids instantiating
+    /// Blitz/Stylo/Parley on pages that never query layout or take screenshots.
     /// Whether the document may reference CSS images, `@font-face` fonts, or
     /// CSS transitions/animations that require an eager pre-load layout pass.
     /// When `false`, skipping `synced_geometry_source` avoids instantiating
@@ -3889,36 +3988,7 @@ impl PageDom {
         if !self.css_font_faces().is_empty() {
             return true;
         }
-        fn sheet_has_resource(css: &str) -> bool {
-            let b = css.as_bytes();
-            let mut i = 0;
-            while i + 4 <= b.len() {
-                if (b[i].eq_ignore_ascii_case(&b'u') && b[i..i + 4].eq_ignore_ascii_case(b"url("))
-                    || (i + 6 <= b.len() && b[i].eq_ignore_ascii_case(&b's') && (b[i..i + 6].eq_ignore_ascii_case(b"sticky") || (i + 7 <= b.len() && b[i..i + 7].eq_ignore_ascii_case(b"scroll-"))))
-                    || (i + 10 <= b.len() && b[i].eq_ignore_ascii_case(&b'i') && b[i..i + 10].eq_ignore_ascii_case(b"image-set("))
-                    || (i + 7 <= b.len() && b[i] == b'@' && (b[i..i + 7].eq_ignore_ascii_case(b"@import") || (i + 10 <= b.len() && b[i..i + 10].eq_ignore_ascii_case(b"@font-face"))))
-                    || (i + 10 <= b.len() && b[i].eq_ignore_ascii_case(&b't') && b[i..i + 10].eq_ignore_ascii_case(b"transition"))
-                {
-                    return true;
-                }
-                i += 1;
-            }
-            false
-        }
-        let mut found = false;
-        style.for_each_author_sheet(dom, &mut |css| {
-            if !found && sheet_has_resource(css) {
-                found = true;
-            }
-        });
-        if !found {
-            style.for_each_scoped_author_sheet(dom, &mut |_scope, css| {
-                if !found && sheet_has_resource(css) {
-                    found = true;
-                }
-            });
-        }
-        found
+        style.any_author_sheet_has_layout_resource(dom)
     }
 
     /// Starts layout-dependent resource requests when a rendering opportunity observes changed styles.
@@ -3939,6 +4009,38 @@ impl PageDom {
                 }
                 self.load_layout_version.set(stamp);
             }
+        }
+    }
+
+    /// Coalesces post-load layout-dependent resource discovery onto the next
+    /// rendering frame instead of forcing a synchronous style+layout pass after
+    /// every DOM-mutating task (`run_animation_frame` calls `sync_frame_resources`).
+    fn schedule_frame_resources(&self) {
+        let Some(hooks) = self.hooks() else {
+            self.sync_frame_resources();
+            return;
+        };
+        let needs_frame = if let (Ok(dom), Some(layout)) = (self.dom.try_borrow(), self.try_layout()) {
+            let stamp = { let s = layout.style().observation_stamp(&dom); (s.0, s.1) };
+            if stamp == self.load_layout_version.get() && self.load_layout_version.get() != (0, 0) {
+                false
+            } else if layout.style().engine_current(&dom) {
+                // Layout is already synced with the current DOM/styles (e.g. script read
+                // geometry or computed style during the task); no frame needed.
+                self.load_layout_version.set(stamp);
+                false
+            } else if self.may_have_layout_resources(&dom, &layout) {
+                true
+            } else {
+                self.load_layout_version.set(stamp);
+                false
+            }
+        } else {
+            self.dom.try_borrow().is_ok_and(|dom| dom.inline_url_seen())
+                || !self.images.borrow().is_empty()
+        };
+        if needs_frame {
+            hooks.request_animation_frame();
         }
     }
 
@@ -3974,14 +4076,35 @@ impl PageDom {
             return self.used_font_families.borrow().as_ref().is_some_and(|(_, used)| loading.iter().any(|family| used.contains(family)));
         }
         let mut used = std::collections::HashSet::new();
+        let mut last_families = String::new();
+        let mut scratch = String::new();
         if let Ok(nodes) = dom.descendants(self.document()) {
             for id in nodes {
                 if dom.element(id).is_err() {
                     continue;
                 }
                 if let Some(families) = layout.style().computed_value(&dom, id, "font-family") {
+                    if families == last_families {
+                        continue;
+                    }
+                    last_families.clear();
+                    last_families.push_str(&families);
                     for family in families.split(',') {
-                        used.insert(family.trim().trim_matches(['"', '\'']).to_lowercase());
+                        let trimmed = family.trim().trim_matches(['"', '\'']);
+                        scratch.clear();
+                        if trimmed.is_ascii() {
+                            scratch.push_str(trimmed);
+                            scratch.make_ascii_lowercase();
+                        } else {
+                            for ch in trimmed.chars() {
+                                for lc in ch.to_lowercase() {
+                                    scratch.push(lc);
+                                }
+                            }
+                        }
+                        if !used.contains(scratch.as_str()) {
+                            used.insert(scratch.clone());
+                        }
                     }
                 }
             }
@@ -4190,9 +4313,32 @@ impl PageDom {
         }
     }
 
+    pub(crate) fn queue_dirty_style_sheet(&self, owner: NodeId) {
+        self.dirty_style_sheets.borrow_mut().push(owner);
+        self.has_dirty_cssom_sheets.set(true);
+    }
+
+    pub(crate) fn queue_dirty_constructed_sheet(&self, sheet: std::rc::Weak<crate::css::Constructed>) {
+        self.dirty_constructed_sheets.borrow_mut().push(sheet);
+        self.has_dirty_cssom_sheets.set(true);
+    }
+
+    /// Flushes deferred CSSOM rule edits into `StyleEngine` once per layout/render sync.
+    pub(crate) fn flush_dirty_cssom_sheets(&self) {
+        if !self.has_dirty_cssom_sheets.get() {
+            return;
+        }
+        if self.layout.try_borrow_mut().is_err() || self.dom.try_borrow().is_err() {
+            return;
+        }
+        self.has_dirty_cssom_sheets.set(false);
+        crate::css::flush_dirty_sheets(self);
+    }
+
     /// pyro: runs the inline style CSP checks that wait ([`crate::csp::resolve_inline_styles`])
     /// before styles are read; one `RefCell` check when none waits (any page without a policy).
     pub(crate) fn resolve_inline_styles(&self) {
+        self.flush_dirty_cssom_sheets();
         self.apply_cached_stylesheets();
         if !self.dom.try_borrow().is_ok_and(|d| d.has_pending_style_checks() || d.has_pending_base_checks()) {
             return;
@@ -4658,8 +4804,9 @@ impl PageDom {
     }
     /// Installs the clock `Event.timeStamp` reads: milliseconds since the
     /// document's time origin, as `performance.now()` reports them.
-    pub fn set_event_clock(&self, clock: Rc<dyn Fn(std::time::Instant) -> f64>) {
+    pub fn set_event_clock(self: &Rc<Self>, clock: Rc<dyn Fn(std::time::Instant) -> f64>) {
         *self.event_clock.borrow_mut() = Some(clock);
+        self.add_finished_fetches();
     }
     /// The document's clock now, if the embedder installed one.
     pub(crate) fn event_time(&self) -> Option<f64> {
@@ -5001,7 +5148,7 @@ impl PageDom {
         // before the observers gather.
         self.sync_responsive_frames();
         if self.load_complete.get() {
-            self.sync_frame_resources();
+            self.schedule_frame_resources();
         }
         // HTML "update the rendering": the ResizeObserver step comes before the IntersectionObserver
         // one, so its notification task is queued first (WPT resize-observer `ordering`).
@@ -5024,18 +5171,23 @@ impl PageDom {
         self.visual_viewport_after_task();
         crate::layout_api::schedule_scroll_clamp(self);
         crate::input::update_hover_after_task(self);
-        self.url_params_helpers.borrow_mut().retain(|realm, _| {
-            self.realms.borrow().get(realm).and_then(|r| r.upgrade()).is_some_and(|r| !r.is_disposed())
-        });
-        self.header_helpers.borrow_mut().retain(|realm, _| {
-            self.realms.borrow().get(realm).and_then(|r| r.upgrade()).is_some_and(|r| !r.is_disposed())
-        });
-        self.encoding_helpers.borrow_mut().retain(|realm, _| {
-            self.realms.borrow().get(realm).and_then(|r| r.upgrade()).is_some_and(|r| !r.is_disposed())
-        });
-        self.blob_parts.borrow_mut().retain(|realm, _| {
-            self.realms.borrow().get(realm).and_then(|r| r.upgrade()).is_some_and(|r| !r.is_disposed())
-        });
+        let prune_helpers = {
+            let realms = self.realms.borrow();
+            let realm_count = realms.len();
+            realms.values().any(|r| r.upgrade().is_none_or(|r| r.is_disposed()))
+                || self.url_params_helpers.borrow().len() > realm_count
+                || self.header_helpers.borrow().len() > realm_count
+                || self.encoding_helpers.borrow().len() > realm_count
+                || self.blob_parts.borrow().len() > realm_count
+        };
+        if prune_helpers {
+            let realms = self.realms.borrow();
+            let alive = |realm: &RealmId| realms.get(realm).and_then(|r| r.upgrade()).is_some_and(|r| !r.is_disposed());
+            self.url_params_helpers.borrow_mut().retain(|realm, _| alive(realm));
+            self.header_helpers.borrow_mut().retain(|realm, _| alive(realm));
+            self.encoding_helpers.borrow_mut().retain(|realm, _| alive(realm));
+            self.blob_parts.borrow_mut().retain(|realm, _| alive(realm));
+        }
         let pending = std::mem::take(&mut *self.pending_release.borrow_mut());
         let mut dom = self.dom.borrow_mut();
         for id in pending {
@@ -5116,13 +5268,17 @@ impl PageDom {
     pub fn note_claimable_preload(&self) {
         self.has_claimable_preload.set(true);
     }
+    /// Whether this document may have a claimable preload entry (fast path before building a claim request).
+    pub(crate) fn has_claimable_preload(&self) -> bool {
+        self.has_claimable_preload.get() || !self.dom.borrow().peek_preload_events(self.document()).is_empty()
+    }
     /// [`PageHooks::claim_preload_resource`].
     pub(crate) fn claim_preload_resource(
         &self,
         request: PreloadClaimRequest,
         done: Box<dyn FnOnce(Option<Result<PreloadClaimResponse, String>>)>,
     ) -> bool {
-        if !self.has_claimable_preload.get() && self.dom.borrow().peek_preload_events(self.document()).is_empty() {
+        if !self.has_claimable_preload() {
             return false;
         }
         self.hooks().is_some_and(|h| h.claim_preload_resource(request, done))
@@ -5306,12 +5462,13 @@ impl PageDom {
         (self.window_chrome.get().0 || self.script_sizable.get()) && !self.nested_frame.get()
     }
     pub(crate) fn resize_window(&self, width: u32, height: u32) {
-        let mut vp = self.device_viewport();
-        vp.width = width;
-        vp.height = height;
-        self.set_viewport(vp);
         if let Some(h) = self.hooks() {
             h.resize_window(width, height);
+        } else {
+            let mut vp = self.device_viewport();
+            vp.width = width;
+            vp.height = height;
+            self.set_viewport(vp);
         }
     }
     pub(crate) fn close_window(&self) {

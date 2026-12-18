@@ -20,13 +20,22 @@ const CALLBACK: &str = "__lpMutationCallback";
 const LINKS: &str = "__lpMutationObservers";
 
 #[derive(Default)]
+struct LinkSlots {
+    next: u32,
+    free: Vec<u32>,
+}
+
+#[derive(Default)]
 pub(crate) struct BindingState {
     owner: RefCell<Weak<PageDom>>,
     observers: RefCell<FxHashMap<ObserverId, Weak<Observer>>>,
     pins: RefCell<FxHashMap<(RealmId, NodeId), Persistent>>,
-    /// Mirrors of `!observers.is_empty()` and `!pins.is_empty()` for
+    target_refcounts: RefCell<FxHashMap<(RealmId, NodeId), u32>>,
+    link_slots: RefCell<FxHashMap<(RealmId, NodeId), LinkSlots>>,
+    /// Mirrors of `!observers.is_empty()`, `!target_refcounts.is_empty()`, and `!pins.is_empty()` for
     /// borrow-free checks on every native callback.
     has_observers: Cell<bool>,
+    has_active_targets: Cell<bool>,
     has_pins: Cell<bool>,
     pending_roots: RefCell<FxHashMap<ObserverId, Persistent>>,
     pending_drops: RefCell<Vec<ObserverId>>,
@@ -46,8 +55,8 @@ impl BindingState {
         self.epoch.set(self.epoch.get().wrapping_add(1));
     }
     #[inline]
-    fn has_observers_or_pins(&self) -> bool {
-        self.has_observers.get() || self.has_pins.get()
+    fn has_active_targets_or_pins(&self) -> bool {
+        self.has_active_targets.get() || self.has_pins.get()
     }
     pub(crate) fn pending_drops_is_empty(&self) -> bool {
         self.pending_drops.borrow().is_empty()
@@ -59,11 +68,15 @@ pub struct Observer {
     realm_id: RealmId,
     identity: IdentityKey,
     id: Cell<Option<ObserverId>>,
-    targets: RefCell<Vec<NodeId>>,
+    targets: RefCell<FxHashMap<NodeId, u32>>,
 }
 impl Drop for Observer {
     fn drop(&mut self) {
         if let (Some(page), Some(id)) = (self.page.upgrade(), self.id.take()) {
+            let targets = self.targets.take();
+            if !targets.is_empty() {
+                release_target_pins(&page, self.realm_id, targets.into_keys());
+            }
             let mut observers = page.mutations.observers.borrow_mut();
             observers.remove(&id);
             page.mutations.has_observers.set(!observers.is_empty());
@@ -90,11 +103,11 @@ impl Observer {
         let targets = self.targets.take();
         if let Some(realm) = self.realm.upgrade() {
             let scope = realm.scope()?;
-            for node in targets {
-                unlink(&scope, &page, node, self.identity)?;
+            for (node, slot) in &targets {
+                unlink(&scope, &page, *node, *slot)?;
             }
         }
-        page.mutations.version.set(None);
+        release_target_pins(&page, self.realm_id, targets.keys().copied());
         Ok(())
     }
 }
@@ -123,7 +136,7 @@ impl JsClass for MutationObserver {
                 realm_id: s.realm_id(),
                 identity,
                 id: Cell::new(Some(id)),
-                targets: RefCell::new(Vec::new()),
+                targets: RefCell::new(FxHashMap::default()),
             });
             page.mutations.observers.borrow_mut().insert(id, Rc::downgrade(&observer));
             page.mutations.has_observers.set(true);
@@ -148,12 +161,22 @@ impl JsClass for MutationObserver {
             page.dom.borrow_mut().observe(observer.id.get().unwrap(), node.id, options).js()?;
             let realm = observer.realm.upgrade().ok_or(JsError::ContextDestroyed)?;
             let owner = realm.scope()?;
-            link(&owner, &page, node.id, observer.wrapper(&owner)?)?;
-            if !observer.targets.borrow().contains(&node.id) {
-                observer.targets.borrow_mut().push(node.id);
+            let existing = observer.targets.borrow().get(&node.id).copied();
+            let slot = link(&owner, &page, node.id, observer.wrapper(&owner)?, existing)?;
+            observer.targets.borrow_mut().insert(node.id, slot);
+            if existing.is_none() {
+                let mut counts = page.mutations.target_refcounts.borrow_mut();
+                *counts.entry((owner.realm_id(), node.id)).or_insert(0) += 1;
+                page.mutations.has_active_targets.set(true);
+                drop(counts);
+                pin_connected(&owner, &page, node.id)?;
+                if page.mutations.version.get().is_none() {
+                    if let Ok(dom) = page.dom.try_borrow() {
+                        page.mutations.version.set(Some(dom.connectivity_version()));
+                    }
+                }
+                page.mutations.touch();
             }
-            page.mutations.version.set(None);
-            pin_connected(&owner, &page, node.id)?;
             Ok(s.undefined())
         });
         def.method("disconnect", 0, |s, observer, _| {
@@ -178,34 +201,78 @@ fn links<'s>(s: &Scope<'s>, object: Object<'s>, create: bool) -> JsResult<Option
     s.set_hidden(object, LINKS, array.value())?;
     Ok(Some(array))
 }
-fn link(s: &Scope<'_>, page: &PageDom, node: NodeId, observer: Object<'_>) -> JsResult<()> {
-    let node = crate::node::wrap_node(s, page, node)?;
-    let array = links(s, node, true)?.unwrap();
-    let len = array.get_atom("length")?.to_number()? as u32;
-    let mut free = len;
-    for i in 0..len {
-        let value = array.get_index(i)?;
-        if value.strict_equals(observer.value()) {
-            return Ok(());
+fn link(
+    s: &Scope<'_>,
+    page: &PageDom,
+    node_id: NodeId,
+    observer: Object<'_>,
+    existing: Option<u32>,
+) -> JsResult<u32> {
+    let node = crate::node::wrap_node(s, page, node_id)?;
+    let key = (s.realm_id(), node_id);
+    if let Some(array) = links(s, node, false)? {
+        if let Some(slot) = existing {
+            return Ok(slot);
         }
-        if value.is_undefined() {
-            free = free.min(i);
-        }
+        let slot = {
+            let mut slots = page.mutations.link_slots.borrow_mut();
+            let entry = slots.entry(key).or_insert_with(|| LinkSlots {
+                next: array.get_atom("length").and_then(|v| v.to_number()).unwrap_or(0.0) as u32,
+                free: Vec::new(),
+            });
+            entry.free.pop().unwrap_or_else(|| {
+                let slot = entry.next;
+                entry.next = entry.next.saturating_add(1);
+                slot
+            })
+        };
+        array.set_index(slot, observer.value())?;
+        return Ok(slot);
     }
-    array.set_index(free, observer.value())
+    let array = links(s, node, true)?.unwrap();
+    page.mutations
+        .link_slots
+        .borrow_mut()
+        .insert(key, LinkSlots { next: 1, free: Vec::new() });
+    array.set_index(0, observer.value())?;
+    Ok(0)
 }
-fn unlink(s: &Scope<'_>, page: &PageDom, node: NodeId, identity: IdentityKey) -> JsResult<()> {
-    let Some(node) = page.node_wrapper(s, node) else { return Ok(()) };
+fn unlink(s: &Scope<'_>, page: &PageDom, node_id: NodeId, slot: u32) -> JsResult<()> {
+    let Some(node) = page.node_wrapper(s, node_id) else { return Ok(()) };
     let Some(array) = links(s, node, false)? else { return Ok(()) };
-    let Some(observer) = s.lookup_identity(identity) else { return Ok(()) };
-    let len = array.get_atom("length")?.to_number()? as u32;
-    for i in 0..len {
-        if array.get_index(i)?.strict_equals(observer.value()) {
-            array.set_index(i, s.undefined())?;
-        }
+    array.set_index(slot, s.undefined())?;
+    if let Some(entry) = page.mutations.link_slots.borrow_mut().get_mut(&(s.realm_id(), node_id)) {
+        entry.free.push(slot);
     }
     Ok(())
 }
+fn release_target_pins(page: &PageDom, realm_id: RealmId, nodes: impl IntoIterator<Item = NodeId>) {
+    let mut counts = page.mutations.target_refcounts.borrow_mut();
+    let mut unpinned = Vec::new();
+    for node in nodes {
+        let key = (realm_id, node);
+        if let Some(c) = counts.get_mut(&key) {
+            if *c <= 1 {
+                counts.remove(&key);
+                unpinned.push(key);
+            } else {
+                *c -= 1;
+            }
+        }
+    }
+    page.mutations.has_active_targets.set(!counts.is_empty());
+    drop(counts);
+    if !unpinned.is_empty() {
+        let mut pins = page.mutations.pins.borrow_mut();
+        for key in unpinned {
+            let old = pins.remove(&key);
+            drop(old);
+        }
+        page.mutations.has_pins.set(!pins.is_empty());
+        page.mutations.touch();
+    }
+}
+
 fn pin_connected(s: &Scope<'_>, page: &PageDom, node: NodeId) -> JsResult<()> {
     if page.dom.borrow().is_in_active_document(node) {
         let object = crate::node::wrap_node(s, page, node)?;
@@ -255,6 +322,7 @@ pub fn checkpoint(page: &Rc<PageDom>) {
     // Slot changes, selectedcontent updates (HTML queues the latter as
     // microtasks too) and focus resets ride the mutation observer microtask.
     let slots_signaled = page.dom.try_borrow().is_ok_and(|d| d.has_signaled_slots() || d.has_selectedcontent_updates() || d.has_focus_resets());
+    let has_named_obs = page.named_fallback.borrow().observer_id.is_some();
     // No observer, nothing pinned, nothing to drop: nothing to do (this runs
     // after every DOM call from script).
     if page.mutations.observers.borrow().is_empty()
@@ -262,21 +330,36 @@ pub fn checkpoint(page: &Rc<PageDom>) {
         && page.mutations.pending_drops.borrow().is_empty()
         && page.mutations.pending_roots.borrow().is_empty()
         && !slots_signaled
+        && (!has_named_obs
+            || !page
+                .dom
+                .try_borrow()
+                .is_ok_and(|d| d.has_pending_observers_from(page.mutations.rooted.get())))
     {
         return;
     }
-    let (new_pending, version) = {
+    let (new_pending, conn_version, had_drops) = {
         let Ok(mut dom) = page.dom.try_borrow_mut() else { return };
-        for id in page.mutations.pending_drops.take() {
+        let drops = page.mutations.pending_drops.take();
+        let had_drops = !drops.is_empty();
+        for id in drops {
             dom.drop_observer(id);
             page.mutations.rooted.set(0);
         }
-        (dom.pending_observers_from(page.mutations.rooted.get()), dom.version())
+        (dom.pending_observers_from(page.mutations.rooted.get()), dom.connectivity_version(), had_drops)
     };
-    page.mutations.rooted.set(page.mutations.rooted.get() + new_pending.len());
-    page.mutations.touch();
+    if had_drops || !new_pending.is_empty() {
+        page.mutations.rooted.set(page.mutations.rooted.get() + new_pending.len());
+        page.mutations.touch();
+    }
+    let named_obs_id = page.named_fallback.borrow().observer_id;
+    let mut named_pending = false;
     let mut scheduling_realm = None;
     for id in new_pending {
+        if Some(id) == named_obs_id {
+            named_pending = true;
+            continue;
+        }
         let observer = page.mutations.observers.borrow().get(&id).and_then(Weak::upgrade);
         let Some(observer) = observer else { continue };
         let Some(realm) = observer.realm.upgrade() else { continue };
@@ -286,7 +369,9 @@ pub fn checkpoint(page: &Rc<PageDom>) {
             scheduling_realm = Some(realm.clone());
         }
     }
-    if (!page.mutations.pending_roots.borrow().is_empty() || slots_signaled) && page.mutations.queued.get().is_none() {
+    if (!page.mutations.pending_roots.borrow().is_empty() || slots_signaled || named_pending)
+        && page.mutations.queued.get().is_none()
+    {
         let realm = scheduling_realm
             .or_else(|| {
                 page.mutations
@@ -323,23 +408,16 @@ pub fn checkpoint(page: &Rc<PageDom>) {
             }
         }
     }
-    // Reconcile only observed targets when the native tree changes, and only
-    // when one of them was connected or disconnected (checked first without
-    // allocating: most mutations leave every target where it was).
-    // Changes only outside the document (detached clones being styled) connect or disconnect no
-    // target (`Dom::only_detached_changes_since`).
-    let previous = page.mutations.version.replace(Some(version));
-    let outside_only = previous.is_some_and(|v| {
-        v != version && page.dom.try_borrow().is_ok_and(|dom| dom.only_detached_changes_since(v))
-    });
-    if previous != Some(version) && !outside_only && pins_out_of_date(page) {
+    // Reconcile only observed targets when active-document connectivity changed.
+    let previous = page.mutations.version.replace(Some(conn_version));
+    if previous != Some(conn_version) && pins_out_of_date(page) {
         let observers: Vec<_> = page.mutations.observers.borrow().values().filter_map(Weak::upgrade).collect();
         let mut needed = FxHashMap::default();
         for observer in observers {
             let Some(realm) = observer.realm.upgrade() else { continue };
             let Ok(s) = realm.scope() else { continue };
             let targets = observer.targets.borrow().clone();
-            for node in targets {
+            for node in targets.keys().copied() {
                 if page.dom.borrow().is_in_active_document(node) {
                     needed.insert((realm.id(), node), ());
                     let _ = pin_connected(&s, page, node);
@@ -359,37 +437,21 @@ pub fn checkpoint(page: &Rc<PageDom>) {
 /// reconcile. Runs no script and allocates nothing.
 fn pins_out_of_date(page: &PageDom) -> bool {
     let Ok(dom) = page.dom.try_borrow() else { return true };
-    let pins = page.mutations.pins.borrow();
-    let observers = page.mutations.observers.borrow();
-    let mut pinned_targets = 0;
-    for observer in observers.values() {
-        let Some(observer) = observer.upgrade() else { return true };
-        let Ok(targets) = observer.targets.try_borrow() else { return true };
-        for &node in targets.iter() {
-            let pinned = pins.contains_key(&(observer.realm_id, node));
-            if pinned != dom.is_in_active_document(node) {
-                return true;
-            }
-            pinned_targets += usize::from(pinned);
+    pins_out_of_date_with_dom(page, &dom)
+}
+
+fn pins_out_of_date_with_dom(page: &PageDom, dom: &pyro_dom::Dom) -> bool {
+    let Ok(pins) = page.mutations.pins.try_borrow() else { return true };
+    let Ok(counts) = page.mutations.target_refcounts.try_borrow() else { return true };
+    let mut pinned_targets = 0usize;
+    for &(realm_id, node) in counts.keys() {
+        let pinned = pins.contains_key(&(realm_id, node));
+        if pinned != dom.is_in_active_document(node) {
+            return true;
         }
+        pinned_targets += usize::from(pinned);
     }
-    // Pins of targets no observer has any more. Two observers (or two `observe()` calls of one)
-    // on the same target share its pin: count each pinned target once, or the reconcile below
-    // ran after every DOM call of the page.
-    if pins.len() == pinned_targets {
-        return false;
-    }
-    let mut distinct = rustc_hash::FxHashSet::default();
-    for observer in observers.values() {
-        let Some(observer) = observer.upgrade() else { return true };
-        let Ok(targets) = observer.targets.try_borrow() else { return true };
-        for &node in targets.iter() {
-            if pins.contains_key(&(observer.realm_id, node)) {
-                distinct.insert((observer.realm_id, node));
-            }
-        }
-    }
-    pins.len() != distinct.len()
+    pins.len() != pinned_targets
 }
 
 fn notify(page: &Rc<PageDom>) {
@@ -413,6 +475,12 @@ fn notify(page: &Rc<PageDom>) {
     // The signal set holds its slots strongly across the callbacks.
     let slot_holds = if slots.is_empty() { None } else { crate::collections::NodeHolds::new(page, slots.clone()).ok() };
     let pending = page.dom.borrow_mut().take_pending_observers();
+    let named_obs_id = page.named_fallback.borrow().observer_id;
+    if let Some(named_obs_id) = named_obs_id {
+        if pending.contains(&named_obs_id) {
+            crate::window::process_named_fallback_records(page, named_obs_id);
+        }
+    }
     let roots = page.mutations.pending_roots.take();
     // Snapshot binding identities as well as native ids: a callback can dispose
     // another realm and create an observer that reuses its native slot.
@@ -503,6 +571,11 @@ pub(crate) fn adopt_realm(old: &PageDom, new: &PageDom, realm: RealmId) {
     if let Some(helper) = helper {
         new.mutations.helpers.borrow_mut().insert(realm, helper);
     }
+    let nf_entry = old.named_fallback.borrow_mut().realms.remove(&realm);
+    if let Some(entry) = nf_entry {
+        new.named_fallback.borrow_mut().realms.insert(realm, entry);
+        crate::window::ensure_named_fallback_observer(new);
+    }
 }
 
 /// The realm's native callback hooks, for `page`.
@@ -580,11 +653,22 @@ fn hook_pending(page: &PageDom) -> bool {
 
 /// Whether a pass of the hook that runs after any mutation would look at the
 /// tree again: the render-blocking evaluation while the set can change, and
-/// the reconcile pass of `checkpoint` while observers or pins exist.
+/// the reconcile pass of `checkpoint` while active observed targets or pins exist.
 #[inline]
 fn follows_version(page: &PageDom, dom: &pyro_dom::Dom, m: &BindingState) -> bool {
-    page.render_blocking_follows_version(dom)
-        || (m.has_observers_or_pins() && m.version.get() != Some(dom.version_raw()))
+    if page.render_blocking_follows_version(dom) {
+        return true;
+    }
+    if m.has_active_targets_or_pins() {
+        let conn_ver = dom.connectivity_version();
+        if m.version.get() != Some(conn_ver) {
+            if pins_out_of_date_with_dom(page, dom) {
+                return true;
+            }
+            m.version.set(Some(conn_ver));
+        }
+    }
+    false
 }
 
 /// Whether a document of another window holds queued custom element reactions this window's hook
@@ -620,9 +704,11 @@ fn hook_pending_slow(page: &PageDom, dom: &pyro_dom::Dom, m: &BindingState) -> b
         || !m.pending_drops.borrow().is_empty()
         || dom.has_pending_observers_from(m.rooted.get())
         || (!m.pending_roots.borrow().is_empty() && m.queued.get().is_none())
-        // The reconcile pass of `checkpoint` only acts on observers or pins;
+        // The reconcile pass of `checkpoint` only acts on active observed targets or pins;
         // it is idempotent, so a version it skipped is reconciled later.
-        || (m.has_observers_or_pins() && m.version.get() != Some(dom.version_raw()))
+        || (m.has_active_targets_or_pins()
+            && m.version.get() != Some(dom.connectivity_version())
+            && pins_out_of_date_with_dom(page, dom))
 }
 pub(crate) fn cancel_realm(page: &PageDom, realm: RealmId) {
     if page.mutations.queued.get().is_some_and(|(owner, _)| owner == realm) {
@@ -648,15 +734,30 @@ pub(crate) fn cancel_realm(page: &PageDom, realm: RealmId) {
         drop(old);
     }
     page.mutations.has_pins.set(!page.mutations.pins.borrow().is_empty());
+    let mut counts = page.mutations.target_refcounts.borrow_mut();
+    counts.retain(|(r, _), _| *r != realm);
+    page.mutations.has_active_targets.set(!counts.is_empty());
+    drop(counts);
+    page.mutations.link_slots.borrow_mut().retain(|(r, _), _| *r != realm);
     page.mutations.helpers.borrow_mut().remove(&realm);
+    page.named_fallback.borrow_mut().realms.remove(&realm);
 }
 pub(crate) fn dispose(page: &PageDom) {
+    if let Some(obs_id) = page.named_fallback.borrow_mut().observer_id.take() {
+        if let Ok(mut dom) = page.dom.try_borrow_mut() {
+            dom.drop_observer(obs_id);
+        }
+    }
+    page.named_fallback.borrow_mut().realms.clear();
     let realms: Vec<_> = page.mutations.helpers.borrow().keys().copied().collect();
     for realm in realms {
         cancel_realm(page, realm)
     }
     drop(page.mutations.pending_roots.take());
     drop(page.mutations.pins.take());
+    drop(page.mutations.target_refcounts.take());
+    drop(page.mutations.link_slots.take());
+    page.mutations.has_active_targets.set(false);
     page.mutations.has_pins.set(false);
 }
 pub(crate) fn register(engine: &pyro_js::Engine) {

@@ -404,6 +404,17 @@ impl AbsoluteColor {
         c3: impl Into<ComponentDetails>,
         alpha: impl Into<ComponentDetails>,
     ) -> Self {
+        Self::new_inner(color_space, c1, c2, c3, alpha, true)
+    }
+
+    fn new_inner(
+        color_space: ColorSpace,
+        c1: impl Into<ComponentDetails>,
+        c2: impl Into<ComponentDetails>,
+        c3: impl Into<ComponentDetails>,
+        alpha: impl Into<ComponentDetails>,
+        clamp_lightness: bool,
+    ) -> Self {
         let mut flags = ColorFlags::empty();
 
         macro_rules! cd {
@@ -424,13 +435,14 @@ impl AbsoluteColor {
 
         let alpha = cd!(alpha, ColorFlags::ALPHA_IS_NONE);
 
-        // Lightness for Lab and Lch is clamped to [0..100].
-        if matches!(color_space, ColorSpace::Lab | ColorSpace::Lch) {
+        // Lightness for Lab and Lch is clamped to [0..100] at parse/evaluation time,
+        // but color space conversions (e.g. color-mix / relative colors) preserve out-of-range L.
+        if clamp_lightness && matches!(color_space, ColorSpace::Lab | ColorSpace::Lch) {
             components.0 = components.0.clamp(0.0, 100.0);
         }
 
-        // Lightness for Oklab and Oklch is clamped to [0..1].
-        if matches!(color_space, ColorSpace::Oklab | ColorSpace::Oklch) {
+        // Lightness for Oklab and Oklch is clamped to [0..1] at parse/evaluation time.
+        if clamp_lightness && matches!(color_space, ColorSpace::Oklab | ColorSpace::Oklch) {
             components.0 = components.0.clamp(0.0, 1.0);
         }
 
@@ -712,12 +724,13 @@ impl AbsoluteColor {
             ($v:expr) => {{ if $v.is_nan() { None } else { Some($v) } }};
         }
 
-        Self::new(
+        Self::new_inner(
             color_space,
             nan_to_missing!(result.0),
             nan_to_missing!(result.1),
             nan_to_missing!(result.2),
             self.alpha(),
+            false,
         )
     }
 

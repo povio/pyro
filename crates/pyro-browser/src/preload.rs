@@ -48,6 +48,8 @@ pub(crate) struct Preloads {
     seen_urls: std::collections::HashSet<String>,
     /// Module sources fetched (or being fetched) by preload or import: (URL, module type) → source.
     modules: HashMap<(String, pyro_js::ModuleType), ModuleEntry>,
+    /// Integrity metadata recorded when a `<link rel="modulepreload">` created a module entry.
+    module_integrity: HashMap<(String, pyro_js::ModuleType), Option<String>>,
     /// `blob:` URL entries captured synchronously when `<link rel=preload|modulepreload|prefetch>`
     /// was inserted, only held for the synchronous `build_request` call inside `preload_event`.
     pending_blobs: HashMap<String, (bytes::Bytes, String)>,
@@ -692,6 +694,10 @@ impl Preloads {
         self.modules.contains_key(&(url.to_owned(), module))
     }
 
+    pub(crate) fn module_integrity(&self, url: &str, module: pyro_js::ModuleType) -> Option<&Option<String>> {
+        self.module_integrity.get(&(url.to_owned(), module))
+    }
+
     pub(crate) fn has_fetched_url(&self, url: &str) -> bool {
         self.fetched_urls.contains_key(url)
     }
@@ -847,7 +853,10 @@ impl Browser {
             }
             // HTML does not keep a failed fetch in the module map: what
             // waited for this one fails, the next request fetches again.
-            Err(e) => Err(e),
+            Err(e) => {
+                doc.preloads.module_integrity.remove(&key);
+                Err(e)
+            }
         };
         drop(doc);
         for (i, (waiter, import)) in waiters.into_iter().enumerate() {
@@ -1051,6 +1060,7 @@ impl Browser {
                 None => return,
                 Some(waiter) => {
                     if let Some(mut doc) = self.doc_mut(page) {
+                        doc.preloads.module_integrity.insert(key.clone(), integrity.clone());
                         doc.preloads.modules.insert(key, ModuleEntry::Pending(vec![(waiter, false)]));
                     }
                 }
@@ -1273,31 +1283,36 @@ impl Browser {
             (s.consumed, s.integrity.clone(), s.cors)
         };
         let origin = self.doc(page).map(|p| p.main_frame.origin.clone()).unwrap_or_default();
-        let outcome = match result {
+        let mut outcome = Some(match result {
             Ok(r) => match crate::loader::integrity_error(r, integrity.as_deref(), cors, &origin) {
                 Some(e) => Err(e),
                 None => Ok(r.clone()),
             },
             Err(e) => Err(e.clone()),
-        };
+        });
         if let Some(mut doc) = self.doc_mut(page) {
             // Dropped meanwhile (the controller changed): not in the table, nothing to keep.
             let listed = doc.preloads.fetched.iter().any(|(_, s)| Rc::ptr_eq(s, &slot));
             let held = doc.preloads.fetched_bytes;
-            match &outcome {
-                Ok(r) if listed && !consumed && held + r.body.len() <= MAX_PRELOADED_BYTES => {
+            let keep_ok = matches!(&outcome, Some(Ok(r)) if listed && !consumed && held + r.body.len() <= MAX_PRELOADED_BYTES);
+            let keep_err = matches!(&outcome, Some(Err(e)) if listed && !consumed && !e.starts_with(pyro_net::csp::BLOCKED_BY_CSP));
+            if keep_ok {
+                if let Some(Ok(r)) = &outcome {
                     doc.preloads.fetched_bytes += r.body.len();
-                    slot.borrow_mut().result = Some(Ok(r.clone()));
                 }
-                Err(e) if listed && !consumed && !e.starts_with(pyro_net::csp::BLOCKED_BY_CSP) => {
-                    slot.borrow_mut().result = Some(Err(e.clone()));
-                }
-                _ if listed => doc.preloads.remove_fetched_slot(&slot),
-                _ => {}
+                let stored = if waiter.is_some() { outcome.clone() } else { outcome.take() };
+                slot.borrow_mut().result = stored;
+            } else if keep_err {
+                let stored = if waiter.is_some() { outcome.clone() } else { outcome.take() };
+                slot.borrow_mut().result = stored;
+            } else if listed {
+                doc.preloads.remove_fetched_slot(&slot);
             }
         }
         if let Some(waiter) = waiter {
-            waiter(self, outcome);
+            if let Some(outcome) = outcome {
+                waiter(self, outcome);
+            }
         }
         for follower in followers {
             follower(self, result.clone());

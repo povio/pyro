@@ -66,6 +66,7 @@ struct WorkerKey {
     network_context: usize,
     top_level_site: String,
     cross_site_ancestor: bool,
+    same_site_cookies_none: bool,
     origin: String,
     url: String,
     name: String,
@@ -477,8 +478,8 @@ pub(crate) fn construct<'s>(
     let resolved_url = resolved.clone();
     let key = WorkerKey {
         network_context,
-        cross_site_ancestor: same_site_cookies_none
-            || (!unpartitioned && page.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite),
+        cross_site_ancestor: !unpartitioned && page.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite,
+        same_site_cookies_none: same_site_cookies_none || unpartitioned,
         top_level_site: (if unpartitioned {
             crate::storage_access::first_party_partition(&page)
         } else {

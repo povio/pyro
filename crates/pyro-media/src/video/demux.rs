@@ -160,32 +160,42 @@ fn mp4_track(file: &[u8], trak: &[u8], mdia: &[u8], movie_scale: Option<u32>) ->
     // Decode times (stts), composition offsets (ctts), sizes (stsz/stz2),
     // chunk layout (stsc, stco/co64) and sync samples (stss).
     let stts = child(stbl, b"stts")?;
-    let mut dts = Vec::new();
+    let stts_entries = be32(stts, 4)? as usize;
+    let mut total_dts = 0usize;
+    for i in 0..stts_entries {
+        let c = be32(stts, 8 + i * 8)? as usize;
+        total_dts = total_dts.saturating_add(c);
+        if total_dts > MAX_SAMPLES {
+            return None;
+        }
+    }
+    let mut dts = Vec::with_capacity(total_dts);
     let mut t: i64 = 0;
-    for i in 0..be32(stts, 4)? as usize {
+    for i in 0..stts_entries {
         let (count, delta) = (be32(stts, 8 + i * 8)?, be32(stts, 12 + i * 8)?);
+        let delta = i64::from(delta);
         for _ in 0..count {
-            if dts.len() > MAX_SAMPLES {
-                return None;
-            }
             dts.push(t);
-            t += i64::from(delta);
+            t += delta;
         }
     }
     let count = dts.len();
-    let mut cts = vec![0i64; count];
-    if let Some(ctts) = child(stbl, b"ctts") {
+    let cts = if let Some(ctts) = child(stbl, b"ctts") {
         // Offsets are signed in either version: files with a version 0 box and negative offsets
         // are common (WPT `media/white.mp4`: -200, -100), and FFmpeg (Chromium's demuxer) reads
         // them as signed 32-bit values too. Read unsigned, a negative offset ordered its frame
         // past the end, and no frame after the first decoded.
+        let mut cts = vec![0i64; count];
         let mut at = 0usize;
         for i in 0..be32(ctts, 4)? as usize {
             let (n, off) = (be32(ctts, 8 + i * 8)?, be32(ctts, 12 + i * 8)?);
             let off = i64::from(off as i32);
             at = fill_run(&mut cts, at, n, off).0;
         }
-    }
+        Some(cts)
+    } else {
+        None
+    };
     let stsz = child(stbl, b"stsz")?;
     let fixed = be32(stsz, 4)?;
     let n = be32(stsz, 8)? as usize;
@@ -205,6 +215,7 @@ fn mp4_track(file: &[u8], trak: &[u8], mdia: &[u8], movie_scale: Option<u32>) ->
         (0..be32(stsc, 4)? as usize).map_while(|i| Some((be32(stsc, 8 + i * 12)?, be32(stsc, 12 + i * 12)?))).collect();
     let sync: Option<Vec<u32>> =
         child(stbl, b"stss").and_then(|s| (0..be32(s, 4)? as usize).map(|i| be32(s, 8 + i * 4)).collect());
+    let sync_sorted = sync.as_ref().is_some_and(|s| s.windows(2).all(|w| w[0] <= w[1]));
 
     // The edit list's first edit shifts presentation: an empty edit delays
     // it, a media time skips into the media (the B-frame delay of H.264).
@@ -240,6 +251,8 @@ fn mp4_track(file: &[u8], trak: &[u8], mdia: &[u8], movie_scale: Option<u32>) ->
 
     let mut samples = Vec::with_capacity(count);
     let mut index = 0usize;
+    let mut sync_pos = 0usize;
+    let inv_scale = 1.0 / f64::from(timescale);
     let mut run_of = ChunkRuns::new(&runs);
     for (c, &chunk_offset) in chunks.iter().enumerate() {
         let chunk_no = c as u32 + 1;
@@ -251,8 +264,19 @@ fn mp4_track(file: &[u8], trak: &[u8], mdia: &[u8], movie_scale: Option<u32>) ->
             let end = start.checked_add(size as usize)?;
             // Only samples held by the (possibly cut) body.
             if end <= file.len() {
-                let key = sync.as_ref().is_none_or(|s| s.binary_search(&(index as u32 + 1)).is_ok());
-                let pts = (d + cts[index] - shift) as f64 / f64::from(timescale);
+                let sample_no = index as u32 + 1;
+                let key = match &sync {
+                    None => true,
+                    Some(s) if sync_sorted => {
+                        while sync_pos < s.len() && s[sync_pos] < sample_no {
+                            sync_pos += 1;
+                        }
+                        sync_pos < s.len() && s[sync_pos] == sample_no
+                    }
+                    Some(s) => s.binary_search(&sample_no).is_ok(),
+                };
+                let cto = cts.as_ref().map_or(0, |v| v[index]);
+                let pts = (d + cto - shift) as f64 * inv_scale;
                 samples.push(Sample { offset: start, size: size as usize, pts, key });
             }
             offset += u64::from(size);

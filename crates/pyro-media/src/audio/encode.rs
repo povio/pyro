@@ -298,76 +298,279 @@ impl PacketEncoder {
 /// wing across calls so splitting an AudioData does not reset phase or emit
 /// edge transients. Downsampling narrows the passband before decimation.
 struct Resampler {
-    from: u32,
-    to: u32,
+    from_r: u64,
+    to_r: u64,
+    step_int: i64,
+    step_rem: u64,
+    exact_phases: bool,
     channels: usize,
     half: i64,
     weights: Vec<f32>,
     data: Vec<f32>,
+    head: usize,
     first: u64,
     received: u64,
     produced: u64,
+    center: i64,
+    rem: u64,
 }
 
 impl Resampler {
     const PHASES: usize = 256;
 
     fn new(from: u32, to: u32, channels: usize) -> Self {
+        let g = super::gcd_u32(from, to);
+        let from_r = u64::from(from / g);
+        let to_r = u64::from(to / g);
+        let exact_phases = (to_r as usize) <= Self::PHASES;
+        let phases = if exact_phases { to_r as usize } else { Self::PHASES };
         let cutoff = (f64::from(to) / f64::from(from)).min(1.0);
         let half = (16.0 / cutoff).ceil() as i64;
-        let mut weights = Vec::with_capacity(Self::PHASES * (2 * half) as usize);
-        for phase in 0..Self::PHASES {
-            let fraction = phase as f64 / Self::PHASES as f64;
+        let taps = (2 * half) as usize;
+        let mut weights = Vec::with_capacity(phases * taps);
+        for phase in 0..phases {
+            let fraction = phase as f64 / phases as f64;
+            let start = weights.len();
+            let mut sum = 0.0f64;
             for offset in 1 - half..=half {
                 let x = fraction - offset as f64;
-                weights.push((cutoff * super::sinc(cutoff * x) * super::window(x / half as f64)) as f32);
+                let w = cutoff * super::sinc(cutoff * x) * super::window(x / half as f64);
+                weights.push(w as f32);
+                sum += w;
+            }
+            if sum.abs() > 1e-12 {
+                let inv = (1.0 / sum) as f32;
+                for w in &mut weights[start..] {
+                    *w *= inv;
+                }
             }
         }
-        Self { from, to, channels, half, weights, data: Vec::new(), first: 0, received: 0, produced: 0 }
+        Self {
+            from_r,
+            to_r,
+            step_int: (from_r / to_r) as i64,
+            step_rem: from_r % to_r,
+            exact_phases,
+            channels,
+            half,
+            weights,
+            data: Vec::new(),
+            head: 0,
+            first: 0,
+            received: 0,
+            produced: 0,
+            center: 0,
+            rem: 0,
+        }
     }
 
     fn push(&mut self, input: &[f32], ending: bool, dst: &mut Vec<f32>) {
         self.data.extend_from_slice(input);
         self.received += (input.len() / self.channels) as u64;
-        let rate = u128::from(self.to);
-        let target = u128::from(self.received) * rate / u128::from(self.from);
+        let rate = u128::from(self.to_r);
+        let target = u128::from(self.received) * rate / u128::from(self.from_r);
+        let taps = (2 * self.half) as usize;
+        let first_i64 = self.first as i64;
+        let received_i64 = self.received as i64;
+        let ch = self.channels;
+        let head = self.head;
+        let data = &self.data[head..];
+        let to_r = self.to_r;
+        let step_int = self.step_int;
+        let step_rem = self.step_rem;
+        let exact = self.exact_phases;
+        let half = self.half;
+        if let Some(est) = target.checked_sub(u128::from(self.produced)) {
+            dst.reserve((est as usize).min(4096) * ch);
+        }
         while u128::from(self.produced) < target {
-            let t = u128::from(self.produced) * u128::from(self.from);
-            let center = (t / rate) as i64;
-            if !ending && center + self.half >= self.received as i64 {
+            let center = self.center;
+            if !ending && center + half >= received_i64 {
                 break;
             }
-            let phase = ((t % rate) * Self::PHASES as u128 / rate) as usize;
-            let taps = (2 * self.half) as usize;
+            let phase = if exact {
+                self.rem as usize
+            } else {
+                ((self.rem * Self::PHASES as u64) / to_r) as usize
+            };
             let weights = &self.weights[phase * taps..(phase + 1) * taps];
-            let mut sum = [0.0f64; 8];
-            let mut norm = 0.0f64;
-            for (i, weight) in weights.iter().enumerate() {
-                let frame = center + 1 - self.half + i as i64;
-                if frame < self.first as i64 || frame >= self.received as i64 {
-                    continue;
+            let start_frame = center + 1 - half;
+            let end_frame = center + half;
+            if start_frame >= first_i64 && end_frame < received_i64 {
+                let begin = (start_frame - first_i64) as usize * ch;
+                let src = &data[begin..begin + taps * ch];
+                match ch {
+                    1 => dst.push(dot_f32(src, weights)),
+                    2 => {
+                        let (l, r) = dot_stereo_f32(src, weights);
+                        dst.push(l);
+                        dst.push(r);
+                    }
+                    _ => {
+                        let mut sum = [0.0f32; 8];
+                        for (frame, &w) in src.chunks_exact(ch).zip(weights) {
+                            for (out, &x) in sum[..ch].iter_mut().zip(frame) {
+                                *out += x * w;
+                            }
+                        }
+                        dst.extend_from_slice(&sum[..ch]);
+                    }
                 }
-                let begin = (frame as u64 - self.first) as usize * self.channels;
-                let samples = &self.data[begin..begin + self.channels];
-                let weight = f64::from(*weight);
-                for (out, x) in sum.iter_mut().zip(samples) {
-                    *out += f64::from(*x) * weight;
+            } else {
+                let mut sum = [0.0f32; 8];
+                let mut norm = 0.0f32;
+                for (i, &weight) in weights.iter().enumerate() {
+                    let frame = start_frame + i as i64;
+                    if frame < first_i64 || frame >= received_i64 {
+                        continue;
+                    }
+                    let begin = (frame - first_i64) as usize * ch;
+                    let samples = &data[begin..begin + ch];
+                    for (out, &x) in sum[..ch].iter_mut().zip(samples) {
+                        *out += x * weight;
+                    }
+                    norm += weight;
                 }
-                norm += weight;
+                let inv = if norm != 0.0 { 1.0 / norm } else { 0.0 };
+                for &v in &sum[..ch] {
+                    dst.push(v * inv);
+                }
             }
-            dst.extend(sum[..self.channels].iter().map(|&v| if norm != 0.0 { (v / norm) as f32 } else { 0.0 }));
             self.produced += 1;
+            self.center += step_int;
+            self.rem += step_rem;
+            if self.rem >= to_r {
+                self.rem -= to_r;
+                self.center += 1;
+            }
         }
-        let next = (u128::from(self.produced) * u128::from(self.from) / rate) as u64;
+        let next = self.center.max(0) as u64;
         let keep = next.saturating_sub(self.half as u64).min(self.received);
-        self.data.drain(..((keep - self.first) as usize * self.channels));
+        let drop_floats = (keep - self.first) as usize * self.channels;
+        self.head += drop_floats;
         self.first = keep;
+        if self.head >= 8192 * self.channels && self.head * 2 >= self.data.len() {
+            self.data.drain(..self.head);
+            self.head = 0;
+        }
     }
 
     fn reset(&mut self) {
         self.data.clear();
+        self.head = 0;
         self.first = 0;
         self.received = 0;
         self.produced = 0;
+        self.center = 0;
+        self.rem = 0;
+    }
+}
+
+#[inline]
+fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let mut i = 0;
+        // SAFETY: `i + 4 <= len` ensures both 4-float loads are in bounds.
+        unsafe {
+            let mut acc0 = vdupq_n_f32(0.0);
+            let mut acc1 = vdupq_n_f32(0.0);
+            let len = a.len().min(b.len());
+            while i + 8 <= len {
+                acc0 = vfmaq_f32(acc0, vld1q_f32(a.as_ptr().add(i)), vld1q_f32(b.as_ptr().add(i)));
+                acc1 = vfmaq_f32(acc1, vld1q_f32(a.as_ptr().add(i + 4)), vld1q_f32(b.as_ptr().add(i + 4)));
+                i += 8;
+            }
+            let mut acc = vaddq_f32(acc0, acc1);
+            if i + 4 <= len {
+                acc = vfmaq_f32(acc, vld1q_f32(a.as_ptr().add(i)), vld1q_f32(b.as_ptr().add(i)));
+                i += 4;
+            }
+            let mut sum = vaddvq_f32(acc);
+            while i < len {
+                sum += *a.get_unchecked(i) * *b.get_unchecked(i);
+                i += 1;
+            }
+            return sum;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut s0 = 0.0f32;
+        let mut s1 = 0.0f32;
+        let mut s2 = 0.0f32;
+        let mut s3 = 0.0f32;
+        let mut ca = a.chunks_exact(4);
+        let mut cb = b.chunks_exact(4);
+        for (xa, xb) in (&mut ca).zip(&mut cb) {
+            s0 += xa[0] * xb[0];
+            s1 += xa[1] * xb[1];
+            s2 += xa[2] * xb[2];
+            s3 += xa[3] * xb[3];
+        }
+        let mut sum = (s0 + s1) + (s2 + s3);
+        for (&xa, &xb) in ca.remainder().iter().zip(cb.remainder()) {
+            sum += xa * xb;
+        }
+        sum
+    }
+}
+
+#[inline]
+fn dot_stereo_f32(interleaved: &[f32], weights: &[f32]) -> (f32, f32) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let len = (interleaved.len() / 2).min(weights.len());
+        let mut i = 0;
+        // SAFETY: `i + 8 <= len` / `i + 4 <= len` ensures stereo frames and weights are in bounds.
+        unsafe {
+            let sp = interleaved.as_ptr();
+            let wp = weights.as_ptr();
+            let mut acc_l0 = vdupq_n_f32(0.0);
+            let mut acc_r0 = vdupq_n_f32(0.0);
+            let mut acc_l1 = vdupq_n_f32(0.0);
+            let mut acc_r1 = vdupq_n_f32(0.0);
+            while i + 8 <= len {
+                let lr0 = vld2q_f32(sp.add(i * 2));
+                let w0 = vld1q_f32(wp.add(i));
+                let lr1 = vld2q_f32(sp.add((i + 4) * 2));
+                let w1 = vld1q_f32(wp.add(i + 4));
+                acc_l0 = vfmaq_f32(acc_l0, lr0.0, w0);
+                acc_r0 = vfmaq_f32(acc_r0, lr0.1, w0);
+                acc_l1 = vfmaq_f32(acc_l1, lr1.0, w1);
+                acc_r1 = vfmaq_f32(acc_r1, lr1.1, w1);
+                i += 8;
+            }
+            let mut acc_l = vaddq_f32(acc_l0, acc_l1);
+            let mut acc_r = vaddq_f32(acc_r0, acc_r1);
+            while i + 4 <= len {
+                let lr = vld2q_f32(sp.add(i * 2));
+                let w = vld1q_f32(wp.add(i));
+                acc_l = vfmaq_f32(acc_l, lr.0, w);
+                acc_r = vfmaq_f32(acc_r, lr.1, w);
+                i += 4;
+            }
+            let mut l = vaddvq_f32(acc_l);
+            let mut r = vaddvq_f32(acc_r);
+            while i < len {
+                let w = *wp.add(i);
+                l += *sp.add(i * 2) * w;
+                r += *sp.add(i * 2 + 1) * w;
+                i += 1;
+            }
+            return (l, r);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut l = 0.0f32;
+        let mut r = 0.0f32;
+        for (pair, &w) in interleaved.chunks_exact(2).zip(weights) {
+            l += pair[0] * w;
+            r += pair[1] * w;
+        }
+        (l, r)
     }
 }

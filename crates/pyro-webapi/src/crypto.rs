@@ -83,8 +83,6 @@ fn get_random_values<'s>(s: &Scope<'s>, v: Value<'s>) -> JsResult<Value<'s>> {
     if len == 0 {
         return Ok(v);
     }
-    let mut random = vec![0u8; len];
-    fill_random(&mut random)?;
     let mut exc = std::ptr::null();
     // SAFETY: as above. JSObjectGetTypedArrayBytesPtr returns the start of the
     // backing store, so the view's byteOffset is added; the view spans `len`
@@ -95,20 +93,42 @@ fn get_random_values<'s>(s: &Scope<'s>, v: Value<'s>) -> JsResult<Value<'s>> {
         let ptr = sys::JSObjectGetTypedArrayBytesPtr(ctx, obj.as_raw(), &mut exc) as *mut u8;
         check_exc(s, exc)?;
         if !ptr.is_null() {
-            std::ptr::copy_nonoverlapping(random.as_ptr(), ptr.add(offset), len);
+            fill_random(std::slice::from_raw_parts_mut(ptr.add(offset), len))?;
         }
     }
     Ok(v)
 }
 
-/// RFC 4122 version 4 UUID string.
-pub(crate) fn random_uuid() -> JsResult<String> {
+#[inline]
+fn format_uuid(b: &[u8; 16], out: &mut [u8; 36]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut o = 0usize;
+    for (i, &byte) in b.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            out[o] = b'-';
+            o += 1;
+        }
+        out[o] = HEX[(byte >> 4) as usize];
+        out[o + 1] = HEX[(byte & 0x0f) as usize];
+        o += 2;
+    }
+}
+
+fn random_uuid_bytes() -> JsResult<[u8; 36]> {
     let mut b = [0u8; 16];
     fill_random(&mut b)?;
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
-    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    Ok(format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32]))
+    let mut out = [0u8; 36];
+    format_uuid(&b, &mut out);
+    Ok(out)
+}
+
+/// RFC 4122 version 4 UUID string.
+pub(crate) fn random_uuid() -> JsResult<String> {
+    let out = random_uuid_bytes()?;
+    // SAFETY: `format_uuid` writes only ASCII hex digits and '-'.
+    Ok(unsafe { std::str::from_utf8_unchecked(&out) }.to_owned())
 }
 
 pub struct Crypto;
@@ -121,7 +141,11 @@ impl JsClass for Crypto {
             a.require(1, "Crypto.getRandomValues")?;
             get_random_values(s, a.get(0))
         });
-        def.method("randomUUID", 0, |s, _d, _a| Ok(s.string(&random_uuid()?)));
+        def.method("randomUUID", 0, |s, _d, _a| {
+            let out = random_uuid_bytes()?;
+            // SAFETY: `format_uuid` writes only ASCII hex digits and '-'.
+            Ok(s.string(unsafe { std::str::from_utf8_unchecked(&out) }))
+        });
         def.getter("subtle", |s, _d| {
             let key = IdentityKey(1 << 55, 2);
             let page = crate::target::page_of(s)?;
@@ -162,7 +186,29 @@ fn is_shared_buffer(s: &Scope<'_>, v: Value<'_>) -> JsResult<bool> {
     Ok(check.call(None, &[v])?.to_bool())
 }
 
-fn digest_name(s: &Scope<'_>, v: Value<'_>) -> JsResult<String> {
+#[derive(Clone, Copy)]
+enum DigestAlg {
+    Sha1,
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+fn parse_digest_alg(s: &str) -> Option<DigestAlg> {
+    if s.eq_ignore_ascii_case("SHA-256") {
+        Some(DigestAlg::Sha256)
+    } else if s.eq_ignore_ascii_case("SHA-1") {
+        Some(DigestAlg::Sha1)
+    } else if s.eq_ignore_ascii_case("SHA-384") {
+        Some(DigestAlg::Sha384)
+    } else if s.eq_ignore_ascii_case("SHA-512") {
+        Some(DigestAlg::Sha512)
+    } else {
+        None
+    }
+}
+
+fn digest_alg(v: Value<'_>) -> JsResult<Option<DigestAlg>> {
     let name = match v.as_object() {
         Some(o) if !v.is_string() => o.get_atom("name")?,
         _ => v,
@@ -170,8 +216,40 @@ fn digest_name(s: &Scope<'_>, v: Value<'_>) -> JsResult<String> {
     if name.is_undefined() {
         return Err(JsError::Type("Algorithm: name is required".into()));
     }
-    let _ = s;
-    Ok(dom_string(name)?.to_ascii_uppercase())
+    if name.is_string() {
+        return crate::util::with_str(name, |s| Ok(parse_digest_alg(s)));
+    }
+    let s = dom_string(name)?;
+    Ok(parse_digest_alg(&s))
+}
+
+fn is_shared_buffer_fast(s: &Scope<'_>, v: Value<'_>) -> JsResult<bool> {
+    let Some(obj) = v.as_object() else {
+        return Ok(false);
+    };
+    if let Some(ab_proto) = s.kept_value("enc_abProto") {
+        let ctx = s.ctx();
+        let mut exc = std::ptr::null();
+        // SAFETY: `obj` is a live object rooted by the caller's argument frame.
+        let ty = unsafe { sys::JSValueGetTypedArrayType(ctx, obj.as_raw() as sys::JSValueRef, &mut exc) };
+        check_exc(s, exc)?;
+        if ty == sys::kJSTypedArrayTypeArrayBuffer {
+            // SAFETY: `obj` was just verified to be an ArrayBuffer.
+            let proto = unsafe { sys::JSObjectGetPrototype(ctx, obj.as_raw()) };
+            if proto == ab_proto.as_raw() {
+                return Ok(false);
+            }
+        } else if ty != sys::kJSTypedArrayTypeNone {
+            // SAFETY: `obj` was just verified to be a TypedArray.
+            let buf_raw = unsafe { sys::JSObjectGetTypedArrayBuffer(ctx, obj.as_raw(), &mut exc) };
+            check_exc(s, exc)?;
+            let proto = unsafe { sys::JSObjectGetPrototype(ctx, buf_raw) };
+            if proto == ab_proto.as_raw() {
+                return Ok(false);
+            }
+        }
+    }
+    is_shared_buffer(s, v)
 }
 
 fn rejected<'s>(s: &Scope<'s>, error: JsError) -> JsResult<Value<'s>> {
@@ -196,32 +274,50 @@ impl JsClass for SubtleCrypto {
         // Promise-returning operations: a foreign receiver rejects ("Illegal invocation") rather than throws.
         def.promise_method("digest", 2, |s, _d, a| {
             // Argument errors reject the promise (Web Crypto §14.3.5).
-            let result = (|| -> JsResult<Option<Vec<u8>>> {
+            let result = (|| -> JsResult<Option<([u8; 64], usize)>> {
                 a.require(2, "SubtleCrypto.digest")?;
-                let name = digest_name(s, a.get(0))?;
-                // Every other name (SHA-3, cSHAKE, TurboSHAKE, KangarooTwelve, or none at all) is
-                // normalized with its parameters, and rejected if unknown, by subtle.js.
-                if !matches!(name.as_str(), "SHA-1" | "SHA-256" | "SHA-384" | "SHA-512") {
+                let Some(alg) = digest_alg(a.get(0))? else {
                     return Ok(None);
-                }
-                if a.get(1).as_object().is_some() && is_shared_buffer(s, a.get(1))? {
+                };
+                if is_shared_buffer_fast(s, a.get(1))? {
                     return Err(JsError::Type("Failed to execute 'digest' on 'SubtleCrypto': parameter 2 must not be a shared buffer.".into()));
                 }
-                let data = crate::encoding::buffer_source_bytes(s, a.get(1))?.ok_or_else(|| {
+                let hashed = crate::encoding::with_buffer_source_bytes(s, a.get(1), |data| {
+                    let mut out = [0u8; 64];
+                    let len = match alg {
+                        DigestAlg::Sha1 => {
+                            let d = Sha1::digest(data);
+                            out[..d.len()].copy_from_slice(&d);
+                            d.len()
+                        }
+                        DigestAlg::Sha256 => {
+                            let d = Sha256::digest(data);
+                            out[..d.len()].copy_from_slice(&d);
+                            d.len()
+                        }
+                        DigestAlg::Sha384 => {
+                            let d = Sha384::digest(data);
+                            out[..d.len()].copy_from_slice(&d);
+                            d.len()
+                        }
+                        DigestAlg::Sha512 => {
+                            let d = Sha512::digest(data);
+                            out[..d.len()].copy_from_slice(&d);
+                            d.len()
+                        }
+                    };
+                    (out, len)
+                })?
+                .ok_or_else(|| {
                     JsError::Type("Failed to execute 'digest' on 'SubtleCrypto': parameter 2 is not of type '(ArrayBuffer or ArrayBufferView)'.".into())
                 })?;
-                Ok(Some(match name.as_str() {
-                    "SHA-1" => Sha1::digest(&data).to_vec(),
-                    "SHA-256" => Sha256::digest(&data).to_vec(),
-                    "SHA-384" => Sha384::digest(&data).to_vec(),
-                    _ => Sha512::digest(&data).to_vec(),
-                }))
+                Ok(Some(hashed))
             })();
             match result {
                 Ok(None) => subtle_call(s, "digest", a),
-                Ok(Some(bytes)) => {
+                Ok(Some((bytes, len))) => {
                     let d = s.deferred()?;
-                    let ab = crate::encoding::array_buffer(s, &bytes)?;
+                    let ab = crate::encoding::array_buffer(s, &bytes[..len])?;
                     d.resolve(s, ab)?;
                     Ok(d.promise.get(s))
                 }

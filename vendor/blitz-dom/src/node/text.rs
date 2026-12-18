@@ -189,6 +189,8 @@ impl FxMix {
 pub struct FirstLetterSplit {
     pub text: NodeId,
     pub range: std::ops::Range<usize>,
+    /// pyro: leading punctuation-only text nodes before `text` that belong to the same `::first-letter`.
+    pub prefix: Vec<(NodeId, std::ops::Range<usize>)>,
     pub style_node: NodeId,
     /// pyro: the `::first-letter` has an `initial-letter` (CSS Inline 3 § 7): the style node is
     /// the initial letter box, a float-like box of the letter (its child text), laid out by the
@@ -198,6 +200,16 @@ pub struct FirstLetterSplit {
     /// pyro: a floated `::first-letter` (a drop cap): the style node is a floated block box of
     /// the letter, as an initial letter's, placed as any float of the first line.
     pub floated: bool,
+}
+
+impl FirstLetterSplit {
+    pub fn range_for(&self, node_id: NodeId) -> Option<std::ops::Range<usize>> {
+        if self.text == node_id {
+            Some(self.range.clone())
+        } else {
+            self.prefix.iter().find(|(id, _)| *id == node_id).map(|(_, r)| r.clone())
+        }
+    }
 }
 
 /// pyro: what the first line needs to place an initial letter box (Blink's legacy initial
@@ -389,6 +401,8 @@ pub struct TextInputData {
     pub ellipsis: Option<(Box<parley::layout::Layout<TextBrush>>, String)>,
     /// pyro: emphasis marks (`text-emphasis`) for the control's text, if any.
     pub emphasis: Option<crate::node::TextAnnotation>,
+    /// pyro: `value` updated lazily without re-shaping `editor` until painted/measured.
+    pub layout_dirty: bool,
 }
 
 /// pyro: the placeholder text of an `<input>` or `<textarea>`, laid out in its
@@ -472,6 +486,7 @@ impl TextInputData {
             placeholder: None,
             ellipsis: None,
             emphasis: None,
+            layout_dirty: false,
         }
     }
 
@@ -491,6 +506,34 @@ impl TextInputData {
         if self.editor.text() != text {
             self.editor.set_text(text);
             self.editor.driver(font_ctx, layout_ctx).refresh_layout();
+            self.layout_dirty = false;
+        } else if self.layout_dirty {
+            self.editor.driver(font_ctx, layout_ctx).refresh_layout();
+            self.layout_dirty = false;
+        }
+    }
+
+    /// pyro: updates the editor's raw text without running Parley shaping/layout yet.
+    /// Returns `true` if the text changed and `layout_dirty` was set.
+    pub fn set_text_deferred(&mut self, text: &str) -> bool {
+        if self.editor.text() != text {
+            self.editor.set_text(text);
+            self.layout_dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// pyro: shapes the editor layout if a deferred text update left it dirty.
+    pub fn ensure_layout(
+        &mut self,
+        font_ctx: &mut FontContext,
+        layout_ctx: &mut LayoutContext<TextBrush>,
+    ) {
+        if self.layout_dirty {
+            self.editor.driver(font_ctx, layout_ctx).refresh_layout();
+            self.layout_dirty = false;
         }
     }
 
@@ -1234,5 +1277,22 @@ mod tests {
             BlitzImeEvent::Commit("text".into()),
         );
         assert_eq!(input.editor.text(), "text");
+    }
+
+    #[test]
+    fn deferred_text_update_shapes_on_ensure_layout() {
+        let mut font_ctx = FontContext::new();
+        let mut layout_ctx = LayoutContext::new();
+        let mut input = TextInputData::new(false);
+        assert!(!input.layout_dirty);
+        assert!(!input.set_text_deferred(""));
+        assert!(!input.layout_dirty);
+        assert!(input.set_text_deferred("hello"));
+        assert!(input.layout_dirty);
+        assert_eq!(input.editor.raw_text(), "hello");
+        assert!(input.editor.try_layout().is_none());
+        input.ensure_layout(&mut font_ctx, &mut layout_ctx);
+        assert!(!input.layout_dirty);
+        assert!(input.editor.try_layout().is_some());
     }
 }

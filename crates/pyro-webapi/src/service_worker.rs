@@ -1909,7 +1909,9 @@ pub fn navigation_route(services: &ContextServices, request: &Request) -> Option
     };
     Some(LoadRoute {
         version,
-        client_id: request.client_id.clone().unwrap_or_default(),
+        // Fetch / Service Workers "Handle Fetch": `clientId` is the empty string for
+        // non-subresource (navigation) requests; `resultingClientId` names the reserved client.
+        client_id: String::new(),
         resulting_client_id,
         preload,
     })
@@ -2263,6 +2265,7 @@ fn query(version: &Rc<Version>, kind: QueryKind) -> Result<String, (String, Stri
                 form_entries: None,
                 replace: false,
                 user_initiated: false,
+                creator_base_url: None,
             });
             Ok(if same_origin { client_json(&c) } else { "null".into() })
         }
@@ -2388,6 +2391,7 @@ fn start_client_navigate(
         form_entries: None,
         replace: false,
         user_initiated: false,
+        creator_base_url: None,
     });
     Ok(())
 }
@@ -2846,6 +2850,12 @@ fn register(
         return Err(JsError::dom(
             "SecurityError",
             format!("{prefix}: Service workers are not available to a credentialless document."),
+        ));
+    }
+    if page.is_window_closed() || !page.is_active_document() {
+        return Err(JsError::dom(
+            "SecurityError",
+            format!("{prefix}: The document is in an invalid state."),
         ));
     }
     let client = client_of(page)

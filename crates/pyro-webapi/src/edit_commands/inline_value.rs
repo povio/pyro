@@ -228,6 +228,24 @@ pub(crate) fn retain_replacement_style(
             (1 + FONT_PX.windows(2).take_while(|pair| px >= (pair[0] + pair[1]) / 2.).count()).to_string()
         })
     };
+    let link_el = editing::editing_host(dom, text).and_then(|host| {
+        let mut cur = Some(element);
+        while let Some(el) = cur {
+            if editing::local(dom, el) == "a" && dom.has_attribute(el, "href").unwrap_or(false) {
+                return Some(el);
+            }
+            if el == wrapper || el == host {
+                break;
+            }
+            cur = dom.parent_element(el).ok().flatten();
+        }
+        None
+    });
+    if let Some(a) = link_el {
+        if let Ok(Some(href)) = dom.get_attribute(a, "href") {
+            set_link(page, range, &href);
+        }
+    }
     let size_target = editing::editing_host(dom, text)
         .and_then(|host| script_carrier(page, dom, text, host))
         .filter(|&(carrier, _)| carrier == wrapper || dom.contains(wrapper, carrier).unwrap_or(false))
@@ -236,7 +254,8 @@ pub(crate) fn retain_replacement_style(
     for kind in [Kind::Foreground, Kind::Background, Kind::Family, Kind::Size] {
         let target = if kind == Kind::Size { size_target } else { text };
         let val = effective(page, dom, kind, target);
-        let parent_val = effective(page, dom, kind, parent);
+        let base_node = if kind == Kind::Foreground { link_el.unwrap_or(parent) } else { parent };
+        let parent_val = effective(page, dom, kind, base_node);
         let raw = if kind == Kind::Size {
             let Some(v) = size_bucket(&val) else { continue };
             if size_bucket(&parent_val).as_deref() == Some(v.as_str()) { continue; }
@@ -264,7 +283,7 @@ pub(crate) fn retain_replacement_style(
         }
     }
     let authored = super::decoration::Lines::at(page, dom, text);
-    let base = super::decoration::Lines::at(page, dom, parent);
+    let base = super::decoration::Lines::at(page, dom, link_el.unwrap_or(parent));
     if authored != base {
         let mut slot = page.typing_values.borrow_mut();
         let pending = pending_at(&mut slot, range);
@@ -512,6 +531,98 @@ fn wrap(dom: &mut Dom, node: NodeId, fmt: &Format) -> Option<NodeId> {
 /// Replace a selected portion of a single-purpose FONT or SPAN. Keep
 /// the original value on either side of the range, and leave carriers
 /// with unrelated attributes or declarations intact.
+fn push_down_size_ancestors(page: &PageDom, dom: &mut Dom, host: NodeId, node: NodeId, fmt: &Format) {
+    let Ok(doc) = dom.node_document(node) else { return };
+    let use_css = dom.document_data(doc).is_ok_and(|d| d.style_with_css);
+    let mut ancestors = Vec::new();
+    let mut cur = dom.parent_element(node).ok().flatten();
+    while let Some(anc) = cur {
+        if anc == host {
+            break;
+        }
+        ancestors.push(anc);
+        cur = dom.parent_element(anc).ok().flatten();
+    }
+    let direct_parent = dom.parent_element(node).ok().flatten();
+    // Walk from outermost to innermost so outer inherited sizes are pushed down first.
+    for anc in ancestors.into_iter().rev() {
+        let Some(anc_parent) = dom.parent_element(anc).ok().flatten() else { continue };
+        if !inherited_format(page, dom, fmt, anc_parent) {
+            continue;
+        }
+        let tag = editing::local(dom, anc);
+        if Some(anc) == direct_parent && matches!(tag.as_str(), "span" | "font") {
+            continue;
+        }
+        let is_font = tag == "font" && dom.has_attribute(anc, "size").unwrap_or(false);
+        let mut style = DeclarationBlock::parse(dom.get_attribute(anc, "style").ok().flatten().unwrap_or(""));
+        let css_size = style.value("font-size");
+        if !is_font && css_size.is_empty() {
+            continue;
+        }
+        if dom.child_count(anc).ok().unwrap_or(0) <= 1 && matches!(tag.as_str(), "span" | "font") {
+            continue;
+        }
+        let (legacy_num, css_val) = if is_font {
+            let raw = dom.get_attribute(anc, "size").ok().flatten().unwrap_or("").to_owned();
+            let num = font_size(&raw);
+            let css = num.and_then(|n| SIZES.get((n - 1) as usize).copied()).unwrap_or("").to_owned();
+            (num.map(|n| n.to_string()), css)
+        } else {
+            let num = SIZES.iter().position(|&s| s.eq_ignore_ascii_case(&css_size)).map(|i| (i + 1).to_string());
+            (num, css_size)
+        };
+        if css_val.is_empty() {
+            continue;
+        }
+        let children: Vec<NodeId> = dom.children(anc).map(|c| c.collect()).unwrap_or_default();
+        for child in children {
+            if child == node || dom.contains(child, node).unwrap_or(false) {
+                continue;
+            }
+            if dom.element(child).is_ok() {
+                let c_tag = editing::local(dom, child);
+                if (c_tag == "font" && dom.has_attribute(child, "size").unwrap_or(false))
+                    || !DeclarationBlock::parse(dom.get_attribute(child, "style").ok().flatten().unwrap_or("")).value("font-size").is_empty()
+                {
+                    continue;
+                }
+            }
+            let wrapper = if !use_css {
+                if let Some(ref num) = legacy_num {
+                    let Ok(el) = dom.create_element(doc, "font") else { continue };
+                    let _ = dom.set_attribute(el, "size", num);
+                    el
+                } else {
+                    let Ok(el) = dom.create_element(doc, "span") else { continue };
+                    let _ = dom.set_attribute(el, "style", &format!("font-size:{css_val}"));
+                    el
+                }
+            } else {
+                let Ok(el) = dom.create_element(doc, "span") else { continue };
+                let _ = dom.set_attribute(el, "style", &format!("font-size:{css_val}"));
+                el
+            };
+            let _ = dom.insert_before(anc, wrapper, Some(child));
+            let _ = dom.append_child(wrapper, child);
+        }
+        if is_font {
+            let _ = dom.remove_attribute(anc, "size");
+        }
+        if style.remove("font-size") {
+            if style.is_empty() {
+                let _ = dom.remove_attribute(anc, "style");
+            } else {
+                let _ = dom.set_attribute(anc, "style", &style.css_text());
+            }
+        }
+        if matches!(tag.as_str(), "span" | "font") && dom.attributes(anc).is_ok_and(|a| a.is_empty()) {
+            let mut dummy = [(node, 0), (node, 0)];
+            let _ = super::indentation::unwrap(dom, anc, &mut dummy);
+        }
+    }
+}
+
 fn format_selected(page: &PageDom, dom: &mut Dom, host: NodeId, node: NodeId, range: (Point, Point), fmt: &Format) -> Option<()> {
     let parent = dom.parent_element(node).ok()??;
     if parent != host && dom.element(parent).ok()?.is_html() {
@@ -548,7 +659,11 @@ fn format_selected(page: &PageDom, dom: &mut Dom, host: NodeId, node: NodeId, ra
             }
             super::indentation::unwrap(dom, middle, &mut edges)?;
             if inherited { return Some(()); }
+        } else if fmt.kind == Kind::Size && inherited_format(page, dom, fmt, parent) {
+            return Some(());
         }
+    } else if fmt.kind == Kind::Size && inherited_format(page, dom, fmt, parent) {
+        return Some(());
     }
     let target = super::contained_inline_unit(page, dom, host, node, range.0, range.1, &["span"], &[]);
     wrap(dom, target, fmt).map(|_| ())
@@ -871,6 +986,9 @@ pub(super) fn apply(page: &Rc<PageDom>, host: NodeId, kind: Kind, value: &str) -
                 *first = right;
             }
         }
+    }
+    if kind == Kind::Size && nodes.len() == 1 {
+        push_down_size_ancestors(page, &mut dom, host, nodes[0], &fmt);
     }
     let mut changed = false;
     let mut previous = None;
@@ -1328,7 +1446,11 @@ pub(crate) fn format_typed(
 ) -> Option<Point> {
     let mut slot = page.typing_values.borrow_mut();
     let pending = slot.as_mut().filter(|v| v.range == range)?;
-    pending.values.retain(|fmt| !equivalent(fmt, &effective(page, dom, fmt.kind, end.0)));
+    let has_link = pending.link.is_some();
+    pending.values.retain(|fmt| {
+        (has_link && fmt.kind == Kind::Foreground)
+            || !equivalent(fmt, &effective(page, dom, fmt.kind, end.0))
+    });
     let host = editing::editing_host(dom, end.0)?;
     let parent = dom.parent_element(end.0).ok()??;
     let layout = page.layout();
@@ -1360,7 +1482,9 @@ pub(crate) fn format_typed(
     let original_parent = dom.parent_element(typed).ok().flatten();
     let mut value_wrapper = None;
     let has_size = pending.values.iter().any(|fmt| fmt.kind == Kind::Size);
-    for fmt in &pending.values {
+    for fmt in pending.values.iter().filter(|fmt| fmt.kind != Kind::Background)
+        .chain(pending.values.iter().filter(|fmt| fmt.kind == Kind::Background))
+    {
         if fmt.kind == Kind::Background && pyro_dom::color_well::is_fully_transparent(&fmt.css) {
             clear_highlight(page, dom, typed);
         } else {
@@ -1392,8 +1516,19 @@ pub(crate) fn format_typed(
         let doc = dom.node_document(typed).ok()?;
         let css = !enabled || (!matches!(tag, "sub" | "sup") && dom.document_data(doc).ok()?.style_with_css);
         if css && enabled {
-            if let Some(span) = value_wrapper.filter(|&el| editing::local(dom, el) == "span"
-                && dom.parent_element(typed).ok().flatten() == Some(el)) {
+            let merge_span = value_wrapper
+                .filter(|&el| editing::local(dom, el) == "span"
+                    && dom.parent_element(typed).ok().flatten() == Some(el))
+                .or_else(|| {
+                    original_parent.filter(|&el| {
+                        el != host
+                            && editing::local(dom, el) == "span"
+                            && dom.has_attribute(el, "style").unwrap_or(false)
+                            && dom.child_count(el).ok() == Some(1)
+                            && dom.parent_element(typed).ok().flatten() == Some(el)
+                    })
+                });
+            if let Some(span) = merge_span {
                 let mut style = DeclarationBlock::parse(dom.get_attribute(span, "style").ok()?.unwrap_or(""));
                 style.set(property, value, false)?;
                 dom.set_attribute(span, "style", &style.css_text()).ok()?;
@@ -1413,6 +1548,22 @@ pub(crate) fn format_typed(
         let parent = dom.parent_element(target).ok()??;
         dom.insert_before(parent, wrapper, Some(target)).ok()?;
         dom.append_child(wrapper, target).ok()?;
+        if !css && !matches!(tag, "sub" | "sup") {
+            let same_plain = |el: NodeId| {
+                dom.element(el).is_ok_and(|e| e.is_html())
+                    && editing::local(dom, el) == tag
+                    && dom.attributes(el).is_ok_and(|a| a.is_empty())
+            };
+            if let Ok(Some(next)) = dom.next_sibling(wrapper) {
+                if same_plain(next) {
+                    let first = dom.first_child(next).ok().flatten();
+                    while let Ok(Some(c)) = dom.first_child(wrapper) {
+                        let _ = dom.insert_before(next, c, first);
+                    }
+                    let _ = dom.remove_child(parent, wrapper);
+                }
+            }
+        }
     }
     if let Some(href) = link {
         let mut target = typed;

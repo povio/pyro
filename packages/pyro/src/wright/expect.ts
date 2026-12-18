@@ -254,7 +254,7 @@ async function ariaMatcher(loc: Locator, isNot: boolean, cfg: ExpectConfig, expe
     pass = !!tree && !!template && matchesAria(tree, template);
     if (tree && (pass !== isNot || missing)) break;
     if (Date.now() >= deadline) break;
-    await new Promise((r) => setTimeout(r, [100, 250, 500, 1000][Math.min(i, 3)]));
+    await new Promise((r) => setTimeout(r, [5, 10, 25, 50, 100, 250, 500][Math.min(i, 6)]));
   }
   if (file && !isNot && (mode === 'all' || (mode === 'changed' && !pass))) {
     await write(tree);

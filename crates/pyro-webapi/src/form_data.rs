@@ -24,6 +24,7 @@ use std::cell::{Cell, RefCell};
 
 use bytes::Bytes;
 use pyro_js::{Args, ClassDef, JsClass, JsError, JsResult, NoParent, Object, Scope, Value};
+use rustc_hash::FxHashMap;
 
 use crate::file::{Blob, BlobData, File};
 use crate::formdata::EntryValue;
@@ -48,21 +49,110 @@ enum Entry {
     File(u32),
 }
 
+#[derive(Clone)]
+enum Slots {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl Slots {
+    fn first(&self) -> Option<usize> {
+        match self {
+            Self::One(i) => Some(*i),
+            Self::Many(v) => v.first().copied(),
+        }
+    }
+}
+
 pub struct FormDataData {
-    entries: RefCell<Vec<(String, Entry)>>,
+    entries: RefCell<Vec<Option<(String, Entry)>>>,
+    index: RefCell<FxHashMap<String, Slots>>,
+    live_count: Cell<usize>,
     wrapper: WrapperRef,
     next_slot: Cell<u32>,
 }
 
 impl FormDataData {
     fn new(wrapper: WrapperRef) -> Self {
-        FormDataData { entries: RefCell::new(Vec::new()), wrapper, next_slot: Cell::new(0) }
+        FormDataData {
+            entries: RefCell::new(Vec::new()),
+            index: RefCell::new(FxHashMap::default()),
+            live_count: Cell::new(0),
+            wrapper,
+            next_slot: Cell::new(0),
+        }
     }
 
-    /// The hidden files array of this FormData's own wrapper. Fails with
-    /// `ContextDestroyed` once the realm that created the FormData is disposed.
+    fn insert_slot(index: &mut FxHashMap<String, Slots>, name: String, pos: usize) {
+        match index.get_mut(&name) {
+            None => {
+                index.insert(name, Slots::One(pos));
+            }
+            Some(Slots::One(prev)) => {
+                let p = *prev;
+                index.insert(name, Slots::Many(vec![p, pos]));
+            }
+            Some(Slots::Many(v)) => v.push(pos),
+        }
+    }
+
+    fn compact(&self) {
+        let mut entries = self.entries.borrow_mut();
+        let mut index = self.index.borrow_mut();
+        index.clear();
+        let mut write = 0usize;
+        for read in 0..entries.len() {
+            if let Some((name, entry)) = entries[read].take() {
+                Self::insert_slot(&mut index, name.clone(), write);
+                entries[write] = Some((name, entry));
+                write += 1;
+            }
+        }
+        entries.truncate(write);
+        self.live_count.set(write);
+    }
+
+    #[inline]
+    fn compact_if_sparse(&self) {
+        let len = self.entries.borrow().len();
+        if len > 64 && self.live_count.get().saturating_mul(2) <= len {
+            self.compact();
+        }
+    }
+
+    fn replace_all(&self, list: Vec<(String, Entry)>) {
+        let mut entries = self.entries.borrow_mut();
+        let mut index = self.index.borrow_mut();
+        entries.clear();
+        index.clear();
+        entries.reserve(list.len());
+        for (i, (name, entry)) in list.into_iter().enumerate() {
+            Self::insert_slot(&mut index, name.clone(), i);
+            entries.push(Some((name, entry)));
+        }
+        self.live_count.set(entries.len());
+    }
+
+    fn push_entry(&self, name: String, e: Entry) {
+        let mut entries = self.entries.borrow_mut();
+        let pos = entries.len();
+        entries.push(Some((name.clone(), e)));
+        Self::insert_slot(&mut self.index.borrow_mut(), name, pos);
+        self.live_count.set(self.live_count.get() + 1);
+    }
+
+    /// The hidden files array of this FormData's own wrapper, created lazily
+    /// on first File/Blob entry. Fails with `ContextDestroyed` once the realm
+    /// that created the FormData is disposed.
     fn files<'s>(&self, s: &Scope<'s>) -> JsResult<Object<'s>> {
-        self.wrapper.hidden(s, FILES)?.and_then(|v| v.as_object()).ok_or(JsError::ContextDestroyed)
+        if let Some(obj) = self.wrapper.hidden(s, FILES)?.and_then(|v| v.as_object()) {
+            return Ok(obj);
+        }
+        let owner = self.wrapper.get(s)?;
+        let array = s.array(&[])?;
+        array.set_prototype(s.null());
+        s.set_hidden(owner, FILES, array.value())?;
+        Ok(array)
     }
 
     /// Puts `file` in the next free slot of `files`. A fresh File wrapper goes into
@@ -77,7 +167,7 @@ impl FormDataData {
 
     /// A copy of the entry list, so no borrow is held while JS runs.
     fn copy_entries(&self) -> Vec<(String, Entry)> {
-        self.entries.borrow().clone()
+        self.entries.borrow().iter().flatten().cloned().collect()
     }
 
     /// Releases removed Files (best effort: the entries are already gone from the
@@ -195,7 +285,7 @@ pub(crate) fn is_submit_button(dom: &pyro_dom::Dom, id: pyro_dom::NodeId) -> boo
             Ok(pyro_dom::forms::InputType::Submit | pyro_dom::forms::InputType::Image)
         ),
         "button" => dom.button_is_submit(id),
-        _ => false,
+        _ => dom.has_submit_behavior(id) && dom.is_form_associated(id),
     }
 }
 
@@ -240,7 +330,10 @@ impl JsClass for FormDataIterator {
                     None => it.target.get(s)?,
                 };
                 let d = s.unwrap::<FormData>(target.value()).ok_or(JsError::ContextDestroyed)?;
-                let entry = d.entries.borrow().get(it.index.get()).cloned();
+                if d.live_count.get() != d.entries.borrow().len() {
+                    d.compact();
+                }
+                let entry = d.entries.borrow().get(it.index.get()).and_then(Option::as_ref).cloned();
                 match entry {
                     Some((name, e)) => {
                         it.index.set(it.index.get() + 1);
@@ -297,16 +390,16 @@ impl JsClass for FormData {
     type Parent = NoParent;
     fn define(def: &mut ClassDef<Self>) {
         def.constructor(0, |s, nt, a| {
-            // The wrapper needs an identity (the payload finds its own wrapper again
-            // through the realm's identity map) and the hidden array must exist
-            // before any File wrapper is created.
             let page = crate::target::page_of(s)?;
             let identity = page.event_identity(page.next_event_id());
             let data = FormDataData::new(WrapperRef::new(s, identity));
+            let form = a.get(0);
+            if form.is_undefined() {
+                return s.wrap_new::<FormData>(data, nt, Some(identity));
+            }
             let files = s.array(&[])?;
             files.set_prototype(s.null());
-            let form = a.get(0);
-            if !form.is_undefined() {
+            {
                 let node = s.unwrap::<crate::node::Node>(form).map(|n| n.id);
                 let is_form = node.is_some_and(|id| {
                     page.dom.borrow().element(id).is_ok_and(|e| e.is_html() && *e.local_name() == *"form")
@@ -348,16 +441,26 @@ impl JsClass for FormData {
                     // Files keep their identity.
                     Some(crate::formdata::EntryList::FormData(fd)) => {
                         let src = s.unwrap::<FormData>(fd.value()).ok_or(JsError::ContextDestroyed)?;
-                        let src_files = src.files(s)?;
+                        let mut src_files: Option<Object<'_>> = None;
                         let mut list = Vec::new();
                         for (name, e) in src.copy_entries() {
                             let e = match e {
                                 Entry::Text(t) => Entry::Text(t),
-                                Entry::File(slot) => Entry::File(data.store(&files, src_files.get_index(slot)?)?),
+                                Entry::File(slot) => {
+                                    let sf = match src_files {
+                                        Some(f) => f,
+                                        None => {
+                                            let f = src.files(s)?;
+                                            src_files = Some(f);
+                                            f
+                                        }
+                                    };
+                                    Entry::File(data.store(&files, sf.get_index(slot)?)?)
+                                }
                             };
                             list.push((name, e));
                         }
-                        *data.entries.borrow_mut() = list;
+                        data.replace_all(list);
                     }
                 }
             }
@@ -369,7 +472,7 @@ impl JsClass for FormData {
             a.require(2, "FormData.append")?;
             let name = dom_string(a.get(0))?;
             let e = entry_value(s, d, a.get(1), a.opt(2))?;
-            d.entries.borrow_mut().push((name, e));
+            d.push_entry(name, e);
             Ok(s.undefined())
         });
         def.method("set", 2, |s, d, a| {
@@ -380,67 +483,120 @@ impl JsClass for FormData {
             let mut removed = Vec::new();
             {
                 let mut list = d.entries.borrow_mut();
-                match list.iter().position(|(n, _)| *n == name) {
-                    Some(first) => {
-                        if let Entry::File(slot) = std::mem::replace(&mut list[first].1, e) {
-                            removed.push(slot);
+                let mut index = d.index.borrow_mut();
+                match index.get_mut(&name) {
+                    Some(Slots::One(slot)) => {
+                        let first = *slot;
+                        if let Some((_, old_entry)) = list[first].as_mut() {
+                            if let Entry::File(fslot) = std::mem::replace(old_entry, e) {
+                                removed.push(fslot);
+                            }
                         }
-                        let mut i = 0;
-                        list.retain(|(n, old)| {
-                            let keep = *n != name || i == first;
-                            if !keep {
-                                if let Entry::File(slot) = old {
-                                    removed.push(*slot);
+                    }
+                    Some(Slots::Many(slots)) => {
+                        let first = slots[0];
+                        if let Some((_, old_entry)) = list[first].as_mut() {
+                            if let Entry::File(fslot) = std::mem::replace(old_entry, e) {
+                                removed.push(fslot);
+                            }
+                        }
+                        let mut drop_count = 0usize;
+                        for &slot in &slots[1..] {
+                            if let Some((_, old)) = list[slot].take() {
+                                drop_count += 1;
+                                if let Entry::File(fslot) = old {
+                                    removed.push(fslot);
                                 }
                             }
-                            i += 1;
-                            keep
-                        });
+                        }
+                        d.live_count.set(d.live_count.get() - drop_count);
+                        index.insert(name, Slots::One(first));
                     }
-                    None => list.push((name, e)),
+                    None => {
+                        let pos = list.len();
+                        list.push(Some((name.clone(), e)));
+                        index.insert(name, Slots::One(pos));
+                        d.live_count.set(d.live_count.get() + 1);
+                    }
                 }
             }
+            d.compact_if_sparse();
             d.release(s, &removed);
             Ok(s.undefined())
         });
         def.method("delete", 1, |s, d, a| {
-            let name = name_arg(&a, "FormData.delete")?;
-            let mut removed = Vec::new();
-            d.entries.borrow_mut().retain(|(n, e)| {
-                if *n != name {
-                    return true;
+            with_arg_str(&a, 0, "FormData.delete", |name| {
+                let existing = d.index.borrow_mut().remove(name);
+                let Some(slots) = existing else {
+                    return Ok(s.undefined());
+                };
+                let mut removed = Vec::new();
+                {
+                    let mut entries = d.entries.borrow_mut();
+                    let mut take_slot = |slot: usize| {
+                        if let Some((_, e)) = entries[slot].take() {
+                            d.live_count.set(d.live_count.get() - 1);
+                            if let Entry::File(fslot) = e {
+                                removed.push(fslot);
+                            }
+                        }
+                    };
+                    match slots {
+                        Slots::One(slot) => take_slot(slot),
+                        Slots::Many(v) => {
+                            for slot in v {
+                                take_slot(slot);
+                            }
+                        }
+                    }
                 }
-                if let Entry::File(slot) = e {
-                    removed.push(*slot);
-                }
-                false
-            });
-            d.release(s, &removed);
-            Ok(s.undefined())
+                d.compact_if_sparse();
+                d.release(s, &removed);
+                Ok(s.undefined())
+            })
         });
         def.pure_method("get", 1, |s, d, a| {
-            let name = name_arg(&a, "FormData.get")?;
-            let found = d.entries.borrow().iter().find(|(n, _)| *n == name).map(|(_, e)| e.clone());
-            match found {
-                None => Ok(s.null()),
-                Some(e) => read_entry(s, d, &mut None, &e),
-            }
+            with_arg_str(&a, 0, "FormData.get", |name| {
+                let file_slot = {
+                    let index = d.index.borrow();
+                    let Some(idx) = index.get(name).and_then(Slots::first) else {
+                        return Ok(s.null());
+                    };
+                    let entries = d.entries.borrow();
+                    match entries[idx].as_ref().map(|(_, e)| e) {
+                        None => return Ok(s.null()),
+                        Some(Entry::Text(t)) => return Ok(s.string(t)),
+                        Some(Entry::File(slot)) => *slot,
+                    }
+                };
+                read_entry(s, d, &mut None, &Entry::File(file_slot))
+            })
         });
         def.pure_method("getAll", 1, |s, d, a| {
-            let name = name_arg(&a, "FormData.getAll")?;
-            let matching: Vec<Entry> =
-                d.entries.borrow().iter().filter(|(n, _)| *n == name).map(|(_, e)| e.clone()).collect();
-            let mut files = None;
-            let mut items = pyro_js::RootedVec::new();
-            for e in &matching {
-                let v = read_entry(s, d, &mut files, e)?;
-                items.push(s, v);
-            }
-            Ok(s.array(&items.iter(s).collect::<Vec<_>>())?.value())
+            with_arg_str(&a, 0, "FormData.getAll", |name| {
+                let matching: Vec<Entry> = {
+                    let index = d.index.borrow();
+                    let entries = d.entries.borrow();
+                    match index.get(name) {
+                        None => Vec::new(),
+                        Some(Slots::One(idx)) => entries[*idx].as_ref().map(|(_, e)| vec![e.clone()]).unwrap_or_default(),
+                        Some(Slots::Many(slots)) => slots
+                            .iter()
+                            .filter_map(|&idx| entries[idx].as_ref().map(|(_, e)| e.clone()))
+                            .collect(),
+                    }
+                };
+                let mut files = None;
+                let mut items = pyro_js::RootedVec::new();
+                for e in &matching {
+                    let v = read_entry(s, d, &mut files, e)?;
+                    items.push(s, v);
+                }
+                Ok(s.array(&items.iter(s).collect::<Vec<_>>())?.value())
+            })
         });
         def.pure_method("has", 1, |s, d, a| {
-            let name = name_arg(&a, "FormData.has")?;
-            Ok(s.boolean(d.entries.borrow().iter().any(|(n, _)| *n == name)))
+            with_arg_str(&a, 0, "FormData.has", |name| Ok(s.boolean(d.index.borrow().contains_key(name))))
         });
         // Argument 0 is the receiver, passed by the shims `install` puts on the
         // prototype (native methods do not see `this`).
@@ -466,7 +622,7 @@ fn fill(s: &Scope<'_>, data: &FormDataData, files: &Object<'_>, entries: Vec<(St
         };
         list.push((name, e));
     }
-    *data.entries.borrow_mut() = list;
+    data.replace_all(list);
     Ok(())
 }
 
@@ -486,7 +642,7 @@ pub(crate) fn adopt_input_files(
     let files = d.files(s)?;
     for &(i, input, k) in sources {
         let Some(file) = crate::file::input_file_object(s, page, input, k)? else { continue };
-        let slot = match d.entries.borrow().get(i) {
+        let slot = match d.entries.borrow().get(i).and_then(Option::as_ref) {
             Some((_, Entry::File(slot))) => *slot,
             _ => continue,
         };
@@ -520,8 +676,9 @@ pub(crate) fn from_urlencoded<'s>(s: &Scope<'s>, bytes: &[u8]) -> JsResult<Value
     let page = crate::target::page_of(s)?;
     let identity = page.event_identity(page.next_event_id());
     let data = FormDataData::new(WrapperRef::new(s, identity));
-    *data.entries.borrow_mut() =
+    let list =
         url::form_urlencoded::parse(bytes).map(|(n, v)| (n.into_owned(), Entry::Text(v.into_owned()))).collect();
+    data.replace_all(list);
     let files = s.array(&[])?;
     files.set_prototype(s.null());
     let fd = s.wrap::<FormData>(data, Some(identity))?;
@@ -557,7 +714,7 @@ pub(crate) fn from_multipart<'s>(s: &Scope<'s>, bytes: &[u8], boundary: &str) ->
                 Entry::File(d.store(&files, file.value())?)
             }
         };
-        d.entries.borrow_mut().push((part.name, entry));
+        d.push_entry(part.name, entry);
     }
     Ok(fd.value())
 }

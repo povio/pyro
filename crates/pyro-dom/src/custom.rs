@@ -502,6 +502,7 @@ impl Dom {
         if track_href && old_href.as_deref() != crate::blob_hyperlinks::hyperlink_href(e) {
             self.capture_hyperlink_blob(i);
         }
+        self.radio_index_add(i);
         self.resummarize(i);
         self.note_inline_handlers(i);
         self.note_inline_style(i);
@@ -516,6 +517,7 @@ impl Dom {
             if self.n(i).element().is_some_and(|e| e.attrs.iter().any(|a| a.name == *name)) {
                 continue;
             }
+            self.bump();
             self.append_attr(i, name.clone(), value);
         }
         Ok(())

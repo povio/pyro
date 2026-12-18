@@ -275,15 +275,29 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
     /// box's `-webkit-box-align` aligns it): Blink's `LayoutDeprecatedFlexibleBox`.
     #[cfg(feature = "servo")]
     fn adjust_for_webkit_box_child(&mut self, layout_parent_style: &ComputedValues) {
+        use crate::values::generics::NonNegative;
         use crate::values::specified::align::SelfAlignment;
+        use crate::values::specified::position::FlexDirection;
+        use crate::values::computed::Size;
         if !layout_parent_style.flags.contains(ComputedValueFlags::IS_WEBKIT_BOX) {
             return;
         }
         let flex = self.style.get_box().slow_clone__webkit_box_flex();
+        let row = matches!(
+            layout_parent_style.get_position().slow_clone_flex_direction(),
+            FlexDirection::Row | FlexDirection::RowReverse
+        );
         let pos = self.style.mutate_position();
         pos.set_flex_grow(flex);
         pos.set_flex_shrink(flex);
         pos.set_align_self(SelfAlignment::auto());
+        if row {
+            if matches!(pos.min_width, Size::Auto) {
+                pos.set_min_width(Size::LengthPercentage(NonNegative(crate::Zero::zero())));
+            }
+        } else if matches!(pos.min_height, Size::Auto) {
+            pos.set_min_height(Size::LengthPercentage(NonNegative(crate::Zero::zero())));
+        }
     }
 
     /// CSS 2.1 section 9.7:

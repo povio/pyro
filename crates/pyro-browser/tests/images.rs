@@ -775,3 +775,22 @@ fn detached_invalid_url_image_fires_error_after_reconcile_and_gc() {
     settle(&mut thread);
     assert_eq!(eval(&thread, page, "String(globalThis.done)"), "true");
 }
+
+#[test]
+fn pending_decode_rejects_when_iframe_is_removed() {
+    let (mut thread, page, loader) = setup(
+        "<!doctype html><iframe id='f'></iframe>\
+         <script>\
+         globalThis.out = 'pending';\
+         const f = document.getElementById('f');\
+         const img = f.contentDocument.createElement('img');\
+         img.src = '/a.png';\
+         img.decode().then(() => { globalThis.out = 'ok'; }, e => { globalThis.out = e.name; });\
+         f.remove();\
+         </script>",
+    );
+    loader.insert_bytes("http://site.test/a.png", "image/png", &png(2, 2), Duration::from_millis(50));
+    thread.browser.navigate(page, NavigateOpts::address_bar("http://site.test/")).unwrap();
+    settle(&mut thread);
+    assert_eq!(eval(&thread, page, "globalThis.out"), "EncodingError");
+}

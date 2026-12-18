@@ -736,6 +736,9 @@ pub(crate) fn collect_layout_children(
 /// (`NodeFlags::RUNS_IN`). Any other run-in box is the block box its style says.
 fn resolve_run_ins(doc: &mut BaseDocument, container: NodeId) {
     use style::values::specified::box_::Display as StyloDisplay;
+    if !doc.has_run_in_styles && doc.run_in_targets.is_empty() {
+        return;
+    }
     // (An anonymous block holds other boxes' children: the run-in it may hold is decided by its
     // own parent.)
     if doc.nodes[container].is_anonymous() {
@@ -1340,14 +1343,9 @@ fn collect_layout_children_with_wrap(
 
         #[cfg(feature = "svg")]
         if matches!(tag_name, "svg") {
-            // pyro: noting whether the source depends on the root's laid-out size
-            // (`SvgImageData::viewport_dependent`)
-            let (source, viewport_dependent) = doc.get_node(container_node_id).unwrap().svg_source_for_viewport(None, Some(&doc.stylist));
+            let dims = crate::node::SvgIntrinsicDimensions::from_element(el);
             doc.viewport_svgs.borrow_mut().remove(&container_node_id);
             doc.unfiltered_svgs.borrow_mut().remove(&container_node_id);
-            let outer_html = doc.with_svg_sprites(source);
-            // pyro: with the resources it references in the page's other `<svg>`s.
-            let outer_html = doc.with_root_svg_view(container_node_id, doc.with_cross_svg_references(outer_html));
 
             // Remove contruction damage from subtree
             // pyro: but for the content of its `<foreignObject>`s, which are boxes of their own:
@@ -1364,33 +1362,15 @@ fn collect_layout_children_with_wrap(
                 doc.svg_foreign_objects.insert(container_node_id, foreign_objects);
             }
 
-            match crate::util::parse_svg_resources(outer_html.as_bytes(), Some(&doc.svg_images), &doc.raster_budget) {
-                Ok(mut svg) => {
-                    // pyro: without a `viewBox` its content is laid out in its CSS box
-                    // (`SvgImageData::sized`, at paint).
-                    if svg.intrinsic_dimensions.view_box.is_none() {
-                        svg.inline_source = crate::util::SvgSource::copy(&outer_html, &doc.raster_budget);
-                    }
-                    svg.viewport_dependent = viewport_dependent;
-                    doc.get_node_mut(container_node_id)
-                        .unwrap()
-                        .element_data_mut()
-                        .unwrap()
-                        .special_data =
-                        SpecialElementData::Image(Box::new(crate::node::ImageData::Svg(svg)));
-                }
-                Err(err) => {
-                    #[cfg(feature = "tracing")]
-                    tracing::warn!(
-                        node_id = ?container_node_id,
-                        html = outer_html,
-                        error = ?err,
-                        "SVG parse failed",
-                    );
-                    #[cfg(not(feature = "tracing"))]
-                    let _ = err;
-                }
-            };
+            // Defer `svg_source_for_viewport` + `usvg::Tree` parsing until painting or
+            // explicit `usvg::Tree` access (`BaseDocument::ensure_inline_svgs`).
+            doc.get_node_mut(container_node_id)
+                .unwrap()
+                .element_data_mut()
+                .unwrap()
+                .special_data =
+                SpecialElementData::Image(Box::new(crate::node::ImageData::InlineSvgPending(dims)));
+            doc.dirty_inline_svgs.insert(container_node_id);
             return;
         }
 
@@ -1669,6 +1649,9 @@ fn collect_layout_children_with_wrap(
                     container_node_id,
                     needs_wrap: text_item_needs_wrap,
                 });
+                if doc.first_line_styles {
+                    super::first_line::style_node_for(doc, container_node_id);
+                }
                 return push_hoisted_children_and_pseudos(doc, container_node_id, out, wrap);
             }
 
@@ -1921,6 +1904,7 @@ fn sync_generated_children(
     if let Some((text, child)) = single {
         if let Some(data) = doc.nodes[child].text_data_mut() {
             data.content = text;
+            doc.bump_text_content_version();
             return true;
         }
     }
@@ -1959,6 +1943,7 @@ fn sync_generated_children(
                     rare.content_image = Some((url.clone(), f32::from_bits(*density)));
                     rare.content_image_options = options.clone();
                 }
+                doc.record_image_owner_with_parent(child);
                 doc.load_generated_image(child, url, options);
                 child
             }

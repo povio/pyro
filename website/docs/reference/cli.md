@@ -1,55 +1,47 @@
 # CLI
 
-The `pyro` command ships in the npm package `@povio/pyro` (its `bin`, alongside the `pyro-agent-browser` compatibility alias). It has three parts: the native browser binary (`version`, `run-js`, `serve`, `fetch`, plus the full `agent-browser`-compatible CLI `open`, `snapshot`, `click`, `fill`, `eval`, `screenshot`, `batch`, `sessions`, `close`, …), two commands written in TypeScript that run under Node.js 22+ or Bun (`mcp`, `profile login/list/show/delete`), and two test runners written in TypeScript that need [Bun](https://bun.sh) (`run`, `e2e`).
+The `pyro` binary (with `pyro-agent-browser` alias) ships in `@povio/pyro` and combines the native Rust browser binary with Node.js 22+/Bun (`mcp`, `profile`, `video`) and Bun-only (`run`, `e2e`) commands.
 
 ```sh
 bunx pyro <command> [options]
-# or, installed in a project
-bun add -d @povio/pyro
+# or installed locally:
 ./node_modules/.bin/pyro <command> [options]
 ```
 
-| Command | What it does | Runs on |
+| Command | Purpose | Runtime |
 | --- | --- | --- |
-| [`open`, `snapshot`, `click`, `fill`, `eval`, …](/scraping/agents) | `agent-browser`-compatible CLI backed by an auto-starting per-session Rust daemon | native binary |
-| [`version`](#version) | Prints the version and engine capabilities | native binary |
-| [`run-js`](#run-js) | Runs standalone JavaScript in an `about:blank` page until idle (formerly `eval`) | native binary |
-| [`serve`](#serve) | CDP server over WebSocket | native binary |
-| [`fetch`](#fetch) | Loads a URL (scripts run) and prints the DOM after `load` | native binary |
-| [`mcp`](#pyro-mcp) | MCP server that gives an AI agent a browser | Node.js or Bun |
-| [`profile`](#profile) | Stored identities (`login`/`show` in TS; `load`/`save` in native session daemon) | Node.js/Bun + native |
-| [`run`](#run) | Playwright-style test runner (`playwright test` replacement) | Bun |
-| [`e2e`](#e2e) | One-process runner for `@povio/pyro/e2e` specs | Bun |
-| `help`, `--help`, `-h`, no command | Prints the usage summary: the native binary's commands, then the npm package's | native binary |
+| [`open`, `snapshot`, `click`, `fill`, `eval`, …](/scraping/agents) | `agent-browser`-compatible CLI backed by a per-session daemon | Native |
+| [`version`](#version) | Print version and JavaScriptCore capabilities | Native |
+| [`run-js`](#run-js) | Run standalone JS in `about:blank` until idle (formerly `eval`) | Native |
+| [`serve`](#serve) | Start the CDP WebSocket server | Native |
+| [`fetch`](#fetch) | Load a URL, run scripts, print DOM after `load` | Native |
+| [`mcp`](#pyro-mcp) | Start an MCP server for AI agents | Node 22+ / Bun |
+| [`profile`](#profile) | Manage stored auth identities (`login`, `list`, `show`, `delete`) | Node 22+ / Bun |
+| [`video`](#video) | Render narrated walkthrough MP4s from JSON scripts | Node 22+ / Bun |
+| [`run`](#run) | Playwright-compatible test runner (`@povio/pyro/wright`) | Bun |
+| [`e2e`](#e2e) | Single-process runner for `@povio/pyro/e2e` specs | Bun |
+| `help`, `--help`, `-h` | Print native and npm package usage summary | Native |
 
-## How the npm `pyro` command dispatches {#dispatch}
+## Dispatch and binary resolution {#dispatch}
 
-The npm `bin` is a small Node/Bun script (`dist/cli.js`):
+`dist/cli.js` runs `mcp`, `profile`, and `video` in-process (Node 22+ or Bun), runs `run` and `e2e` in Bun (re-launching via `bun` on `PATH`, or exiting `1` with `pyro <cmd>: needs Bun (https://bun.sh) on PATH`), and forwards all other commands and `SIGINT`/`SIGTERM`/`SIGHUP` directly to the native binary.
 
-- `mcp` and `profile` run in-process, under Node.js or Bun.
-- `run` and `e2e` run in-process when the script runs under Bun. Under Node it re-launches itself with `bun` on `PATH`; with no Bun it prints `pyro run: needs Bun (https://bun.sh) on PATH` (or `pyro e2e: …`) and exits 1.
-- Every other command is forwarded, arguments unchanged, to the native binary. `SIGINT`, `SIGTERM` and `SIGHUP` are forwarded to it, and its exit code (or signal) becomes the wrapper's.
-
-The native binary is chosen in this order:
-
+Native binary lookup order:
 1. `$PYRO_BIN` ([env](/reference/env#pyro-bin)).
-2. A `pyro` file next to the package directory (the layout of a release archive).
-3. The bundled binary `native/<platform>-<arch>/pyro` (`darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`).
+2. A `pyro` binary adjacent to the package directory (release archive layout).
+3. Bundled `native/<platform>-<arch>/pyro` (`darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`).
 
-On any other platform it fails with: `Pyro has no bundled browser for <platform>-<arch>. The browser supports macOS 14+ and Linux (glibc 2.39+) on arm64 and x64. Use Pyro.connect() for a remote browser, or set PYRO_BIN.` On a supported platform whose binary is missing from the package it fails with `Missing bundled browser: <path>. Reinstall @povio/pyro or set PYRO_BIN to a built browser.` Either error prints as `pyro: <message>` and exits 1. See [Platforms and limits](/guide/platforms).
+Unsupported platforms fail with `pyro: Pyro has no bundled browser for <platform>-<arch>. ...`; missing bundled binaries fail with `pyro: Missing bundled browser: <path>. ...` (exit `1`). See [Platforms and limits](/guide/platforms).
 
 ## Exit codes {#exit-codes}
 
-Native commands:
-
-| Code | Meaning |
-| --- | --- |
-| `0` | Success (`help` too) |
-| `1` | Runtime failure: engine or page creation failed; `eval`: an uncaught exception or unhandled promise rejection; `fetch`: the navigation failed; `serve`: could not bind or start (a `--fork` template that fails to start) |
-| `2` | Usage error: unknown command, unknown or malformed option, unreadable `eval` file; `serve --fork` on a build without fork support |
-| `124` | `eval` / `fetch`: the `--timeout-ms` deadline passed |
-
-`run` and `e2e` exit `0` when every test passed, `1` on any failure, and `2` on a usage error. `e2e` interrupted by a signal exits `128 + signal` (130 for `SIGINT`). `mcp` and `profile` exit `2` on a usage error; `profile` exits `1` when a command failed (a sign-in that did not complete, for example).
+| Code | Native commands | `run`, `e2e`, `mcp`, `profile` |
+| --- | --- | --- |
+| `0` | Success (including `help`) | All tests passed / success (`run` empty shard exits `0`) |
+| `1` | Runtime/JS error (`run-js`), failed nav (`fetch`), or start error (`serve`) | Test/hook/load failure (`run`, `e2e`), no tests, or failed `profile` action |
+| `2` | Usage error, bad option, unreadable file, `--fork` on non-fork build | Usage error (`pyro <cmd>: ...`) |
+| `124` | `--timeout-ms` exceeded (`run-js`, `fetch`) | — |
+| `128+sig` | Forwarded signal | `e2e` interrupted by signal (`130` for `SIGINT`) |
 
 ## version {#version}
 
@@ -57,223 +49,161 @@ Native commands:
 pyro version      # or: pyro --version
 ```
 
-Prints the version and what the linked JavaScriptCore supports:
-
 ```text
 pyro X.Y.Z
 engine: JavaScriptCore; capabilities: Capabilities { weak_refs: true, modules: true, import_maps: true, typed_modules: true, unhandled_rejections: true, termination: true, hidden_properties: true, proxy_targets: true, object_global_context: true, fork: true, global_constants: true }
 ```
 
-`fork: true` means the binary supports [`serve --fork`](/reference/serve#fork); the `e2e` runner checks this line before it adds `--fork`.
+`fork: true` indicates [`serve --fork`](/reference/serve#fork) support (`pyro e2e` checks this before adding `--fork`).
 
 ## run-js {#run-js}
 
-```text
+Runs standalone JS in a fresh `about:blank` page (opaque origin; cross-origin `fetch()`/XHR/`import()` require CORS; network on since >0.0.33) until no task, timer, or request remains. Use `pyro eval <expr>` for persistent browser sessions.
+
+```sh
 pyro run-js [--timeout-ms N] (-e CODE | FILE | -)
 ```
 
-Runs standalone JavaScript in a fresh `about:blank` page, then keeps the event loop running until no task, timer or request is left, or the deadline passes. (For evaluating JavaScript inside a persistent browser session, use `pyro eval <expr>`.)
+| Option | Default | Description |
+| --- | --- | --- |
+| `--timeout-ms N` | `30000` | Overall watchdog deadline in ms (terminates loops; exits `124`). |
+| `-e CODE` | — | Inline JS source (reported as `eval.js`). |
+| `FILE` | — | Read JS from file (last source wins; unknown flags treated as file paths). |
+| `-` | — | Read source from stdin (reported as `stdin.js`). |
 
-The network is on: `fetch()`, XHR and `import()` work, and the run waits for their responses. The page's origin is opaque (`about:blank`), so a response from another origin needs CORS headers, as in a browser. Releases up to 0.0.33 set up no network for `eval`. To load a page, use [`fetch`](#fetch) or [`serve`](#serve).
-
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--timeout-ms N` | integer (ms) | `30000` | Deadline for the evaluation and everything it schedules. Covers the first evaluation too: a watchdog terminates running JavaScript (loops included). Exceeding it exits `124`. |
-| `-e CODE` | string | | The source to run (reported as `eval.js`). |
-| `FILE` | path | | Read the source from a file (reported under its path). |
-| `-` | | | Read the source from standard input (reported as `stdin.js`). |
-
-Exactly one source is needed; if several are given the last wins. Any other argument is taken as a file path (so `eval --help` reports `--help: No such file or directory`).
-
-Output: `console.log`/`info`/`debug` go to stdout; `console.error`, `warn` and `assert` go to stderr. Strings print as-is and objects as JSON. An uncaught exception prints `Uncaught <message>` and its stack to stderr; an unhandled rejection prints `Unhandled promise rejection: <message>`. Either makes the exit code `1`, but the run still continues until idle.
+`console.log`/`info`/`debug` write to stdout; `console.error`/`warn`/`assert`, uncaught exceptions, and unhandled rejections write to stderr and set exit code `1` (execution still runs until idle).
 
 ```sh
-pyro eval -e 'console.log(1 + 1, { a: 1 }); setTimeout(() => console.log("later"), 10)'
-# 2 {"a":1}
-# later
-
-echo 'console.log(navigator.userAgent)' | pyro eval -
-# Mozilla/5.0 (compatible; pyro/X.Y.Z)
-
-pyro eval --timeout-ms 100 -e 'setInterval(() => {}, 10)'
-# pyro: timed out after 100 ms   (exit 124)
+pyro run-js -e 'console.log(1 + 1, { a: 1 }); setTimeout(() => console.log("later"), 10)'
+echo 'console.log(navigator.userAgent)' | pyro run-js -
 ```
 
 ## serve {#serve}
 
-```text
-pyro serve [OPTIONS]
-```
-
-Starts the CDP server: Chrome DevTools Protocol over WebSocket on `ws://HOST:PORT/` (default `ws://127.0.0.1:9222/`), with `GET /json/version` and `GET /json/list`. This is what `Pyro.launch()`, the Playwright drop-in, Puppeteer and raw CDP clients connect to. It runs until killed (or until `--parent-pid` exits).
+Starts the CDP WebSocket server (`ws://127.0.0.1:9222/`, with `GET /json/version` and `GET /json/list`) until killed or `--parent-pid` exits. See [serve options](/reference/serve) for all flags and `pyro serve --help`.
 
 ```sh
 pyro serve --port 9222
 pyro serve --fork --static http://app.test=./dist --prepare http://app.test/
 ```
 
-Every option, with types, defaults and environment equivalents, is in [serve options](/reference/serve). `pyro serve --help` prints the same list for the installed version.
-
-On start it logs to stderr (unless `--log-level` is above `info`):
-
-```text
-pyro: CDP server listening on ws://127.0.0.1:9222/
-pyro: CDP server listening on ws://127.0.0.1:9222/ (fork mode)
-```
+Logs `pyro: CDP server listening on ws://127.0.0.1:9222/` (plus `(fork mode)` when `--fork` is active) to stderr unless `--log-level` is above `info`.
 
 ## fetch {#fetch}
 
-```text
+Loads `URL` with network and scripts enabled, waits for `load`, and prints the serialized DOM to stdout ([guide](/scraping/fetch)). Has no `--help`.
+
+```sh
 pyro fetch [--dump html|none] [--wait-ms N] [--timeout-ms N] [--bytecode-cache DIR] URL
 ```
 
-Loads `URL` with the network enabled, runs its scripts, waits for the `load` event, and prints the serialized DOM to stdout.
+| Option | Default | Description |
+| --- | --- | --- |
+| `URL` | required | `http:`, `https:`, `data:`, or `file:` URL. Failed navigation prints `pyro: <url>: <error>` and exits `1`. |
+| `--dump html\|none` | `html` | `html`: print doctype + root `outerHTML`; `none`: exit code only. |
+| `--wait-ms N` | `0` | Wait after `load` until idle or `N` ms (capped by `--timeout-ms`). |
+| `--timeout-ms N` | `30000` | Overall deadline in ms (exits `124` if exceeded). |
+| `--bytecode-cache DIR` | `$PYRO_BYTECODE_CACHE`, else off | Persist compiled bytecode in `DIR` across runs (>0.0.33; [`--bytecode-cache`](/reference/serve#bytecode-cache)). |
 
-| Option | Type | Default | Description |
-| --- | --- | --- | --- |
-| `URL` | URL | required | `http:`, `https:`, `data:` or `file:` (exactly one; an argument starting with `-` is an option). |
-| `--dump html\|none` | enum | `html` | `html`: print `<!DOCTYPE html>` (when the document has a doctype) and the `outerHTML` of the root element. `none`: print nothing (exit code only). |
-| `--wait-ms N` | integer (ms) | `0` | After `load`, keep running the page until it is quiet (no queued task, no timer, no request in flight) or `N` ms pass, then dump. A page that polls never becomes quiet and is dumped after `N` ms. Releases up to 0.0.33 did not wait for requests; see [fetch](/scraping/fetch#wait-ms). Bounded by `--timeout-ms`. |
-| `--timeout-ms N` | integer (ms) | `30000` | Overall deadline. If `load` has not fired by then, or the wait runs past it, the command exits `124`. |
-| `--bytecode-cache DIR` | path | `$PYRO_BYTECODE_CACHE`, else off | Keep the bytecode of the page's scripts and modules in `DIR` and load it from there in later runs, as [`serve --bytecode-cache`](/reference/serve#bytecode-cache) does. The command writes what it compiled before it exits. A directory that cannot be used prints `pyro: --bytecode-cache <dir>: <error>` and exits `2`. Newer than 0.0.33. |
-
-Console output of the page goes to stdout/stderr as for [`run-js`](#run-js). A failed navigation prints `pyro: <url>: <error>` (for example `net::ERR_CONNECTION_REFUSED`) and exits `1`. `fetch` has no `--help` (it is a usage error). When the reader of stdout goes away (`pyro fetch URL | head -1`), the command ends at once, quietly, with status `0`.
-
-```sh
-pyro fetch https://example.com > page.html
-pyro fetch --wait-ms 2000 https://spa.example.com/
-pyro fetch --dump none https://example.com && echo reachable
-```
-
-See [One-off fetches](/scraping/fetch) for recipes.
+Exits `0` immediately if stdout closes early (`pyro fetch URL | head -1`).
 
 ## mcp {#pyro-mcp}
 
-```text
-pyro mcp [options]
-```
-
-Starts a [Model Context Protocol](https://modelcontextprotocol.io) server that gives an AI agent (Claude Code, Cursor, Codex and other MCP clients) a Pyro browser: tools to navigate, read the page as an accessibility snapshot, click, type, take screenshots and print PDFs. It speaks MCP over stdio by default and over Streamable HTTP with `--port`. It runs under Node.js 22+ or Bun and launches its own browser unless `--ws` is given. Newer than 0.0.33.
-
-The flags, the tools and the client configuration are in [AI agents: MCP and tool calling](/scraping/agents). `pyro mcp --help` prints the flags of the installed version. A usage error prints `pyro mcp: <message>` and exits `2`.
+Starts an MCP server (Node 22+ or Bun; newer than 0.0.33) over stdio or Streamable HTTP (`--port`), launching a browser unless `--ws` is passed. See [AI agents](/scraping/agents) or `pyro mcp --help`.
 
 ```sh
-pyro mcp                                  # stdio, for an MCP client that starts it
-pyro mcp --port 8931                      # Streamable HTTP on 127.0.0.1
-pyro mcp --profile work --allowed-origins https://app.example.com
+pyro mcp --port 8931 --profile work --allowed-origins https://app.example.com
 ```
 
 ## profile {#profile}
 
-```text
+Manages stored `storageState` sessions and identity files for `pyro mcp --profile` (Node 22+ or Bun; newer than 0.0.33; [guide](/scraping/agents#stored-identities)). Accepts `--name=value`.
+
+```sh
 pyro profile login <name> --url <url> [options]
 pyro profile list [--json]
 pyro profile show <name> [--json]
 pyro profile delete <name> [--all]
 ```
 
-Manages the stored identities that `pyro mcp --profile <name>` and the agent tools load: a saved session (cookies and `localStorage`, in Playwright's `storageState` format) and, optionally, an identity file (user agent, proxy, locale, viewport). A person signs an identity in, not the agent. These are files in a directory of yours, not the [profiles](/guide/profiles) a server boots pages for. It runs under Node.js 22+ or Bun. Newer than 0.0.33. Guide: [Stored identities](/scraping/agents#stored-identities).
-
-| Command | What it does |
-| --- | --- |
-| `login <name> --url <url>` | Reads a sign-in link (typed without echo, or from stdin), opens it in a fresh headless context, waits until the sign-in completes, checks the session in a second fresh context, and saves it to `<profile-dir>/<name>.json` (mode 600). The link is never printed or stored. |
-| `list` | The stored identities: sites, cookie counts, expiries. |
-| `show <name>` | One identity, without secrets: files, origins, counts, expiries. |
-| `delete <name> [--all]` | Deletes the saved session. `--all` deletes the identity file too. |
-
-| Option | Value | Default | Description |
-| --- | --- | --- | --- |
-| `--profile-dir <dir>` | path | `~/.pyro/profiles` | Where the identities live. |
-| `--json` | flag | | `list` and `show` print JSON (still without secrets). |
-| `--url <url>` | URL | required for `login` | The app's start URL. It is opened once signed in, to save its `localStorage` and to check the session, now and each time the identity is loaded. |
-| `--identity <file>` | path | `<name>.identity.json` in the profile directory, when it exists | How the identity looks: `userAgent`, `proxy`, `locale`, `timezoneId`, `viewport`, `deviceScaleFactor` and so on. A file given here is saved to the profile directory under that name. |
-| `--wait-for-url <pattern>` | glob or `/regex/` | | `login`: the sign-in is done when the URL matches. |
-| `--wait-for-selector <css>` | selector | | `login`: the sign-in is done when this element shows. Without either wait option, it is done when the page left the link and the network is idle. |
-| `--timeout <ms>` | integer | `60000` | `login`: how long the sign-in may take. |
-| `--ws <url>` | URL | launch one | `login`: use a running `pyro serve`. |
-| `-h`, `--help` | flag | | Print the usage and exit `0`. |
-
-Options also take the `--name=value` form. A usage error prints `pyro profile: <message>` (or `pyro profile <command>: <message>`) and exits `2`; a command that fails exits `1`.
+| Subcommand / Option | Default | Description |
+| --- | --- | --- |
+| `login <name> --url <url>` | — | Opens sign-in link headless, verifies session, saves `<dir>/<name>.json` (`0600`). |
+| `list` / `show <name>` | — | Show stored identities, origins, cookie counts, and expiries without secrets. |
+| `delete <name> [--all]` | — | Delete saved session; `--all` also deletes `<name>.identity.json`. |
+| `--profile-dir <dir>` | `~/.pyro/profiles` | Directory storing session and identity files. |
+| `--json` | off | Output JSON for `list` and `show` (secrets omitted). |
+| `--url <url>` | required (`login`) | App start URL opened post-login to save `localStorage` and validate session. |
+| `--identity <file>` | `<name>.identity.json` | Identity JSON (`userAgent`, `proxy`, `locale`, `timezoneId`, `viewport`, `deviceScaleFactor`). |
+| `--wait-for-url <pattern>` | — | `login`: finish when URL matches glob or `/regex/`. |
+| `--wait-for-selector <css>` | — | `login`: finish on selector (default: navigation off link + network idle). |
+| `--timeout <ms>` | `60000` | `login` timeout in ms. |
+| `--ws <url>` | launch browser | `login`: connect to an existing `pyro serve`. |
 
 ## run {#run}
 
-```text
-pyro run [options] [test-filter...]
-```
-
-Runs tests written against `@povio/pyro/wright` the way `playwright test` does: it reads the config, finds each project's test files (`testDir`, `testMatch`, `testIgnore`), adds the projects they depend on (`dependencies`, and the `teardown` projects of those), starts `webServer`s and runs `globalSetup` once, then runs the files with `bun test` in worker processes, one browser per worker. A project starts once the projects it depends on have finished, and does not run when one of them failed. Needs Bun. Guide: [Config and the test runner](/playwright/runner).
-
-| Option | Value | Default | Description |
-| --- | --- | --- | --- |
-| `-c`, `--config <file>` | path | `$PYRO_CONFIG`, else `$PLAYWRIGHT_CONFIG`, else `pyro.config.{ts,mts,mjs,js}`, else `playwright.config.{ts,mts,mjs,js}` in the working directory | Config file. Sets `PYRO_CONFIG` for the workers. |
-| `--project <name>` | string | all projects | Only this project and the projects it depends on (repeatable). Names match in any case, and `*` matches any text. Every name must match a project: otherwise it prints `pyro run: no project named "<name>" (projects: "<name>", …)` and exits `1`. |
-| `--no-deps` | flag | | Do not run the projects' dependencies. |
-| `-j`, `--workers <n\|n%>` | count or percentage of CPUs | the config's `workers`, else half the CPUs | Worker processes. |
-| `-g`, `--grep <regex>` | regex | | Only tests whose title path matches. |
-| `--grep-invert <regex>` | regex | | Skip tests whose title path matches. |
-| `--retries <n>` | integer | config's `retries` | Retries of a failing test (sets `PYRO_RETRIES`). |
-| `--timeout <ms>` | integer | config's `timeout` (30000) | Test timeout (sets `PYRO_TIMEOUT`). |
-| `-u`, `--update-snapshots [mode]` | `changed` \| `all` \| `missing` \| `none` | `changed` when the flag is given | Rewrite snapshots and screenshot baselines (sets `PYRO_UPDATE_SNAPSHOTS` to the mode). |
-| `--fully-parallel` | flag | config's `fullyParallel` | Run every file's tests in parallel across workers. |
-| `--shard <i/n>` | `i/n` | config's `shard` | Run part `i` of `n` of the tests, split as Playwright splits them: by test count, a file's tests together unless they are parallel. Dependencies run in full in each shard that needs them. A shard with no tests prints `pyro run: shard <i> of <n> has no tests` and exits `0`. See [Sharding](/playwright/runner#sharding). |
-| `-x` | flag | | Stop after the first failure (as `--max-failures=1`). |
-| `--max-failures <n>` | integer | | Stop after `n` failures (workers get `SIGTERM`). |
-| `--reporter <name>` | `list` \| `line` \| `dot` | `list` | Console reporter. |
-| `--list` | flag | | List the tests without running them (no browser, no web servers or global setup). With `--shard`, lists that part's tests. |
-| `-q`, `--quiet` | flag | | Do not print the tests' own output. |
-| `--headed`, `--debug`, `--ui` | flag | | Accepted; print `pyro run: <flag> has no effect (pyro is headless)`. |
-| `-h`, `--help` | flag | | Print the usage and exit `0`. |
-
-Options also take the `--name=value` form. Any other option prints `pyro run: unknown option <flag>` and the usage, and exits `2`. `test-filter` arguments are regular expressions; a file runs when its absolute or relative path matches any of them. With no files found the command prints `pyro run: no tests found` and exits `1`.
-
-The browser is `$PYRO_WS` when set (an already running `serve`), else each worker launches its own. Test output lines are prefixed `[wN]`; colors are off when stdout is not a TTY or `NO_COLOR` is set.
+Playwright-compatible test runner for `@povio/pyro/wright` suites using `bun test` workers (requires Bun; [guide](/playwright/runner)). Accepts `--name=value` and regex `test-filter` path args.
 
 ```sh
-pyro run                        # every project
 pyro run -j 8 --project chromium login
-pyro run -u all e2e/visual      # rewrite all baselines of matching files
-pyro run --shard 2/4            # part 2 of 4, one part per CI job
+pyro run --shard 2/4
 ```
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `-c`, `--config <file>` | `$PYRO_CONFIG`, `$PLAYWRIGHT_CONFIG`, `pyro.config.*`, `playwright.config.*` | Config file path (sets `PYRO_CONFIG`). |
+| `--project <name>` | all | Run matching project(s) (case-insensitive, `*` glob, repeatable) and their `dependencies`. |
+| `--no-deps` | off | Skip project dependencies. |
+| `-j`, `--workers <n\|n%>` | config or 50% CPUs | Worker count or CPU percentage. |
+| `-g`, `--grep <regex>` | — | Run tests whose title path matches regex. |
+| `--grep-invert <regex>` | — | Skip tests whose title path matches regex. |
+| `--retries <n>` | config | Override retry count (`PYRO_RETRIES`). |
+| `--timeout <ms>` | `30000` / config | Override test timeout (`PYRO_TIMEOUT`). |
+| `-u`, `--update-snapshots [mode]` | `changed` when set | Rewrite snapshots (`changed` \| `all` \| `missing` \| `none`; sets `PYRO_UPDATE_SNAPSHOTS`). |
+| `--fully-parallel` | config | Run tests in each file in parallel across workers. |
+| `--shard <i/n>` | config | Run shard `i` of `n` (dependencies run in full per needing shard; empty shard exits `0`). |
+| `-x`, `--max-failures <n>` | — | Stop after `1` (`-x`) or `n` failures (`SIGTERM` workers). |
+| `--reporter <name>` | `list` | Console reporter: `list` \| `line` \| `dot`. |
+| `--list` | off | List tests without launching browsers, webServers, or `globalSetup`. |
+| `-q`, `--quiet` | off | Suppress test stdout/stderr. |
+| `--headed`, `--debug`, `--ui` | — | Accepted no-ops (prints `has no effect (pyro is headless)`). |
+
+Uses `$PYRO_WS` if set, otherwise launches one browser per worker. Worker output is prefixed `[wN]` (`NO_COLOR` disables ANSI colors). No matching tests prints `pyro run: no tests found` and exits `1`.
 
 ## e2e {#e2e}
 
-```text
-pyro e2e [options] [path | dir | glob | filter ...]
-```
-
-Runs spec files written against `@povio/pyro/e2e` in one Bun process: tests of every file share one queue (up to `--concurrency` at a time, so cases of different files interleave) and one fork-mode browser, launched on first use and always closed. Needs Bun. Guide: [Suite runner](/e2e/runner).
-
-Without paths it runs every `*.test.*` / `*.spec.*` file (also `_test`/`_spec`; extensions `js`, `jsx`, `ts`, `tsx`, `mjs`, `cjs`, `mts`, `cts`) under the working directory, skipping `node_modules` and dot-directories. An argument that is a file, a directory or a glob (contains `*`, `?`, `[` or `{`) selects files; any other argument filters the spec paths by substring, as with `bun test`.
-
-| Option | Value | Default | Description |
-| --- | --- | --- | --- |
-| `-j`, `--concurrency <n>` | integer ≥ 1 | the CPU count | Tests at a time across all files. |
-| `--max-concurrency <n>` | integer ≥ 1 | unlimited | Tests of one file at a time (as `bun test`'s). |
-| `--timeout <ms>` | integer | `30000` | Default timeout of tests and hooks without their own. A step's own timeout (5000 ms) passes first, so a failing step reports its reason. |
-| `-t`, `--test-name-pattern <re>` | regex | | Only tests whose name (describes and test joined by spaces) matches. |
-| `--only` | flag | | Only tests and describes marked `.only`. |
-| `--shard <i>/<n>` | `i/n`, `1 ≤ i ≤ n` | | Run shard `i` of `n`. Files are split by `--timings` (longest first onto the least-loaded shard; files without a timing count as the average). |
-| `--timings <file>` | path | | Per-file durations, `{"version":1,"files":{"<path>":ms}}`. Without `--shard`, files start longest first. |
-| `--update-timings` | flag | | Write this run's per-file durations to `--timings` (needs it; skipped with `-t`, `--only` or a stopped run). |
-| `--setup <module>` | path | | Module exporting `setup()`, `browser(result)`, `teardown(result)` (or a default export with them). See [`Setup`](/reference/sdk#e2e-setup). |
-| `--preload <module>` | path | | Loaded before the specs; its top-level hooks apply to every test (repeatable). |
-| `--browser-arg <arg>` | string | | Extra `pyro serve` argument (repeatable), for example `--browser-arg=--static --browser-arg=http://app.test=./dist`. |
-| `--reporter junit` | `junit` \| `console` | `console` | Also write a JUnit report (needs `--reporter-outfile`). |
-| `--reporter-outfile <file>` | path | | Where the JUnit report goes. |
-| `--junit <file>` | path | | `--reporter junit --reporter-outfile <file>` in one. |
-| `-u`, `--update-snapshots` | flag | | Write screenshot baselines instead of comparing (sets `PYRO_UPDATE_SNAPSHOTS=1`). |
-| `--bail [n]` | integer | `1` when given | Stop after `n` failures. |
-| `-h`, `--help` | flag | | Print the usage and exit `0`. |
-
-Options also take the `--name=value` form.
-
-The browser it launches is `pyro serve --fork --cdp-max-connections <max(64, 4 × concurrency + 8)>` plus the setup module's `browser().args` and every `--browser-arg` (a `--cdp-max-connections` of yours replaces the computed one). If the binary's `version` does not report `fork: true` it warns `has no fork mode; every page boots its profile` and launches without `--fork`.
-
-Exit code: `1` when no spec files are found, no tests match, or any test, hook or file load failed (or a test did not run); else `0`. An empty shard exits `0`. On `SIGINT`/`SIGTERM`/`SIGHUP` it stops starting tests, closes the browser, runs `teardown`, and exits `128 + signal`; a second signal exits at once. `NODE_ENV` defaults to `test`.
+Single-process runner for `@povio/pyro/e2e` specs sharing one concurrency queue and one fork-mode browser (requires Bun; [guide](/e2e/runner)). Accepts `--name=value`; without paths, runs `*.{test,spec}.*` (and `_{test,spec}.*`) skipping `node_modules` and dotdirs.
 
 ```sh
-pyro e2e                                    # every spec under the cwd
-pyro e2e e2e/positions -t 'closes'          # one directory, matching names
+pyro e2e e2e/positions -t 'closes'
 pyro e2e --shard 2/4 --timings e2e/timings.json --junit reports/e2e.xml
-pyro e2e --setup e2e/setup.ts --browser-arg=--static --browser-arg=http://app.test=./dist
+```
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `-j`, `--concurrency <n>` | CPU count | Concurrent tests across all files (≥ 1). |
+| `--max-concurrency <n>` | unlimited | Max concurrent tests per file (≥ 1). |
+| `--timeout <ms>` | `30000` | Default test/hook timeout in ms. |
+| `-t`, `--test-name-pattern <re>` | — | Filter tests by full name (`describe` + `test`) regex. |
+| `--only` | off | Run only tests/describes marked `.only`. |
+| `--shard <i>/<n>` | — | Run shard `i` of `n` (`1 ≤ i ≤ n`), balanced using `--timings`. |
+| `--timings <file>` | — | JSON file (`{"version":1,"files":{"<path>":ms}}`); starts longest files first. |
+| `--update-timings` | off | Write run durations to `--timings` (skipped with `-t`, `--only`, or aborted runs). |
+| `--setup <module>` | — | Module exporting `setup()`, `browser()`, `teardown()`. See [`Setup`](/reference/sdk#e2e-setup). |
+| `--preload <module>` | — | Load global hooks before specs (repeatable). |
+| `--browser-arg <arg>` | — | Extra `pyro serve` arg (repeatable, e.g. `--browser-arg=--static`). |
+| `--reporter junit` | `console` | Also emit JUnit XML (requires `--reporter-outfile`). |
+| `--reporter-outfile <file>` | — | JUnit XML output path. |
+| `--junit <file>` | — | Shorthand for `--reporter junit --reporter-outfile <file>`. |
+| `-u`, `--update-snapshots` | off | Write screenshot baselines (`PYRO_UPDATE_SNAPSHOTS=1`). |
+| `--bail [n]` | `1` when set | Stop after `n` failures. |
+
+Launches `pyro serve --fork --cdp-max-connections <max(64, 4 * concurrency + 8)>` (unless `fork: false`, or `--cdp-max-connections` is overridden) plus `setup.browser().args` and `--browser-arg`. Sets `NODE_ENV=test` if unset.
+
+## video {#video}
+
+Renders narrated, sentence-captioned FHD/QHD/4K walkthrough MP4s from a JSON script or directory ([guide](/video/overview), [script schema & flags](/video/script)).
+
+```sh
+pyro video docs/videos/checkout/script.json --tts edge --workers 4
 ```

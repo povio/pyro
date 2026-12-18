@@ -110,42 +110,67 @@ const MAX_REFERRER_LEN: usize = 4096;
 /// request from `referrer` (a document or init URL) to `target`, or `None`.
 /// Only http(s) referrers are sent; the fragment and credentials never are.
 pub fn referrer_for(referrer: &Url, target: &Url, policy: ReferrerPolicy) -> Option<String> {
-    if !matches!(referrer.scheme(), "http" | "https") {
+    referrer_for_cow(referrer, target, policy).map(std::borrow::Cow::into_owned)
+}
+
+/// Borrowing variant of [`referrer_for`]: avoids allocating when the serialized URL or its origin
+/// prefix can be sliced directly from `referrer.as_str()`.
+pub(crate) fn referrer_for_cow<'a>(
+    referrer: &'a Url,
+    target: &Url,
+    policy: ReferrerPolicy,
+) -> Option<std::borrow::Cow<'a, str>> {
+    use std::borrow::Cow;
+    if policy == ReferrerPolicy::NoReferrer || !matches!(referrer.scheme(), "http" | "https") {
         return None;
     }
-    let origin = || referrer.origin().ascii_serialization() + "/";
-    let full = || {
-        let full = if referrer.fragment().is_none() && referrer.username().is_empty() && referrer.password().is_none() {
-            // Nothing to strip (a document URL usually).
-            referrer.as_str().to_owned()
+    let origin = || -> Cow<'a, str> {
+        if referrer.username().is_empty() && referrer.password().is_none() {
+            let s = referrer.as_str();
+            let after_scheme = referrer.scheme().len() + 3;
+            if let Some(rel_slash) = s.get(after_scheme..).and_then(|rest| rest.find('/')) {
+                return Cow::Borrowed(&s[..=after_scheme + rel_slash]);
+            }
+        }
+        Cow::Owned(referrer.origin().ascii_serialization() + "/")
+    };
+    let full = || -> Cow<'a, str> {
+        if referrer.fragment().is_none() && referrer.username().is_empty() && referrer.password().is_none() {
+            let s = referrer.as_str();
+            if s.len() > MAX_REFERRER_LEN {
+                origin()
+            } else {
+                Cow::Borrowed(s)
+            }
         } else {
             let mut url = referrer.clone();
             url.set_fragment(None);
             let _ = url.set_username("");
             let _ = url.set_password(None);
-            String::from(url)
-        };
-        if full.len() > MAX_REFERRER_LEN {
-            origin()
-        } else {
-            full
+            let s = String::from(url);
+            if s.len() > MAX_REFERRER_LEN {
+                origin()
+            } else {
+                Cow::Owned(s)
+            }
         }
     };
-    let same_origin = crate::cors::same_origin(referrer, target);
-    let downgrade = is_trustworthy(referrer) && !is_trustworthy(target);
+    let downgrade = || is_trustworthy(referrer) && !is_trustworthy(target);
     match policy {
         ReferrerPolicy::NoReferrer => None,
         ReferrerPolicy::UnsafeUrl => Some(full()),
         ReferrerPolicy::Origin => Some(origin()),
-        ReferrerPolicy::NoReferrerWhenDowngrade => (!downgrade).then(full),
-        ReferrerPolicy::SameOrigin => same_origin.then(full),
-        ReferrerPolicy::StrictOrigin => (!downgrade).then(origin),
-        ReferrerPolicy::OriginWhenCrossOrigin => Some(if same_origin { full() } else { origin() }),
+        ReferrerPolicy::NoReferrerWhenDowngrade => (!downgrade()).then(full),
+        ReferrerPolicy::SameOrigin => crate::cors::same_origin(referrer, target).then(full),
+        ReferrerPolicy::StrictOrigin => (!downgrade()).then(origin),
+        ReferrerPolicy::OriginWhenCrossOrigin => {
+            Some(if crate::cors::same_origin(referrer, target) { full() } else { origin() })
+        }
         ReferrerPolicy::StrictOriginWhenCrossOrigin => {
-            if same_origin {
+            if crate::cors::same_origin(referrer, target) {
                 Some(full())
             } else {
-                (!downgrade).then(origin)
+                (!downgrade()).then(origin)
             }
         }
     }

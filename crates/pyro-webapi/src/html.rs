@@ -33,6 +33,22 @@ macro_rules! reflect_str {
     };
 }
 
+macro_rules! reflect_usv {
+    ($def:expr, $prop:literal, $attr:literal) => {
+        $def.accessor(
+            $prop,
+            |s, n| {
+                let dom = n.page().dom.borrow();
+                Ok(s.string(dom.get_attribute(n.id, $attr).js()?.unwrap_or("")))
+            },
+            |_s, n, v| {
+                let arg0 = dom_string(v)?;
+                n.page().dom.borrow_mut().set_attribute(n.id, $attr, &arg0).js()
+            },
+        );
+    };
+}
+
 macro_rules! reflect_bool {
     ($def:expr, $prop:literal, $attr:literal) => {
         $def.accessor(
@@ -741,6 +757,7 @@ pub enum ElClass {
     TableCol,
     IFrame,
     FencedFrame,
+    PersistentWidget,
     Template,
     Slot,
     SelectedContent,
@@ -984,6 +1001,7 @@ pub fn html_class_for_local(local: &str) -> ElClass {
         "col" | "colgroup" => TableCol,
         "iframe" => IFrame,
         "fencedframe" => FencedFrame,
+        "persistentwidget" => PersistentWidget,
         "template" => Template,
         "slot" => Slot,
         "selectedcontent" => SelectedContent,
@@ -1080,6 +1098,7 @@ pub fn wrap_element<'s>(s: &Scope<'s>, class: ElClass, d: NodeData, k: Option<Id
         TableCol => s.wrap::<HtmlTableColElement>(d, k),
         IFrame => s.wrap::<HtmlIFrameElement>(d, k),
         FencedFrame => s.wrap::<HtmlFencedFrameElement>(d, k),
+        PersistentWidget => s.wrap::<HtmlPersistentWidgetElement>(d, k),
         Template => s.wrap::<HtmlTemplateElement>(d, k),
         Slot => s.wrap::<HtmlSlotElement>(d, k),
         SelectedContent => s.wrap::<HtmlSelectedContentElement>(d, k),
@@ -1314,6 +1333,7 @@ pub fn interface_name(class: ElClass) -> &'static str {
         TableCol => HtmlTableColElement::NAME,
         IFrame => HtmlIFrameElement::NAME,
         FencedFrame => HtmlFencedFrameElement::NAME,
+        PersistentWidget => HtmlPersistentWidgetElement::NAME,
         Template => HtmlTemplateElement::NAME,
         Slot => HtmlSlotElement::NAME,
         SelectedContent => HtmlSelectedContentElement::NAME,
@@ -1489,6 +1509,7 @@ pub(crate) fn wrap_new_html_element<'s>(
         TableCol => crate::node::wrap_new_node::<HtmlTableColElement>(s, page, el, new_target),
         IFrame => crate::node::wrap_new_node::<HtmlIFrameElement>(s, page, el, new_target),
         FencedFrame => crate::node::wrap_new_node::<HtmlFencedFrameElement>(s, page, el, new_target),
+        PersistentWidget => crate::node::wrap_new_node::<HtmlPersistentWidgetElement>(s, page, el, new_target),
         Template => crate::node::wrap_new_node::<HtmlTemplateElement>(s, page, el, new_target),
         Slot => crate::node::wrap_new_node::<HtmlSlotElement>(s, page, el, new_target),
         SelectedContent => crate::node::wrap_new_node::<HtmlSelectedContentElement>(s, page, el, new_target),
@@ -2309,7 +2330,7 @@ impl JsClass for HtmlElement {
             crate::input::blur_element(n.page(), n.id);
             Ok(s.undefined())
         });
-        def.method("attachInternals", 0, |s, n, _a| crate::internals::attach(s, n.page(), n.id));
+        def.method("attachInternals", 0, |s, n, a| crate::internals::attach(s, n.page(), n.id, a.get(0)));
         // The popover methods act for the document the element is in now: a popover moved into
         // another frame's document (sharing this DOM) is that page's.
         def.method("showPopover", 0, |s, n, a| {
@@ -2569,7 +2590,7 @@ fn define_hyperlink<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>, stringif
     reflect_str!(def, "hreflang", "hreflang");
     reflect_str!(def, "type", "type");
     reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
-    reflect_str!(def, "ping", "ping");
+    reflect_usv!(def, "ping", "ping");
     reflect_tokens!(def, "relList", "rel");
     if stringifier {
         def.pure_method("toString", 0, |s, n, _a| {
@@ -3030,10 +3051,17 @@ fn define_text_selection<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
             return Err(JsError::dom("InvalidStateError", "The input element's type does not support selection."));
         }
         let before = selection_state(n);
-        {
+        let caret = {
             let mut dom = n.page().dom.borrow_mut();
             dom.set_selection_range(n.id, arg0, arg1).js()?;
             dom.set_selection_direction(n.id, direction).js()?;
+            (dom.focused(n.page().document()) == Ok(Some(n.id))).then(|| {
+                if direction == Some(true) { arg0.min(arg1) } else { arg0.max(arg1) }
+            })
+        };
+        if let Some(caret) = caret {
+            let dom = n.page().dom.borrow();
+            n.page().layout.borrow_mut().scroll_control_caret_into_view(&dom, n.id, caret);
         }
         queue_selection_events_if_changed(n, before);
         Ok(s.undefined())
@@ -3406,7 +3434,10 @@ simple_class!(HtmlSelectElement, "HTMLSelectElement", HtmlElement, |def| {
     });
     def.accessor(
         "length",
-        |s, n| Ok(s.number(n.page().dom.borrow().select_options(n.id).js()?.len() as f64)),
+        |s, n| {
+            let dom = n.page().dom.borrow();
+            Ok(s.number(collections::shared_members(n.page(), &dom, n.id, &CollectionKind::Options).len() as f64))
+        },
         |_s, n, v| collections::options_set_length(n.page(), n.id, v),
     );
     def.accessor(
@@ -3428,13 +3459,19 @@ simple_class!(HtmlSelectElement, "HTMLSelectElement", HtmlElement, |def| {
     def.pure_method("item", 1, |s, n, a| {
         a.require(1, "HTMLSelectElement.item")?;
         let i = to_u32(a.get(0))? as usize;
-        let o = n.page().dom.borrow().select_options(n.id).js()?.get(i).copied();
+        let o = {
+            let dom = n.page().dom.borrow();
+            collections::shared_members(n.page(), &dom, n.id, &CollectionKind::Options).get(i).copied()
+        };
         node_value(s, n.page(), o)
     });
     // Indexed properties make it iterable (Web IDL).
     def.indexed_iterator();
     def.indexed(|s, n, i| {
-        let o = n.page().dom.borrow().select_options(n.id).js()?.get(i as usize).copied();
+        let o = {
+            let dom = n.page().dom.borrow();
+            collections::shared_members(n.page(), &dom, n.id, &CollectionKind::Options).get(i as usize).copied()
+        };
         match o {
             Some(o) => Ok(Some(wrap_node(s, n.page(), o)?.value())),
             None => Ok(None),
@@ -3454,7 +3491,8 @@ simple_class!(HtmlSelectElement, "HTMLSelectElement", HtmlElement, |def| {
             return Ok(s.null());
         }
         let dom = n.page().dom.borrow();
-        let found = dom.select_options(n.id).js()?.into_iter().find(|&o| {
+        let opts = collections::shared_members(n.page(), &dom, n.id, &CollectionKind::Options);
+        let found = opts.iter().copied().find(|&o| {
             dom.element(o).is_ok_and(|e| e.id() == Some(name.as_str()) || e.attr("name") == Some(name.as_str()))
         });
         drop(dom);
@@ -3551,7 +3589,15 @@ simple_class!(HtmlOptionElement, "HTMLOptionElement", HtmlElement, |def| {
     );
     def.accessor(
         "selected",
-        |s, n| Ok(s.boolean(n.page().dom.borrow().option_selected(n.id).js()?)),
+        |s, n| {
+            let dom = n.page().dom.borrow();
+            let selected = if let Some(select) = dom.option_single_select(n.id) {
+                collections::shared_members(n.page(), &dom, select, &CollectionKind::SelectedOptions).contains(&n.id)
+            } else {
+                dom.option_selected(n.id).js()?
+            };
+            Ok(s.boolean(selected))
+        },
         |_s, n, v| n.page().dom.borrow_mut().set_option_selected(n.id, v.to_bool()).js(),
     );
     def.getter("index", |s, n| {
@@ -3559,8 +3605,8 @@ simple_class!(HtmlOptionElement, "HTMLOptionElement", HtmlElement, |def| {
         let mut p = dom.parent(n.id).js()?;
         while let Some(x) = p {
             if dom.element(x).is_ok_and(|e| &*e.name.local == "select") {
-                let opts = dom.select_options(x).js()?;
-                return Ok(s.number(opts.iter().position(|&o| o == n.id).unwrap_or(0) as f64));
+                let idx = collections::collection_member_index(n.page(), &dom, x, &CollectionKind::Options, n.id);
+                return Ok(s.number(idx.unwrap_or(0) as f64));
             }
             p = dom.parent(x).js()?;
         }
@@ -3854,17 +3900,38 @@ fn table_delete_child(n: &NodeData, tag: &str) -> JsResult<()> {
     Ok(())
 }
 
-/// The `index` argument of `insertRow` / `insertCell` (default -1) against a
-/// collection of `len` members: the member to insert before (`None`: at the
-/// end), or an "IndexSizeError".
-fn insertion_index(a: &Args<'_>, len: usize, what: &str) -> JsResult<Option<usize>> {
-    let index = if a.get(0).is_undefined() { -1 } else { to_i32(a.get(0))? };
-    match usize::try_from(index) {
-        Ok(i) if i < len => Ok(Some(i)),
-        Ok(i) if i == len => Ok(None),
-        Err(_) if index == -1 => Ok(None),
-        _ => Err(index_size_error(what)),
+fn last_matching_child(dom: &Dom, parent: NodeId, names: &[&str]) -> Option<NodeId> {
+    let mut cur = dom.last_child(parent).ok().flatten();
+    while let Some(c) = cur {
+        if is_html(dom, c, names) {
+            return Some(c);
+        }
+        cur = dom.prev_sibling(c).ok().flatten();
     }
+    None
+}
+
+fn last_table_row(dom: &Dom, table: NodeId) -> Option<NodeId> {
+    let mut last_tbody_or_row = None;
+    let mut last_thead_row = None;
+    let mut cur = dom.last_child(table).ok().flatten();
+    while let Some(c) = cur {
+        if is_html(dom, c, &["tfoot"]) {
+            if let Some(tr) = last_matching_child(dom, c, &["tr"]) {
+                return Some(tr);
+            }
+        } else if last_tbody_or_row.is_none() {
+            if is_html(dom, c, &["tbody"]) {
+                last_tbody_or_row = last_matching_child(dom, c, &["tr"]);
+            } else if is_html(dom, c, &["tr"]) {
+                last_tbody_or_row = Some(c);
+            }
+        } else if last_thead_row.is_none() && is_html(dom, c, &["thead"]) {
+            last_thead_row = last_matching_child(dom, c, &["tr"]);
+        }
+        cur = dom.prev_sibling(c).ok().flatten();
+    }
+    last_tbody_or_row.or(last_thead_row)
 }
 
 /// `deleteRow(index)` / `deleteCell(index)` over `members`: -1 removes the
@@ -3873,12 +3940,20 @@ fn insertion_index(a: &Args<'_>, len: usize, what: &str) -> JsResult<Option<usiz
 fn delete_member(n: &NodeData, a: &Args<'_>, kind: &CollectionKind, operation: &str) -> JsResult<()> {
     a.require(1, operation)?;
     let index = to_i32(a.get(0))?;
+    if index < -1 {
+        return Err(index_size_error("index"));
+    }
     let mut dom = n.page().dom.borrow_mut();
-    let members = table_collection(&dom, n.id, kind);
-    let member = match usize::try_from(index) {
-        Ok(i) => Some(*members.get(i).ok_or_else(|| index_size_error("index"))?),
-        Err(_) if index == -1 => members.last().copied(),
-        Err(_) => return Err(index_size_error("index")),
+    let member = if index == -1 {
+        match kind {
+            CollectionKind::TableRows => last_table_row(&dom, n.id),
+            CollectionKind::SectionRows => last_matching_child(&dom, n.id, &["tr"]),
+            CollectionKind::RowCells => last_matching_child(&dom, n.id, &["td", "th"]),
+            _ => table_collection(&dom, n.id, kind).last().copied(),
+        }
+    } else {
+        let members = table_collection(&dom, n.id, kind);
+        Some(*members.get(index as usize).ok_or_else(|| index_size_error("index"))?)
     };
     if let Some(member) = member {
         dom.remove_node(member).js()?;
@@ -3896,9 +3971,19 @@ fn insert_member<'s>(
     tag: &str,
     what: &str,
 ) -> JsResult<Value<'s>> {
+    let raw_index = if a.get(0).is_undefined() { -1 } else { to_i32(a.get(0))? };
     let mut dom = n.page().dom.borrow_mut();
-    let members = table_collection(&dom, n.id, kind);
-    let before = insertion_index(a, members.len(), what)?.map(|i| members[i]);
+    let before = if raw_index == -1 {
+        None
+    } else {
+        let members = table_collection(&dom, n.id, kind);
+        let len = members.len();
+        match usize::try_from(raw_index) {
+            Ok(i) if i < len => Some(members[i]),
+            Ok(i) if i == len => None,
+            _ => return Err(index_size_error(what)),
+        }
+    };
     let el = table_created(&mut dom, n.id, tag)?;
     dom.insert_before(n.id, el, before).js()?;
     drop(dom);
@@ -3931,24 +4016,34 @@ simple_class!(HtmlTableElement, "HTMLTableElement", HtmlElement, |def| {
         Ok(wrap_node(s, n.page(), body)?.value())
     });
     def.method("insertRow", 0, |s, n, a| {
+        let raw_index = if a.get(0).is_undefined() { -1 } else { to_i32(a.get(0))? };
         let mut dom = n.page().dom.borrow_mut();
-        let rows = table_collection(&dom, n.id, &CollectionKind::TableRows);
-        let before = insertion_index(&a, rows.len(), "index")?.map(|i| rows[i]);
+        let (before, last) = if raw_index == -1 {
+            (None, last_table_row(&dom, n.id))
+        } else {
+            let rows = table_collection(&dom, n.id, &CollectionKind::TableRows);
+            let before = match usize::try_from(raw_index) {
+                Ok(i) if i < rows.len() => Some(rows[i]),
+                Ok(i) if i == rows.len() => None,
+                _ => return Err(index_size_error("index")),
+            };
+            (before, rows.last().copied())
+        };
         let row = table_created(&mut dom, n.id, "tr")?;
-        match (before, rows.last()) {
+        match (before, last) {
             // Before the row at that index, in that row's parent.
             (Some(before), _) => {
                 let parent = dom.parent(before).js()?.unwrap_or(n.id);
                 dom.insert_before(parent, row, Some(before)).js()?;
             }
             // At the end of the parent of the last row.
-            (None, Some(&last)) => {
+            (None, Some(last)) => {
                 let parent = dom.parent(last).js()?.unwrap_or(n.id);
                 dom.insert_before(parent, row, None).js()?;
             }
             // No rows: into the last tbody, creating one when there is none.
             (None, None) => {
-                let last_body = dom.element_children(n.id).js()?.filter(|&c| is_html(&dom, c, &["tbody"])).last();
+                let last_body = last_matching_child(&dom, n.id, &["tbody"]);
                 let body = match last_body {
                     Some(body) => body,
                     None => {
@@ -4006,8 +4101,8 @@ simple_class!(HtmlTableRowElement, "HTMLTableRowElement", HtmlElement, |def| {
         let mut p = dom.parent(n.id).js()?;
         while let Some(x) = p {
             if is_html(&dom, x, &["table"]) {
-                let rows = table_collection(&dom, x, &CollectionKind::TableRows);
-                return Ok(s.number(rows.iter().position(|&r| r == n.id).map_or(-1.0, |i| i as f64)));
+                let idx = collections::collection_member_index(n.page(), &dom, x, &CollectionKind::TableRows, n.id);
+                return Ok(s.number(idx.map_or(-1.0, |i| i as f64)));
             }
             p = dom.parent(x).js()?;
         }
@@ -4025,8 +4120,8 @@ simple_class!(HtmlTableRowElement, "HTMLTableRowElement", HtmlElement, |def| {
         } else {
             return Ok(s.number(-1.0));
         };
-        let rows = table_collection(&dom, p, &kind);
-        Ok(s.number(rows.iter().position(|&r| r == n.id).map_or(-1.0, |i| i as f64)))
+        let idx = collections::collection_member_index(n.page(), &dom, p, &kind, n.id);
+        Ok(s.number(idx.map_or(-1.0, |i| i as f64)))
     });
 });
 simple_class!(HtmlTableCellElement, "HTMLTableCellElement", HtmlElement, |def| {
@@ -4047,8 +4142,8 @@ simple_class!(HtmlTableCellElement, "HTMLTableCellElement", HtmlElement, |def| {
         if !is_html(&dom, p, &["tr"]) {
             return Ok(s.number(-1.0));
         }
-        let cells = table_collection(&dom, p, &CollectionKind::RowCells);
-        Ok(s.number(cells.iter().position(|&c| c == n.id).map_or(-1.0, |i| i as f64)))
+        let idx = collections::collection_member_index(n.page(), &dom, p, &CollectionKind::RowCells, n.id);
+        Ok(s.number(idx.map_or(-1.0, |i| i as f64)))
     });
 });
 simple_class!(HtmlTableCaptionElement, "HTMLTableCaptionElement", HtmlElement, |def| {
@@ -4222,6 +4317,14 @@ simple_class!(HtmlFencedFrameElement, "HTMLFencedFrameElement", HtmlElement, |de
             Ok(())
         },
     );
+});
+simple_class!(HtmlPersistentWidgetElement, "HTMLPersistentWidgetElement", HtmlElement, |def| {
+    reflect_url!(def, "src", "src");
+    reflect_str!(def, "name", "name");
+    def.method("postMessage", 1, |s, _n, a| {
+        a.require(1, "HTMLPersistentWidgetElement.postMessage")?;
+        Ok(s.undefined())
+    });
 });
 simple_class!(HtmlCanvasElement, "HTMLCanvasElement", HtmlElement, |def| {
     // HTML-in-Canvas: a paint event in the next frame, and its handler.
@@ -4473,7 +4576,7 @@ simple_class!(HtmlDataListElement, "HTMLDataListElement", HtmlElement, |def| {
 simple_class!(HtmlPictureElement, "HTMLPictureElement", HtmlElement);
 simple_class!(HtmlSourceElement, "HTMLSourceElement", HtmlElement, |def| {
     reflect_url!(def, "src", "src");
-    reflect_str!(def, "srcset", "srcset");
+    reflect_usv!(def, "srcset", "srcset");
     reflect_str!(def, "sizes", "sizes");
     reflect_str!(def, "type", "type");
     reflect_str!(def, "media", "media");
@@ -5076,6 +5179,7 @@ fn svg_rect_check<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>, enclosure: bool)
     Ok(s.boolean(pyro_dom::svg_geometry::check_intersection(&dom, &layout, n.id, element, rect, enclosure)))
 }
 simple_class!(SvgSvgElement, "SVGSVGElement", SvgGraphicsElement, |def| {
+    crate::handlers::define_window_handlers(def);
     svg_fit_to_view_box(def);
     def.pure_method("getElementById", 1, |s, n, a| {
         let r = with_arg_str(&a, 0, "getElementById", |id| n.page().dom.borrow().get_element_by_id(n.id, id).js())?;
@@ -6112,7 +6216,7 @@ simple_class!(SvgAElement, "SVGAElement", SvgGraphicsElement, |def| {
     reflect_str!(def, "rel", "rel");
     reflect_tokens!(def, "relList", "rel");
     reflect_str!(def, "download", "download");
-    reflect_str!(def, "ping", "ping");
+    reflect_usv!(def, "ping", "ping");
     reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
     reflect_str!(def, "hreflang", "hreflang");
     reflect_str!(def, "type", "type");
@@ -6259,16 +6363,6 @@ fn html_document(page: &PageDom, doc: NodeId) -> JsResult<()> {
     Ok(())
 }
 
-fn network_parser_active(page: &PageDom, doc: NodeId) -> bool {
-    // An about:blank document (a new iframe's initial one, still "loading"
-    // until its load task) has no network parser: it can be opened at once,
-    // as in Chrome. Once the network parser stopped ("interactive": from
-    // DOMContentLoaded until load) the document can be opened too.
-    !page.script_parser_active.get()
-        && page.ready_state(doc) == "loading"
-        && !page.dom.borrow().document_data(doc).is_ok_and(|d| &*d.url == "about:blank")
-}
-
 /// A script the network parser reached is running and `doc` is that parser's.
 fn writes_to_network_parser(page: &PageDom, doc: NodeId) -> bool {
     page.network_parser_lent.get() && doc == page.document()
@@ -6293,9 +6387,6 @@ pub(crate) fn document_open<'s>(s: &Scope<'s>, n: &NodeData, this: Object<'s>, a
     }
     html_document(page, n.id)?;
     crate::custom::check_dynamic_markup(page, n.id)?;
-    if n.id == page.document() && !page.is_active_document() {
-        return Ok(s.undefined());
-    }
     check_same_origin_for_open(s, page)?;
     let document = this.value();
     // From a script the active parser is running, or after an active parser was aborted: no-op.
@@ -6307,8 +6398,8 @@ pub(crate) fn document_open<'s>(s: &Scope<'s>, n: &NodeData, this: Object<'s>, a
     {
         return Ok(document);
     }
-    // HTML document open steps step 5-6: ignore opens on non-active documents or during unload.
-    if n.id == page.document() && (!page.is_active_document() || page.ignore_opens_during_unload()) {
+    // HTML document open steps step 6: ignore opens during unload.
+    if n.id == page.document() && page.ignore_opens_during_unload() {
         return Ok(document);
     }
     open_document(s, page, n.id)?;
@@ -6358,12 +6449,6 @@ fn check_same_origin_for_open(s: &Scope<'_>, page: &Rc<PageDom>) -> JsResult<()>
 
 fn open_document(s: &Scope<'_>, page: &Rc<PageDom>, doc: NodeId) -> JsResult<()> {
     check_same_origin_for_open(s, page)?;
-    if network_parser_active(page, doc) {
-        return Err(JsError::dom(
-            "NotSupportedError",
-            "document.open/write outside a parser-run script while the document is still loading is not supported by pyro",
-        ));
-    }
     if let Some(mut old) = page.script_parser.borrow_mut().take() {
         old.end();
     }
@@ -6467,9 +6552,6 @@ pub(crate) fn document_write<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>, ln: b
     }
     html_document(page, n.id)?;
     crate::custom::check_dynamic_markup(page, n.id)?;
-    if n.id == page.document() && !page.is_active_document() {
-        return Ok(s.undefined());
-    }
     if ln {
         text.push('\n');
     }
@@ -6512,9 +6594,6 @@ pub(crate) fn document_close<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<
     let page = n.page();
     html_document(page, n.id)?;
     crate::custom::check_dynamic_markup(page, n.id)?;
-    if n.id == page.document() && !page.is_active_document() {
-        return Ok(s.undefined());
-    }
     if !page.script_parser_active.get() || page.script_parser_doc.get() != Some(n.id) {
         return Ok(s.undefined());
     }
@@ -6696,20 +6775,24 @@ fn register_written_import_map(page: &Rc<PageDom>, doc: NodeId, info: &pyro_dom:
         }));
         return;
     }
+    // Trusted Types "prepare the script element": run default policy before inline CSP check.
+    let inline_text = if crate::trusted_types::script_source_unverified(page, info.node, &info.inline_text) {
+        let Some(source) = crate::trusted_types::script_source(&scope, page, info.node, &info.inline_text) else {
+            return;
+        };
+        source
+    } else {
+        info.inline_text.clone()
+    };
     // CSP3 "Should element's inline type behavior be blocked": an import map is an inline script to the policy.
     let nonce = crate::csp::element_nonce(page, info.node);
-    if !crate::csp::inline_allowed(page, crate::csp::InlineKind::Script, &nonce, &info.inline_text, Some(info.node)) {
-        return;
-    }
-    // CSP `script-src-elem`, as for the loader's import maps: a blocked one is not registered.
-    let nonce = crate::csp::element_nonce(page, info.node);
-    if !crate::csp::inline_allowed(page, crate::csp::InlineKind::Script, &nonce, &info.inline_text, Some(info.node)) {
+    if !crate::csp::inline_allowed(page, crate::csp::InlineKind::Script, &nonce, &inline_text, Some(info.node)) {
         return;
     }
     let base = page.dom.borrow().document_base_url(doc).map(str::to_owned).unwrap_or_default();
     let resolved = scope.resolved_modules();
-    let filtered = preprocess_import_map(&info.inline_text, &base, &resolved);
-    let raw_map = filtered.as_deref().unwrap_or(&info.inline_text);
+    let filtered = preprocess_import_map(&inline_text, &base, &resolved);
+    let raw_map = filtered.as_deref().unwrap_or(&inline_text);
     match scope.add_import_map(raw_map, &base) {
         Ok(warnings) => {
             crate::css_modules::record_import_map(page, raw_map, &base);
@@ -6820,6 +6903,7 @@ fn queue_written_script(page: &PageDom, doc: NodeId, node: NodeId, blocking: boo
 fn eval_parser_script(page: &Rc<PageDom>, doc: NodeId, node: NodeId, text: &str, url: &str) -> JsResult<()> {
     let Some(realm) = page.main_world_realm() else { return Ok(()) };
     let scope = realm.scope()?;
+    page.note_executed_script(url);
     let outer_script = page.current_script();
     page.set_executing_classic_script(node);
     page.script_nesting.set(page.script_nesting.get() + 1);
@@ -6988,6 +7072,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<HtmlTableColElement>();
     engine.register::<HtmlIFrameElement>();
     engine.register::<HtmlFencedFrameElement>();
+    engine.register::<HtmlPersistentWidgetElement>();
     engine.register::<HtmlTemplateElement>();
     engine.register::<HtmlSlotElement>();
     engine.register::<HtmlSelectedContentElement>();

@@ -135,7 +135,9 @@ impl NestedJoin {
         }
         let block = block_of(dom, caret.0, host);
         for outer in [Some(block), dom.parent_element(block).ok().flatten()].into_iter().flatten() {
-            if outer == host || dom.child_count(outer).ok()? != 2 || !editable_paragraph(page, dom, outer, host) {
+            let outer_ok = editable_paragraph(page, dom, outer, host)
+                || (local(dom, outer) == "li" && editing_host(dom, outer) == Some(host));
+            if outer == host || dom.child_count(outer).ok()? != 2 || !outer_ok {
                 continue;
             }
             let a = dom.first_child(outer).ok()??;

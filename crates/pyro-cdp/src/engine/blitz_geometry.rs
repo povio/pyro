@@ -42,6 +42,131 @@ fn flight_scope(bodies: &Arc<SubresourceBodies>) -> usize {
 type Waker = Box<dyn FnOnce() + Send>;
 static PDF_WAKERS: std::sync::Mutex<Vec<(String, Waker)>> = std::sync::Mutex::new(Vec::new());
 
+/// Process-wide bounded cache for local layout sub-resources (`file:` URLs,
+/// on-disk `--static` files, in-memory `--static` hits, and `data:` URLs) so
+/// repeated documents share `Arc<Vec<u8>>` without re-reading disk or copying.
+const LOCAL_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const LOCAL_CACHE_MAX_ENTRIES: usize = 512;
+
+type FileStamp = (u64, std::time::SystemTime);
+
+struct LocalCache {
+    files: std::collections::HashMap<std::path::PathBuf, (FileStamp, Arc<Vec<u8>>)>,
+    /// Keyed by pointer address of `StaticFile`'s backing `Bytes` buffer + len,
+    /// avoiding a `to_vec()` copy on repeated static memory hits.
+    statics: std::collections::HashMap<(usize, usize), Arc<Vec<u8>>>,
+    /// Keyed by raw `data:` URL string (bounded to short/medium data URLs).
+    data_urls: std::collections::HashMap<String, Arc<Vec<u8>>>,
+    bytes: usize,
+}
+
+impl LocalCache {
+    fn new() -> Self {
+        Self {
+            files: std::collections::HashMap::new(),
+            statics: std::collections::HashMap::new(),
+            data_urls: std::collections::HashMap::new(),
+            bytes: 0,
+        }
+    }
+
+    fn maybe_clear(&mut self, incoming: usize) {
+        if self.bytes.saturating_add(incoming) > LOCAL_CACHE_MAX_BYTES
+            || self.files.len() + self.statics.len() + self.data_urls.len() >= LOCAL_CACHE_MAX_ENTRIES
+        {
+            self.files.clear();
+            self.statics.clear();
+            self.data_urls.clear();
+            self.bytes = 0;
+        }
+    }
+}
+
+static LOCAL_CACHE: std::sync::Mutex<Option<LocalCache>> = std::sync::Mutex::new(None);
+
+fn read_file_cached(path: std::path::PathBuf) -> Option<Arc<Vec<u8>>> {
+    let meta = std::fs::metadata(&path).ok()?;
+    let stamp = (meta.len(), meta.modified().ok()?);
+    {
+        let guard = LOCAL_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cache) = guard.as_ref() {
+            if let Some((cached_stamp, body)) = cache.files.get(&path) {
+                if *cached_stamp == stamp {
+                    return Some(body.clone());
+                }
+            }
+        }
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let len = bytes.len();
+    let arc = Arc::new(bytes);
+    if len <= LOCAL_CACHE_MAX_BYTES / 4 {
+        let mut guard = LOCAL_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cache = guard.get_or_insert_with(LocalCache::new);
+        cache.maybe_clear(len);
+        if let Some((_, old)) = cache.files.insert(path, (stamp, arc.clone())) {
+            cache.bytes = cache.bytes.saturating_sub(old.len());
+        }
+        cache.bytes = cache.bytes.saturating_add(len);
+    }
+    Some(arc)
+}
+
+fn static_bytes_cached(body: &bytes::Bytes) -> Arc<Vec<u8>> {
+    let key = (body.as_ptr() as usize, body.len());
+    {
+        let guard = LOCAL_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cache) = guard.as_ref() {
+            if let Some(hit) = cache.statics.get(&key) {
+                return hit.clone();
+            }
+        }
+    }
+    let len = body.len();
+    let arc = Arc::new(body.to_vec());
+    if len <= LOCAL_CACHE_MAX_BYTES / 4 {
+        let mut guard = LOCAL_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cache = guard.get_or_insert_with(LocalCache::new);
+        cache.maybe_clear(len);
+        if let Some(old) = cache.statics.insert(key, arc.clone()) {
+            cache.bytes = cache.bytes.saturating_sub(old.len());
+        }
+        cache.bytes = cache.bytes.saturating_add(len);
+    }
+    arc
+}
+
+fn parse_data_url_cached(url: &str) -> Option<Arc<Vec<u8>>> {
+    {
+        let guard = LOCAL_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cache) = guard.as_ref() {
+            if let Some(hit) = cache.data_urls.get(url) {
+                return Some(hit.clone());
+            }
+        }
+    }
+    let (_, b) = pyro_net::data_url::parse_str(url)?;
+    let bytes = b.to_vec();
+    let len = bytes.len();
+    let arc = Arc::new(bytes);
+    if len <= LOCAL_CACHE_MAX_BYTES / 8 && url.len() <= 64 * 1024 {
+        let mut guard = LOCAL_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cache = guard.get_or_insert_with(LocalCache::new);
+        cache.maybe_clear(len);
+        if let Some(old) = cache.data_urls.insert(url.to_owned(), arc.clone()) {
+            cache.bytes = cache.bytes.saturating_sub(old.len());
+        }
+        cache.bytes = cache.bytes.saturating_add(len);
+    }
+    Some(arc)
+}
+
+fn local_layout_body(url: &str, bytes: Arc<Vec<u8>>) -> Arc<LayoutBody> {
+    let mut body = LayoutBody::local(url, Vec::new());
+    body.bytes = bytes;
+    Arc::new(body)
+}
+
 /// Makes this thread's new documents take their geometry from Blitz, each
 /// loading its sub-resources through its own network.
 pub(crate) fn install(statics: pyro_net::StaticFiles) {
@@ -203,16 +328,17 @@ impl LocalFiles {
         let body = (|| {
             // A data: URL (as serialized by the url crate) holds its body.
             if url.starts_with("data:") {
-                return pyro_net::data_url::parse_str(&url).map(|(_, b)| Arc::new(LayoutBody::local(&url, b.to_vec())));
+                return parse_data_url_cached(&url).map(|b| local_layout_body(&url, b));
             }
             let u = pyro_net::Url::parse(&url).ok()?;
-            let local = match u.scheme() {
-                "data" => pyro_net::data_url::parse(&u).map(|(_, b)| b.to_vec()),
-                "file" => std::fs::read(u.to_file_path().ok()?).ok(),
+            let local: Option<Arc<Vec<u8>>> = match u.scheme() {
+                "data" => parse_data_url_cached(u.as_str())
+                    .or_else(|| pyro_net::data_url::parse(&u).map(|(_, b)| Arc::new(b.to_vec()))),
+                "file" => read_file_cached(u.to_file_path().ok()?),
                 _ => match self.statics.lookup(&u, false) {
-                    Some(hit) => Some(hit.file.body.to_vec()),
+                    Some(hit) => Some(static_bytes_cached(&hit.file.body)),
                     None => match self.statics.resolve(&u, false) {
-                        Some(hit) => std::fs::read(hit.path).ok(),
+                        Some(hit) => read_file_cached(hit.path),
                         // The loader checks a network response's integrity.
                         None if matches!(u.scheme(), "http" | "https") => return self.network(&u, options, destination, client),
                         None => None,
@@ -222,7 +348,7 @@ impl LocalFiles {
             // pyro: a local body with integrity metadata (`integrity()`) is used only when it matches.
             local
                 .filter(|body| options.integrity.as_deref().is_none_or(|i| pyro_webapi::sri::matches(i, body)))
-                .map(|body| Arc::new(LayoutBody::local(&url, body)))
+                .map(|body| local_layout_body(&url, body))
         })();
         if body.is_none() {
             let blocked = pyro_net::Url::parse(&url).ok().is_some_and(|u| {
@@ -238,6 +364,21 @@ impl LocalFiles {
             if blocked {
                 done(Err(pyro_net::csp::BLOCKED_BY_CSP.into()));
                 return;
+            }
+        }
+        if destination == pyro_render::Destination::Font {
+            if let Some(loader) = self.loader.as_ref() {
+                let document = client.map_or_else(|| loader.document(), str::to_owned);
+                let kind = subresource_kind(options, destination);
+                let bodies = loader.bodies();
+                let key = bodies.effective_key(LayoutBodyKey::new(&document, &url, options, kind));
+                loader.font_asked(&key);
+                if let Some(generation) = bodies.start_request(&key) {
+                    match &body {
+                        Some(b) => bodies.finish_request(key, (**b).clone(), Some(generation)),
+                        None => bodies.fail_request(&key, Some(generation)),
+                    }
+                }
             }
         }
         done(
@@ -376,7 +517,7 @@ pub(crate) fn wake_parked(document: &str) {
 /// Blitz geometry (print through the render thread).
 pub(crate) fn sync_for_pdf(page_dom: &pyro_webapi::PageDom) -> Option<()> {
     let dom = page_dom.dom.borrow();
-    page_dom.layout().synced_geometry_source(&dom).map(|_| ())
+    pyro_layout::sync_for_pdf(&dom, &page_dom.layout())
 }
 
 /// Paints an `Area::Viewport` capture directly on the browser thread's live Blitz document

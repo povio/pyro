@@ -1168,11 +1168,13 @@ impl LayoutPassState<'_> {
             inputs.available_space.width = AvailableSpace::MaxContent;
         }
         // pyro: a list box (`<select multiple>` or `size` > 1) with
-        // an auto height is `size` rows tall (4 for `multiple`), however many
+        // an auto block-size is `size` rows (4 for `multiple`), however many
         // options it has, as in Chromium: its options scroll inside.
+        // (`adjusted_child_inputs` runs in the child's own writing mode, so
+        // `known_dimensions.height` is always the block axis.)
         if inputs.known_dimensions.height.is_none() {
-            if let Some(height) = self.listbox_height(dom_node_id(node_id), inputs.parent_size.width) {
-                inputs.known_dimensions.height = Some(height);
+            if let Some(block_size) = self.listbox_height(dom_node_id(node_id), inputs.parent_size.width) {
+                inputs.known_dimensions.height = Some(block_size);
             }
         }
         if inputs.run_mode == RunMode::PerformLayout {
@@ -1201,10 +1203,13 @@ impl LayoutPassState<'_> {
             (false, _) => return None,
         };
         let style = node.primary_styles()?;
-        if style.writing_mode.is_vertical()
-            || stylo_taffy::convert::dimension(&style.slow_clone_height()).into_option().is_some()
-            || construct::is_base_select_dropdown(node)
-        {
+        let vertical = style.writing_mode.is_vertical();
+        let authored_block = if vertical {
+            stylo_taffy::convert::dimension(&style.slow_clone_width())
+        } else {
+            stylo_taffy::convert::dimension(&style.slow_clone_height())
+        };
+        if authored_block.into_option().is_some() || construct::is_base_select_dropdown(node) {
             return None;
         }
         // pyro: `field-sizing: content` makes a list box as tall as its options, whatever `size` or
@@ -1229,7 +1234,7 @@ impl LayoutPassState<'_> {
             let st = n.layout_style();
             let pb = st.padding().resolve_or_zero(parent_width, resolve_calc_value)
                 + st.border().resolve_or_zero(parent_width, resolve_calc_value);
-            pb.vertical_axis_sum()
+            if vertical { pb.horizontal_axis_sum() } else { pb.vertical_axis_sum() }
         };
         // The first option that is displayed, in an optgroup too (pyro: none in a size-contained
         // select, sized as if it had no options: css-contain-2 § 3.1).
@@ -1242,11 +1247,13 @@ impl LayoutPassState<'_> {
         // rows of the empty select (WPT css-sizing `contain-intrinsic-size-009`, `auto-007`).
         if contained {
             use style::values::generics::box_::ContainIntrinsicSize;
-            if remembered_intrinsic_size(node, &style, false).is_some()
-                || matches!(
-                    style.get_position().contain_intrinsic_height,
-                    ContainIntrinsicSize::Length(_) | ContainIntrinsicSize::AutoLength(_)
-                )
+            let ci_block = if vertical {
+                &style.get_position().contain_intrinsic_width
+            } else {
+                &style.get_position().contain_intrinsic_height
+            };
+            if remembered_intrinsic_size(node, &style, vertical).is_some()
+                || matches!(ci_block, ContainIntrinsicSize::Length(_) | ContainIntrinsicSize::AutoLength(_))
             {
                 return None;
             }
@@ -1271,17 +1278,22 @@ impl LayoutPassState<'_> {
             Some(o) => {
                 let o = &self.nodes[o];
                 let st = o.primary_styles()?;
-                let min = o.layout_style().min_size().height.resolve_or_zero(parent_width, resolve_calc_value);
+                let min_s = o.layout_style().min_size();
+                let min = (if vertical { min_s.width } else { min_s.height })
+                    .resolve_or_zero(parent_width, resolve_calc_value);
                 line(&st).max(min) + edges(o)
             }
             None => line(&style),
         };
-        let height = rows as f32 * item + edges(node);
+        let block = rows as f32 * item + edges(node);
         let st = node.layout_style();
-        let min = st.min_size().height.resolve_or_zero(parent_width, resolve_calc_value);
-        let max = st.max_size().height;
+        let min_s = st.min_size();
+        let min = (if vertical { min_s.width } else { min_s.height })
+            .resolve_or_zero(parent_width, resolve_calc_value);
+        let max_s = st.max_size();
+        let max = if vertical { max_s.width } else { max_s.height };
         let max = if max.is_auto() { f32::INFINITY } else { max.resolve_or_zero(parent_width, resolve_calc_value) };
-        Some(height.max(min).min(max))
+        Some(block.max(min).min(max))
     }
 
     /// The style of a node being laid out *by* the node whose algorithm is currently running,
@@ -2437,6 +2449,7 @@ impl LayoutPassState<'_> {
                             input.editor.set_width(Some(content_width * scale));
                             let mut font_ctx = doc.font_ctx.lock().unwrap();
                             input.editor.refresh_layout(&mut font_ctx, &mut doc.layout_ctx);
+                            input.layout_dirty = false;
                             // pyro: its value shown in its `text-transform` (WPT css-text
                             // `text-transform-upperlower-108`).
                             let display = style.as_deref().and_then(|style| {
@@ -2904,6 +2917,35 @@ impl LayoutPassState<'_> {
                                 )
                             }
                             #[cfg(feature = "svg")]
+                            ImageData::InlineSvgPending(dims) => {
+                                let mut width = dims.intrinsic_width();
+                                let mut height = dims.intrinsic_height();
+                                let ratio = if is_root_element {
+                                    if width.is_none()
+                                        && height.is_none()
+                                        && let (Some(w), Some(h)) = (inputs.parent_size.width, inputs.parent_size.height)
+                                    {
+                                        width = Some(w);
+                                        height = Some(h);
+                                        None
+                                    } else {
+                                        if width.is_none() && height.is_none() && dims.viewbox_aspect_ratio().is_none() {
+                                            width = Some(100.0);
+                                            height = Some(100.0);
+                                        }
+                                        Some(dims.aspect_ratio())
+                                    }
+                                } else {
+                                    match (width, height) {
+                                        (Some(width), Some(height)) if width > 0.0 && height > 0.0 => {
+                                            Some(width / height)
+                                        }
+                                        _ => dims.viewbox_aspect_ratio(),
+                                    }
+                                };
+                                (IntrinsicSizes { width, height, ratio }, DEFAULT_OBJECT_SIZE)
+                            }
+                            #[cfg(feature = "svg")]
                             ImageData::Svg(svg) => {
                                 // pyro: an SVG's natural width and height are its root's
                                 // absolute `width` and `height`, and its ratio theirs or else its
@@ -3046,7 +3088,7 @@ impl LayoutPassState<'_> {
                     // density, which the SVG's own intrinsic size does not know. The token is only there
                     // when the SVG states a dimension (the embedder parsed it).
                     #[cfg(feature = "svg")]
-                    let svg_image = matches!(&element_data.special_data, SpecialElementData::Image(d) if matches!(&**d, ImageData::Svg(_)));
+                    let svg_image = matches!(&element_data.special_data, SpecialElementData::Image(d) if matches!(&**d, ImageData::Svg(_) | ImageData::InlineSvgPending(_)));
                     #[cfg(not(feature = "svg"))]
                     let svg_image = false;
                     // The token also carries the default object size's 300 or 150 for the dimension the SVG
@@ -3375,6 +3417,7 @@ impl LayoutPassState<'_> {
             restricted,
             grid_width: None,
             ignore_cell_min_width: false,
+            known_min_width: None,
         };
         table_wrapper.style = table_wrapper.auto_column_widths(&inputs);
         // pyro: a table's content size (a flex item's flex base size) is the width its columns give
@@ -3428,7 +3471,11 @@ impl LayoutPassState<'_> {
         // § 17.5.2: the used width is at least the minimum width; WPT css-tables
         // `table-intrinsic-size-002`): measured without the maximum and its `width`, the table
         // takes that width.
-        if inputs.known_dimensions.width.is_none() {
+        if inputs.known_dimensions.width.is_none()
+            && !table_wrapper
+                .known_min_width
+                .is_some_and(|min| min <= output.size.width + 0.01)
+        {
             let base = table_wrapper.style.clone().unwrap_or_else(|| table_wrapper.ctx.style.clone());
             if !base.max_size.width.is_auto() {
                 let mut unbounded = base.clone();

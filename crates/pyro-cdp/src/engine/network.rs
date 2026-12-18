@@ -145,6 +145,8 @@ pub(super) struct RequestLog {
     pub(super) capture_bodies: bool,
     /// Bytes of the kept response bodies.
     body_bytes: usize,
+    /// Lowest index in `entries` that may still hold a `response_body`.
+    oldest_body_idx: usize,
     /// Sequence numbers of requests a run's reply listed unfinished
     /// ([`Self::report_since`]).
     reported_unfinished: Vec<usize>,
@@ -383,6 +385,7 @@ impl RequestLog {
                     for gone in self.entries.drain(..cut) {
                         self.body_bytes -= gone.response_body.map_or(0, |b| b.len);
                     }
+                    self.oldest_body_idx = self.oldest_body_idx.saturating_sub(cut);
                     self.dropped += cut;
                     self.open.retain(|_, i| {
                         let keep = *i >= cut;
@@ -447,15 +450,20 @@ impl RequestLog {
                     return;
                 }
                 // Room from the oldest kept bodies first (never this one's).
-                let mut oldest = 0;
+                let mut oldest = self.oldest_body_idx;
+                let mut advanced_to = oldest;
                 while self.body_bytes + data.len() > MAX_LOGGED_RESPONSE_BYTES && oldest < self.entries.len() {
                     if oldest != i {
                         if let Some(gone) = self.entries[oldest].response_body.take() {
                             self.body_bytes -= gone.len;
                         }
+                        if oldest == advanced_to {
+                            advanced_to += 1;
+                        }
                     }
                     oldest += 1;
                 }
+                self.oldest_body_idx = advanced_to;
                 if self.body_bytes + data.len() > MAX_LOGGED_RESPONSE_BYTES {
                     self.entries[i].response_body.as_mut().expect("checked").truncated = true;
                     return;
@@ -795,8 +803,18 @@ impl EngineHost {
         // field by field next to it.
         if let Some((method, params)) = state.network.translator.translate(&event) {
             let sessions = &self.sessions;
-            for session in state.sessions.iter().filter(|s| sessions.get(*s).is_some_and(|s| s.network_enabled)) {
-                self.out.push(crate::msg::event_frame(method, &params, Some(session)));
+            let mut iter = state.sessions.iter().filter(|s| sessions.get(&**s).is_some_and(|s| s.network_enabled));
+            if let Some(first) = iter.next() {
+                if let Some(second) = iter.next() {
+                    let raw = serde_json::value::to_raw_value(&params).expect("CDP params serialize");
+                    self.out.push(crate::msg::event_frame(method, &*raw, Some(first)));
+                    self.out.push(crate::msg::event_frame(method, &*raw, Some(second)));
+                    for session in iter {
+                        self.out.push(crate::msg::event_frame(method, &*raw, Some(session)));
+                    }
+                } else {
+                    self.out.push(crate::msg::event_frame(method, &params, Some(first)));
+                }
             }
         }
     }

@@ -283,12 +283,39 @@ pub(crate) struct MotionFields {
 /// Resolves a `MessageEvent.source` window in the realm reading it.
 pub type MessageSource = Rc<dyn for<'s> Fn(&Scope<'s>) -> JsResult<Value<'s>>>;
 
+/// Lazily-allocated storage for subclass-specific event fields so plain `Event`
+/// instances do not allocate, zero-initialize, or drop ~1.5 KB of unused fields.
+#[derive(Default)]
+pub struct LazyEventFields(RefCell<Option<Box<EventFields>>>);
+
+impl LazyEventFields {
+    #[inline]
+    pub fn is_allocated(&self) -> bool {
+        self.0.borrow().is_some()
+    }
+    #[inline]
+    pub fn with<R>(&self, f: impl FnOnce(&EventFields) -> R) -> Option<R> {
+        self.0.borrow().as_deref().map(f)
+    }
+    #[inline]
+    pub fn borrow(&self) -> std::cell::Ref<'_, EventFields> {
+        if self.0.borrow().is_none() {
+            *self.0.borrow_mut() = Some(Box::default());
+        }
+        std::cell::Ref::map(self.0.borrow(), |opt| opt.as_deref().unwrap())
+    }
+    #[inline]
+    pub fn borrow_mut(&self) -> std::cell::RefMut<'_, EventFields> {
+        std::cell::RefMut::map(self.0.borrow_mut(), |opt| opt.get_or_insert_with(Box::default).as_mut())
+    }
+}
+
 pub struct EventCore {
     pub id: u64,
     pub page: Rc<PageDom>,
     pub iface: EventInterface,
     pub state: RefCell<EventState>,
-    pub fields: RefCell<EventFields>,
+    pub fields: LazyEventFields,
     held_nodes: RefCell<Vec<crate::collections::NodeHold>>,
     /// The target keys ([`EventCore::target_keys`]) the held nodes and the
     /// hidden edges of every live wrapper of this event were last brought in
@@ -341,7 +368,7 @@ impl EventCore {
             page: page.clone(),
             iface,
             state: RefCell::new(st),
-            fields: RefCell::new(EventFields::default()),
+            fields: LazyEventFields::default(),
             held_nodes: RefCell::new(Vec::new()),
             synced: Cell::new(None),
             foreign_realms: RefCell::new(Vec::new()),
@@ -375,8 +402,8 @@ impl EventCore {
 
     /// The keys the event's hidden edges and held nodes mirror.
     fn target_keys(&self) -> TargetKeys {
-        let fields = self.fields.borrow();
-        [self.state.borrow().target, fields.related_target, fields.submitter]
+        let (rt, sub) = self.fields.with(|f| (f.related_target, f.submitter)).unwrap_or((None, None));
+        [self.state.borrow().target, rt, sub]
     }
 
     /// Keep native identities alive as long as the event exposes them.
@@ -664,7 +691,9 @@ pub(crate) fn construct<'s, C: JsClass<Data = EventData>>(
         get_bool(init, "cancelable")?,
         get_bool(init, "composed")?,
     );
-    fill(s, &mut core.fields.borrow_mut(), init)?;
+    if !std::ptr::fn_addr_eq(fill, fill_none as fn(&Scope<'s>, &mut EventFields, Option<Object<'s>>) -> JsResult<()>) {
+        fill(s, &mut core.fields.borrow_mut(), init)?;
+    }
     // As in Chrome, only pointer events proper keep fractional coordinates:
     // mouse, wheel and drag events, and the PointerEvents that replaced
     // mouse events (click, auxclick, contextmenu), have integer ones.
@@ -1863,7 +1892,7 @@ fn mouse_layer(e: &EventData) -> (f64, f64) {
         }
         node = dom.parent_element(el).ok().flatten();
     }
-    (x, y)
+    mouse_page(e)
 }
 
 pub struct MouseEvent;
@@ -2330,7 +2359,7 @@ impl JsClass for ErrorEvent {
         def.getter("filename", |s, e| Ok(s.string(&e.fields.borrow().filename)));
         def.getter("lineno", |s, e| Ok(s.number(e.fields.borrow().lineno as f64)));
         def.getter("colno", |s, e| Ok(s.number(e.fields.borrow().colno as f64)));
-        def.getter("error", |s, e| Ok(e.fields.borrow().error.as_ref().map_or(s.null(), |p| p.get(s))));
+        def.getter("error", |s, e| Ok(e.fields.borrow().error.as_ref().map_or(s.undefined(), |p| p.get(s))));
     }
 }
 

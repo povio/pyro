@@ -130,7 +130,11 @@ impl JsClass for TaskController {
             let signal = new_signal(s, p, false, None)?;
             let page = target::page_of(s)?;
             let key = page.event_identity(page.next_event_id());
-            let data = ControllerData { wrapper: WrapperRef::new(s, key) };
+            let data = ControllerData {
+                wrapper: WrapperRef::new(s, key),
+                aborted: std::cell::Cell::new(false),
+                signal_created: std::cell::Cell::new(true),
+            };
             let controller = s.wrap_new::<Self>(data, nt, Some(key))?;
             s.set_hidden(controller, abort::SIGNAL, signal.value())?;
             Ok(controller)

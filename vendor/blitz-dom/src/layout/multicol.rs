@@ -296,6 +296,13 @@ impl ColumnFragments {
         self.fragments[first..last].iter().filter(move |f| !f.spanner && top < f.end && bottom > f.start)
     }
 
+    /// Like [`Self::hoisted_columns`], but includes column-spanner fragments when an anchor is inside a spanner.
+    pub fn anchor_fragments(&self, top: f32, bottom: f32) -> impl DoubleEndedIterator<Item = &ColumnFragment> {
+        let first = self.fragments.partition_point(|f| f.end <= top);
+        let last = self.fragments.partition_point(|f| f.start < bottom).max(first);
+        self.fragments[first..last].iter().filter(move |f| top < f.end && bottom > f.start)
+    }
+
     /// The strip point shown at `point` (container coordinates), through the column nearest to
     /// it in the inline axis (a gap split down its middle). Above a column other than the first
     /// and below one other than the last nothing of the strip is shown: the point is moved past
@@ -5130,11 +5137,25 @@ impl BaseDocument {
             {
                 let layout = node.unrounded_layout();
                 let content_bottom = top + layout.size.height - layout.padding.bottom - layout.border.bottom;
+                let trim_end = if container_content_top.is_none() && trims.1 {
+                    node.primary_styles()
+                        .or_else(|| node.parent.filter(|_| node.is_anonymous()).and_then(|p| self.nodes[p].primary_styles()))
+                        .and_then(|style| {
+                            text.layout
+                                .lines()
+                                .filter(|l| !(l.text_range().is_empty() && l.items().next().is_none()))
+                                .last()
+                                .map(|line| super::text_box::fragment_line_trim(&line, &style, false) / scale)
+                        })
+                        .unwrap_or(0.0)
+                } else {
+                    0.0
+                };
                 let n = lines.len();
                 for index in 0..n {
                     let end = match index + 1 < n {
                         true => lines[index + 1].0,
-                        false if lines[index].1 - content_bottom < 1.0 => content_bottom,
+                        false if lines[index].1 - content_bottom < 1.0 + trim_end => content_bottom,
                         false => continue,
                     };
                     if end > lines[index].0 + EPSILON {

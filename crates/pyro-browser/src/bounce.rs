@@ -19,6 +19,31 @@ impl Browser {
         state.local_storage.clear_origin(origin);
         if !origin.contains('^') {
             state.services.unregister_origin_service_workers(origin);
+            pyro_webapi::rotate_origin_device_salt(origin);
+        }
+    }
+
+    /// `Clear-Site-Data: "executionContexts"`: reloads every frame in `context` whose current
+    /// document has `origin`.
+    pub(crate) fn reload_origin_contexts(&self, context: ContextId, origin: &str) {
+        let mut targets: Vec<std::rc::Rc<crate::nav::PageNav>> = Vec::new();
+        for page in &self.pages {
+            if page.context != context {
+                continue;
+            }
+            for key in page.frames.keys() {
+                if let Some(state) = self.doc(key) {
+                    let doc_origin = url::Url::parse(&state.main_frame.url)
+                        .ok()
+                        .map(|u| u.origin().ascii_serialization());
+                    if doc_origin.as_deref() == Some(origin) {
+                        targets.push(state.nav.clone());
+                    }
+                }
+            }
+        }
+        for nav in targets {
+            nav.navigate(nav.url(), crate::HistoryHandling::Reload);
         }
     }
 

@@ -1,0 +1,58 @@
+diff --git a/Source/JavaScriptCore/runtime/AtomicsObject.cpp b/Source/JavaScriptCore/runtime/AtomicsObject.cpp
+index bd7482e3..8f66f794 100644
+--- a/Source/JavaScriptCore/runtime/AtomicsObject.cpp
++++ b/Source/JavaScriptCore/runtime/AtomicsObject.cpp
+@@ -92,8 +92,7 @@ void AtomicsObject::finishCreation(VM& vm, JSGlobalObject* globalObject)
+ 
+     JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("pause"_s, atomicsFuncPause, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public, AtomicsPauseIntrinsic);
+ 
+-    if (vm.vmType == VM::VMType::Default)
+-        JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("waitAsync"_s, atomicsFuncWaitAsync, static_cast<unsigned>(PropertyAttribute::DontEnum), 4, ImplementationVisibility::Public, AtomicsWaitAsyncIntrinsic);
++    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("waitAsync"_s, atomicsFuncWaitAsync, static_cast<unsigned>(PropertyAttribute::DontEnum), 4, ImplementationVisibility::Public, AtomicsWaitAsyncIntrinsic);
+     JSC_TO_STRING_TAG_WITHOUT_TRANSITION();
+ }
+ 
+diff --git a/Source/JavaScriptCore/runtime/WaiterListManager.cpp b/Source/JavaScriptCore/runtime/WaiterListManager.cpp
+index 75fbd338..21e7936b 100644
+--- a/Source/JavaScriptCore/runtime/WaiterListManager.cpp
++++ b/Source/JavaScriptCore/runtime/WaiterListManager.cpp
+@@ -37,6 +37,7 @@
+ #include <wtf/NeverDestroyed.h>
+ #include <wtf/RawPointer.h>
+ #include <wtf/TZoneMallocInlines.h>
++#include <wtf/WorkQueue.h>
+ 
+ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
+ 
+@@ -145,10 +146,14 @@ JSValue WaiterListManager::waitAsyncImpl(JSGlobalObject* globalObject, VM& vm, V
+             list->addLast(listLocker, waiter);
+ 
+             if (timeout != Seconds::infinity()) {
+-                Ref<RunLoop::DispatchTimer> timer = RunLoop::currentSingleton().scheduleTimer(timeout, [this, ptr, waiter = waiter.copyRef()]() mutable {
++                static LazyNeverDestroyed<Ref<WorkQueue>> timeoutQueue;
++                static std::once_flag onceFlag;
++                std::call_once(onceFlag, [] {
++                    timeoutQueue.construct(WorkQueue::create("WaiterListManagerTimeout"_s));
++                });
++                timeoutQueue.get()->dispatchAfter(timeout, [this, ptr, waiter = waiter.copyRef()]() mutable {
+                     timeoutAsyncWaiter(ptr, WTF::move(waiter));
+                 });
+-                waiter->setTimer(listLocker, WTF::move(timer));
+             }
+ 
+             dataLogLnIf(WaiterListsManagerInternal::verbose, "<WaiterListManager> <Thread:", Thread::currentSingleton(), "> added a new AsyncWaiter=", *waiter.ptr(), " to a waiterList for ptr ", RawPointer(ptr));
+@@ -189,13 +194,10 @@ void WaiterListManager::timeoutAsyncWaiter(void* ptr, Ref<Waiter>&& waiter)
+         if (waiter->isOnList()) {
+             bool didGetDequeued = list->findAndRemove(listLocker, waiter);
+             ASSERT_UNUSED(didGetDequeued, didGetDequeued);
++            notifyWaiterImpl(listLocker, WTF::move(waiter), ResolveResult::Timeout);
+         }
+-        notifyWaiterImpl(listLocker,  WTF::move(waiter), ResolveResult::Timeout);
+         return;
+     }
+-
+-    ASSERT(!waiter->isOnList());
+-    notifyWaiterImpl(NoLockingNecessary, WTF::move(waiter), ResolveResult::Timeout);
+ }
+ 
+ unsigned WaiterListManager::notifyWaiter(void* ptr, unsigned count)

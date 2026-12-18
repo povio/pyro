@@ -48,37 +48,65 @@ pub fn is_void(local: &str) -> bool {
 }
 
 pub(crate) fn escape(out: &mut String, s: &str, attr: bool) {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
     let mut last = 0;
-    for (i, c) in s.char_indices() {
-        let rep = match c {
-            '&' => "&amp;",
-            '\u{a0}' => "&nbsp;",
-            '"' if attr => "&quot;",
-            '<' => "&lt;",
-            '>' => "&gt;",
-            _ => continue,
+    let mut i = 0;
+    while i < len {
+        let b = bytes[i];
+        let (rep, skip) = match b {
+            b'&' => ("&amp;", 1),
+            b'<' => ("&lt;", 1),
+            b'>' => ("&gt;", 1),
+            b'"' if attr => ("&quot;", 1),
+            0xC2 if i + 1 < len && bytes[i + 1] == 0xA0 => ("&nbsp;", 2),
+            _ => {
+                i += 1;
+                continue;
+            }
         };
-        out.push_str(&s[last..i]);
+        if last < i {
+            out.push_str(&s[last..i]);
+        }
         out.push_str(rep);
-        last = i + c.len_utf8();
+        i += skip;
+        last = i;
     }
-    out.push_str(&s[last..]);
+    if last < len {
+        out.push_str(&s[last..]);
+    }
 }
 
 /// XML character escaping; attributes also escape quotes and the whitespace
 /// an XML parser would normalize away.
 fn xml_escape(out: &mut String, s: &str, attr: bool) {
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' if attr => out.push_str("&quot;"),
-            '\t' if attr => out.push_str("&#9;"),
-            '\n' if attr => out.push_str("&#10;"),
-            '\r' if attr => out.push_str("&#13;"),
-            _ => out.push(c),
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut last = 0;
+    let mut i = 0;
+    while i < len {
+        let rep = match bytes[i] {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' if attr => "&quot;",
+            b'\t' if attr => "&#9;",
+            b'\n' if attr => "&#10;",
+            b'\r' if attr => "&#13;",
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        if last < i {
+            out.push_str(&s[last..i]);
         }
+        out.push_str(rep);
+        i += 1;
+        last = i;
+    }
+    if last < len {
+        out.push_str(&s[last..]);
     }
 }
 
@@ -243,16 +271,19 @@ impl Dom {
     /// `innerHTML` getter: serializes the children (template: contents).
     pub fn inner_html(&self, id: NodeId) -> DomResult<String> {
         let i = self.check(id)?;
-        let mut out = String::new();
         // HTML fragment serialization: a node that serializes as void has no contents, whatever
         // children script gave it.
         if self.n(i).element().is_some_and(|e| e.is_html() && is_void(&e.name.local)) {
-            return Ok(out);
+            return Ok(String::new());
         }
         let src = match self.n(i).element() {
             Some(e) if e.template_contents() != NIL => e.template_contents(),
             _ => i,
         };
+        if self.n(src).first_child == NIL {
+            return Ok(String::new());
+        }
+        let mut out = String::with_capacity(256);
         self.serialize_children(src, &mut out);
         Ok(out)
     }
@@ -260,7 +291,7 @@ impl Dom {
     /// `outerHTML` getter.
     pub fn outer_html(&self, id: NodeId) -> DomResult<String> {
         let i = self.check(id)?;
-        let mut out = String::new();
+        let mut out = String::with_capacity(256);
         self.serialize_node(i, &mut out);
         Ok(out)
     }
@@ -300,10 +331,11 @@ impl Dom {
             Close(String),
             PopScope(usize),
         }
-        let mut out = String::new();
+        let mut out = String::with_capacity(256);
         let xhtml = ns!(html);
         let mut namespaces = XmlNamespaces::new();
-        let mut stack = vec![Step::Enter(root)];
+        let mut stack = Vec::with_capacity(32);
+        stack.push(Step::Enter(root));
         while let Some(step) = stack.pop() {
             match step {
                 Step::Close(tag) => {
@@ -342,9 +374,10 @@ impl Dom {
                         out.push('>');
                         stack.push(Step::PopScope(scope_len));
                         stack.push(Step::Close(tag));
-                        let kids: Vec<u32> = self.child_idx_iter(src).collect();
-                        for k in kids.into_iter().rev() {
+                        let mut k = self.n(src).last_child;
+                        while k != NIL {
                             stack.push(Step::Enter(k));
+                            k = self.n(k).prev;
                         }
                     }
                     NodeKind::Text(s) => {
@@ -394,9 +427,10 @@ impl Dom {
                         out.push('>');
                     }
                     NodeKind::Document(_) | NodeKind::Fragment(_) => {
-                        let kids: Vec<u32> = self.child_idx_iter(n).collect();
-                        for k in kids.into_iter().rev() {
+                        let mut k = self.n(n).last_child;
+                        while k != NIL {
                             stack.push(Step::Enter(k));
+                            k = self.n(k).prev;
                         }
                     }
                 },
@@ -426,8 +460,12 @@ impl Dom {
             }
             shadow = self.included_shadow(e, &opts);
         }
-        let kids: Vec<u32> = self.child_idx_iter(src).collect();
-        let mut stack: Vec<Step> = kids.into_iter().rev().map(Step::Enter).collect();
+        let mut stack = Vec::new();
+        let mut k = self.n(src).last_child;
+        while k != NIL {
+            stack.push(Step::Enter(k));
+            k = self.n(k).prev;
+        }
         stack.extend(shadow.map(Step::Shadow));
         self.serialize_steps(stack, &mut out, Some(&opts));
         Ok(out)
@@ -443,8 +481,14 @@ impl Dom {
     }
 
     fn serialize_children(&self, parent: u32, out: &mut String) {
-        for c in self.child_idx_iter(parent) {
-            self.serialize_node(c, out);
+        let mut stack = Vec::new();
+        let mut k = self.n(parent).last_child;
+        while k != NIL {
+            stack.push(Step::Enter(k));
+            k = self.n(k).prev;
+        }
+        if !stack.is_empty() {
+            self.serialize_steps(stack, out, None);
         }
     }
 
@@ -492,19 +536,21 @@ impl Dom {
                     }
                     out.push('>');
                     stack.push(Step::ShadowClose);
-                    let kids: Vec<u32> = self.child_idx_iter(sr).collect();
-                    stack.extend(kids.into_iter().rev().map(Step::Enter));
+                    let mut k = self.n(sr).last_child;
+                    while k != NIL {
+                        stack.push(Step::Enter(k));
+                        k = self.n(k).prev;
+                    }
                 }
                 Step::Close(e) => {
                     out.push_str("</");
-                    out.push_str(&self.serialized_tag(e));
+                    self.write_serialized_tag(e, out);
                     out.push('>');
                 }
                 Step::Enter(n) => match &self.n(n).kind {
                     NodeKind::Element(e) => {
-                        let tag = self.serialized_tag(n);
                         out.push('<');
-                        out.push_str(&tag);
+                        self.write_serialized_tag(n, out);
                         // HTML fragment serialization: an is value without an `is` attribute is
                         // written as one, before the other attributes (step 4 of "serializing HTML fragments" precedes the attribute loop).
                         if let Some(is) = &e.is_value {
@@ -543,9 +589,10 @@ impl Dom {
                         }
                         stack.push(Step::Close(n));
                         let src = if e.template_contents() != NIL { e.template_contents() } else { n };
-                        let kids: Vec<u32> = self.child_idx_iter(src).collect();
-                        for k in kids.into_iter().rev() {
+                        let mut k = self.n(src).last_child;
+                        while k != NIL {
                             stack.push(Step::Enter(k));
+                            k = self.n(k).prev;
                         }
                         if let Some(sr) = shadow.and_then(|o| self.included_shadow(e, o)) {
                             stack.push(Step::Shadow(sr));
@@ -591,9 +638,10 @@ impl Dom {
                         out.push('>');
                     }
                     NodeKind::Document(_) | NodeKind::Fragment(_) => {
-                        let kids: Vec<u32> = self.child_idx_iter(n).collect();
-                        for k in kids.into_iter().rev() {
+                        let mut k = self.n(n).last_child;
+                        while k != NIL {
                             stack.push(Step::Enter(k));
+                            k = self.n(k).prev;
                         }
                     }
                 },
@@ -601,15 +649,42 @@ impl Dom {
         }
     }
 
-    pub(crate) fn serialized_tag(&self, i: u32) -> String {
+    fn write_serialized_tag(&self, i: u32, out: &mut String) {
         let e = self.n(i).element().expect("element");
         if e.is_html() || e.name.ns == ns!(svg) || e.name.ns == ns!(mathml) {
-            e.name.local.to_string()
+            out.push_str(&e.name.local);
         } else {
-            match &e.name.prefix {
-                Some(p) if !p.is_empty() => format!("{}:{}", p, e.name.local),
-                _ => e.name.local.to_string(),
+            if let Some(p) = &e.name.prefix {
+                if !p.is_empty() {
+                    out.push_str(p);
+                    out.push(':');
+                }
+            }
+            out.push_str(&e.name.local);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn serialized_tag(&self, i: u32) -> String {
+        let mut out = String::new();
+        self.write_serialized_tag(i, &mut out);
+        out
+    }
+
+    pub(crate) fn serialized_tag_cow(&self, i: u32) -> std::borrow::Cow<'_, str> {
+        let e = self.n(i).element().expect("element");
+        if e.is_html() || e.name.ns == ns!(svg) || e.name.ns == ns!(mathml) {
+            return std::borrow::Cow::Borrowed(&e.name.local);
+        }
+        if let Some(p) = &e.name.prefix {
+            if !p.is_empty() {
+                let mut out = String::with_capacity(p.len() + 1 + e.name.local.len());
+                out.push_str(p);
+                out.push(':');
+                out.push_str(&e.name.local);
+                return std::borrow::Cow::Owned(out);
             }
         }
+        std::borrow::Cow::Borrowed(&e.name.local)
     }
 }

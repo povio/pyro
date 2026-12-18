@@ -539,6 +539,9 @@ pub struct BaseDocument {
     /// id: `@font-palette-values` rules name the fonts they apply to by family
     /// (`BaseDocument::font_face_families`).
     pub(crate) font_face_families: HashMap<u64, Vec<String>>,
+    /// pyro: `@font-face` fonts registered on this document so [`Self::replace_font_ctx`]
+    /// preserves them when upgrading a style-only `FontContext` to the full system `FontContext`.
+    pub(crate) registered_web_fonts: Vec<(parley::fontique::Blob<u8>, crate::net::FontFaceOverrides)>,
     /// pyro: ICC profile bytes fetched for `@color-profile` rules, keyed by resolved `src` URL.
     pub(crate) color_profile_bytes: HashMap<String, Arc<Vec<u8>>>,
     /// pyro: whether a font (its family list, size and weight) has every glyph one em wide, as this
@@ -633,6 +636,12 @@ pub struct BaseDocument {
     /// (`NodeFlags::CV_DETERMINED`), those a query forced to render (`CV_FORCED`), and the scroll
     /// position relevance was last determined at (`update_content_visibility`).
     pub(crate) cv_auto: HashSet<NodeId>,
+    /// pyro: elements newly styled with `content-visibility: auto` in `RecalcStyle`
+    /// that have not yet had `CV_DETERMINED` set (`skip_new_content_visibility_auto`).
+    pub(crate) cv_auto_candidates: Vec<NodeId>,
+    /// pyro: elements styled with `overflow: auto`/`scroll` or `scrollbar-gutter: stable`
+    /// (or holding active classic scrollbar state) (`update_auto_scrollbars`).
+    pub(crate) auto_scrollbar_nodes: HashSet<NodeId>,
     /// pyro: the anchors each absolutely positioned box resolved at its last layout, with the
     /// layout pass (`cv_layout_pass`) that laid it out (`BaseDocument::record_cv_anchor_use`).
     pub(crate) cv_anchor_uses: RefCell<HashMap<NodeId, (u64, Vec<NodeId>)>>,
@@ -656,6 +665,9 @@ pub struct BaseDocument {
     /// pyro: the first and last node (tree order) of the selection, whose `content-visibility:
     /// auto` holders are relevant to the user (`update_content_visibility`).
     pub(crate) cv_selection: Option<(NodeId, NodeId)>,
+    /// pyro: `content-visibility: auto` elements currently unlocked solely by `cv_selection`
+    /// without a rendering frame having recorded their size.
+    pub(crate) cv_selection_only: HashSet<NodeId>,
     /// pyro: steps the relevance passes took (candidates looked up, chain steps walked): what
     /// tests bound (`content_visibility_work`).
     pub(crate) cv_work: std::cell::Cell<u64>,
@@ -747,6 +759,9 @@ pub struct BaseDocument {
     pub(crate) viewport_svgs: RefCell<HashMap<NodeId, ((u32, u32, u64), Option<Arc<crate::node::SvgImageData>>)>>,
     /// pyro (SECURITY): the same for [`BaseDocument::inline_svg_unfiltered`].
     pub(crate) unfiltered_svgs: RefCell<HashMap<NodeId, ((u32, u32), Option<Arc<crate::node::SvgImageData>>)>>,
+    /// Inline `<svg>` nodes whose `usvg::Tree` has not yet been materialized or was
+    /// invalidated by a paint-only descendant mutation (`ensure_inline_svgs`).
+    pub dirty_inline_svgs: HashSet<NodeId>,
     pub(crate) has_svg_image_documents: bool,
     /// A resolve ran since the paint tree was last built: `ensure_paint_tree`
     /// rebuilds the nodes flagged `PAINT_TREE_DIRTY` before the next paint or
@@ -756,6 +771,12 @@ pub struct BaseDocument {
     /// to date: `ensure_hit_overflow` computes the boxes flagged
     /// `LayoutData::hit_stale` again before the next hit test.
     pub(crate) hit_overflow_dirty: bool,
+    /// pyro: single inline-root parent whose only pending mutation since the last
+    /// resolve is a non-emptiness-flipping `set_node_text` on its text child.
+    pub(crate) text_only_dirty_parent: Option<NodeId>,
+    /// pyro: set if more than one parent or an emptiness-flipping text edit
+    /// occurred since the last resolve, disabling the localized text-only fast path.
+    pub(crate) text_only_disqualified: bool,
     /// pyro: a multi-column container has been laid out in this document (`layout::multicol`;
     /// never cleared): geometry queries look for columns only then.
     pub(crate) has_multicol: bool,
@@ -949,6 +970,20 @@ pub struct BaseDocument {
     pub(crate) top_layer: crate::layout::paint_tree::TopLayer,
     /// pyro: active validation bubble `(anchor_node_id, message)` set by `validation-bubble=` token.
     pub(crate) validation_bubble: Option<(NodeId, String)>,
+    /// pyro: element and pseudo nodes that currently hold (or may hold via SVG `href`) image references.
+    pub(crate) image_owner_nodes: style::FxHashSet<NodeId>,
+    /// pyro: bumped whenever any potential image owner or image slot changes.
+    pub(crate) image_owners_version: u64,
+    /// pyro: bumped whenever any text node or form text attribute changes or a pending webfont arrives.
+    pub(crate) text_content_version: u64,
+    /// pyro: `text_content_version` at which `start_pending_fonts` last found nothing to start.
+    pub(crate) pending_fonts_version: Option<u64>,
+    /// pyro: sticky flag set once any element styles with `display: run-in`.
+    pub(crate) has_run_in_styles: bool,
+    /// pyro: sticky flag set once any inline root has non-empty ruby annotations (`il.annotations`).
+    pub(crate) has_ruby_annotations: bool,
+    /// pyro: text input nodes whose `editor` text was updated without shaping yet.
+    pub(crate) dirty_text_inputs: style::FxHashSet<NodeId>,
 
     // Tracks in-flight "critical" resources (e.g. stylesheets linked from the `<head>`),
     // keyed by request id
@@ -1158,6 +1193,7 @@ impl BaseDocument {
             highlight_style_cache: RefCell::new(HashMap::new()),
             font_ctx,
             font_face_families: HashMap::new(),
+            registered_web_fonts: Vec::new(),
             color_profile_bytes: HashMap::new(),
             square_fonts: HashMap::new(),
             adopted_stylesheets: style::FxHashSet::default(),
@@ -1184,6 +1220,8 @@ impl BaseDocument {
             has_canvas: false,
             sub_document_nodes: HashSet::new(),
             cv_auto: HashSet::new(),
+            cv_auto_candidates: Vec::new(),
+            auto_scrollbar_nodes: HashSet::new(),
             cv_anchor_uses: RefCell::new(HashMap::new()),
             cv_layout_pass: std::cell::Cell::new(0),
             cv_anchor_frame: HashSet::new(),
@@ -1194,6 +1232,7 @@ impl BaseDocument {
             cv_scroll: None,
             cv_resolving: false,
             cv_selection: None,
+            cv_selection_only: HashSet::new(),
             cv_work: std::cell::Cell::new(0),
             ua_stylesheets: config.ua_stylesheets.clone(),
             frame_animations: Default::default(),
@@ -1225,9 +1264,12 @@ impl BaseDocument {
             #[cfg(feature = "svg")]
             viewport_svgs: RefCell::new(HashMap::new()),
             unfiltered_svgs: RefCell::new(HashMap::new()),
+            dirty_inline_svgs: HashSet::new(),
             has_svg_image_documents: false,
             paint_tree_dirty: true,
             hit_overflow_dirty: true,
+            text_only_dirty_parent: None,
+            text_only_disqualified: false,
             has_multicol: false,
             image_cache: HashMap::default(),
             pending_images: HashMap::default(),
@@ -1290,6 +1332,8 @@ impl BaseDocument {
             generated_counters: false,
             text_box_trim_styles: false,
             column_span_styles: false,
+            has_run_in_styles: false,
+            has_ruby_annotations: false,
             scroll_snap_styles: false,
             scroll_initial_target_styles: false,
             generated_text: HashMap::new(),
@@ -1323,6 +1367,11 @@ impl BaseDocument {
             scroll_animation: ScrollAnimationState::None,
             text_selection: TextSelection::default(),
             scratch: DocumentScratch::default(),
+            image_owner_nodes: Default::default(),
+            image_owners_version: 0,
+            text_content_version: 0,
+            pending_fonts_version: None,
+            dirty_text_inputs: Default::default(),
         };
 
         // Initialise document with root Document node
@@ -2197,6 +2246,9 @@ impl BaseDocument {
             if let Some(first_line) = node.element_data().and_then(|element| element.first_line()) {
                 self.remove_node_from_tree(first_line);
             }
+            if self.image_owner_nodes.remove(&node_id) {
+                self.image_owners_version = self.image_owners_version.wrapping_add(1);
+            }
 
             for &child in &node.children {
                 crate::util::ensure_stack(|| self.drop_node_ignoring_parent_with(child, on_drop));
@@ -2556,13 +2608,36 @@ impl BaseDocument {
         }
     }
 
+    #[inline]
+    pub(crate) fn record_image_owner(&mut self, id: NodeId) {
+        self.image_owner_nodes.insert(id);
+        self.image_owners_version = self.image_owners_version.wrapping_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn record_image_owner_with_parent(&mut self, id: NodeId) {
+        self.image_owner_nodes.insert(id);
+        if let Some(parent) = self.nodes.get(id).and_then(|n| n.parent) {
+            self.image_owner_nodes.insert(parent);
+        }
+        self.image_owners_version = self.image_owners_version.wrapping_add(1);
+    }
+
+    #[inline]
+    pub fn image_owners_stamp(&self) -> (u64, u64) {
+        (self.image_owners_version, self.stylesheet_generation)
+    }
+
     fn image_owners(&self) -> impl Iterator<Item = &ElementData> {
-        self.nodes.iter().filter_map(|(_, node)| {
-            node.flags.is_in_document().then(|| node.element_data()).flatten()
-        }).flat_map(|element| {
-            let styles = [element.first_letter, element.first_line(), element.marker_style];
-            std::iter::once(element).chain(styles.into_iter().flatten().filter_map(|id| self.nodes.get(id)?.element_data()))
-        })
+        self.image_owner_nodes
+            .iter()
+            .filter_map(|&id| self.nodes.get(id))
+            .filter(|node| node.flags.is_in_document())
+            .filter_map(|node| node.element_data())
+            .flat_map(|element| {
+                let styles = [element.first_letter, element.first_line(), element.marker_style];
+                std::iter::once(element).chain(styles.into_iter().flatten().filter_map(|id| self.nodes.get(id)?.element_data()))
+            })
     }
 
     /// pyro: the URLs of the images the document's elements reference now (their CSS image slots:
@@ -2853,6 +2928,7 @@ impl BaseDocument {
         self.pending_fonts.retain(|face| face.node_id != Some(node_id));
         if let Some(old) = self.nodes_to_stylesheet.remove(&node_id) {
             self.font_ctx.lock().unwrap().collection.unregister_rule_fonts(node_id.as_u64());
+            self.registered_web_fonts.retain(|(_, ov)| ov.sheet_id != node_id.as_u64());
             self.stylist.remove_stylesheet(old, &self.guard.read());
             self.stylesheet_generation += 1;
         }
@@ -3139,15 +3215,21 @@ impl BaseDocument {
     }
 
     /// pyro: upgrade a style-only document's empty `FontContext` to the
-    /// renderer's full system `FontContext` before its first layout/paint.
+    /// renderer's full system `FontContext` before its first layout/paint,
+    /// re-registering any `@font-face` fonts already loaded during style-only syncs.
     pub fn replace_font_ctx(&mut self, mut font_ctx: FontContext) {
         font_ctx.source_cache.make_shared();
+        for (font, overrides) in &self.registered_web_fonts {
+            let scoped_family = Self::scoped_font_family(overrides);
+            let info_override = self.font_info_override(scoped_family.as_deref(), overrides);
+            font_ctx.collection.register_fonts(font.clone(), Some(info_override));
+        }
         if let Ok(mut guard) = self.font_ctx.lock() {
             *guard = font_ctx;
         }
         self.thread_font_contexts.clear();
         self.thread_layout_contexts.clear();
-        if self.nodes.geometry_generation() > 0 {
+        if self.nodes.geometry_generation() > 0 || !self.registered_web_fonts.is_empty() {
             self.mark_all_damaged();
         }
     }
@@ -3221,7 +3303,7 @@ impl BaseDocument {
         self.sticky_nodes
             .iter()
             .copied()
-            .filter(|id| self.nodes.get(*id).is_some_and(crate::stylo::is_sticky))
+            .filter(|id| self.nodes.get(*id).is_some_and(|n| n.flags.is_in_document() && crate::stylo::is_sticky(n)))
     }
 
     /// pyro: the nodes whose primary style has a non-empty `backdrop-filter` or
@@ -3327,20 +3409,53 @@ impl BaseDocument {
     /// text is that of the document's text nodes, those of its generated content boxes included, less
     /// the sources of `<style>`, `<script>` and `<title>`, and the values of text fields; white space counts as the code point it is drawn as (`U+0020` for an ASCII space); a node
     /// removed from the tree and not yet dropped counts too (a face is then fetched that need not be).
+    #[inline]
+    pub(crate) fn bump_text_content_version(&mut self) {
+        self.text_content_version = self.text_content_version.wrapping_add(1);
+    }
+
+    /// pyro: shapes any text input editors whose `value` was updated lazily.
+    pub fn flush_text_input_layouts(&mut self) {
+        if self.dirty_text_inputs.is_empty() {
+            return;
+        }
+        let dirty = std::mem::take(&mut self.dirty_text_inputs);
+        let mut font_ctx = self.font_ctx.lock().unwrap();
+        for node_id in dirty {
+            if let Some(node) = self.nodes.get_mut(node_id)
+                && let Some(input) = node.data.downcast_element_mut().and_then(|el| el.text_input_data_mut())
+            {
+                input.ensure_layout(&mut font_ctx, &mut self.layout_ctx);
+            }
+        }
+    }
+
     pub fn start_pending_fonts(&mut self) {
         if self.pending_fonts.is_empty() {
             return;
         }
-        let mut seen = std::collections::HashSet::<u32>::new();
+        if self.pending_fonts_version == Some(self.text_content_version) {
+            return;
+        }
+        let mut ascii_bits: [u64; 2] = [0; 2];
+        let mut non_ascii = style::FxHashSet::default();
         let mut fresh: Vec<u32> = Vec::new();
         // White space is a code point of the text too: `U+00A0` and the other non-ASCII spaces as they are,
         // a collapsible ASCII space, tab or line feed as the `U+0020` it is drawn as (a node of only such
         // white space may be drawn too, in `white-space: pre` or an inline-block, so it counts).
-        let note = |text: &str, seen: &mut std::collections::HashSet<u32>, fresh: &mut Vec<u32>| {
+        let note = |text: &str, ascii: &mut [u64; 2], seen: &mut style::FxHashSet<u32>, fresh: &mut Vec<u32>| {
             for c in text.chars() {
                 let c = if c.is_ascii_whitespace() { ' ' } else { c };
-                if seen.insert(c as u32) {
-                    fresh.push(c as u32);
+                let cp = c as u32;
+                if cp < 128 {
+                    let word = (cp >> 6) as usize;
+                    let bit = 1u64 << (cp & 63);
+                    if (ascii[word] & bit) == 0 {
+                        ascii[word] |= bit;
+                        fresh.push(cp);
+                    }
+                } else if seen.insert(cp) {
+                    fresh.push(cp);
                 }
             }
         };
@@ -3352,18 +3467,19 @@ impl BaseDocument {
                     })
                 });
                 if !source {
-                    note(&text.content, &mut seen, &mut fresh);
+                    note(&text.content, &mut ascii_bits, &mut non_ascii, &mut fresh);
                 }
             } else if let Some(element) = node.element_data() {
                 if matches!(&*element.name.local, "input" | "textarea" | "option") {
                     for name in ["value", "placeholder", "label"] {
                         if let Some(value) = element.attr(LocalName::from(name)) {
-                            note(value, &mut seen, &mut fresh);
+                            note(value, &mut ascii_bits, &mut non_ascii, &mut fresh);
                         }
                     }
                 }
             }
         }
+        self.pending_fonts_version = Some(self.text_content_version);
         if fresh.is_empty() {
             return;
         }
@@ -3392,14 +3508,17 @@ impl BaseDocument {
                     // pyro: a broken `<img>` with alt text shows that text.
                     for (node_id, image_type) in &waiting_nodes {
                         if matches!(image_type, ImageType::Image) {
+                            let Some(node) = self.nodes.get_mut(*node_id) else {
+                                continue;
+                            };
                             if !blocked_by_csp {
-                                if let Some(element) = self.nodes.get_mut(*node_id).and_then(|n| n.element_data_mut()) {
+                                if let Some(element) = node.element_data_mut() {
                                     if element.name.local == local_name!("img") {
                                         element.set_image_failed(true);
                                     }
                                 }
                             }
-                            self.nodes[*node_id].insert_damage(ALL_DAMAGE);
+                            node.insert_damage(ALL_DAMAGE);
                             self.show_image_alt_text(*node_id);
                         }
                     }
@@ -3579,6 +3698,7 @@ impl BaseDocument {
                                     overrides,
                                     res.node_id,
                                 ));
+                                self.pending_fonts_version = None;
                                 return;
                             }
                             crate::net::fetch_font(
@@ -3667,21 +3787,24 @@ impl BaseDocument {
 
     /// Register a resolved `@font-face` font blob in the document's font collection and
     /// invalidate cached text layouts / font-relative metrics.
-    fn register_font_blob(
-        &mut self,
-        font: parley::fontique::Blob<u8>,
-        overrides: crate::net::FontFaceOverrides,
-    ) {
-        let scoped_family = overrides.family_name.as_deref().map(|family| {
+    fn scoped_font_family(overrides: &crate::net::FontFaceOverrides) -> Option<String> {
+        overrides.family_name.as_deref().map(|family| {
             if overrides.shadow_scope != 0 {
                 crate::stylo_to_parley::scoped_family_name(overrides.shadow_scope, family)
             } else {
                 family.to_string()
             }
-        });
+        })
+    }
+
+    fn font_info_override<'a>(
+        &self,
+        scoped_family: Option<&'a str>,
+        overrides: &'a crate::net::FontFaceOverrides,
+    ) -> parley::fontique::FontInfoOverride<'a> {
         let weight_override = overrides.weight.map(parley::fontique::FontWeight::new);
-        let info_override = parley::fontique::FontInfoOverride {
-            family_name: scoped_family.as_deref(),
+        parley::fontique::FontInfoOverride {
+            family_name: scoped_family,
             weight: weight_override,
             width: overrides.width.map(parley::fontique::FontWidth::from_percentage),
             slant_range: overrides.slant_range,
@@ -3691,11 +3814,20 @@ impl BaseDocument {
             width_range: overrides.width_range,
             style: overrides.style,
             unicode_range: overrides.unicode_range.as_ref(),
-            precedence: Some(self.effective_font_precedence(&overrides)),
+            precedence: Some(self.effective_font_precedence(overrides)),
             sheet_id: (overrides.sheet_id != 0).then_some(overrides.sheet_id),
             rule_key: (overrides.rule_key != 0).then_some(overrides.rule_key),
             ..Default::default()
-        };
+        }
+    }
+
+    fn register_font_blob(
+        &mut self,
+        font: parley::fontique::Blob<u8>,
+        overrides: crate::net::FontFaceOverrides,
+    ) {
+        let scoped_family = Self::scoped_font_family(&overrides);
+        let info_override = self.font_info_override(scoped_family.as_deref(), &overrides);
 
         let mut global_font_ctx = self.font_ctx.lock().unwrap();
         global_font_ctx
@@ -3709,6 +3841,7 @@ impl BaseDocument {
         }
 
         drop(global_font_ctx);
+        self.registered_web_fonts.push((font, overrides));
         self.invalidate_after_font_change();
     }
 
@@ -4753,15 +4886,16 @@ impl BaseDocument {
         fn any_layer(layers: &[Option<crate::node::ImageResourceData>]) -> bool {
             layers.iter().flatten().any(|res| is_animated(&res.image))
         }
-        self.nodes.iter().any(|(_, node)| {
-            node.element_data().is_some_and(|el| {
-                el.image_data().is_some_and(is_animated)
-                    || any_layer(el.background_images())
-                    || any_layer(el.mask_images())
-                    || any_layer(el.border_images())
-                    || any_layer(el.list_style_images())
-                    || any_layer(el.content_cross_fade_images())
-            })
+        self.image_owner_nodes.iter().filter_map(|&id| self.nodes.get(id)).any(|node| {
+            node.flags.is_in_document()
+                && node.element_data().is_some_and(|el| {
+                    el.image_data().is_some_and(is_animated)
+                        || any_layer(el.background_images())
+                        || any_layer(el.mask_images())
+                        || any_layer(el.border_images())
+                        || any_layer(el.list_style_images())
+                        || any_layer(el.content_cross_fade_images())
+                })
         })
     }
 
@@ -4976,6 +5110,111 @@ impl BaseDocument {
         });
         self.viewport_svgs.borrow_mut().insert(node_id, (key, svg.clone()));
         svg
+    }
+
+    /// Materializes a single inline `<svg>` node into [`crate::node::ImageData::Svg`]
+    /// if it is currently pending or dirty.
+    #[cfg(feature = "svg")]
+    pub fn ensure_inline_svg(&mut self, node_id: NodeId) {
+        if self.dirty_inline_svgs.remove(&node_id) {
+            self.materialize_inline_svg(node_id);
+        }
+    }
+
+    /// Materializes all pending or dirty inline `<svg>` nodes into
+    /// [`crate::node::ImageData::Svg`], and recurses into sub-documents.
+    pub fn ensure_inline_svgs(&mut self) {
+        #[cfg(feature = "svg")]
+        if !self.dirty_inline_svgs.is_empty() {
+            let mut dirty: Vec<NodeId> = std::mem::take(&mut self.dirty_inline_svgs)
+                .into_iter()
+                .collect();
+            dirty.sort_unstable_by_key(|id| id.as_u64());
+            for node_id in dirty {
+                self.materialize_inline_svg(node_id);
+            }
+        }
+        #[cfg(feature = "svg")]
+        for entry in self.svg_image_documents.values_mut() {
+            entry.document.inner_mut().ensure_inline_svgs();
+        }
+        for &node_id in &self.sub_document_nodes {
+            if let Some(mut sub_doc) = self
+                .nodes
+                .get_mut(node_id)
+                .and_then(|node| node.subdoc_mut())
+                .map(|doc| doc.inner_mut())
+            {
+                sub_doc.ensure_inline_svgs();
+            }
+        }
+    }
+
+    /// Materializes a single inline `<svg>` element if needed and returns its `usvg::Tree`.
+    #[cfg(feature = "svg")]
+    pub fn svg_data(&mut self, node_id: NodeId) -> Option<&usvg::Tree> {
+        self.ensure_inline_svg(node_id);
+        self.get_node(node_id)?.element_data()?.svg_data()
+    }
+
+    #[cfg(feature = "svg")]
+    fn materialize_inline_svg(&mut self, node_id: NodeId) {
+        let Some(node) = self.nodes.get(node_id) else {
+            return;
+        };
+        if !node.flags.is_in_document() {
+            return;
+        }
+        let Some(el) = node.element_data() else {
+            return;
+        };
+        if el.name.local != markup5ever::local_name!("svg") {
+            return;
+        }
+        // pyro: noting whether the source depends on the root's laid-out size
+        // (`SvgImageData::viewport_dependent`)
+        let (source, viewport_dependent) =
+            node.svg_source_for_viewport(None, Some(&self.stylist));
+        self.viewport_svgs.borrow_mut().remove(&node_id);
+        self.unfiltered_svgs.borrow_mut().remove(&node_id);
+        let outer_html = self.with_svg_sprites(source);
+        // pyro: with the resources it references in the page's other `<svg>`s.
+        let outer_html =
+            self.with_root_svg_view(node_id, self.with_cross_svg_references(outer_html));
+        match crate::util::parse_svg_resources(
+            outer_html.as_bytes(),
+            Some(&self.svg_images),
+            &self.raster_budget,
+        ) {
+            Ok(mut svg) => {
+                // pyro: without a `viewBox` its content is laid out in its CSS box
+                // (`SvgImageData::sized`, at paint).
+                if svg.intrinsic_dimensions.view_box.is_none() {
+                    svg.inline_source =
+                        crate::util::SvgSource::copy(&outer_html, &self.raster_budget);
+                }
+                svg.viewport_dependent = viewport_dependent;
+                if let Some(el) = self
+                    .get_node_mut(node_id)
+                    .and_then(|n| n.element_data_mut())
+                {
+                    el.special_data = crate::node::SpecialElementData::Image(Box::new(
+                        crate::node::ImageData::Svg(svg),
+                    ));
+                }
+            }
+            Err(err) => {
+                #[cfg(feature = "tracing")]
+                tracing::warn!(
+                    node_id = ?node_id,
+                    html = outer_html,
+                    error = ?err,
+                    "SVG parse failed",
+                );
+                #[cfg(not(feature = "tracing"))]
+                let _ = err;
+            }
+        }
     }
 
     /// pyro (SECURITY): the `<foreignObject>`s of the inline `<svg>` `svg` (box construction's list).
@@ -7193,6 +7432,45 @@ mod font_face_override_tests {
         );
     }
 
+    #[test]
+    fn replace_font_ctx_preserves_registered_web_fonts() {
+        use parley::fontique::{Collection, CollectionOptions, SourceCache};
+
+        const ALIAS: &str = "PreservedWebFont";
+        let empty_ctx = || parley::FontContext {
+            source_cache: SourceCache::new_shared(),
+            collection: Collection::new(CollectionOptions { shared: false, system_fonts: false }),
+        };
+
+        let mut document = BaseDocument::new(DocumentConfig {
+            font_ctx: Some(empty_ctx()),
+            ..DocumentConfig::default()
+        });
+        document.load_resource(ResourceLoadResponse {
+            request_id: 0,
+            node_id: None,
+            resolved_url: Some(String::from("test://preserved-web-font")),
+            result: Ok(Resource::Font(
+                blitz_traits::net::Bytes::from_static(crate::BULLET_FONT),
+                FontFaceOverrides {
+                    family_name: Some(String::from(ALIAS)),
+                    weight: Some(700.0),
+                    ..Default::default()
+                },
+            )),
+        });
+
+        // Upgrading a style-only FontContext to the full system FontContext must
+        // keep all `@font-face` web fonts already registered on the document.
+        document.replace_font_ctx(empty_ctx());
+
+        let mut ctx = document.font_ctx.lock().unwrap();
+        assert!(
+            ctx.collection.family_id(ALIAS).is_some(),
+            "replace_font_ctx must preserve registered @font-face web fonts",
+        );
+    }
+
     /// The faces of a family that match a style equally are yielded last rule first, however
     /// they arrive, each with its `unicode-range`; the first available font is the first whose
     /// range includes U+0020.
@@ -7376,6 +7654,7 @@ impl BaseDocument {
             }
             doc.resolve(0.0);
             doc.ensure_paint_tree();
+            doc.ensure_inline_svgs();
             let mut bytes = std::mem::size_of::<Self>() + std::mem::size_of::<NodeTree>() + doc.nodes.slot_bytes();
             for (_, node) in doc.nodes.iter() {
                 bytes = bytes.saturating_add(node.children.capacity() * std::mem::size_of::<NodeId>());

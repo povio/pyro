@@ -1012,7 +1012,9 @@ fn push_inside_marker(
     let inline_item = node
         .primary_styles()
         .is_some_and(|s| s.get_box().display.outside() == style::values::specified::box_::DisplayOutside::Inline)
-        || empty_after_marker;
+        || (empty_after_marker
+            && parley_style.line_break != parley::LineBreak::Anywhere
+            && parley_style.overflow_wrap != parley::OverflowWrap::Anywhere);
     let space = if inline_item { '\u{a0}' } else { ' ' };
     match marker {
         _ if combined.is_some() => {}
@@ -1357,8 +1359,40 @@ fn build_inline_layout_with(
     let first_letter_split = text_layout.first_letter.clone();
     let first_letter = first_letter_split.as_ref();
 
-    // pyro: a piece of the split inlines whose box holds it is wrapped in their spans.
-    let pieces = split_pieces(nodes, inline_context_root_node_id);
+    // pyro: a piece of the split inlines whose box holds it is wrapped in their spans,
+    // except an empty split fragment (e.g. an empty `<span>` between two blocks) has no box
+    // fragment to wrap with `box-decoration-break: clone` (CSS Break 3 §3.4, WPT
+    // `box-decoration-break-clone-block-in-inline-001`).
+    fn inline_fragment_has_content(nodes: &crate::NodeTree, id: NodeId) -> bool {
+        let node = &nodes[id];
+        if node.before().is_some() || node.after().is_some() {
+            return true;
+        }
+        node.children.iter().any(|&child_id| {
+            let child = &nodes[child_id];
+            match &child.data {
+                NodeData::Text(data) => !data.content.is_empty(),
+                NodeData::Element(_) | NodeData::AnonymousBlock(_) => {
+                    let Some(style) = child.primary_styles() else { return false };
+                    let d = style.clone_display();
+                    if d == style::values::computed::Display::None {
+                        return false;
+                    }
+                    if !matches!((d.outside(), d.inside()), (DisplayOutside::Inline, DisplayInside::Flow) | (DisplayOutside::None, DisplayInside::Contents)) {
+                        return true;
+                    }
+                    let (start_edge, end_edge, _) = span_edge_widths_with_wm(&style, 0.0, style.writing_mode);
+                    start_edge.is_some() || end_edge.is_some() || inline_fragment_has_content(nodes, child_id)
+                }
+                _ => false,
+            }
+        })
+    }
+    let pieces = if inline_fragment_has_content(nodes, inline_context_root_node_id) {
+        split_pieces(nodes, inline_context_root_node_id)
+    } else {
+        Vec::new()
+    };
     let mut piece_ends = Vec::with_capacity(pieces.len());
     for &(id, _, _) in pieces.iter().rev() {
         let end = nodes[id]
@@ -1586,6 +1620,8 @@ fn build_inline_layout_with(
     }
     // pyro: the annotations' own layouts, now that the builder has let go of the contexts. They
     // take room in their lines: the spans that hold them are built again with it.
+    let mut ruby_levels: std::collections::HashMap<NodeId, (Option<NodeId>, std::ops::Range<usize>, bool)> =
+        std::collections::HashMap::new();
     let built: Vec<(TextAnnotation, NodeId, Option<usize>, Option<NodeId>)> = std::mem::take(&mut annotations.found)
         .into_iter()
         .filter_map(|(node_id, kind, holder, base_idx, base_node)| {
@@ -1593,21 +1629,54 @@ fn build_inline_layout_with(
                 TextAnnotationKind::Ruby { base } => annotations.first_line_style(holder, base.start),
                 _ => None,
             };
-            let base_text = match &kind {
-                TextAnnotationKind::Ruby { base } => text_layout.text.get(base.clone()),
-                _ => None,
+            let (base_text, ruby_base_range) = match &kind {
+                TextAnnotationKind::Ruby { base } => (text_layout.text.get(base.clone()), Some(base.clone())),
+                _ => (None, None),
             };
+            let ruby_container = if matches!(kind, TextAnnotationKind::Ruby { .. }) {
+                let is_rtc = |id: NodeId| {
+                    nodes[id].data.is_element_with_tag_name(&local_name!("rtc"))
+                        || nodes[id].display_style().is_some_and(|d| d == Display::PyroRubyTextContainer)
+                };
+                if is_rtc(node_id) {
+                    Some(node_id)
+                } else {
+                    Some(nodes[node_id].parent.filter(|&p| is_rtc(p)).unwrap_or(holder))
+                }
+            } else {
+                None
+            };
+            let prev_ruby_under = ruby_container.and_then(|container| {
+                let base_range = ruby_base_range.as_ref()?;
+                ruby_levels.get(&holder).and_then(|(last_container, last_base, last_under)| {
+                    let same_container = *last_container == Some(container);
+                    let overlaps = (base_range.start == last_base.start && base_range.end == last_base.end)
+                        || (base_range.start < last_base.end && last_base.start < base_range.end);
+                    (same_container || overlaps).then_some((same_container, *last_under))
+                })
+            });
+            let annotation = build_annotation(
+                nodes,
+                layout_ctx,
+                font_ctx,
+                scale,
+                node_id,
+                kind,
+                fl_holder.as_deref(),
+                base_text,
+                prev_ruby_under,
+            )?;
+            if let (Some(container), Some(base_range)) = (ruby_container, ruby_base_range) {
+                let merged_range = match ruby_levels.get(&holder) {
+                    Some((last_c, last_b, _)) if *last_c == Some(container) => {
+                        last_b.start.min(base_range.start)..last_b.end.max(base_range.end)
+                    }
+                    _ => base_range,
+                };
+                ruby_levels.insert(holder, (Some(container), merged_range, annotation.under));
+            }
             Some((
-                build_annotation(
-                    nodes,
-                    layout_ctx,
-                    font_ctx,
-                    scale,
-                    node_id,
-                    kind,
-                    fl_holder.as_deref(),
-                    base_text,
-                )?,
+                annotation,
                 holder,
                 base_idx,
                 base_node,
@@ -1702,6 +1771,7 @@ fn build_inline_layout_with(
         kind: TextAnnotationKind,
         first_line_holder: Option<&style::properties::ComputedValues>,
         base_text: Option<&str>,
+        prev_ruby_under: Option<(bool, bool)>,
     ) -> Option<TextAnnotation> {
         use style::values::specified::text::RubyPosition;
         let node = &nodes[node_id];
@@ -1783,7 +1853,12 @@ fn build_inline_layout_with(
                             .map(|parent| parent.get_inherited_text().ruby_position)
                     })
                     .unwrap_or(itext.ruby_position);
-                let under = matches!(position, RubyPosition::Under | RubyPosition::AlternateUnder);
+                let under = match (position, prev_ruby_under) {
+                    (_, Some((true, same_level_under))) => same_level_under,
+                    (RubyPosition::AlternateOver | RubyPosition::AlternateUnder, Some((false, prev_under))) => !prev_under,
+                    (RubyPosition::Under | RubyPosition::AlternateUnder, _) => true,
+                    _ => false,
+                };
                 let (mut layout, _) = builder.build();
                 // Resolve definite sizes on InFlow inline boxes inside `<rt>` (e.g. `<rt><div style="width: 160px; height: 20px"></div></rt>`).
                 if !node.data.is_element_with_tag_name(&local_name!("rtc")) {
@@ -2709,7 +2784,7 @@ fn build_inline_layout_with(
                                 node.parent,
                                 node_id,
                                 &element_data.name.local,
-                                style.map(|v| &***v),
+                                None,
                             ))
                             || annotations.is_ruby_annotation(&element_data.name.local, style.map(|v| &***v))
                         {
@@ -2996,9 +3071,12 @@ fn build_inline_layout_with(
                     _ => text.to_owned(),
                 };
                 // pyro: the first letter in a span of the `::first-letter` style.
-                let letter = first_letter
-                    .filter(|split| split.text == node_id && data.content.get(split.range.clone()).is_some())
-                    .and_then(|split| Some((split, nodes.get(split.style_node)?.primary_styles()?.clone())));
+                let letter = first_letter.and_then(|split| {
+                    let range = split.range_for(node_id)?;
+                    data.content.get(range.clone())?;
+                    let style = nodes.get(split.style_node)?.primary_styles()?.clone();
+                    Some((split, range, style))
+                });
                 let is_ws_only = data.content.chars().all(|c| c != '\u{00A0}' && c.is_whitespace());
                 if annotations.ruby_state.anon_ruby
                     && node.parent == annotations.ruby_state.ruby
@@ -3173,31 +3251,33 @@ fn build_inline_layout_with(
                 match letter {
                     // pyro: an initial letter is a box of its own (`layout::first_letter`): the
                     // root's text leaves the letter out and holds the box in its place.
-                    Some((split, _)) if split.initial.is_some() || split.floated => {
+                    Some((split, range, _)) if split.initial.is_some() || split.floated => {
                         let content = &data.content;
-                        let head = &content[..split.range.start];
+                        let head = &content[..range.start];
                         let text = text_transformer.transform(head, parent_text_transform, builder);
                         { let before = word_before(builder.text()); builder.push_text(&hyphenate(&before, text)); }
-                        builder.push_inline_box(InlineBox {
-                            id: split.style_node.as_u64(),
-                            kind: InlineBoxKind::CustomOutOfFlow,
-                            // Overridden by push_inline_box method
-                            index: 0,
-                            // Placed by the first line
-                            width: 0.0,
-                            height: 0.0,
-                            baseline: None,
-                            vertical_align: Default::default(),
-                            rtl: false,
-                            central: false,
-                            glue: false,
-                            clone: false,
-                        });
-                        let tail = &content[split.range.end..];
+                        if split.text == node_id {
+                            builder.push_inline_box(InlineBox {
+                                id: split.style_node.as_u64(),
+                                kind: InlineBoxKind::CustomOutOfFlow,
+                                // Overridden by push_inline_box method
+                                index: 0,
+                                // Placed by the first line
+                                width: 0.0,
+                                height: 0.0,
+                                baseline: None,
+                                vertical_align: Default::default(),
+                                rtl: false,
+                                central: false,
+                                glue: false,
+                                clone: false,
+                            });
+                        }
+                        let tail = &content[range.end..];
                         let text = text_transformer.transform(tail, parent_text_transform, builder);
                         { let before = word_before(builder.text()); builder.push_text(&hyphenate(&before, text)); }
                     }
-                    Some((split, letter_style)) => {
+                    Some((split, range, letter_style)) => {
                         if annotations.is_direct_ruby_base_child(node.parent, nodes) {
                             if annotations.ruby_state.in_annotations {
                                 annotations.flush_anon_base(builder);
@@ -3206,15 +3286,15 @@ fn build_inline_layout_with(
                             annotations.open_anon_base_if_needed(builder, false);
                         }
                         let content = &data.content;
-                        let head = &content[..split.range.start];
+                        let head = &content[..range.start];
                         let text = text_transformer.transform(head, parent_text_transform, builder);
                         { let before = word_before(builder.text()); builder.push_text(&hyphenate(&before, text)); }
                         builder.push_style_span(stylo_to_parley::style(split.style_node, &letter_style));
-                        let letter = &content[split.range.clone()];
+                        let letter = &content[range.clone()];
                         let text = text_transformer.transform(letter, &CaseTransform::from_style(&letter_style), builder);
                         push_text_with_post_tab(builder, &text, &annotations.post_tab_trail);
                         builder.pop_style_span();
-                        let tail = &content[split.range.end..];
+                        let tail = &content[range.end..];
                         let text = text_transformer.transform(tail, parent_text_transform, builder);
                         let before = word_before(builder.text());
                         let tail_text = hyphenate(&before, text);
@@ -4677,6 +4757,7 @@ pub(crate) fn marker_emphasis(
     node_id: NodeId,
 ) -> Option<TextAnnotation> {
     let style = nodes[node_id].primary_styles()?;
+    emphasis_mark(&style.get_inherited_text().text_emphasis_style)?;
     let parley_style = stylo_to_parley::style(node_id, &style);
     let (mut layout, under) = emphasis_layout(layout_ctx, font_ctx, scale, &style, parley_style)?;
     layout.break_all_lines(None);

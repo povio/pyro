@@ -154,17 +154,22 @@ impl Dom {
     /// Insert steps: `count` nodes are about to go into `parent` before `child`.
     #[cold]
     pub(crate) fn ranges_before_insert(&mut self, parent: u32, child: u32, count: u32) {
-        let index = self.index_idx(child);
+        let mut cached_index: Option<u32> = None;
         let parent = self.id_of(parent);
-        self.adjust_ranges(|_, (n, o), _| (n == parent && o > index).then_some((n, o + count)));
+        self.adjust_ranges(|dom, (n, o), _| {
+            if n != parent {
+                return None;
+            }
+            let index = *cached_index.get_or_insert_with(|| dom.index_idx(child));
+            (o > index).then_some((n, o + count))
+        });
     }
 
     /// Remove steps: `node`, still linked, is about to leave its parent.
     #[cold]
     pub(crate) fn ranges_before_remove(&mut self, node: u32) {
-        let parent = self.n(node).parent;
-        let index = self.index_idx(node);
-        let parent = self.id_of(parent);
+        let mut cached_index: Option<u32> = None;
+        let parent = self.id_of(self.n(node).parent);
         self.adjust_ranges(|dom, (n, o), shadow_including| {
             let removed = if shadow_including {
                 dom.is_host_including_inclusive_ancestor(node, n.idx)
@@ -172,9 +177,14 @@ impl Dom {
                 dom.is_inclusive_ancestor(node, n.idx)
             };
             if removed {
+                let index = *cached_index.get_or_insert_with(|| dom.index_idx(node));
                 return Some((parent, index));
             }
-            (n == parent && o > index).then(|| (n, o - 1))
+            if n != parent {
+                return None;
+            }
+            let index = *cached_index.get_or_insert_with(|| dom.index_idx(node));
+            (o > index).then(|| (n, o - 1))
         });
     }
 

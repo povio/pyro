@@ -555,6 +555,19 @@ pub struct Live {
     pub interaction: Option<(Option<u64>, Option<u64>)>,
 }
 
+/// All per-page interaction state applied to a mirror document before resolving.
+#[derive(Clone, Debug)]
+pub struct InteractionStates {
+    pub hovered: Option<u64>,
+    pub focused: Option<u64>,
+    pub active: Option<u64>,
+    pub focus_visible: bool,
+    pub vertical_scroll_disabled: bool,
+    pub navigation_urls: (Option<String>, Option<String>, Option<String>),
+    pub marker_group: Option<(u64, bool)>,
+    pub cv_selection: Option<(u64, u64)>,
+}
+
 /// Attribute the snapshot puts on the element a screenshot is clipped to.
 pub const CLIP_ATTRIBUTE: &str = "data-pyro-render-clip";
 
@@ -911,6 +924,9 @@ pub(crate) struct LiveFbMeta {
     pub dom_version: u64,
     pub sheet_generation: u64,
     pub geometry_generation: u64,
+    /// Cached result of scanning for `position: fixed` / `background-attachment: fixed`
+    /// so consecutive scroll-blit frames skip walking the DOM.
+    pub scroll_blit_safe: Option<bool>,
 }
 
 /// A partial dirty-rect tile painted on the browser thread for blitting into
@@ -923,10 +939,150 @@ pub struct DirtyTile {
     pub full_height: u32,
     /// `(dx0, dy0, dw, dh)` in device pixels.
     pub rect: (u32, u32, u32, u32),
+    /// `(dx, dy)` device-pixel scroll shift to apply to the cached framebuffer before blitting `rect`.
+    /// `(0, 0)` for non-scroll dirty updates; `(0, dy)` for vertical scroll-blits.
+    pub scroll_delta: (i32, i32),
     pub scene: Scene,
     pub opaque: bool,
     pub tile_hash: u64,
     pub timings: Timings,
+}
+
+/// Zero-copy `PaintScene` adapter that composes a fixed `Affine` transform into every command
+/// pushed into `inner`, eliminating temporary `page_scene: Scene` allocation and `append_scene` copies.
+struct TransformPaintScene<'a, S: PaintScene> {
+    inner: &'a mut S,
+    transform: Affine,
+    has_backdrop_filter: bool,
+}
+
+impl<'a, S: PaintScene> TransformPaintScene<'a, S> {
+    #[inline]
+    fn new(inner: &'a mut S, transform: Affine) -> Self {
+        Self { inner, transform, has_backdrop_filter: false }
+    }
+}
+
+impl<S: PaintScene> anyrender::RenderContext for TransformPaintScene<'_, S> {}
+
+impl<S: PaintScene> PaintScene for TransformPaintScene<'_, S> {
+    #[inline]
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+    #[inline]
+    fn push_layer(
+        &mut self,
+        fill: Fill,
+        blend: impl Into<peniko::BlendMode>,
+        alpha: f32,
+        transform: Affine,
+        clip: &impl kurbo::Shape,
+        filter: Option<Arc<anyrender::Filter>>,
+        backdrop_filter: Option<Arc<anyrender::Filter>>,
+    ) {
+        if backdrop_filter.is_some() {
+            self.has_backdrop_filter = true;
+        }
+        self.inner.push_layer(fill, blend, alpha, self.transform * transform, clip, filter, backdrop_filter);
+    }
+    #[inline]
+    fn push_clip_layer(&mut self, fill: Fill, transform: Affine, clip: &impl kurbo::Shape) {
+        self.inner.push_clip_layer(fill, self.transform * transform, clip);
+    }
+    #[inline]
+    fn pop_layer(&mut self) {
+        self.inner.pop_layer();
+    }
+    #[inline]
+    fn stroke<'b>(
+        &mut self,
+        style: &kurbo::Stroke,
+        transform: Affine,
+        paint: impl Into<anyrender::PaintRef<'b>>,
+        brush_transform: Option<Affine>,
+        shape: &impl kurbo::Shape,
+    ) {
+        self.inner.stroke(style, self.transform * transform, paint, brush_transform, shape);
+    }
+    #[inline]
+    fn fill<'b>(
+        &mut self,
+        style: Fill,
+        transform: Affine,
+        paint: impl Into<anyrender::PaintRef<'b>>,
+        brush_transform: Option<Affine>,
+        shape: &impl kurbo::Shape,
+    ) {
+        self.inner.fill(style, self.transform * transform, paint, brush_transform, shape);
+    }
+    #[inline]
+    fn draw_glyphs<'b, 's: 'b>(
+        &'b mut self,
+        font: &'b peniko::FontData,
+        font_size: f32,
+        hint: bool,
+        normalized_coords: &'b [anyrender::NormalizedCoord],
+        embolden: kurbo::Vec2,
+        style: impl Into<peniko::StyleRef<'b>>,
+        paint: impl Into<anyrender::PaintRef<'b>>,
+        brush_alpha: f32,
+        transform: Affine,
+        glyph_transform: Option<Affine>,
+        glyphs: impl Iterator<Item = anyrender::Glyph> + Clone,
+    ) {
+        self.inner.draw_glyphs(
+            font,
+            font_size,
+            hint,
+            normalized_coords,
+            embolden,
+            style,
+            paint,
+            brush_alpha,
+            self.transform * transform,
+            glyph_transform,
+            glyphs,
+        );
+    }
+    #[inline]
+    fn draw_box_shadow(&mut self, transform: Affine, rect: Rect, color: Color, radius: f64, std_dev: f64) {
+        self.inner.draw_box_shadow(self.transform * transform, rect, color, radius, std_dev);
+    }
+    #[inline]
+    fn append_scene(&mut self, scene: Scene, scene_transform: Affine) {
+        if !self.has_backdrop_filter {
+            self.has_backdrop_filter = scene.commands.iter().any(|cmd| {
+                matches!(cmd, anyrender::recording::RenderCommand::PushLayer(l) if l.backdrop_filter.is_some())
+            });
+        }
+        self.inner.append_scene(scene, self.transform * scene_transform);
+    }
+}
+
+/// Thread-local pooled single-threaded `VelloCpuImageRenderer` for one-off SVG, canvas-filter,
+/// and element-scene rasterizations, avoiding repeated internal tile/strip buffer allocations.
+fn with_pooled_cpu_renderer<R>(
+    w: u32,
+    h: u32,
+    threshold: Option<u8>,
+    f: impl FnOnce(&mut VelloCpuImageRenderer) -> R,
+) -> R {
+    thread_local! {
+        static POOLED: std::cell::RefCell<Option<(VelloCpuImageRenderer, (u32, u32))>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    POOLED.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            let r = ensure_cpu(&mut slot, w, h, 0);
+            r.set_text_aliasing_threshold(threshold);
+            f(r)
+        } else {
+            let mut r = VelloCpuImageRenderer::with_threads(w, h, 0);
+            r.set_text_aliasing_threshold(threshold);
+            f(&mut r)
+        }
+    })
 }
 
 /// Result of painting a live `Area::Viewport` capture on the browser thread.
@@ -1068,7 +1224,7 @@ static HTML_ONLY: std::sync::LazyLock<blitz_dom::UserAgentStylesheet> = std::syn
 /// zero-sized and never visible or clickable.
 static FILE_INPUT: std::sync::LazyLock<blitz_dom::UserAgentStylesheet> = std::sync::LazyLock::new(|| {
     blitz_dom::UserAgentStylesheet::parse(
-        r#"input[type="file" i] { box-sizing: border-box; width: 253px; min-height: 21px; }"#,
+        r#"input[type="file" i] { box-sizing: border-box; inline-size: 253px; min-block-size: 21px; }"#,
     )
 });
 /// HTML § 15.3.5 bidi UA rules for documents whose encoding is visual `ISO-8859-8`:
@@ -1302,6 +1458,9 @@ pub struct Renderer {
     /// pyro: the pages whose selection changed what `content-visibility: auto` holds relevant
     /// since the last [`Renderer::set_interaction_states`].
     cv_selection_changed: std::collections::HashSet<u64>,
+    /// Interaction state staged by `BlitzGeometry::sync_inner` to fuse into the
+    /// upcoming sync pass before `doc.resolve`.
+    pending_interaction: PageMap<InteractionStates>,
     /// pyro: each page's scroll directions as last told ([`Renderer::set_scroll_directions`]),
     /// which a document built again takes at its next sync.
     scroll_directions: PageMap<Vec<(u64, (i8, i8))>>,
@@ -1369,6 +1528,8 @@ struct LiveFbCache {
     scene_hash: u64,
     pixels: Vec<u8>,
     encoded: Option<(worker::ImageFormat, Vec<u8>)>,
+    png_bands: Option<compare::CachedPngBands>,
+    jpeg_bands: Option<compare::CachedJpegBands>,
 }
 
 struct CachedFramebuffer {
@@ -1425,9 +1586,10 @@ fn svg_shape_alpha(tree: &anyrender_svg::usvg::Tree, width: u32, height: u32, pa
     let _scope = anyrender_svg::PageRasterScope::enter(page);
     let _rgba_charge = page.reserve(width as usize * height as usize * 4).ok()?;
     let scale = kurbo::Affine::scale_non_uniform(width as f64 / size.width() as f64, height as f64 / size.height() as f64);
-    let mut renderer = VelloCpuImageRenderer::with_threads(width, height, 0);
     let mut rgba = Vec::new();
-    anyrender::ImageRenderer::render_to_vec(&mut renderer, |scene| anyrender_svg::render_svg_tree(scene, tree, scale), &mut rgba);
+    with_pooled_cpu_renderer(width, height, None, |renderer| {
+        anyrender::ImageRenderer::render_to_vec(renderer, |scene| anyrender_svg::render_svg_tree(scene, tree, scale), &mut rgba);
+    });
     Some(rgba.chunks_exact(4).map(|px| px[3]).collect())
 }
 
@@ -1452,6 +1614,9 @@ fn render_svg_document_scene(
     use blitz_dom::HtmlParserProvider as _;
     let vp_w = width.ceil().max(1.0) as u32;
     let vp_h = height.ceil().max(1.0) as u32;
+    thread_local! {
+        static SVG_FONT_CTX: FontContext = process_fonts();
+    }
     let mut config = DocumentConfig {
         viewport: Some(blitz_traits::shell::Viewport::new(
             vp_w,
@@ -1461,7 +1626,7 @@ fn render_svg_document_scene(
         )),
         base_url: None,
         document_url: None,
-        font_ctx: Some(process_fonts()),
+        font_ctx: Some(SVG_FONT_CTX.with(|c| c.clone())),
         xml_document: true,
         raster_budget: page.clone(),
         html_parser_provider: Some(Arc::new(SvgImageParser)),
@@ -1484,6 +1649,7 @@ fn render_svg_document_scene(
     base.resolve(0.0);
     // SVG images drawn onto a canvas must never paint `:visited` link styles.
     let _unvisited = blitz_dom::node::UnvisitedPaint::enter();
+    base.flush_text_input_layouts();
     blitz_paint::paint_scene_recording_text(scene, &mut base, 1.0, vp_w, vp_h, 0, 0, true);
     true
 }
@@ -1561,10 +1727,11 @@ fn render_svg_canvas_image(
         }
         anyrender_svg::render_svg_tree(&mut scene, &svg.tree, viewport);
     }
-    let mut renderer = VelloCpuImageRenderer::with_threads(w, h, 0);
     let mut rgba = Vec::new();
     let fit = kurbo::Affine::scale_non_uniform(f64::from(w) / f64::from(width), f64::from(h) / f64::from(height));
-    anyrender::ImageRenderer::render_to_vec(&mut renderer, |p| p.append_scene(scene, fit), &mut rgba);
+    with_pooled_cpu_renderer(w, h, None, |renderer| {
+        anyrender::ImageRenderer::render_to_vec(renderer, |p| p.append_scene(scene, fit), &mut rgba);
+    });
     Some((rgba, w, h, charge))
 }
 
@@ -1760,13 +1927,14 @@ fn canvas_filter(source: &pyro_canvas::Pixmap, filter: &pyro_canvas::CanvasFilte
             });
             anyrender::PaintScene::draw_image(&mut scene, brush.as_ref(), inv);
             anyrender::PaintScene::pop_layer(&mut scene);
-            let mut renderer = VelloCpuImageRenderer::with_threads(w, h, 0);
             let mut rgba = Vec::new();
-            anyrender::ImageRenderer::render_to_vec(
-                &mut renderer,
-                |p| p.append_scene(scene, kurbo::Affine::IDENTITY),
-                &mut rgba,
-            );
+            with_pooled_cpu_renderer(w, h, None, |renderer| {
+                anyrender::ImageRenderer::render_to_vec(
+                    renderer,
+                    |p| p.append_scene(scene, kurbo::Affine::IDENTITY),
+                    &mut rgba,
+                );
+            });
             return pyro_canvas::pixmap_from_premultiplied(rgba, w, h);
         }
     }
@@ -1797,9 +1965,10 @@ fn canvas_filter(source: &pyro_canvas::Pixmap, filter: &pyro_canvas::CanvasFilte
     let svg = blitz_dom::util::parse_svg_resources(source.as_bytes(), Some(&resources), &filter.page).ok()?;
     let mut scene = Scene::new();
     anyrender_svg::render_svg_tree(&mut scene, &svg.tree, kurbo::Affine::IDENTITY);
-    let mut renderer = VelloCpuImageRenderer::with_threads(w, h, 0);
     let mut rgba = Vec::new();
-    anyrender::ImageRenderer::render_to_vec(&mut renderer, |p| p.append_scene(scene, kurbo::Affine::IDENTITY), &mut rgba);
+    with_pooled_cpu_renderer(w, h, None, |renderer| {
+        anyrender::ImageRenderer::render_to_vec(renderer, |p| p.append_scene(scene, kurbo::Affine::IDENTITY), &mut rgba);
+    });
     pyro_canvas::pixmap_from_premultiplied(rgba, w, h)
 }
 
@@ -1823,6 +1992,7 @@ impl Renderer {
             focused_scroll_group: PageMap::default(),
             canvas_placeholders: PageMap::default(),
             cv_selection_changed: Default::default(),
+            pending_interaction: PageMap::default(),
             scroll_directions: PageMap::default(),
             snapped: PageMap::default(),
             scroll_targets: PageMap::default(),
@@ -1972,6 +2142,7 @@ impl Renderer {
         self.invalidate_fb(page);
         self.mirrors.remove(&page);
         self.animations.remove(&page);
+        self.pending_interaction.remove(&page);
         if let Some(scroll) = self.timeline_scroll.get_mut(&page) {
             scroll.applied = false;
         }
@@ -2064,44 +2235,36 @@ impl Renderer {
     pub fn interest_button_owner_at(&self, page: u64, x: f64, y: f64) -> Option<u64> {
         use style::computed_values::{pointer_events::T as PointerEvents, visibility::T as Visibility};
         let m = self.mirrors.get(&page)?;
+        let special = m.hit_special_nodes();
+        if special.2.is_empty() {
+            return None;
+        }
         let g = &m.geometry;
         let mut hit = None;
-        let mut stack: Vec<_> = m.doc.try_root_element().map(|r| r.id).into_iter().collect();
-        while let Some(id) = stack.pop() {
+        for &id in &special.2 {
             let Some(node) = m.doc.get_node(id) else { continue };
-            if let Some(ib) = node.interest_button() {
-                if let Some(ib_node) = m.doc.get_node(ib) {
-                    let ib_visible = !ib_node.hidden_by_anchor()
-                        && !geometry::hidden_by_clamp(&m.doc, ib)
-                        && ib_node.primary_styles().is_some_and(|s| {
-                            !s.clone_display().is_none()
-                                && s.clone_visibility() == Visibility::Visible
-                                && s.clone_pointer_events() != PointerEvents::None
-                        });
-                    if ib_visible {
-                        if let Some(b) = g.element_box(&m.doc, ib) {
-                            if (b.width > 0.0 || b.height > 0.0)
-                                && x >= b.x
-                                && x < b.x + b.width
-                                && y >= b.y
-                                && y < b.y + b.height
-                            {
-                                if let Some(key) = m.key_of(id) {
-                                    hit = Some(key);
-                                }
-                            }
+            let Some(ib) = node.interest_button() else { continue };
+            let Some(ib_node) = m.doc.get_node(ib) else { continue };
+            let ib_visible = !ib_node.hidden_by_anchor()
+                && !geometry::hidden_by_clamp(&m.doc, ib)
+                && ib_node.primary_styles().is_some_and(|s| {
+                    !s.clone_display().is_none()
+                        && s.clone_visibility() == Visibility::Visible
+                        && s.clone_pointer_events() != PointerEvents::None
+                });
+            if ib_visible {
+                if let Some(b) = g.element_box(&m.doc, ib) {
+                    if (b.width > 0.0 || b.height > 0.0)
+                        && x >= b.x
+                        && x < b.x + b.width
+                        && y >= b.y
+                        && y < b.y + b.height
+                    {
+                        if let Some(key) = m.key_of(id) {
+                            hit = Some(key);
                         }
                     }
                 }
-            }
-            if let Some(after) = node.after() {
-                stack.push(after);
-            }
-            for &child in node.children.iter().rev() {
-                stack.push(child);
-            }
-            if let Some(before) = node.before() {
-                stack.push(before);
             }
         }
         hit
@@ -2111,66 +2274,25 @@ impl Renderer {
     /// `(x, y)` (CSS Pseudo-Elements 4 § 3.2; WPT cssom-view `elementFromPoint-list-001`,
     /// css-pseudo `marker-hit-testing`).
     pub fn list_marker_owner_at(&self, page: u64, x: f64, y: f64) -> Option<u64> {
-        use blitz_dom::node::{ListItemLayoutPosition, Marker};
-        use style::computed_values::{pointer_events::T as PointerEvents, visibility::T as Visibility};
         let m = self.mirrors.get(&page)?;
-        let g = &m.geometry;
-        let mut hit = None;
-        let mut stack: Vec<_> = m.doc.try_root_element().map(|r| r.id).into_iter().collect();
-        while let Some(id) = stack.pop() {
-            let Some(node) = m.doc.get_node(id) else { continue };
-            // Push children in reverse so tree order is preserved.
-            if let Some(after) = node.after() {
-                stack.push(after);
+        let special = m.hit_special_nodes();
+        let markers = &special.3;
+        if markers.is_empty() {
+            return None;
+        }
+        let hi = markers.partition_point(|b| b.y0 <= y);
+        let mut hit: Option<(u32, u64)> = None;
+        for b in markers[..hi].iter().rev() {
+            if b.prefix_max_y1 <= y {
+                break;
             }
-            for &child in node.children.iter().rev() {
-                stack.push(child);
-            }
-            if let Some(before) = node.before() {
-                stack.push(before);
-            }
-            let Some(el) = node.element_data() else { continue };
-            let Some(item) = el.list_item_data() else { continue };
-            let ListItemLayoutPosition::Outside(ref layout) = item.position else { continue };
-            let Some(style) = node.primary_styles() else { continue };
-            if style.get_inherited_ui().pointer_events == PointerEvents::None
-                || style.get_inherited_box().visibility != Visibility::Visible
-            {
-                continue;
-            }
-            let Some(b) = g.element_box(&m.doc, id) else { continue };
-            let scale = layout.scale().max(1e-6);
-            let mh = f64::from((layout.height() / scale).max(b.height as f32));
-            if y < b.y || y >= b.y + mh {
-                continue;
-            }
-            let mw = match item.marker {
-                Marker::Image { width, .. } => f64::from(width + item.image_gap),
-                Marker::Char(_) => (f64::from(layout.full_width() / scale) + 8.0).max(20.0),
-                Marker::String(_) => f64::from(layout.full_width() / scale),
-            };
-            if mw <= 0.0 {
-                continue;
-            }
-            let rtl = !style.writing_mode.is_bidi_ltr();
-            let in_x = if rtl {
-                x >= b.x + b.width && x < b.x + b.width + mw
-            } else {
-                x >= b.x - mw && x < b.x
-            };
-            if !in_x {
-                continue;
-            }
-            let mut cur = Some(id);
-            while let Some(cid) = cur {
-                if let Some(key) = m.key_of(cid) {
-                    hit = Some(key);
-                    break;
+            if y < b.y1 && x >= b.x0 && x < b.x1 {
+                if hit.is_none_or(|(ord, _)| b.order > ord) {
+                    hit = Some((b.order, b.key));
                 }
-                cur = m.doc.get_node(cid).and_then(|n| n.parent);
             }
         }
-        hit
+        hit.map(|(_, key)| key)
     }
 
     /// pyro: the `::scroll-button()` of the element `owner` that the painted hit test finds at the
@@ -2251,6 +2373,18 @@ impl Renderer {
         self.mirrors.get(&page).is_some_and(|m| m.doc.uses_scroll_markers())
     }
 
+    pub fn geometry_generation(&self, page: u64) -> u64 {
+        self.mirrors.get(&page).map_or(0, |m| m.doc.root_node().tree().geometry_generation())
+    }
+
+    pub fn hit_generation(&self, page: u64) -> u64 {
+        self.mirrors.get(&page).map_or(0, |m| m.doc.root_node().tree().hit_generation())
+    }
+
+    pub fn has_pending_screen_restore(&self, page: u64) -> bool {
+        self.mirrors.get(&page).is_some_and(|m| m.pending_screen_viewport.is_some())
+    }
+
     /// pyro: the pointer's client position on `page` (`None`: it left): whether the scroll
     /// pseudo-element boxes it is over may change with it, which the caller syncs for.
     pub fn set_pointer(&mut self, page: u64, point: Option<(f64, f64)>) -> bool {
@@ -2288,6 +2422,22 @@ impl Renderer {
         Some((targets.into_iter().map(|t| t.and_then(|(id, column)| Some((m.key_of(id)?, column)))).collect(), active))
     }
 
+    /// pyro: the `::scroll-marker` boxes of `owner`'s group that have `scroll-snap-align` set:
+    /// `(target_key, [x, y, width, height], fixed, align, always)`.
+    pub fn scroll_marker_snap_areas(&self, page: u64, owner: u64) -> Vec<(u64, [f64; 4], bool, String, bool)> {
+        let Some(m) = self.mirrors.get(&page) else { return Vec::new() };
+        let Some(owner_id) = m.node(owner) else { return Vec::new() };
+        m.doc
+            .scroll_marker_snap_areas(owner_id)
+            .into_iter()
+            .filter_map(|(marker, target, align, always)| {
+                let target_key = m.key_of(target)?;
+                let b = m.geometry.element_box(&m.doc, marker)?;
+                Some((target_key, [b.x, b.y, b.width, b.height], b.fixed, align, always))
+            })
+            .collect()
+    }
+
     /// pyro: the `scroll-target-group: auto` links of `page` that currently match `:target-current`
     /// (bit 0), `:target-before` (bit 1), or `:target-after` (bit 2).
     pub fn scroll_target_states(&self, page: u64) -> Vec<(u64, u8)> {
@@ -2302,12 +2452,22 @@ impl Renderer {
     pub fn set_timeline_scroll(&mut self, page: u64, elements: Vec<(u64, (f64, f64))>, viewport: (f64, f64)) -> bool {
         // A document that exists takes them now: the animated values of the next sync are computed
         // (from its scroll timelines) before that sync applies anything.
+        let mut all_present = false;
         let invalidated = self.mirrors.get_mut(&page).is_some_and(|m| {
-            let map = elements.iter().filter_map(|&(key, o)| Some((m.node(key)?, o))).collect();
+            let mut resolved = 0usize;
+            let map = elements
+                .iter()
+                .filter_map(|&(key, o)| {
+                    let id = m.node(key)?;
+                    resolved += 1;
+                    Some((id, o))
+                })
+                .collect();
+            all_present = resolved == elements.len();
             m.doc.set_timeline_scroll(map, viewport)
         });
-        // (Applied again at the next sync: an element scrolled before the document has it.)
-        self.timeline_scroll.insert(page, TimelineScroll { elements, viewport, applied: false });
+        // (Applied again at the next sync when the document didn't exist or lacked a scrolled element.)
+        self.timeline_scroll.insert(page, TimelineScroll { elements, viewport, applied: all_present });
         invalidated
     }
 
@@ -2315,7 +2475,12 @@ impl Renderer {
     /// towards the start, 1 towards the end; `u64::MAX`: the viewport), which
     /// `scroll-state(scrolled)` follows. Whether the document's styles are stale now.
     pub fn set_scroll_directions(&mut self, page: u64, directions: Vec<(u64, (i8, i8))>) -> bool {
-        let changed = self.mirrors.get_mut(&page).is_some_and(|m| m.set_scroll_directions(&directions));
+        let changed = self.mirrors.get_mut(&page).is_some_and(|m| {
+            if directions.iter().any(|&(k, _)| k != u64::MAX && m.node(k).is_none()) {
+                m.scroll_meta_dirty = true;
+            }
+            m.set_scroll_directions(&directions)
+        });
         self.scroll_directions.insert(page, directions);
         changed
     }
@@ -2324,7 +2489,12 @@ impl Renderer {
     /// (x, y) they are snapped on), which `scroll-state(snapped)` follows. Whether the
     /// document's styles are stale now.
     pub fn set_snapped(&mut self, page: u64, snapped: Vec<(u64, (bool, bool))>) -> bool {
-        let changed = self.mirrors.get_mut(&page).is_some_and(|m| m.set_snapped(&snapped));
+        let changed = self.mirrors.get_mut(&page).is_some_and(|m| {
+            if snapped.iter().any(|&(k, _)| m.node(k).is_none()) {
+                m.scroll_meta_dirty = true;
+            }
+            m.set_snapped(&snapped)
+        });
         self.snapped.insert(page, snapped);
         changed
     }
@@ -2333,7 +2503,12 @@ impl Renderer {
     /// under `u64::MAX`, and its target's), which scroll marker selection follows. Whether the
     /// document's styles are stale now.
     pub fn set_scroll_targets(&mut self, page: u64, targets: Vec<(u64, u64)>) -> bool {
-        let changed = self.mirrors.get_mut(&page).is_some_and(|m| m.set_scroll_targets(&targets));
+        let changed = self.mirrors.get_mut(&page).is_some_and(|m| {
+            if targets.iter().any(|&(s, t)| (s != u64::MAX && m.node(s).is_none()) || m.node(t).is_none()) {
+                m.scroll_meta_dirty = true;
+            }
+            m.set_scroll_targets(&targets)
+        });
         self.scroll_targets.insert(page, targets);
         changed
     }
@@ -2342,7 +2517,12 @@ impl Renderer {
     /// edges: bit 0 top, 1 right, 2 bottom, 3 left), which `scroll-state(stuck)` follows. Whether
     /// the document's styles are stale now.
     pub fn set_stuck(&mut self, page: u64, stuck: Vec<(u64, u8)>) -> bool {
-        let changed = self.mirrors.get_mut(&page).is_some_and(|m| m.set_stuck(&stuck));
+        let changed = self.mirrors.get_mut(&page).is_some_and(|m| {
+            if stuck.iter().any(|&(k, _)| m.node(k).is_none()) {
+                m.scroll_meta_dirty = true;
+            }
+            m.set_stuck(&stuck)
+        });
         self.stuck.insert(page, stuck);
         changed
     }
@@ -2354,17 +2534,20 @@ impl Renderer {
 
     fn apply_animations(&mut self, page: u64) {
         if let Some(m) = self.mirrors.get_mut(&page) {
-            if let Some(directions) = self.scroll_directions.get(&page) {
-                m.set_scroll_directions(directions);
-            }
-            if let Some(snapped) = self.snapped.get(&page) {
-                m.set_snapped(snapped);
-            }
-            if let Some(stuck) = self.stuck.get(&page) {
-                m.set_stuck(stuck);
-            }
-            if let Some(targets) = self.scroll_targets.get(&page) {
-                m.set_scroll_targets(targets);
+            if m.scroll_meta_dirty {
+                if let Some(directions) = self.scroll_directions.get(&page) {
+                    m.set_scroll_directions(directions);
+                }
+                if let Some(snapped) = self.snapped.get(&page) {
+                    m.set_snapped(snapped);
+                }
+                if let Some(stuck) = self.stuck.get(&page) {
+                    m.set_stuck(stuck);
+                }
+                if let Some(targets) = self.scroll_targets.get(&page) {
+                    m.set_scroll_targets(targets);
+                }
+                m.scroll_meta_dirty = false;
             }
         }
         if let (Some(m), Some(scroll)) = (self.mirrors.get_mut(&page), self.timeline_scroll.get_mut(&page)) {
@@ -2423,6 +2606,12 @@ impl Renderer {
     /// pyro: the image requests (URL and options) `page`'s persistent document references now.
     pub fn referenced_images(&self, page: u64) -> Option<Vec<(String, FetchOptions)>> {
         self.mirrors.get(&page).map(|m| m.doc.referenced_images())
+    }
+
+    /// pyro: `(image_owners_version, stylesheet_generation)` of `page`'s persistent document.
+    #[inline]
+    pub fn image_owners_stamp(&self, page: u64) -> Option<(u64, u64)> {
+        self.mirrors.get(&page).map(|m| m.doc.image_owners_stamp())
     }
 
     /// [`Self::referenced_images`] without the `<img>` elements' own: those the document's image
@@ -2513,7 +2702,7 @@ impl Renderer {
         live: &Live,
         fetcher: &Arc<dyn Fetcher>,
         style_only: bool,
-        visit_fn: Option<&mut dyn FnMut(&mut dyn FnMut(pyro_dom::snapshot::VisitNode<'_>)) -> HashMap<String, String>>,
+        mut visit_fn: Option<&mut dyn FnMut(&mut dyn FnMut(pyro_dom::snapshot::VisitNode<'_>)) -> HashMap<String, String>>,
     ) -> MirrorStats {
         let classic = self.effective_classic_scrollbars(live.page);
         let mut key = viewport_key(snap);
@@ -2547,9 +2736,10 @@ impl Renderer {
                 }
                 m.doc.set_navigation_urls(navigation_urls_of(&snap.navigation_urls));
                 m.doc.set_frame_table(snap.frames.clone());
-                let res = match &snap.delta {
-                    Some(ops) => m.apply_delta(ops),
-                    None => m.apply(&live.tree, &snap.sheets),
+                let res = match (&snap.delta, visit_fn.as_deref_mut()) {
+                    (Some(ops), _) => m.apply_delta(ops),
+                    (None, Some(vf)) => m.apply_from_visit(vf),
+                    (None, None) => m.apply(&live.tree, &snap.sheets),
                 };
                 match res {
                     Ok(mutations) => {
@@ -2658,11 +2848,22 @@ impl Renderer {
         }
         let (doc, bridge, clip, interest_anchors) = match &snap.live {
             Some(live) => {
+                if let Some(m) = self.mirrors.get_mut(&live.page) {
+                    restore_screen_viewport(m);
+                }
                 let stats = self.mirror_with_visit(snap, live, fetcher, style_only, visit_fn);
                 if !style_only {
                     self.ensure_mirror_fonts(live.page);
                 }
                 timings.mirror = Some(stats);
+                if stats.mutations > 0 {
+                    if let Some(m) = self.mirrors.get_mut(&live.page) {
+                        m.scroll_meta_dirty = true;
+                    }
+                    if let Some(scroll) = self.timeline_scroll.get_mut(&live.page) {
+                        scroll.applied = false;
+                    }
+                }
                 if let Some(offsets) = &snap.element_scroll {
                     self.timeline_scroll.insert(
                         live.page,
@@ -2726,7 +2927,9 @@ impl Renderer {
                         );
                     }
                 }
-                if let Some((hovered, focused)) = live.interaction {
+                if let Some(states) = self.pending_interaction.remove(&live.page) {
+                    self.apply_interaction_to_mirror(live.page, states);
+                } else if let Some((hovered, focused)) = live.interaction {
                     if let Some(m) = self.mirrors.get_mut(&live.page) {
                         m.doc.set_focus_ring(snap.focus_visible);
                         m.doc.set_active_to(snap.active.and_then(|k| m.node(k)));
@@ -2806,11 +3009,17 @@ impl Renderer {
                             .filter_map(|&(key, ms)| Some((m.node(key)?, ms)))
                             .collect();
                         m.doc.set_image_anim_times(anim_times);
-                        clear_vtt_overlays(&mut m.doc, 0);
+                        if m.has_vtt_overlays {
+                            clear_vtt_overlays(&mut m.doc, 0);
+                            m.has_vtt_overlays = false;
+                        }
                         for (key, json) in &snap.video_cues {
                             if let Some(node_id) = m.node(*key) {
                                 video_cue_nodes.push((node_id, json.as_str()));
                             }
+                        }
+                        if !video_cue_nodes.is_empty() || !snap.frame_video_cues.is_empty() {
+                            m.has_vtt_overlays = true;
                         }
                         // The focused text control's selection.
                         control = snap
@@ -3057,10 +3266,13 @@ impl Renderer {
         // Where the image starts in the document (CSS px) and its size in device px.
         let (origin, scale, w, h) = match area {
             Area::Viewport => {
-                doc.set_viewport_scroll(blitz_dom::Point { x: snap.scroll_x, y: snap.scroll_y });
-                // Scroll markers and buttons follow the viewport's scroll (`:target-current`).
-                if doc.tracks_scroll_states() {
-                    doc.resolve(0.0);
+                let target_scroll = blitz_dom::Point { x: snap.scroll_x, y: snap.scroll_y };
+                if doc.viewport_scroll() != target_scroll {
+                    doc.set_viewport_scroll(target_scroll);
+                    // Scroll markers and buttons follow the viewport's scroll (`:target-current`).
+                    if doc.tracks_scroll_states() {
+                        doc.resolve(0.0);
+                    }
                 }
                 ((0.0, 0.0), dpr, physical(vw as f64), physical(vh as f64))
             }
@@ -3129,6 +3341,7 @@ impl Renderer {
                 blitz_paint::with_glyph_grid(transform, subpixel, || {
                     crate::color_profile::with_document_color_profiles(doc, |doc| {
                         transition_frame::apply_transitions(doc, &mut transitions, &mut timings.transition_live_recordings, threshold);
+                        doc.flush_text_input_layouts();
                         blitz_paint::paint_scene_for_device(&mut scene, doc, dpr, extent_w, extent_h, 0, 0, transform);
                     });
                 });
@@ -3153,7 +3366,7 @@ impl Renderer {
                 scene.pop_layer();
             }
         } else {
-            let mut page = Scene::new();
+            let bg_cmds = scene.commands.len();
             // (Painting knows where the page lands in the image's pixels: see `paint_scene_for_device`.)
             let clip_rect = Rect::new(
                 ((origin.0 * dpr).floor() - 2.0).max(0.0),
@@ -3161,33 +3374,33 @@ impl Renderer {
                 (origin.0 * dpr + (w as f64) * (dpr / scale)).ceil() + 2.0,
                 (origin.1 * dpr + (h as f64) * (dpr / scale)).ceil() + 2.0,
             );
+            let mut xform_scene = TransformPaintScene::new(&mut scene, transform);
             anyrender_svg::with_text_threshold(threshold, || {
                 blitz_paint::with_glyph_grid(transform, subpixel, || {
                     crate::color_profile::with_document_color_profiles(doc, |doc| {
                         transition_frame::apply_transitions(doc, &mut transitions, &mut timings.transition_live_recordings, threshold);
+                        doc.flush_text_input_layouts();
                         if transitions.is_empty() {
                             blitz_paint::paint_scene_for_device_clipped(
-                                &mut page, doc, dpr, extent_w, extent_h, 0, 0, transform, clip_rect,
+                                &mut xform_scene, doc, dpr, extent_w, extent_h, 0, 0, transform, clip_rect,
                             );
                         } else {
-                            blitz_paint::paint_scene_for_device(&mut page, doc, dpr, extent_w, extent_h, 0, 0, transform);
+                            blitz_paint::paint_scene_for_device(&mut xform_scene, doc, dpr, extent_w, extent_h, 0, 0, transform);
                         }
                     });
                 });
             });
+            let backdrops = xform_scene.has_backdrop_filter;
             for transition in &transitions { transition.clear(doc); }
             doc.set_dom_selection(None);
             doc.set_dom_highlights(Vec::new());
-            let backdrops = page.commands.iter().any(|command| {
-                matches!(command, anyrender::recording::RenderCommand::PushLayer(layer) if layer.backdrop_filter.is_some())
-            });
             if backdrops {
                 let frame = Rect::new(0.0, 0.0, w as f64, h as f64);
-                scene.push_layer(Fill::NonZero, peniko::BlendMode::default(), 1.0, Affine::IDENTITY, &frame, None, None);
-                scene.append_scene(page, transform);
+                let mut wrapper = Scene::new();
+                wrapper.push_layer(Fill::NonZero, peniko::BlendMode::default(), 1.0, Affine::IDENTITY, &frame, None, None);
+                let push = wrapper.commands.pop().expect("push layer");
+                scene.commands.insert(bg_cmds, push);
                 scene.pop_layer();
-            } else {
-                scene.append_scene(page, transform);
             }
         }
         let hash = scene_hash(&scene, w, h, &mut self.blob_hashes);
@@ -3347,6 +3560,13 @@ impl Renderer {
         m.set_popover_anchors(anchors);
         m.doc.clear_content_visibility_forcing();
         self.apply_animations(page);
+        let mut interaction_changed = false;
+        if let Some(states) = self.pending_interaction.remove(&page) {
+            if self.apply_interaction_to_mirror(page, states) {
+                fast_style_tracked = None;
+                interaction_changed = true;
+            }
+        }
         let need_layout = !style_only
             || self
                 .mirrors
@@ -3409,6 +3629,14 @@ impl Renderer {
                     None => mirror::PendingTile::Poisoned,
                 };
             }
+        } else if let (true, false, false, Some(prev)) =
+            (changes.is_empty(), vp_changed, interaction_changed, prev_pending)
+        {
+            // (No changes, for a style, layout or anchor pass, leave the fast changes judged since
+            // the last paint as they were, as an empty `sync_delta` does.)
+            if let Some(m) = self.mirrors.get_mut(&page) {
+                m.pending_tile = prev;
+            }
         }
         Ok(timings)
     }
@@ -3444,7 +3672,17 @@ impl Renderer {
         m.set_popover_anchors(anchors);
         // pyro: a new state of the page determines `content-visibility: auto` relevance anew.
         m.doc.clear_content_visibility_forcing();
+        let added_nodes = ops.iter().any(|op| matches!(op, DeltaOp::Children { nodes, .. } if !nodes.is_empty()));
+        if added_nodes {
+            m.scroll_meta_dirty = true;
+            if let Some(scroll) = self.timeline_scroll.get_mut(&page) {
+                scroll.applied = false;
+            }
+        }
         self.apply_animations(page);
+        // (An interaction that changed something poisons the pending tile: kept so below.)
+        let interaction_changed =
+            self.pending_interaction.remove(&page).is_some_and(|states| self.apply_interaction_to_mirror(page, states));
         // (Scroll-driven animations' values follow the layout: a style read lays the document out
         // too, else a new view timeline subject samples the last layout, which lacks it. So do the
         // active scroll marker's and the buttons' states.)
@@ -3485,7 +3723,7 @@ impl Renderer {
             sync_profile::record(mirrored, total.saturating_sub(mirrored + resolved), resolved);
             timings.layout = total.saturating_sub(fetch);
         }
-        if let (true, Some(prev)) = (ops.is_empty(), prev_pending) {
+        if let (true, false, Some(prev)) = (ops.is_empty(), interaction_changed, prev_pending) {
             if let Some(m) = self.mirrors.get_mut(&page) {
                 m.pending_tile = prev;
             }
@@ -3528,7 +3766,19 @@ impl Renderer {
         }
     }
 
-    pub fn set_interaction_states(
+    /// Stages interaction state to be applied inside the next sync pass before
+    /// `doc.resolve`, avoiding a duplicate resolve per geometry step.
+    pub fn stage_interaction_states(&mut self, page: u64, states: InteractionStates) {
+        self.pending_interaction.insert(page, states);
+    }
+
+    /// Removes and returns any staged interaction state that was not consumed
+    /// by a sync pass (e.g. if a snapshot bailed early).
+    pub fn take_staged_interaction(&mut self, page: u64) -> Option<InteractionStates> {
+        self.pending_interaction.remove(&page)
+    }
+
+    fn apply_interaction_fields(
         &mut self,
         page: u64,
         hovered: Option<u64>,
@@ -3536,16 +3786,15 @@ impl Renderer {
         active: Option<u64>,
         focus_visible: bool,
         vertical_scroll_disabled: bool,
-        navigation_urls: (Option<String>, Option<String>, Option<String>),
-        style_only: bool,
-    ) {
+        navigation_urls: &(Option<String>, Option<String>, Option<String>),
+    ) -> bool {
         // The ring first, so a newly focused node gets it as it is focused.
         let changed = match self.mirrors.get_mut(&page) {
             Some(m) => {
                 let active = active.and_then(|k| m.node(k));
                 let ring = m.doc.set_focus_ring(focus_visible);
                 let vscroll = m.doc.set_vertical_scroll_disabled(vertical_scroll_disabled);
-                let nav = m.doc.set_navigation_urls(navigation_urls_of(&navigation_urls));
+                let nav = m.doc.set_navigation_urls(navigation_urls_of(navigation_urls));
                 m.doc.set_active_to(active) || ring || vscroll || nav
             }
             None => false,
@@ -3559,6 +3808,49 @@ impl Renderer {
                 m.pending_tile = mirror::PendingTile::Poisoned;
             }
         }
+        changed
+    }
+
+    fn apply_interaction_to_mirror(&mut self, page: u64, states: InteractionStates) -> bool {
+        self.set_focused_scroll_group(page, states.marker_group);
+        self.set_content_visibility_selection(page, states.cv_selection);
+        let changed = self.apply_interaction_fields(
+            page,
+            states.hovered,
+            states.focused,
+            states.active,
+            states.focus_visible,
+            states.vertical_scroll_disabled,
+            &states.navigation_urls,
+        );
+        if changed {
+            if let Some(m) = self.mirrors.get_mut(&page) {
+                m.undisplayed.get_mut().clear();
+            }
+        }
+        changed
+    }
+
+    pub fn set_interaction_states(
+        &mut self,
+        page: u64,
+        hovered: Option<u64>,
+        focused: Option<u64>,
+        active: Option<u64>,
+        focus_visible: bool,
+        vertical_scroll_disabled: bool,
+        navigation_urls: (Option<String>, Option<String>, Option<String>),
+        style_only: bool,
+    ) {
+        let changed = self.apply_interaction_fields(
+            page,
+            hovered,
+            focused,
+            active,
+            focus_visible,
+            vertical_scroll_disabled,
+            &navigation_urls,
+        );
         self.settle_interaction(page, changed, style_only);
     }
 
@@ -3589,12 +3881,17 @@ impl Renderer {
     /// [`Renderer::set_interaction`] without the restyle: whether anything changed.
     fn mark_interaction(&mut self, page: u64, hovered: Option<u64>, focused: Option<u64>) -> bool {
         // pyro: the pointer over a scroll pseudo-element's box hovers it and its originating element.
-        let pointer = self.pointer.get(&page).copied();
+        let uses_scroll_markers = self.mirrors.get(&page).is_some_and(|m| m.doc.uses_scroll_markers());
+        let pseudo_hover = if uses_scroll_markers {
+            let pointer = self.pointer.get(&page).copied();
+            self.at_page_scroll(page, |m| {
+                let scroll = m.doc.viewport_scroll();
+                m.doc.hover_scroll_pseudos(pointer.map(|(x, y)| ((x + scroll.x) as f32, (y + scroll.y) as f32)))
+            })
+        } else {
+            None
+        };
         let group = self.focused_scroll_group.get(&page).copied();
-        let pseudo_hover = self.at_page_scroll(page, |m| {
-            let scroll = m.doc.viewport_scroll();
-            m.doc.hover_scroll_pseudos(pointer.map(|(x, y)| ((x + scroll.x) as f32, (y + scroll.y) as f32)))
-        });
         let Some(m) = self.mirrors.get_mut(&page) else { return false };
         let hover = hovered.and_then(|k| m.node(k));
         let focus = focused.and_then(|k| m.node(k));
@@ -3856,7 +4153,9 @@ impl Renderer {
             }
         }
         let result = (|| {
-            self.mirrors.get_mut(&page)?.doc.ensure_paint_tree();
+            let doc = &mut self.mirrors.get_mut(&page)?.doc;
+            doc.ensure_paint_tree();
+            doc.ensure_inline_svgs();
             let doc = &self.mirrors.get(&page)?.doc;
             let scale = doc.viewport().scale_f64();
             let viewport_size = {
@@ -3984,7 +4283,9 @@ impl Renderer {
         let mut is_backdrops = Vec::new();
         let mut inline_rects = Vec::new();
         let mut boxes = Vec::new();
-        self.mirrors.get_mut(&page)?.doc.ensure_paint_tree();
+        let doc = &mut self.mirrors.get_mut(&page)?.doc;
+        doc.ensure_paint_tree();
+        doc.ensure_inline_svgs();
         let mirror = self.mirrors.get(&page)?;
         let doc = &mirror.doc;
         let geom = geometry::Geometry::default();
@@ -4655,6 +4956,14 @@ impl Renderer {
         let m = self.mirrors.get(&page)?;
         let id = m.node(key)?;
         m.doc.resolve_unforced_style(id)
+    }
+
+    /// Whether SVG `<filter>` `key` or any descendant has a `:visited` `flood-color`
+    /// or `lighting-color` that differs from its unvisited value.
+    pub fn svg_filter_visited_differs(&self, page: u64, key: u64) -> Option<bool> {
+        let m = self.mirrors.get(&page)?;
+        let id = m.node(key)?;
+        Some(m.doc.svg_filter_visited_differs(id))
     }
 
     /// [`Renderer::element_style`], and whether it was resolved on demand
@@ -5424,6 +5733,12 @@ impl Renderer {
         self.mirrors.get(&page).is_some_and(|m| m.doc.may_have_generated_before_after())
     }
 
+    pub fn element_has_generated_before_after(&self, page: u64, key: u64) -> bool {
+        let Some(m) = self.mirrors.get(&page) else { return false };
+        let Some(id) = m.node(key) else { return false };
+        m.doc.element_has_generated_before_after(id)
+    }
+
     /// The box of the element keyed `key` in `page`'s persistent document,
     /// as of the last [`Renderer::sync_layout`] (see [`LayoutBox`]).
     pub fn element_box(&self, page: u64, key: u64) -> Option<LayoutBox> {
@@ -5549,6 +5864,9 @@ impl Renderer {
             }
             return None;
         }
+        if !m.doc.has_multicol() {
+            return None;
+        }
         if !node.plane_3d().is_some_and(geometry::is_projective_plane) && g.projective(&m.doc, id).is_some() {
             return None;
         }
@@ -5556,10 +5874,10 @@ impl Renderer {
         Some(pieces.into_iter().map(|r| [r.x0, r.y0, r.width(), r.height()]).collect())
     }
 
-    /// pyro: whether `page`'s persistent document may have boxes split by column breaks (a
-    /// multi-column container has been laid out in it).
+    /// pyro: whether `page`'s persistent document may have boxes split across multiple fragments
+    /// (multi-column containers, repeated table sections, or multi-line inline elements).
     pub fn has_fragmented_boxes(&self, page: u64) -> bool {
-        self.mirrors.get(&page).is_some_and(|m| m.doc.has_multicol())
+        self.mirrors.get(&page).is_some()
     }
 
     /// The element keyed `key` and its ancestors as Blitz laid them out
@@ -5596,23 +5914,35 @@ impl Renderer {
         let mut children: Vec<blitz_dom::NodeId> = Vec::new();
         while let Some(id) = stack.pop() {
             let Some(node) = doc.get_node(id) else { continue };
-            // (The items of a flex or grid container in order-modified document order: the paint order.)
-            if node.children.len() > 1 {
-                children.clear();
-                children.extend_from_slice(&node.children);
-                hit::order_items(doc, id, &mut children);
-                stack.extend(children.iter().rev().copied());
-            } else if let Some(&only) = node.children.first() {
-                stack.push(only);
-            }
             if !node.is_element() {
                 continue;
             }
-            // Not rendered (display: none, or inside it: never styled) has no box.
-            let rendered = node.primary_styles().is_some_and(|s| !s.clone_display().is_none());
-            if !rendered {
+            // Not rendered (display: none, or inside it: never styled) has no box here or below.
+            let Some(styles) = node.primary_styles() else { continue };
+            let display = styles.clone_display();
+            if display.is_none() {
                 continue;
             }
+            // (The items of a flex or grid container in order-modified document order: the paint order.)
+            if node.children.len() > 1 {
+                let ordered = matches!(
+                    display.inside(),
+                    style::values::specified::box_::DisplayInside::Flex
+                        | style::values::specified::box_::DisplayInside::Grid
+                        | style::values::specified::box_::DisplayInside::GridLanes
+                ) && node.children.iter().any(|&c| doc.get_node(c).is_some_and(|n| n.order() != 0));
+                if ordered {
+                    children.clear();
+                    children.extend_from_slice(&node.children);
+                    children.sort_by_cached_key(|&c| doc.get_node(c).map_or(0, |n| n.order()));
+                    stack.extend(children.iter().rev().copied());
+                } else {
+                    stack.extend(node.children.iter().rev().copied());
+                }
+            } else if let Some(&only) = node.children.first() {
+                stack.push(only);
+            }
+            drop(styles);
             let (Some(key), Some(b)) = (m.key_of(id), g.element_box(doc, id)) else { continue };
             if b.position == BoxPosition::Sticky {
                 let (mut s, cb) = g.sticky_box(doc, id);
@@ -5647,6 +5977,86 @@ impl Renderer {
         let g = &m.geometry;
         let within = m.node(key)?;
         Some(g.subtree_words(&m.doc, within).into_iter().filter_map(|w| Some((m.key_of(w.node)?, w))).collect())
+    }
+
+    /// Zero-alloc visitor variant of [`Self::page_layout`]: streams `(key, box)` and
+    /// `(key, sticky)` directly to callbacks and returns `(document_width, document_height, scene_duration)`.
+    pub fn visit_page_layout(
+        &self,
+        page: u64,
+        on_box: &mut dyn FnMut(u64, LayoutBox),
+        on_sticky: &mut dyn FnMut(u64, StickyBox),
+    ) -> Option<(f64, f64, std::time::Duration)> {
+        let t = Instant::now();
+        let m = self.mirrors.get(&page)?;
+        let g = &m.geometry;
+        let doc = &m.doc;
+        let mut stack: Vec<_> = doc.try_root_element().map(|root| root.id).into_iter().collect();
+        let mut children: Vec<blitz_dom::NodeId> = Vec::new();
+        while let Some(id) = stack.pop() {
+            let Some(node) = doc.get_node(id) else { continue };
+            if !node.is_element() {
+                continue;
+            }
+            let Some(styles) = node.primary_styles() else { continue };
+            let display = styles.clone_display();
+            if display.is_none() {
+                continue;
+            }
+            if node.children.len() > 1 {
+                let ordered = matches!(
+                    display.inside(),
+                    style::values::specified::box_::DisplayInside::Flex
+                        | style::values::specified::box_::DisplayInside::Grid
+                        | style::values::specified::box_::DisplayInside::GridLanes
+                ) && node.children.iter().any(|&c| doc.get_node(c).is_some_and(|n| n.order() != 0));
+                if ordered {
+                    children.clear();
+                    children.extend_from_slice(&node.children);
+                    children.sort_by_cached_key(|&c| doc.get_node(c).map_or(0, |n| n.order()));
+                    stack.extend(children.iter().rev().copied());
+                } else {
+                    stack.extend(node.children.iter().rev().copied());
+                }
+            } else if let Some(&only) = node.children.first() {
+                stack.push(only);
+            }
+            drop(styles);
+            let (Some(key), Some(b)) = (m.key_of(id), g.element_box(doc, id)) else { continue };
+            if b.position == BoxPosition::Sticky {
+                let (mut s, cb) = g.sticky_box(doc, id);
+                s.cb = cb.and_then(|cb| m.key_of(cb));
+                on_sticky(key, s);
+            }
+            on_box(key, b);
+        }
+        let (document_width, document_height) = self.document_size(page)?;
+        Some((document_width, document_height, t.elapsed()))
+    }
+
+    /// Zero-alloc visitor variant of [`Self::page_words`].
+    pub fn visit_page_words(&self, page: u64, on_word: &mut dyn FnMut(u64, TextWord)) -> Option<()> {
+        let m = self.mirrors.get(&page)?;
+        let g = &m.geometry;
+        g.visit_text_words(&m.doc, |w| {
+            if let Some(key) = m.key_of(w.node) {
+                on_word(key, w);
+            }
+        });
+        Some(())
+    }
+
+    /// Zero-alloc visitor variant of [`Self::subtree_words`].
+    pub fn visit_subtree_words(&self, page: u64, key: u64, on_word: &mut dyn FnMut(u64, TextWord)) -> Option<()> {
+        let m = self.mirrors.get(&page)?;
+        let g = &m.geometry;
+        let within = m.node(key)?;
+        g.visit_subtree_words(&m.doc, within, |w| {
+            if let Some(key) = m.key_of(w.node) {
+                on_word(key, w);
+            }
+        });
+        Some(())
     }
 
     /// The `position: sticky` elements of `page`'s persistent document as
@@ -5868,7 +6278,492 @@ impl Renderer {
             scene_hash,
             pixels,
             encoded: None,
+            png_bands: None,
+            jpeg_bands: None,
         });
+    }
+
+    /// Fused strip-parallel CPU rasterize + encode for PNG and JPEG frames (`>= 250K` px)
+    /// without cross-band filter/backdrop-filter layers. Each worker rasterizes its horizontal
+    /// strip into an L2-hot buffer (or directly into `live_fb.pixels` when caching) and
+    /// immediately encodes its PNG/JPEG strip in the same worker task.
+    /// Returns `None` when the scene requires the standard full-frame path (e.g. filters,
+    /// GPU backend, or non-PNG/JPEG format).
+    pub(crate) fn try_raster_and_encode_fused(
+        &mut self,
+        painted: &Painted,
+        format: worker::ImageFormat,
+        backend: Backend,
+        cache_fb_page: Option<u64>,
+    ) -> Option<Result<(Vec<u8>, u64, u32, u32, Timings), String>> {
+        if backend != Backend::Cpu {
+            return None;
+        }
+        let is_png = matches!(format, worker::ImageFormat::Png);
+        let jpeg_quality = match format {
+            worker::ImageFormat::Jpeg(q) => Some(q.clamp(1, 100)),
+            _ => None,
+        };
+        if !is_png && jpeg_quality.is_none() {
+            return None;
+        }
+        let (width, height) = (painted.width, painted.height);
+        let pixels = width as usize * height as usize;
+        if pixels < 250_000 || width == 0 || height == 0 {
+            return None;
+        }
+        if jpeg_quality.is_some() && (width > 65535 || height > 65535) {
+            return None;
+        }
+        let workers = compare::num_cpus().min(if pixels >= 2_000_000 { 8 } else { 4 });
+        if workers < 2 {
+            return None;
+        }
+        // Cross-band filters/backdrop-filters sample pixels outside a horizontal strip.
+        if painted.scene.commands.iter().any(|cmd| {
+            matches!(
+                cmd,
+                anyrender::recording::RenderCommand::PushLayer(l)
+                    if l.filter.is_some() || l.backdrop_filter.is_some()
+            )
+        }) {
+            return None;
+        }
+
+        // Partition `painted.scene.commands` by Y-band in one O(Commands) pass so each worker
+        // only flattens/rasterizes the ~1/N commands that intersect its horizontal strip.
+        fn slice_scene_y_bands(scene: &Scene, y_ranges: &[(f64, f64)]) -> Vec<Scene> {
+            use anyrender::recording::RenderCommand;
+            use kurbo::Shape;
+            let n = y_ranges.len();
+            let mut out: Vec<Scene> = (0..n).map(|_| Scene::new()).collect();
+            struct LayerEntry {
+                cmd_idx: usize,
+                y0: f64,
+                y1: f64,
+                pushed: u16, // bitmask for up to 16 worker bands
+            }
+            let mut layers: Vec<LayerEntry> = Vec::new();
+            let cmds = &scene.commands;
+
+            #[inline]
+            fn emit(
+                cmd_idx: usize,
+                cmds: &[RenderCommand],
+                cy0: f64,
+                cy1: f64,
+                y_ranges: &[(f64, f64)],
+                layers: &mut [LayerEntry],
+                out: &mut [Scene],
+            ) {
+                let (mut y0, mut y1) = (cy0, cy1);
+                if let Some(top) = layers.last() {
+                    y0 = y0.max(top.y0);
+                    y1 = y1.min(top.y1);
+                }
+                if y1 < y0 {
+                    return;
+                }
+                for (b, &(by0, by1)) in y_ranges.iter().enumerate() {
+                    if y1 >= by0 - 2.0 && y0 <= by1 + 2.0 {
+                        let bit = 1u16 << b;
+                        for l in layers.iter_mut() {
+                            if (l.pushed & bit) == 0 {
+                                l.pushed |= bit;
+                                out[b].commands.push(cmds[l.cmd_idx].clone());
+                            }
+                        }
+                        out[b].commands.push(cmds[cmd_idx].clone());
+                    }
+                }
+            }
+
+            for (cmd_idx, cmd) in cmds.iter().enumerate() {
+                match cmd {
+                    RenderCommand::PushClipLayer(c) => {
+                        let r = c.transform.transform_rect_bbox(c.clip.bounding_box());
+                        let (y0, y1) = match layers.last() {
+                            Some(top) => (top.y0.max(r.y0), top.y1.min(r.y1)),
+                            None => (r.y0, r.y1),
+                        };
+                        layers.push(LayerEntry { cmd_idx, y0, y1, pushed: 0 });
+                    }
+                    RenderCommand::PushLayer(c) => {
+                        let r = c.transform.transform_rect_bbox(c.clip.bounding_box());
+                        let (y0, y1) = match layers.last() {
+                            Some(top) => (top.y0.max(r.y0), top.y1.min(r.y1)),
+                            None => (r.y0, r.y1),
+                        };
+                        layers.push(LayerEntry { cmd_idx, y0, y1, pushed: 0 });
+                    }
+                    RenderCommand::PopLayer => {
+                        if let Some(l) = layers.pop() {
+                            let mut mask = l.pushed;
+                            while mask != 0 {
+                                let b = mask.trailing_zeros() as usize;
+                                out[b].commands.push(RenderCommand::PopLayer);
+                                mask &= mask - 1;
+                            }
+                        }
+                    }
+                    RenderCommand::Fill(c) => {
+                        let r = c.transform.transform_rect_bbox(c.shape.bounding_box());
+                        emit(cmd_idx, cmds, r.y0, r.y1, y_ranges, &mut layers, &mut out);
+                    }
+                    RenderCommand::Stroke(c) => {
+                        let pad = c.style.width * c.style.miter_limit.max(1.0);
+                        let r = c.transform.transform_rect_bbox(c.shape.bounding_box().inflate(pad, pad));
+                        emit(cmd_idx, cmds, r.y0, r.y1, y_ranges, &mut layers, &mut out);
+                    }
+                    RenderCommand::GlyphRun(c) => {
+                        if c.glyphs.is_empty() {
+                            continue;
+                        }
+                        let size = c.font_size as f64;
+                        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+                        for g in &c.glyphs {
+                            x0 = x0.min(g.x as f64);
+                            y0 = y0.min(g.y as f64);
+                            x1 = x1.max(g.x as f64);
+                            y1 = y1.max(g.y as f64);
+                        }
+                        let r = c
+                            .transform
+                            .transform_rect_bbox(Rect::new(x0 - size, y0 - size * 1.5, x1 + size * 2.0, y1 + size));
+                        emit(cmd_idx, cmds, r.y0, r.y1, y_ranges, &mut layers, &mut out);
+                    }
+                    RenderCommand::BoxShadow(c) => {
+                        let pad = c.std_dev * 3.0 + c.radius;
+                        let r = c.transform.transform_rect_bbox(c.rect.inflate(pad, pad));
+                        emit(cmd_idx, cmds, r.y0, r.y1, y_ranges, &mut layers, &mut out);
+                    }
+                }
+            }
+            out
+        }
+
+        let threshold = (!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD);
+        let opaque = painted.opaque;
+        let scene_hash = painted.hash;
+        let mut timings = painted.timings;
+        let stride = width as usize * 4;
+        let h_usize = height as usize;
+        let w_usize = width as usize;
+        let t_start = Instant::now();
+
+        if is_png {
+            let use_cached_strips = cache_fb_page.is_some();
+            let (rows_per_band, n_bands) = if use_cached_strips {
+                let rpb = compare::CACHED_PNG_STRIP_ROWS.min(h_usize);
+                (rpb, h_usize.div_ceil(rpb))
+            } else {
+                let n = workers.min(h_usize);
+                (h_usize.div_ceil(n), n)
+            };
+            let n_workers = workers.min(n_bands);
+            let group_size = n_bands.div_ceil(n_workers);
+
+            let mut fb_pixels: Vec<u8> = if cache_fb_page.is_some() {
+                let mut v = self.live_fb.take().map(|fb| fb.pixels).unwrap_or_default();
+                let need = w_usize * h_usize * 4;
+                if v.len() != need {
+                    v.resize(need, 0);
+                }
+                v
+            } else {
+                Vec::new()
+            };
+
+            let mut results: Vec<Option<compare::PngBand>> = (0..n_bands).map(|_| None).collect();
+
+            if cache_fb_page.is_some() {
+                let band_bytes = rows_per_band * stride;
+                let group_bytes = group_size * band_bytes;
+                let y_ranges: Vec<(f64, f64)> = (0..n_bands.div_ceil(group_size))
+                    .map(|g| {
+                        let y0 = g * group_size * rows_per_band;
+                        let y1 = (y0 + group_size * rows_per_band).min(h_usize);
+                        (y0 as f64, y1 as f64)
+                    })
+                    .collect();
+                let mut band_scenes = slice_scene_y_bands(&painted.scene, &y_ranges);
+                let tasks: Vec<_> = fb_pixels
+                    .chunks_mut(group_bytes)
+                    .zip(results.chunks_mut(group_size))
+                    .zip(band_scenes.drain(..))
+                    .enumerate()
+                    .map(|(g, ((px_group, slot_group), band_scene))| {
+                        let start_band = g * group_size;
+                        let y0 = start_band * rows_per_band;
+                        let group_rows = px_group.len() / stride;
+                        move || {
+                            with_pooled_cpu_renderer(width, group_rows as u32, threshold, |r| {
+                                let xform = Affine::translate((0.0, -(y0 as f64)));
+                                r.render(
+                                    |p| {
+                                        p.reset();
+                                        p.append_scene(band_scene, xform);
+                                    },
+                                    px_group,
+                                );
+                            });
+                            if !opaque {
+                                unpremultiply(px_group);
+                            }
+                            for (offset, slot) in slot_group.iter_mut().enumerate() {
+                                let lo = offset * band_bytes;
+                                let hi = (lo + band_bytes).min(px_group.len());
+                                *slot = Some(compare::encode_png_band(&px_group[lo..hi], w_usize, false, false));
+                            }
+                        }
+                    })
+                    .collect();
+                compare::run_parallel(tasks);
+            } else {
+                let y_ranges: Vec<(f64, f64)> = (0..n_bands)
+                    .map(|bi| {
+                        let y0 = bi * rows_per_band;
+                        let y1 = (y0 + rows_per_band).min(h_usize);
+                        (y0 as f64, y1 as f64)
+                    })
+                    .collect();
+                let mut band_scenes = slice_scene_y_bands(&painted.scene, &y_ranges);
+                let tasks: Vec<_> = results
+                    .iter_mut()
+                    .zip(band_scenes.drain(..))
+                    .enumerate()
+                    .map(|(bi, (slot, band_scene))| {
+                        let y0 = bi * rows_per_band;
+                        let bh = rows_per_band.min(h_usize - y0);
+                        let is_first = bi == 0;
+                        let is_last = bi + 1 == n_bands;
+                        move || {
+                            thread_local! {
+                                static BAND_RGBA: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+                            }
+                            BAND_RGBA.with(|cell| {
+                                let mut buf = cell.borrow_mut();
+                                let need = w_usize * bh * 4;
+                                if buf.len() != need {
+                                    buf.resize(need, 0);
+                                }
+                                with_pooled_cpu_renderer(width, bh as u32, threshold, |r| {
+                                    let xform = Affine::translate((0.0, -(y0 as f64)));
+                                    r.render(
+                                        |p| {
+                                            p.reset();
+                                            p.append_scene(band_scene, xform);
+                                        },
+                                        &mut buf,
+                                    );
+                                });
+                                if !opaque {
+                                    unpremultiply(&mut buf);
+                                }
+                                *slot = Some(compare::encode_png_band(&buf, w_usize, is_first, is_last));
+                            });
+                        }
+                    })
+                    .collect();
+                compare::run_parallel(tasks);
+            }
+
+            let bands: Vec<compare::PngBand> = results.into_iter().map(|r| r.expect("png band")).collect();
+            let bytes = if use_cached_strips {
+                let bytes = compare::assemble_png_from_independent_bands(width, height, &bands);
+                if let Some(page) = cache_fb_page {
+                    self.live_fb = Some(LiveFbCache {
+                        page,
+                        width,
+                        height,
+                        scene_hash,
+                        pixels: fb_pixels,
+                        encoded: Some((format, bytes.clone())),
+                        png_bands: Some(compare::CachedPngBands {
+                            width,
+                            height,
+                            rows_per_band,
+                            bands,
+                        }),
+                        jpeg_bands: None,
+                    });
+                }
+                bytes
+            } else {
+                let mut parts = bands;
+                let mut combined_adler = parts[0].adler;
+                for part in &parts[1..] {
+                    combined_adler = compare::adler32_combine_pub(combined_adler, part.adler, part.raw_len);
+                }
+                if let Some(last) = parts.last_mut() {
+                    let trailer = combined_adler.to_be_bytes();
+                    last.payload.extend_from_slice(&trailer);
+                    last.crc = compare::crc32_update_pub(last.crc, &trailer);
+                }
+                compare::assemble_png_standard(width, height, &parts)
+            };
+            let elapsed = t_start.elapsed();
+            timings.raster = elapsed;
+            return Some(Ok((bytes, scene_hash, width, height, timings)));
+        }
+
+        // Fused strip-parallel CPU raster + JPEG encode.
+        let quality = jpeg_quality.unwrap();
+        let use_cached_strips = cache_fb_page.is_some();
+        let rows_per_band = if use_cached_strips {
+            32usize // 2 MCU rows per cached strip
+        } else {
+            let mcu_rows = h_usize.div_ceil(16);
+            let n = workers.min(4).min(mcu_rows);
+            mcu_rows.div_ceil(n.max(1)) * 16
+        };
+        let mcu_interval = (rows_per_band / 16) * w_usize.div_ceil(16);
+        if h_usize <= rows_per_band || mcu_interval > usize::from(u16::MAX) {
+            return None;
+        }
+        let n_bands = h_usize.div_ceil(rows_per_band);
+        let n_workers = workers.min(4).min(n_bands);
+        let group_size = n_bands.div_ceil(n_workers);
+
+        let mut fb_pixels: Vec<u8> = if cache_fb_page.is_some() {
+            let mut v = self.live_fb.take().map(|fb| fb.pixels).unwrap_or_default();
+            let need = w_usize * h_usize * 4;
+            if v.len() != need {
+                v.resize(need, 0);
+            }
+            v
+        } else {
+            Vec::new()
+        };
+
+        let mut raw_parts: Vec<Result<Vec<u8>, String>> = (0..n_bands).map(|_| Err("jpeg band".into())).collect();
+
+        if cache_fb_page.is_some() {
+            let band_bytes = rows_per_band * stride;
+            let group_bytes = group_size * band_bytes;
+            let y_ranges: Vec<(f64, f64)> = (0..n_bands.div_ceil(group_size))
+                .map(|g| {
+                    let y0 = g * group_size * rows_per_band;
+                    let y1 = (y0 + group_size * rows_per_band).min(h_usize);
+                    (y0 as f64, y1 as f64)
+                })
+                .collect();
+            let mut band_scenes = slice_scene_y_bands(&painted.scene, &y_ranges);
+            let tasks: Vec<_> = fb_pixels
+                .chunks_mut(group_bytes)
+                .zip(raw_parts.chunks_mut(group_size))
+                .zip(band_scenes.drain(..))
+                .enumerate()
+                .map(|(g, ((px_group, slot_group), band_scene))| {
+                    let start_band = g * group_size;
+                    let y0 = start_band * rows_per_band;
+                    let group_rows = px_group.len() / stride;
+                    move || {
+                        with_pooled_cpu_renderer(width, group_rows as u32, threshold, |r| {
+                            let xform = Affine::translate((0.0, -(y0 as f64)));
+                            r.render(
+                                |p| {
+                                    p.reset();
+                                    p.append_scene(band_scene, xform);
+                                },
+                                px_group,
+                            );
+                        });
+                        if !opaque {
+                            unpremultiply(px_group);
+                        }
+                        for (offset, slot) in slot_group.iter_mut().enumerate() {
+                            let lo = offset * band_bytes;
+                            let hi = (lo + band_bytes).min(px_group.len());
+                            let bh = (hi - lo) / stride;
+                            *slot = compare::compress_jpeg(&px_group[lo..hi], w_usize, bh, quality);
+                        }
+                    }
+                })
+                .collect();
+            compare::run_parallel(tasks);
+        } else {
+            let y_ranges: Vec<(f64, f64)> = (0..n_bands)
+                .map(|bi| {
+                    let y0 = bi * rows_per_band;
+                    let y1 = (y0 + rows_per_band).min(h_usize);
+                    (y0 as f64, y1 as f64)
+                })
+                .collect();
+            let mut band_scenes = slice_scene_y_bands(&painted.scene, &y_ranges);
+            let tasks: Vec<_> = raw_parts
+                .iter_mut()
+                .zip(band_scenes.drain(..))
+                .enumerate()
+                .map(|(bi, (slot, band_scene))| {
+                    let y0 = bi * rows_per_band;
+                    let bh = rows_per_band.min(h_usize - y0);
+                    move || {
+                        thread_local! {
+                            static BAND_RGBA: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+                        }
+                        BAND_RGBA.with(|cell| {
+                            let mut buf = cell.borrow_mut();
+                            let need = w_usize * bh * 4;
+                            if buf.len() != need {
+                                buf.resize(need, 0);
+                            }
+                            with_pooled_cpu_renderer(width, bh as u32, threshold, |r| {
+                                let xform = Affine::translate((0.0, -(y0 as f64)));
+                                r.render(
+                                    |p| {
+                                        p.reset();
+                                        p.append_scene(band_scene, xform);
+                                    },
+                                    &mut buf,
+                                );
+                            });
+                            if !opaque {
+                                unpremultiply(&mut buf);
+                            }
+                            *slot = compare::compress_jpeg(&buf, w_usize, bh, quality);
+                        });
+                    }
+                })
+                .collect();
+            compare::run_parallel(tasks);
+        }
+
+        let parts = match raw_parts.into_iter().collect::<Result<Vec<_>, String>>() {
+            Ok(p) => p,
+            Err(e) => return Some(Err(e)),
+        };
+        let header = match compare::build_jpeg_header(&parts[0], height as u16, mcu_interval as u16) {
+            Ok(h) => h,
+            Err(e) => return Some(Err(e)),
+        };
+        let ecs_parts: Vec<Vec<u8>> = match parts.iter().map(|p| compare::extract_jpeg_ecs(p)).collect() {
+            Ok(e) => e,
+            Err(e) => return Some(Err(e)),
+        };
+        let bytes = compare::assemble_jpeg_from_cached(&header, &ecs_parts);
+        if let Some(page) = cache_fb_page {
+            self.live_fb = Some(LiveFbCache {
+                page,
+                width,
+                height,
+                scene_hash,
+                pixels: fb_pixels,
+                encoded: Some((format, bytes.clone())),
+                png_bands: None,
+                jpeg_bands: Some(compare::CachedJpegBands {
+                    width,
+                    height,
+                    quality,
+                    rows_per_band,
+                    header,
+                    ecs_parts,
+                }),
+            });
+        }
+        let elapsed = t_start.elapsed();
+        timings.raster = elapsed;
+        Some(Ok((bytes, scene_hash, width, height, timings)))
     }
 
     /// Key `(scene_hash, width, height)` of the currently cached `live_fb`, if any.
@@ -5961,16 +6856,162 @@ impl Renderer {
         Some((RgbaImage { width: fb.width, height: fb.height, data }, painted.timings))
     }
 
+    /// Applies `tile`'s optional vertical scroll-blit and dirty-rect rasterization into
+    /// `self.live_fb`, then encodes in `format` — using O(dirty-band) incremental band
+    /// re-encoding for PNG and JPEG when cached bands exist.
+    pub(crate) fn raster_dirty_tile_encoded(
+        &mut self,
+        tile: DirtyTile,
+        format: worker::ImageFormat,
+    ) -> Result<(Vec<u8>, u64, Timings), String> {
+        let scroll_dy = tile.scroll_delta.1;
+        let (dx0, dy0, dw, dh) = tile.rect;
+        let mut timings = tile.timings;
+        {
+            let fb = self
+                .live_fb
+                .as_mut()
+                .filter(|fb| fb.page == tile.page && fb.width == tile.full_width && fb.height == tile.full_height)
+                .ok_or_else(|| "live framebuffer cache miss".to_string())?;
+            if scroll_dy != 0 || (dw > 0 && dh > 0) {
+                let t_raster = Instant::now();
+                let full_stride = tile.full_width as usize * 4;
+                let full_h = tile.full_height as usize;
+                if scroll_dy != 0 {
+                    let abs_dy = (scroll_dy.unsigned_abs() as usize).min(full_h);
+                    let shift_bytes = abs_dy * full_stride;
+                    let total_bytes = full_h * full_stride;
+                    if scroll_dy > 0 {
+                        // Scrolled down: move rows [abs_dy..full_h) up to [0..full_h - abs_dy).
+                        fb.pixels.copy_within(shift_bytes..total_bytes, 0);
+                    } else {
+                        // Scrolled up: move rows [0..full_h - abs_dy) down to [abs_dy..full_h).
+                        fb.pixels.copy_within(0..total_bytes - shift_bytes, shift_bytes);
+                    }
+                }
+                if dw > 0 && dh > 0 {
+                    let threshold = (!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD);
+                    let tile_len = dw as usize * dh as usize * 4;
+                    if self.dirty_rgba.len() != tile_len {
+                        self.dirty_rgba.resize(tile_len, 0);
+                    }
+                    let r_tile = ensure_cpu(&mut self.cpu_dirty, dw, dh, 0);
+                    r_tile.set_text_aliasing_threshold(threshold);
+                    r_tile.render(
+                        |p| {
+                            p.reset();
+                            p.append_scene(tile.scene, Affine::IDENTITY);
+                        },
+                        &mut self.dirty_rgba,
+                    );
+                    if !tile.opaque {
+                        unpremultiply(&mut self.dirty_rgba);
+                    }
+                    let row_bytes = dw as usize * 4;
+                    let x_off = dx0 as usize * 4;
+                    for row in 0..dh as usize {
+                        let src_start = row * row_bytes;
+                        let dst_start = (dy0 as usize + row) * full_stride + x_off;
+                        fb.pixels[dst_start..dst_start + row_bytes]
+                            .copy_from_slice(&self.dirty_rgba[src_start..src_start + row_bytes]);
+                    }
+                }
+                fb.scene_hash = fb.scene_hash.rotate_left(7) ^ tile.tile_hash ^ (scroll_dy as u64);
+                fb.encoded = None;
+                timings.raster = t_raster.elapsed();
+            }
+        }
+
+        let mut fb_owned = self.live_fb.take().expect("checked above");
+        let out_hash = fb_owned.scene_hash;
+        let image = RgbaImage {
+            width: fb_owned.width,
+            height: fb_owned.height,
+            data: std::mem::take(&mut fb_owned.pixels),
+        };
+        let t_enc = Instant::now();
+        let bytes_res: Result<Vec<u8>, String> = match format {
+            worker::ImageFormat::Png => {
+                if let Some(ref mut bands) = fb_owned.png_bands {
+                    if bands.width == image.width && bands.height == image.height {
+                        Ok(compare::update_png_bands(bands, &image, dy0, dy0 + dh, scroll_dy))
+                    } else {
+                        let (bytes, new_bands) = compare::encode_png_cached(&image);
+                        fb_owned.png_bands = Some(new_bands);
+                        Ok(bytes)
+                    }
+                } else {
+                    let (bytes, new_bands) = compare::encode_png_cached(&image);
+                    fb_owned.png_bands = Some(new_bands);
+                    Ok(bytes)
+                }
+            }
+            worker::ImageFormat::Jpeg(q) => {
+                let q = q.clamp(1, 100);
+                if let Some(ref mut bands) = fb_owned.jpeg_bands {
+                    if bands.width == image.width && bands.height == image.height && bands.quality == q {
+                        compare::update_jpeg_bands(bands, &image, dy0, dy0 + dh, scroll_dy)
+                    } else {
+                        match compare::encode_jpeg_cached(&image, q) {
+                            Ok((bytes, new_bands)) => {
+                                fb_owned.jpeg_bands = new_bands;
+                                Ok(bytes)
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                } else {
+                    match compare::encode_jpeg_cached(&image, q) {
+                        Ok((bytes, new_bands)) => {
+                            fb_owned.jpeg_bands = new_bands;
+                            Ok(bytes)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            }
+            _ => {
+                fb_owned.png_bands = None;
+                fb_owned.jpeg_bands = None;
+                format.encode_ref(&image)
+            }
+        };
+        timings.encode = t_enc.elapsed();
+        fb_owned.pixels = image.data;
+        self.live_fb = Some(fb_owned);
+        Ok((bytes_res?, out_hash, timings))
+    }
+
+    /// Rasterizes a `DirtyTile` onto `self.cpu_dirty`, blits it into `self.live_fb`,
+    /// and passes the full-viewport `&RgbaImage` to `f` without copying `fb.pixels`.
+    pub fn raster_dirty_tile_with<R>(
+        &mut self,
+        tile: DirtyTile,
+        f: impl FnOnce(&RgbaImage) -> R,
+    ) -> Result<(R, u64, Timings), RenderError> {
+        let (_, out_hash, timings) = self.raster_dirty_tile_in_place(tile)?;
+        let mut fb_owned = self.live_fb.take().expect("checked by raster_dirty_tile_in_place");
+        let image = RgbaImage {
+            width: fb_owned.width,
+            height: fb_owned.height,
+            data: std::mem::take(&mut fb_owned.pixels),
+        };
+        let res = f(&image);
+        fb_owned.pixels = image.data;
+        self.live_fb = Some(fb_owned);
+        Ok((res, out_hash, timings))
+    }
+
     /// Rasterizes a `DirtyTile` onto `self.cpu_dirty`, blits it into `self.live_fb`,
     /// and returns the updated full-viewport `RgbaImage`.
     pub fn raster_dirty_tile(&mut self, tile: DirtyTile) -> Result<(RgbaImage, u64, Timings), RenderError> {
-        let (width, height) = (tile.full_width, tile.full_height);
-        let (_, out_hash, timings) = self.raster_dirty_tile_in_place(tile)?;
-        let fb = self.live_fb.as_ref().ok_or_else(|| RenderError::BadArea("live framebuffer cache miss".into()))?;
-        let mut data = std::mem::take(&mut self.scratch_rgba);
-        data.resize(fb.pixels.len(), 0);
-        data.copy_from_slice(&fb.pixels);
-        Ok((RgbaImage { width, height, data }, out_hash, timings))
+        let mut scratch = std::mem::take(&mut self.scratch_rgba);
+        let (image, hash, timings) = self.raster_dirty_tile_with(tile, |image| {
+            scratch.resize(image.data.len(), 0);
+            scratch.copy_from_slice(&image.data);
+            RgbaImage { width: image.width, height: image.height, data: scratch }
+        })?;
+        Ok((image, hash, timings))
     }
 
     /// [`Self::raster_dirty_tile`] without the copy out of `self.live_fb`:
@@ -5981,39 +7022,55 @@ impl Renderer {
             .as_mut()
             .filter(|fb| fb.page == tile.page && fb.width == tile.full_width && fb.height == tile.full_height)
             .ok_or_else(|| RenderError::BadArea("live framebuffer cache miss".into()))?;
+        let scroll_dy = tile.scroll_delta.1;
         let (dx0, dy0, dw, dh) = tile.rect;
         let base_hash = fb.scene_hash;
         let mut timings = tile.timings;
-        if dw > 0 && dh > 0 {
+        if scroll_dy != 0 || (dw > 0 && dh > 0) {
             let t_raster = Instant::now();
-            let threshold = (!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD);
-            let tile_len = dw as usize * dh as usize * 4;
-            if self.dirty_rgba.len() != tile_len {
-                self.dirty_rgba.resize(tile_len, 0);
-            }
-            let r_tile = ensure_cpu(&mut self.cpu_dirty, dw, dh, 0);
-            r_tile.set_text_aliasing_threshold(threshold);
-            r_tile.render(
-                |p| {
-                    p.reset();
-                    p.append_scene(tile.scene, Affine::IDENTITY);
-                },
-                &mut self.dirty_rgba,
-            );
-            if !tile.opaque {
-                unpremultiply(&mut self.dirty_rgba);
-            }
-            let row_bytes = dw as usize * 4;
             let full_stride = tile.full_width as usize * 4;
-            let x_off = dx0 as usize * 4;
-            for row in 0..dh as usize {
-                let src_start = row * row_bytes;
-                let dst_start = (dy0 as usize + row) * full_stride + x_off;
-                fb.pixels[dst_start..dst_start + row_bytes]
-                    .copy_from_slice(&self.dirty_rgba[src_start..src_start + row_bytes]);
+            let full_h = tile.full_height as usize;
+            if scroll_dy != 0 {
+                let abs_dy = (scroll_dy.unsigned_abs() as usize).min(full_h);
+                let shift_bytes = abs_dy * full_stride;
+                let total_bytes = full_h * full_stride;
+                if scroll_dy > 0 {
+                    fb.pixels.copy_within(shift_bytes..total_bytes, 0);
+                } else {
+                    fb.pixels.copy_within(0..total_bytes - shift_bytes, shift_bytes);
+                }
             }
-            fb.scene_hash = fb.scene_hash.rotate_left(7) ^ tile.tile_hash;
+            if dw > 0 && dh > 0 {
+                let threshold = (!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD);
+                let tile_len = dw as usize * dh as usize * 4;
+                if self.dirty_rgba.len() != tile_len {
+                    self.dirty_rgba.resize(tile_len, 0);
+                }
+                let r_tile = ensure_cpu(&mut self.cpu_dirty, dw, dh, 0);
+                r_tile.set_text_aliasing_threshold(threshold);
+                r_tile.render(
+                    |p| {
+                        p.reset();
+                        p.append_scene(tile.scene, Affine::IDENTITY);
+                    },
+                    &mut self.dirty_rgba,
+                );
+                if !tile.opaque {
+                    unpremultiply(&mut self.dirty_rgba);
+                }
+                let row_bytes = dw as usize * 4;
+                let x_off = dx0 as usize * 4;
+                for row in 0..dh as usize {
+                    let src_start = row * row_bytes;
+                    let dst_start = (dy0 as usize + row) * full_stride + x_off;
+                    fb.pixels[dst_start..dst_start + row_bytes]
+                        .copy_from_slice(&self.dirty_rgba[src_start..src_start + row_bytes]);
+                }
+            }
+            fb.scene_hash = fb.scene_hash.rotate_left(7) ^ tile.tile_hash ^ (scroll_dy as u64);
             fb.encoded = None;
+            fb.png_bands = None;
+            fb.jpeg_bands = None;
             timings.raster = t_raster.elapsed();
         }
         Ok((base_hash, fb.scene_hash, timings))
@@ -6088,13 +7145,104 @@ impl Renderer {
             || meta.height != h
             || meta.dpr_bits != dpr.to_bits()
             || meta.scroll_x_bits != opts.scroll_x.to_bits()
-            || meta.scroll_y_bits != opts.scroll_y.to_bits()
             || meta.background != opts.background
             || (meta.geometry_generation != current_geo_gen && pending.is_none())
             || meta.sheet_generation != sheet_generation
             || m.doc.has_animated_images()
         {
             return None;
+        }
+        // Fast path 0: pure vertical scroll-blit (DOM/layout unchanged, only `scroll_y` changed).
+        if meta.scroll_y_bits != opts.scroll_y.to_bits() {
+            if meta.dom_version != dom_version
+                || m.doc.tracks_scroll_states()
+                || m.doc.has_scroll_driven_animations()
+                || m.doc.uses_scroll_markers()
+                || m.doc.has_top_layer()
+                || m.doc.viewport_scrollbars.any()
+                || !m.doc.effect_nodes().is_empty()
+                || m.doc.has_sticky()
+            {
+                return None;
+            }
+            let old_sy = f64::from_bits(meta.scroll_y_bits);
+            let dy_f = (opts.scroll_y - old_sy) * dpr;
+            let dy = dy_f.round() as i32;
+            if (dy_f - dy as f64).abs() > 1e-4 || dy == 0 || dy.unsigned_abs() >= h {
+                return None;
+            }
+            // Bail if any element has `position: fixed` or fixed background attachment (cached per layout).
+            let scroll_safe = match meta.scroll_blit_safe {
+                Some(s) => s,
+                None => !m.doc.tree().iter().any(|(_, n)| {
+                    n.primary_styles().is_some_and(|s| {
+                        s.clone_position() == style::computed_values::position::T::Fixed
+                            || s.get_background().background_attachment.0.iter().any(|a| {
+                                *a == style::properties::generated::longhands::background_attachment::single_value::computed_value::T::Fixed
+                            })
+                    })
+                }),
+            };
+            if !scroll_safe {
+                m.live_fb_meta = Some(LiveFbMeta { scroll_blit_safe: Some(false), ..meta });
+                return None;
+            }
+            let t_scene = Instant::now();
+            let prev_scroll = m.doc.viewport_scroll();
+            m.doc.set_viewport_scroll(blitz_dom::Point { x: opts.scroll_x, y: opts.scroll_y });
+            let dh = dy.unsigned_abs();
+            let dy0 = if dy > 0 { h - dh } else { 0 };
+            let dy1 = dy0 + dh;
+            let default = if m.doc.page_color_scheme_is_dark() { [18, 18, 18, 255] } else { [255; 4] };
+            let [r, g, b, a] = opts.background.unwrap_or(default);
+            let mut scene = Scene::new();
+            if a > 0 {
+                let color = Color::from_rgba8(r, g, b, a);
+                scene.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    color,
+                    None,
+                    &Rect::new(0.0, 0.0, w as f64, dh as f64),
+                );
+            }
+            let transform = Affine::translate((0.0, -(dy0 as f64)));
+            let paint_clip = Rect::new(0.0, (dy0 as f64 - 2.0).max(0.0), w as f64, (dy1 as f64 + 2.0).min(h as f64));
+            let mut xform_scene = TransformPaintScene::new(&mut scene, transform);
+            anyrender_svg::with_text_threshold(threshold, || {
+                blitz_paint::with_glyph_grid(transform, subpixel, || {
+                    crate::color_profile::with_document_color_profiles(&mut m.doc, |doc| {
+                        doc.flush_text_input_layouts();
+                        blitz_paint::paint_scene_for_device_clipped(
+                            &mut xform_scene, doc, dpr, w, h, 0, 0, transform, paint_clip,
+                        );
+                    });
+                });
+            });
+            let has_backdrop = xform_scene.has_backdrop_filter;
+            m.doc.set_viewport_scroll(prev_scroll);
+            if has_backdrop {
+                return None;
+            }
+            let tile_hash = scene_hash(&scene, w, dh, &mut self.blob_hashes);
+            let new_geo_gen = m.doc.root_node().tree().geometry_generation();
+            m.live_fb_meta = Some(LiveFbMeta {
+                scroll_y_bits: opts.scroll_y.to_bits(),
+                geometry_generation: new_geo_gen,
+                scroll_blit_safe: Some(true),
+                ..meta
+            });
+            return Some(Ok(LiveCapturePaint::Tile(DirtyTile {
+                page,
+                full_width: w,
+                full_height: h,
+                rect: (0, dy0, w, dh),
+                scroll_delta: (0, dy),
+                scene,
+                opaque: a == 255,
+                tile_hash,
+                timings: Timings { scene: t_scene.elapsed(), ..Timings::default() },
+            })));
         }
         // Fast path 1: nothing changed since the cached viewport capture!
         if meta.dom_version == dom_version {
@@ -6103,6 +7251,7 @@ impl Renderer {
                 full_width: w,
                 full_height: h,
                 rect: (0, 0, 0, 0),
+                scroll_delta: (0, 0),
                 scene: Scene::new(),
                 opaque: meta.opaque,
                 tile_hash: 0,
@@ -6123,6 +7272,20 @@ impl Renderer {
         for change in changes {
             let target_id = match *change {
                 pyro_dom::snapshot::FastDomChange::Text { key, .. } => {
+                    let text_id = m.node(key)?;
+                    let text_node = m.doc.get_node(text_id)?;
+                    if text_node.text_data().is_none_or(|t| t.content.is_empty()) {
+                        return None;
+                    }
+                    find_safe_inline_root(&m.doc, text_id)?
+                }
+                pyro_dom::snapshot::FastDomChange::ReplaceSingleText {
+                    old_text_key, new_text_key, text, ..
+                } => {
+                    if text.is_empty() {
+                        return None;
+                    }
+                    let key = if already_style_synced { new_text_key } else { old_text_key };
                     let text_id = m.node(key)?;
                     let text_node = m.doc.get_node(text_id)?;
                     if text_node.text_data().is_none_or(|t| t.content.is_empty()) {
@@ -6243,6 +7406,7 @@ impl Renderer {
                         full_width: w,
                         full_height: h,
                         rect: (0, 0, 0, 0),
+                        scroll_delta: (0, 0),
                         scene: Scene::new(),
                         opaque,
                         tile_hash: 0,
@@ -6269,18 +7433,18 @@ impl Renderer {
                         (dx1 as f64 + 2.0).min(w as f64),
                         (dy1 as f64 + 2.0).min(h as f64),
                     );
-                    let mut page_scene = Scene::new();
+                    let mut xform_scene = TransformPaintScene::new(&mut scene, transform);
                     anyrender_svg::with_text_threshold(threshold, || {
                         blitz_paint::with_glyph_grid(transform, subpixel, || {
                             crate::color_profile::with_document_color_profiles(&mut m.doc, |doc| {
+                                doc.flush_text_input_layouts();
                                 blitz_paint::paint_scene_for_device_clipped(
-                                    &mut page_scene, doc, dpr, w, h, 0, 0, transform, paint_clip,
+                                    &mut xform_scene, doc, dpr, w, h, 0, 0, transform, paint_clip,
                                 );
                             });
                         });
                     });
                     m.doc.set_viewport_scroll(prev_scroll);
-                    scene.append_scene(page_scene, transform);
                     let tile_hash = scene_hash(&scene, dw, dh, &mut self.blob_hashes);
                     let new_geo_gen = m.doc.root_node().tree().geometry_generation();
                     m.pending_tile = mirror::PendingTile::Clean(None);
@@ -6295,6 +7459,7 @@ impl Renderer {
                         full_width: w,
                         full_height: h,
                         rect: (dx0, dy0, dw, dh),
+                        scroll_delta: (0, 0),
                         scene,
                         opaque,
                         tile_hash,
@@ -6340,6 +7505,7 @@ impl Renderer {
                 dom_version,
                 sheet_generation,
                 geometry_generation: m.doc.root_node().tree().geometry_generation(),
+                scroll_blit_safe: None,
             });
         }
     }
@@ -6361,10 +7527,11 @@ impl Renderer {
         let physical = |css: f64| (css * dpr).round() as u32;
 
         let m = self.mirrors.get_mut(&page).ok_or(RenderError::NoElement)?;
+        let restored = restore_screen_viewport(m);
         let clip = opts.clip.and_then(|k| m.node(k));
         let doc = &mut m.doc;
         doc.set_image_time_ms(opts.image_time_ms);
-        if doc.clear_content_visibility_forcing() {
+        if restored || doc.clear_content_visibility_forcing() {
             crate::color_profile::with_document_color_profiles(doc, |doc| doc.resolve(0.0));
         }
         doc.commit_anchor_frame();
@@ -6393,9 +7560,12 @@ impl Renderer {
         };
         let (origin, scale, w, h) = match area {
             Area::Viewport => {
-                doc.set_viewport_scroll(blitz_dom::Point { x: opts.scroll_x, y: opts.scroll_y });
-                if doc.tracks_scroll_states() {
-                    doc.resolve(0.0);
+                let target_scroll = blitz_dom::Point { x: opts.scroll_x, y: opts.scroll_y };
+                if doc.viewport_scroll() != target_scroll {
+                    doc.set_viewport_scroll(target_scroll);
+                    if doc.tracks_scroll_states() {
+                        doc.resolve(0.0);
+                    }
                 }
                 ((0.0, 0.0), dpr, physical(vw as f64), physical(vh as f64))
             }
@@ -6461,6 +7631,7 @@ impl Renderer {
             anyrender_svg::with_text_threshold(threshold, || {
                 blitz_paint::with_glyph_grid(transform, subpixel, || {
                     crate::color_profile::with_document_color_profiles(doc, |doc| {
+                        doc.flush_text_input_layouts();
                         blitz_paint::paint_scene_for_device(&mut scene, doc, dpr, extent_w, extent_h, 0, 0, transform);
                     });
                 });
@@ -6477,32 +7648,32 @@ impl Renderer {
                 scene.pop_layer();
             }
         } else {
-            let mut page_scene = Scene::new();
+            let bg_cmds = scene.commands.len();
             let clip_rect = Rect::new(
                 ((origin.0 * dpr).floor() - 2.0).max(0.0),
                 ((origin.1 * dpr).floor() - 2.0).max(0.0),
                 (origin.0 * dpr + (w as f64) * (dpr / scale)).ceil() + 2.0,
                 (origin.1 * dpr + (h as f64) * (dpr / scale)).ceil() + 2.0,
             );
+            let mut xform_scene = TransformPaintScene::new(&mut scene, transform);
             anyrender_svg::with_text_threshold(threshold, || {
                 blitz_paint::with_glyph_grid(transform, subpixel, || {
                     crate::color_profile::with_document_color_profiles(doc, |doc| {
+                        doc.flush_text_input_layouts();
                         blitz_paint::paint_scene_for_device_clipped(
-                            &mut page_scene, doc, dpr, extent_w, extent_h, 0, 0, transform, clip_rect,
+                            &mut xform_scene, doc, dpr, extent_w, extent_h, 0, 0, transform, clip_rect,
                         );
                     });
                 });
             });
-            let backdrops = page_scene.commands.iter().any(|command| {
-                matches!(command, anyrender::recording::RenderCommand::PushLayer(layer) if layer.backdrop_filter.is_some())
-            });
+            let backdrops = xform_scene.has_backdrop_filter;
             if backdrops {
                 let frame = Rect::new(0.0, 0.0, w as f64, h as f64);
-                scene.push_layer(Fill::NonZero, peniko::BlendMode::default(), 1.0, Affine::IDENTITY, &frame, None, None);
-                scene.append_scene(page_scene, transform);
+                let mut wrapper = Scene::new();
+                wrapper.push_layer(Fill::NonZero, peniko::BlendMode::default(), 1.0, Affine::IDENTITY, &frame, None, None);
+                let push = wrapper.commands.pop().expect("push layer");
+                scene.commands.insert(bg_cmds, push);
                 scene.pop_layer();
-            } else {
-                scene.append_scene(page_scene, transform);
             }
         }
         doc.set_viewport_scroll(prev_scroll);
@@ -6546,7 +7717,14 @@ impl Renderer {
     ) -> Result<PdfPaint, RenderError> {
         let m = self.mirrors.get_mut(&page).ok_or(RenderError::NoElement)?;
         m.bridge.drain_and_settle(&mut m.doc, Instant::now() + Duration::from_secs(2));
-        let paint = paint_document(&mut m.doc, viewport, dpr.clamp(0.1, 16.0), opts, Timings::default())?;
+        let paint = paint_document_with_saved(
+            &mut m.doc,
+            viewport,
+            dpr.clamp(0.1, 16.0),
+            opts,
+            Timings::default(),
+            Some((&mut m.pending_screen_viewport, &mut m.print_layout_size)),
+        )?;
         Ok(paint)
     }
 
@@ -6648,6 +7826,7 @@ impl Renderer {
         let threshold = (!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD);
         let subpixel = self.subpixel_text_positioning;
         let m = self.mirrors.get_mut(&page)?;
+        restore_screen_viewport(m);
         // Retry any external SVG `<image>`/`<feImage>` or `<use>` sprites whose async network
         // fetches finished since the last mirror sync.
         if !m.pending_svg_images.is_empty() || !m.pending_sprites.is_empty() {
@@ -6949,9 +8128,12 @@ impl Renderer {
             }
         };
         doc.commit_anchor_frame();
-        doc.set_viewport_scroll(blitz_dom::Point { x: snap.scroll_x, y: snap.scroll_y });
-        if doc.tracks_scroll_states() {
-            doc.resolve(0.0);
+        let target_scroll = blitz_dom::Point { x: snap.scroll_x, y: snap.scroll_y };
+        if doc.viewport_scroll() != target_scroll {
+            doc.set_viewport_scroll(target_scroll);
+            if doc.tracks_scroll_states() {
+                doc.resolve(0.0);
+            }
         }
 
         let default = if doc.page_color_scheme_is_dark() { [18, 18, 18, 255] } else { [255; 4] };
@@ -7064,19 +8246,19 @@ impl Renderer {
                         (dx1 as f64 + 2.0).min(w as f64),
                         (dy1 as f64 + 2.0).min(h as f64),
                     );
-                    let mut page = Scene::new();
+                    let mut xform_scene = TransformPaintScene::new(&mut scene, transform);
                     anyrender_svg::with_text_threshold(threshold, || {
                         blitz_paint::with_glyph_grid(transform, subpixel, || {
                             crate::color_profile::with_document_color_profiles(doc, |doc| {
+                                doc.flush_text_input_layouts();
                                 blitz_paint::paint_scene_for_device_clipped(
-                                    &mut page, doc, dpr, w, h, 0, 0, transform, paint_clip,
+                                    &mut xform_scene, doc, dpr, w, h, 0, 0, transform, paint_clip,
                                 );
                             });
                         });
                     });
                     doc.set_dom_selection(None);
                     doc.set_dom_highlights(Vec::new());
-                    scene.append_scene(page, transform);
                     let tile_hash = scene_hash(&scene, dw, dh, &mut self.blob_hashes);
                     timings.scene = t_scene.elapsed();
 
@@ -7130,6 +8312,7 @@ impl Renderer {
         anyrender_svg::with_text_threshold(threshold, || {
             blitz_paint::with_glyph_grid(Affine::IDENTITY, subpixel, || {
                 crate::color_profile::with_document_color_profiles(doc, |doc| {
+                    doc.flush_text_input_layouts();
                     blitz_paint::paint_scene_for_device(&mut scene, doc, dpr, w, h, 0, 0, Affine::IDENTITY);
                 });
             });
@@ -7333,24 +8516,122 @@ fn charge_transition_tree(doc: &blitz_dom::BaseDocument, depth: u64, nodes_left:
     Some(())
 }
 
-const UNPREMUL_RECIP: [u64; 256] = {
-    let mut lut = [0u64; 256];
+pub(crate) const UNPREMUL_RECIP20: [u32; 256] = {
+    let mut lut = [0u32; 256];
+    lut[0] = 1 << 20;
     let mut a = 1usize;
-    while a < 256 {
-        lut[a] = ((255u64 << 24) + (a as u64 - 1)) / (a as u64);
+    while a < 255 {
+        lut[a] = ((255u32 << 20) + (a as u32 - 1)) / (a as u32);
         a += 1;
     }
+    lut[255] = 1 << 20;
     lut
 };
 
-fn unpremultiply(data: &mut [u8]) {
-    for p in data.chunks_exact_mut(4) {
-        let a = p[3] as usize;
-        if a != 0 && a != 255 {
-            let recip = UNPREMUL_RECIP[a];
-            p[0] = ((p[0] as u64 * recip + (1 << 23)) >> 24).min(255) as u8;
-            p[1] = ((p[1] as u64 * recip + (1 << 23)) >> 24).min(255) as u8;
-            p[2] = ((p[2] as u64 * recip + (1 << 23)) >> 24).min(255) as u8;
+pub(crate) fn unpremultiply(data: &mut [u8]) {
+    const PARALLEL_BYTES: usize = 2_000_000; // >= 500K pixels
+    if data.len() >= PARALLEL_BYTES {
+        let bands = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
+        if bands >= 2 {
+            // Chunk on 64-byte (16-pixel) boundaries.
+            let chunk_bytes = (data.len() / bands).div_ceil(64) * 64;
+            let tasks: Vec<_> = data.chunks_mut(chunk_bytes).map(|c| move || unpremultiply_slice(c)).collect();
+            compare::run_parallel(tasks);
+            return;
+        }
+    }
+    unpremultiply_slice(data);
+}
+
+#[inline(always)]
+fn unpremul_pixel_scalar(p: &mut [u8]) {
+    let a = p[3];
+    if a.wrapping_add(1) > 1 {
+        let recip = UNPREMUL_RECIP20[a as usize];
+        p[0] = ((p[0].min(a) as u32 * recip + (1 << 19)) >> 20) as u8;
+        p[1] = ((p[1].min(a) as u32 * recip + (1 << 19)) >> 20) as u8;
+        p[2] = ((p[2].min(a) as u32 * recip + (1 << 19)) >> 20) as u8;
+    }
+}
+
+fn unpremultiply_slice(data: &mut [u8]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let blocks = data.len() / 64;
+        // SAFETY: `blocks * 64 <= data.len()`.
+        unsafe {
+            let mut ptr = data.as_mut_ptr();
+            let ones = vdupq_n_u8(1);
+            let c255 = vdupq_n_u8(255);
+            let half = vdupq_n_u32(1 << 19);
+            for _ in 0..blocks {
+                let mut rgba = vld4q_u8(ptr);
+                // Fast-skip 16 pixels at once when all alphas are 0 or 255.
+                if vmaxvq_u8(vaddq_u8(rgba.3, ones)) <= 1 {
+                    ptr = ptr.add(64);
+                    continue;
+                }
+                // Clamp channels to `a` for translucent pixels (`a == 0` stays unclamped via 255).
+                let a_clamp = vbslq_u8(vceqzq_u8(rgba.3), c255, rgba.3);
+                let r = vminq_u8(rgba.0, a_clamp);
+                let g = vminq_u8(rgba.1, a_clamp);
+                let b = vminq_u8(rgba.2, a_clamp);
+
+                let mut alphas = [0u8; 16];
+                vst1q_u8(alphas.as_mut_ptr(), rgba.3);
+                let mut recips = [0u32; 16];
+                for i in 0..16 {
+                    recips[i] = *UNPREMUL_RECIP20.get_unchecked(alphas[i] as usize);
+                }
+                let rec0 = vld1q_u32(recips.as_ptr());
+                let rec1 = vld1q_u32(recips.as_ptr().add(4));
+                let rec2 = vld1q_u32(recips.as_ptr().add(8));
+                let rec3 = vld1q_u32(recips.as_ptr().add(12));
+
+                macro_rules! scale_channel {
+                    ($ch:expr) => {{
+                        let lo16 = vmovl_u8(vget_low_u8($ch));
+                        let hi16 = vmovl_u8(vget_high_u8($ch));
+                        let v0 = vshrq_n_u32(vaddq_u32(vmulq_u32(vmovl_u16(vget_low_u16(lo16)), rec0), half), 20);
+                        let v1 = vshrq_n_u32(vaddq_u32(vmulq_u32(vmovl_u16(vget_high_u16(lo16)), rec1), half), 20);
+                        let v2 = vshrq_n_u32(vaddq_u32(vmulq_u32(vmovl_u16(vget_low_u16(hi16)), rec2), half), 20);
+                        let v3 = vshrq_n_u32(vaddq_u32(vmulq_u32(vmovl_u16(vget_high_u16(hi16)), rec3), half), 20);
+                        let p_lo = vcombine_u16(vmovn_u32(v0), vmovn_u32(v1));
+                        let p_hi = vcombine_u16(vmovn_u32(v2), vmovn_u32(v3));
+                        vcombine_u8(vmovn_u16(p_lo), vmovn_u16(p_hi))
+                    }};
+                }
+
+                rgba.0 = scale_channel!(r);
+                rgba.1 = scale_channel!(g);
+                rgba.2 = scale_channel!(b);
+                vst4q_u8(ptr, rgba);
+                ptr = ptr.add(64);
+            }
+        }
+        for p in data[blocks * 64..].chunks_exact_mut(4) {
+            unpremul_pixel_scalar(p);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut chunks = data.chunks_exact_mut(16);
+        for chunk in &mut chunks {
+            if chunk[3].wrapping_add(1) <= 1
+                && chunk[7].wrapping_add(1) <= 1
+                && chunk[11].wrapping_add(1) <= 1
+                && chunk[15].wrapping_add(1) <= 1
+            {
+                continue;
+            }
+            unpremul_pixel_scalar(&mut chunk[0..4]);
+            unpremul_pixel_scalar(&mut chunk[4..8]);
+            unpremul_pixel_scalar(&mut chunk[8..12]);
+            unpremul_pixel_scalar(&mut chunk[12..16]);
+        }
+        for p in chunks.into_remainder().chunks_exact_mut(4) {
+            unpremul_pixel_scalar(p);
         }
     }
 }
@@ -7373,7 +8654,18 @@ fn paint_document(
     viewport: (u32, u32),
     dpr: f64,
     opts: &PdfOptions,
+    timings: Timings,
+) -> Result<PdfPaint, RenderError> {
+    paint_document_with_saved(doc, viewport, dpr, opts, timings, None)
+}
+
+fn paint_document_with_saved(
+    doc: &mut blitz_dom::BaseDocument,
+    viewport: (u32, u32),
+    dpr: f64,
+    opts: &PdfOptions,
     mut timings: Timings,
+    saved_mirror: Option<(&mut Option<BlitzViewport>, &mut Option<(((f32, f32), (f32, f32)), f64)>)>,
 ) -> Result<PdfPaint, RenderError> {
     let t = Instant::now();
     doc.set_viewport_scroll(blitz_dom::Point { x: 0.0, y: 0.0 });
@@ -7407,7 +8699,7 @@ fn paint_document(
         });
     }
     if pages.is_empty() {
-        return paint_paper(doc, viewport, dpr, opts, timings, t);
+        return paint_paper(doc, viewport, dpr, opts, timings, t, saved_mirror);
     }
     let root = doc.root_element();
     let (size, overflow) = (root.final_layout().size, *root.scrollable_overflow());
@@ -7419,6 +8711,7 @@ fn paint_document(
     let mut scene = Scene::new();
     let (w, h) = (extent_w.ceil() as u32, extent_h.ceil() as u32);
     let runs = crate::color_profile::with_document_color_profiles(doc, |doc| {
+        doc.flush_text_input_layouts();
         blitz_paint::paint_scene_recording_text(&mut scene, doc, dpr, w, h, 0, 0, opts.print_background)
     });
     timings.scene = t.elapsed();
@@ -7482,6 +8775,68 @@ fn keep_ranges(pages: Vec<PdfPage>, ranges: &[(usize, usize)]) -> Result<Vec<Pdf
     Ok(kept)
 }
 
+/// Applies `@page { size; margin }` declarations from `style_sheets` to `opts` for the
+/// paper-cut printing path, matching Chrome's `Page.printToPDF` geometry.
+fn resolve_css_page(
+    opts: &PdfOptions,
+    style_sheets: &[String],
+) -> ((f64, f64), [f64; 4], Option<PageArea>) {
+    if style_sheets.is_empty() {
+        return (opts.paper, opts.margins, opts.page_area);
+    }
+    let css_size = if !opts.place_on_paper {
+        page_box::fixed_page_size(style_sheets.iter().map(String::as_str), None, opts.print_media)
+    } else {
+        None
+    };
+    let css_margins = page_box::page_margins(style_sheets.iter().map(String::as_str), None, opts.print_media);
+    if css_size.is_none() && css_margins.iter().all(Option::is_none) {
+        return (opts.paper, opts.margins, opts.page_area);
+    }
+    let to_px = |pt: f64| pt / pdf::PX_TO_PT;
+    // Chrome snaps CSS @page sizes to a 300-dpi dot grid (`floor(px * 300/96 + 0.5) * 96/300`).
+    let snap_300dpi = |px: f64| (px * (300.0 / 96.0) + 0.5).floor() * (96.0 / 300.0);
+    let (paper, paper_pt) = match css_size {
+        Some((w_px, h_px)) => {
+            let p = (snap_300dpi(w_px), snap_300dpi(h_px));
+            (p, (w_px * pdf::PX_TO_PT, h_px * pdf::PX_TO_PT))
+        }
+        None => {
+            let pt = match opts.page_area {
+                Some(area) => (area.paper.0 as f64, area.paper.1 as f64),
+                None => ((opts.paper.0 * pdf::PX_TO_PT).round(), (opts.paper.1 * pdf::PX_TO_PT).round()),
+            };
+            (opts.paper, pt)
+        }
+    };
+    let mut margins_pt = match opts.page_area {
+        Some(area) => area.margins.map(f64::from),
+        None => opts.margins.map(|m| (m * pdf::PX_TO_PT).floor()),
+    };
+    for (i, m) in css_margins.into_iter().enumerate() {
+        if let Some(px) = m {
+            // Keep exact CSS @page margin points for content-box width/height, matching Chrome's layout.
+            margins_pt[i] = px.max(0.0) * pdf::PX_TO_PT;
+        }
+    }
+    let content_pt = (
+        (paper_pt.0 - margins_pt[3] - margins_pt[1]).max(1.0),
+        (paper_pt.1 - margins_pt[0] - margins_pt[2]).max(1.0),
+    );
+    let (origin_top, origin_left) = (to_px(margins_pt[0]).round(), to_px(margins_pt[3]).round());
+    let margins = [
+        origin_top,
+        (paper.0 - origin_left - to_px(content_pt.0)).max(0.0),
+        (paper.1 - origin_top - to_px(content_pt.1)).max(0.0),
+        origin_left,
+    ];
+    let page_area = Some(PageArea {
+        paper: (paper_pt.0 as f32, paper_pt.1 as f32),
+        margins: margins_pt.map(|m| m as f32),
+    });
+    (paper, margins, page_area)
+}
+
 /// [`paint_document`] without page boxes: the document cut into the paper's
 /// content box. When the content box is not the viewport's width, the
 /// document is styled and laid out once at that width for printing (and back
@@ -7495,22 +8850,32 @@ fn paint_paper(
     opts: &PdfOptions,
     mut timings: Timings,
     t: Instant,
+    mut saved_mirror: Option<(&mut Option<BlitzViewport>, &mut Option<(((f32, f32), (f32, f32)), f64)>)>,
 ) -> Result<PdfPaint, RenderError> {
-    let [top, right, bottom, left] = opts.margins;
+    let style_sheets = page_rule_texts(doc);
+    let (paper, margins, page_area) = resolve_css_page(opts, &style_sheets);
+    let [top, right, bottom, left] = margins;
     let scale = opts.scale.clamp(0.1, 2.0);
-    let content = ((opts.paper.0 - left - right).max(1.0), (opts.paper.1 - top - bottom).max(1.0));
+    let content = ((paper.0 - left - right).max(1.0), (paper.1 - top - bottom).max(1.0));
     // The print layout's viewport (CSS px).
     let (cw, ch) = (content.0 / scale, content.1 / scale);
-    let mut saved = None;
+    let mut local_saved: Option<BlitzViewport> = None;
+    let mut local_print_size: Option<(((f32, f32), (f32, f32)), f64)> = None;
+    let defer_restore = saved_mirror.is_some();
+    let (saved, print_size) = match saved_mirror.as_mut() {
+        Some((s, p)) => (&mut **s, &mut **p),
+        None => (&mut local_saved, &mut local_print_size),
+    };
     // What layout gets at a scale: the content fills the page area rounded up, and
     // viewport units and the initial containing block see it rounded down.
-    let sizes = |factor: f32| match opts.page_area {
+    let sizes = |factor: f32| match page_area {
         Some(area) => area.layout_sizes(factor),
         None => {
             let (w, h) = (content.0 * factor as f64, content.1 * factor as f64);
             ((w.ceil(), h.ceil()), (w.floor(), h.floor()))
         }
     };
+    let pair = |s: (f64, f64)| (s.0 as f32, s.1 as f32);
     let relayout = |doc: &mut blitz_dom::BaseDocument,
                     saved: &mut Option<BlitzViewport>,
                     (available, initial): ((f64, f64), (f64, f64))| {
@@ -7518,23 +8883,35 @@ fn paint_paper(
         let mut print = screen.clone();
         print.window_size = ((initial.0 * dpr).round().max(1.0) as u32, (initial.1 * dpr).round().max(1.0) as u32);
         doc.set_viewport(print);
-        let pair = |s: (f64, f64)| (s.0 as f32, s.1 as f32);
         doc.set_layout_size(Some((pair(initial), pair(available))));
         doc.resolve(0.0);
     };
     let factor = 1.0 / scale as f32;
     let (holds, initial) = sizes(factor);
     let (holds_w, holds_h) = holds;
-    if holds_w != viewport.0 as f64 || initial.0 != viewport.0 as f64 {
-        relayout(doc, &mut saved, (holds, initial));
-    }
-    let width = document_width(doc);
-    let shrink = shrink_to_fit(width, holds_w);
-    // The scale Blink lays out at: in `f32`, as a page's size depends on it.
-    let shrunk_factor = factor * (width.min(holds_w * MAX_SHRINK) as f32 / holds_w as f32);
-    if shrink < 1.0 {
-        relayout(doc, &mut saved, sizes(shrunk_factor));
-    }
+    let base_key = (pair(initial), pair(holds));
+    let (shrink, shrunk_factor) = if saved.is_some()
+        && print_size.is_some_and(|(k, _)| k == base_key)
+    {
+        let cached_shrink = print_size.unwrap().1;
+        let sf = if cached_shrink < 1.0 { factor / cached_shrink as f32 } else { factor };
+        (cached_shrink, sf)
+    } else {
+        if holds_w != viewport.0 as f64 || initial.0 != viewport.0 as f64 || saved.is_some() {
+            relayout(doc, saved, (holds, initial));
+        }
+        let width = document_width(doc);
+        let shrink = shrink_to_fit(width, holds_w);
+        // The scale Blink lays out at: in `f32`, as a page's size depends on it.
+        let shrunk_factor = factor * (width.min(holds_w * MAX_SHRINK) as f32 / holds_w as f32);
+        if shrink < 1.0 {
+            relayout(doc, saved, sizes(shrunk_factor));
+        }
+        if saved.is_some() {
+            *print_size = Some((base_key, shrink));
+        }
+        (shrink, shrunk_factor)
+    };
     let (cw, ch) = (cw / shrink, ch / shrink);
     let width = if saved.is_some() { cw } else { viewport.0 as f64 };
     let root = doc.root_element();
@@ -7565,10 +8942,13 @@ fn paint_paper(
         Ok(pages) => pages,
         Err(e) => {
             // The screen layout comes back whatever happens to the print.
-            if let Some(v) = saved {
-                doc.set_layout_size(None);
-                doc.set_viewport(v);
-                doc.resolve(0.0);
+            if !defer_restore {
+                if let Some(v) = saved.take() {
+                    *print_size = None;
+                    doc.set_layout_size(None);
+                    doc.set_viewport(v);
+                    doc.resolve(0.0);
+                }
             }
             return Err(e);
         }
@@ -7578,24 +8958,28 @@ fn paint_paper(
     let mut scene = Scene::new();
     let (w, h) = (extent_w.ceil() as u32, extent_h.ceil() as u32);
     let runs = crate::color_profile::with_document_color_profiles(doc, |doc| {
+        doc.flush_text_input_layouts();
         blitz_paint::paint_scene_recording_text(&mut scene, doc, dpr, w, h, 0, 0, opts.print_background)
     });
     let mut extras = pdf_extras(doc, &runs, dpr, opts.tagged);
     extras.slice_height = ph;
-    extras.shown_height = match opts.page_area {
+    extras.shown_height = match page_area {
         Some(area) => area.shown_height(if shrink < 1.0 { shrunk_factor } else { factor }) * dpr,
         None => ch * dpr,
     };
     extras.canvas = if opts.print_background { canvas_color(doc) } else { None };
     let relaid = saved.is_some();
-    if let Some(v) = saved {
-        doc.set_layout_size(None);
-        doc.set_viewport(v);
-        doc.resolve(0.0);
+    if !defer_restore {
+        if let Some(v) = saved.take() {
+            *print_size = None;
+            doc.set_layout_size(None);
+            doc.set_viewport(v);
+            doc.resolve(0.0);
+        }
     }
     timings.scene = t.elapsed();
     let placement = pdf::Placement {
-        paper: (opts.paper.0 * pdf::PX_TO_PT, opts.paper.1 * pdf::PX_TO_PT),
+        paper: (paper.0 * pdf::PX_TO_PT, paper.1 * pdf::PX_TO_PT),
         offset: (left * pdf::PX_TO_PT, top * pdf::PX_TO_PT),
         scale: scale * shrink,
     };
@@ -8248,17 +9632,19 @@ fn pdf_extras(doc: &blitz_dom::BaseDocument, runs: &[blitz_paint::TextRun], dpr:
             _ => None,
         }
     };
+    let target_bounds_cache: std::cell::RefCell<rustc_hash::FxHashMap<blitz_dom::NodeId, Option<Rect>>> =
+        std::cell::RefCell::new(rustc_hash::FxHashMap::default());
     let link_target = |id: blitz_dom::NodeId| -> Option<pdf::LinkTarget> {
         let href = doc.get_node(id)?.element_data()?.attr(local_name!("href"))?.trim();
         if let Some(fragment) = href.strip_prefix('#') {
             if fragment.is_empty() || fragment.eq_ignore_ascii_case("top") {
                 return Some(pdf::LinkTarget::Internal(0.0, 0.0));
             }
-            let target = doc
-                .tree()
-                .iter()
-                .find_map(|(tid, n)| (n.element_data()?.attr(local_name!("id"))? == fragment).then_some(tid))?;
-            let r = element_bounds(doc, target, dpr)?;
+            let target = doc.get_element_by_id(fragment)?;
+            let r = (*target_bounds_cache
+                .borrow_mut()
+                .entry(target)
+                .or_insert_with(|| element_bounds(doc, target, dpr)))?;
             return Some(pdf::LinkTarget::Internal(r.x0, r.y0));
         }
         let url = doc.base_url().join(href).ok()?;
@@ -8597,15 +9983,13 @@ fn collect_dirty_subtree_styles(
     if mutated_els.is_empty() {
         return tracked_styles;
     }
+    let mut seen = rustc_hash::FxHashSet::default();
     let mut stack = Vec::new();
     for &el_id in mutated_els {
-        if !tracked_styles.iter().any(|&(id, _, _)| id == el_id) {
+        if seen.insert(el_id) {
             stack.push(el_id);
         }
         while let Some(nid) = stack.pop() {
-            if tracked_styles.iter().any(|&(id, _, _)| id == nid) {
-                continue;
-            }
             let Some(node) = doc.get_node(nid) else { continue };
             let ptr = node.primary_styles().map_or(0, |s| (&*s) as *const _ as usize);
             let had_bg = node
@@ -8613,7 +9997,9 @@ fn collect_dirty_subtree_styles(
                 .is_some_and(|s| !s.get_background().background_image.0.is_empty());
             tracked_styles.push((nid, ptr, had_bg));
             for &child in &node.children {
-                stack.push(child);
+                if seen.insert(child) {
+                    stack.push(child);
+                }
             }
         }
     }
@@ -8727,6 +10113,10 @@ fn collect_safe_subtree_styles(
 ) -> bool {
     const MAX_SUBTREE_ELEMENTS: usize = 64;
     let mut stack = vec![target_id];
+    let mut seen = rustc_hash::FxHashSet::default();
+    for &(existing, ..) in out.iter() {
+        seen.insert(existing);
+    }
     let mut count = 0usize;
     while let Some(id) = stack.pop() {
         let Some(node) = doc.get_node(id) else { return false };
@@ -8746,7 +10136,7 @@ fn collect_safe_subtree_styles(
             if !style_is_dirty_safe(&style, is_target) {
                 return false;
             }
-            if !out.iter().any(|&(existing, ..)| existing == id) {
+            if seen.insert(id) {
                 let ptr = (&*style as *const _) as usize;
                 out.push((id, ptr, is_target));
             }
@@ -8825,6 +10215,8 @@ fn track_fast_targets(
                 }
                 find_safe_dirty_target(&m.doc, el_id)?
             }
+            // (The text node itself is replaced: not judged as a tile; a full paint.)
+            pyro_dom::snapshot::FastDomChange::ReplaceSingleText { .. } => return None,
         };
         if tracked.iter().any(|t| t.0 == target_id) {
             continue;
@@ -8975,11 +10367,22 @@ fn viewport_of(snap: &Snapshot) -> BlitzViewport {
     viewport
 }
 
+fn restore_screen_viewport(m: &mut mirror::Mirror) -> bool {
+    let Some(vp) = m.pending_screen_viewport.take() else {
+        return false;
+    };
+    m.print_layout_size = None;
+    m.doc.set_layout_size(None);
+    m.doc.set_viewport(vp);
+    true
+}
+
 fn update_mirror_viewport(m: &mut mirror::Mirror, viewport: (u32, u32, f64, bool, bool)) -> bool {
+    let restored = restore_screen_viewport(m);
     let (w, h, dpr, dark, print) = viewport;
     let dpr_bits = dpr.to_bits();
     if (m.viewport.0, m.viewport.1, m.viewport.2, m.viewport.3, m.viewport.4) == (w, h, dpr_bits, dark, print) {
-        return false;
+        return restored;
     }
     let clamped_dpr = dpr.clamp(0.1, 16.0);
     let physical = |css: u32| (css as f64 * clamped_dpr).round() as u32;
@@ -9083,17 +10486,17 @@ impl pyro_dom::geometry::ElementScene for CapturedElementScene {
             self.ink.y1 * scale,
         );
         let (ox, oy, width, height) = element_raster_bounds(scaled_size, scaled_ink)?;
-        let mut renderer = VelloCpuImageRenderer::new(width, height);
-        renderer.set_text_aliasing_threshold(self.threshold);
         let mut data = vec![0u8; width as usize * height as usize * 4];
         let xform = Affine::translate((-ox, -oy)) * Affine::scale(scale);
-        renderer.render(
-            |p| {
-                p.reset();
-                p.append_scene((*self.scene).clone(), xform);
-            },
-            &mut data,
-        );
+        with_pooled_cpu_renderer(width, height, self.threshold, |renderer| {
+            renderer.render(
+                |p| {
+                    p.reset();
+                    p.append_scene((*self.scene).clone(), xform);
+                },
+                &mut data,
+            );
+        });
         Some((width, height, data, ox / scale, oy / scale))
     }
 }
@@ -9268,7 +10671,7 @@ mod settle_resolution_tests {
         assert_eq!((bounds.x, bounds.y, bounds.width, bounds.height), (0.0, 0.0, 50.0, 20.0));
         assert_eq!(renderer.paint(&snap, Area::Viewport, &fetcher).unwrap().hash, before);
         eprintln!("clean prepare full resolve generation advances={advances}");
-        assert_eq!(advances, 1, "settle already resolved the unchanged resource-free document");
+        assert_eq!(advances, 0, "unchanged document does not bump geometry_generation");
     }
 
     #[test]
@@ -9547,6 +10950,58 @@ mod settle_resolution_tests {
         );
         eprintln!("clean full delta resolve generation advances={advances}");
         assert_eq!(advances, 1, "normal successful settling already resolved this mutation");
+    }
+
+    #[test]
+    fn inline_svg_stays_pending_on_geometry_sync_and_materializes_on_paint() {
+        let source = "<!doctype html><style>body{margin:0}</style><svg id=box width='120' height='60' viewBox='0 0 120 60'><rect id=r width='120' height='60' fill='red'/></svg>";
+        let (snap, svg_key) = fixture(source);
+        let (blue_snap, _) = fixture(&source.replace("fill='red'", "fill='blue'"));
+        let fetcher: Arc<dyn Fetcher> = Arc::new(NoFetch);
+        let mut renderer = Renderer::new();
+        renderer.sync_layout(&snap, &fetcher).unwrap();
+        let bounds = renderer.element_box(1, svg_key).unwrap();
+        assert_eq!((bounds.width, bounds.height), (120.0, 60.0));
+        {
+            let doc = &renderer.mirrors[&1].doc;
+            let svg_id = renderer.mirrors[&1].node(svg_key).unwrap();
+            let img = doc.get_node(svg_id).unwrap().element_data().unwrap().image_data();
+            assert!(
+                matches!(img, Some(blitz_dom::node::ImageData::InlineSvgPending(_))),
+                "geometry-only sync should defer inline SVG usvg parsing"
+            );
+        }
+        let red_hash = renderer.paint(&snap, Area::Viewport, &fetcher).unwrap().hash;
+        {
+            let doc = &renderer.mirrors[&1].doc;
+            let svg_id = renderer.mirrors[&1].node(svg_key).unwrap();
+            let img = doc.get_node(svg_id).unwrap().element_data().unwrap().image_data();
+            assert!(
+                matches!(img, Some(blitz_dom::node::ImageData::Svg(_))),
+                "paint must materialize inline SVG"
+            );
+        }
+        let gen_before = renderer.mirrors[&1].doc.root_node().tree().geometry_generation();
+        let blue_nodes = &blue_snap.live.as_ref().unwrap().tree.nodes;
+        let rect_node = blue_nodes
+            .iter()
+            .find(|n| matches!(&n.kind, TreeKind::Element { attrs, .. } if attrs.iter().any(|(k, v)| &*k.local == "id" && v == "r")))
+            .unwrap();
+        renderer
+            .sync_delta(
+                1,
+                &[DeltaOp::Node { key: rect_node.key, kind: rect_node.kind.clone() }],
+                (200, 100, 1.0, false, false),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            renderer.mirrors[&1].doc.root_node().tree().geometry_generation(),
+            gen_before,
+            "paint-only SVG descendant edit must not invalidate layout geometry"
+        );
+        let blue_hash = renderer.paint(&blue_snap, Area::Viewport, &fetcher).unwrap().hash;
+        assert_ne!(red_hash, blue_hash, "materialized inline SVG repaint must reflect updated fill");
     }
 
     /// The blitz node of the element with `id` in `page`'s mirrored document.
@@ -10128,7 +11583,7 @@ fn marker_content_image_size(
             Some((r.width as f32 / dx, r.height as f32 / dy))
         }
         ImageData::Svg(s) => Some((s.tree.size().width(), s.tree.size().height())),
-        ImageData::None => None,
+        ImageData::InlineSvgPending(_) | ImageData::None => None,
     };
     let mut stack = vec![doc.root_node().id];
     while let Some(nid) = stack.pop() {
@@ -10218,6 +11673,7 @@ mod svg_shape_alpha_tests {
 
     #[test]
     fn unpremultiply_lut_exact_8bit_parity() {
+        let mut block = Vec::with_capacity(256 * 256 * 4);
         for a in 0u32..=255 {
             for c in 0u32..=255 {
                 let mut px = [c as u8, c as u8, c as u8, a as u8];
@@ -10227,10 +11683,27 @@ mod svg_shape_alpha_tests {
                 } else {
                     ((c * 255 + a / 2) / a).min(255) as u8
                 };
-                assert_eq!(px[0], expected, "mismatch for c={c}, a={a}");
+                assert_eq!(px[0], expected, "scalar mismatch for c={c}, a={a}");
                 assert_eq!(px[1], expected);
                 assert_eq!(px[2], expected);
                 assert_eq!(px[3], a as u8);
+                block.extend_from_slice(&[c as u8, c as u8, c as u8, a as u8]);
+            }
+        }
+        // Exercise the 16-pixel NEON fast path over all 65,536 (c, a) pairs.
+        super::unpremultiply(&mut block);
+        for a in 0u32..=255 {
+            for c in 0u32..=255 {
+                let off = ((a * 256 + c) * 4) as usize;
+                let expected = if a == 0 || a == 255 {
+                    c as u8
+                } else {
+                    ((c * 255 + a / 2) / a).min(255) as u8
+                };
+                assert_eq!(block[off], expected, "NEON mismatch for c={c}, a={a}");
+                assert_eq!(block[off + 1], expected);
+                assert_eq!(block[off + 2], expected);
+                assert_eq!(block[off + 3], a as u8);
             }
         }
     }

@@ -15,7 +15,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Semaphore};
 
 use crate::http::{self, HeadError, Routed, ServerInfo};
-use crate::outbox::{Outbound, OutboundRx};
+use crate::outbox::{OutboundChunk, OutboundRx};
 use crate::ws::{self, Control, Decoder, Message, WsConfig};
 
 /// Pending control frames (pongs/close); a client exceeding it is dropped.
@@ -206,7 +206,6 @@ async fn serve_connection<F: SessionFactory>(
     let side = ReadSide {
         reader,
         decoder,
-        chunk: vec![0u8; 64 * 1024],
         read_ahead: config.ws.max_message_size.max(64 * 1024).saturating_mul(2),
         frame_timeout: config.frame_timeout,
         stall_timeout: config.stall_timeout,
@@ -271,12 +270,13 @@ fn control(tx: &mpsc::Sender<Vec<u8>>, frame: Vec<u8>) -> Result<(), ()> {
 struct ReadSide {
     reader: tokio::net::tcp::OwnedReadHalf,
     decoder: Decoder,
-    chunk: Vec<u8>,
     /// Bytes buffered ahead of the session before reading pauses.
     read_ahead: usize,
     frame_timeout: Duration,
     stall_timeout: Duration,
 }
+
+const READ_CHUNK: usize = 64 * 1024;
 
 async fn read_loop(
     mut side: ReadSide,
@@ -295,13 +295,20 @@ async fn read_loop(
                 crate::perf::record_since("io.ws_decode", decode);
             }
             let close = match next {
-                Ok(Some(Message::Text(text))) => match deliver(&mut side, inbound, Inbound::Text(text)).await {
-                    Delivery::Sent => None,
-                    // Session ended on its own; close politely.
-                    Delivery::SessionGone => Some((1000, "")),
-                    Delivery::Stalled => Some((1008, "session is not accepting messages")),
-                    Delivery::PeerGone => return Ok(()),
-                },
+                Ok(Some(Message::Text(text))) => {
+                    let delivery = match inbound.try_send(Inbound::Text(text)) {
+                        Ok(()) => Delivery::Sent,
+                        Err(mpsc::error::TrySendError::Closed(_)) => Delivery::SessionGone,
+                        Err(mpsc::error::TrySendError::Full(msg)) => deliver(&mut side, inbound, msg).await,
+                    };
+                    match delivery {
+                        Delivery::Sent => None,
+                        // Session ended on its own; close politely.
+                        Delivery::SessionGone => Some((1000, "")),
+                        Delivery::Stalled => Some((1008, "session is not accepting messages")),
+                        Delivery::PeerGone => return Ok(()),
+                    }
+                }
                 Ok(Some(Message::Binary(_))) => Some((1003, "binary messages are not supported")),
                 Ok(Some(Message::Ping(data))) => {
                     if control(control_tx, ws::control_frame(Control::Pong(&data))).is_err() {
@@ -328,7 +335,7 @@ async fn read_loop(
         } else {
             message_deadline = None;
         }
-        let read = side.reader.read(&mut side.chunk);
+        let read = side.decoder.read_from_async(&mut side.reader, READ_CHUNK);
         let n = match message_deadline {
             Some(deadline) => match tokio::time::timeout_at(deadline, read).await {
                 Ok(n) => n?,
@@ -342,7 +349,6 @@ async fn read_loop(
         if n == 0 {
             return Ok(());
         }
-        side.decoder.feed(&side.chunk[..n]);
     }
 }
 
@@ -370,8 +376,8 @@ async fn deliver(side: &mut ReadSide, inbound: &mpsc::Sender<Inbound>, message: 
         } else {
             stall.get_or_insert_with(|| tokio::time::Instant::now() + side.stall_timeout);
         }
-        let stall_at = stall.unwrap_or_else(tokio::time::Instant::now);
         tokio::select! {
+            biased;
             permit = inbound.reserve() => {
                 return match permit {
                     Ok(permit) => {
@@ -381,25 +387,48 @@ async fn deliver(side: &mut ReadSide, inbound: &mpsc::Sender<Inbound>, message: 
                     Err(_) => Delivery::SessionGone,
                 };
             }
-            read = side.reader.read(&mut side.chunk), if can_read => match read {
+            read = side.decoder.read_from_async(&mut side.reader, READ_CHUNK), if can_read => match read {
                 Ok(0) | Err(_) => return Delivery::PeerGone,
-                Ok(n) => side.decoder.feed(&side.chunk[..n]),
+                Ok(_) => {}
             },
-            _ = tokio::time::sleep_until(stall_at), if stall.is_some() => return Delivery::Stalled,
+            _ = async {
+                match stall {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            }, if stall.is_some() => return Delivery::Stalled,
         }
     }
 }
 
 async fn write_all(
     writer: &mut tokio::net::tcp::OwnedWriteHalf,
-    bytes: &[u8],
+    mut bytes: &[u8],
     timeout: Duration,
 ) -> std::io::Result<()> {
+    // Fast path: when the kernel socket buffer has room (the common case),
+    // write synchronously without allocating/arming a tokio timer-wheel entry.
+    while !bytes.is_empty() {
+        match writer.try_write(bytes) {
+            Ok(0) => {
+                return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "failed to write whole buffer"));
+            }
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    if bytes.is_empty() {
+        return Ok(());
+    }
     match tokio::time::timeout(timeout, writer.write_all(bytes)).await {
         Ok(result) => result,
         Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "client stopped reading")),
     }
 }
+
+const WRITE_COALESCE_MAX: usize = 64 * 1024;
 
 async fn write_loop(
     mut writer: tokio::net::tcp::OwnedWriteHalf,
@@ -423,20 +452,25 @@ async fn write_loop(
                 // error): the peer is gone, queued frames cannot be delivered.
                 None => return writer.shutdown().await,
             },
-            frame = outbound.recv() => match frame {
-                Some(Outbound::Frame(frame)) => {
+            chunk = outbound.recv_chunk(WRITE_COALESCE_MAX) => match chunk {
+                OutboundChunk::Bytes(bytes) => {
+                    let write = crate::perf::now();
+                    write_all(&mut writer, bytes, timeout).await?;
+                    crate::perf::record_since("io.ws_write", write);
+                }
+                OutboundChunk::Large(frame) => {
                     #[cfg(feature = "perf-trace")]
                     crate::perf::record_since("io.outbound_queue", frame.queued_at);
                     let write = crate::perf::now();
                     write_all(&mut writer, frame.as_ref(), timeout).await?;
                     crate::perf::record_since("io.ws_write", write);
                 }
-                Some(Outbound::Exceeded) => {
+                OutboundChunk::Exceeded => {
                     let close = ws::control_frame(Control::Close(1008, "outbound buffer limit exceeded"));
                     write_all(&mut writer, &close, timeout).await?;
                     return writer.shutdown().await;
                 }
-                None => {
+                OutboundChunk::Closed => {
                     // Session finished first: tell the client.
                     write_all(&mut writer, &ws::control_frame(Control::Close(1000, "")), timeout).await?;
                     return writer.shutdown().await;

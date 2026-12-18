@@ -241,6 +241,7 @@ spec = "https://drafts.csswg.org/css-logical/#propdef-border-inline"
 [mask-border]
 sub_properties = ["mask-border-mode", "mask-border-outset", "mask-border-repeat", "mask-border-slice", "mask-border-source", "mask-border-width"]
 servo_pref = "layout.css.masking.enabled"
+aliases = ["-webkit-mask-box-image"]
 spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-border"
 
 [border-image]

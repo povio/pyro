@@ -91,6 +91,9 @@ pub(crate) struct TopLayer {
     /// Selects (customizable, `appearance: base-select`) whose picker is
     /// open: they match `:open` ([`Dom::set_select_picker_open`]).
     pickers: FxHashSet<NodeId>,
+    /// `<input>` controls whose picker is open: they match `:open`
+    /// ([`Dom::set_input_picker_open`]).
+    input_pickers: FxHashSet<NodeId>,
     /// Showing `popover=hint` popovers, bottom first.
     hint_stack: Vec<NodeId>,
     /// The element that showed each showing popover (`popovertarget`,
@@ -113,6 +116,16 @@ pub(crate) struct TopLayer {
 }
 
 impl TopLayer {
+    pub(crate) fn has_any_remove_state(&self) -> bool {
+        !self.modal.is_empty()
+            || !self.popovers.is_empty()
+            || !self.pending.is_empty()
+            || !self.pickers.is_empty()
+            || !self.fullscreen.is_empty()
+            || !self.interest.is_empty()
+            || !self.granted.is_empty()
+    }
+
     /// Puts `el` on top of the top layer (out of its place first, if in it).
     fn enter(&mut self, el: NodeId) {
         self.pending.remove(&el);
@@ -268,8 +281,9 @@ impl Dom {
             return false;
         }
         let id = self.id_of(idx);
-        let dialog = self.n(idx).element().is_some_and(|e| e.is_html() && &*e.name.local == "dialog");
-        dialog && (tl.modal.contains(&id) || tl.pending.contains(&id))
+        tl.pending.contains(&id)
+            || (tl.modal.contains(&id)
+                && self.n(idx).element().is_some_and(|e| e.is_html() && &*e.name.local == "dialog"))
     }
 
     /// pyro: makes `el` the scope of an active element-scoped view transition (`Some`), or no
@@ -442,6 +456,27 @@ impl Dom {
     pub fn set_select_picker_open(&mut self, el: NodeId, open: bool) -> DomResult<()> {
         let i = self.check(el)?;
         let changed = if open { self.top_layer.pickers.insert(el) } else { self.top_layer.pickers.remove(&el) };
+        self.top_layer.auto_stack.retain(|&e| e != el);
+        if open {
+            self.top_layer.auto_stack.push(el);
+        }
+        if changed {
+            self.bump();
+            self.note(crate::dom::Change::State(i));
+        }
+        Ok(())
+    }
+
+    /// Opens or closes an `<input>`'s picker. An open picker is an auto popover: it is on top of
+    /// the auto popover stack (other auto popovers, dialogs and light dismiss close it) and the
+    /// input matches `:open`.
+    pub fn set_input_picker_open(&mut self, el: NodeId, open: bool) -> DomResult<()> {
+        let i = self.check(el)?;
+        let changed = if open {
+            self.top_layer.input_pickers.insert(el)
+        } else {
+            self.top_layer.input_pickers.remove(&el)
+        };
         self.top_layer.auto_stack.retain(|&e| e != el);
         if open {
             self.top_layer.auto_stack.push(el);
@@ -630,6 +665,32 @@ impl Dom {
         self.navigation_source == Some(self.id_of(idx))
     }
 
+    /// True if any rare global render-state table (top-layer, popovers, view transitions,
+    /// fullscreen, PiP, interest, granted, XR overlay, animated images, WebMCP tools,
+    /// filtered/active options, navigation source) is non-empty.
+    #[inline]
+    pub(crate) fn has_any_global_render_state(&self) -> bool {
+        let tl = &self.top_layer;
+        !tl.popovers.is_empty()
+            || !tl.modal.is_empty()
+            || !tl.pending.is_empty()
+            || !tl.fullscreen.is_empty()
+            || !tl.picture_in_picture.is_empty()
+            || !tl.interest.is_empty()
+            || !tl.granted.is_empty()
+            || tl.xr_overlay.is_some()
+            || !tl.animated_images.is_empty()
+            || !tl.tool_forms.is_empty()
+            || !tl.tool_submits.is_empty()
+            || !tl.filtered_options.is_empty()
+            || !tl.active_options.is_empty()
+            || !tl.pickers.is_empty()
+            || !tl.input_pickers.is_empty()
+            || !self.view_transition_scopes.is_empty()
+            || !self.view_transition_actives.is_empty()
+            || self.navigation_source.is_some()
+    }
+
     /// The target `invoker` has interest in.
     pub fn interest_target_of(&self, invoker: NodeId) -> Option<NodeId> {
         self.top_layer.interest.get(&invoker).copied()
@@ -655,6 +716,11 @@ impl Dom {
     /// Whether a select's picker is open.
     pub fn is_select_picker_open(&self, el: NodeId) -> bool {
         !self.top_layer.pickers.is_empty() && self.top_layer.pickers.contains(&el)
+    }
+
+    /// Whether an `<input>`'s picker is open.
+    pub fn is_input_picker_open(&self, el: NodeId) -> bool {
+        !self.top_layer.input_pickers.is_empty() && self.top_layer.input_pickers.contains(&el)
     }
 
     /// Sets or clears `:filtered` on an `<option>` element.
@@ -721,6 +787,11 @@ impl Dom {
 
     pub(crate) fn is_select_picker_open_idx(&self, idx: u32) -> bool {
         !self.top_layer.pickers.is_empty() && self.top_layer.pickers.contains(&self.id_of(idx))
+    }
+
+    pub(crate) fn is_input_picker_open_idx(&self, idx: u32) -> bool {
+        !self.top_layer.input_pickers.is_empty()
+            && self.top_layer.input_pickers.contains(&self.id_of(idx))
     }
 
     pub fn open_select_pickers_empty(&self) -> bool {
@@ -1114,9 +1185,12 @@ impl Dom {
                 }
                 self.bump();
             }
-            // A removed select's picker closes.
+            // A removed select's or input's picker closes.
             if self.top_layer.pickers.contains(&id) {
                 let _ = self.set_select_picker_open(id, false);
+            }
+            if self.top_layer.input_pickers.contains(&id) {
+                let _ = self.set_input_picker_open(id, false);
             }
             if self.top_layer.pending.remove(&id) {
                 self.top_layer.exit(id);

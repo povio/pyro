@@ -331,6 +331,9 @@ impl BaseDocument {
     /// `InFlow` atomic inline boxes inside ruby annotations (`<rt>`), which are laid out
     /// inside `inline_layout_data.annotations` rather than their inline root's `layout_children`.
     fn annotation_in_flow_roots(&self) -> Vec<NodeId> {
+        if !self.has_ruby_annotations {
+            return Vec::new();
+        }
         let mut roots = Vec::new();
         for (_, node) in self.nodes.iter() {
             if !node.flags.is_in_document() || !node.flags.is_inline_root() {
@@ -2172,6 +2175,15 @@ impl BaseDocument {
     pub(crate) fn renders_in_top_layer(&self, id: NodeId) -> bool {
         self.nodes.get(id).and_then(|n| n.primary_styles()).is_none_or(|style| {
             style.get_box().overlay == style::values::computed::TopLayer::Auto
+        })
+    }
+
+    /// pyro: whether `id` is kept in the top layer only for its `overlay` exit transition.
+    pub fn is_leaving_top_layer_overlay(&self, id: NodeId) -> bool {
+        self.nodes.get(id).is_some_and(|n| {
+            let s = n.element_state();
+            s.contains(style_dom::ElementState::TOPMOST_MODAL)
+                && !s.intersects(style_dom::ElementState::MODAL | style_dom::ElementState::POPOVER_OPEN)
         })
     }
 

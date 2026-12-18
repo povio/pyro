@@ -168,7 +168,7 @@ fn refusal(s: &Scope<'_>, page: &Rc<PageDom>) -> &'static str {
         "policy"
     } else if page.is_hidden() {
         "hidden"
-    } else if !page.has_transient_activation() {
+    } else if !page.has_transient_activation() && !page.has_delegated_payment() {
         "activation"
     } else {
         ""
@@ -401,7 +401,11 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
                 return Ok(s.string(code));
             }
             // HTML "consume user activation" comes before the "payment request is showing" check.
-            page.consume_transient_activation();
+            if page.has_transient_activation() {
+                page.consume_transient_activation();
+            } else {
+                page.consume_delegated_payment();
+            }
             if !claim_sheet(&page) {
                 return Ok(s.string("showing"));
             }

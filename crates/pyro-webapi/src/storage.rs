@@ -50,6 +50,14 @@ fn dom_wtf16(v: Value<'_>) -> JsResult<Wtf16> {
     Ok(v.to_js_string()?.utf16().to_vec())
 }
 
+fn with_wtf16<R>(v: Value<'_>, f: impl FnOnce(&[u16]) -> R) -> JsResult<R> {
+    if let Some(units) = v.string_units() {
+        return Ok(f(&units.to_units()));
+    }
+    let js_str = v.to_js_string()?;
+    Ok(f(js_str.utf16()))
+}
+
 fn js_wtf16<'s>(s: &Scope<'s>, units: &[u16]) -> Value<'s> {
     s.string_utf16(units)
 }
@@ -62,7 +70,9 @@ const DEFAULT_QUOTA: usize = 10 * 1024 * 1024;
 
 struct Area {
     id: u64,
-    entries: Vec<(Wtf16, Wtf16)>,
+    entries: Vec<Option<(Wtf16, Wtf16)>>,
+    index: FxHashMap<Wtf16, usize>,
+    count: usize,
     bytes: usize,
     quota: usize,
     /// Set when an opaque-origin document's area is discarded: contents are
@@ -71,35 +81,109 @@ struct Area {
 }
 
 impl Area {
-    fn get(&self, key: &[u16]) -> Option<&[u16]> {
-        self.entries.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_slice())
+    fn len(&self) -> usize {
+        self.count
     }
 
-    fn set(&mut self, key: Wtf16, value: Wtf16) -> JsResult<()> {
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    fn key_at(&self, index: usize) -> Option<&[u16]> {
+        if self.entries.len() == self.count {
+            self.entries.get(index).and_then(|e| e.as_ref()).map(|(k, _)| k.as_slice())
+        } else {
+            self.entries.iter().flatten().nth(index).map(|(k, _)| k.as_slice())
+        }
+    }
+
+    fn clear_entries(&mut self) {
+        self.entries.clear();
+        self.index.clear();
+        self.count = 0;
+        self.bytes = 0;
+    }
+
+    fn reset_entries(&mut self) {
+        self.entries = Vec::new();
+        self.index = FxHashMap::default();
+        self.count = 0;
+        self.bytes = 0;
+    }
+
+    fn compact_if_sparse(&mut self) {
+        if self.entries.len() > 64 && self.count.saturating_mul(2) <= self.entries.len() {
+            let mut entries = Vec::with_capacity(self.count);
+            self.index.clear();
+            for entry in self.entries.drain(..).flatten() {
+                let slot = entries.len();
+                self.index.insert(entry.0.clone(), slot);
+                entries.push(Some(entry));
+            }
+            self.entries = entries;
+        }
+    }
+
+    fn get(&self, key: &[u16]) -> Option<&[u16]> {
+        let &slot = self.index.get(key)?;
+        self.entries.get(slot)?.as_ref().map(|(_, v)| v.as_slice())
+    }
+
+    fn set_slices(&mut self, key: &[u16], value: &[u16]) -> JsResult<()> {
         if self.retired {
             return Err(JsError::dom(
                 "InvalidStateError",
                 "This storage area was discarded with its opaque-origin document.",
             ));
         }
-        let index = self.entries.iter().position(|(k, _)| k == &key);
-        let old_bytes = index.map_or(0, |i| entry_bytes(&self.entries[i].0, &self.entries[i].1));
-        let bytes = self.bytes.saturating_sub(old_bytes).saturating_add(entry_bytes(&key, &value));
+        let existing = self.index.get(key).copied();
+        let old_bytes = existing.and_then(|i| self.entries[i].as_ref()).map_or(0, |(k, v)| entry_bytes(k, v));
+        let bytes = self.bytes.saturating_sub(old_bytes).saturating_add(entry_bytes(key, value));
         if bytes > self.quota {
             return Err(JsError::dom("QuotaExceededError", "The storage quota has been exceeded."));
         }
-        match index {
-            Some(i) => self.entries[i].1 = value,
-            None => self.entries.push((key, value)),
+        match existing {
+            Some(i) => {
+                if let Some(entry) = self.entries[i].as_mut() {
+                    entry.1.clear();
+                    entry.1.extend_from_slice(value);
+                }
+            }
+            None => {
+                let slot = self.entries.len();
+                let owned_key = key.to_vec();
+                self.index.insert(owned_key.clone(), slot);
+                self.entries.push(Some((owned_key, value.to_vec())));
+                self.count += 1;
+            }
         }
         self.bytes = bytes;
         Ok(())
     }
 
+    fn seed_entry(&mut self, key: Wtf16, value: Wtf16) {
+        if let Some(&i) = self.index.get(&key) {
+            if let Some(entry) = self.entries[i].as_mut() {
+                self.bytes = self.bytes.saturating_sub(entry_bytes(&entry.0, &entry.1));
+                entry.1 = value.clone();
+                self.bytes = self.bytes.saturating_add(entry_bytes(&key, &value));
+            }
+            return;
+        }
+        let slot = self.entries.len();
+        self.bytes = self.bytes.saturating_add(entry_bytes(&key, &value));
+        self.index.insert(key.clone(), slot);
+        self.entries.push(Some((key, value)));
+        self.count += 1;
+    }
+
     fn remove(&mut self, key: &[u16]) {
-        if let Some(i) = self.entries.iter().position(|(k, _)| k == key) {
-            let (key, value) = self.entries.remove(i);
-            self.bytes -= entry_bytes(&key, &value);
+        if let Some(slot) = self.index.remove(key) {
+            if let Some((k, v)) = self.entries[slot].take() {
+                self.count -= 1;
+                self.bytes -= entry_bytes(&k, &v);
+                self.compact_if_sparse();
+            }
         }
     }
 }
@@ -238,6 +322,8 @@ impl StorageNamespace {
                     Rc::new(RefCell::new(Area {
                         id: NEXT_AREA.fetch_add(1, Ordering::Relaxed),
                         entries: src.entries.clone(),
+                        index: src.index.clone(),
+                        count: src.count,
                         bytes: src.bytes,
                         quota: src.quota,
                         retired: src.retired,
@@ -266,15 +352,7 @@ impl StorageNamespace {
             let area = self.area(origin.clone());
             let mut area = area.borrow_mut();
             for (key, value) in entries {
-                let (key, value) = (wtf16(key), wtf16(value));
-                match area.entries.iter().position(|(k, _)| *k == key) {
-                    Some(i) => {
-                        area.bytes = area.bytes.saturating_sub(entry_bytes(&key, &area.entries[i].1));
-                        area.entries[i].1 = value.clone();
-                    }
-                    None => area.entries.push((key.clone(), value.clone())),
-                }
-                area.bytes = area.bytes.saturating_add(entry_bytes(&key, &value));
+                area.seed_entry(wtf16(key), wtf16(value));
             }
         }
     }
@@ -328,9 +406,8 @@ impl StorageNamespace {
             }
             // (An area script is reading right now is left: the run is a task of its own, so none is.)
             if let Ok(mut area) = area.try_borrow_mut() {
-                cleared |= !area.entries.is_empty();
-                area.entries = Vec::new();
-                area.bytes = 0;
+                cleared |= !area.is_empty();
+                area.reset_entries();
             }
         }
         cleared |= backends(&*self.0);
@@ -385,6 +462,8 @@ impl StorageNamespace {
         Rc::new(RefCell::new(Area {
             id: NEXT_AREA.fetch_add(1, Ordering::Relaxed),
             entries: Vec::new(),
+            index: FxHashMap::default(),
+            count: 0,
             bytes: 0,
             quota: self.0.quota,
             retired: false,
@@ -407,11 +486,26 @@ impl StorageData {
         if let Some(source) = &self.1 {
             if source.session {
                 if let Some(page) = source.page.upgrade() {
-                    return page.session_storage.borrow().area(source.origin.clone());
+                    let ss = page.session_storage.borrow();
+                    if let Some(area) = ss.0.origins.borrow().get(&source.origin) {
+                        return area.clone();
+                    }
+                    return ss.area(source.origin.clone());
                 }
             }
         }
         self.0.clone()
+    }
+
+    /// Whether another page shares this storage namespace and could observe a
+    /// `storage` event. When false (single-page case), `setItem`/`removeItem`
+    /// skip cloning `old` and UTF-16 -> UTF-8 conversion for broadcast.
+    fn has_other_pages(&self) -> bool {
+        let Some(source) = &self.1 else { return false };
+        let Some(page) = source.page.upgrade() else { return false };
+        let ns = if source.session { page.session_storage.borrow() } else { page.local_storage.borrow() };
+        let has_others = ns.0.pages.borrow().len() > 1;
+        has_others
     }
 
     /// Queues `storage` events for a change: `key` None for clear(). Event
@@ -518,11 +612,11 @@ impl JsClass for Storage {
     type Parent = NoParent;
 
     fn define(def: &mut ClassDef<Self>) {
-        def.getter("length", |s, data| Ok(s.number(data.area().borrow().entries.len() as f64)));
+        def.getter("length", |s, data| Ok(s.number(data.area().borrow().len() as f64)));
         def.pure_method("key", 1, |s, data, args| {
             args.require(1, "Storage.key")?;
             let index = to_u32(args.get(0))? as usize;
-            Ok(data.area().borrow().entries.get(index).map_or(s.null(), |(key, _)| js_wtf16(s, key)))
+            Ok(data.area().borrow().key_at(index).map_or(s.null(), |key| js_wtf16(s, key)))
         });
         def.pure_method("getItem", 1, |s, data, args| {
             args.require(1, "Storage.getItem")?;
@@ -532,9 +626,7 @@ impl JsClass for Storage {
         def.method("setItem", 2, |s, data, args| {
             args.require(2, "Storage.setItem")?;
             // Coerce before borrowing; user toString may access the same storage.
-            let key = dom_wtf16(args.get(0))?;
-            let value = dom_wtf16(args.get(1))?;
-            set_item(data, key, value)?;
+            with_wtf16(args.get(0), |key| with_wtf16(args.get(1), |value| set_item_slices(data, key, value)))???;
             Ok(s.undefined())
         });
         def.method("removeItem", 1, |s, data, args| {
@@ -547,9 +639,8 @@ impl JsClass for Storage {
             let area_rc = data.area();
             let had = {
                 let mut area = area_rc.borrow_mut();
-                let had = !area.entries.is_empty();
-                area.entries.clear();
-                area.bytes = 0;
+                let had = !area.is_empty();
+                area.clear_entries();
                 had
             };
             if had {
@@ -564,7 +655,20 @@ pub(crate) fn install<'s>(s: &Scope<'s>, hooks: Value<'s>) -> JsResult<()> {
     let hooks = hooks.as_object().ok_or_else(|| JsError::Type("missing storage hooks".into()))?;
     let pop = hooks.get_index(0)?.as_object().ok_or_else(|| JsError::Type("missing storage populate hook".into()))?;
     s.after_populate::<Storage>(pop)?;
-    let factory = hooks.get_index(1)?.as_object().ok_or_else(|| JsError::Type("missing storage factory hook".into()))?;
+    // Defer creating the 4 native proxy closures until a realm actually accesses
+    // `localStorage` or `sessionStorage`.
+    s.keep_value("storage factory", hooks.get_index(1)?);
+    s.keep_value("storage unwrap", hooks.get_index(2)?);
+    Ok(())
+}
+
+fn ensure_storage_proxy<'s>(s: &Scope<'s>) -> JsResult<Option<pyro_js::Object<'s>>> {
+    if let Some(wrap) = s.kept_value("storage proxy").and_then(|v| v.as_object()) {
+        return Ok(Some(wrap));
+    }
+    let Some(factory) = s.kept_value("storage factory").and_then(|v| v.as_object()) else {
+        return Ok(None);
+    };
     let native = s.object();
     native.set_atom(
         "get",
@@ -584,9 +688,7 @@ pub(crate) fn install<'s>(s: &Scope<'s>, hooks: Value<'s>) -> JsResult<()> {
             let Some(data) = s.unwrap::<Storage>(a.get(0)) else {
                 return Err(JsError::Type("Illegal invocation".into()));
             };
-            let key = dom_wtf16(a.get(1))?;
-            let value = dom_wtf16(a.get(2))?;
-            set_item(&data, key, value)?;
+            with_wtf16(a.get(1), |key| with_wtf16(a.get(2), |value| set_item_slices(&data, key, value)))???;
             Ok(s.undefined())
         })?
         .value(),
@@ -609,7 +711,8 @@ pub(crate) fn install<'s>(s: &Scope<'s>, hooks: Value<'s>) -> JsResult<()> {
             let Some(data) = s.unwrap::<Storage>(a.get(0)) else {
                 return Err(JsError::Type("Illegal invocation".into()));
             };
-            let list: Vec<Value<'_>> = data.area().borrow().entries.iter().map(|(k, _)| js_wtf16(s, k)).collect();
+            let list: Vec<Value<'_>> =
+                data.area().borrow().entries.iter().flatten().map(|(k, _)| js_wtf16(s, k)).collect();
             let arr = s.array(&list)?;
             Ok(arr.value())
         })?
@@ -617,12 +720,11 @@ pub(crate) fn install<'s>(s: &Scope<'s>, hooks: Value<'s>) -> JsResult<()> {
     )?;
     let wrap = factory.call(None, &[native.value()])?;
     s.keep_value("storage proxy", wrap);
-    s.keep_value("storage unwrap", hooks.get_index(2)?);
-    Ok(())
+    Ok(wrap.as_object())
 }
 
 fn wrap_proxy<'s>(s: &Scope<'s>, raw: pyro_js::Object<'s>) -> JsResult<Value<'s>> {
-    let Some(wrap) = s.kept_value("storage proxy").and_then(|v| v.as_object()) else {
+    let Some(wrap) = ensure_storage_proxy(s)? else {
         return Ok(raw.value());
     };
     wrap.call(None, &[raw.value()])
@@ -640,20 +742,39 @@ pub(crate) fn is_storage<'s>(s: &Scope<'s>, value: Value<'s>) -> bool {
 }
 
 /// `setItem`: no event when the value is unchanged.
-fn set_item(data: &StorageData, key: Wtf16, value: Wtf16) -> JsResult<()> {
+fn set_item_slices(data: &StorageData, key: &[u16], value: &[u16]) -> JsResult<()> {
     let area_rc = data.area();
-    let old = area_rc.borrow().get(&key).map(<[u16]>::to_vec);
-    if old.as_deref() == Some(value.as_slice()) {
-        return Ok(());
+    if !data.has_other_pages() {
+        let mut area = area_rc.borrow_mut();
+        if area.get(key) == Some(value) {
+            return Ok(());
+        }
+        return area.set_slices(key, value);
     }
-    area_rc.borrow_mut().set(key.clone(), value.clone())?;
-    data.changed(Some(&key), old.as_deref(), Some(&value));
+    let old = {
+        let area = area_rc.borrow();
+        let cur = area.get(key);
+        if cur == Some(value) {
+            return Ok(());
+        }
+        cur.map(<[u16]>::to_vec)
+    };
+    area_rc.borrow_mut().set_slices(key, value)?;
+    data.changed(Some(key), old.as_deref(), Some(value));
     Ok(())
 }
 
 /// `removeItem`: no event when the key is absent. Returns whether it was present.
 fn remove_item(data: &StorageData, key: &[u16]) -> bool {
     let area_rc = data.area();
+    if !data.has_other_pages() {
+        let mut area = area_rc.borrow_mut();
+        let present = area.index.contains_key(key);
+        if present {
+            area.remove(key);
+        }
+        return present;
+    }
     let old = area_rc.borrow().get(key).map(<[u16]>::to_vec);
     let Some(old) = old else { return false };
     area_rc.borrow_mut().remove(key);
@@ -730,8 +851,7 @@ impl OpaqueStorage {
         let Some((_, local, session)) = self.0.take() else { return };
         for area in [local, session] {
             let mut area = area.borrow_mut();
-            area.entries = Vec::new();
-            area.bytes = 0;
+            area.reset_entries();
             area.retired = true;
         }
     }
@@ -763,7 +883,28 @@ pub(crate) fn handle_storage<'s>(s: &Scope<'s>, page: &Rc<PageDom>, session: boo
 }
 
 pub(crate) fn window_storage<'s>(s: &Scope<'s>, page: &Rc<PageDom>, session: bool) -> JsResult<Value<'s>> {
-    let (area, source) = match tuple_origin(s, page) {
+    let (proxy_slot, url_slot) = if session {
+        ("sessionStorage proxy", "sessionStorage url")
+    } else {
+        ("localStorage proxy", "localStorage url")
+    };
+    let current_url = s.realm().origin().unwrap_or_else(|| {
+        page.dom.borrow().document_data(page.document()).map(|d| d.url.to_string()).unwrap_or_default()
+    });
+    let opaque = page.has_opaque_origin();
+    if !opaque && !page.is_disposed() {
+        if let (Some(cached_url), Some(proxy)) = (s.kept_value(url_slot), s.kept_value(proxy_slot)) {
+            if cached_url.to_string().ok().as_deref() == Some(current_url.as_str()) {
+                return Ok(proxy);
+            }
+        }
+    }
+    let parsed_origin = url::Url::parse(&current_url)
+        .ok()
+        .map(|url| url.origin())
+        .filter(|origin| matches!(origin, url::Origin::Tuple(..)))
+        .map(|origin| origin.ascii_serialization());
+    let (area, source) = match parsed_origin {
         Some(origin) => {
             let origin = partitioned_key(page, &origin);
             let namespace = if session { &page.session_storage } else { &page.local_storage };
@@ -773,7 +914,7 @@ pub(crate) fn window_storage<'s>(s: &Scope<'s>, page: &Rc<PageDom>, session: boo
         None if page.is_disposed() => return Err(JsError::ContextDestroyed),
         // A sandboxed document (opaque origin, no `allow-same-origin`) has no storage, as in
         // Chromium (HTML "obtain a storage bottle map" fails for an opaque origin).
-        None if page.has_opaque_origin() => {
+        None if opaque => {
             return Err(JsError::dom(
                 "SecurityError",
                 format!(
@@ -785,10 +926,16 @@ pub(crate) fn window_storage<'s>(s: &Scope<'s>, page: &Rc<PageDom>, session: boo
         // Opaque-origin areas belong to one document: no other document sees them.
         None => (page.opaque_storage.area(page, session), None),
     };
-    let key = IdentityKey(page.id() | (1 << 56), area.borrow().id);
+    let area_id = area.borrow().id;
+    let key = IdentityKey(page.id() | (1 << 56), area_id);
     let raw = match s.lookup_identity(key) {
         Some(object) => object,
         None => s.wrap::<Storage>(StorageData(area, source), Some(key))?,
     };
-    wrap_proxy(s, raw)
+    let proxy = wrap_proxy(s, raw)?;
+    if !opaque {
+        s.keep_value(proxy_slot, proxy);
+        s.keep_value(url_slot, s.string(&current_url));
+    }
+    Ok(proxy)
 }

@@ -13,6 +13,10 @@ commands of the npm package:
                                see \`pyro mcp --help\`
   profile <command> [options]  stored identities for agents, signed in by a person:
                                login, list, show, delete (see \`pyro profile --help\`)
+  video <script.json> [opts]   render narrated FHD/4K walkthrough MP4 from a JSON script
+                               (see \`pyro video --help\`)
+  audit [options] <url>        full-app smoke, layout, a11y, lighthouse-lite & explorer
+                               (see \`pyro audit --help\`)
   run [options]                Playwright-style test runner (needs Bun)
   e2e [options]                one-process runner for @povio/pyro/e2e specs (needs Bun)
 `;
@@ -72,6 +76,16 @@ if (process.argv[2] === 'mcp') {
 // In-session `profile load` / `profile save` delegate to the native Rust CLI daemon.
 if (process.argv[2] === 'profile' && !['load', 'save'].includes(process.argv[3] ?? '')) {
   const { main } = await import('./profile/cli.js');
+  process.exit(await main(process.argv.slice(3)));
+}
+// `pyro video`: scripted walkthrough MP4 renderer (Node or Bun).
+if (process.argv[2] === 'video') {
+  const { main } = await import('./video/cli.js');
+  process.exit(await main(process.argv.slice(3)));
+}
+// `pyro audit`: full-app smoke, responsive layout, a11y, lighthouse-lite & explorer (Node or Bun).
+if (process.argv[2] === 'audit') {
+  const { main } = await import('./audit/cli.js');
   process.exit(await main(process.argv.slice(3)));
 }
 // `pyro run`: the Playwright-style test runner, and `pyro

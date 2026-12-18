@@ -1067,7 +1067,7 @@ pub(crate) fn send_beacon(s: &Scope<'_>, page: &Rc<PageDom>, url: pyro_net::Url,
     });
     let sink =
         crate::resource_timing::timed_sink(page, crate::resource_timing::Initiator::Beacon, &request.url, false, sink);
-    net.fetch(request, sink);
+    crate::service_worker::route(page, &net, net.next_request_id(), request, sink);
     Ok(true)
 }
 
@@ -1355,7 +1355,9 @@ fn fetch_call<'s>(
             }
             let no_integrity = job.integrity.is_none() && job.signature_keys.is_empty();
             page.fetch_state.jobs.borrow_mut().insert(id, job);
-            let initiator_url = crate::resource_timing::current_initiator_url(Some(s));
+            let initiator_url = Some(
+                crate::resource_timing::current_initiator_url(Some(s)).unwrap_or_else(|| page.document_url()),
+            );
             let page_id = page.id();
             PAGES.with(|pages| pages.borrow_mut().insert(page_id, Rc::downgrade(&page)));
             let start_fetch = move |page: Rc<PageDom>,
@@ -1395,7 +1397,7 @@ fn fetch_call<'s>(
                 && !page.sw_controlled.get()
                 && crate::service_worker::subresource_route(&page, &request).is_none();
             let keepalive = extras.keepalive;
-            if can_claim {
+            if can_claim && page.has_claimable_preload() {
                 let same_origin = request
                     .origin
                     .as_deref()
@@ -1577,12 +1579,10 @@ pub(crate) fn install_wasm_streaming(s: &Scope<'_>, factory: Value<'_>) -> JsRes
     })?;
     let factory = factory.as_object().ok_or_else(|| JsError::Type("install.js wasmStreaming".into()))?;
     let arm = factory.call(None, &[read.value(), allowed.value(), wrap_import_fn.value()])?;
-    // Kept on the realm's module holder (its navigator): the global is a JSAPIGlobalObject,
-    // which takes no hidden properties.
+    // Kept in the realm's kept_value table (avoids eagerly materializing Navigator on realm setup).
     if arm.as_object().is_some() {
+        s.keep_value(crate::csp::WASM_GATE, arm);
         if let Ok(page) = crate::target::page_of(s) {
-            let holder = crate::worker_scope::module_holder(s, &page)?;
-            s.set_hidden(holder, crate::csp::WASM_GATE, arm)?;
             crate::csp::sync_wasm_gate(s, &page);
         }
     }
@@ -2034,28 +2034,50 @@ impl Body {
             self.release_consumer();
             return;
         }
-        let bytes = {
+        enum BodyBytes {
+            Single(Bytes),
+            Multi(Vec<u8>),
+        }
+        impl BodyBytes {
+            fn as_slice(&self) -> &[u8] {
+                match self {
+                    Self::Single(b) => b,
+                    Self::Multi(v) => v,
+                }
+            }
+            fn into_vec(self) -> Vec<u8> {
+                match self {
+                    Self::Single(b) => b.to_vec(),
+                    Self::Multi(v) => v,
+                }
+            }
+        }
+        let body_bytes = {
             let wire = self.wire.lock().unwrap();
             // An opaque response's body is empty to script: every read that makes a script-visible
             // value ends here, whatever the Response object says of itself.
-            if wire.opaque {
-                Vec::new()
+            if wire.opaque || wire.chunks.is_empty() {
+                BodyBytes::Multi(Vec::new())
+            } else if wire.chunks.len() == 1 && matches!(kind, ReadKind::Text | ReadKind::Json) {
+                BodyBytes::Single(wire.chunks[0].clone())
             } else {
                 let mut bytes = Vec::with_capacity(wire.bytes);
-            for chunk in &wire.chunks {
-                bytes.extend_from_slice(chunk);
-            }
-            bytes
+                for chunk in &wire.chunks {
+                    bytes.extend_from_slice(chunk);
+                }
+                BodyBytes::Multi(bytes)
             }
         };
         let result = match kind {
-            ReadKind::Text => Ok(
-                s.string(String::from_utf8_lossy(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes)).as_ref())
-            ),
+            ReadKind::Text => {
+                let raw = body_bytes.as_slice();
+                let stripped = raw.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(raw);
+                Ok(s.string(String::from_utf8_lossy(stripped).as_ref()))
+            }
             ReadKind::Json => {
-                let text = pyro_js::JsString::new(
-                    String::from_utf8_lossy(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes)).as_ref(),
-                );
+                let raw = body_bytes.as_slice();
+                let stripped = raw.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(raw);
+                let text = pyro_js::JsString::new(String::from_utf8_lossy(stripped).as_ref());
                 // SAFETY: local string/context are live; the returned value is
                 // immediately wrapped and settled before any other JS call.
                 let raw = unsafe { pyro_js::sys::JSValueMakeFromJSONString(s.ctx(), text.as_raw()) };
@@ -2065,9 +2087,9 @@ impl Body {
                     Ok(unsafe { Value::from_raw(s.ctx(), raw) })
                 }
             }
-            ReadKind::ArrayBuffer => crate::encoding::array_buffer(s, &bytes),
-            ReadKind::Bytes => crate::encoding::uint8_array(s, &bytes),
-            ReadKind::Blob | ReadKind::FormData => package_body(s, kind, bytes, headers),
+            ReadKind::ArrayBuffer => crate::encoding::array_buffer_owned(s, body_bytes.into_vec()),
+            ReadKind::Bytes => crate::encoding::uint8_array_owned(s, body_bytes.into_vec()),
+            ReadKind::Blob | ReadKind::FormData => package_body(s, kind, body_bytes.into_vec(), headers),
         };
         match result {
             Ok(value) => {

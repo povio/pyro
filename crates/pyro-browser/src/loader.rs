@@ -144,6 +144,7 @@ pub enum Purpose {
     /// `isHistoryNavigation`, or a cross-origin iframe delayed during prerendering).
     Navigation {
         reload: bool,
+        self_initiated_reload: bool,
         history: bool,
         prerender: bool,
         user_activated: bool,
@@ -610,6 +611,9 @@ fn prepare_net_request(
     document: Option<&Rc<pyro_webapi::PageDom>>,
 ) -> pyro_net::Request {
     let mut req = pyro_net::Request::get(url, destination);
+    if matches!(request.purpose, Some(Purpose::PrefetchAs(pyro_net::Destination::Fetch))) {
+        req.is_prefetch_as_fetch = true;
+    }
     req.parser_priority = request.parser_priority;
     req.csp = request.csp.clone();
     if let Some(integrity) = &request.integrity {
@@ -701,6 +705,8 @@ fn prepare_net_request(
         // destination such as `fetch` or `document`), so a service worker may answer with an
         // opaque response, as in Chrome.
         req.mode = pyro_net::RequestMode::NoCors;
+    } else if matches!(request.kind, ResourceKind::Document | ResourceKind::Iframe) {
+        req.mode = pyro_net::RequestMode::Navigate;
     }
     req.credentials = request.effective_credentials();
     req
@@ -709,6 +715,9 @@ fn prepare_net_request(
 impl Browser {
     fn fetch_ready(&mut self, priority: Option<(String, bool)>, id: u64, result: Result<Resource, String>) {
         let Some((document, blocking)) = priority else { return self.complete_fetch(id, result) };
+        if blocking && !self.ready_responses.0.contains_key(&document) {
+            return self.complete_fetch(id, result);
+        }
         self.ready_responses.push(&document, blocking, id, result);
         self.scheduler().post(TaskSource::Networking, move |browser| {
             if let Some((id, result)) = browser.ready_responses.take(&document) {
@@ -790,9 +799,10 @@ impl ResourceLoader for NetLoader {
             ResourceKind::Fetch => pyro_net::Destination::Fetch,
             ResourceKind::Preconnect => pyro_net::Destination::Other,
             ResourceKind::Icon => pyro_net::Destination::Other,
-            // Destination "": `<link rel=prefetch>` always sends `Sec-Fetch-Dest: empty`
-            // regardless of its `as` attribute.
-            ResourceKind::Prefetch => pyro_net::Destination::Prefetch,
+            ResourceKind::Prefetch => match request.purpose {
+                Some(Purpose::PrefetchAs(dest)) => dest,
+                _ => pyro_net::Destination::Prefetch,
+            },
             ResourceKind::Dictionary => pyro_net::Destination::CompressionDictionary,
             ResourceKind::SpeculationRules => pyro_net::Destination::SpeculationRules,
             ResourceKind::WebBundle => pyro_net::Destination::WebBundle,
@@ -924,7 +934,7 @@ impl ResourceLoader for NetLoader {
             Some(Purpose::Prefetch { head, initiator_site, .. }) => Some((head.clone(), initiator_site.clone())),
             _ => None,
         };
-        if let Some(Purpose::Navigation { reload, history, prerender, user_activated, client_id }) = &request.purpose {
+        if let Some(Purpose::Navigation { reload, history, prerender, user_activated, client_id, .. }) = &request.purpose {
             req.is_reload_navigation = *reload;
             req.is_history_navigation = *history;
             req.client_id = client_id.clone();
@@ -941,7 +951,8 @@ impl ResourceLoader for NetLoader {
         }
         req.is_frame_element = request.kind == ResourceKind::Iframe
             && request.initiator == Some(pyro_webapi::resource_timing::Initiator::Frame);
-        req.is_prefetch_as_fetch = false;
+        req.is_prefetch_as_fetch =
+            matches!(request.purpose, Some(Purpose::PrefetchAs(pyro_net::Destination::Fetch)));
         req.is_imageset = request.initiator == Some(pyro_webapi::resource_timing::Initiator::Imageset);
         let part = request.part;
         // HTML "sandboxed downloads browsing context flag": a navigation of a frame sandboxed
@@ -1253,6 +1264,16 @@ impl ResourceLoader for NetLoader {
                 render_blocking: false,
             }))
         };
+        let join_header_all = |headers: &http::HeaderMap, name: &str, sep: &str| -> Option<String> {
+            let mut iter = headers.get_all(name).iter().filter_map(|v| v.to_str().ok());
+            let first = iter.next()?;
+            let mut out = String::from(first);
+            for v in iter {
+                out.push_str(sep);
+                out.push_str(v);
+            }
+            Some(out)
+        };
         let sink: pyro_net::ResponseSink = Box::new(move |ev| {
             let build_resource = |h: pyro_net::ResponseHead,
                                   data: Vec<u8>,
@@ -1262,6 +1283,11 @@ impl ResourceLoader for NetLoader {
                                   redirect_tao: &[(String, Vec<String>)],
                                   chain: &Option<pyro_net::referrer::ReferrerChain>| {
                 let t = make_timing(&h, encoded_len, decoded_len, redirect_tao);
+                let (embedder_policy, embedder_reporting) = if document {
+                    obtain_embedder(&h.headers, &h.url)
+                } else {
+                    (pyro_net::EmbedderPolicy::UnsafeNone, Default::default())
+                };
                 Resource {
                     allow_csp_from: document.then(|| allow_csp_from_header(&h.headers)).flatten(),
                     allow_connection_allowlist_from: document.then(|| allow_from_header(&h.headers, "allow-connection-allowlist-from")).flatten(),
@@ -1281,24 +1307,33 @@ impl ResourceLoader for NetLoader {
                         .and_then(|v| v.to_str().ok())
                         .map(str::to_owned),
                     header_csp: {
-                        let joined = |name: http::header::HeaderName| -> String {
-                            let values: Vec<String> = h
-                                .headers
-                                .get_all(name)
-                                .iter()
-                                .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
-                                .collect();
-                            values.join(",")
-                        };
-                        let enforce = joined(http::header::CONTENT_SECURITY_POLICY);
-                        let report_only = joined(http::header::CONTENT_SECURITY_POLICY_REPORT_ONLY);
-                        (!enforce.is_empty() || !report_only.is_empty()).then(|| format!("{enforce}\n{report_only}"))
+                        let has_enforce = h.headers.contains_key(http::header::CONTENT_SECURITY_POLICY);
+                        let has_ro = h.headers.contains_key(http::header::CONTENT_SECURITY_POLICY_REPORT_ONLY);
+                        if has_enforce || has_ro {
+                            let joined = |name: http::header::HeaderName| -> String {
+                                let mut out = String::new();
+                                for v in h.headers.get_all(name) {
+                                    if !out.is_empty() {
+                                        out.push(',');
+                                    }
+                                    out.push_str(&String::from_utf8_lossy(v.as_bytes()));
+                                }
+                                out
+                            };
+                            let enforce = if has_enforce { joined(http::header::CONTENT_SECURITY_POLICY) } else { String::new() };
+                            let report_only = if has_ro { joined(http::header::CONTENT_SECURITY_POLICY_REPORT_ONLY) } else { String::new() };
+                            (!enforce.is_empty() || !report_only.is_empty()).then(|| format!("{enforce}\n{report_only}"))
+                        } else {
+                            None
+                        }
                     },
                     refresh: document
                         .then(|| {
-                            h.headers
-                                .get(http::header::REFRESH)
-                                .map(|v| v.as_bytes().iter().map(|&b| char::from(b)).collect::<String>())
+                            h.headers.get(http::header::REFRESH).map(|v| {
+                                v.to_str().map(str::to_owned).unwrap_or_else(|_| {
+                                    v.as_bytes().iter().map(|&b| char::from(b)).collect::<String>()
+                                })
+                            })
                         })
                         .flatten(),
                     content_language: document
@@ -1322,22 +1357,16 @@ impl ResourceLoader for NetLoader {
                         .map(|secs| secs * 1000.0),
                     reporting_endpoints: document
                         .then(|| {
-                            let joined = |name: &str| {
-                                let values = h.headers.get_all(name);
-                                let values: Vec<&str> = values.iter().filter_map(|v| v.to_str().ok()).collect();
-                                (!values.is_empty()).then(|| values.join(","))
-                            };
-                            pyro_webapi::csp_report::pack_reporting_headers(joined("reporting-endpoints"), joined("report-to"))
+                            pyro_webapi::csp_report::pack_reporting_headers(
+                                join_header_all(&h.headers, "reporting-endpoints", ","),
+                                join_header_all(&h.headers, "report-to", ","),
+                            )
                         })
                         .flatten(),
                     connection_allowlist: document
                         .then(|| {
-                            let joined = |name: &str| {
-                                let values: Vec<&str> =
-                                    h.headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
-                                (!values.is_empty()).then(|| values.join(", "))
-                            };
-                            let (enforce, report_only) = (joined("connection-allowlist"), joined("connection-allowlist-report-only"));
+                            let enforce = join_header_all(&h.headers, "connection-allowlist", ", ");
+                            let report_only = join_header_all(&h.headers, "connection-allowlist-report-only", ", ");
                             if enforce.is_none() && report_only.is_none() {
                                 return None;
                             }
@@ -1347,25 +1376,22 @@ impl ResourceLoader for NetLoader {
                     integrity_headers: pyro_webapi::signature_sri::capture(&h.url, h.status.as_u16(), &h.headers),
                     integrity_policy: document
                         .then(|| {
-                            let joined = |name: &str| {
-                                let values: Vec<&str> =
-                                    h.headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
-                                (!values.is_empty()).then(|| values.join(", "))
-                            };
                             pyro_webapi::integrity_policy::IntegrityPolicy::from_headers(
-                                joined("integrity-policy").as_deref(),
-                                joined("integrity-policy-report-only").as_deref(),
+                                join_header_all(&h.headers, "integrity-policy", ", ").as_deref(),
+                                join_header_all(&h.headers, "integrity-policy-report-only", ", ").as_deref(),
                             )
                             .map(std::sync::Arc::new)
                         })
                         .flatten(),
                     x_frame_options: if document { x_frame_options_header(&h.headers) } else { None },
-                    link_fetches: if document {
+                    link_fetches: if !h.headers.contains_key(http::header::LINK) {
+                        Vec::new()
+                    } else if document {
                         crate::preload::link_header_fetches(
                             h.headers.get_all(http::header::LINK).iter().filter_map(|v| v.to_str().ok()),
                             &h.url,
                         )
-                    } else if link_target.is_some() && h.headers.contains_key(http::header::LINK) {
+                    } else if link_target.is_some() {
                         let mut links = crate::preload::link_header_fetches(
                             h.headers.get_all(http::header::LINK).iter().filter_map(|v| v.to_str().ok()),
                             &h.url,
@@ -1382,15 +1408,13 @@ impl ResourceLoader for NetLoader {
                     },
                     permissions_policy: document
                         .then(|| {
-                            let joined = |name: &str| {
-                                let values = h.headers.get_all(name);
-                                let values: Vec<&str> = values.iter().filter_map(|v| v.to_str().ok()).collect();
-                                (!values.is_empty()).then(|| values.join(","))
-                            };
-                            pyro_webapi::permissions_policy::pack_headers(joined("permissions-policy"), joined("permissions-policy-report-only"))
+                            pyro_webapi::permissions_policy::pack_headers(
+                                join_header_all(&h.headers, "permissions-policy", ","),
+                                join_header_all(&h.headers, "permissions-policy-report-only", ","),
+                            )
                         })
                         .flatten(),
-                    dictionary_links: if document {
+                    dictionary_links: if document && h.headers.contains_key(http::header::LINK) {
                         crate::preload::compression_dictionary_links(
                             h.headers.get_all(http::header::LINK).iter().filter_map(|v| v.to_str().ok()),
                             &h.url,
@@ -1398,7 +1422,7 @@ impl ResourceLoader for NetLoader {
                     } else {
                         Vec::new()
                     },
-                    speculation_rules: if document {
+                    speculation_rules: if document && h.headers.contains_key("speculation-rules") {
                         h.headers.get_all("speculation-rules").iter().filter_map(|v| v.to_str().ok().map(str::to_owned)).collect()
                     } else {
                         Vec::new()
@@ -1423,8 +1447,7 @@ impl ResourceLoader for NetLoader {
                         None
                     },
                     accept_ch: if document {
-                        let vals: Vec<&str> = h.headers.get_all("accept-ch").iter().filter_map(|v| v.to_str().ok()).collect();
-                        (!vals.is_empty()).then(|| vals.join(", "))
+                        join_header_all(&h.headers, "accept-ch", ", ")
                     } else {
                         None
                     },
@@ -1435,22 +1458,18 @@ impl ResourceLoader for NetLoader {
                     force_load_at_top: document && force_load_at_top_policy(&h.headers),
                     js_profiling: document && js_profiling_policy(&h.headers),
                     doc_policy: if document {
-                        let join_hdr = |name: &str| {
-                            let vals: Vec<&str> = h.headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
-                            (!vals.is_empty()).then(|| vals.join(", "))
-                        };
                         DocumentPolicyHeaders {
-                            policy: join_hdr("document-policy"),
-                            report_only: join_hdr("document-policy-report-only"),
-                            require: join_hdr("require-document-policy"),
+                            policy: join_header_all(&h.headers, "document-policy", ", "),
+                            report_only: join_header_all(&h.headers, "document-policy-report-only", ", "),
+                            require: join_header_all(&h.headers, "require-document-policy", ", "),
                         }
                     } else {
                         Default::default()
                     },
                     isolation_policy: if document { pyro_webapi::coep_report::obtain_isolation_policy(&h.headers, &h.url) } else { 0 },
                     ephemeral_jar,
-                    embedder_policy: if document { obtain_embedder(&h.headers, &h.url).0 } else { pyro_net::EmbedderPolicy::UnsafeNone },
-                    embedder_reporting: if document { obtain_embedder(&h.headers, &h.url).1 } else { Default::default() },
+                    embedder_policy,
+                    embedder_reporting,
                     coop: if document {
                         let mut responses = std::mem::take(coop_responses);
                         responses.push(coop_response(&h.headers, &h.url, false));
@@ -1596,11 +1615,21 @@ impl ResourceLoader for NetLoader {
                     net.cancel(native_id);
                     return;
                 }
-                if part.is_some() && !h.headers.contains_key(http::header::CONTENT_ENCODING) {
-                    total =
-                        h.headers.get(http::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.trim().parse().ok());
-                    if h.status.as_u16() == 206 {
-                        range_total = parse_content_range_total(&h.headers);
+                if !h.headers.contains_key(http::header::CONTENT_ENCODING) {
+                    let content_length = h
+                        .headers
+                        .get(http::header::CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok());
+                    if part.is_some() {
+                        total = content_length;
+                        if h.status.as_u16() == 206 {
+                            range_total = parse_content_range_total(&h.headers);
+                        }
+                    } else if let Some(len) = content_length.and_then(|n| usize::try_from(n).ok()) {
+                        const MAX_PREALLOC: usize = 16 * 1024 * 1024;
+                        if len > 0 {
+                            body.reserve(len.min(MAX_PREALLOC));
+                        }
                     }
                 }
                 head = Some(h);
@@ -1611,8 +1640,7 @@ impl ResourceLoader for NetLoader {
             pyro_net::ResponseEvent::Data(chunk) => {
                 if streaming {
                     if !chunk.is_empty() {
-                        let data = chunk.to_vec();
-                        let _ = handle.post(move |b: &mut Browser| b.stream_document_chunk(id, data));
+                        let _ = handle.post(move |b: &mut Browser| b.stream_document_chunk(id, chunk));
                     }
                     return;
                 }
@@ -1625,8 +1653,12 @@ impl ResourceLoader for NetLoader {
                             && h.status.is_success()
                             && h.status.as_u16() != 204
                             && h.status.as_u16() != 205
-                            && (!h.headers.contains_key(http::header::CONTENT_LENGTH)
-                                || h.headers.contains_key(http::header::TRANSFER_ENCODING))
+                            && (h.headers.contains_key(http::header::TRANSFER_ENCODING)
+                                || h.headers.contains_key(http::header::CONTENT_ENCODING)
+                                || h.headers
+                                    .get(http::header::CONTENT_LENGTH)
+                                    .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
+                                    .is_none_or(|cl| (chunk.len() as u64) < cl))
                             && !h
                                 .headers
                                 .get(http::header::CONTENT_DISPOSITION)
@@ -2795,11 +2827,13 @@ fn keeps_storage_access(browser: &Browser, request: &FetchRequest, url: &pyro_ne
         return false;
     }
     let same_origin = frame_origin(browser, request.page, frame_id).is_some_and(|o| o != "null" && o == origin_of(url.as_str()));
-    let same_site_initiator = request
-        .referrer
-        .as_deref()
-        .and_then(|r| pyro_net::Url::parse(r).ok())
-        .is_some_and(|r| pyro_net::cookies::partition_key(&r).is_some() && pyro_net::cookies::partition_key(&r) == pyro_net::cookies::partition_key(url));
+    let same_site_reload = matches!(request.purpose, Some(Purpose::Navigation { self_initiated_reload: true, .. }));
+    let same_site_initiator = same_site_reload
+        || request
+            .referrer
+            .as_deref()
+            .and_then(|r| pyro_net::Url::parse(r).ok())
+            .is_some_and(|r| pyro_net::cookies::partition_key(&r).is_some() && pyro_net::cookies::partition_key(&r) == pyro_net::cookies::partition_key(url));
     if !(same_origin && same_site_initiator) {
         return false;
     }
@@ -3144,7 +3178,7 @@ pub(crate) struct InOrderScripts {
 
 enum ParsePhase {
     /// Whole body (or next streamed chunk) not yet fed.
-    Feed(Vec<u8>),
+    Feed(bytes::Bytes),
     /// Body fed; continue the tokenizer.
     Resume,
     /// Current streamed chunks exhausted; waiting for more data or EOF.
@@ -3168,7 +3202,7 @@ pub(crate) struct DocumentLoad {
     /// Fetch completion id when streaming incremental HTML chunks.
     stream_id: Option<u64>,
     /// Chunks received while the parser was blocked or busy.
-    pending_chunks: VecDeque<Vec<u8>>,
+    pending_chunks: VecDeque<bytes::Bytes>,
     /// Whether the network stream has ended (true immediately for non-streaming loads).
     stream_eof: bool,
     blocked: bool,
@@ -4191,6 +4225,17 @@ impl Browser {
             initiator_origin: opts.initiator_origin.clone(),
             purpose: Some(Purpose::Navigation {
                 reload: matches!(history, HistoryHandling::Reload),
+                self_initiated_reload: matches!(history, HistoryHandling::Reload)
+                    && pyro_net::Url::parse(&opts.url).ok().and_then(|t| pyro_net::cookies::partition_key(&t)).is_some_and(|target_site| {
+                        opts.initiator_document.is_some_and(|id| {
+                            self.page_dom_by_id(id).is_some_and(|d| {
+                                pyro_net::Url::parse(&d.document_url())
+                                    .ok()
+                                    .and_then(|u| pyro_net::cookies::partition_key(&u))
+                                    .is_some_and(|init_site| init_site == target_site)
+                            })
+                        })
+                    }),
                 history: opts.reason == crate::NavigationReason::History || matches!(history, HistoryHandling::Traverse),
                 prerender: delayed_prerender,
                 user_activated: opts.user_activated.unwrap_or_else(|| {
@@ -4237,7 +4282,7 @@ impl Browser {
         // A speculation-rules prefetch of this URL, made by the document that navigates, answers it
         // instead of the network (`crate::prefetch`), including reloads and history traversals
         // whose `Location` or `History` belongs to the initiator document.
-        let claim = self.claim_prefetch(page, &opts);
+        let claim = self.claim_prefetch(page, &opts, history);
         let claim_url = opts.url.clone();
         let done: FetchDone = Box::new(move |b, res| {
                 if let Some((dom, guard)) = &nav_guard {
@@ -4289,8 +4334,9 @@ impl Browser {
                     {
                         // A Content-Disposition: attachment response turns the
                         // navigation into a download: nothing commits (Chrome
-                        // reports net::ERR_ABORTED to Page.navigate).
-                        b.navigation_failed(page, &opts, loader_id, "net::ERR_ABORTED".into());
+                        // reports net::ERR_ABORTED to Page.navigate without
+                        // firing a Navigation API `navigateerror`).
+                        b.navigation_aborted_no_commit(page, &opts, loader_id, "net::ERR_ABORTED".into());
                         // HTML: a document sandboxed without `allow-downloads` starts none.
                         let sandboxed = b.doc(page).is_some_and(|p| {
                             p.main_frame.sandbox.downloads_blocked
@@ -4318,6 +4364,15 @@ impl Browser {
                                 },
                             );
                         }
+                    }
+                    Ok(resource)
+                        if page.child.is_none()
+                            && resource.url.starts_with("data:")
+                            && opts.cdp_request_id.is_none()
+                            && !matches!(opts.reason, crate::NavigationReason::AddressBar | crate::NavigationReason::History) =>
+                    {
+                        b.navigation_failed(page, &opts, loader_id, "Not allowed to navigate top frame to data URL".into());
+                        b.close_blocked_popup(page);
                     }
                     Ok(resource) if b.coop_sandbox_blocks(page, &resource) => {
                         // HTML "enforce a response's cross-origin opener policy": a sandboxed
@@ -4568,7 +4623,7 @@ impl Browser {
     /// A popup whose first navigation a sandboxed creator's COOP refused (`coop_sandbox_blocks`)
     /// is closed, as Chrome does: its opener reads `closed` and loses it, and the page closes.
     /// A popup that already has a document of its own stays, on the document it had.
-    fn close_blocked_popup(&mut self, page: FrameKey) {
+    pub(crate) fn close_blocked_popup(&mut self, page: FrameKey) {
         if page.child.is_some() || !self.doc(page).is_some_and(|d| d.nav.is_initial_blank()) {
             return;
         }
@@ -4761,7 +4816,10 @@ impl Browser {
         let failed_frame = page.child.is_some()
             && !error.contains("The service worker's response failed:")
             && (shows_error_document(&error) || error == "net::ERR_INVALID_URL");
-        if (new_window && shows_error_document(&error)) || failed_frame || blocked_frame {
+        if new_window && error == "net::ERR_UNSAFE_REDIRECT" && opts.cdp_request_id.is_none() {
+            self.navigation_failed(page, &opts, loader_id, error);
+            self.close_blocked_popup(page);
+        } else if (new_window && shows_error_document(&error)) || failed_frame || blocked_frame {
             self.commit_error_document(page, opts, loader_id, error, history);
         } else {
             self.navigation_failed(page, &opts, loader_id, error);
@@ -4896,6 +4954,7 @@ impl Browser {
         let Some(frame_id) = self.doc(page).map(|p| p.main_frame.id.clone()) else { return };
         pyro_webapi::fail_client_navigate(&frame_id.0);
         // The activation this navigation carried dies with it: no later commit may take it.
+        let mut superseded = false;
         if let Some(mut state) = self.doc_mut(page) {
             if state.pending_loader.as_ref() == Some(&loader_id) {
                 state.pending_loader = None;
@@ -4903,6 +4962,8 @@ impl Browser {
                 state.pending_script = None;
                 state.pending_planned = None;
                 state.pending_post_dropped = None;
+            } else if state.pending_loader.is_some() {
+                superseded = true;
             }
             state.nav.directive_gesture.set(None);
             if abort_hooks {
@@ -4929,9 +4990,25 @@ impl Browser {
             },
         );
         // A failed initial child navigation leaves its initial empty document
-        // usable, but must release the parent's load-event blocker.
+        // usable, but must release the parent's load-event blocker. If a
+        // replacement navigation is already pending, unblock the parent's load
+        // event without firing the iframe's own `load` yet.
         if page.child.is_some() && !sw_failed {
-            self.finish_blank_document(page);
+            if superseded {
+                if let Some(mut state) = self.doc_mut(page) {
+                    state.unblocked_parent_load = true;
+                }
+                if let Some(parent) = self
+                    .page(page.page)
+                    .and_then(|p| p.frames.frame(page))
+                    .and_then(|f| f.parent)
+                    .and_then(|id| self.page(page.page).and_then(|p| p.frames.key(&id)))
+                {
+                    self.maybe_fire_load(parent);
+                }
+            } else {
+                self.finish_blank_document(page);
+            }
         }
     }
 
@@ -5452,14 +5529,23 @@ impl Browser {
                 && resource.url != "about:blank"
                 && (old_origin == "null" || origin == "null" || old_origin != origin)
             {
+                let mut name_changed = false;
                 if let Some(mut doc) = self.doc_mut(page) {
                     if old_origin != "null" {
                         doc.main_frame.names_by_origin.insert(old_origin, old_name);
                     }
                     if origin != "null" {
                         if let Some(saved) = doc.main_frame.names_by_origin.get(&origin).cloned() {
-                            doc.main_frame.name = saved;
+                            if doc.main_frame.name != saved {
+                                doc.main_frame.name = saved;
+                                name_changed = true;
+                            }
                         }
+                    }
+                }
+                if name_changed {
+                    if let Some(p) = self.page(page.page) {
+                        p.frames.invalidate_child_name_cache();
                     }
                 }
             }
@@ -5766,18 +5852,18 @@ impl Browser {
             // A media document is in standards mode and reports its resource's MIME type.
             let _ = dom.borrow_mut().set_content_type(doc, &resource.mime);
             page_dom.set_image_document_url(Some(&resource.url));
-            format!("<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width, minimum-scale=0.1\"></head><body style=\"{body}\"><img style=\"{img}\" src=\"{src}\"></body></html>")
-                .into_bytes()
+            bytes::Bytes::from(format!("<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width, minimum-scale=0.1\"></head><body style=\"{body}\"><img style=\"{img}\" src=\"{src}\"></body></html>")
+                .into_bytes())
         } else if resource.mime.starts_with("video/") || resource.mime.starts_with("audio/") {
             // A video or audio document (HTML § 7.6.6): Chromium's markup, the one media element
             // playing the resource.
             let src = resource.url.replace('&', "&amp;").replace('"', "&quot;");
             let ty = resource.mime.replace('&', "&amp;").replace('"', "&quot;");
             let _ = dom.borrow_mut().set_content_type(doc, &resource.mime);
-            format!("<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width\"></head><body><video controls autoplay name=\"media\"><source src=\"{src}\" type=\"{ty}\"></video></body></html>")
-                .into_bytes()
+            bytes::Bytes::from(format!("<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width\"></head><body><video controls autoplay name=\"media\"><source src=\"{src}\" type=\"{ty}\"></video></body></html>")
+                .into_bytes())
         } else {
-            std::sync::Arc::unwrap_or_clone(resource.body)
+            bytes::Bytes::from(std::sync::Arc::unwrap_or_clone(resource.body))
         };
         let stream_id = self.delivering_stream_id;
         let mut p = self.doc_mut(page).ok_or(JsError::Type("no such page".into()))?;
@@ -5910,7 +5996,7 @@ impl Browser {
         }
     }
 
-    pub(crate) fn stream_document_chunk(&mut self, id: u64, chunk: Vec<u8>) {
+    pub(crate) fn stream_document_chunk(&mut self, id: u64, chunk: bytes::Bytes) {
         let Some(&page) = self.streaming_docs.get(&id) else {
             self.stream_template_chunk(id, chunk);
             return;
@@ -6014,6 +6100,11 @@ impl Browser {
                 if !self.doc(page).is_some_and(|d| d.main_frame.sandbox.scripts_disabled) {
                     self.speculate_script(page, node);
                     self.speculate_ahead(page);
+                    // Overlap deferred main-world realm materialization with the
+                    // stylesheet and script fetches now in flight on the I/O thread.
+                    if let Some(realm) = self.main_realm(page) {
+                        let _ = realm.scope();
+                    }
                 }
                 return;
             }
@@ -6483,6 +6574,18 @@ impl Browser {
         // document). Blocked, it fails as a network error. The guard checks its redirects. A
         // request its initiator checked already carries that guard.
         let page_dom = self.doc(page).and_then(|p| p.main_frame.page_dom.clone());
+        let csp_integrity = if kind == ResourceKind::ModuleScript {
+            let mod_ty = module.unwrap_or(ModuleType::JavaScript);
+            let mismatch = self.doc(page).is_some_and(|d| {
+                d.preloads.has_module(&url, mod_ty)
+                    && d.preloads
+                        .module_integrity(&url, mod_ty)
+                        .is_some_and(|pre| pre.as_deref() != integrity.as_deref())
+            });
+            if mismatch { None } else { integrity.as_deref() }
+        } else {
+            integrity.as_deref()
+        };
         let csp_guard = match csp_checked {
             Some(guard) => Some(guard),
             None => match self.script_csp_check(
@@ -6492,7 +6595,7 @@ impl Browser {
                 element,
                 parser_inserted,
                 descendant_nonce.as_deref(),
-                integrity.as_deref(),
+                csp_integrity,
             ) {
                 Ok(guard) => guard,
                 Err(error) => {
@@ -7271,20 +7374,23 @@ impl Browser {
     /// automation client started commits. Runs as a task queued by the
     /// open, so a navigation a script queued after it has not started yet.
     pub(crate) fn document_reopened(&mut self, page: FrameKey, sync_leaving: bool) {
+        let stale_refresh = self.doc(page).is_some_and(|d| {
+            d.refresh.has_immediate() && d.refresh.stop_count() != d.nav.stop_count()
+        });
         let navigating = sync_leaving
             || self.doc(page).is_some_and(|d| {
                 d.pending_script
                     .as_ref()
                     .is_some_and(|(id, _)| d.pending_loader() == Some(id))
                     || d.nav.leaving_document()
-                    || d.refresh.has_immediate()
-            });
+            })
+            || stale_refresh;
         self.stop_script_navigation(page);
         let Some(mut state) = self.doc_mut(page) else { return };
         let dom = navigating.then(|| state.main_frame.page_dom.clone()).flatten();
         if navigating {
             state.images.abort_pending();
-            if state.refresh.has_immediate() {
+            if stale_refresh {
                 state.refresh.cancel();
             }
         }
@@ -7292,6 +7398,7 @@ impl Browser {
         state.main_frame.loaded = false;
         state.written_deferred.clear();
         state.written_closed = false;
+        let mut sid = None;
         if let Some(load) = &mut state.load {
             load.dcl_queued = false;
             load.dcl_fired = false;
@@ -7300,8 +7407,15 @@ impl Browser {
             // never run (they would run in the new one, and fire its
             // DOMContentLoaded before close()).
             load.deferred.clear();
+            if load.parser.take().is_some() {
+                load.parsing_done = true;
+                sid = load.stream_id.take();
+            }
         }
         drop(state);
+        if let Some(sid) = sid {
+            self.streaming_docs.remove(&sid);
+        }
         if let Some(dom) = dom {
             pyro_webapi::lifecycle::stop_document_loads(&dom);
         }
@@ -7346,6 +7460,9 @@ impl Browser {
         }
         if self.document_aborted(page) {
             self.abort_document_load(page);
+        }
+        if let Some(dom) = self.doc(page).and_then(|d| d.main_frame.page_dom.clone()) {
+            pyro_webapi::lifecycle::stop_document_loads(&dom);
         }
     }
 
@@ -7524,7 +7641,13 @@ impl Browser {
         if host
             .child_keys(page)
             .iter()
-            .any(|k| self.doc(*k).is_some_and(|d| !d.lazy_navigation && (!d.main_frame.loaded || d.pending_loader.is_some() || d.pending_frame_attributes > 0)))
+            .any(|k| {
+                self.doc(*k).is_some_and(|d| {
+                    !d.lazy_navigation
+                        && !d.unblocked_parent_load
+                        && (!d.main_frame.loaded || d.pending_loader.is_some() || d.pending_frame_attributes > 0)
+                })
+            })
         {
             return;
         }
@@ -8000,6 +8123,7 @@ impl Browser {
         let Some(url) = src_url else {
             if blocking {
                 pyro_webapi::lifecycle::written_script_fetched(bindings, node, "", Err("invalid URL".into()));
+                self.prepare_written_scripts(page);
             } else if info.src.is_none() && info.kind == ScriptKind::Module {
                 let script_base = node_base_url(&dom.borrow(), node).unwrap_or_else(|| base.clone());
                 let url = self.dynamic_inline_module_identity(page, &script_base);
@@ -8012,8 +8136,9 @@ impl Browser {
         if blocking {
             let bindings = bindings.clone();
             let u = url.clone();
-            self.fetch_script(page, url, ResourceKind::Script, ScriptFetch::of(&info), move |_, res| {
+            self.fetch_script(page, url, ResourceKind::Script, ScriptFetch::of(&info), move |b, res| {
                 pyro_webapi::lifecycle::written_script_fetched(&bindings, node, &u, res);
+                b.prepare_written_scripts(page);
             });
             return;
         }
@@ -8740,23 +8865,18 @@ fn can_buffer_import_map(source: &str) -> bool {
     true
 }
 
-/// Preprocesses an import map JSON string before passing it to JSC:
-/// 1. Drops rules that would override entries already in `resolved_modules` (HTML "merge existing
-///    and new import maps", covering modules resolved before the first import map).
-/// 2. Strips empty `{}` scopes so JSC's scope sort cannot misorder nested scopes.
-fn preprocess_import_map(source: &str, base: &str, resolved: &[(String, String)]) -> Option<String> {
-    let mut root = match serde_json::from_str::<serde_json::Value>(source) {
-        Ok(serde_json::Value::Object(map)) => map,
-        _ => return None,
-    };
-    let base_url = url::Url::parse(base).ok()?;
+fn filter_import_map_object(
+    root: &mut serde_json::Map<String, serde_json::Value>,
+    base_url: &url::Url,
+    resolved: &[(String, String)],
+) -> bool {
     let mut changed = false;
 
     if !resolved.is_empty() {
         if let Some(serde_json::Value::Object(imports)) = root.get_mut("imports") {
             let before = imports.len();
             imports.retain(|k, _| {
-                let norm = normalize_import_map_specifier(k, &base_url);
+                let norm = normalize_import_map_specifier(k, base_url);
                 !resolved.iter().any(|(_, res_spec)| import_map_key_matches_resolved(&norm, res_spec))
             });
             if imports.len() != before {
@@ -8775,7 +8895,7 @@ fn preprocess_import_map(source: &str, base: &str, resolved: &[(String, String)]
                 if let Ok(norm_scope) = base_url.join(scope_key).map(|u| u.to_string()) {
                     let before = scope_map.len();
                     scope_map.retain(|k, _| {
-                        let norm = normalize_import_map_specifier(k, &base_url);
+                        let norm = normalize_import_map_specifier(k, base_url);
                         !resolved.iter().any(|(res_base, res_spec)| {
                             import_map_scope_matches_base(&norm_scope, res_base)
                                 && import_map_key_matches_resolved(&norm, res_spec)
@@ -8793,7 +8913,20 @@ fn preprocess_import_map(source: &str, base: &str, resolved: &[(String, String)]
         }
     }
 
-    if !changed {
+    changed
+}
+
+/// Preprocesses an import map JSON string before passing it to JSC:
+/// 1. Drops rules that would override entries already in `resolved_modules` (HTML "merge existing
+///    and new import maps", covering modules resolved before the first import map).
+/// 2. Strips empty `{}` scopes so JSC's scope sort cannot misorder nested scopes.
+fn preprocess_import_map(source: &str, base: &str, resolved: &[(String, String)]) -> Option<String> {
+    let mut root = match serde_json::from_str::<serde_json::Value>(source) {
+        Ok(serde_json::Value::Object(map)) => map,
+        _ => return None,
+    };
+    let base_url = url::Url::parse(base).ok()?;
+    if !filter_import_map_object(&mut root, &base_url, resolved) {
         return None;
     }
     serde_json::to_string(&serde_json::Value::Object(root)).ok()
@@ -8812,11 +8945,10 @@ fn merge_pending_import_maps(
 
     for (source, base) in pending {
         let base_url = url::Url::parse(base).ok()?;
-        let filtered = preprocess_import_map(source, base, resolved);
-        let text = filtered.as_deref().unwrap_or(source);
-        let serde_json::Value::Object(root) = serde_json::from_str::<serde_json::Value>(text).ok()? else {
+        let serde_json::Value::Object(mut root) = serde_json::from_str::<serde_json::Value>(source).ok()? else {
             return None;
         };
+        let _ = filter_import_map_object(&mut root, &base_url, resolved);
         if let Some(serde_json::Value::Object(imports)) = root.get("imports") {
             for (k, v) in imports {
                 let norm_k = normalize_import_map_specifier(k, &base_url);

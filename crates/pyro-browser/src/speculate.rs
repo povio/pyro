@@ -381,7 +381,7 @@ impl Browser {
                             _ => unreachable!("handled above"),
                         };
                         if let Some(url) = base.as_ref().and_then(|b| b.join(href).ok()) {
-                            resolved.push((url.to_string(), item, spec.referrer_policy, spec.meta_csp.len()));
+                            resolved.push((url, item, spec.referrer_policy, spec.meta_csp.len()));
                         }
                     }
                 }
@@ -393,9 +393,17 @@ impl Browser {
         }
         let Some(requester) = self.requester(page) else { return };
         let document_url = url::Url::parse(&requester.url).ok();
+        let mut csp_list: Option<pyro_net::csp::PolicyList> = None;
+        let mut csp_applied = 0usize;
         let requests = requests
             .into_iter()
-            .filter_map(|(url, item, document_policy, meta_policies)| {
+            .filter_map(|(parsed, item, document_policy, meta_policies)| {
+                let mut parsed = Some(parsed);
+                let url = if meta_policies > 0 {
+                    parsed.as_ref().unwrap().as_str().to_owned()
+                } else {
+                    String::from(parsed.take().unwrap())
+                };
                 // The request carries its element's `referrerpolicy`, else the policy a scanned
                 // <meta name=referrer> gave the document (the element's own request reads it
                 // from the document once the parser has reached the <meta>).
@@ -429,12 +437,10 @@ impl Browser {
                         }
                         with_policy(request, referrer_policy)
                     }
-                    Prescanned::VideoPoster { .. } if url.starts_with("blob:") => None,
-                    Prescanned::VideoPoster { .. } => {
-                        let mut request = requester.request(url, ResourceKind::Image, None, None);
-                        request.initiator = Some(pyro_webapi::resource_timing::Initiator::Video);
-                        with_policy(request, None)
-                    }
+                    // `<video poster>` is fetched by layout after parsing, so speculating it ahead
+                    // either duplicates its Resource Timing entry or records `loadTime` before
+                    // script measurement.
+                    Prescanned::VideoPoster { .. } => None,
                     // As `svg_image_event` fetches it (for its `load` and `error` events): an
                     // object-kind request whose CORS mode is its `crossorigin` attribute's.
                     Prescanned::SvgImage { .. } if url.starts_with("blob:") || url.starts_with("about:") => None,
@@ -454,13 +460,19 @@ impl Browser {
                 // The <meta> policies scanned before the element: a request they block is the
                 // element's (its own check reports the violation once the parser gets there).
                 if meta_policies > 0 {
-                    let mut list = pyro_net::csp::PolicyList::new(document_url.as_ref());
-                    for content in &meta_csp[..meta_policies.min(meta_csp.len())] {
-                        list.add_meta(content);
+                    let target = meta_policies.min(meta_csp.len());
+                    let list = csp_list.get_or_insert_with(|| pyro_net::csp::PolicyList::new(document_url.as_ref()));
+                    while csp_applied < target {
+                        list.add_meta(&meta_csp[csp_applied]);
+                        csp_applied += 1;
                     }
                     let dest = crate::loader::csp_dest(&request)?;
-                    let parsed = url::Url::parse(&request.url).ok()?;
-                    if list.pre_request(&pyro_net::csp::CspRequest::new(parsed, dest)).blocked {
+                    let mut csp_req = pyro_net::csp::CspRequest::new(parsed.take().unwrap(), dest);
+                    csp_req.initiator = pyro_net::csp::ScriptInitiator::Element {
+                        nonce: String::new(),
+                        parser_inserted: request.kind != ResourceKind::ModuleScript,
+                    };
+                    if list.pre_request(&csp_req).blocked {
                         return None;
                     }
                 }

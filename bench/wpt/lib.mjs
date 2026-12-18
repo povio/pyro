@@ -1,7 +1,18 @@
 // Shared by run.mjs and gate.mjs: test discovery, the baseline format, shard planning and the coverage comparison.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const LIB_DIR = path.dirname(fileURLToPath(import.meta.url));
+/** Loads a bench dependency from bench/package.json, falling back to packages/pyro/package.json. */
+export function requireBench(pkg) {
+  for (const base of [path.join(LIB_DIR, '..', 'package.json'), path.join(LIB_DIR, '..', '..', 'packages', 'pyro', 'package.json')]) {
+    try { return createRequire(base)(pkg); } catch {}
+  }
+  return createRequire(path.join(LIB_DIR, '..', 'package.json'))(pkg);
+}
 
 // The testharness directories, and the reftest directories (their testharness pages: parsing, computed values,
 // interpolation, CSS2 geometry). REFTEST_DIRS lists the same ones, reftests first, and LAYOUT_DIRS, which only the reftest run has.
@@ -45,6 +56,10 @@ export const DEFAULT_DIRS = [
 // Top-level directories WPT's manifest holds no tests in (its tools, the harness's own self-tests, conformance-checker
 // samples): pages there are not tests.
 export const NON_TEST_TOP = ['tools', 'resources', 'conformance-checkers'];
+export const areaOf = (rel) => {
+  const p = rel.split('/');
+  return ['css', 'html', 'svg'].includes(p[0]) && p.length > 2 ? `${p[0]}/${p[1]}` : p[0];
+};
 export function allDirs(wpt, keep) {
   const out = [...keep];
   const visit = (rel) => {
@@ -69,7 +84,7 @@ const WPTRUNNER_VIEWPORT = { width: 800, height: 600 };
 function walk(dir, out = []) {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
     const p = path.join(dir, e.name);
-    if (e.isDirectory()) { if (!['resources', 'support', 'reference', 'tools', 'crashtests'].includes(e.name)) walk(p, out); }
+    if (e.isDirectory()) { if (!['resources', 'support', 'reference', 'tools'].includes(e.name)) walk(p, out); }
     else out.push(p);
   }
   return out;
@@ -101,118 +116,51 @@ const SERVER_HELPERS = /\/common\/security-features\//;
 //   trusted-types/: pages whose helpers (support/csp-violations.js, also through support/navigation-support.js) end
 //     each check on a connect-src violation, a fetch that CSP `connect-src 'none'` blocks. pyro acts on the Trusted
 //     Types directives of a CSP only, so the marker never comes and each page times out (45 s per variant).
-const CONNECT_SRC_MARKER = 'needs CSP connect-src violations (Trusted Types end marker)';
-export const TESTHARNESS_SKIP = [
-  'trusted-types/navigate-to-javascript-url-csp-headers.html',
-  'trusted-types/should-sink-type-mismatch-violation-be-blocked-by-csp-001.html',
-  'trusted-types/should-sink-type-mismatch-violation-be-blocked-by-csp-002-worker.html',
-  'trusted-types/should-sink-type-mismatch-violation-be-blocked-by-csp-003.html',
-  'trusted-types/should-trusted-type-policy-creation-be-blocked-by-csp-001.html',
-  'trusted-types/should-trusted-type-policy-creation-be-blocked-by-csp-002.html',
-  'trusted-types/should-trusted-type-policy-creation-be-blocked-by-csp-003.html',
-  'trusted-types/should-trusted-type-policy-creation-be-blocked-by-csp-004-worker.html',
-  'trusted-types/should-trusted-type-policy-creation-be-blocked-by-csp-005.html',
-  'trusted-types/trusted-types-navigation.html',
-  'trusted-types/trusted-types-reporting.html',
-].map((path) => ({ path, why: CONNECT_SRC_MARKER }));
-
-//   navigation-api/: pages that time out (lane F3b, measured with the gate's static server; each costs the page timeout).
-const NAV_CROSS = "cross-window and cross-origin navigations: the static server has no other origins, and a same-origin frame's initial about:blank Window is not reused by its first document";
-const NAV_BFCACHE = 'needs the back/forward cache';
-const NAV_OTHER = 'times out in pyro (lane F3b leftover: javascript:/srcdoc/meta refresh/history.go(0), reentrant intercepts, multi-frame traversal, sandboxed back)';
-const NAV_DOWNLOAD = 'needs downloads (anchor download attribute)';
-const NAV_DETACH = 'an iframe removed during a traversal or navigate event: the traversal never settles';
-const NAVIGATION_API_SKIP = [
-  ['navigation-api/navigate-event/cross-window/click-crossdocument-crossorigin.html', NAV_CROSS],
-  ['navigation-api/navigate-event/cross-window/click-samedocument-crossorigin.html', NAV_CROSS],
-  ['navigation-api/navigate-event/cross-window/click-samedocument-sameorigin.html', NAV_CROSS],
-  ['navigation-api/navigate-event/cross-window/location-crossdocument-crossorigin.html', NAV_CROSS],
-  ['navigation-api/navigate-event/cross-window/location-crossdocument-sameorigin.html', NAV_CROSS],
-  ['navigation-api/navigate-event/cross-window/location-samedocument-crossorigin.html', NAV_CROSS],
-  ['navigation-api/navigate-event/cross-window/location-samedocument-sameorigin.html', NAV_CROSS],
-  ['navigation-api/navigate-event/cross-window/open-crossdocument-crossorigin.html', NAV_CROSS],
-  ['navigation-api/navigate-event/cross-window/open-crossdocument-sameorigin.html', NAV_CROSS],
-  ['navigation-api/navigate-event/cross-window/open-samedocument-crossorigin.html', NAV_CROSS],
-  ['navigation-api/navigate-event/cross-window/open-samedocument-sameorigin.html', NAV_CROSS],
-  ['navigation-api/navigate-event/cross-window/submit-crossdocument-crossorigin.html', NAV_CROSS],
-  ['navigation-api/navigate-event/cross-window/submit-crossdocument-sameorigin.html', NAV_CROSS],
-  ['navigation-api/navigate-event/cross-window/submit-samedocument-crossorigin.html', NAV_CROSS],
-  ['navigation-api/navigate-event/cross-window/submit-samedocument-sameorigin.html', NAV_CROSS],
-  ['navigation-api/navigate-event/defer/tentative/defer-cross-origin.html', NAV_CROSS],
-  ['navigation-api/navigate-event/navigate-navigation-navigate-cross-site-preventDefault.html', NAV_CROSS],
-  ['navigation-api/navigation-history-entry/entries-across-origins.html', NAV_CROSS],
-  ['navigation-api/navigation-history-entry/key-id-location-replace-cross-origin.html', NAV_CROSS],
-  ['navigation-api/navigation-methods/navigate-replace-cross-site.html', NAV_CROSS],
-  ['navigation-api/navigate-event/dangling-navigate-event-after-bfcache-restore.html', NAV_BFCACHE],
-  ['navigation-api/navigate-event/defer/tentative/restore-after-bfcache.html', NAV_BFCACHE],
-  ['navigation-api/navigate-event/intercepted-navigation-after-bfcache-restore.html', NAV_BFCACHE],
-  ['navigation-api/navigate-event/navigate-history-back-bfcache.html', NAV_BFCACHE],
-  ['navigation-api/navigation-activation/activation-after-bfcache-cross-origin-clears-from.html', NAV_BFCACHE],
-  ['navigation-api/navigation-activation/activation-after-bfcache-cross-origin.html', NAV_BFCACHE],
-  ['navigation-api/navigation-activation/activation-after-bfcache.html', NAV_BFCACHE],
-  ['navigation-api/navigation-history-entry/entries-after-bfcache-in-iframe.html', NAV_BFCACHE],
-  ['navigation-api/navigation-history-entry/entries-after-bfcache.html', NAV_BFCACHE],
-  ['navigation-api/per-entry-events/dispose-after-bfcache.html', NAV_BFCACHE],
-  ['navigation-api/navigate-event/defer/tentative/defer-restore-callback-abort.html', NAV_OTHER],
-  ['navigation-api/navigate-event/defer/tentative/defer-same-document.html', NAV_OTHER],
-  ['navigation-api/navigate-event/navigate-history-go-0.html', NAV_OTHER],
-  ['navigation-api/navigate-event/navigate-meta-refresh.html', NAV_OTHER],
-  ['navigation-api/navigate-event/navigate-svg-anchor-fragment.html', NAV_OTHER],
-  ['navigation-api/navigate-event/navigate-to-javascript.html', NAV_OTHER],
-  ['navigation-api/navigate-event/navigate-to-srcdoc.html', NAV_OTHER],
-  ['navigation-api/navigate-event/navigation-traverseTo-navigates-top-and-same-doc-child-and-cross-doc-child.html', NAV_OTHER],
-  ['navigation-api/navigate-event/replaceState-inside-back-handler-infinite.optional.html', NAV_OTHER],
-  ['navigation-api/navigate-event/signal-abort-reentry-navigate-api-tracker.html', NAV_OTHER],
-  ['navigation-api/navigate-event/signal-abort-window-stop-in-onnavigate.html', NAV_OTHER],
-  ['navigation-api/navigation-history-entry/entries-after-javascript-url-navigation.html', NAV_OTHER],
-  ['navigation-api/navigation-methods/back-forward-multiple-frames.html', NAV_OTHER],
-  ['navigation-api/navigation-methods/forward-to-pruned-entry.html', NAV_OTHER],
-  ['navigation-api/navigation-methods/return-value/navigate-file-url.html', NAV_OTHER],
-  ['navigation-api/navigation-methods/sandboxing-back-parent.html', NAV_OTHER],
-  ['navigation-api/navigation-methods/sandboxing-back-sibling.html', NAV_OTHER],
-  ['navigation-api/ordering-and-transition/location-href-intercept-reentrant.html', NAV_OTHER],
-  ['navigation-api/ordering-and-transition/navigate-intercept-precommitHandler-reject.tentative.html', NAV_OTHER],
-  ['navigation-api/ordering-and-transition/navigate-intercept-stop.html', NAV_OTHER],
-  ['navigation-api/ordering-and-transition/transition-to.html', NAV_OTHER],
-  ['navigation-api/per-entry-events/dispose-for-full-session-history.tentative.html', NAV_OTHER],
-  ['navigation-api/per-entry-events/dispose-skip-current-on-truncate.html', NAV_OTHER],
-  ['navigation-api/precommit-handler/precommitHandler-javascript-url-before-commit.html', NAV_OTHER],
-  ['navigation-api/state/cross-document-away-and-back.html', NAV_OTHER],
-  ['navigation-api/navigate-event/navigate-anchor-download.html', NAV_DOWNLOAD],
-  ['navigation-api/ordering-and-transition/anchor-download-intercept-reject.html', NAV_DOWNLOAD],
-  ['navigation-api/ordering-and-transition/anchor-download-intercept.html', NAV_DOWNLOAD],
-  ['navigation-api/navigation-methods/return-value/reload-detach-in-onnavigate.html', NAV_DETACH],
-  ['navigation-api/navigation-methods/return-value/traverseTo-detach-cross-document-before-navigate-event.html', NAV_DETACH],
-  ['navigation-api/navigation-methods/return-value/traverseTo-detach-cross-document.html', NAV_DETACH],
-  ['navigation-api/navigation-methods/return-value/traverseTo-detach-same-document-before-navigate-event.html', NAV_DETACH],
-  ['navigation-api/navigation-methods/traverseTo-detach-between-navigate-and-navigatesuccess.html', NAV_DETACH],
-  ['navigation-api/per-entry-events/dispose-for-navigation-in-sibling-detach-frame.html', NAV_DETACH],
-].map(([path, why]) => ({ path, why }));
-TESTHARNESS_SKIP.push(...NAVIGATION_API_SKIP);
-//   html/semantics/embedded-content/the-iframe-element/: waits for a sandboxed frame's video to fire `play` (autoplay).
-TESTHARNESS_SKIP.push({ path: 'html/semantics/embedded-content/the-iframe-element/sandbox_002.htm', why: 'needs media playback (autoplay play event)' });
-//   html/semantics/links/, html/semantics/document-metadata/ (lane F3a): downloads (each waits out its subtest
-//   timeout), the tentative <style> CSP pages (pyro acts on Trusted Types directives only), and a click in a
-//   navigated-away iframe's document (times out).
-TESTHARNESS_SKIP.push(
-  { prefix: 'html/semantics/links/downloading-resources/', why: 'needs downloads (anchor download attribute)' },
-  { prefix: 'html/semantics/document-metadata/the-style-element/tentative/style-element-csp-', why: 'needs CSP style-src/script-src enforcement (only Trusted Types directives are acted on)' },
-  { path: 'html/semantics/links/following-hyperlinks/active-document.window.js', why: 'times out: a hyperlink in a navigated-away iframe document' },
-);
-// Round 4 sweep (S3): pages of the directories it added that hang or time out with the static server.
-TESTHARNESS_SKIP.push(
-  ...['html/syntax/parsing/custom-element-reparenting-shadow-cycle.html', 'html/syntax/parsing/custom-element-reparenting-template-cycle.html']
-    .map((path) => ({ path, why: 'hangs: a custom element the parser reparents into its own shadow or template cycle (lane F3a)' })),
-  { path: 'FileAPI/url/url-in-tags-revoke.window.js', why: 'times out: a revoked blob: URL an <iframe> loads never fires load or error' },
-  { path: 'streams/transferable/deserialize-error.window.js', why: 'times out: a transferred stream whose chunk fails to deserialize never errors' },
-);
+export const TESTHARNESS_SKIP = [];
 
 // Every testharness page under `dirs` that our static server can run, one entry per variant.
 /** A testharness page that runs its test in a worker (`.any.worker.html`, `.any.sharedworker.html`,
  *  `.any.serviceworker.html`, their `-module` forms, `.worker.html`): discovered with `--worker-globals` only. The gate
  *  summary, the whole-suite summary and the status pages count these on a line of their own, so the window pages'
  *  numbers stay comparable with runs (and censuses) that never ran a worker variant. */
-export const isWorkerVariant = (url) => /\.(worker|sharedworker|serviceworker)(-module)?\.html(\?|$)/.test(url);
+export const isWorkerVariant = (url) => /\.(worker|sharedworker|serviceworker|audioworklet)(-module)?\.html(\?|$)|\.shadowrealm[\w-]*\.html(\?|$)/.test(url);
+
+const ANY_GLOBAL_SUFFIX = [
+  ['window', ''],
+  ['dedicatedworker', '.worker'],
+  ['sharedworker', '.sharedworker'],
+  ['serviceworker', '.serviceworker'],
+  ['dedicatedworker-module', '.worker-module'],
+  ['sharedworker-module', '.sharedworker-module'],
+  ['serviceworker-module', '.serviceworker-module'],
+  ['audioworklet', '.audioworklet'],
+  ['shadowrealm-in-window', '.shadowrealm-in-window'],
+  ['shadowrealm-in-shadowrealm', '.shadowrealm-in-shadowrealm'],
+  ['shadowrealm-in-dedicatedworker', '.shadowrealm-in-dedicatedworker'],
+  ['shadowrealm-in-sharedworker', '.shadowrealm-in-sharedworker'],
+  ['shadowrealm-in-serviceworker', '.shadowrealm-in-serviceworker'],
+  ['shadowrealm-in-audioworklet', '.shadowrealm-in-audioworklet'],
+];
+const expandAnyGlobal = (token) => {
+  if (token === 'default') return ['window', 'dedicatedworker'];
+  if (token === 'worker') return ['dedicatedworker', 'sharedworker', 'serviceworker'];
+  if (token === 'shadowrealm') {
+    return [
+      'shadowrealm-in-window', 'shadowrealm-in-shadowrealm', 'shadowrealm-in-dedicatedworker',
+      'shadowrealm-in-sharedworker', 'shadowrealm-in-serviceworker', 'shadowrealm-in-audioworklet',
+    ];
+  }
+  return [token];
+};
+export function anyGlobals(src) {
+  const tokens = [...src.matchAll(/^\/\/\s*META:\s*global=(.*)$/gm)]
+    .flatMap((m) => m[1].split(',').map((s) => s.trim()).filter(Boolean));
+  const pos = tokens.filter((t) => !t.startsWith('!'));
+  const neg = tokens.filter((t) => t.startsWith('!')).map((t) => t.slice(1).trim()).filter(Boolean);
+  const globals = new Set((pos.length ? pos : ['default']).flatMap(expandAnyGlobal));
+  for (const n of neg) for (const g of expandAnyGlobal(n)) globals.delete(g);
+  return globals;
+}
 
 // `excluded` counts what was left out and why (identical for every binary).
 // `reasons` (a Map, optional) receives each left-out file's reason, keyed by its path (coverage.mjs).
@@ -230,14 +178,13 @@ export function discover(wpt, dirs, { sampleEncoding = 1, reasons, wptserve = fa
       let src, code, url, variants = [''], long = false, generated;
       if (/\.(any|window)\.js$/.test(base) || (workerGlobals && wptserve && base.endsWith('.worker.js'))) {
         src = code = fs.readFileSync(f, 'utf8');
-        const g = src.match(/^\/\/\s*META:\s*global=(.*)$/m);
+        const globals = anyGlobals(src);
         if (workerGlobals && wptserve && base.endsWith('.any.js')) {
-          const globals = new Set((g?.[1]?.trim() || 'window,dedicatedworker').split(',').map(s => s.trim()));
-          if (globals.has('worker')) for (const worker of ['dedicatedworker', 'sharedworker', 'serviceworker']) globals.add(worker);
-          generated = [['window', ''], ['dedicatedworker', '.worker'], ['sharedworker', '.sharedworker'], ['serviceworker', '.serviceworker']]
-            .filter(([global]) => globals.has(global)).map(([, suffix]) => rel.replace(/\.js$/, `${suffix}.html`));
+          generated = ANY_GLOBAL_SUFFIX
+            .filter(([global]) => globals.has(global))
+            .map(([, suffix]) => rel.replace(/\.js$/, `${suffix}.html`));
           if (!generated.length) { exclude('no supported global'); continue; }
-        } else if (base.endsWith('.any.js') && g && !g[1].split(',').map((s) => s.trim()).some((x) => x === 'window' || x === 'default')) { exclude('no window global'); continue; }
+        } else if (base.endsWith('.any.js') && !globals.has('window')) { exclude('no window global'); continue; }
         url = rel.replace(/\.js$/, '.html');
         const v = [...src.matchAll(/^\/\/\s*META:\s*variant=(.*)$/gm)].map((m) => m[1].trim());
         if (v.length) variants = v;
@@ -250,13 +197,11 @@ export function discover(wpt, dirs, { sampleEncoding = 1, reasons, wptserve = fa
         code = stripComments(src);
         if (!tagsOf(code, 'script').some((a) => /(^|\/)resources\/testharness\.js$/.test(a.src ?? a['xlink:href'] ?? a.href ?? ''))) continue;
         url = rel;
-        const v = [...src.matchAll(/<meta\s+name=["']?variant["']?\s+content=["']([^"']*)["']/gi)].map((m) => m[1]);
+        const metas = tagsOf(code, 'meta');
+        const v = metaOf(metas, 'variant');
         if (v.length) variants = v;
-        long = /<meta\s+name=["']?timeout["']?\s+content=["']?long/i.test(src);
+        long = metaOf(metas, 'timeout').some((c) => c.trim().toLowerCase() === 'long');
       } else continue;
-      const skip = TESTHARNESS_SKIP.find((x) => x.path === rel || (x.prefix && rel.startsWith(x.prefix)));
-      // WPT_NO_SKIP=1 (run.mjs by hand): the skipped pages run too, to measure what the list still has to hold.
-      if (skip && !process.env.WPT_NO_SKIP) { exclude(skip.why); continue; }
       if (!wptserve && /\.sub\.|\.https\.|\.h2\.|\.www\./.test(base)) { exclude('needs wptserve substitution/https/h2'); continue; }
       if (!testdriver && /testdriver\.js|testdriver-vendor/.test(src)) { exclude('needs testdriver'); continue; }
       if (!wptserve && (/\.py\b/.test(code) || SERVER_PAGES.some((re) => re.test(rel)) || SERVER_HELPERS.test(code))) { exclude('needs wptserve python handler'); continue; }
@@ -360,7 +305,7 @@ function walkMarkup(dir, out = []) {
   for (const e of entries) {
     const p = path.join(dir, e.name);
     // The manifest's non-test directories: nothing under them is a test.
-    if (e.isDirectory()) { if (!['resources', 'support', 'tools'].includes(e.name)) walkMarkup(p, out); }
+    if (e.isDirectory()) { if (!['.git', 'resources', 'support', 'tools', 'conformance-checkers'].includes(e.name)) walkMarkup(p, out); }
     else if (MARKUP.test(e.name)) out.push(p);
   }
   return out;
@@ -378,7 +323,7 @@ const SERVER_CONTENT = /\.py\b|[?&]pipe=|\.sub\.(html|htm|xht|xhtml|svg|css|js)\
 // test is compared with its own references only (the chain is not followed). `excluded` counts what was left out
 // and why; `info` counts what discovery noticed but kept.
 // `reasons` (a Map, optional) receives each left-out file's reason, keyed by its path (coverage.mjs).
-export function discoverReftests(wpt, dirs, { reasons, wptserve = false, testdriver = false } = {}) {
+export function discoverReftests(wpt, dirs, { reasons, wptserve = false, testdriver = false, print = false } = {}) {
   const tests = [];
   const excluded = {};
   const info = {};
@@ -408,18 +353,20 @@ export function discoverReftests(wpt, dirs, { reasons, wptserve = false, testdri
       const flag = name.includes('-') ? name.slice(name.lastIndexOf('-') + 1).split('.')[0] : null;
       const parts = rel.split('/').slice(0, -1);
       const isRefName = rel.includes('/reference/') || /(^|[-_])(not)?ref[0-9]*([-_]|$)/.test(name);
-      if (flag === 'manual') { exclude('manual'); continue; }
-      if (flag === 'visual') { exclude('visual (no reference)'); continue; }
-      if (flag === 'crash' || parts.includes('crashtests')) { exclude('crash test'); continue; }
+      if (flag === 'manual') { if (!print) exclude('manual'); continue; }
+      if (flag === 'visual') { if (!print) exclude('visual (no reference)'); continue; }
+      if (flag === 'crash' || parts.includes('crashtests')) { if (!print) exclude('crash test'); continue; }
+      const isPrint = flag === 'print' || parts.includes('print');
+      if (print && !isPrint) continue;
       const p = parse(rel);
       if (!p) continue;
       const refs = refsOf(rel, p);
       for (const r of refs) if (r.url) referenced.add(r.url.replace(/[?#].*$/, ''));
-      if (flag === 'print' || parts.includes('print')) { if (refs.length) exclude('print reftest'); continue; }
+      if (!print && isPrint) { if (refs.length) exclude('print reftest'); continue; }
       const cssFlags = new Set(metaOf(p.metas, 'flags').flatMap((c) => c.split(/\s+/)));
-      if (!isRefName && ['animated', 'font', 'history', 'interact', 'paged', 'speech', 'userstyle'].some((x) => cssFlags.has(x))) { if (refs.length) exclude('manual (CSS flags)'); continue; }
+      if (!print && !isRefName && ['animated', 'font', 'history', 'interact', 'paged', 'speech', 'userstyle'].some((x) => cssFlags.has(x))) { if (refs.length) exclude('manual (CSS flags)'); continue; }
       if (p.scripts.some((a) => /(^|\/)resources\/testharness\.js$/.test(a.src ?? ''))) { note('testharness page (not a reftest)'); continue; }
-      if (!refs.length) { noRefs.push({ rel, isRefName }); continue; }
+      if (!refs.length) { if (!print) noRefs.push({ rel, isRefName }); continue; }
       if (refs.some((r) => !r.url)) { exclude('reference on another host'); continue; }
       // The page and its references, as served: wptserve features serve.mjs lacks, and testdriver.
       const files = [rel, ...refs.map((r) => r.url)];
@@ -427,22 +374,28 @@ export function discoverReftests(wpt, dirs, { reasons, wptserve = false, testdri
       if (ps.some((x) => !x)) { exclude('reference not in the checkout'); continue; }
       if (!wptserve && (files.some((u) => SERVER_NAME.test(u) || /[?&]pipe=/.test(u)) || ps.some((x) => SERVER_CONTENT.test(x.src)))) { exclude('needs wptserve (substitution, pipe, Python handler)'); continue; }
       if (!testdriver && ps.some((x) => x.scripts.some((a) => /(^|\/)resources\/testdriver(-vendor)?\.js$/.test(a.src ?? '')))) { exclude('needs testdriver'); continue; }
-      if (metaOf(p.metas, 'device-pixel-ratio').length) { exclude('needs another device pixel ratio'); continue; }
+      const dprValues = metaOf(p.metas, 'device-pixel-ratio');
+      let deviceScaleFactor;
+      if (dprValues.length) {
+        const dpr = Number(dprValues[0].trim());
+        if (!Number.isFinite(dpr) || dpr <= 0) { exclude('invalid device pixel ratio'); continue; }
+        if (dpr !== 1) deviceScaleFactor = dpr;
+      }
       let fuzzy;
       try { fuzzy = parseFuzzy(metaOf(p.metas, 'fuzzy'), rel, refs.map((r) => r.url)); } catch { exclude('malformed fuzzy metadata'); continue; }
       const vs = metaOf(p.metas, 'viewport-size')[0]?.match(/^\s*(\d+)\s*x\s*(\d+)\s*$/);
       if (ps.slice(1).some((x) => refsOf('', x).length)) note('a reference has references of its own (compared one level, as wptrunner does)');
-      const skip = skipReftest(rel);
-      // WPT_NO_SKIP=1 (run.mjs by hand): the skipped pages run too, to measure what the list still has to hold.
-      if (skip && !process.env.WPT_NO_SKIP) { exclude(skip.why); continue; }
       const long = metaOf(p.metas, 'timeout').some((c) => c.trim() === 'long');
       const variants = metaOf(p.metas, 'variant');
+      const pageRanges = print ? metaOf(p.metas, 'reftest-pages')[0]?.trim() : undefined;
       for (const v of variants.length ? variants : ['']) {
         tests.push({
-          dir: d, url: rel + v, long,
+          dir: d === '.' ? areaOf(rel) : d, url: rel + v, long,
           refs: refs.map((r) => ({ url: r.url + v, rel: r.rel })),
-          ...(Object.keys(fuzzy).length ? { fuzzy } : {}),
+          ...(fuzzy && Object.keys(fuzzy).length ? { fuzzy } : {}),
           ...(vs ? { viewport: { width: Number(vs[1]), height: Number(vs[2]) } } : {}),
+          ...(deviceScaleFactor ? { deviceScaleFactor } : {}),
+          ...(pageRanges ? { pageRanges } : {}),
         });
       }
     }
@@ -591,12 +544,14 @@ export function documentError(response, url) {
   return status >= 200 && status < 300 ? null : `HTTP ${status} for ${url}`;
 }
 
-// The server a gate run uses: wptserve with testdriver for reftests and crashtests (`--server static` serves them
-// with serve.mjs and leaves out the pages that need wptserve or testdriver), serve.mjs for testharness pages.
+// The server a gate run uses: wptserve with testdriver for reftests, crashtests, print-reftests, aamtest and wdspec
+// (`--server static` serves them with serve.mjs and leaves out the pages that need wptserve or testdriver),
+// serve.mjs for testharness and test262.
 export function serverFor(kind, server, testdriver) {
   if (server != null && !['static', 'wptserve'].includes(server)) throw new Error(`--server ${server}: expected static or wptserve`);
-  const s = server ?? (kind === 'testharness' ? 'static' : 'wptserve');
-  return { server: s, testdriver: s === 'wptserve' && (testdriver || kind !== 'testharness') };
+  const needsWptserve = kind !== 'testharness' && kind !== 'test262';
+  const s = server ?? (needsWptserve ? 'wptserve' : 'static');
+  return { server: s, testdriver: s === 'wptserve' && (testdriver || needsWptserve) };
 }
 
 export function plan(tests, baseline, { gate = false, timeout, longTimeout }) {

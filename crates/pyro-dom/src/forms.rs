@@ -11,6 +11,9 @@ use crate::dom::{utf16_len, utf16_range, Dom};
 use crate::error::{DomError, DomErrorKind, DomResult};
 use crate::node::{NodeId, NodeKind, NIL};
 
+/// Per-walk cache mapping a `<select>` slot index to its selected `<option>` slot indices.
+pub type OptionSelectedCache = rustc_hash::FxHashMap<u32, rustc_hash::FxHashSet<u32>>;
+
 /// Selection offsets and direction used by text-control editing history.
 #[derive(Clone, Copy)]
 pub struct ControlSelection {
@@ -242,6 +245,9 @@ impl Dom {
                     c.selection_direction = None;
                 }
             }
+        }
+        if self.is_input(i) && self.input_type_idx(i) == InputType::Radio {
+            self.radio_checked_sync(i);
         }
         Ok(())
     }
@@ -823,7 +829,7 @@ impl Dom {
         let submit = |i: u32| match self.html_local(i).map(|l| &**l) {
             Some("button") => self.button_type_is_submit_idx(i) && !self.is_select_button_idx(i),
             Some("input") => matches!(self.input_type_idx(i), InputType::Submit | InputType::Image),
-            _ => false,
+            _ => self.has_form_submit_behavior_idx(i),
         };
         if !submit(idx) {
             return false;
@@ -832,16 +838,38 @@ impl Dom {
         if form == NIL {
             return false;
         }
+        let ver = self.version_raw();
+        {
+            let guard = self.default_button_cache.borrow();
+            if let Some((v, map)) = guard.as_ref() {
+                if *v == ver {
+                    if let Some(&first_btn) = map.get(&form) {
+                        return first_btn == idx;
+                    }
+                }
+            }
+        }
         let root = self.reference_scope_idx(form);
         let cross_scope = root != self.root_idx(form);
         let mut node = root;
+        let mut found = NIL;
         while node != NIL {
             if submit(node) && self.form_owner_idx(node) == form {
-                return node == idx;
+                found = node;
+                break;
             }
             node = if cross_scope { self.next_shadow_including(node, root) } else { self.following_in(node, root) };
         }
-        false
+        let mut guard = self.default_button_cache.borrow_mut();
+        let map = match &mut *guard {
+            Some((v, m)) if *v == ver => m,
+            slot => {
+                *slot = Some((ver, rustc_hash::FxHashMap::default()));
+                &mut slot.as_mut().unwrap().1
+            }
+        };
+        map.insert(form, found);
+        found == idx
     }
 
     pub(crate) fn is_form_control_idx(&self, idx: u32) -> bool {
@@ -893,6 +921,9 @@ impl Dom {
             "input" | "button" | "select" | "textarea" | "fieldset" => {
                 if e.attr_local(&local_name!("disabled")).is_some() {
                     return true;
+                }
+                if !self.fieldset_seen {
+                    return false;
                 }
                 // Descendant of a disabled fieldset, unless inside its first legend.
                 let mut child = idx;
@@ -984,7 +1015,7 @@ impl Dom {
             let local = self.element(n).ok().filter(|e| e.is_html()).map(|e| &*e.name.local);
             match local {
                 Some("menubar" | "menulist") => root_menu = Some(n),
-                Some("submenu" | "fieldset") => {}
+                Some("submenu" | "fieldset" | "div") => {}
                 _ => {
                     if cur != Some(id) {
                         break;
@@ -1013,7 +1044,7 @@ impl Dom {
                 let in_fieldset = tag.as_deref() == Some("fieldset");
                 let in_submenu = tag.as_deref() == Some("submenu");
                 match &*e.name.local {
-                    "menubar" | "menulist" => stack.push(child),
+                    "menubar" | "menulist" | "div" => stack.push(child),
                     "submenu" => {
                         if in_fieldset {
                             return true;
@@ -1105,26 +1136,63 @@ impl Dom {
             c.checked = Some(v);
             c.dirty_checked = true;
         }
-        if v {
-            let group = if self.is_input(i) && self.input_type_idx(i) == InputType::Radio {
-                Some(self.radio_group(i))
-            } else if self.is_menuitemradio_idx(i) {
-                Some(self.menuitem_radio_group(i))
-            } else {
-                None
-            };
-            if let Some(group) = group {
-                for other in group {
-                    if other != i {
-                        let oid = self.id_of(other);
-                        let c = self.control_state_mut(oid)?;
-                        c.checked = Some(false);
-                        c.dirty_checked = true;
-                    }
+        if self.is_input(i) && self.input_type_idx(i) == InputType::Radio {
+            if v {
+                self.uncheck_other_radios_in_group(i, &[]);
+            }
+            self.radio_checked_sync(i);
+        } else if v && self.is_menuitemradio_idx(i) {
+            for other in self.menuitem_radio_group(i) {
+                if other != i {
+                    let oid = self.id_of(other);
+                    let c = self.control_state_mut(oid)?;
+                    c.checked = Some(false);
+                    c.dirty_checked = true;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Unchecks any other checked radio in `i`'s `(name, root, form)` group using
+    /// `checked_radios_by_name` in O(1) instead of scanning every radio with the same name.
+    fn uncheck_other_radios_in_group(&mut self, i: u32, pending: &[u32]) {
+        let Some(name) = self
+            .n(i)
+            .element()
+            .and_then(|e| e.attr_local(&local_name!("name")))
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let Some(bucket) = self.checked_radios_by_name.get(&name) else {
+            return;
+        };
+        let form = self.form_owner_idx(i);
+        let root = self.root_idx(i);
+        let to_uncheck: Vec<u32> = bucket
+            .iter()
+            .copied()
+            .filter(|&other| {
+                other != i
+                    && !pending.contains(&other)
+                    && self.slot_live(other)
+                    && self.is_input(other)
+                    && self.input_type_idx(other) == InputType::Radio
+                    && self.checkedness_idx(other)
+                    && self.root_idx(other) == root
+                    && self.form_owner_idx(other) == form
+            })
+            .collect();
+        for other in to_uncheck {
+            let oid = self.id_of(other);
+            if let Ok(c) = self.control_state_mut(oid) {
+                c.checked = Some(false);
+                c.dirty_checked = true;
+            }
+            self.radio_checked_remove_name(other, &name);
+        }
     }
 
     /// HTML radio button state: when `i` is a radio whose checkedness is true
@@ -1138,15 +1206,8 @@ impl Dom {
         if !self.is_input(i) || self.input_type_idx(i) != InputType::Radio || !self.checkedness_idx(i) {
             return;
         }
-        for other in self.radio_group(i) {
-            if other != i && !pending.contains(&other) && self.checkedness_idx(other) {
-                let oid = self.id_of(other);
-                if let Ok(c) = self.control_state_mut(oid) {
-                    c.checked = Some(false);
-                    c.dirty_checked = true;
-                }
-            }
-        }
+        self.uncheck_other_radios_in_group(i, pending);
+        self.radio_checked_sync(i);
     }
 
     fn menuitemradio_joined_group(&mut self, i: u32, pending: &[u32]) {
@@ -1182,13 +1243,46 @@ impl Dom {
                 cur = self.following_in(cur, k);
             }
         }
-        for (k, &r) in radios.iter().enumerate() {
-            if connected || self.form_owner_idx(r) != NIL {
-                self.radio_joined_group(r, &radios[k + 1..]);
+        if !radios.is_empty() {
+            let mut winner_groups: rustc_hash::FxHashSet<(u32, u32, String)> = rustc_hash::FxHashSet::default();
+            for &r in radios.iter().rev() {
+                if !(connected || self.form_owner_idx(r) != NIL) || !self.checkedness_idx(r) {
+                    continue;
+                }
+                let Some(name) = self
+                    .n(r)
+                    .element()
+                    .and_then(|e| e.attr_local(&local_name!("name")))
+                    .filter(|n| !n.is_empty())
+                else {
+                    continue;
+                };
+                let key = (self.root_idx(r), self.form_owner_idx(r), name.to_owned());
+                if winner_groups.insert(key) {
+                    self.radio_joined_group(r, &[]);
+                }
             }
         }
-        for (k, &r) in menu_radios.iter().enumerate() {
-            self.menuitemradio_joined_group(r, &menu_radios[k + 1..]);
+        if menu_radios.len() <= 8 {
+            for (k, &r) in menu_radios.iter().enumerate() {
+                self.menuitemradio_joined_group(r, &menu_radios[k + 1..]);
+            }
+        } else {
+            let mut pending: rustc_hash::FxHashSet<u32> = menu_radios.iter().copied().collect();
+            for &r in &menu_radios {
+                pending.remove(&r);
+                if self.is_menuitemradio_idx(r) && self.checkedness_idx(r) {
+                    for other in self.menuitem_radio_group(r) {
+                        if other != r && !pending.contains(&other) && self.checkedness_idx(other) {
+                            let oid = self.id_of(other);
+                            if let Ok(c) = self.control_state_mut(oid) {
+                                c.checked = Some(false);
+                                c.dirty_checked = true;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1206,6 +1300,87 @@ impl Dom {
     /// joins a group when its type becomes radio or its name or form owner
     /// changes, and a `checked` attribute added while the checkedness is not
     /// dirty checks it; an email input's `multiple` sanitizes its value again.
+    pub(crate) fn radio_index_add(&mut self, i: u32) {
+        if !self.is_input(i) || self.input_type_idx(i) != InputType::Radio {
+            return;
+        }
+        let Some(name) = self
+            .n(i)
+            .element()
+            .and_then(|e| e.attr_local(&local_name!("name")))
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let checked = self.checkedness_idx(i);
+        self.radio_by_name.entry(name.clone()).or_default().insert(i);
+        if checked {
+            self.checked_radios_by_name.entry(name).or_default().insert(i);
+        }
+    }
+
+    fn radio_checked_remove_name(&mut self, i: u32, name: &str) {
+        if self.checked_radios_by_name.is_empty() || name.is_empty() {
+            return;
+        }
+        if let Some(bucket) = self.checked_radios_by_name.get_mut(name) {
+            bucket.remove(&i);
+            if bucket.is_empty() {
+                self.checked_radios_by_name.remove(name);
+            }
+        }
+    }
+
+    fn radio_checked_sync(&mut self, i: u32) {
+        if !self.is_input(i) || self.input_type_idx(i) != InputType::Radio {
+            return;
+        }
+        let Some(name) = self
+            .n(i)
+            .element()
+            .and_then(|e| e.attr_local(&local_name!("name")))
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        if self.checkedness_idx(i) {
+            self.checked_radios_by_name.entry(name).or_default().insert(i);
+        } else {
+            self.radio_checked_remove_name(i, &name);
+        }
+    }
+
+    fn radio_index_remove_name(&mut self, i: u32, name: &str) {
+        self.radio_checked_remove_name(i, name);
+        if self.radio_by_name.is_empty() || name.is_empty() {
+            return;
+        }
+        if let Some(bucket) = self.radio_by_name.get_mut(name) {
+            bucket.remove(&i);
+            if bucket.is_empty() {
+                self.radio_by_name.remove(name);
+            }
+        }
+    }
+
+    pub(crate) fn radio_index_remove_slot(&mut self, i: u32) {
+        if self.radio_by_name.is_empty() || !self.is_input(i) {
+            return;
+        }
+        let Some(name) = self
+            .n(i)
+            .element()
+            .and_then(|e| e.attr_local(&local_name!("name")))
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        self.radio_index_remove_name(i, &name);
+    }
+
     pub(crate) fn input_after_attr(&mut self, i: u32, local: &str, old: Option<&str>) {
         if self.is_menuitemradio_idx(i) {
             if local == "defaultchecked"
@@ -1219,6 +1394,20 @@ impl Dom {
         if !self.is_input(i) {
             return;
         }
+        if local == "type" {
+            let was_radio = InputType::parse(old) == InputType::Radio;
+            let is_radio = self.input_type_idx(i) == InputType::Radio;
+            if was_radio && !is_radio {
+                self.radio_index_remove_slot(i);
+            } else if !was_radio && is_radio {
+                self.radio_index_add(i);
+            }
+        } else if local == "name" && self.input_type_idx(i) == InputType::Radio {
+            if let Some(old_name) = old {
+                self.radio_index_remove_name(i, old_name);
+            }
+            self.radio_index_add(i);
+        }
         if local == "multiple" {
             self.email_multiple_changed(i);
             return;
@@ -1231,6 +1420,9 @@ impl Dom {
             }
             _ => false,
         };
+        if local == "checked" && self.input_type_idx(i) == InputType::Radio {
+            self.radio_checked_sync(i);
+        }
         if join {
             self.radio_joined_group(i, &[]);
         }
@@ -1309,27 +1501,51 @@ impl Dom {
         Ok(out)
     }
 
+    /// Whether any radio in `idx`'s radio button group is checked (O(1) via `checked_radios_by_name`).
+    pub(crate) fn radio_group_has_checked(&self, idx: u32) -> bool {
+        if self.checkedness_idx(idx) {
+            return true;
+        }
+        let Some(name) =
+            self.n(idx).element().and_then(|e| e.attr_local(&local_name!("name"))).filter(|n| !n.is_empty())
+        else {
+            return false;
+        };
+        let Some(bucket) = self.checked_radios_by_name.get(name) else {
+            return false;
+        };
+        let form = self.form_owner_idx(idx);
+        let root = self.root_idx(idx);
+        bucket.iter().copied().any(|cur| {
+            self.slot_live(cur)
+                && self.is_input(cur)
+                && self.input_type_idx(cur) == InputType::Radio
+                && self.checkedness_idx(cur)
+                && self.root_idx(cur) == root
+                && self.form_owner_idx(cur) == form
+        })
+    }
+
     pub(crate) fn radio_group(&self, idx: u32) -> Vec<u32> {
         let Some(name) =
             self.n(idx).element().and_then(|e| e.attr_local(&local_name!("name"))).filter(|n| !n.is_empty())
         else {
             return vec![idx];
         };
+        let Some(bucket) = self.radio_by_name.get(name) else {
+            return if self.is_input(idx) && self.input_type_idx(idx) == InputType::Radio {
+                vec![idx]
+            } else {
+                Vec::new()
+            };
+        };
         let form = self.form_owner_idx(idx);
         let root = self.root_idx(idx);
-        let mut out = Vec::new();
-        let mut cur = root;
-        while cur != NIL {
-            if self.is_input(cur)
-                && self.input_type_idx(cur) == InputType::Radio
-                && self.n(cur).element().unwrap().attr_local(&local_name!("name")) == Some(name)
-                && self.form_owner_idx(cur) == form
-            {
-                out.push(cur);
-            }
-            cur = self.following_in(cur, root);
-        }
-        out
+        bucket
+            .iter()
+            .copied()
+            .filter(|&cur| self.slot_live(cur) && self.root_idx(cur) == root && self.form_owner_idx(cur) == form)
+            .collect()
     }
 
     pub(crate) fn option_selected_idx(&self, idx: u32) -> bool {
@@ -1338,6 +1554,9 @@ impl Dom {
         }
         let select = self.option_select(idx);
         if select != NIL {
+            if self.is_multiple(select) {
+                return self.option_explicit(idx);
+            }
             return self.selected_options_idx(select).contains(&idx);
         }
         self.option_explicit(idx)
@@ -1349,16 +1568,31 @@ impl Dom {
     pub(crate) fn option_selected_cached(
         &self,
         idx: u32,
-        cache: &mut rustc_hash::FxHashMap<u32, rustc_hash::FxHashSet<u32>>,
+        cache: &mut OptionSelectedCache,
     ) -> bool {
         if self.html_local(idx) != Some(&local_name!("option")) {
             return false;
         }
         let select = self.option_select(idx);
-        if select == NIL {
+        if select == NIL || self.is_multiple(select) {
             return self.option_explicit(idx);
         }
         cache.entry(select).or_insert_with(|| self.selected_options_idx(select).into_iter().collect()).contains(&idx)
+    }
+    pub fn option_selected_cached_id(
+        &self,
+        opt: NodeId,
+        cache: &mut OptionSelectedCache,
+    ) -> bool {
+        self.check(opt).ok().is_some_and(|idx| self.option_selected_cached(idx, cache))
+    }
+    pub fn option_single_select(&self, opt: NodeId) -> Option<NodeId> {
+        let idx = self.check(opt).ok()?;
+        if self.html_local(idx) != Some(&local_name!("option")) {
+            return None;
+        }
+        let select = self.option_select(idx);
+        (select != NIL && !self.is_multiple(select)).then(|| self.id_of(select))
     }
     fn option_explicit(&self, idx: u32) -> bool {
         let e = self.n(idx).element().unwrap();
@@ -2925,12 +3159,14 @@ impl Dom {
             return Ok(false);
         }
         // Not inside a <datalist>.
-        let mut p = self.n(i).parent;
-        while p != NIL {
-            if self.html_local(p).is_some_and(|l| &**l == "datalist") {
-                return Ok(false);
+        if self.datalist_seen {
+            let mut p = self.n(i).parent;
+            while p != NIL {
+                if self.html_local(p).is_some_and(|l| &**l == "datalist") {
+                    return Ok(false);
+                }
+                p = self.n(p).parent;
             }
-            p = self.n(p).parent;
         }
         Ok(true)
     }
@@ -2992,39 +3228,78 @@ impl Dom {
         self.validity_flags(id)
     }
 
+    /// `ValidityState` flags for a node already known to satisfy `will_validate` (avoids
+    /// re-running `will_validate` and `is_disabled_idx`).
+    pub(crate) fn validity_for_candidate_idx(&self, i: u32) -> Validity {
+        self.validity_flags_inner(i, true)
+    }
+
     /// The flags a `ValidityState` object reports: computed for a disabled,
     /// read-only or `<datalist>` control too (it suffers from a mismatch
     /// whether or not it is barred), except that only a mutable control
     /// suffers from being missing.
     pub fn validity_flags(&self, id: NodeId) -> DomResult<Validity> {
-        let mut v = Validity::default();
         let i = self.check(id)?;
-        if self.is_face_idx(i) {
-            return Ok(if self.will_validate(id)? { self.face_validity_idx(i) } else { v });
+        Ok(self.validity_flags_inner(i, false))
+    }
+
+    fn value_cow_idx(&self, i: u32) -> std::borrow::Cow<'_, str> {
+        if let Some(e) = self.n(i).element() {
+            if e.is_html() && e.name.local == local_name!("input") {
+                let ty = self.input_type_idx(i);
+                if ty.value_mode() == ValueMode::Value && ty.has_length_limits() {
+                    if let Some(v) = e.control().and_then(|c| c.value.as_ref()) {
+                        return std::borrow::Cow::Borrowed(v.as_str());
+                    }
+                    let raw = e.attr_local(&local_name!("value")).unwrap_or("");
+                    if !raw.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n') {
+                        return std::borrow::Cow::Borrowed(raw);
+                    }
+                }
+            }
         }
-        let Some(local) = self.html_local(i) else { return Ok(v) };
+        std::borrow::Cow::Owned(self.value(self.id_of(i)).unwrap_or_default())
+    }
+
+    fn validity_flags_inner(&self, i: u32, known_candidate: bool) -> Validity {
+        let mut v = Validity::default();
+        if self.is_face_idx(i) {
+            return if known_candidate || self.will_validate(self.id_of(i)).unwrap_or(false) {
+                self.face_validity_idx(i)
+            } else {
+                v
+            };
+        }
+        let Some(local) = self.html_local(i) else { return v };
         let e = self.n(i).element().unwrap();
         // Any element with `setCustomValidity` suffers from a custom error, also one that is
         // never a candidate (`<output>`, `<object>`, `<fieldset>`, a hidden input).
         v.custom_error =
             e.control().is_some_and(|c| c.custom_validity.as_deref().is_some_and(|m| !m.is_empty()));
-        let listed = match &**local {
-            "input" => !matches!(self.input_type_idx(i), InputType::Hidden | InputType::Reset | InputType::Button),
-            "select" | "textarea" => true,
-            "button" => self.button_type_is_submit_idx(i),
-            _ => false,
-        };
-        if !listed {
-            return Ok(v);
+        if !known_candidate {
+            let listed = match &**local {
+                "input" => !matches!(self.input_type_idx(i), InputType::Hidden | InputType::Reset | InputType::Button),
+                "select" | "textarea" => true,
+                "button" => self.button_type_is_submit_idx(i),
+                _ => false,
+            };
+            if !listed {
+                return v;
+            }
         }
-        let mutable = !self.is_disabled_idx(i) && !self.readonly_applies_and_set_idx(i);
-        let local = self.html_local(i).map(|l| l.to_string()).unwrap_or_default();
+        let mutable = if known_candidate {
+            !self.readonly_applies_and_set_idx(i)
+        } else {
+            !self.is_disabled_idx(i) && !self.readonly_applies_and_set_idx(i)
+        };
+        let local_str: &str = &**local;
         // HTML: a text-like control or textarea is suffering from being missing only when it is
         // mutable; a checkbox, radio group, file input or select also when disabled.
         let required_attr = e.attr_local(&local_name!("required")).is_some();
         let required = mutable && required_attr;
-        let value = self.value(id)?;
-        match local.as_str() {
+        let value = self.value_cow_idx(i);
+        let value: &str = &value;
+        match local_str {
             "input" => {
                 let ty = self.input_type_idx(i);
                 match ty {
@@ -3097,10 +3372,10 @@ impl Dom {
         }
         // tooLong/tooShort only apply after user edits (dirty value flag),
         // and only where maxlength/minlength do.
-        let limited = local == "textarea" || (local == "input" && self.input_type_idx(i).has_length_limits());
+        let limited = local_str == "textarea" || (local_str == "input" && self.input_type_idx(i).has_length_limits());
         let dirty = limited && e.control().is_some_and(|c| c.dirty_value && c.user_edited);
         if dirty && !value.is_empty() {
-            let len = crate::dom::utf16_len(&value) as i64;
+            let len = crate::dom::utf16_len(value) as i64;
             if let Some(max) = e.attr_local(&local_name!("maxlength")).and_then(|m| m.trim().parse::<i64>().ok()) {
                 v.too_long = len > max;
             }
@@ -3108,7 +3383,7 @@ impl Dom {
                 v.too_short = len < min;
             }
         }
-        Ok(v)
+        v
     }
 
     /// `setCustomValidity(message)`.

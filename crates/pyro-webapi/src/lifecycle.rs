@@ -63,8 +63,14 @@ pub(crate) fn request_top_level_frames(page: &Rc<PageDom>) {
         return;
     }
     let Some(realm) = page.main_world_realm() else { return };
+    if realm.is_deferred() {
+        return;
+    }
     let Ok(scope) = realm.scope() else { return };
     for sibling in page.sibling_realms(&scope) {
+        if sibling.is_deferred() {
+            continue;
+        }
         let Ok(s) = sibling.scope() else { continue };
         let Ok(other) = crate::target::page_of(&s) else { continue };
         if Rc::ptr_eq(&other.dom, &page.dom) && !other.is_nested_frame() && !other.is_disposed() {
@@ -366,9 +372,13 @@ pub fn enter_bfcache(page: &Rc<PageDom>) {
         return;
     };
     let doc = page.document();
-    if let Some(realm) = page.main_world_realm() {
-        if let Ok(s) = realm.scope() {
-            crate::view_transition::skip_all_for_bfcache(&s, page);
+    if page.has_view_transition_module.get() {
+        if let Some(realm) = page.main_world_realm() {
+            if !realm.is_deferred() {
+                if let Ok(s) = realm.scope() {
+                    crate::view_transition::skip_all_for_bfcache(&s, page);
+                }
+            }
         }
     }
     if page.dom.try_borrow().is_ok_and(|dom| dom.has_listeners(window)) {
@@ -619,7 +629,7 @@ pub fn report_exception(s: &Scope<'_>, exception: &JsException) -> bool {
         fields.filename = String::new();
         fields.lineno = 0;
         fields.colno = 0;
-        fields.error = None;
+        fields.error = Some(pyro_js::Persistent::new(s, s.null()));
     } else {
         let mut fields = ev.fields.borrow_mut();
         fields.message = format!("Uncaught {}", exception.text());
@@ -834,6 +844,7 @@ pub fn realm_detached(page: &PageDom, realm: RealmId) {
     page.url_params_helpers.borrow_mut().remove(&realm);
     crate::custom::realm_disposed(page, realm);
     page.window_holders.borrow_mut().remove(&realm);
+    page.window_listeners.borrow_mut().remove(&realm);
     drop(page.same_objects.borrow_mut().remove(&realm));
     drop(page.structured_clones.borrow_mut().remove(&realm));
     drop(page.define_properties.borrow_mut().remove(&realm));

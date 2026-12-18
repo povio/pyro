@@ -97,30 +97,27 @@ pub fn decode_oriented(bytes: &[u8], oriented: bool) -> Option<Pixmap> {
         let (pixels, w, h) = unorient_raster(&raster, stored_width, stored_height, oriented)?;
         return crate::pixmap_from_straight(pixels, w, h);
     }
+    use image::ImageDecoder;
     let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(crate::MAX_SIDE);
     limits.max_image_height = Some(crate::MAX_SIDE);
     limits.max_alloc = Some(MAX_DECODE_BYTES);
     reader.limits(limits);
-    let (w, h) = reader.into_dimensions().ok()?;
+    let mut decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
     if !valid_size(w, h) {
         return None;
     }
-    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(MAX_DECODE_BYTES);
-    reader.limits(limits);
-    let image = if oriented {
-        use image::ImageDecoder;
-        let mut decoder = reader.into_decoder().ok()?;
-        let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
-        let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
-        image.apply_orientation(orientation);
-        image
+    let orientation = if oriented {
+        decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms)
     } else {
-        reader.decode().ok()?
+        image::metadata::Orientation::NoTransforms
     };
+    let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
+    if oriented {
+        image.apply_orientation(orientation);
+    }
     let rgba = image.into_rgba8();
     let (w, h) = rgba.dimensions();
     crate::pixmap_from_straight(rgba.into_raw(), w, h)
@@ -172,21 +169,102 @@ fn unorient_raster(
     }
     let width = stored_width as usize;
     let height = stored_height as usize;
-    let mut pixels = vec![0; input.len()];
-    for (index, pixel) in pixels.chunks_exact_mut(4).enumerate() {
-        let (col, row) = (index % width, index / width);
-        let (x, y) = match raster.orientation {
-            2 => (width - 1 - col, row),
-            3 => (width - 1 - col, height - 1 - row),
-            4 => (col, height - 1 - row),
-            5 => (row, col),
-            6 => (height - 1 - row, col),
-            7 => (height - 1 - row, width - 1 - col),
-            8 => (row, width - 1 - col),
-            _ => return None,
-        };
-        let offset = (y * raster.width as usize + x) * 4;
-        pixel.copy_from_slice(input.get(offset..offset + 4)?);
+    let rw = raster.width as usize;
+    let rh = raster.height as usize;
+    let expected = width.checked_mul(height)?.checked_mul(4)?;
+    if input.len() < expected || rw.checked_mul(rh)?.checked_mul(4)? > input.len() {
+        return None;
+    }
+    let mut pixels = vec![0u8; expected];
+    match raster.orientation {
+        2 => {
+            if rw < width || rh < height {
+                return None;
+            }
+            for row in 0..height {
+                let dst_row = &mut pixels[row * width * 4..(row + 1) * width * 4];
+                let src_row = &input[row * rw * 4..row * rw * 4 + width * 4];
+                for col in 0..width {
+                    let s = (width - 1 - col) * 4;
+                    dst_row[col * 4..col * 4 + 4].copy_from_slice(&src_row[s..s + 4]);
+                }
+            }
+        }
+        3 => {
+            if rw < width || rh < height {
+                return None;
+            }
+            for row in 0..height {
+                let dst_row = &mut pixels[row * width * 4..(row + 1) * width * 4];
+                let sy = height - 1 - row;
+                let src_row = &input[sy * rw * 4..sy * rw * 4 + width * 4];
+                for col in 0..width {
+                    let s = (width - 1 - col) * 4;
+                    dst_row[col * 4..col * 4 + 4].copy_from_slice(&src_row[s..s + 4]);
+                }
+            }
+        }
+        4 => {
+            if rw < width || rh < height {
+                return None;
+            }
+            for row in 0..height {
+                let dst_row = &mut pixels[row * width * 4..(row + 1) * width * 4];
+                let sy = height - 1 - row;
+                dst_row.copy_from_slice(&input[sy * rw * 4..sy * rw * 4 + width * 4]);
+            }
+        }
+        5 => {
+            if rw < height || rh < width {
+                return None;
+            }
+            for row in 0..height {
+                let dst_row = &mut pixels[row * width * 4..(row + 1) * width * 4];
+                for col in 0..width {
+                    let s = (col * rw + row) * 4;
+                    dst_row[col * 4..col * 4 + 4].copy_from_slice(&input[s..s + 4]);
+                }
+            }
+        }
+        6 => {
+            if rw < height || rh < width {
+                return None;
+            }
+            for row in 0..height {
+                let dst_row = &mut pixels[row * width * 4..(row + 1) * width * 4];
+                let x = height - 1 - row;
+                for col in 0..width {
+                    let s = (col * rw + x) * 4;
+                    dst_row[col * 4..col * 4 + 4].copy_from_slice(&input[s..s + 4]);
+                }
+            }
+        }
+        7 => {
+            if rw < height || rh < width {
+                return None;
+            }
+            for row in 0..height {
+                let dst_row = &mut pixels[row * width * 4..(row + 1) * width * 4];
+                let x = height - 1 - row;
+                for col in 0..width {
+                    let s = ((width - 1 - col) * rw + x) * 4;
+                    dst_row[col * 4..col * 4 + 4].copy_from_slice(&input[s..s + 4]);
+                }
+            }
+        }
+        8 => {
+            if rw < height || rh < width {
+                return None;
+            }
+            for row in 0..height {
+                let dst_row = &mut pixels[row * width * 4..(row + 1) * width * 4];
+                for col in 0..width {
+                    let s = ((width - 1 - col) * rw + row) * 4;
+                    dst_row[col * 4..col * 4 + 4].copy_from_slice(&input[s..s + 4]);
+                }
+            }
+        }
+        _ => return None,
     }
     Some((pixels, stored_width, stored_height))
 }
@@ -213,17 +291,20 @@ pub fn png_cicp(bytes: &[u8]) -> Option<[u8; 4]> {
 /// Decodes a PNG's raw pixel values without applying ICC/cICP color-space conversion to sRGB,
 /// preserving wide-gamut / linear-light channels for callers that track the cICP color space.
 pub fn decode_raw_png_bitmap(bytes: &[u8], page: &pyro_raster::PageRasters) -> Option<crate::Bitmap> {
-    let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
-    let (w, h) = reader.into_dimensions().ok()?;
+    use image::ImageDecoder;
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(crate::MAX_SIDE);
+    limits.max_image_height = Some(crate::MAX_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    reader.limits(limits);
+    let decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
     if !valid_size(w, h) {
         return None;
     }
     let charge = page.reserve(w as usize * h as usize * 4).ok()?;
-    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(MAX_DECODE_BYTES);
-    reader.limits(limits);
-    let rgba = reader.decode().ok()?.into_rgba8();
+    let rgba = image::DynamicImage::from_decoder(decoder).ok()?.into_rgba8();
     let (w, h) = rgba.dimensions();
     let pixmap = crate::pixmap_from_straight(rgba.into_raw(), w, h)?;
     let mut bitmap = crate::Bitmap::new(pixmap)?;
@@ -299,30 +380,81 @@ pub fn decode_wide_gamut_bitmap(
 ) -> Option<WideGamutBitmap> {
     match png_cicp(bytes) {
         Some([1, 8, 0, 1]) => {
-            return decode_raw_png_bitmap(bytes, page).map(|pixmap| WideGamutBitmap {
+            return decode_raw_png_u8_and_float(bytes, page).map(|(pixmap, float_pixels)| WideGamutBitmap {
                 pixmap,
                 space: DecodedColorSpace::SrgbLinear,
                 display_p3: None,
-                float_pixels: decode_raw_png_float(bytes),
+                float_pixels,
             });
         }
         Some([12, 13, 0, 1]) => {
-            return decode_raw_png_bitmap(bytes, page).map(|pixmap| WideGamutBitmap {
+            return decode_raw_png_u8_and_float(bytes, page).map(|(pixmap, float_pixels)| WideGamutBitmap {
                 pixmap,
                 space: DecodedColorSpace::DisplayP3,
                 display_p3: None,
-                float_pixels: decode_raw_png_float(bytes),
+                float_pixels,
             });
         }
         Some([12, 8, 0, 1]) => {
-            return decode_raw_png_bitmap(bytes, page).map(|pixmap| WideGamutBitmap {
+            return decode_raw_png_u8_and_float(bytes, page).map(|(pixmap, float_pixels)| WideGamutBitmap {
                 pixmap,
                 space: DecodedColorSpace::DisplayP3Linear,
                 display_p3: None,
-                float_pixels: decode_raw_png_float(bytes),
+                float_pixels,
+            });
+        }
+        Some([primaries @ (1 | 12), 16, 0, 1]) => {
+            let space = if primaries == 12 {
+                DecodedColorSpace::DisplayP3Linear
+            } else {
+                DecodedColorSpace::SrgbLinear
+            };
+            return decode_raw_png_u8_and_float(bytes, page).map(|(pixmap, float_pixels)| {
+                let float_pixels = float_pixels.map(|mut fp| {
+                    const M1: f64 = 2610.0 / 16384.0;
+                    const M2: f64 = 2523.0 / 4096.0 * 128.0;
+                    const C1: f64 = 3424.0 / 4096.0;
+                    const C2: f64 = 2413.0 / 4096.0 * 32.0;
+                    const C3: f64 = 2392.0 / 4096.0 * 32.0;
+                    for px in fp.chunks_exact_mut(4) {
+                        for ch in &mut px[..3] {
+                            let e = f64::from((*ch).clamp(0.0, 1.0));
+                            let em2 = e.powf(1.0 / M2);
+                            let num = (em2 - C1).max(0.0);
+                            let den = (C2 - C3 * em2).max(1e-12);
+                            let l = (num / den).powf(1.0 / M1);
+                            *ch = (l * 10000.0 / 203.0) as f32;
+                        }
+                    }
+                    fp
+                });
+                WideGamutBitmap {
+                    pixmap,
+                    space,
+                    display_p3: None,
+                    float_pixels,
+                }
             });
         }
         _ => {}
+    }
+    if looks_like_svg(bytes) {
+        if let Some(p3_svg) = pyro_raster::rewrite_svg_display_p3(bytes, false) {
+            let decoder = SVG_DECODER.get()?;
+            let (srgb_rgba, sw, sh, srgb_charge) = decoder(bytes, None, page)?;
+            let (p3_rgba, pw, ph, p3_charge) = decoder(&p3_svg, None, page)?;
+            let mut srgb_bmp = crate::Bitmap::new(crate::pixmap_from_premultiplied(srgb_rgba, sw, sh)?)?;
+            srgb_bmp.page_charge = Some(std::sync::Arc::new(srgb_charge));
+            let mut p3_bmp = crate::Bitmap::new(crate::pixmap_from_premultiplied(p3_rgba, pw, ph)?)?;
+            p3_bmp.page_charge = Some(std::sync::Arc::new(p3_charge));
+            return Some(WideGamutBitmap {
+                pixmap: srgb_bmp,
+                space: DecodedColorSpace::Srgb,
+                display_p3: Some(p3_bmp),
+                float_pixels: None,
+            });
+        }
+        return None;
     }
     if bytes.starts_with(b"\xff\xd8\xff") {
         if let Some((srgb, p3)) = decode_cmyk_jpeg_srgb_and_p3(bytes, oriented, page) {
@@ -358,6 +490,7 @@ pub fn decode_wide_gamut_bitmap(
         return None;
     }
     let mut rgba = img.into_rgba8().into_raw();
+    let mut srgb_rgba = rgba.clone();
     let converted_to_p3 = pyro_raster::icc::to_display_p3(&icc, &mut rgba)?;
     let p3_bitmap = rgba_to_bitmap(rgba, out_w, out_h, page)?;
     if !converted_to_p3 {
@@ -368,7 +501,8 @@ pub fn decode_wide_gamut_bitmap(
             float_pixels: None,
         });
     }
-    let srgb_bitmap = decode_bitmap(bytes, oriented, page)?;
+    pyro_raster::apply_icc_to_srgb(&icc, &mut srgb_rgba);
+    let srgb_bitmap = rgba_to_bitmap(srgb_rgba, out_w, out_h, page)?;
     Some(WideGamutBitmap {
         pixmap: srgb_bitmap,
         space: DecodedColorSpace::Srgb,
@@ -377,8 +511,9 @@ pub fn decode_wide_gamut_bitmap(
     })
 }
 
-/// Decodes a 16-bit PNG into straight RGBA `f32` samples in `[0.0, 1.0]`.
-fn decode_raw_png_float(bytes: &[u8]) -> Option<Vec<f32>> {
+/// Decodes a PNG once, returning both its raw `Bitmap` and (for 16-bit PNGs) straight RGBA `f32`
+/// samples in `[0.0, 1.0]`.
+fn decode_raw_png_u8_and_float(bytes: &[u8], page: &pyro_raster::PageRasters) -> Option<(crate::Bitmap, Option<Vec<f32>>)> {
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return None;
     }
@@ -386,7 +521,12 @@ fn decode_raw_png_float(bytes: &[u8]) -> Option<Vec<f32>> {
     decoder.set_ignore_text_chunk(true);
     let mut reader = decoder.read_info().ok()?;
     let info = reader.info();
-    if info.bit_depth != png::BitDepth::Sixteen || !valid_size(info.width, info.height) {
+    if info.bit_depth != png::BitDepth::Sixteen {
+        drop(reader);
+        return decode_raw_png_bitmap(bytes, page).map(|bmp| (bmp, None));
+    }
+    let (w, h) = (info.width, info.height);
+    if !valid_size(w, h) {
         return None;
     }
     let color = info.color_type;
@@ -396,32 +536,55 @@ fn decode_raw_png_float(bytes: &[u8]) -> Option<Vec<f32>> {
     }
     let mut buf = vec![0u8; buf_size];
     let frame = reader.next_frame(&mut buf).ok()?;
-    let samples: Vec<f32> = buf[..frame.buffer_size()]
-        .chunks_exact(2)
-        .map(|c| f32::from(u16::from_be_bytes([c[0], c[1]])) / 65535.0)
-        .collect();
+    let raw = &buf[..frame.buffer_size()];
     let pixels = (frame.width as usize) * (frame.height as usize);
-    let mut out = Vec::with_capacity(pixels * 4);
+    let mut out_f = Vec::with_capacity(pixels * 4);
+    let mut out_u8 = Vec::with_capacity(pixels * 4);
+    const INV_65535: f32 = 1.0 / 65535.0;
     match color {
-        png::ColorType::Rgba if samples.len() >= pixels * 4 => out.extend_from_slice(&samples[..pixels * 4]),
-        png::ColorType::Rgb if samples.len() >= pixels * 3 => {
-            for p in samples[..pixels * 3].chunks_exact(3) {
-                out.extend_from_slice(&[p[0], p[1], p[2], 1.0]);
+        png::ColorType::Rgba if raw.len() >= pixels * 8 => {
+            for p in raw[..pixels * 8].chunks_exact(8) {
+                for ch in p.chunks_exact(2) {
+                    let v = u16::from_be_bytes([ch[0], ch[1]]);
+                    out_f.push(f32::from(v) * INV_65535);
+                    out_u8.push((v >> 8) as u8);
+                }
             }
         }
-        png::ColorType::GrayscaleAlpha if samples.len() >= pixels * 2 => {
-            for p in samples[..pixels * 2].chunks_exact(2) {
-                out.extend_from_slice(&[p[0], p[0], p[0], p[1]]);
+        png::ColorType::Rgb if raw.len() >= pixels * 6 => {
+            for p in raw[..pixels * 6].chunks_exact(6) {
+                for ch in p.chunks_exact(2) {
+                    let v = u16::from_be_bytes([ch[0], ch[1]]);
+                    out_f.push(f32::from(v) * INV_65535);
+                    out_u8.push((v >> 8) as u8);
+                }
+                out_f.push(1.0);
+                out_u8.push(255);
             }
         }
-        png::ColorType::Grayscale if samples.len() >= pixels => {
-            for &g in &samples[..pixels] {
-                out.extend_from_slice(&[g, g, g, 1.0]);
+        png::ColorType::GrayscaleAlpha if raw.len() >= pixels * 4 => {
+            for p in raw[..pixels * 4].chunks_exact(4) {
+                let g = u16::from_be_bytes([p[0], p[1]]);
+                let a = u16::from_be_bytes([p[2], p[3]]);
+                let gf = f32::from(g) * INV_65535;
+                let gu = (g >> 8) as u8;
+                out_f.extend_from_slice(&[gf, gf, gf, f32::from(a) * INV_65535]);
+                out_u8.extend_from_slice(&[gu, gu, gu, (a >> 8) as u8]);
+            }
+        }
+        png::ColorType::Grayscale if raw.len() >= pixels * 2 => {
+            for p in raw[..pixels * 2].chunks_exact(2) {
+                let g = u16::from_be_bytes([p[0], p[1]]);
+                let gf = f32::from(g) * INV_65535;
+                let gu = (g >> 8) as u8;
+                out_f.extend_from_slice(&[gf, gf, gf, 1.0]);
+                out_u8.extend_from_slice(&[gu, gu, gu, 255]);
             }
         }
         _ => return None,
     }
-    Some(out)
+    let bitmap = rgba_to_bitmap(out_u8, frame.width, frame.height, page)?;
+    Some((bitmap, Some(out_f)))
 }
 
 /// Encodes 16-bit RGBA pixels as a PNG with an optional `cICP` chunk.
@@ -431,18 +594,101 @@ pub fn encode_rgba16_png_with_cicp(
     height: u32,
     cicp: Option<[u8; 4]>,
 ) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
+    let cap = ((width as usize).saturating_mul(height as usize)).min(4 << 20);
+    let mut out = Vec::with_capacity(cap);
     let mut enc = png::Encoder::new(&mut out, width, height);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Sixteen);
-    enc.set_compression(png::Compression::Fast);
+    enc.set_compression(png::Compression::Fastest);
     let mut w = enc.write_header().ok()?;
     if let Some(cicp) = cicp {
         w.write_chunk(png::chunk::ChunkType(*b"cICP"), &cicp).ok()?;
     }
-    let bytes: Vec<u8> = rgba16.iter().flat_map(|v| v.to_be_bytes()).collect();
+    let mut bytes = Vec::with_capacity(rgba16.len() * 2);
+    for &v in rgba16 {
+        bytes.extend_from_slice(&v.to_be_bytes());
+    }
     w.write_image_data(&bytes).ok()?;
     w.finish().ok()?;
+    Some(out)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn pack_rgba_to_rgb_neon(mut src: *const u8, mut dst: *mut u8, chunks: usize) {
+    use std::arch::aarch64::*;
+    unsafe {
+        for _ in 0..chunks {
+            let px = vld4q_u8(src);
+            vst3q_u8(dst, uint8x16x3_t(px.0, px.1, px.2));
+            src = src.add(64);
+            dst = dst.add(48);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn premul_rgba_to_rgb_neon(mut src: *const u8, mut dst: *mut u8, chunks: usize) {
+    use std::arch::aarch64::*;
+    #[target_feature(enable = "neon")]
+    #[inline]
+    unsafe fn mul_chan(c: uint8x16_t, a: uint8x16_t, c128: uint16x8_t) -> uint8x16_t {
+        let t_lo = vaddq_u16(vmull_u8(vget_low_u8(c), vget_low_u8(a)), c128);
+        let r_lo = vshrn_n_u16::<8>(vaddq_u16(t_lo, vshrq_n_u16::<8>(t_lo)));
+        let t_hi = vaddq_u16(vmull_u8(vget_high_u8(c), vget_high_u8(a)), c128);
+        let r_hi = vshrn_n_u16::<8>(vaddq_u16(t_hi, vshrq_n_u16::<8>(t_hi)));
+        vcombine_u8(r_lo, r_hi)
+    }
+    unsafe {
+        let c128 = vdupq_n_u16(128);
+        for _ in 0..chunks {
+            let px = vld4q_u8(src);
+            let out = if vminvq_u8(px.3) == 255 {
+                uint8x16x3_t(px.0, px.1, px.2)
+            } else {
+                uint8x16x3_t(
+                    mul_chan(px.0, px.3, c128),
+                    mul_chan(px.1, px.3, c128),
+                    mul_chan(px.2, px.3, c128),
+                )
+            };
+            vst3q_u8(dst, out);
+            src = src.add(64);
+            dst = dst.add(48);
+        }
+    }
+}
+
+/// Encodes premultiplied RGBA rows (`width` by `height`) directly as JPEG (over black)
+/// without an intermediate unpremultiply/re-premultiply roundtrip.
+pub fn encode_premultiplied_jpeg(premul_rgba: &[u8], width: u32, height: u32, quality: f32) -> Option<Vec<u8>> {
+    let pixels = (width as usize).checked_mul(height as usize)?;
+    if premul_rgba.len() < pixels * 4 {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut rgb = Vec::with_capacity(pixels * 3);
+    let mut src_off = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let chunks = pixels / 16;
+        if chunks > 0 {
+            // SAFETY: `rgb` has capacity `pixels * 3 >= chunks * 48`, and `premul_rgba` has `>= chunks * 64` bytes.
+            unsafe {
+                pack_rgba_to_rgb_neon(premul_rgba.as_ptr(), rgb.as_mut_ptr(), chunks);
+                rgb.set_len(chunks * 48);
+            }
+            src_off = chunks * 64;
+        }
+    }
+    for p in premul_rgba[src_off..pixels * 4].chunks_exact(4) {
+        rgb.extend_from_slice(&p[..3]);
+    }
+    let quality = (quality.clamp(0.0, 1.0) * 100.0).round().max(1.0) as u8;
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
+        .encode(&rgb, width, height, image::ExtendedColorType::Rgb8)
+        .ok()?;
     Some(out)
 }
 
@@ -462,10 +708,11 @@ pub fn encode_with_cicp(
     let mut out = Vec::new();
     match encoding {
         Encoding::Png => {
+            out.reserve(((width as usize).saturating_mul(height as usize)).min(4 << 20));
             let mut enc = png::Encoder::new(&mut out, width, height);
             enc.set_color(png::ColorType::Rgba);
             enc.set_depth(png::BitDepth::Eight);
-            enc.set_compression(png::Compression::Fast);
+            enc.set_compression(png::Compression::Fastest);
             let mut w = enc.write_header().ok()?;
             if let Some(cicp) = cicp {
                 w.write_chunk(png::chunk::ChunkType(*b"cICP"), &cicp).ok()?;
@@ -476,13 +723,37 @@ pub fn encode_with_cicp(
         Encoding::Jpeg(quality) => {
             // No alpha in JPEG: transparent pixels are composited onto
             // black, as browsers do.
-            let rgb: Vec<u8> = rgba
-                .chunks_exact(4)
-                .flat_map(|p| {
-                    let a = u32::from(p[3]);
-                    [0, 1, 2].map(|k| ((u32::from(p[k]) * a + 127) / 255) as u8)
-                })
-                .collect();
+            let pixels = (width as usize).checked_mul(height as usize)?;
+            if rgba.len() < pixels * 4 {
+                return None;
+            }
+            let mut rgb = Vec::with_capacity(pixels * 3);
+            let mut src_off = 0usize;
+            #[cfg(target_arch = "aarch64")]
+            {
+                let chunks = pixels / 16;
+                if chunks > 0 {
+                    // SAFETY: `rgb` has capacity `pixels * 3 >= chunks * 48`, `rgba` has `>= chunks * 64` bytes.
+                    unsafe {
+                        premul_rgba_to_rgb_neon(rgba.as_ptr(), rgb.as_mut_ptr(), chunks);
+                        rgb.set_len(chunks * 48);
+                    }
+                    src_off = chunks * 64;
+                }
+            }
+            for p in rgba[src_off..pixels * 4].chunks_exact(4) {
+                let a = u32::from(p[3]);
+                if a == 255 {
+                    rgb.extend_from_slice(&p[..3]);
+                } else if a == 0 {
+                    rgb.extend_from_slice(&[0, 0, 0]);
+                } else {
+                    for &c in &p[..3] {
+                        let t = u32::from(c) * a + 128;
+                        rgb.push(((t + (t >> 8)) >> 8) as u8);
+                    }
+                }
+            }
             let quality = (quality.clamp(0.0, 1.0) * 100.0).round().max(1.0) as u8;
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
                 .encode(&rgb, width, height, image::ExtendedColorType::Rgb8)

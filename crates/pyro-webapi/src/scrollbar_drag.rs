@@ -119,6 +119,7 @@ fn drag(page: &Rc<PageDom>, m: &MouseInput) -> bool {
         // (`scroll-state(scrolled)` follows relative scrolls only).
         let to = layout.scroll_position(hit.target);
         layout.note_scroll_direction(hit.target, from, to);
+        layout.update_pan_snap(&dom, hit.target, to);
         moved
     };
     if moved {
@@ -137,6 +138,7 @@ fn release(page: &Rc<PageDom>) -> bool {
     let snapped = {
         let dom = page.dom.borrow();
         let mut layout = page.layout.borrow_mut();
+        layout.clear_pan_snap(target);
         layout.set_snap_suspended(false);
         let (x, y) = layout.scroll_position(target);
         match target {

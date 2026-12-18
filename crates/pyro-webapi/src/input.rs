@@ -413,9 +413,6 @@ fn focus_element_transition_inner(page: &Rc<PageDom>, el: NodeId, token: &FocusT
     if prev == Some(el) {
         return;
     }
-    if !can_focus(page, el) {
-        return;
-    }
     // Focus entering or leaving a child document reports no relatedTarget.
     let (blur_related, focus_related) = {
         let dom = page.dom.borrow();
@@ -534,11 +531,19 @@ fn set_active(page: &PageDom, doc: NodeId, el: Option<NodeId>) {
 
 fn run_blur(page: &Rc<PageDom>, doc: NodeId, el: NodeId, related: Option<NodeId>, token: &FocusTransition) {
     let _ = page.dom.borrow_mut().set_focused(doc, None);
+    {
+        let dom = page.dom.borrow();
+        let mut layout = page.layout.borrow_mut();
+        if layout.is_text_input(&dom, el) {
+            layout.element_scroll_to(&dom, el, Some(0), Some(0));
+        }
+    }
     // A button or checkable input that blurs stops being `:active`, pressed by Space or a pointer
     // (WPT checkable-active-onblur-with-click).
     // The element focus leaves for nothing is the sequential focus navigation starting point.
     if related.is_none() {
         page.sequential_start.set(Some(el));
+        page.sequential_start_range.borrow_mut().take();
         page.sequential_start_tabindex.set(None);
         page.sequential_start_column.set(None);
     }
@@ -593,8 +598,8 @@ pub(crate) fn blur_if_focus_disabled(page: &Rc<PageDom>, owner: NodeId, attribut
                 && dom.is_disabled(f).unwrap_or(false)
         })
     };
-    if let Some(f) = lost {
-        blur_element(page, f);
+    if lost.is_some() {
+        schedule_rendering_focus_fixup(page);
     }
 }
 
@@ -607,63 +612,55 @@ pub(crate) fn blur_if_focus_disabled(page: &Rc<PageDom>, owner: NodeId, attribut
 /// Firefox and the spec's focus fixup rule fire nothing; Chromium-based
 /// browsers do (MDN, "Element: blur event").
 pub fn blur_before_removal(page: &Rc<PageDom>, node: NodeId, children_only: bool) {
-    let (focused, prev_anchor, focused_tabindex) = {
-        let dom = page.dom.borrow();
+    let (focused, start_range, focused_tabindex) = {
+        let mut dom = page.dom.borrow_mut();
         let Some(f) = dom.focused(page.document()).ok().flatten() else { return };
+        let in_own_shadow = children_only
+            && dom
+                .shadow_root(node)
+                .ok()
+                .flatten()
+                .is_some_and(|sr| dom.shadow_including_contains(sr, f));
         let inside = dom.is_connected(node).unwrap_or(false)
-            && dom.contains(node, f).unwrap_or(false)
-            && !(children_only && f == node);
+            && dom.shadow_including_contains(node, f)
+            && !(children_only && (f == node || in_own_shadow));
         if !inside {
             return;
         }
         let focused_tabindex = dom.tab_index(f).ok().filter(|&t| t > 0);
-        // HTML "sequential focus navigation starting point": remember a connected element immediately
-        // before the removed subtree so pressing Tab continues from where the focused element was.
-        let prev = if children_only {
-            Some(node)
+        // HTML "sequential focus navigation starting point": record a live boundary point
+        // where the removed subtree sat (or its assigned slot in the flat tree) so Tab and
+        // Shift+Tab continue from there even if surrounding nodes are later removed or moved.
+        let anchor = if children_only {
+            node
         } else {
-            let mut cur = dom.prev_sibling(node).ok().flatten();
-            let mut found = None;
-            while let Some(sib) = cur {
-                if dom.element(sib).is_ok() {
-                    let mut p = sib;
-                    while let Ok(Some(last)) = dom.last_child(p) {
-                        if dom.element(last).is_ok() {
-                            p = last;
-                        } else {
-                            let mut prev_el = dom.prev_sibling(last).ok().flatten();
-                            while let Some(e) = prev_el {
-                                if dom.element(e).is_ok() {
-                                    break;
-                                }
-                                prev_el = dom.prev_sibling(e).ok().flatten();
-                            }
-                            if let Some(e) = prev_el {
-                                p = e;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    found = Some(p);
-                    break;
-                }
-                cur = dom.prev_sibling(sib).ok().flatten();
-            }
-            found.or_else(|| dom.parent_element(node).ok().flatten())
+            dom.assigned_slot_any(node).unwrap_or(node)
         };
-        (f, prev, focused_tabindex)
+        let range = dom.new_live_range(anchor).ok();
+        if let Some(r) = &range {
+            r.track_shadow_host_removal();
+        }
+        (f, range, focused_tabindex)
     };
-    blur_element(page, focused);
-    // The blur left nothing focused and the removal follows: this is the focus fixup rule's reset
-    // (the removal itself will find the element unfocused), so queue `focusreset` for the document
-    // the element was in (whatwg/html#13050). A blur handler that focused something else cancels it.
+    if crate::editing::editing_host(&page.dom.borrow(), focused).is_some() {
+        page.caret_hidden.set(true);
+        if page.editing_target.get() == Some(focused) {
+            page.editing_target.set(None);
+        }
+    }
+    let doc = page.document();
+    let _ = page.dom.borrow_mut().set_focused(doc, None);
+    page.focus_values.borrow_mut().remove(&focused);
+    crate::interest::focus_changed(page, Some(focused), None);
+    // The removal left nothing focused: queue `focusreset` for the document the element was in
+    // (whatwg/html#13050).
     let mut dom = page.dom.borrow_mut();
     if let Ok(doc) = dom.node_document(focused) {
         if dom.focused(doc).ok().flatten().is_none() {
             dom.queue_focus_reset(doc);
-            if prev_anchor.is_some() {
-                page.sequential_start.set(prev_anchor);
+            if start_range.is_some() {
+                page.sequential_start.set(None);
+                *page.sequential_start_range.borrow_mut() = start_range;
                 page.sequential_start_tabindex.set(focused_tabindex);
                 page.sequential_start_column.set(None);
             }
@@ -675,15 +672,43 @@ pub fn blur_before_removal(page: &Rc<PageDom>, node: NodeId, children_only: bool
 /// it keeps focus through the move, and loses it at the next rendering
 /// opportunity (here: a task of its own) when it is no longer a focusable
 /// area, i.e. it landed in an inert or non-rendered subtree. As in Chromium
-/// the element then gets `blur` and `focusout` and the body is active.
-pub(crate) fn schedule_focus_fixup(page: &Rc<PageDom>) {
-    let Some(hooks) = page.hooks() else { return };
+/// Schedules the HTML focus fixup rule for the next rendering opportunity
+/// ("update the rendering", after rAF and ResizeObserver), falling back to a
+/// queued task only when no rendering hooks exist (headless unit tests).
+fn schedule_rendering_focus_fixup(page: &Rc<PageDom>) {
+    if page.pending_focus_fixup.replace(true) {
+        return;
+    }
+    if let Some(hooks) = page.hooks() {
+        hooks.request_rendering_frame();
+        return;
+    }
     let weak = Rc::downgrade(page);
-    hooks.post_task(Box::new(move || {
+    page.post_task(Box::new(move || {
         if let Some(page) = weak.upgrade() {
-            run_focus_fixup(&page);
+            if page.pending_focus_fixup.get() {
+                run_focus_fixup_now(&page);
+            }
         }
     }));
+}
+
+/// the element then gets `blur` and `focusout` and the body is active.
+pub(crate) fn schedule_focus_fixup(page: &Rc<PageDom>) {
+    if page.pending_focus_fixup.replace(true) {
+        return;
+    }
+    let weak = Rc::downgrade(page);
+    page.post_task(Box::new(move || {
+        if let Some(page) = weak.upgrade() {
+            if page.pending_focus_fixup.get() {
+                run_focus_fixup_now(&page);
+            }
+        }
+    }));
+    if let Some(hooks) = page.hooks() {
+        hooks.request_rendering_frame();
+    }
 }
 
 /// Elements that take typed text (text controls, editable content): mouse
@@ -729,6 +754,13 @@ fn node_focusable(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId) -> b
     if dom.is_connected(el).unwrap_or(false)
         && !dom.is_disabled(el).unwrap_or(true)
         && crate::edit_context::has_edit_context(dom, el)
+    {
+        return true;
+    }
+    if dom.is_connected(el).unwrap_or(false)
+        && !dom.is_disabled(el).unwrap_or(true)
+        && dom.has_submit_behavior(el)
+        && !dom.is_behavior_disabled(el)
     {
         return true;
     }
@@ -802,23 +834,33 @@ fn default_summary_stop(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId
         && !layout.in_hidden_contents(dom, el)
 }
 
+fn unfocusable_focused(page: &Rc<PageDom>) -> Option<NodeId> {
+    if page.is_disposed() {
+        return None;
+    }
+    let layout = page.layout();
+    let dom = page.dom.borrow();
+    let f = dom.focused(page.document()).ok().flatten()?;
+    let focusable = ((node_focusable(&layout, &dom, f) || is_keyboard_focusable_scroller(&layout, &dom, f))
+        && !layout.style().is_inert(&dom, f)
+        && layout.is_visible(&dom, f))
+        || default_summary_stop(&layout, &dom, f);
+    (!focusable).then_some(f)
+}
+
 /// Blurs the focused element when it is not a focusable area any more:
 /// disconnected, disabled, inert, or not being rendered.
 pub fn run_focus_fixup(page: &Rc<PageDom>) {
-    if page.is_disposed() {
-        return;
+    if unfocusable_focused(page).is_some() {
+        schedule_focus_fixup(page);
     }
-    let lost = {
-        let layout = page.layout();
-        let dom = page.dom.borrow();
-        let Some(f) = dom.focused(page.document()).ok().flatten() else { return };
-        let focusable = ((node_focusable(&layout, &dom, f) || is_keyboard_focusable_scroller(&layout, &dom, f))
-            && !layout.style().is_inert(&dom, f)
-            && layout.is_visible(&dom, f))
-            || default_summary_stop(&layout, &dom, f);
-        (!focusable).then_some(f)
-    };
-    if let Some(f) = lost {
+}
+
+/// Synchronously runs the HTML focus fixup rule (used by dialog focusing steps
+/// when the dialog is inert so `document.activeElement` updates at once).
+pub(crate) fn run_focus_fixup_now(page: &Rc<PageDom>) {
+    if let Some(f) = unfocusable_focused(page) {
+        page.pending_focus_fixup.set(false);
         blur_element(page, f);
     }
 }
@@ -836,6 +878,9 @@ pub fn run_rendering_focus_fixup(page: &Rc<PageDom>) {
     // Permission elements: a change of their look or place restarts their click cooldown (one
     // empty-map test without any).
     crate::permission_element::observe(page);
+    if page.pending_focus_fixup.replace(false) {
+        run_focus_fixup_now(page);
+    }
     if page.dom.borrow().focused(page.document()).ok().flatten().is_none() {
         return;
     }
@@ -844,12 +889,17 @@ pub fn run_rendering_focus_fixup(page: &Rc<PageDom>) {
         let dom = page.dom.borrow();
         let Some(f) = dom.focused(page.document()).ok().flatten() else { return };
         let area = dom.element(f).is_ok_and(|e| e.is_html() && &*e.name.local == "area");
+        let dialog = dom.element(f).is_ok_and(|e| e.is_html() && &*e.name.local == "dialog");
         // Not rendered, `visibility: hidden` (Chromium's focusable-style check: a style change or a
         // container query that hides the focused element blurs it; WPT css-conditional
         // `container-queries/layout-dependent-focus`), or inert (`inert` on it or an ancestor, a
         // modal dialog elsewhere): no longer a focusable area.
         let rendered = layout.check_visibility(&dom, f, pyro_dom::style::CheckVisibilityOptions { check_visibility: true, check_opacity: false });
-        (!area && !page.popover.forced_focus(f) && (!rendered || layout.style().is_inert(&dom, f))).then_some(f)
+        let focusable = area || dialog
+            || node_focusable(&layout, &dom, f)
+            || is_keyboard_focusable_scroller(&layout, &dom, f)
+            || default_summary_stop(&layout, &dom, f);
+        (!area && !page.popover.forced_focus(f) && (!rendered || layout.style().is_inert(&dom, f) || !focusable)).then_some(f)
     };
     if let Some(f) = lost {
         blur_element(page, f);
@@ -1215,7 +1265,7 @@ fn has_activation_behavior(dom: &Dom, el: NodeId) -> bool {
         Some("geolocation" | "install" | "usermedia" | "camera" | "microphone") => true,
         Some("a" | "area") => dom.has_attribute(el, "href").unwrap_or(false),
         Some("summary") => dom.is_details_summary(el),
-        _ => svg_link_href(dom, el).is_some(),
+        _ => svg_link_href(dom, el).is_some() || (dom.has_submit_behavior(el) && dom.is_form_associated(el)),
     }
 }
 
@@ -1278,7 +1328,7 @@ fn is_submit_button(dom: &Dom, el: NodeId) -> bool {
     match local(dom, el).as_deref() {
         Some("input") => matches!(dom.input_type(el), Ok(InputType::Submit | InputType::Image)),
         Some("button") => crate::popover::button_is_submit(dom, el),
-        _ => false,
+        _ => dom.has_submit_behavior(el) && dom.is_form_associated(el),
     }
 }
 
@@ -1576,9 +1626,22 @@ fn run_activation_behavior(
                 | InputType::Time
                 | InputType::Week => {
                     page.consume_transient_activation();
+                    if ev.state.borrow().is_trusted {
+                        crate::popover::show_input_picker(page, el);
+                    }
                 }
-                // A button or a text field: nothing a link around it would not also do.
-                _ => handled = false,
+                // A button or a text field: nothing a link around it would not also do, except a
+                // text-like field with a `list` `<datalist>` opens its picker on trusted click.
+                _ => {
+                    if ev.state.borrow().is_trusted
+                        && crate::show_picker::input_has_picker(&page.dom.borrow(), el)
+                    {
+                        page.consume_transient_activation();
+                        crate::popover::show_input_picker(page, el);
+                    } else {
+                        handled = false;
+                    }
+                }
             }
             if !disabled && matches!(ty, InputType::Submit | InputType::Image | InputType::Reset | InputType::Button) {
                 crate::popover::popover_target_activation(
@@ -1725,11 +1788,15 @@ fn run_activation_behavior(
                     !inside
                 };
                 if forwarded {
-                    forward_click(page, c, ev);
+                    let not_canceled = forward_click(page, c, ev);
+                    let trusted = ev.state.borrow().is_trusted;
                     // Chrome focuses the labeled control with the mouse focus type: no
                     // `:focus-visible` on a checkbox (WPT css/selectors `focus-visible-026`).
                     page.pointer_modality.set(true);
                     focus_element(page, c);
+                    if not_canceled && trusted && crate::popover::is_dropdown_select(page, c) {
+                        crate::popover::show_select_picker(page, c);
+                    }
                 }
                 true
             } else {
@@ -1781,7 +1848,26 @@ fn run_activation_behavior(
             }
             true
         }
-        _ => false,
+        _ => {
+            let (submit, disabled, form) = {
+                let dom = page.dom.borrow();
+                let submit = dom.has_submit_behavior(el) && dom.is_form_associated(el);
+                let disabled = submit
+                    && (dom.is_disabled(el).unwrap_or(false)
+                        || page.submit_behaviors.borrow().get(&el).is_some_and(|b| b.disabled.get()));
+                let form = if submit && !disabled { dom.face_form(el) } else { None };
+                (submit, disabled, form)
+            };
+            if !submit {
+                return false;
+            }
+            if !disabled {
+                if let Some(f) = form {
+                    submit_form(page, f, Some(el), true);
+                }
+            }
+            true
+        }
     }
 }
 
@@ -1851,12 +1937,12 @@ fn click_with_trust(page: &Rc<PageDom>, el: NodeId, trusted: bool) {
 
 /// A label's click forwarded to its control: trusted when the user's was,
 /// with its pointer type, id, primariness and click count (as Chrome).
-fn forward_click(page: &Rc<PageDom>, el: NodeId, from: &EventData) {
+fn forward_click(page: &Rc<PageDom>, el: NodeId, from: &EventData) -> bool {
     let trusted = from.state.borrow().is_trusted;
-    click_like(page, el, trusted, Some(from));
+    click_like(page, el, trusted, Some(from))
 }
 
-fn click_like(page: &Rc<PageDom>, el: NodeId, trusted: bool, from: Option<&EventData>) {
+fn click_like(page: &Rc<PageDom>, el: NodeId, trusted: bool, from: Option<&EventData>) -> bool {
     // HTML click(): a disabled form control does nothing. As in Chromium, a disabled
     // `<fieldset>` is not one here: its click is dispatched (WPT disabled-elements
     // fieldset-event-propagation).
@@ -1866,10 +1952,10 @@ fn click_like(page: &Rc<PageDom>, el: NodeId, trusted: bool, from: Option<&Event
             && !dom.element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "fieldset")
     };
     if disabled_control {
-        return;
+        return false;
     }
     if !page.begin_click(el) {
-        return; // click in progress flag
+        return false; // click in progress flag
     }
     let ev = EventCore::new(page, EventInterface::PointerEvent, "click", true, true, true);
     {
@@ -1884,8 +1970,9 @@ fn click_like(page: &Rc<PageDom>, el: NodeId, trusted: bool, from: Option<&Event
         }
     }
     ev.state.borrow_mut().is_trusted = trusted;
-    dispatch_with_activation(page, el, &ev);
+    let not_canceled = dispatch_with_activation(page, el, &ev);
     page.end_click(el);
+    not_canceled
 }
 
 /// Controls a Space keyup clicks: buttons, checkable inputs and details summaries.
@@ -1907,7 +1994,7 @@ fn space_clickable(dom: &Dom, el: NodeId) -> bool {
                 | InputType::Reset
                 | InputType::Button)
         ),
-        _ => false,
+        _ => dom.has_submit_behavior(el) && dom.is_form_associated(el),
     }
 }
 
@@ -1939,6 +2026,9 @@ fn follow_hyperlink(page: &Rc<PageDom>, el: NodeId) {
         .and_then(|d| crate::custom::document_page(page, d))
         .unwrap_or_else(|| page.clone());
     let page = &owner;
+    if !page.is_fully_active() {
+        return;
+    }
     let (url, target, noopener, referrer_policy, pings) = {
         let dom = page.dom.borrow();
         // An `<area>` that is not connected is not followed (its activation behavior needs it
@@ -2036,6 +2126,7 @@ fn follow_hyperlink(page: &Rc<PageDom>, el: NodeId) {
         form_entries: None,
         replace: false,
         user_initiated: user_initiated_navigation(),
+        creator_base_url: None,
     });
 }
 
@@ -2080,9 +2171,19 @@ fn send_pings(
 /// fires `submit` (with interactive validation), then navigates with the
 /// form data set via the page hook.
 pub fn submit_form(page: &Rc<PageDom>, form: NodeId, submitter: Option<NodeId>, request: bool) {
-    // HTML "submit" step 1: a form that cannot navigate (it is not connected)
-    // is not submitted, and gets no `submit` event.
-    if !page.dom.borrow().is_connected(form).unwrap_or(false) {
+    let owner = page
+        .dom
+        .borrow()
+        .node_document(form)
+        .ok()
+        .and_then(|d| crate::custom::document_page(page, d));
+    let Some(owner) = owner else {
+        return;
+    };
+    let page = &owner;
+    // HTML "submit" step 1: a form that cannot navigate (it is not connected or
+    // its node document is not fully active) is not submitted, and gets no `submit` event.
+    if !page.is_fully_active() || !page.dom.borrow().is_connected(form).unwrap_or(false) {
         return;
     }
     // HTML "submit" step 3: a document with the sandboxed forms browsing context flag (a sandbox
@@ -2106,7 +2207,10 @@ pub fn submit_form(page: &Rc<PageDom>, form: NodeId, submitter: Option<NodeId>, 
         let novalidate = {
             let dom = page.dom.borrow();
             dom.has_attribute(form, "novalidate").unwrap_or(false)
-                || submitter.is_some_and(|s| dom.has_attribute(s, "formnovalidate").unwrap_or(false))
+                || submitter.is_some_and(|s| {
+                    dom.has_attribute(s, "formnovalidate").unwrap_or(false)
+                        || page.submit_behaviors.borrow().get(&s).is_some_and(|b| b.form_no_validate.get())
+                })
         };
         // Validating the form gives its controls user validity, so the
         // invalid ones match `:user-invalid` from here on.
@@ -2141,7 +2245,12 @@ pub fn submit_form(page: &Rc<PageDom>, form: NodeId, submitter: Option<NodeId>, 
     } else {
         true
     };
-    let dialog = proceed && crate::popover::is_dialog_method(&page.dom.borrow(), form, submitter);
+    // HTML "submit" step 10: re-check after firing `submit` (e.g. `onsubmit` removed the form
+    // or deactivated its document).
+    if proceed && (!page.is_fully_active() || !page.dom.borrow().is_connected(form).unwrap_or(false)) {
+        return;
+    }
+    let dialog = proceed && crate::popover::is_dialog_method(page, form, submitter);
     if dialog {
         crate::popover::submit_dialog(page, form, submitter);
     } else if proceed {
@@ -2706,6 +2815,7 @@ fn scroll_pseudo_press_focus(page: &Rc<PageDom>, m: &MouseInput, target: NodeId,
     if let Some((owner, true)) = marker {
         page.pointer_modality.set(true);
         page.sequential_start.set(None);
+        page.sequential_start_range.borrow_mut().take();
         page.sequential_start_column.set(None);
         focus_element_with_options(page, owner, true);
         let focused = page.dom.borrow().focused(doc).ok().flatten() == Some(owner);
@@ -2722,6 +2832,7 @@ fn scroll_pseudo_press_focus(page: &Rc<PageDom>, m: &MouseInput, target: NodeId,
     if matches!(button, Some((_, true))) {
         page.pointer_modality.set(true);
         page.sequential_start.set(None);
+        page.sequential_start_range.borrow_mut().take();
         page.sequential_start_column.set(None);
         focus_element_with_options(page, target, true);
         return page.dom.borrow().focused(doc).ok().flatten() == Some(target);
@@ -2802,7 +2913,7 @@ fn keyboard_scroll(page: &Rc<PageDom>, k: &KeyInput) -> bool {
     // (No borrow is held here: a smooth scroll starts its animation and queues the events.)
     let mut attempted = Vec::new();
     let mut moved_boxes = Vec::new();
-    let _ = crate::layout_api::perform_scroll(page, crate::layout_api::ScrollBehavior::Auto, &[], |dom, layout| {
+    let _ = crate::layout_api::perform_scroll(page, crate::layout_api::ScrollBehavior::Smooth, &[], |dom, layout| {
         let moved = keyboard_scroll_write(dom, layout, start, root, step, physical, block, &mut attempted);
         moved_boxes = moved.clone();
         moved
@@ -2871,16 +2982,20 @@ fn keyboard_scroll_write(
             amount(dir.1, size.1, pyro_dom::layout::Axis::Height),
         );
         let edge = step == KeyScrollStep::Edge;
-        match el {
+        let moved = match el {
             Some(el) if edge => layout.element_scroll_to(dom, el, l, t),
             Some(el) => layout.element_scroll_by(dom, el, l, t),
             None if edge => layout.window_scroll_to(dom, l, t),
             None => layout.window_scroll_by(dom, l, t),
+        };
+        if edge {
+            layout.clear_scroll_direction(el);
         }
+        moved
     };
     let mut cur = start;
     while let Some(e) = cur {
-        if layout.is_root_container(dom, e) {
+        if layout.is_root_container(dom, e) && !layout.body_potentially_scrollable(dom, e) {
             break;
         }
         let wm = layout.style().computed_value(dom, e, "writing-mode").unwrap_or_default();
@@ -3451,18 +3566,30 @@ fn control_key_action(page: &Rc<PageDom>, el: NodeId, key: &str) -> bool {
             false
         }
         ("select", _) => {
-            if !matches!(key, "ArrowUp" | "ArrowDown" | "Home" | "End")
-                || page.dom.borrow().has_attribute(el, "multiple").unwrap_or(true)
-            {
+            if !matches!(key, "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "Home" | "End") {
                 return false;
             }
+            let mode = {
+                let dom = page.dom.borrow();
+                page.layout().computed_style_value(&dom, el, "writing-mode")
+            };
+            let step: i32 = match (key, mode.as_str()) {
+                ("ArrowDown", _) => 1,
+                ("ArrowUp", _) => -1,
+                ("ArrowRight", "vertical-lr" | "sideways-lr") | ("ArrowLeft", "vertical-rl" | "sideways-rl") => 1,
+                ("ArrowLeft", "vertical-lr" | "sideways-lr") | ("ArrowRight", "vertical-rl" | "sideways-rl") => -1,
+                ("ArrowLeft" | "ArrowRight", _) => return false,
+                ("End", _) => 2,
+                ("Home", _) => -2,
+                _ => return false,
+            };
             mutable
                 && select_by_key(page, el, |options, current| {
                     let pos = current.and_then(|c| options.iter().position(|&o| o == c));
-                    match (key, pos) {
-                        ("ArrowDown", Some(p)) => options.get(p + 1).copied(),
-                        ("ArrowUp", Some(p)) => p.checked_sub(1).map(|p| options[p]),
-                        ("ArrowDown" | "Home", _) => options.first().copied(),
+                    match (step, pos) {
+                        (1, Some(p)) => options.get(p + 1).copied(),
+                        (-1, Some(p)) => p.checked_sub(1).map(|p| options[p]),
+                        (1 | -2, _) => options.first().copied(),
                         _ => options.last().copied(),
                     }
                 })
@@ -4018,14 +4145,21 @@ fn resize_drag_press(page: &Rc<PageDom>, target: NodeId, m: &MouseInput) {
     let layout = page.layout.borrow();
     let cs = |prop: &str| layout.computed_style_value(&dom, target, prop);
     let resize = cs("resize");
-    let wm = cs("writing-mode");
-    let vertical_wm = wm.starts_with("vertical") || wm.starts_with("sideways");
     let (can_h, can_v) = match resize.as_str() {
         "both" => (true, true),
         "horizontal" => (true, false),
         "vertical" => (false, true),
-        "block" => if vertical_wm { (true, false) } else { (false, true) },
-        "inline" => if vertical_wm { (false, true) } else { (true, false) },
+        "block" | "inline" => {
+            let wm = cs("writing-mode");
+            let vertical_wm = wm.starts_with("vertical") || wm.starts_with("sideways");
+            if resize == "block" {
+                if vertical_wm { (true, false) } else { (false, true) }
+            } else if vertical_wm {
+                (false, true)
+            } else {
+                (true, false)
+            }
+        }
         _ => return,
     };
     let is_textarea = local(&dom, target).as_deref() == Some("textarea");
@@ -4196,15 +4330,37 @@ fn select_by_key(
     select: NodeId,
     pick: impl FnOnce(&[NodeId], Option<NodeId>) -> Option<NodeId>,
 ) -> bool {
-    let mut dom = page.dom.borrow_mut();
-    let Ok(options) = dom.select_options(select) else { return false };
-    let enabled: Vec<NodeId> = options.into_iter().filter(|&o| !dom.is_disabled(o).unwrap_or(true)).collect();
-    let current = dom.selected_options(select).ok().and_then(|s| s.first().copied());
-    let current_enabled = current.filter(|c| enabled.contains(c));
-    match pick(&enabled, current_enabled) {
-        Some(next) if Some(next) != current => dom.set_option_selected(next, true).is_ok(),
-        _ => false,
-    }
+    let next = {
+        let mut dom = page.dom.borrow_mut();
+        let Ok(options) = dom.select_options(select) else { return false };
+        let enabled: Vec<NodeId> = options.iter().copied().filter(|&o| !dom.is_disabled(o).unwrap_or(true)).collect();
+        let current = dom.selected_options(select).ok().and_then(|s| s.first().copied());
+        let current_enabled = current.filter(|c| enabled.contains(c));
+        match pick(&enabled, current_enabled) {
+            Some(next) if Some(next) != current => {
+                let ok = match options.iter().position(|&o| o == next) {
+                    Some(i) => dom.set_selected_index(select, i as i32).is_ok(),
+                    None => dom.set_option_selected(next, true).is_ok(),
+                };
+                if !ok {
+                    return false;
+                }
+                next
+            }
+            _ => return false,
+        }
+    };
+    let scrolled = {
+        let dom = page.dom.borrow();
+        page.layout.borrow_mut().scroll_into_view_nearest_script_targets(
+            &dom,
+            next,
+            pyro_dom::layout::ScrollAlign::Nearest,
+            pyro_dom::layout::ScrollAlign::Nearest,
+        )
+    };
+    queue_scroll_targets(page, scrolled);
+    true
 }
 
 /// Typeahead in a focused single-selection `<select>`: the next enabled
@@ -4406,7 +4562,7 @@ fn enter_key(page: &Rc<PageDom>, target: NodeId) {
                 keyboard_click(page, target);
                 return;
             }
-            let action = implicit_submission(&page.dom.borrow(), target);
+            let action = implicit_submission(page, &page.dom.borrow(), target);
             match action {
                 ImplicitSubmission::Click(b) => element_click(page, b),
                 ImplicitSubmission::Submit(f) => submit_form(page, f, None, true),
@@ -4420,7 +4576,11 @@ fn enter_key(page: &Rc<PageDom>, target: NodeId) {
             click_with_trust(page, target, true);
         }
         Some("summary" | "details") => keyboard_click(page, target),
-        _ if svg_link_href(&page.dom.borrow(), target).is_some() => click_with_trust(page, target, true),
+        _ if svg_link_href(&page.dom.borrow(), target).is_some()
+            || (page.dom.borrow().has_submit_behavior(target) && page.dom.borrow().is_form_associated(target)) =>
+        {
+            click_with_trust(page, target, true);
+        }
         _ => {}
     }
 }
@@ -4445,22 +4605,22 @@ fn blocks_implicit_submission(ty: InputType) -> bool {
 /// implicit submission submits the form when it is the only such field.
 /// Other inputs (checkboxes, radios, ...) click the first enabled submit
 /// button and never submit without one.
-fn implicit_submission(dom: &Dom, field: NodeId) -> ImplicitSubmission {
+fn implicit_submission(page: &PageDom, dom: &Dom, field: NodeId) -> ImplicitSubmission {
     let Some(form) = dom.form_owner(field).ok().flatten() else { return ImplicitSubmission::Nothing };
     let Ok(controls) = dom.owned_form_elements(form) else { return ImplicitSubmission::Nothing };
     let trigger = dom.input_type(field).is_ok_and(blocks_implicit_submission);
     let mut blocking = 0;
     for n in controls {
-        let Some(name) = local(dom, n) else { continue };
-        if !matches!(name.as_str(), "input" | "button") { continue; }
         if is_submit_button(dom, n) {
-            if !dom.is_disabled(n).unwrap_or(false) {
+            let disabled = dom.is_disabled(n).unwrap_or(false)
+                || page.submit_behaviors.borrow().get(&n).is_some_and(|b| b.disabled.get());
+            if !disabled {
                 return ImplicitSubmission::Click(n);
             }
             if trigger {
                 return ImplicitSubmission::Nothing;
             }
-        } else if name == "input" && dom.input_type(n).is_ok_and(blocks_implicit_submission) {
+        } else if local(dom, n).as_deref() == Some("input") && dom.input_type(n).is_ok_and(blocks_implicit_submission) {
             blocking += 1;
         }
     }
@@ -4603,18 +4763,38 @@ fn focus_next(page: &Rc<PageDom>, _from: NodeId, backward: bool) {
             set_active(page, doc, None);
         }
     }
-    let (current, start_tabindex) = {
+    let (current, start_point, start_tabindex, skip_backward_focused) = {
         let dom = page.dom.borrow();
         let doc = page.document();
         // HTML "sequential focus navigation starting point": with nothing focused, the node a
-        // text directive scrolled to (still in the document) is where the Tab starts from.
+        // text directive scrolled to (still in the document) or live removal boundary point is
+        // where the Tab starts from; when `start` is a descendant of `focused`, Tab starts from
+        // `start` rather than `focused`.
         let start = page.sequential_start.take().filter(|&n| dom.is_connected(n).unwrap_or(false));
-        let start_tabindex = page.sequential_start_tabindex.take().filter(|_| start.is_some());
+        let start_point = page
+            .sequential_start_range
+            .borrow_mut()
+            .take()
+            .map(|r| r.start())
+            .filter(|&(c, _)| dom.is_connected(c).unwrap_or(false));
+        let start_tabindex = page.sequential_start_tabindex.take().filter(|_| start.is_some() || start_point.is_some());
         let focused = dom.focused(doc).ok().flatten();
-        let effective = menu_tab_invoker.and_then(|(_, inv)| inv).or(focused);
-        (effective.or(start), if focused.is_some() { None } else { start_tabindex })
+        if let Some((_, inv)) = menu_tab_invoker {
+            (inv.or(focused).or(start), start_point, None, None)
+        } else if let Some(f) = focused {
+            if let Some(s) = start.filter(|&s| dom.shadow_including_contains(f, s)) {
+                let f_tabindex = dom.tab_index(f).ok().filter(|&t| t > 0);
+                (Some(s), None, f_tabindex, Some(f))
+            } else {
+                (Some(f), None, None, None)
+            }
+        } else if start.is_some() {
+            (start, None, start_tabindex, None)
+        } else {
+            (None, start_point, start_tabindex, None)
+        }
     };
-    if !focus_next_from_with(page, current, start_tabindex, backward) {
+    if !focus_next_from_with(page, current, start_point, start_tabindex, skip_backward_focused, backward) {
         // Past the last (or first) focusable area focus moves to the
         // browser's UI (the page keeps its focused element): a Space held
         // on the control no longer activates it, as when it blurs.
@@ -4631,10 +4811,17 @@ fn focus_next(page: &Rc<PageDom>, _from: NodeId, backward: bool) {
 /// Advances sequential focus navigation in `page` from `current`, descending into non-inert
 /// child frames and exiting child frames back to their container when reaching the scope's end.
 pub fn focus_next_from(page: &Rc<PageDom>, current: Option<NodeId>, backward: bool) -> bool {
-    focus_next_from_with(page, current, None, backward)
+    focus_next_from_with(page, current, None, None, None, backward)
 }
 
-fn focus_next_from_with(page: &Rc<PageDom>, current: Option<NodeId>, start_tabindex: Option<i32>, backward: bool) -> bool {
+fn focus_next_from_with(
+    page: &Rc<PageDom>,
+    current: Option<NodeId>,
+    start_point: Option<(NodeId, u32)>,
+    start_tabindex: Option<i32>,
+    skip_backward_focused: Option<NodeId>,
+    backward: bool,
+) -> bool {
     let next = {
         let layout = page.layout();
         let dom = page.dom.borrow();
@@ -4706,11 +4893,23 @@ fn focus_next_from_with(page: &Rc<PageDom>, current: Option<NodeId>, start_tabin
                     cand = step(Some(c));
                 }
                 cand
+            } else if let Some((container, offset)) = start_point {
+                dom.sequential_focus_target_from_point_with_tabindex(doc, container, offset, start_tabindex, backward, &area, &layout)
+            } else {
+                step(current)
+            }
+        } else if current.is_none() {
+            if let Some((container, offset)) = start_point {
+                dom.sequential_focus_target_from_point_with_tabindex(doc, container, offset, start_tabindex, backward, &area, &layout)
             } else {
                 step(current)
             }
         } else {
-            step(current)
+            let mut n = step(current);
+            if backward && skip_backward_focused.is_some() && n == skip_backward_focused {
+                n = step(n);
+            }
+            n
         };
         // Tab from an item that keeps the arrow keys goes to the adjacent
         // item of its focusgroup, the way out of it. An element past the
@@ -5395,6 +5594,7 @@ fn dispatch_boundary_events_phase(
     let doc = page.document();
     let _ = page.dom.borrow_mut().set_hovered(doc, Some(target));
     page.set_hovered(Some(target));
+    page.hover_check_stamp.set(current_hover_stamp(page, m));
     // pyro: speculation rules' hover eagerness (a hook that only posts a task).
     if let Some(hooks) = page.hooks().filter(|hooks| hooks.wants_link_hover()) {
         hooks.link_hover(closest_link(page, target));
@@ -5495,6 +5695,7 @@ pub fn pointer_left_document(page: &Rc<PageDom>, fallback: &MouseInput) {
     let doc = page.document();
     let _ = page.dom.borrow_mut().set_hovered(doc, None);
     page.set_hovered(None);
+    page.hover_check_stamp.set(None);
     *page.hover_trail.borrow_mut() = HoverTrail::default();
     page.layout().set_pointer(None);
     let connected = |n: NodeId| page.dom.borrow().is_connected(n).unwrap_or(false);
@@ -5558,11 +5759,41 @@ pub(crate) fn hover_under_pointer(page: &Rc<PageDom>, m: &MouseInput) {
 /// static-to-live handoff in TOS needs this onMouseEnter).
 const HOVER_UPDATE_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
 
+#[inline]
+fn current_hover_stamp(
+    page: &PageDom,
+    m: &MouseInput,
+) -> Option<(NodeId, ((u64, u64, u32, u32), u64), u64, u64)> {
+    if page.has_dirty_cssom_sheets.get() {
+        return None;
+    }
+    let dom = page.dom.try_borrow().ok()?;
+    let layout = page.try_layout()?;
+    Some((page.document(), layout.observation_stamp(&dom), m.x.to_bits(), m.y.to_bits()))
+}
+
+#[inline]
+fn hover_state_unchanged(page: &PageDom, m: &MouseInput) -> bool {
+    !page.pointer_from_touch.get()
+        && !page.hover_dirty_on_frame.get()
+        && page.moving_animation_frame_interval().is_none()
+        && page
+            .dom
+            .try_borrow()
+            .ok()
+            .is_some_and(|dom| page.hover_trail.borrow().mark == dom.removal_count())
+        && current_hover_stamp(page, m).is_some_and(|s| page.hover_check_stamp.get() == Some(s))
+}
+
 /// After a task changes the document, re-hit-test the stationary pointer.
 /// An overlay can cover a still-connected trigger just as removal can expose
 /// another element. Boundary events run after passive effects, without a move.
 pub(crate) fn update_hover_after_task(page: &Rc<PageDom>) {
-    if page.hover_update_queued.get() || page.hovered_raw().is_none() || page.pointer.borrow().is_none() {
+    if page.hover_update_queued.get() || page.hovered_raw().is_none() {
+        return;
+    }
+    let Some(m) = page.pointer.borrow().clone() else { return };
+    if hover_state_unchanged(page, &m) {
         return;
     }
     let Some(hooks) = page.hooks() else { return };
@@ -5620,9 +5851,41 @@ fn update_hover_now(page: &Rc<PageDom>) {
     }
     let Some(prev) = page.hovered_raw() else { return };
     let Some(m) = page.pointer.borrow().clone() else { return };
-    let Some(target) = pointer_target(page, m.x, m.y, true) else { return };
-    if target == prev && !refresh_hover_trail(page) {
+    if hover_state_unchanged(page, &m) {
         return;
+    }
+    let Some(target) = pointer_target(page, m.x, m.y, true) else { return };
+    if target == prev {
+        if !refresh_hover_trail(page) {
+            page.hover_check_stamp.set(current_hover_stamp(page, &m));
+            return;
+        }
+        // Temporary removal and immediate re-insertion under the same surviving ancestor chain
+        // (e.g. `parent.appendChild(child)` in a boundary listener) must not re-fire boundary
+        // events on `target`.
+        let new_chain = hover_chain(page, target);
+        let dom = page.dom.borrow();
+        let same_surviving = dom.is_connected(prev).unwrap_or(false)
+            && !new_chain.is_empty()
+            && page
+                .hover_trail
+                .borrow()
+                .chain
+                .iter()
+                .filter(|&&n| dom.is_connected(n).unwrap_or(false))
+                .all(|n| new_chain.contains(n));
+        if same_surviving {
+            let now = dom.removal_count();
+            drop(dom);
+            *page.hover_trail.borrow_mut() = HoverTrail {
+                chain: new_chain,
+                mark: now,
+                removed: false,
+                prev_removed: false,
+            };
+            page.hover_check_stamp.set(current_hover_stamp(page, &m));
+            return;
+        }
     }
     let Some(tkey) = key_of(page, target) else { return };
     dispatch_boundary_events(page, Some(prev), target, tkey, &m, None);
@@ -5915,6 +6178,12 @@ fn text_select_move(page: &Rc<PageDom>, target: NodeId, m: &MouseInput) {
     let focus = {
         let dom = page.dom.borrow();
         let layout = page.layout();
+        if !anchor_editable
+            && (layout.user_select_none(&dom, target) || layout.user_select_none(&dom, hit.0))
+            && crate::editing::selection(page).is_none_or(|(a, f)| a == f)
+        {
+            return;
+        }
         if !layout.user_select_none(&dom, hit.0) {
             Some(hit)
         } else {
@@ -6503,7 +6772,12 @@ fn dispatch_mouse_inner(
                     // (WPT css/selectors `focus-visible-script-focus-002`, `-006`, `-016`).
                     Some(f) => {
                         page.pointer_modality.set(true);
-                        page.sequential_start.set(None);
+                        if f != target {
+                            page.sequential_start.set(Some(target));
+                        } else {
+                            page.sequential_start.set(None);
+                        }
+                        page.sequential_start_range.borrow_mut().take();
                         page.sequential_start_column.set(None);
                         // A mouse focus is a click, not interest (`interest::focus_changed`).
                         crate::interest::pointer_focus(page, |page| focus_element_with_options(page, f, true))
@@ -6525,6 +6799,7 @@ fn dispatch_mouse_inner(
                         // that cannot take focus moves it there, so Tab goes on from the clicked
                         // node (after the blur, whose own starting point it replaces).
                         page.sequential_start.set(Some(target));
+                        page.sequential_start_range.borrow_mut().take();
                         page.sequential_start_column.set(None);
                     }
                 }
@@ -6562,6 +6837,8 @@ fn dispatch_mouse_inner(
                                 page.control_drag.set(Some((target, off)));
                             }
                         }
+                    } else if ctl_drag.is_some() && page.dom.borrow().control_selection_generation(target) != focus_sel_gen {
+                        page.drag_candidate.set(None);
                     }
                 }
             }
@@ -7323,6 +7600,7 @@ fn pan_scroll(page: &Rc<PageDom>, start: NodeId, pan: &mut TouchPan, finger: (f6
             let to = layout.clamp_scroll_position(&dom, node, want);
             let moved = layout.set_scroll_position(&dom, node, to);
             if moved {
+                layout.note_scroll_direction(node, cur, to);
                 layout.update_pan_snap(&dom, node, to);
             }
             moved

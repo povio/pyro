@@ -2515,6 +2515,10 @@
     TransformStreamDefaultController, ByteLengthQueuingStrategy, CountQueuingStrategy, TextEncoderStream, TextDecoderStream,
     CompressionStream, DecompressionStream,
     errorWritableController: (controller, error) => wcErrorIfNeeded(WritableStreamDefaultController$c.get(controller), error),
+    closeWritable: (stream) => {
+      const st = WritableStream$s.get(stream);
+      if (st && st.state === 'writable' && !wsCloseQueued(st)) return wsClose(st);
+    },
     isStream: isRS,
     transferKind,
     transferOut,

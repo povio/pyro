@@ -578,14 +578,21 @@ pub fn refresh_frame_rendered(page: &Rc<PageDom>) {
 }
 
 /// A document whose sticky activation is set, or any document under
-/// `PYRO_AUTOPLAY_POLICY=no-user-gesture-required` (shared with Web Audio's `AudioContext`
-/// autoplay check, which Chrome gates by the same flag).
+/// `PYRO_AUTOPLAY_POLICY=no-user-gesture-required` (for `<audio>`/`<video>`).
 pub(crate) fn autoplay_allowed(page: &PageDom) -> bool {
+    page.autoplay_policy_allowed() && (page.has_sticky_activation() || no_user_gesture_required())
+}
+
+/// Web Audio `AudioContext` autoplay check: when `PYRO_AUTOPLAY_POLICY=no-user-gesture-required`
+/// is set (e.g. WebDriver/WPT), `AudioContext` is allowed to start even in nested cross-origin
+/// iframes whose outer embedder omitted `allow="autoplay"`.
+pub(crate) fn webaudio_autoplay_allowed(page: &PageDom) -> bool {
+    no_user_gesture_required() || autoplay_allowed(page)
+}
+
+fn no_user_gesture_required() -> bool {
     static NO_GESTURE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    page.autoplay_policy_allowed()
-        && (page.has_sticky_activation()
-            || *NO_GESTURE
-                .get_or_init(|| std::env::var("PYRO_AUTOPLAY_POLICY").is_ok_and(|v| v == "no-user-gesture-required")))
+    *NO_GESTURE.get_or_init(|| std::env::var("PYRO_AUTOPLAY_POLICY").is_ok_and(|v| v == "no-user-gesture-required"))
 }
 
 /// Sets the element's delaying-the-load-event flag.
@@ -856,7 +863,7 @@ fn fire(page: &Rc<PageDom>, node: NodeId, generation: u32, ty: &str) -> bool {
 }
 
 /// Rejects promises (in their realms) with a DOMException.
-fn reject_all(promises: Vec<(WeakRealm, Deferred)>, name: &'static str, message: &'static str) {
+pub(crate) fn reject_all(promises: Vec<(WeakRealm, Deferred)>, name: &'static str, message: &'static str) {
     for (realm, deferred) in promises {
         let Some(realm) = realm.upgrade() else { continue };
         let Ok(s) = realm.scope() else { continue };
@@ -973,6 +980,10 @@ fn tick(page: &Rc<PageDom>, node: NodeId, serial: u32) {
                 internal_pause(page, node);
                 return;
             }
+            let generation = peek(page, node, |st| st.generation);
+            if !sync_video_size(page, node, generation) {
+                return;
+            }
             crate::input::fire_simple(page, node, "timeupdate", false, false);
             sync_clock(page, node);
         }
@@ -997,6 +1008,9 @@ fn reached_end(page: &Rc<PageDom>, node: NodeId) {
         hooks.clear_media_timer(id);
     }
     if crate::text_tracks::playback(page, node, true) { internal_pause(page, node); }
+    if !sync_video_size(page, node, generation) {
+        return;
+    }
     if !fire(page, node, generation, "timeupdate") {
         return;
     }
@@ -1787,6 +1801,20 @@ fn fetched(
         }
         _ => Err(FORMAT_ERROR),
     };
+    let probed = match probed {
+        Ok(info)
+            if source.is_some()
+                && is_video(page, node)
+                && info.video.is_some()
+                && !info.audio
+                && body
+                    .as_ref()
+                    .is_some_and(|(bytes, _)| !pyro_media::video::has_decodable_video_track(bytes)) =>
+        {
+            Err(FORMAT_ERROR)
+        }
+        other => other,
+    };
     match probed {
         Ok(info) => {
             // A video track a decoder of this build may read: its bytes
@@ -1924,7 +1952,7 @@ pub(crate) fn set_stream_frame<'s>(
         st.stream_frames += 1;
         let time = st.position_at(t);
         st.stream_frame =
-            Some(pyro_media::video::Frame { index: st.stream_frames, time, width: w, height: h, rgba: std::sync::Arc::new(rgba) });
+            Some(pyro_media::video::Frame { index: st.stream_frames, time, width: w, height: h, rgba: std::sync::Arc::new(rgba), display_p3: None });
         // The track's size changed: `videoWidth`/`videoHeight` follow (and `resize`).
         let resized = st.ready >= HAVE_METADATA && st.video != (w, h);
         if resized {
@@ -2209,6 +2237,33 @@ pub(crate) fn current_frame(page: &PageDom, node: NodeId) -> Option<(pyro_media:
     let frames = st.frames.as_mut()?;
     let clean = frames.clean;
     frames.player()?.frame_at(position).map(|f| (f, clean))
+}
+
+/// Checks if the current decoded video frame changed dimensions during playback
+/// and updates `videoWidth`/`videoHeight` + fires `resize` per HTML.
+fn sync_video_size(page: &Rc<PageDom>, node: NodeId, generation: u32) -> bool {
+    if !is_video(page, node) {
+        return true;
+    }
+    let Some((frame, _)) = current_frame(page, node) else {
+        return true;
+    };
+    let size = (frame.width, frame.height);
+    if size == (0, 0) {
+        return true;
+    }
+    let changed = with(page, node, |st| {
+        if st.generation != generation || st.video == (0, 0) || st.video == size {
+            return false;
+        }
+        st.video = size;
+        true
+    });
+    if changed {
+        page.dom.borrow_mut().set_natural_size(node, Some((f64::from(size.0), f64::from(size.1))));
+        return fire(page, node, generation, "resize");
+    }
+    true
 }
 
 impl PageDom {

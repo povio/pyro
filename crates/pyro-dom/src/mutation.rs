@@ -3,7 +3,7 @@
 //! registered anywhere, queueing is a single map-emptiness check.
 
 use markup5ever::{LocalName, Namespace, QualName};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::dom::Dom;
 use crate::error::{DomError, DomResult};
@@ -66,16 +66,21 @@ struct Registration {
 #[derive(Default)]
 struct Observer {
     alive: bool,
+    pending: bool,
     /// Creation order (ids are reused): "notify mutation observers" runs the callbacks in it.
     seq: u64,
     records: Vec<MutationRecord>,
     /// Nodes holding (non-transient or transient) registrations for us.
-    nodes: Vec<u32>,
+    nodes: FxHashSet<u32>,
 }
 
 #[derive(Default)]
 pub(crate) struct MutationState {
     regs: FxHashMap<u32, Vec<Registration>>,
+    child_list_regs: u32,
+    attributes_regs: u32,
+    character_data_regs: u32,
+    subtree_regs: u32,
     observers: Vec<Observer>,
     free: Vec<u32>,
     /// The creation sequence number of the last observer.
@@ -102,6 +107,24 @@ impl MutationState {
     pub(crate) fn any_registration(&self) -> bool {
         !self.regs.is_empty()
     }
+    pub(crate) fn has_character_data_observer(&self) -> bool {
+        self.character_data_regs != 0
+    }
+    fn recount(&mut self) {
+        let (mut cl, mut at, mut cd, mut st) = (0u32, 0u32, 0u32, 0u32);
+        for list in self.regs.values() {
+            for r in list {
+                cl += u32::from(r.opts.child_list);
+                at += u32::from(r.opts.attributes);
+                cd += u32::from(r.opts.character_data);
+                st += u32::from(r.opts.subtree);
+            }
+        }
+        self.child_list_regs = cl;
+        self.attributes_regs = at;
+        self.character_data_regs = cd;
+        self.subtree_regs = st;
+    }
     // Both run per node of a collected tree: no lookup in an empty table.
     pub(crate) fn pins(&self, idx: u32) -> bool {
         !self.pinned.is_empty() && self.pinned.contains_key(&idx)
@@ -113,9 +136,10 @@ impl MutationState {
         if let Some(regs) = self.regs.remove(&idx) {
             for r in regs {
                 if let Some(o) = self.observers.get_mut(r.observer as usize) {
-                    o.nodes.retain(|&n| n != idx);
+                    o.nodes.remove(&idx);
                 }
             }
+            self.recount();
         }
     }
     fn pin(&mut self, idx: u32) {
@@ -212,8 +236,9 @@ impl Dom {
             m.regs.retain(|_, list| !list.is_empty());
         } else {
             regs.push(Registration { observer: obs.0, opts, transient_source: NIL });
-            o.nodes.push(t);
+            o.nodes.insert(t);
         }
+        m.recount();
         Ok(())
     }
 
@@ -232,6 +257,7 @@ impl Dom {
                     }
                 }
             }
+            m.recount();
             records
         };
         self.unpin_records(&records);
@@ -244,7 +270,10 @@ impl Dom {
         if let Some(o) = m.observers.get_mut(obs.0 as usize) {
             if o.alive {
                 o.alive = false;
-                m.pending.retain(|&p| p != obs.0);
+                if o.pending {
+                    o.pending = false;
+                    m.pending.retain(|&p| p != obs.0);
+                }
                 m.free.push(obs.0);
             }
         }
@@ -268,7 +297,12 @@ impl Dom {
         // "Notify mutation observers": the observers are notified in the order they were created,
         // not the order in which they got their first record.
         let mut pending = std::mem::take(&mut self.mutation.pending);
-        let observers = &self.mutation.observers;
+        let observers = &mut self.mutation.observers;
+        for &id in &pending {
+            if let Some(o) = observers.get_mut(id as usize) {
+                o.pending = false;
+            }
+        }
         pending.sort_by_key(|&id| observers.get(id as usize).map_or(u64::MAX, |o| o.seq));
         pending.into_iter().map(ObserverId).collect()
     }
@@ -300,6 +334,7 @@ impl Dom {
             }
             keep
         });
+        m.recount();
     }
 
     fn unpin_records(&mut self, records: &[MutationRecord]) {
@@ -327,7 +362,7 @@ impl Dom {
     // ----- queueing (called from tree operations) -----------------------
 
     pub(crate) fn add_transient_observers(&mut self, parent: u32, node: u32) {
-        if self.mutation.regs.is_empty() {
+        if self.mutation.subtree_regs == 0 {
             return;
         }
         let mut anc = parent;
@@ -345,15 +380,18 @@ impl Dom {
         }
         let m = &mut self.mutation;
         for r in &add {
+            m.child_list_regs += u32::from(r.opts.child_list);
+            m.attributes_regs += u32::from(r.opts.attributes);
+            m.character_data_regs += u32::from(r.opts.character_data);
+            m.subtree_regs += u32::from(r.opts.subtree);
             if let Some(o) = m.observers.get_mut(r.observer as usize) {
-                if !o.nodes.contains(&node) {
-                    o.nodes.push(node);
+                o.nodes.insert(node);
+                // "Remove": the mutation observer microtask is queued, so that the notify step
+                // drops this observer's transient registrations even if no record is queued.
+                if !o.pending {
+                    o.pending = true;
+                    m.pending.push(r.observer);
                 }
-            }
-            // "Remove": the mutation observer microtask is queued, so that the notify step
-            // drops this observer's transient registrations even if no record is queued.
-            if !m.pending.contains(&r.observer) {
-                m.pending.push(r.observer);
             }
         }
         m.regs.entry(node).or_default().extend(add);
@@ -361,6 +399,7 @@ impl Dom {
 
     fn interested(&self, target: u32, kind: RecordKind, attr: Option<&QualName>) -> Vec<(u32, bool)> {
         let mut out: Vec<(u32, bool)> = Vec::new();
+        let has_subtree = self.mutation.subtree_regs != 0;
         let mut node = target;
         while node != NIL {
             if let Some(list) = self.mutation.regs.get(&node) {
@@ -389,6 +428,9 @@ impl Dom {
                     }
                 }
             }
+            if !has_subtree {
+                break;
+            }
             node = self.n(node).parent;
         }
         out
@@ -397,19 +439,24 @@ impl Dom {
     fn enqueue(&mut self, interested: Vec<(u32, bool)>, mut make: impl FnMut(bool) -> MutationRecord) {
         for (obs, want_old) in interested {
             let rec = make(want_old);
-            let pins: Vec<u32> = std::iter::once(rec.target.idx)
-                .chain(rec.added.iter().map(|n| n.idx))
-                .chain(rec.removed.iter().map(|n| n.idx))
-                .chain(rec.previous_sibling.map(|n| n.idx))
-                .chain(rec.next_sibling.map(|n| n.idx))
-                .collect();
             let m = &mut self.mutation;
-            for p in pins {
-                m.pin(p);
+            m.pin(rec.target.idx);
+            for n in &rec.added {
+                m.pin(n.idx);
+            }
+            for n in &rec.removed {
+                m.pin(n.idx);
+            }
+            if let Some(n) = rec.previous_sibling {
+                m.pin(n.idx);
+            }
+            if let Some(n) = rec.next_sibling {
+                m.pin(n.idx);
             }
             if let Some(o) = m.observers.get_mut(obs as usize) {
                 o.records.push(rec);
-                if !m.pending.contains(&obs) {
+                if !o.pending {
+                    o.pending = true;
                     m.pending.push(obs);
                     self.touch_hook();
                 }
@@ -456,7 +503,7 @@ impl Dom {
         if self.mutation.watch.is_some() {
             self.note_touched(&[target]);
         }
-        if self.mutation.regs.is_empty() {
+        if self.mutation.attributes_regs == 0 {
             return;
         }
         let interested = self.interested(target, RecordKind::Attributes, Some(name));
@@ -481,7 +528,7 @@ impl Dom {
         if self.mutation.watch.is_some() {
             self.note_touched(&[target]);
         }
-        if self.mutation.regs.is_empty() {
+        if self.mutation.character_data_regs == 0 {
             return;
         }
         let interested = self.interested(target, RecordKind::CharacterData, None);
@@ -506,7 +553,7 @@ impl Dom {
         if self.mutation.watch.is_some() && !added.is_empty() {
             self.note_touched(added);
         }
-        if self.mutation.regs.is_empty() {
+        if self.mutation.child_list_regs == 0 {
             return;
         }
         let interested = self.interested(target, RecordKind::ChildList, None);

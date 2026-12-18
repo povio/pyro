@@ -72,7 +72,7 @@ impl Io {
     }
 
     async fn dbsc_refresh_sessions(&self, req: &Request, origin_url: Option<&Url>, site: FetchSite) -> (bool, Option<String>) {
-        let (ctx, ancestor) = cookie_site_context(req, origin_url, site);
+        let (ctx, ancestor) = cookie_site_context(req, origin_url, site, false);
         let partition = request_cookie_partition(req, &req.url).map(Cow::into_owned);
         // Who started the request: its own origin, or for a navigation the document that started it; the
         // browser only for a top-level navigation nobody started, never for a frame's load.
@@ -380,7 +380,7 @@ impl Io {
             if resp.status() != StatusCode::OK {
                 return None;
             }
-            let encoding = content_encoding(&own_headers(resp.headers())).map(Cow::into_owned);
+            let encoding = content_encoding(resp.headers()).map(Cow::into_owned);
             let body = read_whole_body(resp, encoding.as_deref(), None, MAX_BODY).await.ok()?;
             serde_json::from_slice::<serde_json::Value>(&body).ok().filter(|v| v.is_object())
         };
@@ -496,7 +496,7 @@ impl Io {
         r.keepalive = false;
         let same_origin = r.origin.is_none() || origin_url.is_some_and(|o| cors::same_origin(o, url));
         let mut headers =
-            self.shared.build_headers(&self.cookies, &r, None, origin_url, false, hop_site(&r, origin_url), same_origin, false);
+            self.shared.build_headers(&self.cookies, &r, None, origin_url, false, hop_site(&r, origin_url), same_origin, false, false);
         headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
         if let Some(id) = session_id {
             headers.insert(dbsc::SEC_SECURE_SESSION_ID, HeaderValue::from_str(id).ok()?);
@@ -505,9 +505,9 @@ impl Io {
             headers.insert(dbsc::SECURE_SESSION_RESPONSE, HeaderValue::from_str(proof).ok()?);
         }
         let work = async {
-            let resp = self.send(Method::POST, url, headers, &[], None).await.ok()?;
+            let mut resp = self.send(Method::POST, url, headers, &[], None).await.ok()?;
             let status = resp.status();
-            let resp_headers = own_headers(resp.headers());
+            let resp_headers = own_headers(std::mem::take(resp.headers_mut()));
             // The answer's cookies count whatever its status: a 403 can set cookies too.
             self.store_cookies(&r, url, &resp_headers, true);
             let ctx = response_cookie_site(&r, url);

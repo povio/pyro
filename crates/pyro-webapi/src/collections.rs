@@ -136,8 +136,19 @@ impl NodeListData {
                         return c.1.get(i).map(|&id| (&h.page, id));
                     }
                 }
-                self.items(&dom);
-                self.cache.borrow().1.get(i).map(|&id| (&h.page, id))
+                if i == 0 {
+                    return dom.first_child(h.id).ok().flatten().map(|id| (&h.page, id));
+                }
+                let mut c = self.cache.borrow_mut();
+                if c.0 != dom.version() {
+                    if c.0 != u64::MAX && dom.collection_unchanged_since(h.id, c.0, &child_nodes_watch()) {
+                        c.0 = dom.version();
+                    } else {
+                        c.1 = dom.children(h.id).map(|it| it.collect()).unwrap_or_default();
+                        c.0 = dom.version();
+                    }
+                }
+                c.1.get(i).map(|&id| (&h.page, id))
             }
             NodeListSource::FormNamed(h, _) => {
                 let items = self.items(&h.page.dom.borrow());
@@ -215,23 +226,73 @@ fn is_radio(dom: &Dom, id: NodeId) -> bool {
     })
 }
 
-/// HTML "named elements" of a form: listed controls with this id or name, else
-/// `<img>`s. Reuses the page's member lists, since a named getter that overrides
-/// builtins runs on every property read of a form.
-fn form_candidates(page: &PageDom, dom: &Dom, form: NodeId, name: &str) -> Vec<NodeId> {
-    let named = |n: &NodeId| {
-        dom.element(*n).is_ok_and(|e| e.id() == Some(name) || (e.is_html() && e.attr("name") == Some(name)))
-    };
-    let listed: Vec<NodeId> =
-        shared_members(page, dom, form, &CollectionKind::FormElements).iter().copied().filter(named).collect();
-    if !listed.is_empty() {
-        return listed;
+pub(crate) struct FormNamedIndex {
+    listed: Rc<Vec<NodeId>>,
+    by_name: rustc_hash::FxHashMap<String, Vec<NodeId>>,
+    all_owned: rustc_hash::FxHashSet<NodeId>,
+}
+
+fn push_named(
+    map: &mut rustc_hash::FxHashMap<String, Vec<NodeId>>,
+    key: Option<&str>,
+    node: NodeId,
+) {
+    if let Some(k) = key.filter(|s| !s.is_empty()) {
+        let entry = map.entry(k.to_owned()).or_default();
+        if entry.last() != Some(&node) {
+            entry.push(node);
+        }
+    }
+}
+
+fn form_named_index(page: &PageDom, dom: &Dom, form: NodeId) -> Rc<FormNamedIndex> {
+    let version = dom.version();
+    if let Some((v, cached)) = page.form_named_cache.borrow().get(&form) {
+        if *v == version {
+            return cached.clone();
+        }
     }
     let owned = dom.owned_form_elements(form).unwrap_or_default();
-    owned
-        .into_iter()
-        .filter(|n| dom.element(*n).is_ok_and(|e| e.is_html() && &*e.name.local == "img") && named(n))
-        .collect()
+    let mut listed = Vec::new();
+    let mut by_name: rustc_hash::FxHashMap<String, Vec<NodeId>> = rustc_hash::FxHashMap::default();
+    let mut img_by_name: rustc_hash::FxHashMap<String, Vec<NodeId>> = rustc_hash::FxHashMap::default();
+    let mut all_owned = rustc_hash::FxHashSet::default();
+    for n in owned {
+        let Ok(e) = dom.element(n) else { continue };
+        if matches_kind(dom, form, n, &CollectionKind::FormElements) {
+            listed.push(n);
+            all_owned.insert(n);
+            push_named(&mut by_name, e.id(), n);
+            if e.is_html() {
+                push_named(&mut by_name, e.attr("name"), n);
+            }
+        } else if e.is_html() && &*e.name.local == "img" {
+            all_owned.insert(n);
+            push_named(&mut img_by_name, e.id(), n);
+            push_named(&mut img_by_name, e.attr("name"), n);
+        }
+    }
+    for (k, v) in img_by_name {
+        by_name.entry(k).or_insert(v);
+    }
+    let index = Rc::new(FormNamedIndex { listed: Rc::new(listed), by_name, all_owned });
+    let mut cache = page.form_named_cache.borrow_mut();
+    if cache.len() >= 32 {
+        cache.clear();
+    }
+    cache.insert(form, (version, index.clone()));
+    index
+}
+
+/// HTML "named elements" of a form: listed controls with this id or name, else
+/// `<img>`s. Reuses the page's per-version named index, since a named getter that
+/// overrides builtins runs on every property read of a form.
+fn form_candidates(page: &PageDom, dom: &Dom, form: NodeId, name: &str) -> Vec<NodeId> {
+    form_named_index(page, dom, form)
+        .by_name
+        .get(name)
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// `HTMLFormElement`'s named getter: nothing, the one element, or a live
@@ -241,14 +302,13 @@ pub(crate) fn form_named<'s>(s: &Scope<'s>, page: &PageDom, form: NodeId, name: 
         return Ok(None);
     }
     let dom = page.dom.borrow();
-    let candidates = form_candidates(page, &dom, form, name);
+    let index = form_named_index(page, &dom, form);
+    let candidates = index.by_name.get(name).map(Vec::as_slice).unwrap_or(&[]);
     match candidates[..] {
         [] => {
             let past = page.form_past_names.borrow().get(&form).and_then(|m| m.get(name).copied());
             let Some(el) = past else { return Ok(None) };
-            let still_in_form = shared_members(page, &dom, form, &CollectionKind::FormElements).contains(&el)
-                || (dom.element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "img")
-                    && dom.form_owner(el).ok().flatten() == Some(form));
+            let still_in_form = index.all_owned.contains(&el);
             if still_in_form {
                 drop(dom);
                 Ok(Some(wrap_node(s, page, el)?.value()))
@@ -386,18 +446,22 @@ pub struct CollectionData {
     root: NodeHold,
     kind: CollectionKind,
     cache: RefCell<(u64, Rc<Vec<NodeId>>)>,
+    named_cache: RefCell<Option<(Rc<Vec<NodeId>>, rustc_hash::FxHashMap<String, (NodeId, bool)>)>>,
 }
+
+/// Most (root, kind) member lists kept per page.
+const MEMBER_CACHE_SIZE: usize = 256;
 
 /// Member lists of live collections by (root, kind) with the DOM version
 /// they were computed at (`PageDom::collection_members`).
 #[derive(Default)]
-pub struct MemberCache(HashMap<(NodeId, CollectionKind), Members>);
+pub struct MemberCache(
+    HashMap<(NodeId, CollectionKind), Members>,
+    rustc_hash::FxHashMap<(NodeId, CollectionKind), (Rc<Vec<NodeId>>, rustc_hash::FxHashMap<NodeId, usize>)>,
+);
 
 /// A member list and the DOM version it was computed at.
 type Members = (u64, Rc<Vec<NodeId>>);
-
-/// Most (root, kind) member lists kept per page.
-const MEMBER_CACHE_SIZE: usize = 256;
 
 /// What decides membership, for kinds whose members the change journal can
 /// vouch for; `None`: recomputed after any DOM change.
@@ -421,6 +485,10 @@ fn watch(kind: &CollectionKind) -> Option<CollectionWatch> {
         CollectionKind::MapAreas => subtree(&[]),
         CollectionKind::All => subtree(&[]),
         CollectionKind::AllNamed(_) => subtree(&["id", "name"]),
+        CollectionKind::TableBodies | CollectionKind::SectionRows | CollectionKind::RowCells => {
+            CollectionWatch { children_only: true, elements_only: true, ..CollectionWatch::default() }
+        }
+        CollectionKind::TableRows | CollectionKind::Options => subtree(&[]),
         _ => return None,
     })
 }
@@ -530,7 +598,10 @@ fn compute(dom: &Dom, root: NodeId, kind: &CollectionKind) -> Vec<NodeId> {
 }
 
 /// The page's shared member list for (root, kind) at the DOM's version.
-fn shared_members(page: &PageDom, dom: &Dom, root: NodeId, kind: &CollectionKind) -> Rc<Vec<NodeId>> {
+pub(crate) fn shared_members(page: &PageDom, dom: &Dom, root: NodeId, kind: &CollectionKind) -> Rc<Vec<NodeId>> {
+    if matches!(kind, CollectionKind::FormElements) && !is_fieldset(dom, root) {
+        return form_named_index(page, dom, root).listed.clone();
+    }
     let version = dom.version();
     let watch = watch(kind);
     let still = |since: u64| {
@@ -552,6 +623,34 @@ fn shared_members(page: &PageDom, dom: &Dom, root: NodeId, kind: &CollectionKind
             members
         }
     }
+}
+
+pub(crate) fn collection_member_index(
+    page: &PageDom,
+    dom: &Dom,
+    root: NodeId,
+    kind: &CollectionKind,
+    target: NodeId,
+) -> Option<usize> {
+    let members = shared_members(page, dom, root, kind);
+    let mut cache = page.collection_members.borrow_mut();
+    let key = (root, kind.clone());
+    if let Some((cached_members, index)) = cache.1.get(&key) {
+        if Rc::ptr_eq(cached_members, &members) {
+            return index.get(&target).copied();
+        }
+    }
+    if members.len() <= 16 {
+        return members.iter().position(|&m| m == target);
+    }
+    let map: rustc_hash::FxHashMap<NodeId, usize> =
+        members.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    let res = map.get(&target).copied();
+    if cache.1.len() >= MEMBER_CACHE_SIZE {
+        cache.1.clear();
+    }
+    cache.1.insert(key, (members, map));
+    res
 }
 
 impl CollectionData {
@@ -591,19 +690,81 @@ impl CollectionData {
         let members = self.cache.borrow().1.clone();
         f(&members)
     }
-    fn named(&self, name: &str) -> Option<NodeId> {
+    fn get_index(&self, i: usize) -> Option<NodeId> {
+        if i == 0 && matches!(self.kind, CollectionKind::Children) {
+            let dom = self.root.page.dom.borrow();
+            {
+                let c = self.cache.borrow();
+                if c.0 == dom.version() {
+                    return c.1.first().copied();
+                }
+            }
+            if let Ok(mut it) = dom.children(self.root.id) {
+                return it.find(|&id| dom.element(id).is_ok());
+            }
+            return None;
+        }
+        self.with_items(|v| v.get(i).copied())
+    }
+    fn named_in_collection(&self, name: &str) -> Option<(NodeId, bool)> {
         if name.is_empty() {
             return None;
         }
         let dom = self.root.page.dom.borrow();
-        let items = {
-            drop(dom);
-            self.items()
-        };
-        let dom = self.root.page.dom.borrow();
-        items.into_iter().find(|&n| {
-            dom.element(n).is_ok_and(|e| e.id() == Some(name) || (e.is_html() && e.attr("name") == Some(name)))
-        })
+        self.refresh(&dom);
+        let members = self.cache.borrow().1.clone();
+        if members.len() <= 16 {
+            let mut first = None;
+            for &n in &*members {
+                if dom.element(n).is_ok_and(|e| e.id() == Some(name) || (e.is_html() && e.attr("name") == Some(name))) {
+                    if let Some(f) = first {
+                        return Some((f, true));
+                    }
+                    first = Some(n);
+                }
+            }
+            return first.map(|f| (f, false));
+        }
+        {
+            let cache = self.named_cache.borrow();
+            if let Some((cached_members, map)) = &*cache {
+                if Rc::ptr_eq(cached_members, &members) {
+                    return map.get(name).copied();
+                }
+            }
+        }
+        let mut map: rustc_hash::FxHashMap<String, (NodeId, bool)> = rustc_hash::FxHashMap::default();
+        for &n in &*members {
+            let Ok(e) = dom.element(n) else { continue };
+            let id = e.id().filter(|s| !s.is_empty());
+            let nm = if e.is_html() { e.attr("name").filter(|s| !s.is_empty()) } else { None };
+            if let Some(k) = id {
+                map.entry(k.to_owned())
+                    .and_modify(|entry| {
+                        if entry.0 != n {
+                            entry.1 = true;
+                        }
+                    })
+                    .or_insert((n, false));
+            }
+            if let Some(k) = nm {
+                if Some(k) != id {
+                    map.entry(k.to_owned())
+                        .and_modify(|entry| {
+                            if entry.0 != n {
+                                entry.1 = true;
+                            }
+                        })
+                        .or_insert((n, false));
+                }
+            }
+        }
+        let res = map.get(name).copied();
+        *self.named_cache.borrow_mut() = Some((members, map));
+        res
+    }
+    fn named(&self, name: &str) -> Option<NodeId> {
+        self.named_in_collection(name).map(|(first, _)| first)
     }
     /// The supported property names (DOM, HTMLCollection): of each element
     /// in tree order its non-empty `id`, then its non-empty `name` when it is
@@ -638,7 +799,7 @@ impl JsClass for HtmlCollection {
         def.pure_method("item", 1, |s, c, a| {
             a.require(1, "HTMLCollection.item")?;
             let i = to_u32(a.get(0))? as usize;
-            let id = c.with_items(|v| v.get(i).copied());
+            let id = c.get_index(i);
             match id {
                 Some(id) => Ok(wrap_node(s, &c.root.page, id)?.value()),
                 None => Ok(s.null()),
@@ -652,7 +813,7 @@ impl JsClass for HtmlCollection {
                 None => Ok(s.null()),
             }
         });
-        def.indexed(|s, c, i| match c.with_items(|v| v.get(i as usize).copied()) {
+        def.indexed(|s, c, i| match c.get_index(i as usize) {
             Some(id) => Ok(Some(wrap_node(s, &c.root.page, id)?.value())),
             None => Ok(None),
         });
@@ -710,6 +871,7 @@ impl JsClass for HtmlAllCollection {
         def.unenumerable_property_names(|_s, c| Ok(all_supported_names(c)));
         def.indexed_iterator();
         def.legacy_platform_object();
+        def.masquerades_as_undefined();
         def.call(all_item);
     }
 }
@@ -756,6 +918,7 @@ fn all_named<'s>(s: &Scope<'s>, c: &CollectionData, name: &str) -> JsResult<Opti
                 root: NodeHold::new(&page, c.root.id)?,
                 kind: CollectionKind::AllNamed(name.to_owned()),
                 cache: RefCell::new((u64::MAX, Rc::default())),
+                named_cache: RefCell::new(None),
             };
             Ok(Some(s.wrap::<HtmlCollection>(data, None)?.value()))
         }
@@ -889,23 +1052,11 @@ impl JsClass for HtmlFormControlsCollection {
 }
 
 fn controls_named<'s>(s: &Scope<'s>, c: &CollectionData, name: &str) -> JsResult<Option<Value<'s>>> {
-    if name.is_empty() {
-        return Ok(None);
-    }
-    let items = c.items();
-    let matches: Vec<NodeId> = {
-        let dom = c.root.page.dom.borrow();
-        items
-            .iter()
-            .copied()
-            .filter(|&n| dom.element(n).is_ok_and(|e| e.id() == Some(name) || (e.is_html() && e.attr("name") == Some(name))))
-            .collect()
-    };
-    match matches[..] {
-        [] => Ok(None),
-        [one] => Ok(Some(wrap_node(s, &c.root.page, one)?.value())),
+    match c.named_in_collection(name) {
+        None => Ok(None),
+        Some((one, false)) => Ok(Some(wrap_node(s, &c.root.page, one)?.value())),
         // The listed elements are non-empty: `form_named` gives their RadioNodeList.
-        _ => form_named(s, &c.root.page, c.root.id, name),
+        Some((_, true)) => form_named(s, &c.root.page, c.root.id, name),
     }
 }
 
@@ -917,7 +1068,7 @@ impl JsClass for HtmlOptionsCollection {
     fn define(def: &mut ClassDef<Self>) {
         def.accessor(
             "length",
-            |s, c| Ok(s.number(c.root.page.dom.borrow().select_options(c.root.id).js()?.len() as f64)),
+            |s, c| Ok(s.number(c.with_items(|items| items.len()) as f64)),
             |_s, c, v| options_set_length(&c.root.page, c.root.id, v),
         );
         def.accessor(
@@ -1094,8 +1245,12 @@ pub fn collection<'s>(s: &Scope<'s>, page: &PageDom, root: NodeId, kind: Collect
         }
         kind => kind,
     };
-    let data =
-        CollectionData { root: NodeHold::new(&page, root)?, kind, cache: RefCell::new((u64::MAX, Rc::default())) };
+    let data = CollectionData {
+        root: NodeHold::new(&page, root)?,
+        kind,
+        cache: RefCell::new((u64::MAX, Rc::default())),
+        named_cache: RefCell::new(None),
+    };
     if options {
         s.wrap::<HtmlOptionsCollection>(data, key)
     } else if all {
@@ -1242,10 +1397,20 @@ impl JsClass for DomTokenList {
 
         def.pure_method("contains", 1, |s, t, a| {
             a.require(1, "DOMTokenList.contains")?;
-            let v = a.get(0);
-            Ok(s.boolean(t.contains(&str_of(&v)?)))
+            with_str(a.get(0), |tok| Ok(s.boolean(t.contains(tok))))
         });
         def.method("add", 0, |s, t, a| {
+            if a.len() == 1 {
+                return with_str(a.get(0), |tok| {
+                    check_token(tok)?;
+                    update_tokens!(t, |toks| {
+                        if !toks.contains(&tok) {
+                            toks.push(tok);
+                        }
+                    })?;
+                    Ok(s.undefined())
+                });
+            }
             let values: Vec<Value<'_>> = a.iter().collect();
             let args = values.iter().map(str_of).collect::<JsResult<Vec<_>>>()?;
             check_tokens(&args)?;
@@ -1259,6 +1424,13 @@ impl JsClass for DomTokenList {
             Ok(s.undefined())
         });
         def.method("remove", 0, |s, t, a| {
+            if a.len() == 1 {
+                return with_str(a.get(0), |tok| {
+                    check_token(tok)?;
+                    update_tokens!(t, |toks| toks.retain(|x| *x != tok))?;
+                    Ok(s.undefined())
+                });
+            }
             let values: Vec<Value<'_>> = a.iter().collect();
             let args = values.iter().map(str_of).collect::<JsResult<Vec<_>>>()?;
             check_tokens(&args)?;
@@ -1267,23 +1439,95 @@ impl JsClass for DomTokenList {
         });
         def.method("toggle", 1, |s, t, a| {
             a.require(1, "DOMTokenList.toggle")?;
-            let v = a.get(0);
-            let tok = str_of(&v)?;
-            check_token(&tok)?;
             let force = a.opt(1).filter(|v| !v.is_undefined()).map(|v| v.to_bool());
-            let present = t.contains(&tok);
-            let result = match (present, force) {
-                (true, None | Some(false)) => {
-                    update_tokens!(t, |toks| toks.retain(|x| *x != tok))?;
-                    false
+            with_str(a.get(0), |tok| {
+                check_token(tok)?;
+                // Single-borrow fast path for `element.classList.toggle(tok)`.
+                if t.attr == "class" {
+                    let mut dom = t.el.page.dom.borrow_mut();
+                    let (present, action) = match dom.element(t.el.id) {
+                        Ok(e) => {
+                            let classes = e.classes();
+                            let present = classes.iter().any(|c| &**c == tok);
+                            match (present, force) {
+                                (true, None | Some(false)) => {
+                                    // Fast-path removing the sole class token with zero allocations.
+                                    if classes.len() == 1 {
+                                        (false, Some(String::new()))
+                                    } else {
+                                        let mut out = String::new();
+                                        let mut seen: Vec<&str> = Vec::with_capacity(classes.len());
+                                        for c in classes {
+                                            let cs: &str = c;
+                                            if cs != tok && !seen.contains(&cs) {
+                                                if !out.is_empty() {
+                                                    out.push(' ');
+                                                }
+                                                out.push_str(cs);
+                                                seen.push(cs);
+                                            }
+                                        }
+                                        (false, Some(out))
+                                    }
+                                }
+                                (false, None | Some(true)) => {
+                                    if classes.is_empty() {
+                                        (true, None) // write `tok` directly below
+                                    } else {
+                                        let mut out = String::new();
+                                        let mut seen: Vec<&str> = Vec::with_capacity(classes.len() + 1);
+                                        for c in classes {
+                                            let cs: &str = c;
+                                            if !seen.contains(&cs) {
+                                                if !out.is_empty() {
+                                                    out.push(' ');
+                                                }
+                                                out.push_str(cs);
+                                                seen.push(cs);
+                                            }
+                                        }
+                                        if !out.is_empty() {
+                                            out.push(' ');
+                                        }
+                                        out.push_str(tok);
+                                        (true, Some(out))
+                                    }
+                                }
+                                (p, _) => return Ok(s.boolean(p)),
+                            }
+                        }
+                        Err(_) => return Ok(s.boolean(false)),
+                    };
+                    match action {
+                        Some(ref val) => dom.set_attribute_ns(t.el.id, None, "class", val).js()?,
+                        None => dom.set_attribute_ns(t.el.id, None, "class", tok).js()?,
+                    }
+                    return Ok(s.boolean(present));
                 }
-                (false, None | Some(true)) => {
-                    update_tokens!(t, |toks| toks.push(&tok))?;
-                    true
+                if let Some(force) = force {
+                    let present = t.contains(tok);
+                    if present == force {
+                        return Ok(s.boolean(present));
+                    }
+                    if force {
+                        update_tokens!(t, |toks| toks.push(tok))?;
+                    } else {
+                        update_tokens!(t, |toks| toks.retain(|x| *x != tok))?;
+                    }
+                    return Ok(s.boolean(force));
                 }
-                (p, _) => p,
-            };
-            Ok(s.boolean(result))
+                let mut result = false;
+                update_tokens!(t, |toks| {
+                    if let Some(pos) = toks.iter().position(|x| *x == tok) {
+                        toks.remove(pos);
+                        result = false;
+                    } else {
+                        toks.push(tok);
+                        result = true;
+                    }
+                })?;
+                Ok(s.boolean(result))
+            })
         });
         def.method("replace", 2, |s, t, a| {
             a.require(2, "DOMTokenList.replace")?;
@@ -1826,7 +2070,12 @@ impl JsClass for DomStringMap {
 pub fn dataset<'s>(s: &Scope<'s>, page: &PageDom, id: NodeId) -> JsResult<Object<'s>> {
     let key = coll_identity(page, 21, id);
     let real = match s.lookup_identity(key) {
-        Some(o) => o,
+        Some(o) => {
+            if let Some(proxy) = s.get_hidden(o, "__lpDatasetProxy")?.and_then(|v| v.as_object()) {
+                return Ok(proxy);
+            }
+            o
+        }
         None => {
             let page = page_rc(s)?;
             s.wrap::<DomStringMap>(StringMapData { el: NodeHold::new(&page, id)? }, Some(key))?
@@ -1835,9 +2084,12 @@ pub fn dataset<'s>(s: &Scope<'s>, page: &PageDom, id: NodeId) -> JsResult<Object
     let Some(wrap) = s.kept_value("dataset proxy").and_then(|v| v.as_object()) else {
         return Ok(real);
     };
-    wrap.call(None, &[real.value()])?
+    let proxy = wrap
+        .call(None, &[real.value()])?
         .as_object()
-        .ok_or_else(|| JsError::Type("dataset proxy produced no object".into()))
+        .ok_or_else(|| JsError::Type("dataset proxy produced no object".into()))?;
+    s.set_hidden(real, "__lpDatasetProxy", proxy.value())?;
+    Ok(proxy)
 }
 
 // ----- SVGStringList -----------------------------------------------------------

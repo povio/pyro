@@ -129,10 +129,10 @@ fn a_write_to_a_supported_property_fails_like_a_read_only_one() {
             ("kind(() => { 'use strict'; coll.id = 'x'; })", "TypeError"),
             ("[Reflect.set(coll, 0, 'x'), Reflect.set(coll, 'id', 'x'), Reflect.set(coll, 'free', 'x')].join('|')", "false|false|true"),
             // Nothing is left on the wrapper, whatever is asked first.
-            ("kind(() => { 'use strict'; coll[1] = 'x'; }) + '|' + coll[1] + '|' + own(coll)", "TypeError|20|0,1,free,id"),
-            ("kind(() => { 'use strict'; coll.id = 'x'; }) + '|' + own(coll)", "TypeError|0,1,free,id"),
+            ("kind(() => { 'use strict'; coll[1] = 'x'; }) + '|' + coll[1] + '|' + own(coll)", "TypeError|20|0,1,id,free"),
+            ("kind(() => { 'use strict'; coll.id = 'x'; }) + '|' + own(coll)", "TypeError|0,1,id,free"),
             ("kind(() => { 'use strict'; coll[1] = 'x'; }) + '|' + Object.keys(coll)", "TypeError|0,1,free"),
-            ("kind(() => { 'use strict'; coll[5] = 'x'; }) + '|' + (5 in coll) + '|' + own(coll)", "TypeError|false|0,1,free,id"),
+            ("kind(() => { 'use strict'; coll[5] = 'x'; }) + '|' + (5 in coll) + '|' + own(coll)", "TypeError|false|0,1,id,free"),
             ("kind(() => { 'use strict'; coll[5] = 'x'; }) + '|' + Object.getOwnPropertyDescriptor(coll, 5)", "TypeError|undefined"),
             ("kind(() => { 'use strict'; coll.id = 'x'; }) + '|' + JSON.stringify(Object.getOwnPropertyDescriptor(coll, 'id'))",
              r#"TypeError|{"value":7,"writable":false,"enumerable":false,"configurable":true}"#),
@@ -201,7 +201,7 @@ fn unenumerable_names_are_own_keys_that_enumeration_skips() {
             ("JSON.stringify(Object.getOwnPropertyDescriptor(coll, 'second'))",
              r#"{"value":2,"writable":false,"enumerable":false,"configurable":true}"#),
             // Not visible: a name the prototype chain has, an array index, an expando's name.
-            ("coll.name('item', 1); coll.name('7', 1); coll.expando = 1; coll.name('expando', 2); own(coll)", "0,1,expando,id,second"),
+            ("coll.name('item', 1); coll.name('7', 1); coll.expando = 1; coll.name('expando', 2); own(coll)", "0,1,id,second,expando"),
             ("coll.expando + '|' + typeof coll.item + '|' + coll[7]", "1|function|undefined"),
             // The class without the hook lists indices only.
             ("own(plain)", "0,1"),

@@ -345,6 +345,9 @@ fn ticks(us: u64, timescale: u32) -> u64 {
 }
 
 fn write_fragment(out: &mut Vec<u8>, tracks: &mut [Track], sequence: u32) {
+    let total_samples: usize = tracks.iter().map(|t| t.samples.len()).sum();
+    let total_data: usize = tracks.iter().flat_map(|t| &t.samples).map(|s| s.data.len()).sum();
+    out.reserve(total_data + total_samples * 12 + tracks.len() * 80 + 64);
     let moof_at = out.len();
     // Where each traf's `data_offset` sits in `out`, and how many sample bytes precede its data.
     let mut patches: Vec<(usize, usize)> = Vec::new();

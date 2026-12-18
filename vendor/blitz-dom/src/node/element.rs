@@ -303,7 +303,7 @@ pub(crate) static DEFAULT_NONE_BLOCK: Option<ServoArc<Locked<PropertyDeclaration
 
 impl ElementRareData {
     #[inline]
-    fn has_cloned_content(&self) -> bool {
+    pub(crate) fn has_any_image(&self) -> bool {
         !self.background_images.is_empty()
             || !self.mask_images.is_empty()
             || !self.border_images.is_empty()
@@ -313,8 +313,13 @@ impl ElementRareData {
             || !self.cursor_images.is_empty()
             || !self.content_cross_fade_images.is_empty()
             || self.content_image.is_some()
-            || self.content_image_options != Default::default()
             || self.source_image_request.is_some()
+    }
+
+    #[inline]
+    fn has_cloned_content(&self) -> bool {
+        self.has_any_image()
+            || self.content_image_options != Default::default()
             || self.template_contents.is_some()
             || self.style_attribute.is_some()
             || self.list_item_data.is_some()
@@ -445,6 +450,8 @@ pub struct LayoutData {
     /// pyro: how far down a table cell's content is laid out in its box: its row's baseline less its
     /// own, for a cell aligned on its row's baseline (`NodeFlags::HAS_TABLE_BASELINE_OFFSET`).
     pub table_baseline_offset: f32,
+    /// pyro: horizontal content shift for a cell spanning a collapsed column before its first visible column.
+    pub table_collapsed_offset: f32,
     /// pyro: a multi-column container's columns, from its last layout (`layout::multicol`). Read
     /// through `Node::column_fragments`, which ignores them once the box's style makes it no
     /// multi-column container.
@@ -488,6 +495,7 @@ impl LayoutData {
             collapsed_border: None,
             table_cell_index: u32::MAX,
             table_baseline_offset: 0.0,
+            table_collapsed_offset: 0.0,
             columns: None,
             subgrid: None,
             remembered_size: [None; 2],
@@ -1138,6 +1146,13 @@ impl ElementData {
     }
 
     #[inline]
+    pub(crate) fn is_potential_image_owner(&self) -> bool {
+        (self.name.ns == markup5ever::ns!(svg)
+            && matches!(&*self.name.local, "image" | "feImage" | "use"))
+            || self.rare().is_some_and(ElementRareData::has_any_image)
+    }
+
+    #[inline]
     pub fn math_fraction_bar(&self) -> Option<[f32; 2]> {
         self.rare().and_then(|r| r.math_fraction_bar)
     }
@@ -1771,6 +1786,8 @@ pub enum ImageData {
     Raster(RasterImageData),
     #[cfg(feature = "svg")]
     Svg(SvgImageData),
+    #[cfg(feature = "svg")]
+    InlineSvgPending(super::svg::SvgIntrinsicDimensions),
     None,
 }
 
@@ -1839,6 +1856,8 @@ impl std::fmt::Debug for SpecialElementData {
                 ImageData::Raster(_) => f.write_str("NodeSpecificData::Image(Raster)"),
                 #[cfg(feature = "svg")]
                 ImageData::Svg(_) => f.write_str("NodeSpecificData::Image(Svg)"),
+                #[cfg(feature = "svg")]
+                ImageData::InlineSvgPending(_) => f.write_str("NodeSpecificData::Image(InlineSvgPending)"),
                 ImageData::None => f.write_str("NodeSpecificData::Image(None)"),
             },
             SpecialElementData::Canvas(_) => f.write_str("NodeSpecificData::Canvas"),
@@ -1893,7 +1912,7 @@ pub enum Marker {
 #[derive(Clone)]
 pub enum ListItemLayoutPosition {
     Inside,
-    Outside(Box<parley::Layout<TextBrush>>),
+    Outside(std::sync::Arc<parley::Layout<TextBrush>>),
 }
 
 impl std::fmt::Debug for ListItemLayout {

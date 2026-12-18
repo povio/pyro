@@ -98,23 +98,131 @@ fn skip_block(css: &str) -> &str {
 /// A `size` declaration: its fixed size (`None`: `auto`, or an orientation) and whether it is important.
 fn size_declaration(declaration: &str) -> Option<(Option<(f64, f64)>, bool)> {
     let (property, value) = declaration.split_once(':')?;
-    if property.trim() != "size" {
+    if !property.trim().eq_ignore_ascii_case("size") {
         return None;
     }
-    let value = value.trim();
-    let (value, important) = match value.strip_suffix("!important") {
-        Some(value) => (value.trim(), true),
-        None => (value, false),
+    let (value, important) = split_important(value.trim());
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    let size = match parts.as_slice() {
+        [single] => named_page_size(single).or_else(|| length(single).map(|w| (w, w))),
+        [a, b] => {
+            if let (Some(w), Some(h)) = (length(a), length(b)) {
+                Some((w, h))
+            } else if let (Some((w, h)), Some(orient)) = (named_page_size(a), orientation(b)) {
+                Some(apply_orientation((w, h), orient))
+            } else if let (Some(orient), Some((w, h))) = (orientation(a), named_page_size(b)) {
+                Some(apply_orientation((w, h), orient))
+            } else {
+                None
+            }
+        }
+        _ => None,
     };
-    let mut parts = value.split_whitespace();
-    let size = parts.next().and_then(length).and_then(|width| {
-        let height = parts.next().map_or(Some(width), length)?;
-        parts.next().is_none().then_some((width, height))
-    });
     Some((size, important))
 }
 
+fn split_important(value: &str) -> (&str, bool) {
+    if value.len() >= 10 && value[value.len() - 10..].eq_ignore_ascii_case("!important") {
+        (value[..value.len() - 10].trim(), true)
+    } else {
+        (value, false)
+    }
+}
+
+fn orientation(token: &str) -> Option<bool> {
+    if token.eq_ignore_ascii_case("landscape") {
+        Some(true)
+    } else if token.eq_ignore_ascii_case("portrait") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn apply_orientation((w, h): (f64, f64), landscape: bool) -> (f64, f64) {
+    let is_landscape = w > h;
+    if landscape != is_landscape { (h, w) } else { (w, h) }
+}
+
+/// CSS Paged Media 3 named page sizes in CSS px (96 px/in).
+fn named_page_size(token: &str) -> Option<(f64, f64)> {
+    const MM: f64 = 96.0 / 25.4;
+    const IN: f64 = 96.0;
+    let (w, h) = match token.to_ascii_lowercase().as_str() {
+        "a5" => (148.0 * MM, 210.0 * MM),
+        "a4" => (210.0 * MM, 297.0 * MM),
+        "a3" => (297.0 * MM, 420.0 * MM),
+        "b5" => (176.0 * MM, 250.0 * MM),
+        "b4" => (250.0 * MM, 353.0 * MM),
+        "jis-b5" => (182.0 * MM, 257.0 * MM),
+        "jis-b4" => (257.0 * MM, 364.0 * MM),
+        "letter" => (8.5 * IN, 11.0 * IN),
+        "legal" => (8.5 * IN, 14.0 * IN),
+        "ledger" => (11.0 * IN, 17.0 * IN),
+        _ => return None,
+    };
+    Some((w, h))
+}
+
+/// `@page` margins (top, right, bottom, left in CSS px) for `name` under `print_media`.
+/// Sides not declared by any matching `@page` rule remain `None` so CDP margins apply.
+pub(crate) fn page_margins<'a>(
+    sheets: impl Iterator<Item = &'a str>,
+    name: Option<&str>,
+    print_media: bool,
+) -> [Option<f64>; 4] {
+    let mut winners: [Option<((bool, bool), f64)>; 4] = [None; 4];
+    for css in sheets {
+        each_page_rule(css, print_media, &mut |selector, block| {
+            let named = !selector.is_empty();
+            if named && Some(selector) != name {
+                return;
+            }
+            for decl in block.split(';') {
+                let Some((sides, important)) = margin_declaration(decl) else { continue };
+                let rank = (important, named);
+                for (i, val) in sides.into_iter().enumerate() {
+                    if let Some(px) = val {
+                        if winners[i].is_none_or(|(r, _)| rank >= r) {
+                            winners[i] = Some((rank, px));
+                        }
+                    }
+                }
+            }
+        });
+    }
+    winners.map(|w| w.map(|(_, px)| px))
+}
+
+fn margin_declaration(declaration: &str) -> Option<([Option<f64>; 4], bool)> {
+    let (property, value) = declaration.split_once(':')?;
+    let prop = property.trim().to_ascii_lowercase();
+    let (value, important) = split_important(value.trim());
+    match prop.as_str() {
+        "margin" => {
+            let vals: Option<Vec<f64>> = value.split_whitespace().map(length).collect();
+            let vals = vals?;
+            let [t, r, b, l] = match vals.as_slice() {
+                [a] => [*a, *a, *a, *a],
+                [v, h] => [*v, *h, *v, *h],
+                [t, h, b] => [*t, *h, *b, *h],
+                [t, r, b, l] => [*t, *r, *b, *l],
+                _ => return None,
+            };
+            Some(([Some(t), Some(r), Some(b), Some(l)], important))
+        }
+        "margin-top" => Some(([Some(length(value)?), None, None, None], important)),
+        "margin-right" => Some(([None, Some(length(value)?), None, None], important)),
+        "margin-bottom" => Some(([None, None, Some(length(value)?), None], important)),
+        "margin-left" => Some(([None, None, None, Some(length(value)?)], important)),
+        _ => None,
+    }
+}
+
 fn length(token: &str) -> Option<f64> {
+    if token == "0" {
+        return Some(0.0);
+    }
     let digits = token.find(|c: char| !(c.is_ascii_digit() || c == '.'))?;
     let value: f64 = token[..digits].parse().ok()?;
     let per_unit = match &token[digits..] {
@@ -232,5 +340,26 @@ mod tests {
         assert_eq!(page_name("page: section-__0001;"), Some("section-__0001"));
         assert_eq!(page_name("width:1px; page :x"), Some("x"));
         assert_eq!(page_name("page-break-after:always"), None);
+    }
+
+    #[test]
+    fn named_page_sizes_and_margins_parse() {
+        let mm = 96.0 / 25.4;
+        let a4 = fixed_page_size(["@page { size: A4; margin: 16mm; }"].into_iter(), None, true).unwrap();
+        assert!((a4.0 - 210.0 * mm).abs() < 1e-6 && (a4.1 - 297.0 * mm).abs() < 1e-6);
+        let a4_land = fixed_page_size(["@page { size: A4 landscape; }"].into_iter(), None, true).unwrap();
+        assert!((a4_land.0 - 297.0 * mm).abs() < 1e-6 && (a4_land.1 - 210.0 * mm).abs() < 1e-6);
+        let letter = fixed_page_size(["@page { size: letter; }"].into_iter(), None, true).unwrap();
+        assert!((letter.0 - 816.0).abs() < 1e-6 && (letter.1 - 1056.0).abs() < 1e-6);
+
+        let m = page_margins(["@page { size: A4; margin: 16mm; }"].into_iter(), None, true);
+        for side in m {
+            assert!((side.unwrap() - 16.0 * mm).abs() < 1e-6);
+        }
+        let m2 = page_margins(["@page { margin: 10mm 20mm; margin-left: 0; }"].into_iter(), None, true);
+        assert!((m2[0].unwrap() - 10.0 * mm).abs() < 1e-6);
+        assert!((m2[1].unwrap() - 20.0 * mm).abs() < 1e-6);
+        assert!((m2[2].unwrap() - 10.0 * mm).abs() < 1e-6);
+        assert_eq!(m2[3], Some(0.0));
     }
 }

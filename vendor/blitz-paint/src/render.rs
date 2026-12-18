@@ -312,6 +312,9 @@ pub struct BlitzDomPainter<'dom, 'a> {
     /// pyro: the element whose negative `z-index` children are painted before its clip, each in
     /// it unless it escapes it (`ElementCx::escapes_own_clip`).
     pub(crate) neg_z_outside_clip_of: std::cell::Cell<Option<NodeId>>,
+    /// pyro: `(first_line_root, first_line_id)` inherited into a float nested inside an inline
+    /// element on the first line of `first_line_root`.
+    pub(crate) inherited_first_line: std::cell::Cell<Option<(NodeId, NodeId)>>,
     /// pyro: the element whose positioned-level children (and those with a positive `z-index`)
     /// are being left for after its outline (`ElementCx::defers_positioned`).
     pub(crate) positioned_after_outline_of: std::cell::Cell<Option<NodeId>>,
@@ -478,6 +481,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             escape_owner: std::cell::Cell::new(None),
             neg_z_outside_clip_of: std::cell::Cell::new(None),
             positioned_after_outline_of: std::cell::Cell::new(None),
+            inherited_first_line: std::cell::Cell::new(None),
             three_d: Default::default(),
             device_pixels: None,
             custom_widget_scenes,
@@ -756,7 +760,17 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             let node = &tree[id];
             // An element not rendered (its own or an ancestor's `display:
             // none`, or inside a replaced / table-column ancestor that builds
-            // no child boxes) has no backdrop either.
+            // no child boxes) has no backdrop either, except when kept in the
+            // top layer for a discrete `overlay` transition without a `display`
+            // transition (leaving via `TOPMOST_MODAL` while no longer `:modal`
+            // or `:popover-open`).
+            let leaving_overlay = self.dom.is_leaving_top_layer_overlay(id);
+            if leaving_overlay
+                && node.primary_styles().is_some()
+                && node.parent.is_none_or(|p| self.rendered(p))
+            {
+                self.paint_backdrop(scene, id);
+            }
             if matches!(node.taffy_display(), taffy::Display::None)
                 || node.primary_styles().is_none()
                 || !self.rendered(id)
@@ -766,7 +780,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             {
                 continue;
             }
-            self.paint_backdrop(scene, id);
+            if !leaving_overlay {
+                self.paint_backdrop(scene, id);
+            }
             // The root element paints where the document pass would have
             // put it (`render_element` applies its own location, transform
             // and scroll); anything else is hoisted to the root element.
@@ -2662,6 +2678,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 // Offset cx.transform in order to draw our contents scrolled (content_position stays
                 // relative to the element's own origin).
                 cx.transform = self.scrolled_transform(node, cx.transform);
+                let collapsed_offset = node.layout_data().table_collapsed_offset;
+                if collapsed_offset != 0.0 {
+                    cx.transform = cx.transform * Affine::translate((f64::from(collapsed_offset) * self.scale, 0.0));
+                }
                 // pyro: an `<svg>` paints whatever its own visibility: what in it is visible
                 // (`visibility: visible` on a child, a filter's region) is (usvg drops the hidden
                 // shapes; WPT filter-effects `svg-visibility-hidden-element-with-filter-002`).
@@ -4786,14 +4806,11 @@ fn truncate_line_at_soft_wrap(
                         || text.get(cluster.text_range()).is_some_and(|s| s == "\u{1680}")
                         || cluster.is_hard_line_break()
                         || advance <= 0.0;
-                    // (Without soft wrapping, a `<wbr>` (U+200B) still is one, as Chromium has it;
-                    // the wrapping of the cluster before the opportunity, the one the line would
-                    // break after, decides: WPT css-overflow `line-clamp/block-ellipsis-027`.)
+                    // (The wrapping of the cluster before the opportunity, the one the line would
+                    // break after, decides: WPT css-overflow `line-clamp/block-ellipsis-027`, `-015`.)
                     let start = cluster.text_range().start;
                     let wraps_here = wraps && cluster.previous_logical().is_none_or(|before| before.wraps());
-                    let opportunity = (cluster.is_soft_wrap_opportunity()
-                        && (wraps_here || text.get(..start).is_some_and(|before| before.ends_with('\u{200B}'))))
-                    .then_some(start);
+                    let opportunity = (cluster.is_soft_wrap_opportunity() && wraps_here).then_some(start);
                     atoms.push((start as f64, x, x + advance, space, opportunity, cluster.text_range().end));
                     x += advance;
                 }
@@ -6267,7 +6284,15 @@ impl ElementCx<'_, '_> {
                         let outer_cut = std::mem::replace(&mut draw_text_context.cut, *cut);
                         draw_text_context.text_shift = text_shift;
                         draw_text_context.line_tops = tops;
-                        draw_text_context.first_line = text_layout.first_line;
+                        let (fl, fl_root) = match text_layout.first_line {
+                            Some(fl) => (Some(fl), None),
+                            None => match self.context.inherited_first_line.get() {
+                                Some((root, fl)) => (Some(fl), Some(root)),
+                                None => (None, None),
+                            },
+                        };
+                        draw_text_context.first_line = fl;
+                        draw_text_context.first_line_root = fl_root;
                         crate::text::stroke_text(
                             scene,
                             std::iter::once(line),
@@ -6283,6 +6308,7 @@ impl ElementCx<'_, '_> {
                         draw_text_context.text_shift = 0.0;
                         draw_text_context.line_tops = None;
                         draw_text_context.first_line = None;
+                        draw_text_context.first_line_root = None;
                         draw_text_context.cut = outer_cut;
                     }
                 }
@@ -6331,7 +6357,15 @@ impl ElementCx<'_, '_> {
             let mut draw_text_context = self.context.draw_text_context.borrow_mut();
             draw_text_context.text_shift = text_shift;
             draw_text_context.line_tops = tops;
-            draw_text_context.first_line = text_layout.first_line;
+            let (fl, fl_root) = match text_layout.first_line {
+                Some(fl) => (Some(fl), None),
+                None => match self.context.inherited_first_line.get() {
+                    Some((root, fl)) => (Some(fl), Some(root)),
+                    None => (None, None),
+                },
+            };
+            draw_text_context.first_line = fl;
+            draw_text_context.first_line_root = fl_root;
             let options = TextPaintOptions {
                 scale: self.scale,
                 brush_override: None,
@@ -6492,6 +6526,7 @@ impl ElementCx<'_, '_> {
             draw_text_context.text_shift = 0.0;
             draw_text_context.line_tops = None;
             draw_text_context.first_line = None;
+            draw_text_context.first_line_root = None;
             drop(draw_text_context);
             // pyro: ruby annotations and emphasis marks, over the text of each line.
             if !text_layout.annotations.is_empty() {
@@ -8524,6 +8559,8 @@ impl ElementCx<'_, '_> {
         {
             return;
         }
+        let saved_fl = self.float_inherited_first_line(child_id)
+            .map(|inherited| self.context.inherited_first_line.replace(Some(inherited)));
         match self.context.early_break_action(child_id) {
             EarlyBreakAction::None | EarlyBreakAction::EnterAncestor => {
                 self.draw_paint_child_eb(scene, child_id, parent_style_transform, clip_rect);
@@ -8549,6 +8586,9 @@ impl ElementCx<'_, '_> {
                 self.context.layer_manager.maybe_pop_layer(scene, pushed);
                 *self.context.early_break_clip.borrow_mut() = saved;
             }
+        }
+        if let Some(prev) = saved_fl {
+            self.context.inherited_first_line.set(prev);
         }
     }
 
@@ -9359,6 +9399,50 @@ impl ElementCx<'_, '_> {
         self.draw_marker(scene, content_position);
         self.draw_inline_layout(scene, content_position);
         self.context.layer_manager.maybe_pop_layer(scene, eb_inline);
+    }
+
+    /// pyro: `(first_line_root, first_line_id)` when `child_id` is a float nested inside an
+    /// inline element on the first line of its nearest block container ancestor. Direct float
+    /// children of a block container are excluded (CSS 2.1 §5.12.1).
+    fn float_inherited_first_line(&self, child_id: NodeId) -> Option<(NodeId, NodeId)> {
+        let dom = self.context.dom.as_ref();
+        let tree = dom.tree();
+        let child = tree.get(child_id)?;
+        let is_float = child.primary_styles().is_some_and(|s| s.clone_float().is_floating());
+        if !is_float {
+            return None;
+        }
+        let immediate_parent = child.parent?;
+        let mut cur = Some(immediate_parent);
+        let mut stepped_inline = false;
+        while let Some(id) = cur {
+            let node = tree.get(id)?;
+            if node
+                .primary_styles()
+                .map(|s| s.clone_display())
+                .is_some_and(|d| d.is_inline_flow() || d.is_ruby_type() || d.is_contents())
+            {
+                stepped_inline = true;
+                cur = node.parent;
+            } else {
+                break;
+            }
+        }
+        let block_id = cur.filter(|_| stepped_inline)?;
+        let block_el = tree.get(block_id)?.element_data()?;
+        let text_layout = block_el.inline_layout_data.as_deref();
+        let fl_id = text_layout.and_then(|tl| tl.first_line).or_else(|| block_el.first_line())?;
+        let on_line_0 = match text_layout.and_then(|tl| tl.layout.lines().next().map(|l| (tl, l))) {
+            None => true,
+            Some((tl, line)) => {
+                let line_0_end = line.text_range().end;
+                tl.layout
+                    .inline_boxes()
+                    .find(|b| b.id == child_id.as_u64())
+                    .map_or_else(|| tl.layout.len() <= 1, |b| b.index <= line_0_end)
+            }
+        };
+        on_line_0.then_some((block_id, fl_id))
     }
 
     fn draw_after_flow_foreground(&self, scene: &mut impl PaintScene, parent_style_transform: Affine, clip_rect: Rect, content_position: Point, outer_outlines: bool) {
@@ -12267,12 +12351,9 @@ mod svg_subdoc_tests {
             m.append_children(root_id, &[html]);
             obj
         };
-        doc.get_node_mut(obj_id)
-            .unwrap()
-            .element_data_mut()
-            .unwrap()
-            .set_sub_document(Box::new(sub));
+        doc.set_sub_document(obj_id, Box::new(sub));
         doc.resolve(0.0);
+        doc.ensure_inline_svgs();
 
         let widgets = CustomWidgetSceneMap::default();
         let painter = BlitzDomPainter::new(&doc, 1.0, 200, 200, 0.0, 0.0, &widgets);

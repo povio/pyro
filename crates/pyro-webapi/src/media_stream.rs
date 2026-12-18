@@ -46,6 +46,7 @@ where
         "BrowserCaptureMediaStreamTrack",
         "MediaStreamTrackProcessor",
         "MediaStreamTrackGenerator",
+        "MediaStreamTrackHandle",
     );
 }
 
@@ -64,8 +65,16 @@ where
         "MediaStreamTrackAudioStats",
         "MediaStreamTrackProcessor",
         "MediaStreamTrackGenerator",
+        "MediaStreamTrackHandle",
         "VideoTrackGenerator",
     );
+}
+
+pub(crate) fn define_legacy_generator_global<W: JsClass>(def: &mut ClassDef<W>)
+where
+    W::Data: WindowHost,
+{
+    lazy_globals!(def, MODULE, "MediaStreamTrackGenerator");
 }
 
 #[derive(Clone, Copy)]
@@ -401,6 +410,15 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     let native = s.object();
     let active = s.function("active", |s, _, _| Ok(s.boolean(crate::target::page_of(s)?.is_fully_active())))?;
     native.set_atom("active", active.value())?;
+    let close_writable = s.function("closeWritable", |s, _, args| {
+        let page = crate::target::page_of(s)?;
+        let m = crate::streams::module(s, &page)?;
+        if let Some(f) = m.get_atom("closeWritable")?.as_object() {
+            return f.call(None, &[args.get(0)]);
+        }
+        Ok(s.undefined())
+    })?;
+    native.set_atom("closeWritable", close_writable.value())?;
     let note_track = s.function("noteTrack", |s, _, a| {
         if let Ok(page) = crate::target::page_of(s) {
             let delta = a.get(0).to_number().unwrap_or(1.0) as isize;
@@ -416,6 +434,11 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     native.set_atom("now", now.value())?;
     let fake = s.function("fakeDevices", |s, _, _| Ok(s.boolean(crate::media_devices::fake_devices())))?;
     native.set_atom("fakeDevices", fake.value())?;
+    let device_salt = s.function("deviceSalt", |s, _, _| {
+        let page = crate::target::page_of(s)?;
+        Ok(s.string(&crate::media_devices::origin_device_salt(&page.origin_key())))
+    })?;
+    native.set_atom("deviceSalt", device_salt.value())?;
     // policy(feature): whether the document's permissions policy lets it use `feature` (`camera`,
     // `microphone`); a refusal is also reported (`crate::permissions_policy::check_feature`).
     let policy = s.function("policy", |s, _, args| {

@@ -707,6 +707,9 @@ pub(crate) struct DrawTextContext {
     /// its content were in an inline box of that style, the elements on it with their styles on
     /// the first line (`BaseDocument::first_line_style`, found once per `stroke_text`).
     pub(crate) first_line: Option<NodeId>,
+    /// pyro: when `first_line` is inherited from an outer `::first-line` block into a float
+    /// nested inside an inline element on that first line, the outer block's `NodeId`.
+    pub(crate) first_line_root: Option<NodeId>,
     /// pyro: when `Some(true)`, only draw the first line (`text_range().start == 0`); when
     /// `Some(false)`, only draw subsequent lines.
     pub(crate) line_filter: Option<bool>,
@@ -1778,6 +1781,7 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
         run_filter,
         positioned_pass,
         first_line,
+        first_line_root,
         line_filter,
         first_line_styles,
         highlighting,
@@ -1803,9 +1807,11 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
     let line_filter = *line_filter;
     // pyro: the first line of the root's layout (an ellipsis has none), and its styles.
     let first_line = (*first_line).filter(|_| layout.is_some());
+    let first_line_root = *first_line_root;
+    let fl_root = first_line_root.unwrap_or(inline_root_id);
     // Where its box goes on a run's path: inside the root, or inside the element an anonymous
     // root's content is in (`BaseDocument::first_line_parent`).
-    let first_line_parent = first_line.map(|_| doc.first_line_parent(inline_root_id));
+    let first_line_parent = first_line.map(|_| doc.first_line_parent(fl_root));
     first_line_styles.clear();
     let mut stack_first_line = false;
     let highlighting = *highlighting;
@@ -1849,7 +1855,7 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
             continue;
         }
         // pyro: the first line has the `::first-line` box in its stack (see below).
-        let on_first_line = first_line.filter(|_| line.text_range().start == 0);
+        let on_first_line = first_line.filter(|_| first_line_root.is_some() || line.text_range().start == 0);
         if on_first_line.is_some() != stack_first_line {
             stack.clear();
             stack_first_line = on_first_line.is_some();
@@ -2010,12 +2016,15 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
             }
             path_scratch.reverse();
             // pyro: on the first line, the `::first-line` box is inside the root, around the rest.
-            if let Some(first_line) = on_first_line
-                && let Some(index) = path_scratch
+            if let Some(first_line) = on_first_line {
+                if first_line_root.is_some() {
+                    path_scratch.insert(0, first_line);
+                } else if let Some(index) = path_scratch
                     .iter()
                     .position(|&id| id == inline_root_id || Some(id) == first_line_parent)
-            {
-                path_scratch.insert(index + 1, first_line);
+                {
+                    path_scratch.insert(index + 1, first_line);
+                }
             }
 
             let shared = stack
@@ -2026,8 +2035,8 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
             stack.truncate(shared);
             for &node_id in &path_scratch[shared..] {
                 // pyro: on the first line, each with its style there.
-                let first_line_style = on_first_line.filter(|_| node_id != inline_root_id).and_then(|first_line| {
-                    doc.first_line_style(inline_root_id, first_line, node_id, first_line_styles)
+                let first_line_style = on_first_line.filter(|_| node_id != fl_root).and_then(|first_line| {
+                    doc.first_line_style(fl_root, first_line, node_id, first_line_styles)
                 });
                 stack.push(match first_line_style {
                     Some(style) => decoration_entry_of(node_id, &style),
@@ -2394,13 +2403,13 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
                             })
                         }
                         None => skew_angle
-                            .map(|angle| Affine::skew(angle.to_radians().tan() as f64, 0.0)),
+                            .map(|angle| Affine::skew(-angle.to_radians().tan() as f64, 0.0)),
                     };
                     (transform * shift, glyph_xform)
                 }
                 None => (
                     transform,
-                    skew_angle.map(|angle| Affine::skew(angle.to_radians().tan() as f64, 0.0)),
+                    skew_angle.map(|angle| Affine::skew(-angle.to_radians().tan() as f64, 0.0)),
                 ),
             };
             let transform = if relative {
@@ -3303,7 +3312,7 @@ fn draw_glyph_run_slice<S: PaintScene>(
     let synthesis = run.synthesis();
     let glyph_xform = synthesis
         .skew()
-        .map(|angle| Affine::skew(angle.to_radians().tan() as f64, 0.0));
+        .map(|angle| Affine::skew(-angle.to_radians().tan() as f64, 0.0));
     let embolden = if FONT_EMBOLDEN_ENABLED {
         font_embolden(font_size as f64, color, transform)
     } else {
@@ -3383,7 +3392,7 @@ fn draw_glyph_run_spaced<S: PaintScene>(
     let synthesis = run.synthesis();
     let glyph_xform = synthesis
         .skew()
-        .map(|angle| Affine::skew(angle.to_radians().tan() as f64, 0.0));
+        .map(|angle| Affine::skew(-angle.to_radians().tan() as f64, 0.0));
     let embolden = if FONT_EMBOLDEN_ENABLED {
         font_embolden(font_size as f64, color, transform)
     } else {

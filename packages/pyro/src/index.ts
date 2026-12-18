@@ -23,8 +23,11 @@
 // `connect()` to `lp.wsEndpoint` and `adopt()` them (or `page({ as })` them
 // directly) instead of booting their own.
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { mkdirSync } from 'node:fs';
 import { open, rm, type FileHandle } from 'node:fs/promises';
 import { createServer } from 'node:net';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { resolveBinary } from './binary.js';
 import { localeScript } from './locale.js';
 import { Cdp, CdpError } from './cdp.js';
@@ -335,13 +338,26 @@ export class Pyro {
    */
   static async launch(opts: ConnectOptions & { bin?: string; args?: string[]; env?: Record<string, string>; stderr?: 'inherit' | 'ignore' } = {}): Promise<Pyro> {
     const port = await freePort();
+    const env: Record<string, string | undefined> = { ...process.env, ...opts.env, PYRO_PARENT_PID: String(process.pid) };
+    const rawCache = env.PYRO_BYTECODE_CACHE?.trim().toLowerCase();
+    if (rawCache === '0' || rawCache === 'off' || rawCache === 'false' || rawCache === '') {
+      delete env.PYRO_BYTECODE_CACHE;
+    } else if (
+      env.PYRO_BYTECODE_CACHE === undefined &&
+      process.platform !== 'win32' &&
+      !(process.platform === 'darwin' && process.arch === 'x64') &&
+      !opts.args?.some((a) => a === '--bytecode-cache' || a.startsWith('--bytecode-cache='))
+    ) {
+      const cacheDir = defaultBytecodeCacheDir();
+      if (cacheDir) env.PYRO_BYTECODE_CACHE = cacheDir;
+    }
     const child = spawn(opts.bin ?? resolveBinary(), ['serve', '--host', '127.0.0.1', '--port', String(port), ...(opts.args ?? [])], {
       stdio: ['ignore', 'ignore', opts.stderr ?? 'inherit'],
       detached: process.platform !== 'win32',
       // `serve --parent-pid`: a runner may stop this process without running
       // its exit handlers (bun test --parallel workers), and the browser's
       // process group would outlive it.
-      env: { ...process.env, ...opts.env, PYRO_PARENT_PID: String(process.pid) },
+      env,
     });
     let spawnError: Error | undefined;
     child.once('error', (error) => { spawnError = error; });
@@ -568,13 +584,14 @@ export class Pyro {
     if (entry.failed) throw entry.failed;
     const deadline = Date.now() + timeoutMs;
     if (this.fork) {
-      // A new connection is a fork of the template as it is now.
-      for (;;) {
-        const cdp = await Cdp.open(this.forkUrl(entry.ids[0]));
-        const { pages } = await cdp.send('Pyro.preparedPages').finally(() => cdp.close());
-        if (pages.some((p: { profileId: number; ready: boolean }) => p.profileId === entry.ids![0] && p.ready)) return;
+      // A new connection is a fork of the template as it is now. Poll the
+      // template's status on `this.cdp` instead of opening/closing a fork per tick.
+      for (let pause = 1; ; pause = Math.min(pause * 2, 10)) {
+        const { state, error } = await this.cdp.send('Pyro.preparedProfileStatus', { profileId: entry.ids[0] });
+        if (state === 'ready') return;
+        if (state === 'failed') throw setupError(name, error ?? 'setup failed');
         if (Date.now() > deadline) throw new Error(`no booted page for ${name} after ${timeoutMs} ms`);
-        await new Promise((r) => setTimeout(r, 10));
+        await new Promise((r) => setTimeout(r, pause));
       }
     }
     await Promise.all(
@@ -722,16 +739,18 @@ async function freshPage(conn: Conn, entry?: ProfileEntry, extra: string[] = [])
   const { browserContextId } = await cdp.send('Target.createBrowserContext', contextParams(entry?.profile));
   const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', browserContextId });
   const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+  const setup: Promise<unknown>[] = [];
   const cookies = entry?.profile.cookies?.map((c) => profileCdpCookie(c, entry.profile.url));
-  if (cookies?.length) await cdp.send('Network.setCookies', { cookies }, sessionId);
+  if (cookies?.length) setup.push(cdp.send('Network.setCookies', { cookies }, sessionId));
   for (const source of [...(entry?.scripts ?? []), ...extra]) {
-    await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source }, sessionId);
+    setup.push(cdp.send('Page.addScriptToEvaluateOnNewDocument', { source }, sessionId));
   }
   const v = entry?.profile.viewport;
-  if (v) await cdp.send('Emulation.setDeviceMetricsOverride', { ...v, deviceScaleFactor: 1, mobile: false }, sessionId);
+  if (v) setup.push(cdp.send('Emulation.setDeviceMetricsOverride', { ...v, deviceScaleFactor: 1, mobile: false }, sessionId));
   const { locale, timezoneId } = emulationParams(entry?.profile);
-  if (locale !== undefined) await cdp.send('Emulation.setLocaleOverride', { locale }, sessionId);
-  if (timezoneId !== undefined) await cdp.send('Emulation.setTimezoneOverride', { timezoneId }, sessionId);
+  if (locale !== undefined) setup.push(cdp.send('Emulation.setLocaleOverride', { locale }, sessionId));
+  if (timezoneId !== undefined) setup.push(cdp.send('Emulation.setTimezoneOverride', { timezoneId }, sessionId));
+  if (setup.length) await Promise.all(setup);
   return new Page(conn, sessionId, targetId, browserContextId);
 }
 
@@ -878,6 +897,17 @@ export class Page {
 
   async [Symbol.asyncDispose](): Promise<void> {
     this.close();
+  }
+}
+
+function defaultBytecodeCacheDir(): string | undefined {
+  const base = process.env.XDG_CACHE_HOME || join(homedir(), process.platform === 'darwin' ? 'Library/Caches' : '.cache');
+  const dir = join(base, 'pyro', 'bytecode-cache');
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return dir;
+  } catch {
+    return undefined;
   }
 }
 

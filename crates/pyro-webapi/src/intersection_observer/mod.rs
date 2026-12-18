@@ -10,7 +10,7 @@ use rustc_hash::FxHashMap;
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const CALLBACK: &str = "__lpIntersectionCallback";
@@ -33,6 +33,8 @@ pub(crate) struct BindingState {
     stamp: Cell<Option<Stamp>>,
     queued: Cell<bool>,
     origin: Cell<Option<Instant>>,
+    next_measure: Cell<Option<Instant>>,
+    wake_queued: Cell<bool>,
 }
 impl BindingState {
     pub(crate) fn has_observers(&self) -> bool {
@@ -42,6 +44,9 @@ impl BindingState {
     pub(crate) fn is_quiet(&self, page: &PageDom, dom: &pyro_dom::Dom) -> bool {
         if !self.has_observers() {
             return true;
+        }
+        if self.wake_queued.get() {
+            return false;
         }
         if !matches!(page.container(), crate::page::FrameContainer::Top) {
             return false;
@@ -56,7 +61,7 @@ impl BindingState {
         }
         let observers = self.observers.borrow();
         for observer in observers.iter().filter_map(Weak::upgrade) {
-            if observer.targets.borrow().iter().any(|t| !std::ptr::eq(t.node.page.as_ptr(), page)) {
+            if observer.targets.borrow().iter().flatten().any(|t| !std::ptr::eq(t.node.page.as_ptr(), page)) {
                 return false;
             }
             if !self.queued.get() && !observer.records.borrow().is_empty() {
@@ -121,7 +126,8 @@ pub struct Observer {
     id: u64,
     live: Cell<bool>,
     options: options::Options,
-    targets: RefCell<Vec<Observation>>,
+    targets: RefCell<Vec<Option<Observation>>>,
+    target_index: RefCell<FxHashMap<(usize, NodeId), usize>>,
     records: RefCell<Vec<PendingEntry>>,
     /// When (ms since the page origin) the last entry of a tracking observer was queued, for `delay`.
     last_queued: Cell<Option<f64>>,
@@ -133,7 +139,7 @@ impl Observer {
         self.page.upgrade().filter(|p| !p.is_disposed() && self.live.get()).ok_or(JsError::ContextDestroyed)
     }
     fn reconcile(&self, page: &PageDom) -> JsResult<()> {
-        if self.targets.borrow().is_empty() && self.records.borrow().is_empty() {
+        if self.target_index.borrow().is_empty() && self.records.borrow().is_empty() {
             let old = page.intersections.pins.borrow_mut().remove(&self.id);
             drop(old);
         } else if !page.intersections.pins.borrow().contains_key(&self.id) {
@@ -183,6 +189,7 @@ impl JsClass for IntersectionObserver {
                 live: Cell::new(true),
                 options,
                 targets: RefCell::new(Vec::new()),
+                target_index: RefCell::new(FxHashMap::default()),
                 records: RefCell::new(Vec::new()),
                 last_queued: Cell::new(None),
                 retry: Cell::new(false),
@@ -232,10 +239,15 @@ impl JsClass for IntersectionObserver {
             args.require(1, "IntersectionObserver.observe")?;
             let (target_page, id) = o.node(s, args.get(0))?;
             let page = o.page()?;
-            if !o.targets.borrow().iter().any(|t| t.node.is(&target_page, id)) {
+            let key = (Rc::as_ptr(&target_page) as usize, id);
+            if !o.target_index.borrow().contains_key(&key) {
                 let node = NodeLease::new(&target_page, id)?;
-                o.targets.borrow_mut().push(Observation { node, previous: None });
+                let mut targets = o.targets.borrow_mut();
+                let slot = targets.len();
+                targets.push(Some(Observation { node, previous: None }));
+                o.target_index.borrow_mut().insert(key, slot);
                 page.intersections.stamp.set(None);
+                drop(targets);
                 o.reconcile(&page)?;
             }
             Ok(s.undefined())
@@ -244,13 +256,35 @@ impl JsClass for IntersectionObserver {
             args.require(1, "IntersectionObserver.unobserve")?;
             let (target_page, id) = o.node(s, args.get(0))?;
             let page = o.page()?;
-            o.targets.borrow_mut().retain(|t| !t.node.is(&target_page, id));
+            let key = (Rc::as_ptr(&target_page) as usize, id);
+            let removed = o.target_index.borrow_mut().remove(&key);
+            if let Some(slot) = removed {
+                let compact_targets = {
+                    let mut targets = o.targets.borrow_mut();
+                    targets[slot] = None;
+                    let live_len = o.target_index.borrow().len();
+                    if targets.len() > 64 && live_len.saturating_mul(2) <= targets.len() {
+                        let mut compacted = Vec::with_capacity(live_len);
+                        let mut index = o.target_index.borrow_mut();
+                        index.clear();
+                        for obs in targets.drain(..).flatten() {
+                            let k = (obs.node.page.as_ptr() as usize, obs.node.id);
+                            index.insert(k, compacted.len());
+                            compacted.push(Some(obs));
+                        }
+                        *targets = compacted;
+                    }
+                    targets.len()
+                };
+                let _ = compact_targets;
+            }
             o.reconcile(&page)?;
             Ok(s.undefined())
         });
         def.method("disconnect", 0, |s, o, _| {
             let page = o.page()?;
             o.targets.borrow_mut().clear();
+            o.target_index.borrow_mut().clear();
             o.reconcile(&page)?;
             Ok(s.undefined())
         });
@@ -316,8 +350,34 @@ pub(crate) fn has_observers(page: &PageDom) -> bool {
     !page.intersections.observers.borrow().is_empty()
 }
 
+/// Runs intersection observation at a rendering opportunity (`run_animation_frame`),
+/// bypassing inter-task throttling so rAF-driven observers always see current geometry.
+pub fn after_frame(page: &PageDom) {
+    page.intersections.next_measure.set(None);
+    after_task(page);
+}
+
 pub fn after_task(page: &PageDom) {
     if page.is_disposed() {
+        return;
+    }
+    let (has_observers, tracks_visibility) = {
+        let observers = page.intersections.observers.borrow();
+        let mut has = false;
+        let mut tracks = false;
+        for o in observers.iter().filter_map(Weak::upgrade) {
+            if o.live.get() {
+                has = true;
+                if o.options.track_visibility {
+                    tracks = true;
+                    break;
+                }
+            }
+        }
+        (has, tracks)
+    };
+    if !has_observers {
+        page.intersections.observers.borrow_mut().retain(|o| o.strong_count() > 0);
         return;
     }
     let Some(owner) = page.intersections.owner.borrow().upgrade() else { return };
@@ -325,16 +385,40 @@ pub fn after_task(page: &PageDom) {
     // Geometry that depends on another document's layout (a target in a
     // frame, or this document shown in one: the implicit root is the
     // top-level viewport) is measured after every task.
-    let has_observers = page.intersections.observers.borrow().iter().filter_map(Weak::upgrade).any(|o| o.live.get());
-    if has_observers {
-        owner.update_animations_pre_raf();
-    }
-    let animating = has_observers && page.moving_animation_frame_interval().is_some();
+    owner.update_animations_pre_raf();
+    let animating = if tracks_visibility {
+        page.moving_animation_frame_interval().is_some()
+    } else {
+        page.geometry_animation_frame_interval().is_some()
+    };
     let across = !matches!(page.container(), crate::page::FrameContainer::Top)
         || page.intersections.observers.borrow().iter().filter_map(Weak::upgrade).any(|o| {
-            o.targets.borrow().iter().any(|t| !std::ptr::eq(t.node.page.as_ptr(), page))
+            o.targets.borrow().iter().flatten().any(|t| !std::ptr::eq(t.node.page.as_ptr(), page))
         });
-    if page.intersections.stamp.replace(Some(stamp)) != Some(stamp) || across || animating {
+    let needs_measure = page.intersections.stamp.get() != Some(stamp) || across || animating;
+    if needs_measure {
+        // Like `resize_observer::after_task`, throttle repeated inter-task layout
+        // measurements to at most once per `max(16 ms, 2 * last_cost)` and schedule
+        // a wake so the final state is still delivered.
+        let now = Instant::now();
+        if let Some(next) = page.intersections.next_measure.get().filter(|&n| n > now) {
+            if !page.intersections.wake_queued.replace(true) {
+                let weak = Rc::downgrade(&owner);
+                page.post_delayed_task(
+                    next - now,
+                    Box::new(move || {
+                        if let Some(page) = weak.upgrade() {
+                            page.intersections.wake_queued.set(false);
+                            page.intersections.next_measure.set(None);
+                            after_task(&page);
+                        }
+                    }),
+                );
+            }
+            return;
+        }
+        let started = now;
+        page.intersections.stamp.set(Some(stamp));
         let observers: Vec<_> = page.intersections.observers.borrow().iter().filter_map(Weak::upgrade).collect();
         for observer in observers {
             if !observer.live.get() {
@@ -361,7 +445,7 @@ pub fn after_task(page: &PageDom) {
                     continue;
                 }
             }
-            for target in observer.targets.borrow_mut().iter_mut() {
+            for target in observer.targets.borrow_mut().iter_mut().flatten() {
                 let Some(target_page) = target.node.page.upgrade() else { continue };
                 // A target still in a document that has no browsing context (one `createHTMLDocument`
                 // made) is not observed yet: it has no initial entry (WPT target-in-detached-document).
@@ -389,6 +473,10 @@ pub fn after_task(page: &PageDom) {
             }
         }
         page.intersections.observers.borrow_mut().retain(|o| o.strong_count() > 0);
+        let cost = started.elapsed();
+        page.intersections
+            .next_measure
+            .set(Some(Instant::now() + (cost * 2).max(Duration::from_millis(16))));
         if animating {
             if let Some(hooks) = page.hooks() {
                 hooks.request_animation_frame();
@@ -477,6 +565,7 @@ pub(crate) fn cancel_realm(page: &PageDom, realm: RealmId) {
     for observer in observers {
         observer.live.set(false);
         observer.targets.borrow_mut().clear();
+        observer.target_index.borrow_mut().clear();
         observer.records.borrow_mut().clear();
         let old = page.intersections.pins.borrow_mut().remove(&observer.id);
         drop(old);

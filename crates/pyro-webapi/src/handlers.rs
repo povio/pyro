@@ -68,7 +68,7 @@ macro_rules! window_events {
         $callback!($($args)* [
             "afterprint", "beforeprint", "beforeunload", "gamepadconnected", "gamepaddisconnected",
             "hashchange", "languagechange", "message", "messageerror", "move",
-            "offline", "online", "orientationchange", "pagehide", "pagereveal", "pageshow", "pageswap", "popstate", "rejectionhandled",
+            "offline", "online", "openerchange", "orientationchange", "pagehide", "pagereveal", "pageshow", "pageswap", "popstate", "rejectionhandled",
             "storage", "unhandledrejection", "unload"
         ])
     };
@@ -119,11 +119,19 @@ macro_rules! handler_accessors {
 macro_rules! global_handler_accessors {
     ($def:expr, $get:expr, [$($ty:literal),* $(,)?]) => {
         $(
-            $def.global_accessor(
-                concat!("on", $ty),
-                |s, d| event_handler(s, $get(d), $ty),
-                |s, d, v| set_event_handler(s, $get(d), $ty, v),
-            );
+            if matches!($ty, "mouseenter" | "mouseleave") {
+                $def.global_lenient_accessor(
+                    concat!("on", $ty),
+                    |s, d| event_handler(s, $get(d), $ty),
+                    |s, d, v| set_event_handler(s, $get(d), $ty, v),
+                );
+            } else {
+                $def.global_accessor(
+                    concat!("on", $ty),
+                    |s, d| event_handler(s, $get(d), $ty),
+                    |s, d, v| set_event_handler(s, $get(d), $ty, v),
+                );
+            }
         )*
     };
 }
@@ -273,6 +281,15 @@ where
     C: JsClass<Data = crate::node::NodeData>,
 {
     window_reflecting_accessors!(def, ["blur", "error", "focus", "load", "resize", "scroll"]);
+    window_events!(window_reflecting_accessors!(def,));
+}
+
+/// `SVGSVGElement` (SVG 2 §5.1.1): `WindowEventHandlers` forward to the Window
+/// when the element's node document has a browsing context.
+pub(crate) fn define_window_handlers<C>(def: &mut ClassDef<C>)
+where
+    C: JsClass<Data = crate::node::NodeData>,
+{
     window_events!(window_reflecting_accessors!(def,));
 }
 

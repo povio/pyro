@@ -253,7 +253,20 @@ fn form_entries_with_charset(
                 out.push((name, EntryValue::Text(v)));
                 push_dirname(&dom, c, &mut out);
             }
-            _ if dom.is_form_associated(c) => crate::internals::face_entries(&dom, c, &mut out),
+            _ if dom.is_form_associated(c) => {
+                if dom.has_submit_behavior(c) {
+                    if Some(c) == submitter {
+                        if let Some(b) = page.submit_behaviors.borrow().get(&c) {
+                            let name = b.name.borrow();
+                            if !name.is_empty() {
+                                out.push((name.clone(), EntryValue::Text(b.value.borrow().clone())));
+                            }
+                        }
+                    }
+                } else {
+                    crate::internals::face_entries(&dom, c, &mut out);
+                }
+            }
             _ => {}
         }
     }
@@ -366,12 +379,28 @@ fn rand_u64() -> u64 {
 }
 
 fn attr_override(
+    page: &PageDom,
     dom: &Dom,
     form: NodeId,
     submitter: Option<NodeId>,
     form_attr: &str,
     sub_attr: &str,
 ) -> Option<String> {
+    if let Some(s) = submitter {
+        if let Some(b) = page.submit_behaviors.borrow().get(&s) {
+            let val = match sub_attr {
+                "formaction" => b.form_action.borrow().clone(),
+                "formenctype" => b.form_enctype.borrow().clone(),
+                "formmethod" => b.form_method.borrow().clone(),
+                "formtarget" => b.form_target.borrow().clone(),
+                _ => String::new(),
+            };
+            if !val.is_empty() {
+                return Some(val);
+            }
+            return dom.get_attribute(form, form_attr).ok().flatten().map(str::to_owned);
+        }
+    }
     submitter
         .and_then(|s| dom.get_attribute(s, sub_attr).ok().flatten().map(str::to_owned))
         .or_else(|| dom.get_attribute(form, form_attr).ok().flatten().map(str::to_owned))
@@ -388,8 +417,9 @@ fn form_encoding(dom: &Dom, form: NodeId) -> &'static Encoding {
 }
 
 /// Whether submitting `form` (from `submitter`) uses the dialog method.
-pub(crate) fn is_dialog_method(dom: &Dom, form: NodeId, submitter: Option<NodeId>) -> bool {
-    attr_override(dom, form, submitter, "method", "formmethod").is_some_and(|m| m.eq_ignore_ascii_case("dialog"))
+pub(crate) fn is_dialog_method(page: &PageDom, form: NodeId, submitter: Option<NodeId>) -> bool {
+    let dom = page.dom.borrow();
+    attr_override(page, &dom, form, submitter, "method", "formmethod").is_some_and(|m| m.eq_ignore_ascii_case("dialog"))
 }
 
 /// The result a dialog submission closes its dialog with: an image
@@ -408,6 +438,9 @@ pub(crate) fn dialog_result(page: &PageDom, submitter: Option<NodeId>) -> Option
         // `+ 0.0` turns a negative zero into 0.
         let (x, y) = exact_coordinate(page, s);
         return Some(format!("{},{}", x + 0.0, y + 0.0));
+    }
+    if let Some(b) = page.submit_behaviors.borrow().get(&s) {
+        return Some(b.value.borrow().clone());
     }
     dom.get_attribute(s, "value").ok().flatten().map(str::to_owned)
 }
@@ -455,7 +488,7 @@ pub(crate) fn form_submission(
 ) -> Option<NavigationRequest> {
     let (enc, method) = {
         let dom = page.dom.borrow();
-        let method = attr_override(&dom, form, submitter, "method", "formmethod").map(|m| m.to_ascii_lowercase());
+        let method = attr_override(page, &dom, form, submitter, "method", "formmethod").map(|m| m.to_ascii_lowercase());
         let method = match method.as_deref() {
             Some("post") => "POST",
             Some("dialog") => return None,
@@ -476,7 +509,7 @@ pub(crate) fn form_submission(
     if !dom.is_connected(form).unwrap_or(false) {
         return None;
     }
-    let raw_action = attr_override(&dom, form, submitter, "action", "formaction").filter(|a| !a.is_empty());
+    let raw_action = attr_override(page, &dom, form, submitter, "action", "formaction").filter(|a| !a.is_empty());
     let doc = dom.node_document(form).ok()?;
     let doc_url = dom.document_data(doc).ok()?.url.to_string();
     let action = match raw_action.as_deref() {
@@ -487,8 +520,8 @@ pub(crate) fn form_submission(
     if raw_action.as_deref().is_some_and(|raw| pyro_net::is_potentially_dangling_markup(raw, &url)) {
         return None;
     }
-    let enctype = attr_override(&dom, form, submitter, "enctype", "formenctype").map(|e| e.to_ascii_lowercase());
-    let target = attr_override(&dom, form, submitter, "target", "formtarget")
+    let enctype = attr_override(page, &dom, form, submitter, "enctype", "formenctype").map(|e| e.to_ascii_lowercase());
+    let target = attr_override(page, &dom, form, submitter, "target", "formtarget")
         .filter(|t| !t.is_empty() && t != "_self")
         .or_else(|| dom.base_target(doc))
         .map(|t| {
@@ -540,6 +573,7 @@ pub(crate) fn form_submission(
             form_entries: None,
             replace,
             user_initiated: crate::input::user_initiated_navigation(),
+            creator_base_url: None,
         });
     }
     let (ct, body) = match enctype.as_deref() {
@@ -572,6 +606,7 @@ pub(crate) fn form_submission(
         form_entries: Some(FormEntries(Rc::new(entries))),
         replace,
         user_initiated: crate::input::user_initiated_navigation(),
+        creator_base_url: None,
     })
 }
 

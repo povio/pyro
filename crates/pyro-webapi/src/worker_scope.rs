@@ -52,7 +52,6 @@ use crate::identity::UserAgentOverride;
 use crate::page::{NavigationRequest, PageDom, PageHooks, RemotePoster};
 use crate::structured_clone::{encode_message, WireMessage};
 use crate::target::{fire, EventTarget, EventTargetData};
-use crate::util::arg_string;
 use crate::worker::{deliver_up, fire_message, message_taken, Early, InspectTask, Shared, Up, MAX_QUEUED_BYTES};
 
 /// Largest script `new Worker` or `importScripts` loads.
@@ -157,6 +156,7 @@ pub(crate) struct WorkerStart {
     pub(crate) embedder_reporting: pyro_net::EmbedderReporting,
     pub(crate) cookie_partition_key: Option<String>,
     pub(crate) cookie_site_context: pyro_net::cookies::SiteContext,
+    pub(crate) notifications_denied_by_ancestors: bool,
     /// The creator's credentialless partition (`crate::credentialless`): the worker's cookies and
     /// storage keys are the partition's.
     anonymous: Option<crate::credentialless::Anonymous>,
@@ -264,6 +264,7 @@ impl WorkerStart {
             creator_cluster: Some(page.agent_cluster()),
             cookie_partition_key: page.cookie_partition_key(),
             cookie_site_context: page.cookie_site_context(),
+            notifications_denied_by_ancestors: page.notifications_denied_by_ancestors(),
             anonymous: page.anonymous(),
             insecure: page.insecure_policy(),
             embedder_policy,
@@ -328,7 +329,7 @@ impl WorkerStart {
             url,
             name: String::new(),
             script: Some(script),
-            script_mime: None,
+            script_mime: Some("text/javascript".to_owned()),
             prefetched: None,
             net,
             poster,
@@ -338,6 +339,7 @@ impl WorkerStart {
             creator_cluster: None,
             cookie_partition_key: service.partition_key.clone(),
             cookie_site_context: service.cookie_site_context,
+            notifications_denied_by_ancestors: false,
             anonymous: None,
             creator_secure: true,
             creator_cross_origin_isolated: false,
@@ -1002,6 +1004,9 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
     }
     let cookie_site = if start.url.scheme() == "data" { pyro_net::cookies::SiteContext::CrossSite } else { start.cookie_site_context };
     page.set_cookie_context(start.cookie_partition_key.clone(), cookie_site);
+    if !start.shared_worker && start.service.is_none() {
+        page.set_notifications_denied_by_ancestors(start.notifications_denied_by_ancestors);
+    }
     page.set_anonymous(start.anonymous.clone());
     page.set_context_services(Rc::new(crate::navigator_extras::ContextServices::for_worker(
         start.permissions.clone(), start.web_locks.clone(), start.pressure.clone(), start.blob_urls.clone(), start.usb.clone(),
@@ -2442,6 +2447,7 @@ impl JsClass for WorkerGlobalScope {
         def.getter("indexedDB", |s, g| crate::indexeddb::window_factory(s, &g.target.page));
         def.getter("caches", |s, g| crate::cache_storage::caches(s, &g.target.page));
         crate::cache_storage::define_globals(def);
+        crate::webxr::define_webgl_globals(def);
         def.method("setTimeout", 1, |s, g, a| set_timer(s, g, a, false));
         def.method("setInterval", 1, |s, g, a| set_timer(s, g, a, true));
         def.method("clearTimeout", 0, clear_timer);
@@ -2470,11 +2476,13 @@ impl JsClass for WorkerGlobalScope {
             )?;
             Ok(s.undefined())
         });
-        def.method("atob", 1, |s, _g, a| {
-            Ok(s.string(&crate::encoding::atob(&arg_string(&a, 0, "WorkerGlobalScope.atob")?)?))
+        def.pure_method("atob", 1, |s, _g, a| {
+            a.require(1, "WorkerGlobalScope.atob")?;
+            crate::encoding::atob_js(s, a.get(0))
         });
-        def.method("btoa", 1, |s, _g, a| {
-            Ok(s.string(&crate::encoding::btoa(&arg_string(&a, 0, "WorkerGlobalScope.btoa")?)?))
+        def.pure_method("btoa", 1, |s, _g, a| {
+            a.require(1, "WorkerGlobalScope.btoa")?;
+            crate::encoding::btoa_js(s, a.get(0))
         });
         // HTML: fetched in order first, then run in order, synchronously. The
         // thread blocks; the owner page keeps running.
@@ -2669,7 +2677,7 @@ impl JsClass for WorkerGlobalScope {
             "MIDIConnectionEvent",
             "ContentIndex",
         );
-        def.method("fetch", 1, |s, _g, args| crate::fetch::invoke(s, &args));
+        def.promise_method("fetch", 1, |s, _g, args| crate::fetch::invoke(s, &args));
         def.method("structuredClone", 1, |s, _g, args| crate::structured_clone::invoke_public(s, &args));
     }
 }
@@ -2683,6 +2691,7 @@ impl JsClass for DedicatedWorkerGlobalScope {
         def.global_own_only();
         crate::canvas::define_video_globals(def);
         crate::media_stream::define_worker_globals(def);
+        crate::webnn::define_globals(def);
         // [Replaceable]: assignment shadows it; the worker's name stays.
         def.accessor(
             "name",
@@ -2743,6 +2752,7 @@ impl JsClass for SharedWorkerGlobalScope {
     type Parent = WorkerGlobalScope;
     fn define(def: &mut ClassDef<Self>) {
         def.global_own_only();
+        crate::media_stream::define_legacy_generator_global(def);
         // [Replaceable]: assignment shadows it; the worker's name stays.
         def.accessor(
             "name",
@@ -2770,6 +2780,7 @@ impl JsClass for ServiceWorkerGlobalScope {
     type Parent = WorkerGlobalScope;
     fn define(def: &mut ClassDef<Self>) {
         def.global_own_only();
+        crate::media_stream::define_legacy_generator_global(def);
         def.getter("clients", |s, _g| crate::service_worker_scope::member(s, "clients"));
         def.getter("registration", |s, _g| crate::service_worker_scope::member(s, "registration"));
         def.getter("serviceWorker", |s, _g| crate::service_worker_scope::member(s, "serviceWorker"));
@@ -2888,6 +2899,7 @@ impl JsClass for WorkerNavigator {
         def.promise_method("setAppBadge", 0, |s, _ua, a| crate::window::set_app_badge(s, a));
         def.promise_method("clearAppBadge", 0, |s, _ua, _a| crate::window::resolved_undefined(s));
         def.getter("wakeLock", |s, _ua| crate::wake_lock::wake_lock(s, &crate::target::page_of(s)?));
+        def.getter("ml", |s, _ua| crate::webnn::ml(s, &crate::target::page_of(s)?));
     }
 }
 
@@ -2978,6 +2990,7 @@ fn register(engine: &Engine, service: bool, shared_worker: bool) -> pyro_js::Cla
     crate::crypto::register(engine);
     crate::form_data::register(engine);
     engine.register::<crate::headers::Headers>();
+    engine.register::<crate::headers::HeadersIterator>();
     engine.register::<crate::url::URL>();
     engine.register::<crate::origin::Origin>();
     engine.register::<crate::url_pattern::URLPattern>();
@@ -3168,6 +3181,12 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
     }
     if s.global_data::<DedicatedWorkerGlobalScope>().is_some_and(|g| !g.secure) {
         s.global().delete("VideoDecoder")?;
+        for name in ["ML", "MLContext", "MLGraph", "MLGraphBuilder", "MLOperand", "MLTensor"] {
+            s.global().delete(name)?;
+        }
+    }
+    if s.global_data::<DedicatedWorkerGlobalScope>().is_none() || secure_worker(s) != Some(true) {
+        s.delete_prototype_members_by_name("WorkerNavigator", &["ml"])?;
     }
     if s.global_data::<DedicatedWorkerGlobalScope>().is_some() || s.global_data::<SharedWorkerGlobalScope>().is_some() {
         s.eval(

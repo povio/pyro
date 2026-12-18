@@ -402,6 +402,9 @@ fn is_replaced(name: &str) -> bool {
 
 /// Whether the element's own box paints: a background colour or image, a visible border.
 fn paints_own_box(layout: &Layout, dom: &Dom, el: NodeId) -> bool {
+    if let Some(paints) = layout.style().paints_own_box(dom, el) {
+        return paints;
+    }
     let style = |name: &str| layout.computed_style_value(dom, el, name);
     if !transparent(&style("background-color")) {
         return true;
@@ -418,6 +421,13 @@ fn paints_own_box(layout: &Layout, dom: &Dom, el: NodeId) -> bool {
         let zero = style(&format!("border-{side}-width")).trim().trim_end_matches("px").parse::<f64>().is_ok_and(|w| w <= 0.0);
         !zero && !transparent(&style(&format!("border-{side}-color")))
     })
+}
+
+fn is_rtl(layout: &Layout, dom: &Dom, el: NodeId) -> bool {
+    if let Some(rtl) = layout.style().is_rtl(dom, el) {
+        return rtl;
+    }
+    layout.computed_style_value(dom, el, "direction") == "rtl"
 }
 
 /// Every tracked item of the document now, the window's size (what a resize shows), the viewport
@@ -437,6 +447,7 @@ fn collect(page: &Rc<PageDom>) -> (FxHashMap<ItemKey, Item>, (f64, f64), (f64, f
     let shown = CheckVisibilityOptions { check_visibility: true, check_opacity: true };
     let mut walk = Walk { dom: &dom, layout: &layout, view, envs: FxHashMap::default(), clips: FxHashMap::default(), reads: 0 };
     let mut items: FxHashMap<ItemKey, Item> = FxHashMap::default();
+    let may_have_pseudo = layout.style().may_have_generated_before_after(&dom);
     let Ok(nodes) = dom.descendants(page.document()) else { return (items, window, viewport, 0, 0) };
     let mut seen = 0usize;
     for id in nodes {
@@ -448,32 +459,34 @@ fn collect(page: &Rc<PageDom>) -> (FxHashMap<ItemKey, Item>, (f64, f64), (f64, f
                     // (SVG shapes paint through their `svg` root's box.)
                     continue;
                 }
-                for which in [1u8, 2u8] {
-                    if let Some(prect) = layout.pseudo_client_rect(&dom, id, which) {
-                        walk.reads += 1;
-                        let env = walk.env(id);
-                        if !env.transformed && layout.check_visibility(&dom, id, shown) {
-                            let (ax, ay) = if env.fixed { (0.0, 0.0) } else { layout.ancestor_scroll_offset(&dom, id) };
-                            let adjust = if env.fixed { (0.0, 0.0) } else { (scroll.0 + ax, scroll.1 + ay) };
-                            let pos = Rect { x: prect.x + adjust.0, y: prect.y + adjust.1, ..prect };
-                            let clip = walk.clip_inside(id);
-                            let rtl = layout.computed_style_value(&dom, id, "direction") == "rtl";
-                            items.insert(
-                                (id, which),
-                                Item {
-                                    node: id,
-                                    pseudo: which,
-                                    client: prect,
-                                    pos,
-                                    adjust,
-                                    clip,
-                                    rtl,
-                                    paint: prect,
-                                    owner: id,
-                                    fixed: env.fixed,
-                                    sticky: env.sticky,
-                                },
-                            );
+                if may_have_pseudo {
+                    for which in [1u8, 2u8] {
+                        if let Some(prect) = layout.pseudo_client_rect(&dom, id, which) {
+                            walk.reads += 1;
+                            let env = walk.env(id);
+                            if !env.transformed && layout.check_visibility(&dom, id, shown) {
+                                let (ax, ay) = if env.fixed { (0.0, 0.0) } else { layout.ancestor_scroll_offset(&dom, id) };
+                                let adjust = if env.fixed { (0.0, 0.0) } else { (scroll.0 + ax, scroll.1 + ay) };
+                                let pos = Rect { x: prect.x + adjust.0, y: prect.y + adjust.1, ..prect };
+                                let clip = walk.clip_inside(id);
+                                let rtl = is_rtl(&layout, &dom, id);
+                                items.insert(
+                                    (id, which),
+                                    Item {
+                                        node: id,
+                                        pseudo: which,
+                                        client: prect,
+                                        pos,
+                                        adjust,
+                                        clip,
+                                        rtl,
+                                        paint: prect,
+                                        owner: id,
+                                        fixed: env.fixed,
+                                        sticky: env.sticky,
+                                    },
+                                );
+                            }
                         }
                     }
                 }
@@ -481,13 +494,16 @@ fn collect(page: &Rc<PageDom>) -> (FxHashMap<ItemKey, Item>, (f64, f64), (f64, f
                 if !(rect.width > 0.0 && rect.height > 0.0) {
                     continue;
                 }
-                walk.reads += 1;
                 let replaced = is_replaced(&el.name.local);
-                let env = walk.env(id);
-                if !layout.check_visibility(&dom, id, shown) {
+                if !replaced && !paints_own_box(&layout, &dom, id) {
                     continue;
                 }
-                if !replaced && !paints_own_box(&layout, &dom, id) {
+                if replaced && intersect(rect, view).is_none() {
+                    continue;
+                }
+                walk.reads += 1;
+                let env = walk.env(id);
+                if !layout.check_visibility(&dom, id, shown) {
                     continue;
                 }
                 (id, rect, env, false, replaced)
@@ -498,7 +514,7 @@ fn collect(page: &Rc<PageDom>) -> (FxHashMap<ItemKey, Item>, (f64, f64), (f64, f
                 }
                 let Some(parent) = dom.parent_element(id).ok().flatten() else { continue };
                 let Some(rect) = layout.text_rect(&dom, id) else { continue };
-                if !(rect.width > 0.0 && rect.height > 0.0) {
+                if !(rect.width > 0.0 && rect.height > 0.0) || intersect(rect, view).is_none() {
                     continue;
                 }
                 walk.reads += 1;
@@ -535,7 +551,7 @@ fn collect(page: &Rc<PageDom>) -> (FxHashMap<ItemKey, Item>, (f64, f64), (f64, f
         }
         // (An element's border box is not clipped by its own overflow; a text is inside its parent.)
         let clip = if text { walk.clip_inside(owner) } else { walk.clip_outside(owner) };
-        let rtl = layout.computed_style_value(&dom, owner, "direction") == "rtl";
+        let rtl = is_rtl(&layout, &dom, owner);
         // (A replaced element holds no children that paint; a text is its line boxes.)
         let paint = if replaced { rect } else { visual_rect(&mut walk, owner, rect) };
         items.insert((id, 0), Item { node: id, pseudo: 0, client: rect, pos, adjust, clip, rtl, paint, owner, fixed: env.fixed, sticky: env.sticky });

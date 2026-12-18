@@ -34,27 +34,27 @@ args = ["-y", "@povio/pyro", "mcp"]
 
 ## Flags
 
-| Flag | Meaning |
-| --- | --- |
-| `--ws <url>` | Use a running `pyro serve` (`ws://...` or `http://host:port`). Default: `$PYRO_WS`, else a browser is launched. |
-| `--fork` | Launch `pyro serve --fork`. |
-| `--viewport <w>x<h>` | Viewport of new tabs in CSS pixels. Default `1280x720`. |
-| `--device-scale-factor <n>` | Device pixels per CSS pixel, `0.5` to `8`. Default `1`. |
-| `--user-agent <string>` | User agent of new contexts. |
-| `--proxy <url>` | Proxy of new contexts: `http://[user:pass@]host:port`. |
-| `--timeout-action <ms>` | Action wait timeout. Default `5000`. |
-| `--timeout-navigation <ms>` | Navigation timeout. Default `60000`. |
-| `--profile-dir <dir>` | Stored identities directory. Default `~/.pyro/profiles`. |
-| `--profile <name>` | Start in that [stored identity](/agents/security#stored-identities). |
-| `--isolated` | Write nothing to the profile directory. |
-| `--allowed-origins <list>` | Allowed origins (comma-separated: `https://app.example.com`, `*.example.com`). |
-| `--blocked-origins <list>` | Blocked origins. |
-| `--output-dir <dir>` | Confines screenshots, PDFs and downloads. |
-| `--file-roots <list>` | Directories `browser_file_upload` may read from. |
-| `--caps <list>` | Tool groups: `core`, `tabs`, `evaluate`, `files`, `profiles` (e.g. `-evaluate,-files`). |
-| `--no-snapshot-after-action` | Actions return no snapshot; the agent calls `browser_snapshot`. |
-| `--port <port>` | Serve Streamable HTTP at `http://<host>:<port>/mcp` instead of stdio. |
-| `--host <host>` | HTTP bind address. Default `127.0.0.1`. |
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--ws <url>` | `$PYRO_WS` / launch | Connect to running `pyro serve` (`ws://` or `http://`). |
+| `--fork` | `false` | Launch `pyro serve --fork`. |
+| `--viewport <w>x<h>` | `1280x720` | Viewport of new tabs in CSS pixels. |
+| `--device-scale-factor <n>` | `1` | Device pixels per CSS pixel (`0.5` to `8`). |
+| `--user-agent <string>` | Pyro default | User agent for new contexts. |
+| `--proxy <url>` | — | HTTP proxy (`http://[user:pass@]host:port`). |
+| `--timeout-action <ms>` | `5000` | Action wait timeout in ms. |
+| `--timeout-navigation <ms>` | `60000` | Navigation timeout in ms. |
+| `--profile-dir <dir>` | `~/.pyro/profiles` | Stored identities directory. |
+| `--profile <name>` | — | Start in that [stored identity](/agents/security#stored-identities). |
+| `--isolated` | `false` | Write nothing to the profile directory. |
+| `--allowed-origins <list>` | — | Allowed origins (e.g. `https://app.example.com,*.example.com`). |
+| `--blocked-origins <list>` | — | Blocked origins. |
+| `--output-dir <dir>` | temp dir | Confines screenshots, PDFs, and downloads. |
+| `--file-roots <list>` | — | Directories `browser_file_upload` may read from. |
+| `--caps <list>` | all | Tool groups (`core`, `tabs`, `evaluate`, `files`, `profiles`). |
+| `--no-snapshot-after-action` | `false` | Skip post-action snapshots; call `browser_snapshot` instead. |
+| `--port <port>` | stdio | Serve Streamable HTTP at `http://<host>:<port>/mcp`. |
+| `--host <host>` | `127.0.0.1` | HTTP bind address. |
 
 ## Tools
 

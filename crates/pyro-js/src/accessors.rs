@@ -16,7 +16,7 @@
 //! callbacks, so the first registration's entry serves them all.
 use crate::class::{
     data_of_header, guard_in, GetterFn, GetterResult, GetterThisFn, Header, InvokeHFn, JsClass, Kind, LeanCall,
-    MemberCall, PayloadTag, SetHFn,
+    MemberCall, MethodHFn, PayloadTag, SetHFn,
 };
 use crate::error::JsError;
 use crate::realm::Scope;
@@ -27,60 +27,95 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 include!(concat!(env!("OUT_DIR"), "/accessor_trampolines.rs"));
 
-/// A slot's getter or setter: the two words of a [`MemberCall`], written once
-/// before the first call through the slot.
-struct SlotCall {
-    invoke: AtomicUsize,
-    f: AtomicUsize,
+/// Packed flags in `AccessorSlot::flags`.
+const FLAG_PURE: usize = 1 << 0;
+const FLAG_LENIENT: usize = 1 << 1;
+const RESULT_SHIFT: u32 = 2;
+
+/// One custom accessor slot: every field a getter or setter dispatch touches
+/// lives in one 64-byte cache line instead of 8 separate static arrays.
+/// Written once by `slot_for` before the slot index is published.
+#[repr(C, align(64))]
+struct AccessorSlot {
+    /// Getter callback (`*const ()`); also read directly by `fast_getter<C>` via `context`.
+    getter_f: AtomicUsize,
+    /// Getter full invoker (`InvokeFn`, 0 when empty).
+    getter_invoke: AtomicUsize,
+    /// Getter same-realm header invoker (`MethodHFn`, 0 when none).
+    getter_invoke_h: AtomicUsize,
+    /// Pure getter lean invoker (`InvokeHFn`, 0 when none).
+    getter_h: AtomicUsize,
+    /// Setter callback (`*const ()`).
+    setter_f: AtomicUsize,
+    /// Setter full invoker (`InvokeFn`, 0 when read-only).
+    setter_invoke: AtomicUsize,
+    /// Setter same-realm header invoker (`SetHFn`, 0 when none).
+    setter_h: AtomicUsize,
+    /// Packed `FLAG_PURE | FLAG_LENIENT | (result << RESULT_SHIFT)`.
+    flags: AtomicUsize,
 }
 
-impl SlotCall {
-    const EMPTY: SlotCall = SlotCall { invoke: AtomicUsize::new(0), f: AtomicUsize::new(0) };
+impl AccessorSlot {
+    const EMPTY: AccessorSlot = AccessorSlot {
+        getter_f: AtomicUsize::new(0),
+        getter_invoke: AtomicUsize::new(0),
+        getter_invoke_h: AtomicUsize::new(0),
+        getter_h: AtomicUsize::new(0),
+        setter_f: AtomicUsize::new(0),
+        setter_invoke: AtomicUsize::new(0),
+        setter_h: AtomicUsize::new(0),
+        flags: AtomicUsize::new(0),
+    };
 
-    fn store(&self, call: MemberCall) {
-        self.f.store(call.f as usize, Ordering::Relaxed);
-        self.invoke.store(call.invoke as usize, Ordering::Release);
-    }
-
-    fn clear(&self) {
-        self.invoke.store(0, Ordering::Release);
-    }
-
-    fn load(&self) -> Option<MemberCall> {
-        let invoke = self.invoke.load(Ordering::Acquire);
+    #[inline]
+    fn load_getter(&self) -> Option<MemberCall> {
+        let invoke = self.getter_invoke.load(Ordering::Acquire);
         if invoke == 0 {
             return None;
         }
-        // SAFETY: stored from a `MemberCall` by `store`, which writes `f`
-        // before publishing `invoke`.
+        let invoke_h = self.getter_invoke_h.load(Ordering::Relaxed);
+        Some(MemberCall {
+            invoke: unsafe { std::mem::transmute::<usize, crate::class::InvokeFn>(invoke) },
+            invoke_h: (invoke_h != 0).then(|| unsafe { std::mem::transmute::<usize, MethodHFn>(invoke_h) }),
+            f: self.getter_f.load(Ordering::Relaxed) as *const (),
+        })
+    }
+
+    #[inline]
+    fn load_setter(&self) -> Option<MemberCall> {
+        let invoke = self.setter_invoke.load(Ordering::Acquire);
+        if invoke == 0 {
+            return None;
+        }
         Some(MemberCall {
             invoke: unsafe { std::mem::transmute::<usize, crate::class::InvokeFn>(invoke) },
             invoke_h: None,
-            f: self.f.load(Ordering::Relaxed) as *const (),
+            f: self.setter_f.load(Ordering::Relaxed) as *const (),
         })
+    }
+
+    #[inline]
+    fn is_pure(&self) -> bool {
+        self.flags.load(Ordering::Relaxed) & FLAG_PURE != 0
+    }
+
+    #[inline]
+    fn is_lenient(&self) -> bool {
+        self.flags.load(Ordering::Relaxed) & FLAG_LENIENT != 0
     }
 }
 
-static GETTER_CALLS: [SlotCall; SLOTS] = [const { SlotCall::EMPTY }; SLOTS];
-static SETTER_CALLS: [SlotCall; SLOTS] = [const { SlotCall::EMPTY }; SLOTS];
-/// Getters that take the lean dispatch (`ClassDef::pure_getter`).
-static PURE: [AtomicBool; SLOTS] = [const { AtomicBool::new(false) }; SLOTS];
-/// What each pure getter returns (`sys::spi::kJSFastGetterResult*`).
-static RESULT: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
-/// Each pure getter's invoker from a payload header (`InvokeHFn`; 0: none).
-static GETTER_H: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
-/// Each setter's invoker from a payload header (`SetHFn`; 0: none).
-static SETTER_H: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
+const _: () = assert!(std::mem::size_of::<AccessorSlot>() == 64);
+
+static ACCESSOR_SLOTS: [AccessorSlot; SLOTS] = [const { AccessorSlot::EMPTY }; SLOTS];
 /// Each pure getter's entry from the JITs (`FastGetterFn`; 0: the shared
-/// [`fast_getter_dispatch`]).
+/// [`fast_getter_dispatch`]). Only read at class installation time.
 static FAST: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
-/// Whether the attribute is `[LegacyLenientThis]` (incompatible `this` returns `undefined` / no-op).
-static LENIENT: [AtomicBool; SLOTS] = [const { AtomicBool::new(false) }; SLOTS];
 
 /// A pure getter's entry from the JITs (`JSFastGetterCallback`): context,
 /// receiver, the receiver's private data, the getter's context.
@@ -130,8 +165,7 @@ pub(crate) fn slot_for(
         // Written once, by the first registration: every later one has the
         // same callbacks, and a slot that never changes cannot give a
         // dispatch on another thread one definition's invoker with another's
-        // callback (`GETTER_H`, `SETTER_H` and the calls are separate words).
-        // A class that defines an attribute twice registers its later
+        // callback. A class that defines an attribute twice registers its later
         // definition first (`class::register`).
         Some(&slot) => return Some(slot),
         None if table.len() >= SLOTS => {
@@ -140,26 +174,34 @@ pub(crate) fn slot_for(
         }
         None => table.len(),
     };
-    GETTER_CALLS[slot].store(get);
+    let s = &ACCESSOR_SLOTS[slot];
+    s.getter_f.store(get.f as usize, Ordering::Relaxed);
+    s.getter_invoke_h.store(get.invoke_h.map_or(0, |f| f as usize), Ordering::Relaxed);
+    s.getter_h.store(get_h.map_or(0, |f| f as usize), Ordering::Relaxed);
     match set {
-        Some(set) => SETTER_CALLS[slot].store(set),
-        None => SETTER_CALLS[slot].clear(),
+        Some(set) => {
+            s.setter_f.store(set.f as usize, Ordering::Relaxed);
+            s.setter_h.store(set_h.map_or(0, |f| f as usize), Ordering::Relaxed);
+            s.setter_invoke.store(set.invoke as usize, Ordering::Release);
+        }
+        None => {
+            s.setter_h.store(0, Ordering::Relaxed);
+            s.setter_invoke.store(0, Ordering::Release);
+        }
     }
-    GETTER_H[slot].store(get_h.map_or(0, |f| f as usize), Ordering::Release);
-    SETTER_H[slot].store(set_h.map_or(0, |f| f as usize), Ordering::Release);
+    let res_code = match result {
+        GetterResult::Any => sys::spi::kJSFastGetterResultAny,
+        GetterResult::Number => sys::spi::kJSFastGetterResultNumber,
+        GetterResult::Boolean => sys::spi::kJSFastGetterResultBoolean,
+        GetterResult::String => sys::spi::kJSFastGetterResultString,
+        GetterResult::ObjectOrNull => sys::spi::kJSFastGetterResultObjectOrNull,
+    } as usize;
+    let flags = (usize::from(pure) * FLAG_PURE)
+        | (usize::from(lenient) * FLAG_LENIENT)
+        | (res_code << RESULT_SHIFT);
+    s.flags.store(flags, Ordering::Relaxed);
     FAST[slot].store(fast.map_or(0, |f| f as usize), Ordering::Release);
-    PURE[slot].store(pure, Ordering::Release);
-    LENIENT[slot].store(lenient, Ordering::Release);
-    RESULT[slot].store(
-        match result {
-            GetterResult::Any => sys::spi::kJSFastGetterResultAny,
-            GetterResult::Number => sys::spi::kJSFastGetterResultNumber,
-            GetterResult::Boolean => sys::spi::kJSFastGetterResultBoolean,
-            GetterResult::String => sys::spi::kJSFastGetterResultString,
-            GetterResult::ObjectOrNull => sys::spi::kJSFastGetterResultObjectOrNull,
-        } as usize,
-        Ordering::Release,
-    );
+    s.getter_invoke.store(get.invoke as usize, Ordering::Release);
     table.insert((class, name), slot as u16);
     Some(slot as u16)
 }
@@ -171,6 +213,7 @@ pub(crate) fn slot_for(
 /// check then refuses) is itself, and any other immediate is no receiver.
 /// Decoded without entering JSC: 64-bit JSC tags doubles and the other
 /// immediates in the top bits or bit 1.
+#[inline]
 fn receiver(v: sys::JSValueRef) -> Option<sys::JSObjectRef> {
     const NOT_CELL_MASK: usize = 0xfffe_0000_0000_0000 | 0x2;
     const UNDEFINED: usize = 0xa;
@@ -193,16 +236,17 @@ unsafe fn throw(ctx: sys::JSContextRef, exception: sys::JSValueRef) {
 /// the JITs call, its context and what the getter returns.
 pub(crate) fn fast_entry(slot: u16) -> Option<(FastGetterFn, *mut c_void, std::os::raw::c_int)> {
     let slot = usize::from(slot);
-    if !PURE[slot].load(Ordering::Acquire) {
+    let flags = ACCESSOR_SLOTS[slot].flags.load(Ordering::Acquire);
+    if flags & FLAG_PURE == 0 {
         return None;
     }
-    let result = RESULT[slot].load(Ordering::Acquire) as std::os::raw::c_int;
+    let result = (flags >> RESULT_SHIFT) as std::os::raw::c_int;
     Some(match FAST[slot].load(Ordering::Acquire) {
         0 => (fast_getter_dispatch as FastGetterFn, slot as *mut c_void, result),
         // SAFETY: stored from a `FastGetterFn` by `slot_for`.
         f => (
             unsafe { std::mem::transmute::<usize, FastGetterFn>(f) },
-            &GETTER_CALLS[slot] as *const SlotCall as *mut c_void,
+            &ACCESSOR_SLOTS[slot] as *const AccessorSlot as *mut c_void,
             result,
         ),
     })
@@ -213,7 +257,7 @@ pub(crate) fn fast_entry(slot: u16) -> Option<(FastGetterFn, *mut c_void, std::o
 /// a read is the checks below and the getter itself. `private_data` is the
 /// receiver's payload header (the compiled code proved the receiver a
 /// callback object, not that it is one of ours: the tag says so) and
-/// `context` the slot's [`SlotCall`]. As in [`lean_getter_h`] the scope is
+/// `context` the slot's [`AccessorSlot`]. As in [`lean_getter_h`] the scope is
 /// the receiver's realm, lent without a count; anything else than a value
 /// (not a `C`, a disposed realm, an error, a panic) goes through the full
 /// dispatch.
@@ -229,7 +273,7 @@ pub(crate) unsafe extern "C" fn fast_getter<C: JsClass>(
             if let (Some(data), Some((rctx, realm))) = (data_of_header::<C>(h), (*h).core.live()) {
                 // SAFETY: stored by `ClassDef::pure_getter_typed` from this fn-pointer type.
                 let f: GetterFn<C> =
-                    std::mem::transmute::<usize, GetterFn<C>>((*(context as *const SlotCall)).f.load(Ordering::Relaxed));
+                    std::mem::transmute::<usize, GetterFn<C>>((*(context as *const AccessorSlot)).getter_f.load(Ordering::Relaxed));
                 let scope = Scope::new(rctx, realm);
                 let _lean = LeanCall::enter();
                 if let Ok(Ok(v)) = catch_unwind(AssertUnwindSafe(|| f(&scope, data))) {
@@ -257,7 +301,7 @@ pub(crate) unsafe extern "C" fn fast_getter_this<C: JsClass>(
             if let (Some(data), Some((rctx, realm))) = (data_of_header::<C>(h), (*h).core.live()) {
                 // SAFETY: stored by `ClassDef::pure_getter_this_typed` from this fn-pointer type.
                 let f: GetterThisFn<C> = std::mem::transmute::<usize, GetterThisFn<C>>(
-                    (*(context as *const SlotCall)).f.load(Ordering::Relaxed),
+                    (*(context as *const AccessorSlot)).getter_f.load(Ordering::Relaxed),
                 );
                 let scope = Scope::new(rctx, realm);
                 let _lean = LeanCall::enter();
@@ -274,11 +318,11 @@ pub(crate) unsafe extern "C" fn fast_getter_this<C: JsClass>(
 }
 
 /// What [`fast_getter`] did not answer: the full dispatch of the slot whose
-/// [`SlotCall`] `context` is.
+/// [`AccessorSlot`] `context` is.
 #[cold]
 #[inline(never)]
 unsafe fn fast_getter_slow(ctx: sys::JSContextRef, this: sys::JSObjectRef, context: *mut c_void) -> sys::JSValueRef {
-    let slot = (context as usize - GETTER_CALLS.as_ptr() as usize) / std::mem::size_of::<SlotCall>();
+    let slot = (context as usize - ACCESSOR_SLOTS.as_ptr() as usize) / std::mem::size_of::<AccessorSlot>();
     unsafe { custom_getter_dispatch(slot, ctx, this as sys::JSValueRef, ptr::null()) }
 }
 
@@ -293,7 +337,7 @@ pub(crate) unsafe extern "C" fn fast_getter_dispatch(
     context: *mut c_void,
 ) -> sys::JSValueRef {
     let slot = context as usize;
-    if let Some(v) = unsafe { lean_getter_h(slot, private_data as *mut Header, this) } {
+    if let Some(v) = unsafe { lean_getter_h(&ACCESSOR_SLOTS[slot], private_data as *mut Header, this) } {
         return v;
     }
     unsafe { custom_getter_dispatch(slot, ctx, this as sys::JSValueRef, ptr::null()) }
@@ -307,18 +351,18 @@ pub(crate) unsafe extern "C" fn fast_getter_dispatch(
 /// script or mutate. `None` sends the call through the full dispatch: not a
 /// wrapper instance, a disposed realm, an error, a panic.
 #[inline]
-unsafe fn lean_getter_h(slot: usize, h: *mut Header, this: sys::JSObjectRef) -> Option<sys::JSValueRef> {
+unsafe fn lean_getter_h(s: &AccessorSlot, h: *mut Header, this: sys::JSObjectRef) -> Option<sys::JSValueRef> {
     unsafe {
         if h.is_null() || (*h).tag != PayloadTag::Wrapper || (*h).kind != Kind::Instance {
             return None;
         }
-        let invoke = GETTER_H[slot].load(Ordering::Relaxed);
+        let invoke = s.getter_h.load(Ordering::Relaxed);
         if invoke == 0 {
             return None;
         }
         // SAFETY: stored from an `InvokeHFn` by `slot_for`.
         let invoke = std::mem::transmute::<usize, InvokeHFn>(invoke);
-        let f = GETTER_CALLS[slot].f.load(Ordering::Relaxed) as *const ();
+        let f = s.getter_f.load(Ordering::Relaxed) as *const ();
         // Lent without a count: a pure getter runs no script
         // (see `crate::class::LeanCall`).
         let (ctx, realm) = (*h).core.live()?;
@@ -331,21 +375,15 @@ unsafe fn lean_getter_h(slot: usize, h: *mut Header, this: sys::JSObjectRef) -> 
     }
 }
 
-/// [`lean_getter_h`] for the custom accessor entry, which gets the receiver
-/// as a value: a wrapper cell's private data is its header.
-unsafe fn lean_getter(slot: usize, this: sys::JSValueRef) -> Option<sys::JSValueRef> {
-    let this = receiver(this)?;
-    if this.is_null() {
-        return None;
-    }
-    unsafe { lean_getter_h(slot, sys::JSObjectGetPrivate(this) as *mut Header, this) }
-}
-
-/// [`lean_getter`] for a member of the realm's global (`window.document`,
+/// [`lean_getter_h`] for a member of the realm's global (`window.document`,
 /// or a bare `document`): the global's payload is the realm's, found from
 /// `ctx`, as the full dispatch finds it.
-unsafe fn lean_global_getter(slot: usize, ctx: sys::JSContextRef, this: sys::JSValueRef) -> Option<sys::JSValueRef> {
-    let this = receiver(this)?;
+unsafe fn lean_global_getter(
+    s: &AccessorSlot,
+    ctx: sys::JSContextRef,
+    this_obj: Option<sys::JSObjectRef>,
+) -> Option<sys::JSValueRef> {
+    let this = this_obj?;
     let realm = crate::realm::realm_for_ctx(ctx)?;
     let scope = crate::realm::Scope::new(ctx, &realm);
     if !this.is_null() && !scope.is_global_object(this) {
@@ -353,7 +391,7 @@ unsafe fn lean_global_getter(slot: usize, ctx: sys::JSContextRef, this: sys::JSV
     }
     let h = scope.global_payload();
     // SAFETY: the realm's global payload (or null, refused), live for this call.
-    unsafe { lean_getter_h(slot, h, if this.is_null() { scope.global_object_raw() } else { this }) }
+    unsafe { lean_getter_h(s, h, if this.is_null() { scope.global_object_raw() } else { this }) }
 }
 
 unsafe fn custom_getter_dispatch(
@@ -362,40 +400,58 @@ unsafe fn custom_getter_dispatch(
     this: sys::JSValueRef,
     _uid: *const c_void,
 ) -> sys::JSValueRef {
-    if PURE[slot].load(Ordering::Relaxed) {
-        // A global variable read (`document`) gets the global object itself,
-        // which is the context: no private data to read (which, for an
-        // object that is not a wrapper, costs JSC a class walk).
-        let global_read = this as usize == ctx as usize;
-        if !global_read {
-            if let Some(v) = unsafe { lean_getter(slot, this) } {
+    let s = &ACCESSOR_SLOTS[slot];
+    let this_obj = receiver(this);
+    let global_read = this as usize == ctx as usize;
+    // Read the wrapper header once for both lean dispatch and same-realm fast
+    // invoke (skipping `JSObjectGetPrivate` when reading a global variable).
+    let h = if !global_read {
+        match this_obj {
+            Some(o) if !o.is_null() => unsafe {
+                let h = sys::JSObjectGetPrivate(o) as *mut Header;
+                (!h.is_null() && (*h).tag == PayloadTag::Wrapper).then_some(h)
+            },
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if s.is_pure() {
+        if let (Some(h), Some(o)) = (h, this_obj) {
+            if let Some(v) = unsafe { lean_getter_h(s, h, o) } {
                 return v;
             }
         }
-        if let Some(v) = unsafe { lean_global_getter(slot, ctx, this) } {
+        if let Some(v) = unsafe { lean_global_getter(s, ctx, this_obj) } {
             return v;
         }
     }
     unsafe {
         let mut exc: sys::JSValueRef = ptr::null();
-        // A wrapper receiver's realm is usually the caller's (`ctx`).
-        let candidate = receiver(this).and_then(|o| crate::class::wrapper_realm(o));
+        let candidate = h.map(|h| &(*h).realm_ref);
         let result = guard_in(ctx, candidate, &mut exc, ptr::null(), |scope| {
-            let Some(call) = GETTER_CALLS[slot].load() else { return Err(JsError::Type("Illegal invocation".into())) };
-            let Some(this) = receiver(this) else {
-                if LENIENT[slot].load(Ordering::Relaxed) {
-                    return Ok(sys::JSValueMakeUndefined(ctx));
+            let Some(call) = s.load_getter() else { return Err(JsError::illegal_invocation()) };
+            if let (Some(h), Some(o), Some(invoke_h)) = (h, this_obj, call.invoke_h) {
+                if (*h).kind == Kind::Instance && crate::realm::is_scope_realm(&(*h).realm_ref, scope) {
+                    if let Some(res) = invoke_h(scope, h, o, Args::from_raw(ctx, 0, ptr::null()), call.f) {
+                        return res;
+                    }
                 }
-                return Err(JsError::Type("Illegal invocation".into()));
+            }
+            let Some(this) = this_obj else {
+                if s.is_lenient() {
+                    return Ok(crate::value::undefined_raw(ctx));
+                }
+                return Err(JsError::illegal_invocation());
             };
             (call.invoke)(scope, this, Args::from_raw(ctx, 0, ptr::null()), call.f)
         });
         if !exc.is_null() {
             throw(ctx, exc);
-            return sys::JSValueMakeUndefined(ctx);
+            return crate::value::undefined_raw(ctx);
         }
         if result.is_null() {
-            return sys::JSValueMakeUndefined(ctx);
+            return crate::value::undefined_raw(ctx);
         }
         result
     }
@@ -409,10 +465,12 @@ unsafe fn custom_setter_dispatch(
     _uid: *const c_void,
 ) -> bool {
     unsafe {
+        let s = &ACCESSOR_SLOTS[slot];
         let mut exc: sys::JSValueRef = ptr::null();
+        let this_obj = receiver(this);
         // A wrapper instance's payload header, read once: it gives the
         // candidate realm and, in that realm, the setter's data.
-        let h = match receiver(this) {
+        let h = match this_obj {
             Some(o) if !o.is_null() => {
                 let h = sys::JSObjectGetPrivate(o) as *mut Header;
                 (!h.is_null() && (*h).tag == PayloadTag::Wrapper).then_some(h)
@@ -422,21 +480,21 @@ unsafe fn custom_setter_dispatch(
         let candidate = h.map(|h| &(*h).realm_ref);
         let stands = guard_in(ctx, candidate, &mut exc, false, |scope| {
             if let Some(h) = h.filter(|&h| (*h).kind == Kind::Instance) {
-                let set_h = SETTER_H[slot].load(Ordering::Relaxed);
+                let set_h = s.setter_h.load(Ordering::Relaxed);
                 if set_h != 0 && crate::realm::is_scope_realm(&(*h).realm_ref, scope) {
                     // SAFETY: stored from a `SetHFn` by `slot_for`.
                     let set_h = std::mem::transmute::<usize, SetHFn>(set_h);
-                    if set_h(scope, h, value, SETTER_CALLS[slot].f.load(Ordering::Relaxed) as *const ())? {
+                    if set_h(scope, h, value, s.setter_f.load(Ordering::Relaxed) as *const ())? {
                         return Ok(true);
                     }
                 }
             }
-            let Some(call) = SETTER_CALLS[slot].load() else { return Err(JsError::Type("Illegal invocation".into())) };
-            let Some(this) = receiver(this) else {
-                if LENIENT[slot].load(Ordering::Relaxed) {
+            let Some(call) = s.load_setter() else { return Err(JsError::illegal_invocation()) };
+            let Some(this) = this_obj else {
+                if s.is_lenient() {
                     return Ok(true);
                 }
-                return Err(JsError::Type("Illegal invocation".into()));
+                return Err(JsError::illegal_invocation());
             };
             (call.invoke)(scope, this, Args::from_raw(ctx, 1, &value), call.f)?;
             Ok(true)
@@ -446,5 +504,29 @@ unsafe fn custom_setter_dispatch(
             return false;
         }
         stands
+    }
+}
+
+/// Dispatches a lazy exposed WebIDL interface read (`JSObjectSetCustomValue`)
+/// to [`crate::realm::read_exposed_class_interface`].
+unsafe fn custom_class_getter_dispatch(
+    id: u32,
+    ctx: sys::JSContextRef,
+    _this: sys::JSValueRef,
+    _uid: *const c_void,
+) -> sys::JSValueRef {
+    let mut exc: sys::JSValueRef = ptr::null();
+    unsafe {
+        let value = crate::class::guard(ctx, &mut exc, ptr::null(), |scope| {
+            crate::realm::read_exposed_class_interface(scope, id as crate::class::ClassId)
+        });
+        if !exc.is_null() {
+            throw(ctx, exc);
+            return crate::value::undefined_raw(ctx);
+        }
+        if value.is_null() {
+            return crate::value::undefined_raw(ctx);
+        }
+        value
     }
 }

@@ -351,6 +351,25 @@ pub(crate) fn observing(page: &PageDom, s: &pyro_js::Scope<'_>, types: Vec<Strin
     }
 }
 
+/// Whether any enabled performance-entry module needs a distinct presentation
+/// timestamp strictly later than `paint_time` on this frame (so the embedder
+/// only waits out a sub-100 µs clock tick when an entry could actually observe it).
+pub fn needs_presentation_tick(page: &Rc<PageDom>) -> bool {
+    if page.is_disposed() {
+        return false;
+    }
+    let tl = page.timeline();
+    tl.wants_rendering()
+        || (paint::ENABLED && paint::wants_frame(page))
+        || (element::ENABLED && element::wants_frame(page))
+        || (container::ENABLED && container::wants_frame(page))
+        || (lcp::ENABLED && lcp::wants_frame(page))
+        || (shift::ENABLED && shift::wants_frame(page))
+        || (softnav::ENABLED && softnav::wants_frame(page))
+        || (loaf::ENABLED && tl.is_observed("long-animation-frame"))
+        || (event::ENABLED && (tl.is_observed("event") || tl.is_observed("first-input")))
+}
+
 /// The end of a rendering update of `page`'s document: runs the `on_frame`
 /// of every ENABLED module (`window.rs run_animation_frame`).
 pub fn rendering_update(page: &Rc<PageDom>, frame: &FrameInfo) {

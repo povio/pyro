@@ -5,6 +5,7 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { chain, isSkip, newScope, registry, titlePath, type Fn, type Scope, type TestCase, type TestRun } from './registry.js';
@@ -314,11 +315,31 @@ export class Executor {
     const version = spawnSync(bin, ['version'], { encoding: 'utf8' });
     const fork = /\bfork: true\b/.test(version.stdout ?? '');
     if (!fork) console.warn(`pyro e2e: ${bin} has no fork mode; every page boots its profile`);
+    const rawCache = process.env.PYRO_BYTECODE_CACHE?.trim().toLowerCase();
+    const cacheDisabled = rawCache === '0' || rawCache === 'off' || rawCache === 'false' || rawCache === '';
+    let bytecodeCacheDir: string | undefined;
+    if (!cacheDisabled) {
+      if (process.env.PYRO_BYTECODE_CACHE) {
+        bytecodeCacheDir = process.env.PYRO_BYTECODE_CACHE;
+      } else if (fork && process.platform !== 'win32' && !(process.platform === 'darwin' && process.arch === 'x64')) {
+        const base = process.env.XDG_CACHE_HOME || join(homedir(), process.platform === 'darwin' ? 'Library/Caches' : '.cache');
+        const dir = join(base, 'pyro', 'bytecode-cache');
+        try {
+          mkdirSync(dir, { recursive: true, mode: 0o700 });
+          bytecodeCacheDir = dir;
+        } catch {}
+      }
+    }
     // No navigation rate limit, as Playwright's Chromium (wright's playwrightServeEnv); flags and the environment win.
     const lp = await Pyro.launch({
       bin,
       args: [...(fork ? ['--fork'] : []), ...connections, ...extra],
-      env: { PYRO_NAVIGATION_RATE_LIMIT: process.env.PYRO_NAVIGATION_RATE_LIMIT ?? 'off' },
+      env: {
+        PYRO_NAVIGATION_RATE_LIMIT: process.env.PYRO_NAVIGATION_RATE_LIMIT ?? 'off',
+        PYRO_SHARED_ASSET_CACHE_MB: process.env.PYRO_SHARED_ASSET_CACHE_MB ?? '128',
+        PYRO_BYTECODE_CACHE: bytecodeCacheDir ?? '',
+        ...(fork ? { PYRO_FORK_SPARES: process.env.PYRO_FORK_SPARES ?? String(Math.min(this.o.concurrency, 8)) } : {}),
+      },
     });
     if (this.aborted) {
       lp.close();

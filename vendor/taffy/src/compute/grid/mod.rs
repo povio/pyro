@@ -1490,12 +1490,45 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                         .then(|| item.baseline_group_is_end(AbstractAxis::Block)),
                     },
                 };
-                align_and_position_item(
+                let (extra_width, prefix_collapsed) = if table_rows {
+                    let mut extra = 0.0f32;
+                    let mut prefix = 0.0f32;
+                    let mut seen_visible = false;
+                    let start = item.column_indexes.start as usize + 1;
+                    let end = item.column_indexes.end as usize;
+                    let count = end.saturating_sub(start);
+                    for step in 0..count {
+                        let idx = if direction.is_rtl() { end - 1 - step } else { start + step };
+                        let track = &columns[idx];
+                        if track.collapse_after_sizing && track.is_collapsed {
+                            extra += track.collapsed_size;
+                            if !seen_visible {
+                                prefix += track.collapsed_size;
+                            }
+                        } else if !track.is_collapsed {
+                            seen_visible = true;
+                        }
+                    }
+                    (extra, prefix)
+                } else {
+                    (0.0, 0.0)
+                };
+                let layout_grid_area = if extra_width > 0.0 {
+                    let offset = if direction.is_rtl() { prefix_collapsed } else { -prefix_collapsed };
+                    tree.set_table_cell_collapsed_offset(node, item.node, offset);
+                    Rect { right: grid_area.right + extra_width, ..grid_area }
+                } else {
+                    if table_rows {
+                        tree.set_table_cell_collapsed_offset(node, item.node, 0.0);
+                    }
+                    grid_area
+                };
+                let mut placed = align_and_position_item(
                     tree,
                     item.node,
                     index as u32,
-                    grid_area,
-                    Size { width: grid_area.right - grid_area.left, height: grid_area.bottom - grid_area.top },
+                    layout_grid_area,
+                    Size { width: layout_grid_area.right - layout_grid_area.left, height: layout_grid_area.bottom - layout_grid_area.top },
                     container_alignment_styles,
                     baseline,
                     item.width_unfloored,
@@ -1507,7 +1540,13 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                     #[cfg(feature = "content_size")]
                     &overflow_container,
                     &mut item.oof_candidates,
-                )
+                );
+                if extra_width > 0.0 {
+                    placed.layout.size.width = grid_area.right - grid_area.left;
+                    placed.layout.location.x = grid_area.left;
+                    tree.set_unrounded_layout(item.node, &placed.layout);
+                }
+                placed
             }
         };
         #[cfg_attr(not(feature = "content_size"), allow(unused_variables))]

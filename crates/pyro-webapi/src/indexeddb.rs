@@ -1092,6 +1092,24 @@ struct Ctx {
     origin: String,
     handle: u64,
     page: Weak<PageDom>,
+    decode_err: std::cell::RefCell<Option<pyro_js::Persistent>>,
+}
+
+/// Decodes a stored record value, returning a lazy-error marker if deserialization
+/// fails (e.g. an interface not exposed in this realm) so reading the value throws
+/// DataCloneError after the request still succeeds.
+fn decode_or_marker<'s>(s: &Scope<'s>, ctx: &Ctx, value: &WireMessage) -> JsResult<Value<'s>> {
+    match decode_message(s, value) {
+        Ok(v) => Ok(v),
+        Err(err) => {
+            if let Some(ref make_err) = *ctx.decode_err.borrow() {
+                if let Some(f) = make_err.get(s).as_object() {
+                    return f.call(None, &[s.string(&err.to_string())]);
+                }
+            }
+            Err(err)
+        }
+    }
 }
 
 impl Ctx {
@@ -1159,8 +1177,18 @@ fn natives<'s>(
     origin: String,
     handle: u64,
 ) -> JsResult<Object<'s>> {
-    let ctx = Rc::new(Ctx { namespace, origin, handle, page: Rc::downgrade(page) });
+    let ctx = Rc::new(Ctx {
+        namespace,
+        origin,
+        handle,
+        page: Rc::downgrade(page),
+        decode_err: std::cell::RefCell::new(None),
+    });
     let natives = binding_natives(s)?;
+    add(s, &natives, &ctx, "setDecodeError", |s, ctx, a| {
+        *ctx.decode_err.borrow_mut() = Some(pyro_js::Persistent::new(s, a.get(0)));
+        Ok(s.undefined())
+    })?;
     add(s, &natives, &ctx, "scriptTurn", |s, _, _| {
         Ok(pyro_js::script_entry_turn().map_or(s.undefined(), |turn| s.number(turn as f64)))
     })?;
@@ -1214,6 +1242,9 @@ fn natives<'s>(
         ctx.namespace.check_live()?;
         let db = server.origins.entry(ctx.origin.clone()).or_default().entry(name).or_default();
         if db.busy.is_some_and(|b| b != ctx.handle) {
+            if !db.watchers.contains(&ctx.handle) {
+                db.watchers.push(ctx.handle);
+            }
             return Ok(s.boolean(false));
         }
         db.busy = Some(ctx.handle);
@@ -1385,6 +1416,8 @@ fn natives<'s>(
                 .any(|l| l.realm != realm && (l.write || write) && l.stores.iter().any(|n| stores.contains(n)));
             if !conflict {
                 db.locks.push(Lock { tx, realm, stores, write });
+            } else if !db.watchers.contains(&realm) {
+                db.watchers.push(realm);
             }
             Ok(!conflict)
         })?;
@@ -1672,7 +1705,7 @@ fn natives<'s>(
         })?;
         let Some((k, p, value)) = found else { return Ok(s.null()) };
         let value = match value {
-            Some(v) => decode_message(s, &v)?,
+            Some(v) => decode_or_marker(s, ctx, &v)?,
             None => s.undefined(),
         };
         Ok(s.array(&[s.string(&k), s.string(&p), value])?.value())
@@ -1705,7 +1738,7 @@ fn natives<'s>(
             out.push(s, s.string(&k));
             out.push(s, s.string(&p));
             let value = match value {
-                Some(v) => decode_message(s, &v)?,
+                Some(v) => decode_or_marker(s, ctx, &v)?,
                 None => s.undefined(),
             };
             out.push(s, value);
@@ -1814,7 +1847,7 @@ fn natives<'s>(
         })?;
         let Some((k, p, value)) = found else { return Ok(s.null()) };
         let value = match value {
-            Some(v) => decode_message(s, &v)?,
+            Some(v) => decode_or_marker(s, ctx, &v)?,
             None => s.undefined(),
         };
         Ok(s.array(&[s.string(&k), s.string(&p), value])?.value())

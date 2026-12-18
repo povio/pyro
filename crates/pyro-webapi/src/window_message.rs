@@ -227,8 +227,12 @@ pub fn send_window_message<'s>(
             Err(JsError::Terminated) => return,
             Err(_) => ("messageerror", None, None),
         };
-        if ty == "message" && delegate.as_deref() == Some("fullscreen") {
-            page.grant_delegated_fullscreen();
+        if ty == "message" {
+            match delegate.as_deref() {
+                Some("fullscreen") => page.grant_delegated_fullscreen(),
+                Some("payment") => page.grant_delegated_payment(),
+                _ => {}
+            }
         }
         let activation_val = (ty == "message")
             .then_some(activation)

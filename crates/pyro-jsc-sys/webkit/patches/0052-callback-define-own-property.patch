@@ -1,0 +1,86 @@
+Pyro patch 0052: JSClassSetDefineOwnPropertyCallback for legacy platform object [[DefineOwnProperty]].
+
+diff --git a/Source/JavaScriptCore/API/JSCallbackObjectFunctions.h b/Source/JavaScriptCore/API/JSCallbackObjectFunctions.h
+index d3d2b2f8..fd9b2e5c 100644
+--- a/Source/JavaScriptCore/API/JSCallbackObjectFunctions.h
++++ b/Source/JavaScriptCore/API/JSCallbackObjectFunctions.h
+@@ -453,6 +453,32 @@ bool JSCallbackObject<Parent>::defineOwnProperty(JSObject* object, JSGlobalObjec
+     VM& vm = getVM(globalObject);
+     auto scope = DECLARE_THROW_SCOPE(vm);
+     JSCallbackObject* thisObject = uncheckedDowncast<JSCallbackObject>(object);
++    if constexpr (std::is_same_v<Parent, JSNonFinalObject>) {
++        for (JSClassRef jsClass = thisObject->classRef(); jsClass; jsClass = jsClass->parentClass) {
++            if (auto callback = jsClass->defineOwnProperty) {
++                JSContextRef ctx = toRef(globalObject);
++                JSObjectRef thisRef = toRef(thisObject);
++                auto propertyNameRef = OpaqueJSString::tryCreate(propertyName.uid());
++                bool handledResult = false;
++                JSValueRef exception = nullptr;
++                bool handled;
++                {
++                    JSLock::APICallbackScope callbackScope(globalObject);
++                    handled = callback(ctx, thisRef, propertyNameRef.get(), shouldThrow, &handledResult, &exception);
++                }
++                if (exception) {
++                    throwException(globalObject, scope, toJS(globalObject, exception));
++                    return false;
++                }
++                if (handled) {
++                    if (!handledResult && shouldThrow)
++                        return typeError(globalObject, scope, shouldThrow, "Cannot define property on platform object"_s);
++                    return handledResult;
++                }
++                break;
++            }
++        }
++    }
+     Structure* before = thisObject->structure();
+     bool result = Parent::defineOwnProperty(object, globalObject, propertyName, descriptor, shouldThrow);
+     RETURN_IF_EXCEPTION(scope, false);
+diff --git a/Source/JavaScriptCore/API/JSClassRef.h b/Source/JavaScriptCore/API/JSClassRef.h
+index 15356bf1..bb7df783 100644
+--- a/Source/JavaScriptCore/API/JSClassRef.h
++++ b/Source/JavaScriptCore/API/JSClassRef.h
+@@ -152,6 +152,8 @@ struct OpaqueJSClass : public ThreadSafeRefCounted<OpaqueJSClass> {
+     bool immutablePrototype { false };
+     // kJSClassAttributeMasqueradesAsUndefined (JSForkPrivate.h), this class or a parent's.
+     bool masqueradesAsUndefined { false };
++    // JSClassSetDefineOwnPropertyCallback (JSForkPrivate.h).
++    JSClassDefineOwnPropertyCallback defineOwnProperty { nullptr };
+     // Whether a new object of this class has anything to run or to get (an initialize
+     // callback or convertToType, here or in a parent class): JSCallbackObject::init walks the
+     // class chain to find out, per object; a tracked wrapper reads this instead.
+diff --git a/Source/JavaScriptCore/API/JSFork.cpp b/Source/JavaScriptCore/API/JSFork.cpp
+index 040cebda..ecbb1df7 100644
+--- a/Source/JavaScriptCore/API/JSFork.cpp
++++ b/Source/JavaScriptCore/API/JSFork.cpp
+@@ -182,6 +182,12 @@ void JSObjectRefusePrivateElements(JSContextRef ctx, JSObjectRef object)
+         static_cast<ProxyObject*>(jsObject)->setRefusesPrivateElements();
+ }
+ 
++void JSClassSetDefineOwnPropertyCallback(JSClassRef jsClass, JSClassDefineOwnPropertyCallback callback)
++{
++    if (jsClass)
++        jsClass->defineOwnProperty = callback;
++}
++
+ bool JSObjectSetCustomAccessor(JSContextRef ctx, JSObjectRef object, JSStringRef propertyName, JSCustomGetterCallback getter, JSCustomSetterCallback setter, JSPropertyAttributes attributes)
+ {
+     if (!ctx || !object || !propertyName || !getter)
+diff --git a/Source/JavaScriptCore/API/JSForkPrivate.h b/Source/JavaScriptCore/API/JSForkPrivate.h
+index cfe9ccb7..0a6ad16d 100644
+--- a/Source/JavaScriptCore/API/JSForkPrivate.h
++++ b/Source/JavaScriptCore/API/JSForkPrivate.h
+@@ -363,6 +363,12 @@ JS_EXPORT void JSObjectRefuseDeleteProperty(JSContextRef ctx);
+    (HTML HostEnsureCanAddPrivateElement). */
+ JS_EXPORT void JSObjectRefusePrivateElements(JSContextRef ctx, JSObjectRef object);
+ 
++/* Pyro: optional [[DefineOwnProperty]] hook for a JSClass. Called before Parent::defineOwnProperty;
++   if the callback returns true, *result is returned (throwing TypeError when !*result && shouldThrow
++   && !*exception); if it returns false, ordinary Parent::defineOwnProperty runs. */
++typedef bool (*JSClassDefineOwnPropertyCallback)(JSContextRef ctx, JSObjectRef object, JSStringRef propertyName, bool shouldThrow, bool* result, JSValueRef* exception);
++JS_EXPORT void JSClassSetDefineOwnPropertyCallback(JSClassRef jsClass, JSClassDefineOwnPropertyCallback callback);
++
+ #ifdef __cplusplus
+ }
+ #endif

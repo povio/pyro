@@ -5577,7 +5577,7 @@ impl<'a> Writer<'a> {
                                 None => return false,
                             },
                             ImageData::None => LayerSource::None,
-                            ImageData::Raster(_) => return false,
+                            ImageData::Raster(_) | ImageData::InlineSvgPending(_) => return false,
                         },
                         // A local fragment `#id` that does not exist in this document is equivalent
                         // to transparent black (nothing displayed), per CSS Masking 1 § 7.2.

@@ -125,8 +125,7 @@ pub(crate) fn apply_window_features(
     let position = |requested: Option<i32>, available: u32| {
         (requested.unwrap_or(0).max(0) as u32).min(available) as i32
     };
-    (features.is_popup, position(features.left, screen_width.saturating_sub(viewport.width)),
-        position(features.top, screen_height.saturating_sub(viewport.height)))
+    (features.is_popup, position(features.left, screen_width), position(features.top, screen_height))
 }
 
 #[derive(Clone)]
@@ -225,10 +224,15 @@ fn proxy_key(f: &Frame) -> String {
 /// The global of a realm that stands behind a frame's shielded WindowProxy. It has nothing of the frame:
 /// the proxy reaches it, and what it does not have it takes from its prototype, the cross-origin stand-in
 /// (`CrossWindow`).
+pub(crate) struct WindowShieldData {
+    pub(crate) host: std::rc::Weak<FrameHost>,
+    pub(crate) target: FrameKey,
+}
+
 pub(crate) struct WindowShield;
 impl pyro_js::JsClass for WindowShield {
-    const NAME: &'static str = "WindowShield";
-    type Data = ();
+    const NAME: &'static str = "Object";
+    type Data = Option<WindowShieldData>;
     type Parent = pyro_js::NoParent;
     fn define(def: &mut pyro_js::ClassDef<Self>) {
         def.not_exposed();
@@ -382,6 +386,32 @@ pub(crate) struct FrameHost {
     /// Snapshotted child frame session histories queued for restoration when a container
     /// document commits via `HistoryHandling::Traverse`, consumed in child creation order.
     pending_child_restores: RefCell<std::collections::HashMap<FrameKey, std::collections::VecDeque<crate::nav::ChildHistorySnapshot>>>,
+    /// Cached child-frame snapshots keyed by `FrameKey`, invalidated by `(observation_stamp, client, base, url)` or descendant updates.
+    pub(crate) snapshot_cache: RefCell<rustc_hash::FxHashMap<FrameKey, CachedFrameSnapshot>>,
+    /// `(main_document_id, owner_node_ids)` from the last full `update_frame_documents_of` sync,
+    /// avoiding redundant `FrameDocument` clones and `dom.set_frame_documents` scans on cache hits.
+    pub(crate) last_frame_docs_sync: RefCell<Option<(pyro_dom::NodeId, Vec<pyro_dom::NodeId>)>>,
+    /// O(1) lookup from container `NodeId` to child frame id.
+    owner_index: RefCell<rustc_hash::FxHashMap<NodeId, u64>>,
+    /// O(1) lookup from parent `FrameKey` to its direct child ids in insertion/creation order.
+    direct_children: RefCell<rustc_hash::FxHashMap<FrameKey, smallvec::SmallVec<[u64; 4]>>>,
+    /// O(1) bloom filter + exact hash set of non-empty child frame target names (`window_name_hash`).
+    child_name_bloom: Cell<u64>,
+    child_name_hashes: RefCell<rustc_hash::FxHashSet<u64>>,
+    child_name_cache_dirty: Cell<bool>,
+    /// Parent observation stamp when `pending_objects` were last checked for visibility.
+    pending_objects_checked_at: Cell<Option<(FrameKey, ((u64, u64, u32, u32), u64))>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct CachedFrameSnapshot {
+    pub(crate) stamp: ((u64, u64, u32, u32), u64),
+    pub(crate) client: String,
+    pub(crate) base: String,
+    pub(crate) url: String,
+    pub(crate) document: pyro_dom::FrameDocument,
+    pub(crate) animations: Option<std::sync::Arc<pyro_dom::animation::AnimationFrame>>,
+    pub(crate) cues: Vec<(u64, String)>,
 }
 type OriginKeying = Rc<RefCell<std::collections::HashMap<String, bool>>>;
 
@@ -555,12 +585,14 @@ impl FrameHost {
         session: pyro_webapi::StorageNamespace,
         name: String,
         features: pyro_webapi::window_features::WindowFeatures,
+        creator_base_override: Option<&str>,
     ) -> Result<PrebuiltPopup, JsError> {
         let from = self.frame(opener).ok_or(JsError::ContextDestroyed)?;
-        let creator_base = self
-            .page_dom(opener)
-            .and_then(|d| d.dom.borrow().document_base_url(d.document()).ok().map(str::to_owned))
-            .unwrap_or_else(|| from.base_url.clone());
+        let creator_base = creator_base_override.map(str::to_owned).unwrap_or_else(|| {
+            self.page_dom(opener)
+                .and_then(|d| d.dom.borrow().document_base_url(d.document()).ok().map(str::to_owned))
+                .unwrap_or_else(|| from.base_url.clone())
+        });
         let creator_secure = crate::window::frame_chain_secure(self, opener, &from.url);
         let id = PageId(self.next() as u32);
         // The initial about:blank document has its creator's policy container, whose CSP `sandbox`
@@ -579,6 +611,7 @@ impl FrameHost {
         let frame = Frame {
             id: FrameId(format!("{:032X}", self.next())),
             parent: None,
+            parent_key: None,
             owner: None,
             name,
             names_by_origin: Default::default(),
@@ -654,6 +687,14 @@ impl FrameHost {
             attribute_navigation: RefCell::new(Vec::new()),
             hidden_checked_at: Cell::new(None),
             pending_child_restores: RefCell::default(),
+            snapshot_cache: RefCell::default(),
+            last_frame_docs_sync: RefCell::new(None),
+            owner_index: RefCell::default(),
+            direct_children: RefCell::default(),
+            child_name_bloom: Cell::new(0),
+            child_name_hashes: RefCell::default(),
+            child_name_cache_dirty: Cell::new(false),
+            pending_objects_checked_at: Cell::new(None),
             focus: RefCell::new(crate::focus::FocusState::new(id)),
         });
         host.creator_secure.set(Some(creator_secure));
@@ -789,6 +830,14 @@ impl FrameHost {
             attribute_navigation: RefCell::new(Vec::new()),
             hidden_checked_at: Cell::new(None),
             pending_child_restores: RefCell::default(),
+            snapshot_cache: RefCell::default(),
+            last_frame_docs_sync: RefCell::new(None),
+            owner_index: RefCell::default(),
+            direct_children: RefCell::default(),
+            child_name_bloom: Cell::new(0),
+            child_name_hashes: RefCell::default(),
+            child_name_cache_dirty: Cell::new(false),
+            pending_objects_checked_at: Cell::new(None),
             focus: RefCell::new(crate::focus::FocusState::new(page)),
         })
     }
@@ -806,6 +855,24 @@ impl FrameHost {
             None => Some(f(&self.root.borrow())),
             Some(id) => self.children.borrow().get(&id).map(|d| f(&d.main_frame)),
         }
+    }
+    /// Whether `key` refers to a live frame in this host (O(1), zero clone).
+    #[inline]
+    pub(crate) fn has_frame(&self, key: FrameKey) -> bool {
+        match key.child {
+            None => true,
+            Some(id) => self.children.borrow().contains_key(&id),
+        }
+    }
+    /// Whether this host has pending host-level checkpoint work (media policy, pending/hidden objects,
+    /// lazy frames, or DOM-store peers).
+    #[inline]
+    pub(crate) fn has_pending_checkpoint_work(&self) -> bool {
+        self.media_policy_frames.get()
+            || !self.pending_objects.borrow().is_empty()
+            || !self.hidden_objects.borrow().is_empty()
+            || !self.lazy_frames.borrow().is_empty()
+            || !self.dom_peers.borrow().is_empty()
     }
     /// The frame's document bindings, if any (an `Rc` clone, not a `Frame` clone).
     pub fn page_dom(&self, key: FrameKey) -> Option<Rc<pyro_webapi::PageDom>> {
@@ -828,6 +895,87 @@ impl FrameHost {
     pub fn has_children(&self) -> bool {
         !self.children.borrow().is_empty()
     }
+    /// Whether frame `key` has any direct child frames (O(1)).
+    pub(crate) fn has_direct_children(&self, key: FrameKey) -> bool {
+        !self.children.borrow().is_empty() && self.direct_children.borrow().contains_key(&key)
+    }
+    #[inline]
+    fn child_name_bloom_mask(hash: u64) -> u64 {
+        (1u64 << (hash & 63)) | (1u64 << ((hash >> 6) & 63))
+    }
+    #[inline]
+    pub(crate) fn note_child_name(&self, name: &str) {
+        if !name.is_empty() && !self.child_name_cache_dirty.get() {
+            let h = pyro_dom::window_name_hash(name.encode_utf16());
+            self.child_name_bloom.set(self.child_name_bloom.get() | Self::child_name_bloom_mask(h));
+            self.child_name_hashes.borrow_mut().insert(h);
+        }
+    }
+    #[inline]
+    pub(crate) fn invalidate_child_name_cache(&self) {
+        self.child_name_cache_dirty.set(true);
+    }
+    #[cold]
+    fn rebuild_child_name_cache(&self) -> u64 {
+        let mut bloom = 0u64;
+        let mut hashes = self.child_name_hashes.borrow_mut();
+        hashes.clear();
+        for d in self.children.borrow().values() {
+            if !d.main_frame.name.is_empty() {
+                let h = pyro_dom::window_name_hash(d.main_frame.name.encode_utf16());
+                bloom |= Self::child_name_bloom_mask(h);
+                hashes.insert(h);
+            }
+        }
+        self.child_name_bloom.set(bloom);
+        self.child_name_cache_dirty.set(false);
+        bloom
+    }
+    #[inline]
+    pub(crate) fn child_name_may_exist(&self, hash: u64) -> bool {
+        let bloom = if self.child_name_cache_dirty.get() {
+            self.rebuild_child_name_cache()
+        } else {
+            self.child_name_bloom.get()
+        };
+        if bloom == 0 {
+            return false;
+        }
+        let mask = Self::child_name_bloom_mask(hash);
+        if (bloom & mask) != mask {
+            return false;
+        }
+        self.child_name_hashes.borrow().contains(&hash)
+    }
+    /// Removes all child frames (for BFCache parking) and clears the auxiliary indices.
+    pub(crate) fn take_children(&self) -> BTreeMap<u64, DocumentState> {
+        self.owner_index.borrow_mut().clear();
+        self.direct_children.borrow_mut().clear();
+        self.child_name_bloom.set(0);
+        self.child_name_hashes.borrow_mut().clear();
+        self.child_name_cache_dirty.set(false);
+        *self.last_frame_docs_sync.borrow_mut() = None;
+        std::mem::take(&mut *self.children.borrow_mut())
+    }
+    /// Restores parked child frames (from BFCache) and rebuilds the auxiliary indices.
+    pub(crate) fn restore_children(&self, restored: BTreeMap<u64, DocumentState>) {
+        let mut owners = self.owner_index.borrow_mut();
+        let mut by_parent = self.direct_children.borrow_mut();
+        owners.clear();
+        by_parent.clear();
+        for (&id, d) in &restored {
+            if let Some(owner) = d.main_frame.owner {
+                owners.insert(owner, id);
+            }
+            if let Some(parent) = d.main_frame.parent_key {
+                by_parent.entry(parent).or_default().push(id);
+            }
+        }
+        drop(owners);
+        drop(by_parent);
+        *self.children.borrow_mut() = restored;
+        self.child_name_cache_dirty.set(true);
+    }
     pub fn key(&self, id: &FrameId) -> Option<FrameKey> {
         self.key_of(&id.0)
     }
@@ -849,11 +997,7 @@ impl FrameHost {
             .collect()
     }
     pub fn owner(&self, node: NodeId) -> Option<FrameKey> {
-        self.children
-            .borrow()
-            .iter()
-            .find(|(_, d)| d.main_frame.owner == Some(node))
-            .map(|(id, _)| FrameKey { page: self.page, child: Some(*id) })
+        self.owner_index.borrow().get(&node).map(|&id| FrameKey { page: self.page, child: Some(id) })
     }
     /// Finds the host and key owning the child frame for container `node`, checking
     /// this host first and then sibling pages sharing its `Dom` (`dom_group`).
@@ -887,9 +1031,10 @@ impl FrameHost {
         nav: Rc<PageNav>,
         world: Option<String>,
     ) -> Result<Realm, JsError> {
-        let frame = self.frame(key).ok_or(JsError::ContextDestroyed)?;
-        let proxy_key = proxy_key(&frame);
-        let dom = frame.page_dom.ok_or(JsError::ContextDestroyed)?;
+        let (frame_id, frame_origin, proxy_key, dom) = self
+            .with_frame(key, |f| (f.id.clone(), f.origin.clone(), proxy_key(f), f.page_dom.clone()))
+            .ok_or(JsError::ContextDestroyed)?;
+        let dom = dom.ok_or(JsError::ContextDestroyed)?;
         let class = self.window_class();
         let (scripts, bindings) = {
             let settings = self.settings.borrow();
@@ -901,25 +1046,53 @@ impl FrameHost {
         let options = RealmOptions {
             name: world.clone().unwrap_or_default(),
             global_class: Some(class),
-            origin: Some(frame.origin.clone()),
+            origin: Some(frame_origin.clone()),
         };
-        // An isolated world that nothing fills when its document is made
-        // (no init script with any source, no binding) is made when first
-        // entered: Playwright's utility world, announced for every document
-        // (`Page.addScriptToEvaluateOnNewDocument` with an empty source,
-        // then `Page.createIsolatedWorld`), is entered only by its actions,
-        // and a realm costs about 1.3 ms of CPU (as much as the main world).
-        // The realm exists now, with its id and origin, for the events and
-        // lookups; its context, bindings and init scripts (all empty) come
-        // with its first `scope()`, wherever that happens.
-        let deferred = (world.is_some() || key.child.is_none())
+        // A realm that nothing fills when its document is made (no init script with any source,
+        // no binding) is made when first entered — for isolated worlds, top-level frames, AND
+        // child frames. Deferring child-frame realms avoids creating a full JS realm (~1.0-1.3ms)
+        // for initial about:blank and scriptless/untouched iframes until script runs or
+        // `contentWindow`/`contentDocument` is accessed.
+        // If a spare main-world realm was already prepared while this thread was idle
+        // (`prepare_spare_realm`), consume it on non-initial-blank top-level navigations instead
+        // of leaving it unused and paying a cold realm creation on the first script.
+        let has_warm_spare = world.is_none()
+            && key.child.is_none()
+            && !nav.is_initial_blank()
+            && SPARE_REALM.with(|s| s.borrow().as_ref().is_some_and(|r| !r.is_disposed()));
+        let has_kept_same_origin_proxy = world.is_none()
+            && key.child.is_some_and(|child| {
+                self.window_proxies
+                    .borrow()
+                    .get(&child)
+                    .is_some_and(|kept| kept.entries.iter().any(|e| e.key == proxy_key))
+            });
+        let deferred = !has_warm_spare
+            && !has_kept_same_origin_proxy
             && bindings.is_empty()
             && scripts.iter().all(|script| script.source.trim().is_empty());
         if deferred {
+            if world.is_none() {
+                if let Some(child) = key.child {
+                    // Any previously materialized proxy of another origin for this child frame
+                    // must be shielded immediately on navigation commit, even before this new
+                    // document's realm is materialized.
+                    self.shield_other_proxies(child, &proxy_key)?;
+                    if nav.is_initial_blank() {
+                        dom.set_reusable_window(true);
+                    }
+                }
+            }
             let host = Rc::downgrade(self);
-            let (setup_nav, setup_dom, setup_world) = (nav, dom.clone(), world.clone());
+            let (setup_nav, setup_dom, setup_world, setup_proxy_key) =
+                (nav, dom.clone(), world.clone(), proxy_key);
             let setup: pyro_js::DeferredSetup = Box::new(move |realm: &Realm| {
                 let host = host.upgrade().ok_or(JsError::ContextDestroyed)?;
+                if setup_world.is_none() {
+                    if let Some(child) = key.child {
+                        host.keep_window_proxy(child, realm, setup_proxy_key.clone())?;
+                    }
+                }
                 host.setup_realm(realm, key, setup_nav, &setup_dom)?;
                 host.finish_realm(realm, key, &setup_world, &[], &[])
             });
@@ -928,7 +1101,7 @@ impl FrameHost {
                 dom.register_realm(&realm);
             }
             self.push_realm(key, world.clone(), &realm)?;
-            self.emit(PageEvent::RealmCreated { frame_id: frame.id, realm: realm.id(), world, origin: frame.origin });
+            self.emit(PageEvent::RealmCreated { frame_id, realm: realm.id(), world, origin: frame_origin });
             return Ok(realm);
         }
         // A main-world realm prepared while this thread was idle (see
@@ -936,7 +1109,7 @@ impl FrameHost {
         let spare = if world.is_none() { SPARE_REALM.with(|s| s.borrow_mut().take()) } else { None };
         let realm = match spare.filter(|r| !r.is_disposed()) {
             Some(realm) => {
-                realm.set_origin(Some(frame.origin.clone()));
+                realm.set_origin(Some(frame_origin.clone()));
                 realm
             }
             None => Engine::create_realm_in_current_thread(options)?,
@@ -954,7 +1127,7 @@ impl FrameHost {
         self.setup_realm(&realm, key, nav, &dom)?;
         self.push_realm(key, world.clone(), &realm)?;
         self.finish_realm(&realm, key, &world, &bindings, &scripts)?;
-        self.emit(PageEvent::RealmCreated { frame_id: frame.id, realm: realm.id(), world, origin: frame.origin });
+        self.emit(PageEvent::RealmCreated { frame_id, realm: realm.id(), world, origin: frame_origin });
         Ok(realm)
     }
     /// HTML Window reuse: the main-world `realm` of the frame's initial
@@ -981,7 +1154,7 @@ impl FrameHost {
             let scope = realm.scope()?;
             pyro_webapi::rebind_window(&scope, dom.clone())?;
             // Per document, not per Window: a new History object.
-            scope.forget_identity(pyro_js::IdentityKey(window::KEY_HISTORY, 0));
+            window::reset_history(&scope);
         }
         loader::install_module_fetcher(self.sched.clone(), key, realm);
         self.push_realm(key, None, realm)?;
@@ -1007,6 +1180,54 @@ impl FrameHost {
     /// new document again; the realm's own proxy is the origin's otherwise. The proxy of the origin the
     /// frame came from is shielded (`shield_proxy`): the new document must not be reachable through it, and
     /// scripts of the old origin keep one object that now answers as a cross-origin window.
+    /// Shields any unshielded proxies of other origins for `child` when a new document commits
+    /// with a deferred realm (so no new proxy is created yet, but old-origin proxies must stop
+    /// reaching the old document immediately).
+    fn shield_other_proxies(self: &Rc<Self>, child: u64, key: &str) -> Result<(), JsError> {
+        if !Realm::can_adopt_global_proxy() {
+            return Ok(());
+        }
+        let has_unshielded_other = self.window_proxies.borrow().get(&child).is_some_and(|kept| {
+            kept.entries.iter().any(|e| e.key != key && !e.shielded)
+        });
+        if !has_unshielded_other {
+            return Ok(());
+        }
+        let Some(mut kept) = self.window_proxies.borrow_mut().remove(&child) else {
+            return Ok(());
+        };
+        let result = (|| {
+            if !Realm::can_set_global_chain() {
+                kept.entries.retain(|e| e.key == key);
+                return Ok(());
+            }
+            let mut at = 0;
+            while at < kept.entries.len() {
+                if kept.entries[at].key == key || kept.entries[at].shielded {
+                    at += 1;
+                    continue;
+                }
+                self.shield_proxy(child, &kept.entries[at])?;
+                if kept.entries[at].key.starts_with("opaque:") {
+                    kept.entries.remove(at);
+                    continue;
+                }
+                kept.entries[at].shielded = true;
+                at += 1;
+            }
+            while kept.entries.len() > MAX_KEPT_PROXIES {
+                match kept.entries.iter().position(|e| e.shielded) {
+                    Some(oldest) => {
+                        kept.entries.remove(oldest);
+                    }
+                    None => break,
+                }
+            }
+            Ok(())
+        })();
+        self.window_proxies.borrow_mut().insert(child, kept);
+        result
+    }
     fn keep_window_proxy(self: &Rc<Self>, child: u64, realm: &Realm, key: String) -> Result<(), JsError> {
         if !Realm::can_adopt_global_proxy() {
             return Ok(());
@@ -1091,7 +1312,11 @@ impl FrameHost {
             global_class: Some(self.shield_class.get()),
             origin: None,
         })?;
-        shield.set_global_data::<WindowShield>(())?;
+        shield.set_global_data::<WindowShield>(Some(WindowShieldData {
+            host: Rc::downgrade(self),
+            target: FrameKey { page: self.page, child: Some(child) },
+        }))?;
+        shield.set_may_be_cross_origin(true);
         // The shield lives as long as the proxy that reaches it: it lingers, and the stand-in in its global's chain
         // holds the realm's roots (a hidden property of it: not a property of the global, which a holder of the
         // proxy lists), so the engine disposes it after a collection finds both dead. (The realm lingers before the
@@ -1187,34 +1412,34 @@ impl FrameHost {
             // name through the same proxy (the ECMAScript builtins, and `DOMException`, which errors made by natives
             // are made from), minus the ones that run code (`eval`, `Function`, `WebAssembly`). `undefined`, `NaN`,
             // `Infinity` and `globalThis` cannot be deleted at all.
-            let keep: Vec<_> = [
-                "window", "self", "frames", "length", "top", "opener", "parent", "closed", "location", "close", "focus", "blur",
-                "postMessage", "DOMException", "Object", "Array", "RegExp", "Iterator", "SuppressedError", "DisposableStack",
-                "AsyncDisposableStack", "String", "Promise", "BigInt", "Symbol", "Intl", "Temporal", "Reflect", "Proxy",
-                "WeakMap", "Set", "Error", "Date", "Map", "WeakSet", "ArrayBuffer", "SharedArrayBuffer", "DataView", "JSON",
-                "Number", "Boolean", "Math", "Atomics", "WeakRef", "FinalizationRegistry", "AggregateError", "EvalError",
-                "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError", "Int8Array", "Uint8Array",
-                "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float16Array",
-                "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "isFinite", "isNaN", "parseFloat",
-                "parseInt", "decodeURI", "decodeURIComponent", "encodeURI", "encodeURIComponent", "escape", "unescape",
-            ]
-            .iter()
-            .map(|name| scope.string(name))
-            .collect();
-            let keep = scope.array(&keep)?;
-            // (The global is passed in: the sweep deletes `globalThis` and `Object` too, and must not look either up
-            // by name once they are gone.)
-            let sweep = scope.eval(
-                "(function (keep, g, names, del) { for (const k of names(g)) { if (!keep.includes(k)) { try { del(g, k); } catch (e) {} } } })",
-                Some("shield.js"),
-                1,
-            )?;
-            let names = object.get("getOwnPropertyNames")?;
-            let del = scope.eval("(function (g, k) { return delete g[k]; })", Some("shield.js"), 1)?;
-            sweep.as_object().ok_or(JsError::ContextDestroyed)?.call(
-                None,
-                &[keep.value(), scope.global().value(), names, del],
-            )?;
+            const SHIELD_KEEP: &[&str] = &[
+                "AggregateError", "Array", "ArrayBuffer", "AsyncDisposableStack", "Atomics",
+                "BigInt", "BigInt64Array", "BigUint64Array", "Boolean", "DOMException",
+                "DataView", "Date", "DisposableStack", "Error", "EvalError", "FinalizationRegistry",
+                "Float16Array", "Float32Array", "Float64Array", "Int16Array", "Int32Array",
+                "Int8Array", "Intl", "Iterator", "JSON", "Map", "Math", "Number", "Object",
+                "Promise", "Proxy", "RangeError", "ReferenceError", "Reflect", "RegExp", "Set",
+                "SharedArrayBuffer", "String", "SuppressedError", "Symbol", "SyntaxError",
+                "Temporal", "TypeError", "URIError", "Uint16Array", "Uint32Array", "Uint8Array",
+                "Uint8ClampedArray", "WeakMap", "WeakRef", "WeakSet", "blur", "close", "closed",
+                "decodeURI", "decodeURIComponent", "encodeURI", "encodeURIComponent", "escape",
+                "focus", "frames", "isFinite", "isNaN", "length", "location", "opener", "parent",
+                "parseFloat", "parseInt", "postMessage", "self", "top", "unescape", "window",
+            ];
+            let get_names = object.get("getOwnPropertyNames")?.as_object().ok_or(JsError::ContextDestroyed)?;
+            let global = scope.global();
+            if let Some(names_arr) = get_names.call(None, &[global.value()])?.as_object() {
+                let len = names_arr.get("length")?.to_number()? as u32;
+                for i in 0..len {
+                    if let Ok(v) = names_arr.get_index(i) {
+                        if let Ok(name) = v.to_string() {
+                            if SHIELD_KEEP.binary_search(&name.as_str()).is_err() {
+                                let _ = global.delete(&name);
+                            }
+                        }
+                    }
+                }
+            }
         }
         if !shield.adopt_global_proxy(&kept.proxy)? {
             return Err(JsError::ContextDestroyed);
@@ -1295,11 +1520,15 @@ impl FrameHost {
     }
 
     fn refresh_indices(self: &Rc<Self>, key: FrameKey) {
-        let realms = self.frame(key).map(|f| f.realms).unwrap_or_default();
-        // A deferred realm defines its indices when it is made.
-        for world in realms.into_iter().filter(|w| !w.realm.is_deferred()) {
-            if let Err(e) = window::refresh_frame_indices(&world.realm, self, key) {
-                if let Ok(scope) = world.realm.scope() {
+        let realms: smallvec::SmallVec<[Realm; 2]> = self
+            .with_frame(key, |f| {
+                // A deferred realm defines its indices when it is made.
+                f.realms.iter().filter(|w| !w.realm.is_deferred()).map(|w| w.realm.clone()).collect()
+            })
+            .unwrap_or_default();
+        for realm in realms {
+            if let Err(e) = window::refresh_frame_indices(&realm, self, key) {
+                if let Ok(scope) = realm.scope() {
                     scope.report_exception(&e);
                 }
             }
@@ -1311,6 +1540,26 @@ impl FrameHost {
     pub fn connect_rendered_objects(self: &Rc<Self>, mut before_connect: impl FnMut(FrameKey)) {
         if self.pending_objects.borrow().is_empty() {
             return;
+        }
+        // Skip redundant layout visibility checks across checkpoints when neither DOM nor
+        // style/viewport changed since the last check (single-parent common case).
+        let single_parent_stamp = {
+            let pending = self.pending_objects.borrow();
+            let first_parent = pending[0].0;
+            if pending.iter().all(|(p, _, _)| *p == first_parent) {
+                self.page_dom(first_parent).and_then(|pd| {
+                    let layout = pd.try_layout()?;
+                    let dom = pd.dom.try_borrow().ok()?;
+                    Some((first_parent, layout.observation_stamp(&dom)))
+                })
+            } else {
+                None
+            }
+        };
+        if let Some(stamp) = single_parent_stamp {
+            if self.pending_objects_checked_at.get() == Some(stamp) {
+                return;
+            }
         }
         let pending = std::mem::take(&mut *self.pending_objects.borrow_mut());
         for (parent, loader, node) in pending {
@@ -1324,6 +1573,24 @@ impl FrameHost {
                 let _ = self.connected(parent, &loader, node);
             }
         }
+        let next_stamp = {
+            let remaining = self.pending_objects.borrow();
+            if remaining.is_empty() {
+                None
+            } else {
+                let first_parent = remaining[0].0;
+                if remaining.iter().all(|(p, _, _)| *p == first_parent) {
+                    self.page_dom(first_parent).and_then(|pd| {
+                        let layout = pd.try_layout()?;
+                        let dom = pd.dom.try_borrow().ok()?;
+                        Some((first_parent, layout.observation_stamp(&dom)))
+                    })
+                } else {
+                    None
+                }
+            }
+        };
+        self.pending_objects_checked_at.set(next_stamp);
     }
     pub fn connected(self: &Rc<Self>, parent: FrameKey, loader: &LoaderId, node: NodeId) -> Result<(), JsError> {
         if !self.matches(parent, loader) {
@@ -1369,6 +1636,7 @@ impl FrameHost {
                         let mut pending = self.pending_objects.borrow_mut();
                         if !pending.iter().any(|(_, _, n)| *n == node) {
                             pending.push((parent, loader.clone(), node));
+                            self.pending_objects_checked_at.set(None);
                         }
                         return Ok(());
                     }
@@ -1404,20 +1672,20 @@ impl FrameHost {
             return Err(JsError::Range("child frame limit reached".into()));
         }
         let mut depth = 0;
-        let mut current = Some(ancestor.id.clone());
-        while let Some(id) = current {
+        let mut current = Some(parent);
+        while let Some(k) = current {
             depth += 1;
             if depth > 32 {
                 return Err(JsError::Range("child frame depth limit reached".into()));
             }
-            current = self.key(&id).and_then(|k| self.frame(k)).and_then(|f| f.parent);
+            current = self.with_frame(k, |f| f.parent_key).flatten();
         }
         let id = self.next();
         let key = FrameKey { page: self.page, child: Some(id) };
         let fid = FrameId(format!("{id:032X}"));
         debug_assert_eq!(child_of_frame_id(&fid.0), Some(id));
         let lid = LoaderId(format!("{:032X}", self.next()));
-        let restore = (!self.frame(parent).is_some_and(|f| f.loaded))
+        let restore = (!self.with_frame(parent, |f| f.loaded).unwrap_or(false))
             .then(|| self.pop_pending_child_restore(parent))
             .flatten();
         let target_step = self.root_nav.joint_current_step();
@@ -1449,6 +1717,7 @@ impl FrameHost {
         let frame = Frame {
             id: fid.clone(),
             parent: Some(ancestor.id.clone()),
+            parent_key: Some(parent),
             owner: Some(node),
             name,
             names_by_origin: Default::default(),
@@ -1469,6 +1738,9 @@ impl FrameHost {
             unreachable: None,
         };
         self.dom.borrow_mut().add_ref(node).map_err(|e| JsError::type_error(format!("{e:?}")))?;
+        self.owner_index.borrow_mut().insert(node, id);
+        self.direct_children.borrow_mut().entry(parent).or_default().push(id);
+        self.note_child_name(&frame.name);
         self.children.borrow_mut().insert(
             id,
             DocumentState {
@@ -1477,6 +1749,7 @@ impl FrameHost {
                 pending_loader: None,
                 pending_frame_attributes: 0,
                 lazy_navigation: false,
+                unblocked_parent_load: false,
                 pending_cancel: None,
                 pending_script: None,
                 pending_planned: None,
@@ -1584,10 +1857,6 @@ impl FrameHost {
             }
             if let Some(creator) = &ancestor.page_dom {
                 dom.inherit_initial_referrer(creator);
-                // HTML "initialise the Document object": the initial about:blank document of a
-                // child navigable has its parent document's character encoding.
-                let charset = creator.dom.borrow().charset(creator.document());
-                let _ = dom.dom.borrow_mut().set_charset(dom.document(), charset);
                 // CSP: the initial about:blank document has its parent's policies (a page that
                 // bypasses CSP has none to give).
                 pyro_webapi::csp::InheritedCsp::of(creator).apply(&dom);
@@ -1696,7 +1965,7 @@ impl FrameHost {
                 }
                 self.sched.post(pyro_runtime::TaskSource::Navigation, move |b| b.watch_network_idle(key, lid));
             } else {
-                self.queue_attributes(key, lid);
+                self.queue_attributes(key, Some(lid));
             }
             Ok(())
         })();
@@ -1784,14 +2053,14 @@ impl FrameHost {
     /// The lazy load check let the deferred iframe go: a queued attribute processing navigates it.
     pub(crate) fn approve_lazy_frame(&self, key: FrameKey, loader: LoaderId) {
         self.lazy_frames.borrow_mut().retain(|(k, _)| *k != key);
-        self.queue_attributes(key, loader);
+        self.queue_attributes(key, Some(loader));
         let ordinal = key
             .child
             .and_then(|id| self.children.borrow().get(&id).map(|c| c.nav.attributes_queued.get()))
             .unwrap_or(0);
         self.lazy_approved.borrow_mut().push((key, ordinal));
     }
-    pub fn queue_attributes(&self, key: FrameKey, loader: LoaderId) {
+    pub fn queue_attributes(&self, key: FrameKey, loader: Option<LoaderId>) {
         let Some(id) = key.child else { return };
         let parent = self.parent_key(key);
         let mut children = self.children.borrow_mut();
@@ -1836,39 +2105,66 @@ impl FrameHost {
                 doc.pending_frame_attributes -= 1;
                 doc.nav.attributes_run.set(doc.nav.attributes_run.get() + 1);
             }
-            b.process_iframe_attributes(key, &loader, stops, nav_seq, completely_loaded, queued_sandbox, queued_user_activated);
+            b.process_iframe_attributes(key, loader.as_ref(), stops, nav_seq, completely_loaded, queued_sandbox, queued_user_activated);
             b.maybe_fire_load(parent);
         });
     }
     pub fn detach(self: &Rc<Self>, key: FrameKey) {
+        self.detach_inner(key, true);
+    }
+    fn detach_inner(self: &Rc<Self>, key: FrameKey, refresh_parent: bool) {
         self.invalidate_focus(key, true);
-        let Some(frame) = self.frame(key) else { return };
-        let descendants: Vec<_> = self
-            .children
+        let Some((frame_id, owner, parent_key)) = self.with_frame(key, |f| (f.id.clone(), f.owner, f.parent_key)) else {
+            return;
+        };
+        let descendants: FrameKeys = self
+            .direct_children
             .borrow()
-            .iter()
-            .filter(|(_, d)| d.main_frame.parent.as_ref() == Some(&frame.id))
-            .map(|(id, _)| FrameKey { page: self.page, child: Some(*id) })
-            .collect();
+            .get(&key)
+            .map(|ids| ids.iter().map(|&id| FrameKey { page: self.page, child: Some(id) }).collect())
+            .unwrap_or_default();
         for child in descendants {
-            self.detach(child);
+            // Parent `key` is itself being detached: skip redundant index refreshes on it.
+            self.detach_inner(child, false);
         }
         if let Some(id) = key.child {
-            if let Some(owner) = frame.owner {
+            if let Some(owner) = owner {
                 if let Ok(mut dom) = self.dom.try_borrow_mut() {
                     dom.set_frame_document(owner, None);
                 }
+                let mut owners = self.owner_index.borrow_mut();
+                if owners.get(&owner) == Some(&id) {
+                    owners.remove(&owner);
+                }
             }
+            if let Some(parent) = parent_key {
+                let mut by_parent = self.direct_children.borrow_mut();
+                if let Some(list) = by_parent.get_mut(&parent) {
+                    if let Some(pos) = list.iter().position(|&c| c == id) {
+                        list.remove(pos);
+                    }
+                    if list.is_empty() {
+                        by_parent.remove(&parent);
+                    }
+                }
+            }
+            self.direct_children.borrow_mut().remove(&key);
             // The proxies stay valid for whoever holds them (they reach the removed frame's last
             // document or a shield); only the frame's list of them goes.
-            pyro_webapi::drop_reserved(&self.settings.borrow().services, &frame.id.0);
+            pyro_webapi::drop_reserved(&self.settings.borrow().services, &frame_id.0);
             self.window_proxies.borrow_mut().remove(&id);
+            *self.last_frame_docs_sync.borrow_mut() = None;
             let removed = self.children.borrow_mut().remove(&id);
             if let Some(state) = removed {
+                if !state.main_frame.name.is_empty() {
+                    self.invalidate_child_name_cache();
+                }
                 self.retired.borrow_mut().push(state);
             }
-            if let Some(parent) = frame.parent.and_then(|id| self.key(&id)) {
-                self.refresh_indices(parent);
+            if refresh_parent {
+                if let Some(parent) = parent_key {
+                    self.refresh_indices(parent);
+                }
             }
         }
     }
@@ -1911,17 +2207,19 @@ impl FrameHost {
     }
 
     pub fn retire_children(self: &Rc<Self>, parent: FrameKey) {
-        let Some(frame) = self.frame(parent) else { return };
-        let keys: Vec<_> = self
-            .children
+        let keys: FrameKeys = self
+            .direct_children
             .borrow()
-            .iter()
-            .filter(|(_, d)| d.main_frame.parent.as_ref() == Some(&frame.id))
-            .map(|(id, _)| FrameKey { page: self.page, child: Some(*id) })
-            .collect();
-        for key in keys {
-            self.detach(key);
+            .get(&parent)
+            .map(|ids| ids.iter().map(|&id| FrameKey { page: self.page, child: Some(id) }).collect())
+            .unwrap_or_default();
+        if keys.is_empty() {
+            return;
         }
+        for key in keys {
+            self.detach_inner(key, false);
+        }
+        self.refresh_indices(parent);
     }
     pub fn has_retired(&self) -> bool {
         !self.retired.borrow().is_empty()
@@ -2250,7 +2548,11 @@ impl Browser {
         }
     }
     pub(crate) fn doc_mut(&mut self, key: FrameKey) -> Option<DocumentMut<'_>> {
-        let page = self.page_mut(key.page)?;
+        let page = if key.child.is_none() {
+            self.page_mut(key.page)?
+        } else {
+            self.page_mut_untracked(key.page)?
+        };
         match key.child {
             None => Some(StateMut::Direct(&mut page.document)),
             Some(id) => {
@@ -2261,13 +2563,35 @@ impl Browser {
 }
 
 impl FrameHost {
+    pub(crate) fn with_two_frames<R>(&self, a: FrameKey, b: FrameKey, f: impl FnOnce(&Frame, &Frame) -> R) -> Option<R> {
+        match (a.child, b.child) {
+            (None, None) => {
+                let root = self.root.borrow();
+                Some(f(&root, &root))
+            }
+            (None, Some(bid)) => {
+                let root = self.root.borrow();
+                let children = self.children.borrow();
+                children.get(&bid).map(|bd| f(&root, &bd.main_frame))
+            }
+            (Some(aid), None) => {
+                let children = self.children.borrow();
+                let root = self.root.borrow();
+                children.get(&aid).map(|ad| f(&ad.main_frame, &root))
+            }
+            (Some(aid), Some(bid)) => {
+                let children = self.children.borrow();
+                let ad = children.get(&aid)?;
+                let bd = children.get(&bid)?;
+                Some(f(&ad.main_frame, &bd.main_frame))
+            }
+        }
+    }
     pub(crate) fn same_origin(&self, a: FrameKey, b: FrameKey) -> bool {
-        let (Some(a), Some(b)) = (self.frame(a), self.frame(b)) else { return false };
-        frames_same_origin(&a, &b)
+        self.with_two_frames(a, b, frames_same_origin).unwrap_or(false)
     }
     pub(crate) fn same_origin_domain(&self, a: FrameKey, b: FrameKey) -> bool {
-        let (Some(a), Some(b)) = (self.frame(a), self.frame(b)) else { return false };
-        frames_same_origin_domain(&a, &b)
+        self.with_two_frames(a, b, frames_same_origin_domain).unwrap_or(false)
     }
 
     /// Attached ancestor frame keys sharing `key`'s exact HTML origin (nearest first).
@@ -2275,7 +2599,9 @@ impl FrameHost {
         if self.container_removed(key) {
             return Vec::new();
         }
-        let Some(me) = self.frame(key) else { return Vec::new() };
+        if self.with_frame(key, |_| ()).is_none() {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         let mut cur = key;
         for _ in 0..64 {
@@ -2283,12 +2609,8 @@ impl FrameHost {
             if parent == cur {
                 break;
             }
-            if !self.container_removed(parent) {
-                if let Some(f) = self.frame(parent) {
-                    if f.origin == me.origin && (f.origin != "null" || f.opaque_origin == me.opaque_origin) {
-                        out.push(parent);
-                    }
-                }
+            if !self.container_removed(parent) && self.same_origin(parent, key) {
+                out.push(parent);
             }
             cur = parent;
         }
@@ -2368,18 +2690,20 @@ impl FrameHost {
     /// list is empty.
     pub(crate) fn store_ancestor_origins(&self, key: FrameKey) {
         let Some(nav) = self.nav(key) else { return };
-        let Some(frame) = self.frame(key) else { return };
-        let Some(parent) = frame.parent.as_ref().and_then(|id| self.key(id)) else {
+        let Some((parent, owner, frame_origin)) = self.with_frame(key, |f| (f.parent_key, f.owner, f.origin.clone())) else {
+            return;
+        };
+        let Some(parent) = parent else {
             nav.set_ancestor_origins(Vec::new());
             return;
         };
-        let Some(embedder) = self.frame(parent).map(|f| f.origin) else { return };
+        let Some(embedder) = self.with_frame(parent, |f| f.origin.clone()) else { return };
         let parent_list = self.nav(parent).map(|n| n.ancestor_origins()).unwrap_or_default();
         let policy = match nav.committed_container_policy() {
             Some(snapshot) => snapshot,
-            None => frame.owner.and_then(|owner| crate::loader::element_referrer_policy(&self.dom.borrow(), owner)),
+            None => owner.and_then(|owner| crate::loader::element_referrer_policy(&self.dom.borrow(), owner)),
         };
-        let masked = policy.is_some_and(|p| crate::nav::masks_ancestor_origin(p, &embedder, &frame.origin));
+        let masked = policy.is_some_and(|p| crate::nav::masks_ancestor_origin(p, &embedder, &frame_origin));
         let mut list = Vec::with_capacity(parent_list.len() + 1);
         if masked {
             // Every contiguous occurrence of the embedder's origin right after it is masked too.
@@ -2477,7 +2801,7 @@ impl FrameHost {
     }
 
     pub(crate) fn parent_key(&self, key: FrameKey) -> FrameKey {
-        self.frame(key).and_then(|f| f.parent).and_then(|id| self.key(&id)).unwrap_or(key)
+        self.with_frame(key, |f| f.parent_key).flatten().unwrap_or(key)
     }
     /// HTML "allowed by sandboxing to navigate" for frame `source` navigating frame `target` of
     /// this page, with or without transient activation: a sandbox navigates only its own frame
@@ -2512,47 +2836,94 @@ impl FrameHost {
         if !self.has_children() {
             return FrameKeys::new();
         }
-        let Some(id) = self.with_frame(key, |f| f.id.clone()) else { return FrameKeys::new() };
-        self.children
+        self.direct_children
             .borrow()
-            .iter()
-            .filter(|(_, d)| d.main_frame.parent.as_ref() == Some(&id))
-            .map(|(id, _)| FrameKey { page: self.page, child: Some(*id) })
-            .collect()
+            .get(&key)
+            .map(|ids| ids.iter().map(|&id| FrameKey { page: self.page, child: Some(id) }).collect())
+            .unwrap_or_default()
     }
 
     /// HTML "document-tree child navigables": child frames whose container element
     /// is in the parent's document tree (excluding iframes inside shadow trees).
     /// Returned in container creation/insertion order (HTML `frames[index]` / `window.length`).
     pub fn document_tree_child_keys(&self, key: FrameKey) -> FrameKeys {
-        let all = self.child_keys(key);
-        if all.is_empty() {
-            return all;
+        if !self.has_children() {
+            return FrameKeys::new();
         }
-        let Some(page_dom) = self.frame(key).and_then(|f| f.page_dom) else { return all };
+        let by_parent = self.direct_children.borrow();
+        let Some(ids) = by_parent.get(&key) else { return FrameKeys::new() };
+        if ids.is_empty() {
+            return FrameKeys::new();
+        }
+        let page_dom = self.page_dom(key);
+        let Some(page_dom) = page_dom else {
+            return ids.iter().map(|&id| FrameKey { page: self.page, child: Some(id) }).collect();
+        };
         let dom = page_dom.dom.borrow();
         let doc = page_dom.document();
-        all.into_iter()
-            .filter(|&child| {
-                let owner = self.frame(child).and_then(|f| f.owner);
-                owner.is_none_or(|el| dom.root_node(el, false).ok() == Some(doc))
+        let children = self.children.borrow();
+        ids.iter()
+            .filter_map(|&id| {
+                let owner = children.get(&id).and_then(|d| d.main_frame.owner);
+                owner
+                    .is_none_or(|el| dom.root_node(el, false).ok() == Some(doc))
+                    .then_some(FrameKey { page: self.page, child: Some(id) })
             })
             .collect()
+    }
+
+    /// Count of document-tree child navigables of `key` without allocating a `FrameKeys` list.
+    pub(crate) fn document_tree_child_count(&self, key: FrameKey) -> usize {
+        if !self.has_children() {
+            return 0;
+        }
+        let by_parent = self.direct_children.borrow();
+        let Some(ids) = by_parent.get(&key) else { return 0 };
+        if ids.is_empty() {
+            return 0;
+        }
+        let Some(page_dom) = self.page_dom(key) else { return ids.len() };
+        let dom = page_dom.dom.borrow();
+        let doc = page_dom.document();
+        let children = self.children.borrow();
+        ids.iter()
+            .filter(|&&id| {
+                let owner = children.get(&id).and_then(|d| d.main_frame.owner);
+                owner.is_none_or(|el| dom.root_node(el, false).ok() == Some(doc))
+            })
+            .count()
     }
 
     /// Document-tree child frames sorted by their container elements' DOM tree order
     /// (used for HTML "update the rendering" `requestAnimationFrame` dispatch order).
     pub fn ordered_document_tree_child_keys(&self, key: FrameKey) -> FrameKeys {
-        let mut out = self.document_tree_child_keys(key);
-        if out.len() <= 1 {
-            return out;
+        if !self.has_children() {
+            return FrameKeys::new();
         }
-        let Some(page_dom) = self.frame(key).and_then(|f| f.page_dom) else { return out };
+        let by_parent = self.direct_children.borrow();
+        let Some(ids) = by_parent.get(&key) else { return FrameKeys::new() };
+        if ids.is_empty() {
+            return FrameKeys::new();
+        }
+        let Some(page_dom) = self.page_dom(key) else {
+            return ids.iter().map(|&id| FrameKey { page: self.page, child: Some(id) }).collect();
+        };
         let dom = page_dom.dom.borrow();
-        out.sort_by(|&a, &b| {
-            let oa = self.frame(a).and_then(|f| f.owner);
-            let ob = self.frame(b).and_then(|f| f.owner);
-            match (oa, ob) {
+        let doc = page_dom.document();
+        let children = self.children.borrow();
+        let mut items: smallvec::SmallVec<[(FrameKey, Option<NodeId>); 4]> = ids
+            .iter()
+            .filter_map(|&id| {
+                let owner = children.get(&id).and_then(|d| d.main_frame.owner);
+                owner
+                    .is_none_or(|el| dom.root_node(el, false).ok() == Some(doc))
+                    .then_some((FrameKey { page: self.page, child: Some(id) }, owner))
+            })
+            .collect();
+        drop(children);
+        drop(by_parent);
+        if items.len() > 1 {
+            items.sort_by(|&(_, oa), &(_, ob)| match (oa, ob) {
                 (Some(x), Some(y)) if x != y => {
                     if dom.compare_document_position(x, y).is_ok_and(|pos| pos & 4 != 0) {
                         std::cmp::Ordering::Less
@@ -2561,14 +2932,16 @@ impl FrameHost {
                     }
                 }
                 _ => std::cmp::Ordering::Equal,
-            }
-        });
-        out
+            });
+        }
+        items.into_iter().map(|(k, _)| k).collect()
     }
     pub fn realm(self: &Rc<Self>, key: FrameKey, world: Option<&str>) -> Result<Realm, JsError> {
-        let frame = self.frame(key).ok_or(JsError::ContextDestroyed)?;
-        if let Some(realm) = frame.realms.iter().find(|r| r.world.as_deref() == world) {
-            return Ok(realm.realm.clone());
+        let existing = self
+            .with_frame(key, |f| f.realms.iter().find(|r| r.world.as_deref() == world).map(|r| r.realm.clone()))
+            .ok_or(JsError::ContextDestroyed)?;
+        if let Some(realm) = existing {
+            return Ok(realm);
         }
         let nav = match key.child {
             None => self.root_nav.clone(),
@@ -2582,9 +2955,8 @@ impl FrameHost {
         self.with_frame(key, |f| f.realms.iter().any(|r| r.realm.id() == realm)).unwrap_or(false)
     }
     pub(crate) fn world_of(&self, source: FrameKey, realm: pyro_js::RealmId) -> Result<Option<String>, JsError> {
-        self.frame(source)
-            .and_then(|f| f.realms.into_iter().find(|r| r.realm.id() == realm))
-            .map(|r| r.world)
+        self.with_frame(source, |f| f.realms.iter().find(|r| r.realm.id() == realm).map(|r| r.world.clone()))
+            .flatten()
             .ok_or(JsError::ContextDestroyed)
     }
     /// Realms of `realm`'s world in the frames of this tree other than `source`.
@@ -2636,6 +3008,9 @@ impl FrameHost {
 
     /// The other live pages sharing this page's DOM store, through openers and popups.
     pub(crate) fn dom_group(&self) -> Vec<Rc<FrameHost>> {
+        if self.dom_peers.borrow().is_empty() {
+            return Vec::new();
+        }
         let mut out: Vec<Rc<FrameHost>> = Vec::new();
         let mut todo: Vec<Rc<FrameHost>> = self.dom_peers.borrow().iter().filter_map(std::rc::Weak::upgrade).collect();
         while let Some(host) = todo.pop() {
@@ -2761,6 +3136,14 @@ impl FrameHost {
             if let Some(key) = self.with_frame(source, proxy_key) {
                 if let Some(proxy) = self.shielded_proxy(s, &key, target) {
                     return Ok(proxy);
+                }
+            }
+            if domain_modified && self.was_handed(target) && self.same_origin(source, target) {
+                if let Ok(realm) = self.realm(target, None) {
+                    if let Ok(scope) = realm.scope() {
+                        let value = pyro_js::Persistent::new(&scope, scope.global().value());
+                        return Ok(value.get(s));
+                    }
                 }
             }
         }
@@ -2899,8 +3282,8 @@ impl FrameHost {
     pub(crate) fn container_removed(&self, key: FrameKey) -> bool {
         let mut key = key;
         loop {
-            let Some((owner, parent)) = self.with_frame(key, |f| (f.owner, f.parent.clone())) else { return true };
-            let (Some(owner), Some(parent)) = (owner, parent.and_then(|id| self.key(&id))) else { return false };
+            let Some((owner, parent)) = self.with_frame(key, |f| (f.owner, f.parent_key)) else { return true };
+            let (Some(owner), Some(parent)) = (owner, parent) else { return false };
             let Some(dom) = self.page_dom(parent) else { return false };
             let still_in_parent = dom.dom.try_borrow().ok().and_then(|d| {
                 Some(d.is_connected(owner).ok()? && d.owner_document(owner).ok().flatten() == Some(dom.document()))
@@ -2920,9 +3303,8 @@ impl FrameHost {
         if parent == key || !self.same_origin_domain(key, parent) {
             return Ok(s.null());
         }
-        let frame = self.frame(key).ok_or(JsError::ContextDestroyed)?;
-        let owner = frame.owner.ok_or(JsError::ContextDestroyed)?;
-        let dom = self.frame(parent).and_then(|f| f.page_dom).ok_or(JsError::ContextDestroyed)?;
+        let owner = self.with_frame(key, |f| f.owner).flatten().ok_or(JsError::ContextDestroyed)?;
+        let dom = self.page_dom(parent).ok_or(JsError::ContextDestroyed)?;
         let world = self.world_of(key, s.realm().id())?;
         let realm = self.realm(parent, world.as_deref())?;
         let scope = realm.scope()?;
@@ -2935,11 +3317,6 @@ impl FrameHost {
 /// realm), as frame `from` (the popup's top-level frame) sees it.
 /// Whether frames `a` and `b` (of any pages) are same origin.
 pub(crate) fn frames_same_origin(a: &Frame, b: &Frame) -> bool {
-    // Documents with vs without Document-Isolation-Policy isolation are in different agent clusters:
-    // they cannot script each other synchronously, which is what this answers for.
-    if (isolation_of(a) != 0) != (isolation_of(b) != 0) {
-        return false;
-    }
     if a.origin == "null" || b.origin == "null" {
         a.origin == b.origin && a.opaque_origin == b.opaque_origin
     } else {
@@ -2951,7 +3328,9 @@ pub(crate) fn frames_same_origin(a: &Frame, b: &Frame) -> bool {
 /// both must have set it to the same value and share the same scheme; otherwise
 /// falls back to `frames_same_origin`.
 pub(crate) fn frames_same_origin_domain(a: &Frame, b: &Frame) -> bool {
-    if (isolation_of(a) != 0) != (isolation_of(b) != 0) {
+    let iso_a = isolation_of(a) != 0;
+    let iso_b = isolation_of(b) != 0;
+    if iso_a != iso_b {
         return false;
     }
     if a.page_dom.as_ref().is_some_and(|p| p.origin_keyed())
@@ -3095,7 +3474,9 @@ impl FrameHost {
     /// the target name `key`, as `foreign_window` gives it; `None` for none.
     /// The child window of `parent` whose target name is `name`, if there is one.
     fn named_child(&self, parent: FrameKey, name: &str) -> Option<FrameKey> {
-        self.document_tree_child_keys(parent).into_iter().find(|c| self.frame(*c).is_some_and(|f| f.name == name))
+        self.document_tree_child_keys(parent)
+            .into_iter()
+            .find(|&c| self.with_frame(c, |f| f.name == name) == Some(true))
     }
 
     pub(crate) fn foreign_child<'s>(
@@ -3110,7 +3491,7 @@ impl FrameHost {
         let child = match index {
             Some(i) => children.get(i as usize).copied(),
             None if key.is_empty() => None,
-            None => children.iter().copied().find(|c| self.frame(*c).is_some_and(|f| f.name == key)),
+            None => children.iter().copied().find(|&c| self.with_frame(c, |f| f.name == key) == Some(true)),
         };
         child.map(|child| self.foreign_window(s, child, accessor)).transpose()
     }
@@ -3129,8 +3510,8 @@ impl FrameHost {
         if target != FrameKey::from(self.page) {
             return self.foreign_window(s, target, (&from, key));
         }
-        let opener = from.frame(key).and_then(|f| f.page_dom);
-        let popup = self.frame(target).and_then(|f| f.page_dom);
+        let opener = from.page_dom(key);
+        let popup = self.page_dom(target);
         match (opener, popup) {
             (Some(opener), Some(popup)) => {
                 Ok(pyro_webapi::popup_window_proxy(s, &opener, &popup)?.unwrap_or_else(|| s.null()))
@@ -3153,6 +3534,67 @@ fn opener_proxy<'s>(
     };
     let data = CrossWindowData { host: Rc::downgrade(opener), source: None, from, target, foreign: false, dynamic: false, require_domain_modified: false, holder: None };
     cross_window(s, data, key)
+}
+
+pub(crate) fn cross_origin_proxy_delegate<'s>(
+    s: &pyro_js::Scope<'s>,
+    proxy: pyro_js::Object<'s>,
+    target_realm: &pyro_js::Realm,
+) -> Option<pyro_js::Object<'s>> {
+    if s.realm().is_shield() {
+        return None;
+    }
+    let caller_win = s.global_data::<crate::Window>()?;
+    let caller_host = caller_win.frame_host()?;
+    let caller_key = caller_win.frame_key()?;
+    let target_scope = target_realm.scope().ok()?;
+    let (target_host, target_key) = if let Some(Some(shield_data)) = target_scope.global_data::<WindowShield>() {
+        let th = shield_data.host.upgrade()?;
+        let tk = shield_data.target;
+        if caller_host.same_origin_domain(caller_key, tk) {
+            return th.realm(tk, None).ok().and_then(|r| r.global_target_object(s));
+        }
+        (th, tk)
+    } else if let Some(target_win) = target_scope.global_data::<crate::Window>() {
+        let th = target_win.frame_host()?;
+        let tk = target_win.frame_key()?;
+        if caller_host.same_origin_domain(caller_key, tk) {
+            return None;
+        }
+        (th, tk)
+    } else {
+        return None;
+    };
+    const CACHE_KEY: &str = "cross origin delegates";
+    let cache = match s.kept_value(CACHE_KEY).and_then(|v| v.as_object()) {
+        Some(wm) => wm,
+        None => {
+            let wm_ctor = s.global().get("WeakMap").ok()?.as_object()?;
+            let wm = wm_ctor.construct(&[]).ok()?;
+            s.keep_value(CACHE_KEY, wm.value());
+            wm
+        }
+    };
+    let get_fn = cache.get("get").ok()?.as_object()?;
+    if let Some(existing) = get_fn.call(Some(cache), &[proxy.value()]).ok().and_then(|v| v.as_object()) {
+        return Some(existing);
+    }
+    let data = CrossWindowData {
+        host: Rc::downgrade(&target_host),
+        source: Some(caller_key),
+        from: Some((Rc::downgrade(&caller_host), caller_key)),
+        target: target_key,
+        foreign: false,
+        dynamic: false,
+        require_domain_modified: false,
+        holder: None,
+    };
+    let stand_in = s.wrap::<CrossWindow>(data, None).ok()?;
+    let delegate = s.cross_origin_window_for(stand_in, proxy).ok()?;
+    if let Ok(Some(set_fn)) = cache.get("set").map(|v| v.as_object()) {
+        let _ = set_fn.call(Some(cache), &[proxy.value(), delegate.value()]);
+    }
+    Some(delegate)
 }
 
 /// The WindowProxy this realm sees for a cross-origin window: HTML's cross-origin object
@@ -3245,6 +3687,27 @@ fn strip_stack_line_col(loc: &str) -> &str {
     before_line
 }
 
+/// Returns the top-most JavaScript stack frame URL (without `:line:col`), skipping leading
+/// `[native code]` and internal (`lightpanda://`, `pyro://`) frames. Returns `None` if the
+/// top-most user JS frame has no URL (`eval code@`).
+fn top_js_stack_url(stack: &str) -> Option<&str> {
+    for line in stack.lines() {
+        let rest = line.split_once('@').map_or(line, |(_, r)| r);
+        if rest == "[native code]" {
+            continue;
+        }
+        let url = strip_stack_line_col(rest);
+        if url.starts_with("lightpanda://") || url.starts_with("pyro://") {
+            continue;
+        }
+        if url.is_empty() {
+            return None;
+        }
+        return Some(url);
+    }
+    None
+}
+
 /// Returns the bottom-most JavaScript stack frame URL (without `:line:col`), skipping trailing
 /// `[native code]` frames. Returns `None` if the bottom-most JS frame has no URL (`eval code@`)
 /// or belongs to `pyro://`.
@@ -3274,24 +3737,35 @@ pub(crate) fn incumbent_window_for(s: &pyro_js::Scope<'_>, host: &Rc<FrameHost>)
         return Some((entry_host, entry_key));
     }
     let stack = s.current_stack().ok()?;
+    let match_unique = |url: &str| -> Option<FrameKey> {
+        let mut keys: Vec<FrameKey> = vec![FrameKey::from(host.page)];
+        keys.extend(host.children.borrow().keys().map(|id| FrameKey { page: host.page, child: Some(*id) }));
+        let mut matched: Option<FrameKey> = None;
+        for key in keys {
+            if host.page_dom(key).is_some_and(|dom| dom.matches_script_url_base(url)) {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some(key);
+            }
+        }
+        matched
+    };
+    if let Some(top_url) = top_js_stack_url(&stack) {
+        if entry_host.page_dom(entry_key).is_some_and(|dom| dom.matches_script_url_base(top_url)) {
+            return Some((entry_host, entry_key));
+        }
+        if let Some(key) = match_unique(top_url) {
+            return Some((host.clone(), key));
+        }
+    }
     let Some(bottom_url) = bottom_js_stack_url(&stack) else {
         return Some((entry_host, entry_key));
     };
     if entry_host.page_dom(entry_key).is_some_and(|dom| dom.matches_script_url_base(bottom_url)) {
         return Some((entry_host, entry_key));
     }
-    let mut keys: Vec<FrameKey> = vec![FrameKey::from(host.page)];
-    keys.extend(host.children.borrow().keys().map(|id| FrameKey { page: host.page, child: Some(*id) }));
-    let mut matched: Option<FrameKey> = None;
-    for key in keys {
-        if host.page_dom(key).is_some_and(|dom| dom.matches_script_url_base(bottom_url)) {
-            if matched.is_some() {
-                return Some((entry_host, entry_key));
-            }
-            matched = Some(key);
-        }
-    }
-    matched.map(|k| (host.clone(), k)).or(Some((entry_host, entry_key)))
+    match_unique(bottom_url).map(|k| (host.clone(), k)).or(Some((entry_host, entry_key)))
 }
 
 /// The window whose script is running (HTML's incumbent global, as
@@ -3430,7 +3904,7 @@ impl FrameHost {
             if cluster_isolated {
                 dom.set_origin_keyed(true);
             }
-            if let Some(key) = self.with_frame(page, |f| agent_cluster_key(self, f, isolation)) {
+            if let Some(key) = self.with_frame(page, |f| agent_cluster_key(self, f, isolation.max(u8::from(cluster_isolated)))) {
                 dom.set_window_agent_cluster(self.cluster_group.get(), key);
             }
         }
@@ -3625,10 +4099,18 @@ impl CrossLocationData {
                     .frame(source)
                     .and_then(|f| f.page_dom)
                     .map_or((false, false), |d| (d.has_sticky_activation(), d.has_transient_activation()));
+                let allow_top_by_sandbox = source_host
+                    .with_frame(source, |f| {
+                        f.sandbox.navigation_blocked
+                            && !f.sandbox.top_navigation_blocked
+                            && !f.sandbox.top_navigation_needs_activation
+                    })
+                    .unwrap_or(false);
                 if self.target.child.is_none()
                     && source != self.target
                     && !source_host.same_origin(source, self.target)
                     && !sticky
+                    && !allow_top_by_sandbox
                 {
                     return Err(JsError::dom(
                         "SecurityError",
@@ -3750,7 +4232,7 @@ fn cross_window_named<'s>(s: &pyro_js::Scope<'s>, w: &CrossWindowData, name: &st
             Err(()) => {
                 return match name {
                     "then" => Ok(Some(s.undefined())),
-                    "closed" => Ok(Some(s.boolean(host.frame(w.target).is_none() || host.container_removed(w.target)))),
+                    "closed" => Ok(Some(s.boolean(!host.has_frame(w.target) || host.container_removed(w.target)))),
                     _ => Err(JsError::dom("SecurityError", "Blocked cross-origin frame access")),
                 }
             }
@@ -3758,7 +4240,7 @@ fn cross_window_named<'s>(s: &pyro_js::Scope<'s>, w: &CrossWindowData, name: &st
         let value = match (name, source) {
             // `then` reads undefined, so that a cross-origin window can resolve a promise.
             // (HTML CrossOriginGetOwnPropertyHelper: unless a child window is named `then`.)
-            ("then", _) if w.holder.is_some() => match host.named_child(w.target, "then") {
+            ("then", _) => match host.named_child(w.target, "then") {
                 Some(child) => host.window_value(s, source.ok_or(JsError::ContextDestroyed)?, child)?,
                 None => s.undefined(),
             },
@@ -3776,8 +4258,8 @@ fn cross_window_named<'s>(s: &pyro_js::Scope<'s>, w: &CrossWindowData, name: &st
             ("window" | "self" | "frames", Some(source)) => host.window_value(s, source, w.target)?,
             ("parent", Some(source)) => host.window_value(s, source, host.parent_key(w.target))?,
             ("top", Some(source)) => host.window_value(s, source, host.page.into())?,
-            ("length", _) => s.number(host.document_tree_child_keys(w.target).len() as f64),
-            ("closed", _) => s.boolean(host.frame(w.target).is_none() || host.container_removed(w.target)),
+            ("length", _) => s.number(host.document_tree_child_count(w.target) as f64),
+            ("closed", _) => s.boolean(!host.has_frame(w.target) || host.container_removed(w.target)),
             // A top-level window's opener, as a frame of its page (the popup's iframe reading
             // `parent.opener`) sees it; a frame's own window has none, and a window of another
             // page is not tracked.
@@ -3787,7 +4269,7 @@ fn cross_window_named<'s>(s: &pyro_js::Scope<'s>, w: &CrossWindowData, name: &st
                 let weak = w.host.clone();
                 let target = w.target;
                 s.function(name, move |s, _, _| {
-                    if let Some(page) = weak.upgrade().and_then(|h| h.frame(target)).and_then(|f| f.page_dom) {
+                    if let Some(page) = weak.upgrade().and_then(|h| h.page_dom(target)) {
                         pyro_webapi::input::focus_window_from_script(&page, None);
                     }
                     Ok(s.undefined())
@@ -3800,11 +4282,10 @@ fn cross_window_named<'s>(s: &pyro_js::Scope<'s>, w: &CrossWindowData, name: &st
                 s.function(name, move |s, _, _| {
                     let Some(host) = weak.upgrade() else { return Ok(s.undefined()) };
                     let activation = host
-                        .frame(source)
-                        .and_then(|f| f.page_dom)
+                        .page_dom(source)
                         .is_some_and(|p| p.has_transient_activation());
                     if host.allowed_by_sandboxing(source, target, activation) {
-                        if let Some(page) = host.frame(target).and_then(|f| f.page_dom) {
+                        if let Some(page) = host.page_dom(target) {
                             pyro_webapi::window::close_window_from_script(&page);
                         }
                     }
@@ -3833,7 +4314,11 @@ fn cross_window_named<'s>(s: &pyro_js::Scope<'s>, w: &CrossWindowData, name: &st
                 .value()
             }
             ("location", _) => cross_location(s, w, &host)?,
-            _ => return Err(JsError::dom("SecurityError", "Blocked cross-origin frame access")),
+            _ => match (host.named_child(w.target, name), source) {
+                (Some(child), Some(source)) => host.window_value(s, source, child)?,
+                (Some(child), None) => opener_proxy(s, &host, child, w.from.clone())?,
+                _ => return Err(JsError::dom("SecurityError", "Blocked cross-origin frame access")),
+            },
         };
         Ok(Some(value))
 }
@@ -3941,7 +4426,7 @@ impl pyro_js::JsClass for CrossWindow {
                 }
             }
             if name == "opener"
-                && w.host.upgrade().is_some_and(|host| host.frame(w.target).is_none() || host.container_removed(w.target))
+                && w.host.upgrade().is_some_and(|host| !host.has_frame(w.target) || host.container_removed(w.target))
             {
                 return Ok(true);
             }
@@ -4103,7 +4588,7 @@ impl Browser {
         );
         self.maybe_fire_load(key);
     }
-    pub(crate) fn process_iframe_attributes(&mut self, key: FrameKey, loader: &LoaderId, stops: u64, queued_nav_seq: Option<u64>, queued_completely_loaded: bool, queued_sandbox: Option<Sandbox>, queued_user_activated: bool) {
+    pub(crate) fn process_iframe_attributes(&mut self, key: FrameKey, loader: Option<&LoaderId>, stops: u64, queued_nav_seq: Option<u64>, queued_completely_loaded: bool, queued_sandbox: Option<Sandbox>, queued_user_activated: bool) {
         let Some(host) = self.page(key.page).map(|p| p.frames.clone()) else { return };
         // The cancel marker belongs to this queued processing: taken before any early return, so
         // a stale one cannot swallow a later lazy navigation of the frame.
@@ -4114,7 +4599,7 @@ impl Browser {
             (from_list || from_fragment, from_fragment)
         };
         let Some(frame) = host.frame(key).filter(|f| {
-            &f.loader_id == loader
+            loader.is_none_or(|l| &f.loader_id == l)
                 || f.unreachable.is_some()
                 || host.lazy_approved.borrow().iter().any(|(k, _)| *k == key)
         }) else {
@@ -4303,7 +4788,7 @@ impl Browser {
                 // frame stayed on that document).
                 if parent.origin != frame.origin {
                     if let Some(parent_dom) = parent.page_dom.clone() {
-                        let loader = loader.clone();
+                        let loader = frame.loader_id.clone();
                         self.sched.post(pyro_runtime::TaskSource::DomManipulation, move |b| {
                             // Not for a container removed since, or whose frame has begun
                             // another navigation (that one fires the load).
@@ -4581,11 +5066,11 @@ impl Browser {
         }
         let pending: Vec<(FrameKey, Option<LazyFrameStamp>)> = host.lazy_frames.borrow().clone();
         for (key, checked) in pending {
-            let Some(frame) = host.frame(key) else {
+            let Some((owner, loader_id)) = host.with_frame(key, |f| (f.owner, f.loader_id.clone())) else {
                 host.lazy_frames.borrow_mut().retain(|(k, _)| *k != key);
                 continue;
             };
-            let Some(owner) = frame.owner else { continue };
+            let Some(owner) = owner else { continue };
             let parent_key = host.parent_key(key);
             let Some((parent_loaded, parent_dcl, Some(parent_dom))) = self
                 .doc(parent_key)
@@ -4624,7 +5109,7 @@ impl Browser {
                 continue;
             }
             // In a task, as the attribute processing it resumes.
-            host.approve_lazy_frame(key, frame.loader_id.clone());
+            host.approve_lazy_frame(key, loader_id);
         }
     }
 

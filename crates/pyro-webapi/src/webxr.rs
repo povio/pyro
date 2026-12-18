@@ -114,6 +114,7 @@ where
         "XRLayer",
         "XRWebGLLayer",
         "XRWebGLBinding",
+        "XRGPUBinding",
         "XRSessionEvent",
         "XRInputSourceEvent",
         "XRInputSourcesChangeEvent",
@@ -132,6 +133,7 @@ where
         "XRDepthInformation",
         "XRCPUDepthInformation",
         "XRWebGLDepthInformation",
+        "XRGPUDepthInformation",
         "XRCamera",
         "XRHand",
         "XRJointSpace",
@@ -153,6 +155,15 @@ where
         "XRPermissionStatus",
         "XRLayerEvent",
     );
+    define_webgl_globals(def);
+}
+
+/// Registers the lazy WebGL interface names on `Window` or `WorkerGlobalScope`.
+pub(crate) fn define_webgl_globals<W>(def: &mut ClassDef<W>)
+where
+    W: JsClass,
+    W::Data: WindowHost,
+{
     crate::lazy_module::lazy_globals!(
         def,
         MODULE,

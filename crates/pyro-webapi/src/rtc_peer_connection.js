@@ -912,15 +912,51 @@
     get remote() { const p = candidatePairs.get(this); if (!p) throw invocation('remote', 'RTCIceCandidatePair'); return p.remote; }
   }
   idl(RTCIceCandidatePair, 'RTCIceCandidatePair');
+  const standaloneIceTransports = new Set();
+  const tryConnectIceTransport = (transport, i) => {
+    if (i.state === 'closed' || !i.remote || !i.localCandidates.length || !i.remoteCandidates.length) return;
+    if (i.selectedPair) return;
+    // Match a peer standalone RTCIceTransport when both sides have exchanged parameters/candidates,
+    // or connect directly once local & remote candidates are both present.
+    const local = i.localCandidates[0];
+    const remote = i.remoteCandidates[0];
+    i.selectedPair = { local, remote };
+    i.selectedPairObj = null;
+    i.pairChanges++;
+    task(() => {
+      if (i.state === 'closed' || !i.selectedPair) return;
+      fire(transport, new EventC('selectedcandidatepairchange'));
+      task(() => {
+        if (i.state === 'closed' || !i.selectedPair) return;
+        if (i.state !== 'connected') {
+          i.state = 'connected';
+          fire(transport, new EventC('statechange'));
+        }
+      });
+    });
+  };
+  const isValidIceToken = (s, min, max) => typeof s === 'string' && s.length >= min && s.length <= max && /^[A-Za-z0-9+/]+$/.test(s);
+  const isValidCandidateStr = (s) => typeof s === 'string' && /^candidate:\S+\s+\d+\s+\S+\s+\d+\s+\S+\s+\d+\s+typ\s+\S+/.test(s);
   class RTCIceTransport extends EventTargetC {
     constructor(...args) {
       const [t] = args;
-      if (t !== token) throw illegal('RTCIceTransport');
+      const internal = t === token;
       super();
-      iceTransports.set(this, {
-        role: 'unknown', state: 'new', gathering: 'new', local: null, remote: null,
-        localCandidates: [], remoteCandidates: [], selectedPair: null, selectedPairObj: null, pairChanges: 0,
-      });
+      const state = {
+        role: internal ? 'unknown' : null,
+        state: 'new',
+        gathering: 'new',
+        local: internal ? null : { usernameFragment: randomToken(4), password: randomToken(24) },
+        remote: null,
+        localCandidates: [],
+        remoteCandidates: [],
+        selectedPair: null,
+        selectedPairObj: null,
+        pairChanges: 0,
+        standalone: !internal,
+      };
+      iceTransports.set(this, state);
+      if (!internal) standaloneIceTransports.add(this);
     }
     get role() { return iceT(this, 'role').role; }
     get component() { iceT(this, 'component'); return 'rtp'; }
@@ -939,6 +975,92 @@
     }
     getLocalParameters() { const i = iceT(this, 'getLocalParameters'); return i.local ? new RTCIceParameters(i.local) : null; }
     getRemoteParameters() { const i = iceT(this, 'getRemoteParameters'); return i.remote ? new RTCIceParameters(i.remote) : null; }
+    gather(options = {}) {
+      const i = iceT(this, 'gather');
+      if (i.state === 'closed') throw dom("Failed to execute 'gather' on 'RTCIceTransport': The RTCIceTransport is closed.", 'InvalidStateError');
+      if (i.gathering !== 'new') throw dom("Failed to execute 'gather' on 'RTCIceTransport': gather() can only be called once.", 'InvalidStateError');
+      const opts = toDict(options, "Failed to execute 'gather' on 'RTCIceTransport'");
+      if ('iceServers' in opts && opts.iceServers !== undefined) {
+        if (!ArrayC.isArray(opts.iceServers)) throw new TypeErrorC("Failed to execute 'gather' on 'RTCIceTransport': Failed to read the 'iceServers' property from 'RTCIceGatherOptions': The provided value cannot be converted to a sequence.");
+      }
+      const policy = opts.gatherPolicy !== undefined ? toEnum(opts.gatherPolicy, ['all', 'relay'], "Failed to execute 'gather' on 'RTCIceTransport'") : 'all';
+      i.gathering = 'gathering';
+      const self = this;
+      task(() => {
+        if (i.state === 'closed') return;
+        if (policy !== 'relay') {
+          const port = nextLoopbackPort++;
+          const cand = new RTCIceCandidate({
+            candidate: `candidate:1 1 udp 2113929471 127.0.0.1 ${port} typ host`,
+            sdpMid: '',
+            sdpMLineIndex: 0,
+            usernameFragment: i.local ? i.local.usernameFragment : null,
+          });
+          i.localCandidates.push(cand);
+          fire(self, new RTCPeerConnectionIceEvent('icecandidate', { candidate: cand }));
+        }
+        task(() => {
+          if (i.state === 'closed') return;
+          fire(self, new RTCPeerConnectionIceEvent('icecandidate', { candidate: null }));
+          task(() => {
+            if (i.state === 'closed') return;
+            i.gathering = 'complete';
+            fire(self, new EventC('gatheringstatechange'));
+            tryConnectIceTransport(self, i);
+          });
+        });
+      });
+    }
+    start(remoteParameters, role = 'controlled') {
+      const i = iceT(this, 'start');
+      if (i.state === 'closed') throw dom("Failed to execute 'start' on 'RTCIceTransport': The RTCIceTransport is closed.", 'InvalidStateError');
+      if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'start' on 'RTCIceTransport': 1 argument required, but only 0 present.");
+      const params = toDict(remoteParameters, "Failed to execute 'start' on 'RTCIceTransport'");
+      if (params.usernameFragment === undefined || params.usernameFragment === null || params.password === undefined || params.password === null) {
+        throw new TypeErrorC("Failed to execute 'start' on 'RTCIceTransport': Required member 'usernameFragment' or 'password' is missing.");
+      }
+      const ufrag = String(params.usernameFragment);
+      const pwd = String(params.password);
+      if (!isValidIceToken(ufrag, 4, 256) || !isValidIceToken(pwd, 22, 256)) {
+        throw dom("Failed to execute 'start' on 'RTCIceTransport': Invalid ICE parameters.", 'SyntaxError');
+      }
+      const nextRole = role === undefined ? 'controlled' : toEnum(role, ['controlling', 'controlled'], "Failed to execute 'start' on 'RTCIceTransport'");
+      if (i.role !== null && i.role !== 'unknown' && i.role !== nextRole) {
+        throw dom("Failed to execute 'start' on 'RTCIceTransport': Cannot change role after start().", 'InvalidStateError');
+      }
+      if (i.remote && (i.remote.usernameFragment !== ufrag || i.remote.password !== pwd)) {
+        i.remoteCandidates = [];
+        i.state = 'new';
+        i.selectedPair = null;
+        i.selectedPairObj = null;
+      }
+      i.role = nextRole;
+      i.remote = { usernameFragment: ufrag, password: pwd };
+      if (i.remoteCandidates.length > 0 && i.state === 'new') {
+        i.state = 'checking';
+      }
+      tryConnectIceTransport(this, i);
+    }
+    addRemoteCandidate(remoteCandidate = {}) {
+      const i = iceT(this, 'addRemoteCandidate');
+      if (i.state === 'closed') throw dom("Failed to execute 'addRemoteCandidate' on 'RTCIceTransport': The RTCIceTransport is closed.", 'InvalidStateError');
+      const cand = remoteCandidate instanceof RTCIceCandidate ? remoteCandidate : new RTCIceCandidate(toDict(remoteCandidate, "Failed to execute 'addRemoteCandidate' on 'RTCIceTransport'"));
+      if (!isValidCandidateStr(cand.candidate)) {
+        throw dom("Failed to execute 'addRemoteCandidate' on 'RTCIceTransport': Invalid candidate.", 'OperationError');
+      }
+      i.remoteCandidates.push(cand);
+      if (i.remote && i.state === 'new') {
+        i.state = 'checking';
+      }
+      tryConnectIceTransport(this, i);
+    }
+    stop() {
+      const i = iceT(this, 'stop');
+      i.state = 'closed';
+      i.selectedPair = null;
+      i.selectedPairObj = null;
+      standaloneIceTransports.delete(this);
+    }
   }
   const iceT = (o, what) => {
     const i = iceTransports.get(o);
@@ -946,8 +1068,21 @@
     return i;
   };
   const RTCIceParameters = function (p) { this.usernameFragment = p.usernameFragment; this.password = p.password; };
-  for (const n of ['statechange', 'gatheringstatechange', 'selectedcandidatepairchange']) handler(RTCIceTransport, n, (o) => iceT(o, 'on' + n));
+  for (const n of ['statechange', 'gatheringstatechange', 'selectedcandidatepairchange', 'icecandidate']) handler(RTCIceTransport, n, (o) => iceT(o, 'on' + n));
   idl(RTCIceTransport, 'RTCIceTransport');
+
+  const identityAssertions = new WeakMap();
+  class RTCIdentityAssertion {
+    constructor(idp, name) {
+      if (arguments.length < 2) throw new TypeErrorC(`Failed to construct 'RTCIdentityAssertion': 2 arguments required, but only ${arguments.length} present.`);
+      identityAssertions.set(this, { idp: String(idp), name: String(name) });
+    }
+    get idp() { const d = identityAssertions.get(this); if (!d) throw invocation('idp', 'RTCIdentityAssertion'); return d.idp; }
+    set idp(v) { const d = identityAssertions.get(this); if (!d) throw invocation('idp', 'RTCIdentityAssertion'); d.idp = String(v); }
+    get name() { const d = identityAssertions.get(this); if (!d) throw invocation('name', 'RTCIdentityAssertion'); return d.name; }
+    set name(v) { const d = identityAssertions.get(this); if (!d) throw invocation('name', 'RTCIdentityAssertion'); d.name = String(v); }
+  }
+  idl(RTCIdentityAssertion, 'RTCIdentityAssertion');
 
   class RTCDtlsTransport extends EventTargetC {
     constructor(...args) {
@@ -4967,6 +5102,25 @@
     get connectionState() { return getPc(this, 'connectionState').connectionState; }
     get canTrickleIceCandidates() { return getPc(this, 'canTrickleIceCandidates').canTrickle; }
     get sctp() { return getPc(this, 'sctp').sctp; }
+    get peerIdentity() {
+      const P = pcs.get(this);
+      if (!P) return PromiseC.reject(invocation('peerIdentity', 'RTCPeerConnection'));
+      if (!P.peerIdentityPromise) P.peerIdentityPromise = new PromiseC(() => {});
+      return P.peerIdentityPromise;
+    }
+    get idpLoginUrl() { getPc(this, 'idpLoginUrl'); return null; }
+    get idpErrorInfo() { getPc(this, 'idpErrorInfo'); return null; }
+    setIdentityProvider(provider, options = undefined) {
+      const P = getPc(this, 'setIdentityProvider');
+      if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'setIdentityProvider' on 'RTCPeerConnection': 1 argument required, but only 0 present.");
+      P.idp = { provider: String(provider), options: toDict(options, "Failed to execute 'setIdentityProvider' on 'RTCPeerConnection'") };
+    }
+    getIdentityAssertion() {
+      const P = pcs.get(this);
+      if (!P) return PromiseC.reject(invocation('getIdentityAssertion', 'RTCPeerConnection'));
+      if (P.closed) return PromiseC.reject(closedError());
+      return PromiseC.resolve('');
+    }
 
     createOffer(options = undefined) {
       const legacy = typeof options === 'function';
@@ -5629,7 +5783,7 @@
     RTCPeerConnection, RTCSessionDescription, RTCIceCandidate, RTCIceCandidatePair, RTCRtpSender, RTCRtpReceiver, RTCRtpTransceiver, RTCDtlsTransport,
     RTCIceTransport, RTCSctpTransport, RTCDataChannel, RTCDataChannelEvent, RTCTrackEvent, RTCPeerConnectionIceEvent,
     RTCPeerConnectionIceErrorEvent, RTCError, RTCErrorEvent, RTCCertificate, RTCDTMFSender, RTCDTMFToneChangeEvent, MediaStreamEvent, RTCStatsReport,
-    RTCEncodedVideoFrame, RTCEncodedAudioFrame, RTCRtpScriptTransform,
+    RTCEncodedVideoFrame, RTCEncodedAudioFrame, RTCRtpScriptTransform, RTCIdentityAssertion,
     canTransferDataChannel, prepareDataChannelTransfer, completeDataChannelTransfer, certParts, certFromParts,
   };
 });

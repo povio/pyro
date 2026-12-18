@@ -587,6 +587,7 @@ struct QueryInner {
     lp: Option<Selectors>,
     fast: Option<FastList>,
     fallback_filter: Option<crate::select_query::FallbackFilter>,
+    needs_target_pseudo_sync: bool,
 }
 
 /// A selector list for the DOM's query APIs: Stylo's (`crate::stylo::select`),
@@ -618,7 +619,9 @@ pub fn parse_query(text: &str) -> DomResult<Query> {
     } else {
         None
     };
-    Ok(Query(Arc::new(QueryInner { stylo, lp, fast, fallback_filter })))
+    let needs_target_pseudo_sync =
+        text.contains("target-current") || text.contains("target-before") || text.contains("target-after");
+    Ok(Query(Arc::new(QueryInner { stylo, lp, fast, fallback_filter, needs_target_pseudo_sync })))
 }
 
 impl Query {
@@ -626,6 +629,12 @@ impl Query {
     #[doc(hidden)]
     pub fn is_compiled(&self) -> bool {
         self.0.fast.is_some()
+    }
+
+    /// Whether the selector text mentions scroll-marker target pseudos that need
+    /// geometry sync before matching.
+    pub fn needs_target_pseudo_sync(&self) -> bool {
+        self.0.needs_target_pseudo_sync
     }
 }
 
@@ -832,7 +841,10 @@ impl SelectorCache {
         Ok(match self.latin1.get_key_value(chars) {
             Some((key, q)) => (key.clone(), q.clone()),
             None => {
-                let q = Rc::new(self.get(&chars.iter().map(|&c| char::from(c)).collect::<String>())?);
+                let q = Rc::new(match std::str::from_utf8(chars) {
+                    Ok(ascii) => self.get(ascii)?,
+                    Err(_) => self.get(&chars.iter().map(|&c| char::from(c)).collect::<String>())?,
+                });
                 self.make_room(self.latin1.len());
                 let key: Rc<[u8]> = chars.into();
                 self.latin1.insert(key.clone(), q.clone());
@@ -1095,9 +1107,7 @@ impl Dom {
                     crate::forms::InputType::Checkbox => {
                         e.attr_local(&local_name!("switch")).is_none() && e.control().is_some_and(|c| c.indeterminate)
                     }
-                    crate::forms::InputType::Radio => {
-                        self.radio_group(idx).into_iter().all(|r| !self.checkedness_idx(r))
-                    }
+                    crate::forms::InputType::Radio => !self.radio_group_has_checked(idx),
                     _ => false,
                 },
                 Some("progress") => e.attr_local(&local_name!("value")).is_none(),
@@ -1158,7 +1168,9 @@ impl Dom {
                         && e.name.local == local_name!("option")
                         && e.attr_local(&local_name!("selected")).is_some())
                     // A form's default button (HTML: "the form's default button").
-                    || (e.is_html() && matches!(&*e.name.local, "button" | "input") && self.is_default_button_idx(idx))
+                    || (e.is_html()
+                        && (matches!(&*e.name.local, "button" | "input") || self.has_form_submit_behavior_idx(idx))
+                        && self.is_default_button_idx(idx))
             }
             Empty => false,
             InRange | OutOfRange => self.range_state_idx(idx).is_some_and(|in_range| in_range == (*pc == InRange)),
@@ -1180,11 +1192,11 @@ impl Dom {
                     self.descendants(id).is_ok_and(|mut d| {
                         d.all(|n| {
                             !self.will_validate(n).unwrap_or(false)
-                                || self.validity(n).map(|v| v.valid()).unwrap_or(true)
+                                || self.check(n).map(|ni| self.validity_for_candidate_idx(ni).valid()).unwrap_or(true)
                         })
                     })
                 } else {
-                    self.validity(id).map(|v| v.valid()).unwrap_or(true)
+                    self.validity_for_candidate_idx(idx).valid()
                 };
                 (*pc == Valid) == ok
             }
@@ -1194,6 +1206,8 @@ impl Dom {
                         "details" | "dialog" => e.attr_local(&local_name!("open")).is_some(),
                         // A customizable select whose picker is open.
                         "select" => self.is_select_picker_open_idx(idx),
+                        // An input whose picker (date/color/datalist/etc.) is open.
+                        "input" => self.is_input_picker_open_idx(idx),
                         // A menuitem currently invoking a showing popover via submenu or `command="toggle-menu"`.
                         "menuitem" => {
                             let is_toggle_menu = self.n(idx).parent != NIL
@@ -1405,9 +1419,16 @@ impl Dom {
     pub fn query_selector_all(&self, root: NodeId, sel: &Selectors) -> DomResult<Vec<NodeId>> {
         let r = self.check(root)?;
         if let (Some(Simple::Id(id)), false) = (simple(sel), self.quirks(r) == SelQuirks::Quirks) {
-            // No element with the id in the whole tree: nothing to scan.
-            if self.indexed_by_id(self.root_idx(r), id) == Some(NIL) {
-                return Ok(Vec::new());
+            match self.indexed_by_id_count(self.root_idx(r), id) {
+                Some((_, 0)) => return Ok(Vec::new()),
+                Some((e, 1)) => {
+                    return Ok(if e != r && self.is_inclusive_ancestor(r, e) {
+                        vec![self.id_of(e)]
+                    } else {
+                        Vec::new()
+                    });
+                }
+                _ => {}
             }
         }
         let mut out = Vec::new();

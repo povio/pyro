@@ -18,7 +18,7 @@ fn png_headers_and_pixels_are_available_at_distinct_stream_boundaries() {
         (output.width, output.height, output.orientation, output.timestamp, output.duration),
         (2, 1, 1, 0, None)
     );
-    assert_eq!(output.rgba, rgba);
+    assert_eq!(output.data, rgba);
     assert_eq!(page.used(), rgba.len());
     drop(output);
     assert_eq!(page.used(), 0);
@@ -40,13 +40,13 @@ fn jpeg_yields_unrotated_pixels_and_the_original_exif_transform() {
     let output = decode(ImageType::Jpeg, &jpeg, true, 0, None, true, &page).unwrap().unwrap();
     assert_eq!((output.width, output.height, output.orientation, output.duration), (16, 8, 6, None));
     assert!(output
-        .rgba
+        .data
         .chunks_exact(4)
         .all(|p| p[0].abs_diff(224) <= 3 && p[1].abs_diff(32) <= 3 && p[2].abs_diff(16) <= 3 && p[3] == 255));
     // The preexisting whole-image entry point uses the identical decoder.
     let (whole, orientation) = pyro_raster::decode_jpeg(&jpeg).unwrap();
     assert_eq!(orientation.to_exif(), 6);
-    assert_eq!(whole.into_rgba8().into_raw(), output.rgba);
+    assert_eq!(whole.into_rgba8().into_raw(), output.data);
 }
 
 /// A tiny valid GIF with partial rectangles, a transparent index and both
@@ -108,7 +108,7 @@ fn gif_partial_frames_keep_zero_delay_disposal_transparency_and_loop_count() {
     ] {
         let out = decode(ImageType::Gif, &gif, true, index, None, true, &page).unwrap().unwrap();
         assert_eq!((out.timestamp, out.duration), (timestamp, Some(duration)));
-        assert_eq!(out.rgba, pixels.concat());
+        assert_eq!(out.data, pixels.concat());
     }
     assert_eq!(page.used(), 0);
 }

@@ -53,12 +53,14 @@ make_venv() {
   # Kept when it was made from these requirements and still runs: a venv restored from a CI cache that another
   # machine saved points at that machine's interpreter, which may not be here.
   # tools/webtransport/requirements.txt (aioquic) is wptserve's WebTransport over HTTP/3 server.
+  # pytest, pytest-asyncio and websockets run WPT's wdspec and aamtest suites.
   wtreq="$dir/tools/webtransport/requirements.txt"
-  if [ -f "$v/.pyro-req" ] && cmp -s "$req" "$v/.pyro-req" && "$v/bin/python" -c 'import cryptography, aioquic' 2>/dev/null; then return 0; fi
+  if [ -f "$v/.pyro-req" ] && cmp -s "$req" "$v/.pyro-req" && "$v/bin/python" -c 'import cryptography, aioquic, pytest, pytest_asyncio, websockets' 2>/dev/null; then return 0; fi
   rm -rf "$v"
   "${WPT_PYTHON:-python3}" -m venv "$v"
   "$v/bin/pip" install -q --disable-pip-version-check -r "$req"
   if [ -f "$wtreq" ]; then "$v/bin/pip" install -q --disable-pip-version-check -r "$wtreq"; fi
+  "$v/bin/pip" install -q --disable-pip-version-check pytest pytest-asyncio websockets
   cp "$req" "$v/.pyro-req"
   echo "wptserve venv in $v ($("$v/bin/python" --version))"
 }

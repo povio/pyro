@@ -254,25 +254,6 @@ pub struct Length {
 }
 
 impl Length {
-    fn parse(text: &str) -> Length {
-        if is_intrinsic(text) {
-            return Length { value: 0.0, unit: LengthUnit::Content };
-        }
-        let Some((value, unit)) = parse_unit(text) else { return Length::default() };
-        if value < 0.0 {
-            return Length::default();
-        }
-        match unit {
-            Unit::Percentage => Length { value: value as f32, unit: LengthUnit::Percentage },
-            Unit::Vw => Length { value: value as f32, unit: LengthUnit::Vw },
-            Unit::Vh => Length { value: value as f32, unit: LengthUnit::Vh },
-            u => match absolute_length_factor(u) {
-                Some(f) => Length { value: (value * f) as f32, unit: LengthUnit::Px },
-                None => Length::default(),
-            },
-        }
-    }
-
     /// Pixels, or `None` when it needs layout to resolve.
     pub fn resolve(&self, viewport: &Viewport) -> Option<f64> {
         let v = self.value as f64;
@@ -283,92 +264,6 @@ impl Length {
             LengthUnit::Vh => Some(v * viewport.height as f64 / 100.0),
         }
     }
-}
-
-fn is_intrinsic(text: &str) -> bool {
-    ["min-content", "max-content", "fit-content"].iter().any(|k| text.eq_ignore_ascii_case(k))
-        || text.get(..12).is_some_and(|p| p.eq_ignore_ascii_case("fit-content("))
-}
-
-/// `src/browser/css/units.zig` Unit.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Unit {
-    None,
-    Percentage,
-    Em,
-    Rem,
-    Ex,
-    Px,
-    Cm,
-    Mm,
-    In,
-    Pt,
-    Pc,
-    Vh,
-    Vw,
-    Deg,
-    Rad,
-    Grad,
-    Turn,
-}
-
-/// units.zig:62-79: longest suffixes first.
-const UNIT_SUFFIXES: &[(&str, Unit)] = &[
-    ("turn", Unit::Turn),
-    ("grad", Unit::Grad),
-    ("deg", Unit::Deg),
-    ("rad", Unit::Rad),
-    ("%", Unit::Percentage),
-    ("rem", Unit::Rem),
-    ("em", Unit::Em),
-    ("ex", Unit::Ex),
-    ("px", Unit::Px),
-    ("cm", Unit::Cm),
-    ("mm", Unit::Mm),
-    ("in", Unit::In),
-    ("pt", Unit::Pt),
-    ("pc", Unit::Pc),
-    ("vh", Unit::Vh),
-    ("vw", Unit::Vw),
-];
-
-const CSS_WS: &[char] = &[' ', '\t', '\r', '\n', '\x0c'];
-
-/// units.zig:81-98: lenient dimension lexer.
-pub(crate) fn parse_unit(input: &str) -> Option<(f64, Unit)> {
-    let value = input.trim_matches(CSS_WS);
-    if value.is_empty() {
-        return None;
-    }
-    for &(sfx, unit) in UNIT_SUFFIXES {
-        if value.len() <= sfx.len() || !value.is_char_boundary(value.len() - sfx.len()) {
-            continue;
-        }
-        if !value[value.len() - sfx.len()..].eq_ignore_ascii_case(sfx) {
-            continue;
-        }
-        let number = value[..value.len() - sfx.len()].trim_matches(CSS_WS);
-        return Some((parse_number(number)?, unit));
-    }
-    Some((parse_number(value)?, Unit::None))
-}
-
-fn parse_number(s: &str) -> Option<f64> {
-    let n: f64 = s.parse().ok()?;
-    n.is_finite().then_some(n)
-}
-
-/// units.zig:110-120: CSS px per absolute unit.
-pub(crate) fn absolute_length_factor(unit: Unit) -> Option<f64> {
-    Some(match unit {
-        Unit::None | Unit::Px => 1.0,
-        Unit::Cm => 96.0 / 2.54,
-        Unit::Mm => 96.0 / 25.4,
-        Unit::In => 96.0,
-        Unit::Pt => 96.0 / 72.0,
-        Unit::Pc => 16.0,
-        _ => return None,
-    })
 }
 
 fn is_ascii_ws_char(c: char) -> bool {
@@ -625,11 +520,6 @@ pub(crate) fn computed_overflow_keywords(x: Option<&str>, y: Option<&str>) -> (S
         _ => v,
     };
     (fix(x), fix(y))
-}
-
-/// StyleManager.zig:1544-1547.
-fn overscroll_contains(value: &str) -> bool {
-    value.eq_ignore_ascii_case("contain") || value.eq_ignore_ascii_case("none")
 }
 
 /// An element's inline `style` attribute as the CSSOM declaration would hold
@@ -946,10 +836,19 @@ pub struct StyleEngine {
     /// ([`crate::gecko_only`]), for an observation stamp.
     /// for the [`StyleEngine::author_sheets_key`] they were parsed at.
     gecko_rules: RefCell<Option<(AuthorSheetsKey, Rc<Vec<crate::gecko_only::Rule>>)>>,
+    /// Cached result of [`StyleEngine::any_author_sheet_has_layout_resource`].
+    layout_resources_cache: RefCell<Option<(AuthorSheetsKey, bool)>>,
     /// The animation and transition rules of the sheets ([`crate::timing`]),
     /// for the [`StyleEngine::author_sheets_key`] (and the unregistered
     /// `<style>` elements, with their text revisions) they were read at.
     timing_rules: RefCell<Option<(AuthorSheetsKey, Vec<(NodeId, u64)>, Rc<crate::timing::TimingRules>)>>,
+    timing_sheet_cache: RefCell<
+        Option<(
+            Viewport,
+            rustc_hash::FxHashMap<(NodeId, u64), Rc<crate::timing::ParsedSheetRules>>,
+            rustc_hash::FxHashMap<(NodeId, NodeId, u64), Rc<crate::timing::ParsedSheetRules>>,
+        )>,
+    >,
     /// [`StyleEngine::unregistered_style_elements`] as of a DOM version and sheet generation.
     unregistered: RefCell<Option<(u64, (u64, usize), Vec<NodeId>)>>,
     /// Sheet revisions handed out so far.
@@ -984,6 +883,8 @@ pub struct StyleEngine {
     /// The `@font-face` rules of the faces scripts added to `document.fonts` (CSS Font Loading),
     /// applied as a sheet the document adopts ahead of its own adopted sheets.
     script_fonts: Option<Rc<str>>,
+    /// Bumped whenever `adopted`, `constructed`, or `script_fonts` changes.
+    adopted_version: u64,
     /// The document's `CSS.registerProperty()` registrations, in order.
     registered_properties: Vec<RegisteredProperty>,
 }
@@ -1045,7 +946,9 @@ impl StyleEngine {
             external_syncing: Cell::new(false),
             active_styled: Cell::new(true),
             gecko_rules: RefCell::new(None),
+            layout_resources_cache: RefCell::new(None),
             timing_rules: RefCell::new(None),
+            timing_sheet_cache: RefCell::new(None),
             unregistered: RefCell::new(None),
             revisions: 0,
             track_style_changes: Cell::new(false),
@@ -1059,6 +962,7 @@ impl StyleEngine {
             adopted: Default::default(),
             constructed: Default::default(),
             script_fonts: None,
+            adopted_version: 0,
             recalc_hook: RefCell::new(None),
             recalc_hooked_at: Cell::new(None),
         }
@@ -1101,6 +1005,39 @@ impl StyleEngine {
         })
     }
 
+    /// Zero-allocation check for whether `el`'s own box paints a background color/image
+    /// or visible border (used by `perf/shift.rs` instead of serializing 6+ CSS properties).
+    pub fn paints_own_box(&self, dom: &Dom, el: NodeId) -> Option<bool> {
+        let s = self.stylo_style(dom, el)?;
+        let color = s.slow_clone_color();
+        let bg = s.get_background();
+        if bg.background_color.resolve_to_absolute(&color).alpha > 0.0 {
+            return Some(true);
+        }
+        if bg.background_image.0.iter().any(|img| !matches!(img, style::values::computed::Image::None)) {
+            return Some(true);
+        }
+        let b = s.get_border();
+        let vis = |st: style::values::computed::BorderStyle, w: f32, c: &style::values::computed::Color| {
+            !matches!(st, style::values::computed::BorderStyle::None | style::values::computed::BorderStyle::Hidden)
+                && w > 0.0
+                && c.resolve_to_absolute(&color).alpha > 0.0
+        };
+        Some(
+            vis(b.border_top_style, b.border_top_width.0.to_f32_px(), &b.border_top_color)
+                || vis(b.border_right_style, b.border_right_width.0.to_f32_px(), &b.border_right_color)
+                || vis(b.border_bottom_style, b.border_bottom_width.0.to_f32_px(), &b.border_bottom_color)
+                || vis(b.border_left_style, b.border_left_width.0.to_f32_px(), &b.border_left_color),
+        )
+    }
+
+    /// Zero-allocation check for `direction: rtl` on `el`.
+    pub fn is_rtl(&self, dom: &Dom, el: NodeId) -> Option<bool> {
+        self.owns(dom, el)?;
+        let s = self.external_style(dom, el)?;
+        Some(s.get_inherited_box().direction == style::computed_values::direction::T::Rtl)
+    }
+
     pub fn registered_value_components(&self, dom: &Dom, el: NodeId, name: &str) -> Option<Vec<(&'static str, String)>> {
         use style::properties::PropertyId;
         use style::properties_and_values::value::ComputedValueComponent as C;
@@ -1131,6 +1068,7 @@ impl StyleEngine {
         let computed = match pseudo {
             PseudoArg::Element => self.stylo_style(dom, el),
             PseudoArg::Pseudo(pseudo) => self.stylo_pseudo_style(dom, el, pseudo, false),
+            PseudoArg::NestedPseudo(outer, inner) => self.stylo_nested_pseudo_style(dom, el, outer, inner, false),
             PseudoArg::Invalid => None,
         };
         let Some(computed) = computed else { return Vec::new() };
@@ -1159,6 +1097,10 @@ impl StyleEngine {
         *self.animation_source.borrow_mut() = source;
         self.animation_synced.set(None);
         self.animation_laid_out.set(None);
+    }
+
+    pub fn has_animation_source(&self) -> bool {
+        self.animation_source.try_borrow().is_ok_and(|s| s.is_some())
     }
 
     /// The animated values' stamp now (`None`: no animation source).
@@ -1505,6 +1447,31 @@ impl StyleEngine {
         })
     }
 
+    /// The layout engine's style of `el`'s nested pseudo-element `outer::inner`
+    /// (e.g. `::before::marker`), resolved via `outer`'s pseudo render key.
+    pub fn stylo_nested_pseudo_style(
+        &self,
+        dom: &Dom,
+        el: NodeId,
+        outer: &style::selector_parser::PseudoElement,
+        inner: &style::selector_parser::PseudoElement,
+        generated_only: bool,
+    ) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
+        self.owns(dom, el)?;
+        self.engine_styled(dom)?;
+        let key = match outer {
+            style::selector_parser::PseudoElement::Before => crate::snapshot::pseudo_render_key(el, 1),
+            style::selector_parser::PseudoElement::After => crate::snapshot::pseudo_render_key(el, 2),
+            _ => return None,
+        };
+        let external = self.external.borrow();
+        let style = external.as_ref()?.0.element_pseudo_style(key, inner, generated_only)?;
+        Some(match style.pyro_unvisited_view() {
+            Some(view) => style::servo_arc::Arc::new(view),
+            None => style,
+        })
+    }
+
     /// Byte length of `el`'s first laid-out inline line, if it has inline layout.
     pub fn first_line_text_len(&self, dom: &Dom, el: NodeId) -> Option<usize> {
         self.owns(dom, el)?;
@@ -1572,6 +1539,17 @@ impl StyleEngine {
         external.as_ref().is_some_and(|(source, _)| source.may_have_generated_before_after())
     }
 
+    /// Whether `el` currently has generated `::before` or `::after` pseudo-element styles.
+    pub fn element_has_generated_before_after(&self, dom: &Dom, el: NodeId) -> bool {
+        if self.owns(dom, el).is_none() || self.engine_styled(dom).is_none() {
+            return false;
+        }
+        let external = self.external.borrow();
+        external
+            .as_ref()
+            .is_some_and(|(source, _)| source.element_has_generated_before_after(crate::snapshot::render_key(el)))
+    }
+
     /// The layout engine's style of `el` (its styles brought up to `dom`).
     fn external_style(
         &self,
@@ -1586,6 +1564,49 @@ impl StyleEngine {
         self.engine_styled(dom)?;
         let external = self.external.borrow();
         external.as_ref()?.0.element_style(crate::snapshot::render_key(el))
+    }
+
+    /// Whether `filter_el` or any descendant has a `:visited` style whose resolved
+    /// `flood-color` or `lighting-color` differs from its unvisited value
+    /// (Filter Effects: tainted filter primitives).
+    pub fn svg_filter_visited_differs(&self, dom: &Dom, filter_el: NodeId) -> bool {
+        if self.owns(dom, filter_el).is_some() && self.engine_styled(dom).is_some() {
+            if let Some(res) = self
+                .external
+                .borrow()
+                .as_ref()
+                .and_then(|(source, _)| source.svg_filter_visited_differs(crate::snapshot::render_key(filter_el)))
+            {
+                return res;
+            }
+        }
+        let mut stack = vec![filter_el];
+        let mut steps = 0usize;
+        while let Some(id) = stack.pop() {
+            steps += 1;
+            if steps > 4096 {
+                break;
+            }
+            if let Some(cv) = self.external_style(dom, id) {
+                if let Some(vs) = cv.visited_style() {
+                    let unvisited_view = cv.pyro_unvisited_view();
+                    let u_cv: &style::properties::ComputedValues = unvisited_view.as_ref().unwrap_or(&cv);
+                    let u_fg = u_cv.slow_clone_color();
+                    let v_fg = vs.slow_clone_color();
+                    if u_cv.get_svg().flood_color.resolve_to_absolute(&u_fg)
+                        != vs.get_svg().flood_color.resolve_to_absolute(&v_fg)
+                        || u_cv.get_svg().lighting_color.resolve_to_absolute(&u_fg)
+                            != vs.get_svg().lighting_color.resolve_to_absolute(&v_fg)
+                    {
+                        return true;
+                    }
+                }
+            }
+            if let Ok(children) = dom.children(id) {
+                stack.extend(children);
+            }
+        }
+        false
     }
 
     /// `el`'s starting style (`@starting-style`) from the layout engine (`None`: none applies).
@@ -1858,8 +1879,29 @@ impl StyleEngine {
         if let Some(c) = self.memo.borrow().get(el) {
             return Some(c);
         }
-        let style = self.stylo_style(dom, el)?;
+        let external = self.external.borrow();
+        let (source, _) = external.as_ref()?;
+        let override_active = self.style_overridden();
+        let fetch_style = |node: NodeId| -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
+            if override_active {
+                self.stylo_style(dom, node)
+            } else {
+                source.element_style(crate::snapshot::render_key(node))
+            }
+        };
+        let style = fetch_style(el)?;
         let parent = flat_tree_parent_element(dom, idx).map(|p| dom.id_of(p));
+        let blocking = dom.topmost_blocking_for(self.doc);
+        // Fast path: parent already memoized (or root element) — avoid Vec allocation.
+        if let Some(p) = parent {
+            let cached = self.memo.borrow().get(p);
+            if let Some(above) = cached {
+                return Some(self.derive_and_memoize(dom, el, idx, &style, parent, &above, blocking));
+            }
+        } else {
+            let above = ComputedStyle::default();
+            return Some(self.derive_and_memoize(dom, el, idx, &style, None, &above, blocking));
+        }
         // The ancestors not memoized yet, nearest first, up to the first that is memoized or has
         // no computed style (its descendants derive from the default, as for the root). A loop,
         // not a call per level: a tree thousands of levels deep needs no stack for it.
@@ -1872,18 +1914,19 @@ impl StyleEngine {
                 break;
             }
             let Some(p_idx) = self.owns(dom, p) else { break };
-            let Some(p_style) = self.stylo_style(dom, p) else { break };
+            let Some(p_style) = fetch_style(p) else { break };
             next = flat_tree_parent_element(dom, p_idx).map(|pp| dom.id_of(pp));
             chain.push((p, p_idx, p_style, next));
         }
         for (p, p_idx, p_style, p_parent) in chain.into_iter().rev() {
-            above = self.derive_and_memoize(dom, p, p_idx, &p_style, p_parent, &above);
+            above = self.derive_and_memoize(dom, p, p_idx, &p_style, p_parent, &above, blocking);
         }
-        Some(self.derive_and_memoize(dom, el, idx, &style, parent, &above))
+        Some(self.derive_and_memoize(dom, el, idx, &style, parent, &above, blocking))
     }
 
     /// `computed_stylo` for one element whose parent's computed style is `above`: derives it,
     /// applies the menu-list and modal-dialog rules and memoizes it.
+    #[allow(clippy::too_many_arguments)]
     fn derive_and_memoize(
         &self,
         dom: &Dom,
@@ -1892,6 +1935,7 @@ impl StyleEngine {
         style: &style::servo_arc::Arc<style::properties::ComputedValues>,
         parent: Option<NodeId>,
         above: &ComputedStyle,
+        blocking: Option<NodeId>,
     ) -> ComputedStyle {
         let e = dom.n(idx).element().expect("element");
         let mut c = derive_computed(style, e, above);
@@ -1899,12 +1943,12 @@ impl StyleEngine {
         // `display` but generate no box, as in Chromium's menu list; those of a customizable
         // select whose picker is open are rendered (laid out in the picker: the renderer's
         // `element_displayed` agrees), so they are focusable areas (`option.focus()`).
-        if parent.is_some_and(|p| dom.element(p).is_ok_and(is_menu_list) && !dom.is_select_picker_open(p)) {
+        if dom.select_seen && parent.is_some_and(|p| dom.element(p).is_ok_and(is_menu_list) && !dom.is_select_picker_open(p)) {
             c.in_display_none = true;
         }
         // A modal dialog or fullscreen element blocks its document: the root is inert and the
         // topmost blocking element's subtree escapes ancestor inertness.
-        if let Some(blocking) = dom.topmost_blocking_for(self.doc) {
+        if let Some(blocking) = blocking {
             if blocking == el {
                 c.host_inert = e.is_html() && e.attr("inert").is_some();
             } else if parent.is_none() {
@@ -2192,6 +2236,7 @@ impl StyleEngine {
     pub fn set_script_fonts(&mut self, text: Option<Rc<str>>) {
         if self.script_fonts != text {
             self.script_fonts = text;
+            self.adopted_version = self.adopted_version.wrapping_add(1);
             // Rendered as an adopted sheet, which the render delta does not track: a whole sync.
             self.invalidate();
         }
@@ -2215,6 +2260,7 @@ impl StyleEngine {
             }
         }
         // Rendered as elements the render delta does not track: a whole sync.
+        self.adopted_version = self.adopted_version.wrapping_add(1);
         self.invalidate();
     }
 
@@ -2223,8 +2269,14 @@ impl StyleEngine {
         let Some(old) = self.constructed.get_mut(&id) else { return };
         if **old != *text {
             *old = text.into();
+            self.adopted_version = self.adopted_version.wrapping_add(1);
             self.invalidate();
         }
+    }
+
+    /// Revision bumped whenever adopted stylesheets or script-added fonts change.
+    pub fn adopted_version(&self) -> u64 {
+        self.adopted_version
     }
 
     /// The constructed sheets (id and text) `scope` adopts, in order.
@@ -2512,14 +2564,18 @@ impl StyleEngine {
             if let Ok(e) = dom.element(el) {
                 if e.is_html() {
                     if let Some(inline) = e.attr("style") {
-                        let parsed = InlineStyle::parse(inline);
-                        if let Some((val, _)) = parsed.get("display") {
-                            let v = val.trim();
-                            if v.eq_ignore_ascii_case("none") {
-                                return true;
-                            }
-                            if !v.eq_ignore_ascii_case("revert") && !v.eq_ignore_ascii_case("revert-layer") && !v.eq_ignore_ascii_case("unset") && !v.eq_ignore_ascii_case("initial") && !v.eq_ignore_ascii_case("inherit") {
-                                return false;
+                        if inline.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"display"))
+                            || inline.contains('\\')
+                        {
+                            let parsed = InlineStyle::parse(inline);
+                            if let Some((val, _)) = parsed.get("display") {
+                                let v = val.trim();
+                                if v.eq_ignore_ascii_case("none") {
+                                    return true;
+                                }
+                                if !v.eq_ignore_ascii_case("revert") && !v.eq_ignore_ascii_case("revert-layer") && !v.eq_ignore_ascii_case("unset") && !v.eq_ignore_ascii_case("initial") && !v.eq_ignore_ascii_case("inherit") {
+                                    return false;
+                                }
                             }
                         }
                     }
@@ -2806,6 +2862,52 @@ impl StyleEngine {
         }
     }
 
+    /// Zero-allocation check for whether `el`'s computed `display` is `inline`
+    /// (matching `computed_style_value(dom, el, "display")` being `"inline"` or empty).
+    pub fn is_inline_display(&self, dom: &Dom, el: NodeId) -> bool {
+        if self.has_no_author_sheets(dom) {
+            if let Ok(e) = dom.element(el) {
+                if e.is_html()
+                    && e.attr("style").is_none()
+                    && e.attr("hidden").is_none()
+                    && e.attr("popover").is_none()
+                {
+                    let parent_plain = match dom.parent(el).ok().flatten() {
+                        Some(p) => match dom.element(p) {
+                            Ok(pe) => {
+                                pe.is_html()
+                                    && pe.attr("style").is_none()
+                                    && !(&*pe.name.local == "details" && pe.attr("open").is_none())
+                            }
+                            Err(_) => true,
+                        },
+                        None => false,
+                    };
+                    if parent_plain {
+                        match &*e.name.local {
+                            "span" | "a" | "label" | "strong" | "em" | "b" | "i" | "u" | "s" | "small"
+                            | "code" | "abbr" | "cite" | "dfn" | "kbd" | "mark" | "q" | "samp" | "sub"
+                            | "sup" | "time" | "var" | "bdi" | "bdo" | "data" | "wbr" => return true,
+                            "html" | "body" | "div" | "p" | "section" | "main" | "header" | "footer" | "nav"
+                            | "article" | "aside" | "form" | "ul" | "ol" | "dl" | "dt" | "dd" | "h1" | "h2"
+                            | "h3" | "h4" | "h5" | "h6" | "pre" | "blockquote" | "figure" | "figcaption"
+                            | "fieldset" | "hr" | "address" | "hgroup" | "search" | "button" | "table"
+                            | "tbody" | "thead" | "tfoot" | "tr" | "td" | "th" | "li" | "caption"
+                            | "colgroup" | "col" => return false,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        let Some(style) = self.stylo_style(dom, el) else {
+            return true;
+        };
+        use style::values::specified::box_::{Display as D, DisplayInside};
+        let box_style = style.get_box();
+        box_style.original_display.inside() != DisplayInside::WebkitBox && box_style.display == D::Inline
+    }
+
     /// Whether `grid-template-columns` or `grid-template-rows` uses an intrinsic auto-repeat
     /// (`repeat(auto-fill|auto-fit, ...)` with a non-fixed track size), which resolves to `none`
     /// on non-`grid-lanes` elements (CSS Grid 3).
@@ -2929,15 +3031,80 @@ impl StyleEngine {
             }
         }
         // Each sheet's rules match the elements of its own tree (a shadow root's, or the document's).
-        let mut texts: Vec<(NodeId, String)> = Vec::new();
-        self.for_each_scoped_author_sheet(dom, &mut |scope, text| texts.push((scope, text.to_owned())));
-        texts.extend(unregistered.iter().filter_map(|(n, _)| {
-            let idx = dom.check(*n).ok()?;
-            Some((dom.id_of(dom.root_idx(idx)), dom.child_text_content(*n).into_owned()))
-        }));
-        let mut rules = crate::timing::TimingRules::parse_scoped(
-            texts.iter().map(|(scope, text)| (*scope, text.as_str())), &self.viewport,
-        );
+        let mut parsed_sheets: Vec<Rc<crate::timing::ParsedSheetRules>> =
+            Vec::with_capacity(self.sheets.len() + unregistered.len() + 2);
+        {
+            use std::hash::Hasher;
+            let mut cache_guard = self.timing_sheet_cache.borrow_mut();
+            if cache_guard.as_ref().is_none_or(|(vp, _, _)| *vp != self.viewport) {
+                *cache_guard = Some((
+                    self.viewport.clone(),
+                    rustc_hash::FxHashMap::default(),
+                    rustc_hash::FxHashMap::default(),
+                ));
+            }
+            let (_, by_hash, by_owner) = cache_guard.as_mut().expect("timing_sheet_cache");
+            if by_hash.len() > 256 {
+                by_hash.clear();
+            }
+            if by_owner.len() > 256 {
+                by_owner.clear();
+            }
+            let viewport = &self.viewport;
+            let mut get_text = |scope: NodeId, text: &str| -> Rc<crate::timing::ParsedSheetRules> {
+                let mut h = rustc_hash::FxHasher::default();
+                h.write_usize(text.len());
+                h.write(text.as_bytes());
+                let key_hash = h.finish();
+                by_hash
+                    .entry((scope, key_hash))
+                    .or_insert_with(|| Rc::new(crate::timing::TimingRules::parse_sheet_scoped(scope, text, viewport)))
+                    .clone()
+            };
+            for sheet in &self.sheets {
+                if !dom.is_connected(sheet.owner).unwrap_or(false) || Self::inactive(sheet, dom) {
+                    continue;
+                }
+                let Ok(owner_idx) = dom.check(sheet.owner) else { continue };
+                let scope = dom.id_of(dom.root_idx(owner_idx));
+                match sheet.supplied_text(dom) {
+                    Some(text) => parsed_sheets.push(get_text(scope, text)),
+                    None => {
+                        if let Some(rev) = dom.style_element_text_revision(sheet.owner) {
+                            let entry = by_owner.entry((scope, sheet.owner, rev)).or_insert_with(|| {
+                                let text = dom.child_text_content(sheet.owner);
+                                Rc::new(crate::timing::TimingRules::parse_sheet_scoped(scope, &text, viewport))
+                            });
+                            parsed_sheets.push(entry.clone());
+                        } else {
+                            let text = dom.child_text_content(sheet.owner);
+                            parsed_sheets.push(get_text(scope, &text));
+                        }
+                    }
+                }
+            }
+            if let Some(text) = &self.script_fonts {
+                parsed_sheets.push(get_text(self.doc, text));
+            }
+            for (scope, ids) in &self.adopted {
+                if !dom.is_alive(*scope) || !dom.is_connected(*scope).unwrap_or(false) {
+                    continue;
+                }
+                for text in ids.iter().filter_map(|id| self.constructed.get(id)) {
+                    parsed_sheets.push(get_text(*scope, text));
+                }
+            }
+            for &(n, rev) in &unregistered {
+                let Ok(idx) = dom.check(n) else { continue };
+                let scope = dom.id_of(dom.root_idx(idx));
+                let entry = by_owner.entry((scope, n, rev)).or_insert_with(|| {
+                    let text = dom.child_text_content(n);
+                    Rc::new(crate::timing::TimingRules::parse_sheet_scoped(scope, &text, viewport))
+                });
+                parsed_sheets.push(entry.clone());
+            }
+        }
+        let mut rules = crate::timing::TimingRules::from_rc_sheets(parsed_sheets);
         rules.geometry = self.external.borrow().as_ref().map(|(source, _)| Rc::downgrade(source));
         let rules = Rc::new(rules);
         *self.timing_rules.borrow_mut() = Some((key, unregistered, rules.clone()));
@@ -2954,6 +3121,33 @@ impl StyleEngine {
             if *g == generation && (*v == version || dom.only_detached_changes_since(*v)) {
                 *v = version;
                 return list.clone();
+            }
+        }
+        if !dom.tracked_styles_overflow {
+            let mut fast = Vec::new();
+            let len = dom.slot_count();
+            for &idx in &dom.tracked_styles {
+                if idx < len && dom.slot_live(idx) {
+                    let n = dom.n(idx);
+                    if n.owner_doc == self.doc.idx
+                        && n.is_connected()
+                        && n.element().is_some_and(|e| {
+                            (e.is_html() || e.name.ns == markup5ever::ns!(svg)) && e.name.local == local_name!("style")
+                        })
+                    {
+                        let id = dom.id_of(idx);
+                        if !self.sheets.iter().any(|s| s.owner == id) {
+                            fast.push(id);
+                            if fast.len() > 1 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if fast.len() <= 1 {
+                *self.unregistered.borrow_mut() = Some((version, generation, fast.clone()));
+                return fast;
             }
         }
         // pyro: the shadow trees' `<style>` elements too (a shadow tree's `@keyframes` and rules
@@ -3027,6 +3221,26 @@ impl StyleEngine {
         });
         let inline = |e: NodeId| self.inline_declared_value(dom, e, name);
         Some(crate::gecko_only::value(dom, &rules, el, name, &inline))
+    }
+
+    /// Whether any active author or constructed sheet references layout-dependent resources
+    /// (`url(`, `image-set(`, `@import`, `@font-face`, `sticky`, `scroll-`, or `transition`),
+    /// cached per [`StyleEngine::author_sheets_key`].
+    pub fn any_author_sheet_has_layout_resource(&self, dom: &Dom) -> bool {
+        let key = self.author_sheets_key(dom);
+        if let Some((at, has)) = &*self.layout_resources_cache.borrow() {
+            if *at == key {
+                return *has;
+            }
+        }
+        let mut found = false;
+        self.for_each_author_sheet(dom, &mut |css| {
+            if !found && sheet_has_layout_resource(css) {
+                found = true;
+            }
+        });
+        *self.layout_resources_cache.borrow_mut() = Some((key, found));
+        found
     }
 
     /// Resolve an SVG DOM font or viewport unit from the element's current computed
@@ -3115,7 +3329,6 @@ fn derive_computed(
     use style::values::specified::box_::{
         Display as D, Float as SFloat, Overflow as SOverflow, OverscrollBehavior, PositionProperty, TouchAction,
     };
-    let get = |name: &str| crate::stylo::serialize(style, name).unwrap_or_default();
     let b = style.get_box();
     let d = b.display;
     let display = if d == D::None {
@@ -3175,10 +3388,27 @@ fn derive_computed(
         }
     };
     let overscroll =
-        |o: OverscrollBehavior, name: &str| o != OverscrollBehavior::Auto && overscroll_contains(&get(name));
-    let size = |s: &style::values::computed::Size, name: &str| match s {
+        |o: OverscrollBehavior| matches!(o, OverscrollBehavior::Contain | OverscrollBehavior::None);
+    let size = |s: &style::values::computed::Size| match s {
         style::values::generics::length::GenericSize::Auto => Length::default(),
-        _ => Length::parse(&get(name)),
+        style::values::generics::length::GenericSize::LengthPercentage(lp) => {
+            if let Some(px) = lp.0.to_length() {
+                let v = px.px();
+                if v < 0.0 { Length::default() } else { Length { value: v, unit: LengthUnit::Px } }
+            } else if let Some(pct) = lp.0.to_percentage() {
+                let v = pct.0 * 100.0;
+                if v < 0.0 { Length::default() } else { Length { value: v, unit: LengthUnit::Percentage } }
+            } else {
+                Length::default()
+            }
+        }
+        style::values::generics::length::GenericSize::MaxContent
+        | style::values::generics::length::GenericSize::MinContent
+        | style::values::generics::length::GenericSize::FitContent
+        | style::values::generics::length::GenericSize::FitContentFunction(_) => {
+            Length { value: 0.0, unit: LengthUnit::Content }
+        }
+        _ => Length::default(),
     };
     let position = style.get_position();
     let ua = if e.is_html() { ua_display_of(&e.name.local) } else { "inline" };
@@ -3215,10 +3445,10 @@ fn derive_computed(
         overflow_y_clips: oy != Overflow::Visible,
         scroll_container: matches!(ox, Overflow::Hidden | Overflow::Scroll)
             || matches!(oy, Overflow::Hidden | Overflow::Scroll),
-        overscroll_x_contains: overscroll(b.overscroll_behavior_x, "overscroll-behavior-x"),
-        overscroll_y_contains: overscroll(b.overscroll_behavior_y, "overscroll-behavior-y"),
-        width: size(&position.width, "width"),
-        height: size(&position.height, "height"),
+        overscroll_x_contains: overscroll(b.overscroll_behavior_x),
+        overscroll_y_contains: overscroll(b.overscroll_behavior_y),
+        width: size(&position.width),
+        height: size(&position.height),
         pan_denied,
         text_transform: StyleEngine::text_transform_from_computed(style),
         white_space: match style.get_inherited_text().slow_clone_white_space_collapse() {
@@ -3445,4 +3675,75 @@ fn link_not_stylesheet(dom: &Dom, owner: NodeId) -> bool {
                 // it is set: nothing waits for the loader to drop it.
                 || e.attr("disabled").is_some())
     })
+}
+
+fn sheet_has_layout_resource(css: &str) -> bool {
+    let b = css.as_bytes();
+    let len = b.len();
+    let mut i = 0;
+    while i + 4 <= len {
+        match b[i] | 0x20 {
+            b'u' if b[i..i + 4].eq_ignore_ascii_case(b"url(") => return true,
+            b's' if (i + 6 <= len && b[i..i + 6].eq_ignore_ascii_case(b"sticky"))
+                || (i + 7 <= len && b[i..i + 7].eq_ignore_ascii_case(b"scroll-")) =>
+            {
+                return true;
+            }
+            b'i' if i + 10 <= len && b[i..i + 10].eq_ignore_ascii_case(b"image-set(") => {
+                return true;
+            }
+            b't' if i + 10 <= len && b[i..i + 10].eq_ignore_ascii_case(b"transition") => {
+                return true;
+            }
+            _ if b[i] == b'@'
+                && ((i + 7 <= len && b[i..i + 7].eq_ignore_ascii_case(b"@import"))
+                    || (i + 10 <= len && b[i..i + 10].eq_ignore_ascii_case(b"@font-face"))) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg(test)]
+mod layout_resource_tests {
+    use super::*;
+
+    #[test]
+    fn detects_layout_resource_keywords_case_insensitively() {
+        assert!(!sheet_has_layout_resource("body { color: red; margin: 4px; }"));
+        assert!(!sheet_has_layout_resource("/* tiny */ div > span { display: flex; }"));
+        assert!(sheet_has_layout_resource("div { background: URL(a.png); }"));
+        assert!(sheet_has_layout_resource("div { position: Sticky; }"));
+        assert!(sheet_has_layout_resource(".x { scroll-snap-type: y mandatory; }"));
+        assert!(sheet_has_layout_resource("a { background-image: image-set('a.png' 1x); }"));
+        assert!(sheet_has_layout_resource("@IMPORT 'x.css';"));
+        assert!(sheet_has_layout_resource("@Font-Face { font-family: A; }"));
+        assert!(sheet_has_layout_resource("div { Transition: opacity 1s; }"));
+    }
+
+    #[test]
+    fn caches_and_invalidates_author_sheet_layout_resources() {
+        let mut dom = Dom::new();
+        let doc = dom.create_document(crate::node::DocumentKind::Html, "https://example.test/");
+        let html = dom.create_element(doc, "html").unwrap();
+        let style_el = dom.create_element(doc, "style").unwrap();
+        let txt = dom.create_text(doc, "body { color: black; }").unwrap();
+        dom.append_child(style_el, txt).unwrap();
+        dom.append_child(html, style_el).unwrap();
+        dom.append_child(doc, html).unwrap();
+
+        let mut style = StyleEngine::new(doc);
+        style.add_sheet(style_el, SheetSource::StyleElement);
+        assert!(!style.any_author_sheet_has_layout_resource(&dom));
+        // Second call hits cache.
+        assert!(!style.any_author_sheet_has_layout_resource(&dom));
+
+        // Mutating style text bumps text_revision and invalidates cache.
+        dom.set_char_data(txt, "body { background: url(bg.png); }").unwrap();
+        assert!(style.any_author_sheet_has_layout_resource(&dom));
+    }
 }

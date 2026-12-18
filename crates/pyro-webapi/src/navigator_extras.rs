@@ -632,6 +632,12 @@ fn make<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
     // context (Keyboard Lock only works from one).
     let active = s.function("active", |s, _, _| Ok(s.boolean(crate::target::page_of(s)?.is_fully_active())))?;
     native.set_atom("active", active.value())?;
+    let feature_allowed = s.function("featureAllowed", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        let name = crate::util::dom_string(a.get(0))?;
+        Ok(s.boolean(crate::permissions_policy::check_feature(s, &page, &name)))
+    })?;
+    native.set_atom("featureAllowed", feature_allowed.value())?;
     let top_level = s.function("topLevel", |s, _, _| {
         Ok(s.boolean(matches!(crate::target::page_of(s)?.container(), crate::page::FrameContainer::Top)))
     })?;
@@ -897,7 +903,7 @@ fn clipboard_writable(page: &PageDom) -> bool {
 }
 
 pub(crate) fn permission_state(page: &PageDom, name: &str) -> PermissionSetting {
-    if name == "notifications" && page.hooks().is_some_and(|h| !h.autofocus_same_origin_ancestors()) {
+    if name == "notifications" && page.notifications_denied_by_ancestors() {
         return PermissionSetting::Denied;
     }
     if name == "storage-access" {

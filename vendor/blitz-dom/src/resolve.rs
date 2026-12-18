@@ -75,6 +75,7 @@ impl BaseDocument {
             self.nodes.anchor_query_choices.lock().unwrap().clear();
             self.nodes.scroll_state_queries.lock().unwrap().clear();
         }
+        let mut needs_layout = false;
         if has_queries || self.has_queried_container_units() {
             // Style-only queries also call the size adapter, including on normal
             // containers. Inspect final styles now that traversal has released
@@ -91,7 +92,7 @@ impl BaseDocument {
                         })
                 })
             });
-            let needs_layout = {
+            let query_needs_layout = {
                 let queried = self.nodes.container_query_sizes.lock().unwrap();
                 !queried.is_empty()
                     && (geometry_dirty || queried.values().any(|entry| !entry.axes.width && !entry.axes.height))
@@ -102,11 +103,18 @@ impl BaseDocument {
             // pyro: as do scroll-state queries (their containers' scroll ranges follow layout).
             let follows_layout = !self.nodes.anchor_query_choices.lock().unwrap().is_empty()
                 || !self.nodes.scroll_state_queries.lock().unwrap().is_empty();
-            if needs_layout || (geometry_dirty && follows_layout) {
-                self.resolve(current_time_for_animations);
-            }
+            needs_layout = query_needs_layout || (geometry_dirty && follows_layout);
         } else {
             self.nodes.container_query_sizes.lock().unwrap().clear();
+        }
+        // pyro: classic scrollbar gutters shrink viewport units (`vw`, `vh`, `dvw`, ...), so
+        // style-only queries that use viewport units need layout to resolve root gutters.
+        if needs_layout
+            || (self.nodes.classic_scrollbars
+                && geometry_dirty
+                && self.stylist.device().used_viewport_size())
+        {
+            self.resolve(current_time_for_animations);
         }
     }
 
@@ -228,7 +236,16 @@ impl BaseDocument {
         // with no pass count). A cycle that never settles stops here.
         const MAX_CONTAINER_PASSES: usize = 64;
         let mut paint_only = false;
+        let mut is_noop = false;
+        let mut text_only_resolved = false;
+        if self.try_resolve_text_only_in_flush(root_node_id) {
+            paint_only = true;
+            text_only_resolved = true;
+        }
         for pass in 0..MAX_CONTAINER_PASSES {
+            if paint_only {
+                break;
+            }
             // we need to resolve stylist first since it will need to drive our layout bits
             self.resolve_stylist(current_time_for_animations);
             if self.nodes.quirks_mode && self.sync_quirks_body_text_color() {
@@ -274,13 +291,13 @@ impl BaseDocument {
             timer.record_time("damage");
             phase_profile::mark(1, &mut phase_t);
 
-            // pyro: when an already-laid-out document only has pure paint damage
-            // (e.g. toggling `color`, `background-color`, `border-color`,
-            // `visibility` — no layout, construction, overflow, or stacking
-            // context damage), skip box construction, Taffy layout, rounding,
-            // transform propagation, and geometry_generation bump so layout and
-            // Geometry caches stay warm across non-geometric class/style toggles.
-            let root_damage = self.nodes[root_node_id].damage().unwrap_or_default();
+            // pyro: when an already-laid-out document has no layout-reaching or
+            // overflow damage (no-op, pure `REPAINT`, or `REPAINT | REBUILD_STACKING_CONTEXT`),
+            // skip box construction, Taffy layout, rounding, transform propagation,
+            // and geometry_generation bump so layout and Geometry caches stay warm.
+            let root = &self.nodes[root_node_id];
+            let root_damage = root.damage().unwrap_or_default();
+            let root_has_damaged_descendants = root.has_damaged_descendants();
             if pass == 0
                 && self.incremental_layout
                 && self.nodes.geometry_generation() > 0
@@ -289,11 +306,12 @@ impl BaseDocument {
                 && !self.scroll_markers_dirty
                 && !self.uses_scroll_markers()
                 && !self.marker_counters_pending
-                && root_damage == style::selector_parser::RestyleDamage::REPAINT
+                && !crate::layout::damage::reaches_layout(root_damage)
+                && !root_damage.contains(style::selector_parser::RestyleDamage::RECALCULATE_OVERFLOW)
                 && self.nodes.scroll_state_queries.lock().unwrap().is_empty()
-                && self.nodes.container_query_sizes.lock().unwrap().is_empty()
             {
                 self.resolve_deferred_tasks();
+                let flushed_images = !self.pending_style_image_nodes.is_empty();
                 self.flush_pending_style_images();
                 if !self.cv_resolving && !self.cv_auto.is_empty() && self.update_content_visibility() {
                     self.cv_resolving = true;
@@ -302,6 +320,7 @@ impl BaseDocument {
                     return;
                 }
                 paint_only = true;
+                is_noop = root_damage.is_empty() && !root_has_damaged_descendants && !flushed_images;
                 break;
             }
 
@@ -381,9 +400,8 @@ impl BaseDocument {
             self.sampled_animations.invalidate_bases();
             self.restyle_container_subtrees(&changed_containers);
         }
-        self.nodes.bump_geometry_generation();
-
         if !paint_only {
+            self.nodes.bump_geometry_generation();
             // Resolve transforms
             let resolve_all = self.flags.contains(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
             self.flags.remove(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
@@ -423,10 +441,17 @@ impl BaseDocument {
         // nodes `clear_damage_and_dirty_flags` flags `PAINT_TREE_DIRTY` below.
         // Forced layouts (`getBoundingClientRect` and the like) never read
         // them, so a run of them builds the tree once, not once per resolve.
-        self.paint_tree_dirty = true;
-        // pyro: so are the hit bounds (`ensure_hit_overflow`).
-        self.hit_overflow_dirty = true;
-        if self.transition_trees.is_some() { self.refresh_transition_trees(); }
+        if !is_noop {
+            self.paint_tree_dirty = true;
+            if paint_only && !text_only_resolved {
+                self.nodes.bump_hit_generation();
+            }
+            if !paint_only || text_only_resolved {
+                // pyro: so are the hit bounds (`ensure_hit_overflow`).
+                self.hit_overflow_dirty = true;
+            }
+            if self.transition_trees.is_some() { self.refresh_transition_trees(); }
+        }
         timer.record_time("paint_tree");
         phase_profile::mark(6, &mut phase_t);
 
@@ -646,11 +671,17 @@ impl BaseDocument {
     /// determined yet (`update_content_visibility` determines it after their first layout).
     fn skip_new_content_visibility_auto(&mut self) {
         use crate::node::NodeFlags;
-        let new: Vec<NodeId> = self
-            .nodes
-            .iter()
-            .filter(|(_, node)| !node.flags.contains(NodeFlags::CV_DETERMINED) && Self::is_cv_auto(&self.nodes, node))
-            .map(|(id, _)| id)
+        if self.cv_auto_candidates.is_empty() {
+            return;
+        }
+        let candidates = std::mem::take(&mut self.cv_auto_candidates);
+        let new: Vec<NodeId> = candidates
+            .into_iter()
+            .filter(|&id| {
+                self.nodes
+                    .get(id)
+                    .is_some_and(|node| !node.flags.contains(NodeFlags::CV_DETERMINED) && Self::is_cv_auto(&self.nodes, node))
+            })
             .collect();
         for id in new {
             let node = &mut self.nodes[id];
@@ -753,8 +784,9 @@ impl BaseDocument {
             }
         }
         self.cv_work.set(self.cv_work.get() + anchor_steps);
+        let mut selection_holders: HashSet<NodeId> = HashSet::new();
         if let Some((first, last)) = self.cv_selection {
-            let steps = self.cv_selection_holders(first, last, &mut holders);
+            let steps = self.cv_selection_holders(first, last, &mut selection_holders);
             self.cv_work.set(self.cv_work.get() + steps);
         }
         // (Chain steps walked, for `cv_work`.)
@@ -867,6 +899,7 @@ impl BaseDocument {
                 node.flags.remove(NodeFlags::CV_DETERMINED | NodeFlags::CV_FORCED);
                 self.cv_auto.remove(&id);
                 self.cv_forced.remove(&id);
+                self.cv_selection_only.remove(&id);
                 continue;
             }
             // Inside skipped contents it is not laid out and keeps its state.
@@ -919,12 +952,15 @@ impl BaseDocument {
             let near = p.planar || (visible && rect.x0 < view.x1 && rect.x1 > view.x0 && rect.y0 < view.y1 && rect.y1 > view.y0);
             // (A query forced it: rendered until the next frame, `clear_content_visibility_forcing`.)
             let forced = self.nodes[id].flags.contains(NodeFlags::CV_FORCED);
-            let relevant = forced || holders.contains(&id) || near;
-            // It starts skipping its contents: it was laid out with them at this layout, its size
-            // then is remembered first, as a rendering update would have (each frame records it
-            // while it shows), so a page that scrolls it away without a frame (no animation frame
-            // or ResizeObserver callbacks) still sizes it as it was, not as its fallback.
-            if !relevant && !self.nodes[id].flags.contains(NodeFlags::CV_SKIPPED) {
+            let held_non_sel = forced || holders.contains(&id) || near;
+            let relevant = held_non_sel || selection_holders.contains(&id);
+            if relevant {
+                if held_non_sel {
+                    self.cv_selection_only.remove(&id);
+                } else if self.nodes[id].flags.contains(NodeFlags::CV_SKIPPED) {
+                    self.cv_selection_only.insert(id);
+                }
+            } else if !self.nodes[id].flags.contains(NodeFlags::CV_SKIPPED) && !self.cv_selection_only.remove(&id) {
                 let work = self.record_remembered_size(id);
                 self.remembered_size_work.set(self.remembered_size_work.get() + work);
             }
@@ -1093,8 +1129,11 @@ impl BaseDocument {
         if !self.cis_auto.is_empty() {
             return true;
         }
-        self.nodes.iter().any(|(_, node)| {
-            node.subdoc().is_some_and(|doc| doc.inner().has_remembered_size_candidates())
+        self.sub_document_nodes.iter().any(|&id| {
+            self.nodes
+                .get(id)
+                .and_then(|node| node.subdoc())
+                .is_some_and(|doc| doc.inner().has_remembered_size_candidates())
         })
     }
 
@@ -1142,6 +1181,7 @@ impl BaseDocument {
     /// element skips its contents. On the current layout: a caller whose layout is stale asks
     /// for it at the next one instead (`request_remembered_sizes`).
     pub fn record_remembered_sizes(&mut self) {
+        self.cv_selection_only.clear();
         self.remembered_pending = false;
         let ids: Vec<NodeId> = self.cis_auto.iter().copied().collect();
         let mut work = 0u64;
@@ -1989,9 +2029,11 @@ impl BaseDocument {
                     }
                 }
                 if let Some(padding) = scroll_padding {
-                    let has_transform = self.nodes[child_id].transform().is_some()
-                        || self.nodes[child_id].plane_3d().is_some_and(|p| p.places_by_local || p.crosses_viewer);
-                    if !has_transform {
+                    // CSS Overflow 3 § 2.2: a transformed child contributes its transformed box
+                    // (`child_rect_in_self` above), not its untransformed layout box.
+                    let transformed = self.nodes[child_id].transform().is_some()
+                        || self.nodes[child_id].plane_3d().is_some();
+                    if !transformed {
                         let padded = self.padded_inflow_box(child_id, children, padding, scale);
                         // (A child empty in both axes adds nothing, before it is mapped into a column.)
                         if padded != Rect::ZERO {
@@ -3057,6 +3099,181 @@ impl BaseDocument {
         crate::stylo_to_parley::set_font_feature_values(rules);
     }
 
+    /// pyro: localized fast path when the only mutation since the last layout
+    /// resolve is a non-emptiness-flipping text edit inside a single normal
+    /// block inline-root whose reshaped single-line Parley height and width fit
+    /// inside its existing laid-out box. Avoids Stylo, Taffy root layout,
+    /// transform propagation, and `geometry_generation` invalidation while
+    /// keeping `paint_tree_dirty` set for rendering.
+    fn try_resolve_text_only_in_flush(&mut self, root_node_id: NodeId) -> bool {
+        let candidate = self.text_only_dirty_parent.take();
+        let disqualified = std::mem::replace(&mut self.text_only_disqualified, false);
+        if disqualified || !self.incremental_layout || self.nodes.geometry_generation() == 0 {
+            return false;
+        }
+        let Some(pid) = candidate else { return false };
+        if self.nodes.get(pid).is_none() || self.nodes.get(root_node_id).is_none() {
+            return false;
+        }
+        let size = self.stylist.device().au_viewport_size();
+        let available_space = match self.layout_available {
+            Some((width, height)) => taffy::Size {
+                width: AvailableSpace::Definite(width),
+                height: AvailableSpace::Definite(height),
+            },
+            None => taffy::Size {
+                width: AvailableSpace::Definite(size.width.to_f32_px()),
+                height: AvailableSpace::Definite(size.height.to_f32_px()),
+            },
+        };
+        if self.last_layout_space != Some(available_space) {
+            return false;
+        }
+        let root = &self.nodes[root_node_id];
+        if root.has_dirty_descendants()
+            || root.damage().is_some_and(|d| !d.is_empty())
+            || self.flags.contains(DocumentFlags::RESOLVE_ALL_TRANSFORMS)
+            || self.scroll_markers_dirty
+            || self.uses_scroll_markers()
+            || self.marker_counters_pending
+            || self.has_container_queries()
+            || self.has_queried_container_units()
+            || !self.cv_auto.is_empty()
+            || !self.pending_style_image_nodes.is_empty()
+            || !self.nodes.scroll_state_queries.lock().unwrap().is_empty()
+            || !self.animations.sets.read().is_empty()
+        {
+            return false;
+        }
+        let (child_id, content_w_px, scale) = {
+            let node = &self.nodes[pid];
+            if !node.flags.contains(NodeFlags::IS_INLINE_ROOT)
+                || node.children.len() != 1
+                || node.before().is_some()
+                || node.after().is_some()
+                || node.final_layout().size.width <= 0.0
+            {
+                return false;
+            }
+            let child_id = node.children[0];
+            if !self.nodes.get(child_id).is_some_and(|c| c.is_text_node()) {
+                return false;
+            }
+            let Some(gp) = node.parent.and_then(|id| self.nodes.get(id)) else {
+                return false;
+            };
+            let Some(gp_styles) = gp.primary_styles() else {
+                return false;
+            };
+            let gp_display = gp_styles.clone_display();
+            let gp_inside = gp_display.inside();
+            let gp_is_flow = gp_display.outside() == style::values::specified::box_::DisplayOutside::Block
+                && gp_inside == style::values::specified::box_::DisplayInside::Flow;
+            let gp_is_container = matches!(
+                gp_inside,
+                style::values::specified::box_::DisplayInside::Flex
+                    | style::values::specified::box_::DisplayInside::Grid
+                    | style::values::specified::box_::DisplayInside::TableCell
+            ) && !gp_styles.writing_mode.is_vertical();
+            if !gp_is_flow && !gp_is_container {
+                return false;
+            }
+            let Some(styles) = node.primary_styles() else {
+                return false;
+            };
+            let display = styles.clone_display();
+            if display.outside() != style::values::specified::box_::DisplayOutside::Block
+                || display.inside() != style::values::specified::box_::DisplayInside::Flow
+                || styles.clone_position().is_absolutely_positioned()
+                || styles.clone_float() != style::values::computed::Float::None
+                || styles.writing_mode.is_vertical()
+                || !matches!(
+                    styles.get_inherited_text().text_align,
+                    style::values::computed::TextAlign::Start | style::values::computed::TextAlign::Left
+                )
+            {
+                return false;
+            }
+            if !gp_is_flow {
+                use style::values::computed::{MaxSize, Overflow, Size};
+                use style::values::generics::flex::FlexBasis;
+                let pos = styles.get_position();
+                let box_s = styles.get_box();
+                let definite_width = matches!(pos.width, Size::LengthPercentage(ref lp) if lp.0.to_length().is_some())
+                    || (gp_display.outside() == style::values::specified::box_::DisplayOutside::Block
+                        && matches!(pos.width, Size::LengthPercentage(_))
+                        && matches!(
+                            gp_styles.get_position().width,
+                            Size::LengthPercentage(ref lp) if lp.0.to_length().is_some()
+                        ));
+                let non_auto_min_w = !pos.min_width.is_auto() || box_s.overflow_x != Overflow::Visible;
+                let non_intrinsic_max_w = matches!(pos.max_width, MaxSize::None | MaxSize::LengthPercentage(_));
+                let valid_flex_basis = gp_inside != style::values::specified::box_::DisplayInside::Flex
+                    || matches!(
+                        pos.flex_basis,
+                        FlexBasis::Size(Size::Auto) | FlexBasis::Size(Size::LengthPercentage(_))
+                    );
+                if !definite_width || !non_auto_min_w || !non_intrinsic_max_w || !valid_flex_basis {
+                    return false;
+                }
+            }
+            let Some(el) = node.element_data() else { return false };
+            let Some(il) = el.inline_layout_data.as_deref() else { return false };
+            if il.first_letter.is_some() || il.first_line.is_some() || il.first_line_layout {
+                return false;
+            }
+            let fl = node.final_layout();
+            let content_w = (fl.size.width
+                - fl.padding.left
+                - fl.padding.right
+                - fl.border.left
+                - fl.border.right)
+                .max(0.0);
+            (child_id, content_w, self.viewport.scale())
+        };
+        let Some(mut layout) = self.nodes[pid]
+            .element_data_mut()
+            .and_then(|el| el.inline_layout_data.take())
+        else {
+            return false;
+        };
+        let old_h = layout.layout.height();
+        let mut rebuilt = TextLayout {
+            layout: std::mem::take(&mut layout.layout),
+            ..TextLayout::new()
+        };
+        {
+            let BaseDocument { nodes, layout_ctx, font_ctx, .. } = self;
+            let mut font_ctx = font_ctx.lock().unwrap();
+            build_inline_layout_into(nodes, layout_ctx, &mut font_ctx, &mut rebuilt, scale, pid);
+        }
+        prebreak_unwrapped_inline_layout(&self.nodes, pid, &mut rebuilt);
+        let fits = rebuilt
+            .last_break_nowrap
+            .is_some_and(|(_, req_w)| req_w <= content_w_px * scale)
+            && (rebuilt.layout.height() - old_h).abs() < 0.05;
+        if fits {
+            rebuilt.layout.align(
+                parley::Alignment::Start,
+                parley::AlignmentOptions::default(),
+            );
+            *layout = rebuilt;
+            if let Some(el) = self.nodes[pid].element_data_mut() {
+                el.inline_layout_data = Some(layout);
+            }
+            self.nodes[pid].set_damage(style::selector_parser::RestyleDamage::empty());
+            self.nodes[child_id].set_damage(style::selector_parser::RestyleDamage::empty());
+            self.paint_tree_dirty = true;
+            true
+        } else {
+            *layout = rebuilt;
+            if let Some(el) = self.nodes[pid].element_data_mut() {
+                el.inline_layout_data = Some(layout);
+            }
+            false
+        }
+    }
+
     pub fn resolve_layout_children(&mut self) {
         self.publish_font_feature_values();
         // pyro: the boxes that left a container's list this pass and that no container
@@ -3249,6 +3466,9 @@ impl BaseDocument {
                 ids
             })
             .unwrap_or_default();
+        if !ann_boxes.is_empty() {
+            doc.has_ruby_annotations = true;
+        }
         for child_id in ann_boxes {
             crate::util::ensure_stack(|| Self::resolve_layout_children_recursive(doc, child_id));
             doc.nodes[child_id].layout_parent.set(Some(node_id));
@@ -3413,8 +3633,6 @@ impl BaseDocument {
                     }
                 });
             drop(base_font_ctx);
-            self.thread_layout_contexts.clear();
-            self.thread_font_contexts.clear();
             result_slots.into_iter().map(Option::unwrap).collect()
         } else {
             let scale = self.viewport.scale();
@@ -3456,6 +3674,9 @@ impl BaseDocument {
         for result in results {
             match result.data {
                 ConstructionTaskResultData::InlineLayout(layout) => {
+                    if !layout.annotations.is_empty() {
+                        self.has_ruby_annotations = true;
+                    }
                     self.nodes[result.node_id].clear_layout_cache();
                     self.nodes[result.node_id].element_data_mut().unwrap().inline_layout_data = Some(layout);
                     Self::resolve_annotation_in_flow_children(self, result.node_id);
@@ -3990,16 +4211,25 @@ impl BaseDocument {
     /// no longer overflows with it stops showing it. A box whose scrollbars changed is laid out again
     /// with its ancestors. Whether any changed.
     fn update_auto_scrollbars(&mut self, may_remove: bool) -> bool {
-        use style::values::computed::Overflow;
+        use style::values::computed::{Overflow, ScrollbarGutter};
         use style::values::computed::ui::ScrollbarWidth;
+        if self.auto_scrollbar_nodes.is_empty() {
+            return false;
+        }
         let scale = self.viewport.scale_f64();
         let mut changed = Vec::new();
-        for (id, node) in self.nodes.iter() {
+        let mut drop_ids = Vec::new();
+        for &id in &self.auto_scrollbar_nodes {
+            let Some(node) = self.nodes.get(id) else {
+                drop_ids.push(id);
+                continue;
+            };
             let had = node.flags & (NodeFlags::AUTO_SCROLLBAR_X | NodeFlags::AUTO_SCROLLBAR_Y);
             let Some(style) = node.primary_styles() else {
                 if !had.is_empty() {
                     changed.push((id, NodeFlags::empty(), None));
                 }
+                drop_ids.push(id);
                 continue;
             };
             let (x, y) = (style.clone_overflow_x(), style.clone_overflow_y());
@@ -4011,6 +4241,15 @@ impl BaseDocument {
                 (bounded != inputs.thickness).then_some(bounded)
             } else { None };
             if x != Overflow::Auto && y != Overflow::Auto && had.is_empty() && limit == old_limit {
+                let box_s = style.get_box();
+                let keep = matches!(x, Overflow::Scroll)
+                    || matches!(y, Overflow::Scroll)
+                    || (box_s.scrollbar_gutter.contains(ScrollbarGutter::STABLE)
+                        && (matches!(x, Overflow::Hidden) || matches!(y, Overflow::Hidden)))
+                    || old_limit.is_some();
+                if !keep {
+                    drop_ids.push(id);
+                }
                 continue;
             }
             let eligible = style.clone_scrollbar_width() != ScrollbarWidth::None
@@ -4054,6 +4293,9 @@ impl BaseDocument {
             if want != had || limit != old_limit {
                 changed.push((id, want, limit));
             }
+        }
+        for id in drop_ids {
+            self.auto_scrollbar_nodes.remove(&id);
         }
         // Each changed box and its ancestors are laid out again, each once: a walk up stops at an
         // ancestor an earlier walk cleared (nested scrollers that all change cost the tree's size,
@@ -4873,7 +5115,7 @@ impl BaseDocument {
         };
         let scrolls_upward = root
             .primary_styles()
-            .is_some_and(|s| s.writing_mode.is_vertical() && !s.writing_mode.is_bidi_ltr());
+            .is_some_and(|s| s.writing_mode.is_vertical() && !s.writing_mode.is_inline_tb());
         let height = if scrolls_upward {
             let location = root.final_layout().location.y as f64;
             ((size.height as f64) + location).max(vh) - (location + overflow.y0).min(0.0)

@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use crate::{target::page_of, util::dom_string};
+use crate::{target::page_of, util::{dom_string, with_str}};
 use pyro_js::{ClassDef, JsClass, JsError, JsResult, NoParent, Persistent, Scope, Value};
 
 type Entries = Rc<Vec<(String, String)>>;
@@ -104,6 +104,15 @@ impl HeadersData {
     pub(crate) fn pairs(&self) -> Vec<(String, String)> {
         self.0.borrow().values.iter().map(|(n, values)| (n.clone(), values.join(", "))).collect()
     }
+    /// Returns the joined value of a single lowercase header name without cloning the whole header list.
+    pub(crate) fn get_joined(&self, name: &str) -> Option<String> {
+        let list = self.0.borrow();
+        let values = list.values.get(name)?;
+        Some(match values.as_slice() {
+            [only] => only.clone(),
+            _ => values.join(", "),
+        })
+    }
     /// (lowercase name, the author's spelling) of the names script wrote.
     pub(crate) fn spellings(&self) -> Vec<(String, String)> {
         self.0.borrow().spelled.iter().map(|(n, spelling)| (n.clone(), spelling.clone())).collect()
@@ -132,7 +141,7 @@ impl HeadersData {
     /// The type of the Blob Fetch's "package data" makes of a body, for a response from the network and a
     /// script's Request or Response alike: the serialization of the MIME type "extract a MIME type" finds
     /// in the `Content-Type` values (the last one that parses and is not `*/*`, inheriting the charset of
-    /// an earlier value of the same essence); "" when there is none, or for a byte outside 0x20..0x7E.
+    /// an earlier value of the same essence); "" when there is none.
     /// A value that is one MIME type already, and differs from its serialization only in the case of
     /// its parameter values and the blanks after `;` (a FormData body's `multipart/form-data; boundary=`, a
     /// URLSearchParams body's `;charset=UTF-8`), is given as written, ASCII-lowercased, as Chrome and WPT's
@@ -150,7 +159,7 @@ impl HeadersData {
             Some(raw) if raw.replace("; ", ";").eq_ignore_ascii_case(&serialized) => raw.to_ascii_lowercase(),
             _ => serialized,
         };
-        Some(if value.bytes().all(|b| (0x20..=0x7e).contains(&b)) { value } else { String::new() })
+        Some(value)
     }
     /// Whether a (lowercase) header name is present.
     pub(crate) fn contains(&self, name: &str) -> bool {
@@ -180,21 +189,18 @@ impl HeadersData {
 pub(crate) fn from_init(s: &Scope<'_>, init: Value<'_>) -> JsResult<HeadersData> {
     let list = Rc::new(RefCell::new(HeaderList::default()));
     if !init.is_undefined() {
-        let convert = s.function("byteString", |s, _this, args| Ok(s.string(&byte_string(args.get(0))?)))?;
-        let converted = helper(s, "fill")?.as_object().unwrap().call(None, &[init, convert.value()])?;
+        let converted = helper(s, "fill")?.as_object().unwrap().call(None, &[init])?;
         let entries = converted.as_object().expect("converted sequence");
         let len = entries.get_atom("length")?.to_number()? as u32;
-        for i in 0..len {
-            let entry = entries.get_index(i)?.as_object().expect("converted entry");
-            if entry.get_atom("length")?.to_number()? != 2.0 {
-                return Err(JsError::Type("Header entry must have two items".into()));
-            }
-            let spelling = byte_string(entry.get_index(0)?)?;
-            let name = validate_name(spelling.clone())?;
-            let value = validate_value(byte_string(entry.get_index(1)?)?)?;
-            let mut list = list.borrow_mut();
-            list.spell(&spelling, &name);
-            list.append(name, value);
+        let mut guard = list.borrow_mut();
+        let mut i = 0;
+        while i + 1 < len {
+            let spelling = byte_string(entries.get_index(i)?)?;
+            let value = validate_value(byte_string(entries.get_index(i + 1)?)?)?;
+            let name = validate_name_from(&spelling)?;
+            guard.spell(&spelling, &name);
+            guard.append(name, value);
+            i += 2;
         }
     }
     Ok(HeadersData(list))
@@ -215,12 +221,17 @@ impl JsClass for Headers {
             let name = validate_name(name)?;
             let value = validate_value(value)?;
             data.check_mutable()?;
-            // A no-cors guard judges the combined value.
-            let combined = match data.0.borrow().values.get(&name) {
-                Some(existing) if !existing.is_empty() => format!("{}, {value}", existing.join(", ")),
-                _ => value.clone(),
+            // A request guard inspects the combined value.
+            let allowed = if data.0.borrow().request_guard.is_some() {
+                let combined = match data.0.borrow().values.get(&name) {
+                    Some(existing) if !existing.is_empty() => format!("{}, {value}", existing.join(", ")),
+                    _ => value.clone(),
+                };
+                data.guard_allows(&name, Some(&combined))
+            } else {
+                data.guard_allows(&name, None)
             };
-            if data.guard_allows(&name, Some(&combined)) {
+            if allowed {
                 let mut list = data.0.borrow_mut();
                 list.spell(&spelling, &name);
                 if list.request_guard == Some(true) && name != "range" {
@@ -234,8 +245,34 @@ impl JsClass for Headers {
         });
         def.method("set", 2, |s, data, args| {
             args.require(2, "Headers.set")?;
-            let name = byte_string(args.get(0))?;
-            let value = byte_string(args.get(1))?;
+            let raw_name = args.get(0);
+            let raw_value = args.get(1);
+            // Convert both args before borrowing list (user toString may reenter).
+            if raw_name.is_string() && raw_value.is_string() {
+                let value = validate_value(byte_string(raw_value)?)?;
+                return with_header_name_and_raw(raw_name, |spelling, name| {
+                    data.check_mutable()?;
+                    if !data.guard_allows(name, Some(&value)) {
+                        return Ok(s.undefined());
+                    }
+                    let mut list = data.0.borrow_mut();
+                    if list.request_guard == Some(true) && name != "range" {
+                        list.values.remove("range");
+                        list.spelled.remove("range");
+                    }
+                    if let Some(existing) = list.values.get_mut(name) {
+                        existing.clear();
+                        existing.push(value);
+                    } else {
+                        list.spelled.insert(name.to_owned(), spelling.to_owned());
+                        list.values.insert(name.to_owned(), vec![value]);
+                    }
+                    list.sorted = None;
+                    Ok(s.undefined())
+                });
+            }
+            let name = byte_string(raw_name)?;
+            let value = byte_string(raw_value)?;
             let spelling = name.clone();
             let name = validate_name(name)?;
             let value = validate_value(value)?;
@@ -255,31 +292,35 @@ impl JsClass for Headers {
         });
         def.method("delete", 1, |s, data, args| {
             args.require(1, "Headers.delete")?;
-            let name = header_name(args.get(0))?;
-            data.check_mutable()?;
-            if !data.guard_allows(&name, None) {
-                return Ok(s.undefined());
-            }
-            let mut list = data.0.borrow_mut();
-            if list.values.remove(&name).is_some() {
-                list.spelled.remove(&name);
-                if list.request_guard == Some(true) && name != "range" {
-                    list.values.remove("range");
-                    list.spelled.remove("range");
+            with_header_name(args.get(0), |name| {
+                data.check_mutable()?;
+                if !data.guard_allows(name, None) {
+                    return Ok(s.undefined());
                 }
-                list.sorted = None;
-            }
-            Ok(s.undefined())
+                let mut list = data.0.borrow_mut();
+                if list.values.remove(name).is_some() {
+                    list.spelled.remove(name);
+                    if list.request_guard == Some(true) && name != "range" {
+                        list.values.remove("range");
+                        list.spelled.remove("range");
+                    }
+                    list.sorted = None;
+                }
+                Ok(s.undefined())
+            })
         });
         def.pure_method("has", 1, |s, data, args| {
             args.require(1, "Headers.has")?;
-            let name = header_name(args.get(0))?;
-            Ok(s.boolean(data.0.borrow().values.contains_key(&name)))
+            with_header_name(args.get(0), |name| Ok(s.boolean(data.0.borrow().values.contains_key(name))))
         });
         def.pure_method("get", 1, |s, data, args| {
             args.require(1, "Headers.get")?;
-            let name = header_name(args.get(0))?;
-            Ok(data.0.borrow().values.get(&name).map_or(s.null(), |values| s.string(&values.join(", "))))
+            with_header_name(args.get(0), |name| {
+                Ok(data.0.borrow().values.get(name).map_or(s.null(), |values| match values.as_slice() {
+                    [only] => s.string(only),
+                    _ => s.string(&values.join(", ")),
+                }))
+            })
         });
         def.pure_method("getSetCookie", 0, |s, data, _args| {
             let mut values = pyro_js::RootedVec::new();
@@ -303,21 +344,64 @@ pub(crate) fn byte_string(value: Value<'_>) -> JsResult<String> {
     }
     Ok(value)
 }
-fn header_name(value: Value<'_>) -> JsResult<String> {
-    validate_name(byte_string(value)?)
+#[inline]
+fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
-pub(crate) fn validate_name(name: String) -> JsResult<String> {
-    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)) {
+
+fn with_header_name<R>(value: Value<'_>, f: impl FnOnce(&str) -> JsResult<R>) -> JsResult<R> {
+    with_header_name_and_raw(value, |_raw, lower| f(lower))
+}
+
+fn with_header_name_and_raw<R>(value: Value<'_>, f: impl FnOnce(&str, &str) -> JsResult<R>) -> JsResult<R> {
+    with_str(value, |raw| {
+        if raw.chars().any(|c| u32::from(c) > 255) {
+            return Err(JsError::Type("Header name or value is not a ByteString".into()));
+        }
+        if !is_valid_header_name(raw) {
+            return Err(JsError::Type("Invalid HTTP header name".into()));
+        }
+        if !raw.bytes().any(|b| b.is_ascii_uppercase()) {
+            return f(raw, raw);
+        }
+        if raw.len() <= 64 {
+            let mut buf = [0u8; 64];
+            for (dst, &src) in buf[..raw.len()].iter_mut().zip(raw.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            // SAFETY: ASCII bytes are valid UTF-8.
+            let lower = unsafe { std::str::from_utf8_unchecked(&buf[..raw.len()]) };
+            return f(raw, lower);
+        }
+        let lower = raw.to_ascii_lowercase();
+        f(raw, &lower)
+    })
+}
+
+fn validate_name_from(name: &str) -> JsResult<String> {
+    if !is_valid_header_name(name) {
         return Err(JsError::Type("Invalid HTTP header name".into()));
     }
     Ok(name.to_ascii_lowercase())
 }
+
+pub(crate) fn validate_name(mut name: String) -> JsResult<String> {
+    if !is_valid_header_name(&name) {
+        return Err(JsError::Type("Invalid HTTP header name".into()));
+    }
+    name.make_ascii_lowercase();
+    Ok(name)
+}
 pub(crate) fn validate_value(value: String) -> JsResult<String> {
-    let value = value.trim_matches([' ', '\t', '\r', '\n']);
-    if value.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n')) {
+    let trimmed = value.trim_matches([' ', '\t', '\r', '\n']);
+    if trimmed.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n')) {
         return Err(JsError::Type("Invalid HTTP header value".into()));
     }
-    Ok(value.to_owned())
+    if trimmed.len() == value.len() {
+        Ok(value)
+    } else {
+        Ok(trimmed.to_owned())
+    }
 }
 
 enum IterKind {
@@ -325,48 +409,80 @@ enum IterKind {
     Keys,
     Values,
 }
-fn iterator<'s>(s: &Scope<'s>, data: &HeadersData, kind: IterKind) -> JsResult<Value<'s>> {
-    let list = data.0.clone();
-    let index = Cell::new(0usize);
-    let done = Cell::new(false);
-    let next = s.function("next", move |s, _this, _args| {
-        let entries = list.borrow_mut().entries();
-        let entry = (!done.get()).then(|| entries.get(index.get())).flatten();
-        let out = s.object();
-        out.set_atom("done", s.boolean(entry.is_none()))?;
-        let value = match entry {
-            Some((key, value)) => {
-                index.set(index.get() + 1);
-                match kind {
-                    IterKind::Keys => s.string(key),
-                    IterKind::Values => s.string(value),
-                    IterKind::Entries => {
-                        let key = s.string(key);
-                        let value = s.string(value);
-                        s.array(&[key, value])?.value()
+pub struct HeadersIteratorData {
+    list: Rc<RefCell<HeaderList>>,
+    index: Cell<usize>,
+    done: Cell<bool>,
+    kind: IterKind,
+}
+pub(crate) struct HeadersIterator;
+impl JsClass for HeadersIterator {
+    const NAME: &'static str = "Headers Iterator";
+    type Data = HeadersIteratorData;
+    type Parent = NoParent;
+    fn define(def: &mut ClassDef<Self>) {
+        def.not_exposed();
+        def.method("next", 0, |s, data, _args| {
+            let entries = data.list.borrow_mut().entries();
+            let entry = (!data.done.get()).then(|| entries.get(data.index.get())).flatten();
+            let out = s.object();
+            out.set_atom("done", s.boolean(entry.is_none()))?;
+            let value = match entry {
+                Some((key, value)) => {
+                    data.index.set(data.index.get() + 1);
+                    match data.kind {
+                        IterKind::Keys => s.string(key),
+                        IterKind::Values => s.string(value),
+                        IterKind::Entries => {
+                            let key = s.string(key);
+                            let value = s.string(value);
+                            s.array(&[key, value])?.value()
+                        }
                     }
                 }
-            }
-            None => {
-                done.set(true);
-                s.undefined()
-            }
-        };
-        out.set_atom("value", value)?;
-        Ok(out.value())
-    })?;
-    helper(s, "iterator")?.as_object().unwrap().call(None, &[next.value()])
+                None => {
+                    data.done.set(true);
+                    s.undefined()
+                }
+            };
+            out.set_atom("value", value)?;
+            Ok(out.value())
+        });
+    }
+}
+fn iterator<'s>(s: &Scope<'s>, data: &HeadersData, kind: IterKind) -> JsResult<Value<'s>> {
+    Ok(s.wrap::<HeadersIterator>(
+        HeadersIteratorData { list: data.0.clone(), index: Cell::new(0), done: Cell::new(false), kind },
+        None,
+    )?
+    .value())
+}
+
+fn ensure_installed<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
+    if let Some(parts) = s.kept_value("headers_parts").and_then(|v| v.as_object()) {
+        return Ok(parts);
+    }
+    let factory = s
+        .kept_value("headers_factory")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| JsError::Type("Headers bindings are not installed".into()))?;
+    let convert = s.function("byteString", |s, _this, args| Ok(s.string(&byte_string(args.get(0))?)))?;
+    let parts_val = factory.call(None, &[convert.value()])?;
+    let parts = parts_val.as_object().expect("headers helpers");
+    let helpers = parts.get_index(0)?;
+    page_of(s)?.header_helpers.borrow_mut().insert(s.realm_id(), Persistent::new(s, helpers));
+    s.keep_value("headers_parts", parts_val);
+    Ok(parts)
 }
 
 fn helper<'s>(s: &Scope<'s>, name: &str) -> JsResult<Value<'s>> {
     let page = page_of(s)?;
-    let helpers = page
-        .header_helpers
-        .borrow()
-        .get(&s.realm_id())
-        .cloned()
-        .ok_or_else(|| JsError::Type("Headers bindings are not installed".into()))?;
-    helpers.get(s).as_object().unwrap().get(name)
+    let cached = page.header_helpers.borrow().get(&s.realm_id()).cloned();
+    if let Some(helpers) = cached {
+        return helpers.get(s).as_object().unwrap().get(name);
+    }
+    let parts = ensure_installed(s)?;
+    parts.get_index(0)?.as_object().unwrap().get(name)
 }
 
 /// The wire value of a request header from its bytes. Fetch's "header value" allows every byte but 0x00, CR and LF
@@ -393,11 +509,18 @@ pub(crate) fn no_cors_safelisted(name: &str, value: &str) -> bool {
     matches!(name, "accept" | "accept-language" | "content-language" | "content-type") && cors_safelisted(name, value)
 }
 
-/// `pair` is install.js `headers`: [helpers, the step that completes
-/// Headers.prototype once its members are installed (`after_populate`)].
-pub(crate) fn install(s: &Scope<'_>, pair: pyro_js::Value<'_>) -> JsResult<()> {
-    let pair = pair.as_object().expect("headers helpers");
-    let helpers = pair.get_index(0)?;
-    page_of(s)?.header_helpers.borrow_mut().insert(s.realm_id(), Persistent::new(s, helpers));
-    s.after_populate::<Headers>(pair.get_index(1)?.as_object().expect("headers hook"))
+/// `factory` is install.js `headers`: given the native ByteString conversion,
+/// [helpers, Headers.prototype hook, HeadersIterator.prototype hook], deferred until first use.
+pub(crate) fn install(s: &Scope<'_>, factory: pyro_js::Value<'_>) -> JsResult<()> {
+    s.keep_value("headers_factory", factory);
+    s.after_populate::<Headers>(s.function("headersPop", |s, _, a| {
+        let parts = ensure_installed(s)?;
+        parts.get_index(1)?.as_object().expect("headers hook").call(None, &[a.get(0)])?;
+        Ok(s.undefined())
+    })?)?;
+    s.after_populate::<HeadersIterator>(s.function("headersIterPop", |s, _, a| {
+        let parts = ensure_installed(s)?;
+        parts.get_index(2)?.as_object().expect("headers iterator hook").call(None, &[a.get(0)])?;
+        Ok(s.undefined())
+    })?)
 }

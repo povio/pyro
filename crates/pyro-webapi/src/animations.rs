@@ -124,6 +124,7 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
     let make = s.eval(include_str!("animations.js"), Some("pyro://internal/animations.js"), 1)?;
     let module = make.as_object().ok_or_else(unavailable)?.call(None, &[natives(s)?.value()])?;
     s.set_hidden(navigator, KEY, module)?;
+    page.has_animations_module.set(true);
     module.as_object().ok_or_else(unavailable)
 }
 
@@ -141,6 +142,7 @@ pub fn flush_due_finished(s: &Scope<'_>, page: &Rc<PageDom>) {
     if let Ok(Some(module)) = existing(s, page) {
         let _ = call(module, "flushDueFinished", &[]);
     }
+    crate::animation_events::flush_frame_cancels(page);
 }
 
 /// Runs `animate(currentTime, effect)` for all active `WorkletAnimation`s in this realm
@@ -347,6 +349,8 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             "animationstart" => "animationstart",
             "animationiteration" => "animationiteration",
             "animationend" => "animationend",
+            "transitionstart" => "transitionstart",
+            "transitionend" => "transitionend",
             _ => return Ok(s.undefined()),
         };
         crate::animation_events::fire_driven_event(&page, id, ty);
@@ -409,9 +413,9 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         let state = {
             let dom = page.dom.borrow();
             let layout = page.layout();
-            // (A frame's time without a frame: the scroll offsets of now.)
-            layout.push_scroll_if_due(page.timeline_now_ms());
             let Some(geometry) = layout.synced_geometry_source(&dom) else { return Ok(s.null()) };
+            // (A frame's time without a frame: the scroll offsets of now, after syncing the mirror.)
+            layout.push_scroll_if_due(page.timeline_now_ms());
             let key = |id: pyro_dom::NodeId| pyro_dom::snapshot::render_key(id);
             let state = geometry.timeline_state(source.map(key), subject.map(key), pseudo, axis, inset);
             state.map(|(offset, start, end, src, contain, size, max)| {
@@ -651,10 +655,19 @@ pub(crate) fn animate<'s>(s: &Scope<'s>, page: &Rc<PageDom>, el: Value<'s>, a: &
 /// controls changed, and its object takes the CSS properties script did not override.
 /// `create`: made when the realm has none (an animation with a trigger needs its object).
 pub(crate) fn push_css_runs(page: &Rc<PageDom>, create: bool) {
+    if !create && !page.has_animations_module.get() {
+        return;
+    }
     let weak = Rc::downgrade(page);
     page.post_task(Box::new(move || {
         let Some(page) = weak.upgrade().filter(|p| !p.is_disposed()) else { return };
+        if !create && !page.has_animations_module.get() {
+            return;
+        }
         let Some(realm) = page.main_world_realm() else { return };
+        if !create && realm.is_deferred() {
+            return;
+        }
         let Ok(s) = realm.scope() else { return };
         if create || matches!(existing(&s, &page), Ok(Some(_))) {
             if let Err(error) = with_css_runs(&s, &page) {
@@ -662,6 +675,22 @@ pub(crate) fn push_css_runs(page: &Rc<PageDom>, create: bool) {
             }
         }
     }));
+}
+
+pub(crate) fn sync_css_runs_now(page: &Rc<PageDom>) {
+    if page.is_disposed() || page.scripting_disabled() || !page.has_animations_module.get() {
+        return;
+    }
+    let Some(realm) = page.main_world_realm() else { return };
+    if realm.is_deferred() {
+        return;
+    }
+    let Ok(s) = realm.scope() else { return };
+    if matches!(existing(&s, page), Ok(Some(_))) {
+        if let Err(error) = with_css_runs(&s, page) {
+            s.report_exception(&error);
+        }
+    }
 }
 
 /// Hands this realm's module the CSS animations and transitions the engine

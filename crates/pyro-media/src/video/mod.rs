@@ -16,6 +16,7 @@ mod yuv;
 
 #[cfg(feature = "av1")]
 mod av1;
+pub mod avif;
 #[cfg(feature = "h264")]
 mod h264;
 #[cfg(feature = "h264")]
@@ -49,11 +50,17 @@ pub fn decodes(codec: &Codec) -> bool {
     }
 }
 
+/// Returns `false` if `data` contains a demuxable video track whose codec this build cannot decode.
+pub fn has_decodable_video_track(data: &[u8]) -> bool {
+    demux::video_track(data).is_none_or(|t| decodes(&t.codec))
+}
+
 /// A decoded picture coming out of a decoder: the tag of the sample it
 /// was sent with, and the requested output pixels (RGBA for media elements).
 pub(crate) struct Decoded {
     pub tag: u64,
     pub image: Option<(u32, u32, Vec<u8>)>,
+    pub display_p3: Option<Vec<u8>>,
     pub native_yuv: Option<&'static str>,
 }
 
@@ -98,10 +105,15 @@ pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub rgba: Arc<Vec<u8>>,
+    pub display_p3: Option<Arc<Vec<u8>>>,
 }
 
 /// Largest frame decoded (Chrome's limit is similar).
 const MAX_AREA: u64 = 1 << 26;
+
+/// Bounded LRU cache of recently decoded RGBA frames in `Player` (speeds up scrubbing/looping).
+const FRAME_CACHE_MAX_FRAMES: usize = 8;
+const FRAME_CACHE_MAX_BYTES: usize = 32 << 20;
 
 pub struct Player {
     data: Bytes,
@@ -117,6 +129,8 @@ pub struct Player {
     /// Presentation index of the last picture out of the decoder.
     last_out: Option<usize>,
     frame: Option<Frame>,
+    cache: Vec<Frame>,
+    cache_bytes: usize,
 }
 
 impl Player {
@@ -133,7 +147,19 @@ impl Player {
         for (p, &s) in order.iter().enumerate() {
             rank[s] = p;
         }
-        Some(Player { data, track, order, rank, decoder: None, next: 0, run_start: 0, last_out: None, frame: None })
+        Some(Player {
+            data,
+            track,
+            order,
+            rank,
+            decoder: None,
+            next: 0,
+            run_start: 0,
+            last_out: None,
+            frame: None,
+            cache: Vec::new(),
+            cache_bytes: 0,
+        })
     }
 
     pub fn codec(&self) -> &Codec {
@@ -167,10 +193,33 @@ impl Player {
         if self.frame.as_ref().is_some_and(|f| f.index == index) {
             return self.frame.clone();
         }
+        if let Some(pos) = self.cache.iter().position(|f| f.index == index) {
+            let f = self.cache.remove(pos);
+            self.cache.push(f.clone());
+            self.frame = Some(f.clone());
+            return Some(f);
+        }
         if let Some(frame) = self.decode(index) {
+            self.cache_insert(frame.clone());
             self.frame = Some(frame);
         }
         self.frame.clone()
+    }
+
+    fn cache_insert(&mut self, frame: Frame) {
+        let bytes = frame.rgba.len() + frame.display_p3.as_ref().map_or(0, |p| p.len());
+        if bytes > FRAME_CACHE_MAX_BYTES {
+            return;
+        }
+        while !self.cache.is_empty()
+            && (self.cache.len() >= FRAME_CACHE_MAX_FRAMES || self.cache_bytes + bytes > FRAME_CACHE_MAX_BYTES)
+        {
+            let evicted = self.cache.remove(0);
+            let eb = evicted.rgba.len() + evicted.display_p3.as_ref().map_or(0, |p| p.len());
+            self.cache_bytes = self.cache_bytes.saturating_sub(eb);
+        }
+        self.cache_bytes += bytes;
+        self.cache.push(frame);
     }
 
     fn decode(&mut self, target: usize) -> Option<Frame> {
@@ -218,7 +267,14 @@ impl Player {
                 if p == Some(target) {
                     if let Some((w, h, rgba)) = d.image {
                         if u64::from(w) * u64::from(h) <= MAX_AREA {
-                            found = Some(Frame { index: target, time, width: w, height: h, rgba: Arc::new(rgba) });
+                            found = Some(Frame {
+                                index: target,
+                                time,
+                                width: w,
+                                height: h,
+                                rgba: Arc::new(rgba),
+                                display_p3: d.display_p3.map(Arc::new),
+                            });
                         }
                     }
                 }
@@ -235,7 +291,7 @@ impl Player {
     fn new_decoder(&self) -> Option<Box<dyn Decoder>> {
         match &self.track.codec {
             #[cfg(feature = "av1")]
-            Codec::Av1 => Some(Box::new(av1::Av1::new()?)),
+            Codec::Av1 => Some(Box::new(av1::Av1::for_size(self.track.width, self.track.height)?)),
             #[cfg(feature = "h264")]
             Codec::H264 { length_size, parameter_sets } => {
                 Some(Box::new(h264::H264::new(*length_size, parameter_sets.clone())?))

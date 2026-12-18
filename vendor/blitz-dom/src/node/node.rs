@@ -450,6 +450,21 @@ impl Default for NodeRareData {
     }
 }
 
+/// pyro: lazy vertical hit-test index for containers with many `paint_children` (> 32),
+/// keyed on `NodeTree::geometry_generation()`, `scale`, and `paint_children` endpoints.
+pub(crate) struct HitYIndex {
+    pub(crate) epoch: u64,
+    pub(crate) scale: f64,
+    pub(crate) len: usize,
+    pub(crate) first_id: NodeId,
+    pub(crate) last_id: NodeId,
+    pub(crate) has_items: bool,
+    /// When `Some`, every child in `paint_children` is an in-flow, non-transformed,
+    /// non-ink-overflow, non-stacking-context box with monotonically non-decreasing
+    /// `y_top`; each entry is `(y_top, prefix_max_y_bottom)` in this node's local coords.
+    pub(crate) vertical_bands: Option<Vec<(f32, f32)>>,
+}
+
 pub struct Node {
     // The actual tree we belong to. This is unsafe!!
     tree: *mut crate::NodeTree,
@@ -482,6 +497,8 @@ pub struct Node {
     pub anonymous_blocks: ThinVec<NodeId>,
     /// The same as layout_children, but sorted by z-index
     pub paint_children: RefCell<Option<ThinVec<NodeId>>>,
+    /// pyro: lazy vertical hit-test index for containers with many `paint_children`.
+    pub(crate) hit_y_index: RefCell<Option<Box<HitYIndex>>>,
     pub stacking_context: Option<Box<StackingContext>>,
     /// The hoisted entries this node's subtree pushed into the enclosing
     /// stacking context on its last (non-skipped) paint-tree build. Replayed
@@ -1014,6 +1031,7 @@ impl Node {
             hoisted_children: RefCell::new(ThinVec::new()),
             anonymous_blocks: ThinVec::new(),
             paint_children: RefCell::new(None),
+            hit_y_index: RefCell::new(None),
             stacking_context: None,
             sc_contribution_cache: RefCell::new(ThinVec::new()),
 
@@ -2529,8 +2547,19 @@ impl Node {
     }
 
     // Get the index of the current node in the parents child list
+    #[inline]
     pub fn index_of_child(&self, child_id: NodeId) -> Option<usize> {
-        self.children.iter().position(|id| *id == child_id)
+        if let Some(child) = self.tree().get(child_id) {
+            let hint = child.child_index_hint.load(Ordering::Relaxed) as usize;
+            if self.children.get(hint) == Some(&child_id) {
+                return Some(hint);
+            }
+            let idx = self.children.iter().position(|id| *id == child_id)?;
+            child.child_index_hint.store(idx as u32, Ordering::Relaxed);
+            Some(idx)
+        } else {
+            self.children.iter().position(|id| *id == child_id)
+        }
     }
 
     // Get the index of the current node in the parents child list
@@ -3338,6 +3367,65 @@ impl Node {
         self.hit_inner_in_run(x, y, scale, scrollbar, None)
     }
 
+    fn build_hit_y_index(&self, children: &[NodeId], epoch: u64, scale: f64) -> HitYIndex {
+        let tree = self.tree();
+        let mut has_items = false;
+        let mut monotonic = true;
+        let mut bands: Vec<(f32, f32)> = Vec::with_capacity(children.len());
+        let mut prev_top = f32::NEG_INFINITY;
+        let mut max_bot = f32::NEG_INFINITY;
+        for &cid in children {
+            let Some(child) = tree.get(cid) else {
+                monotonic = false;
+                continue;
+            };
+            let oof = child.taffy_position().is_out_of_flow();
+            if !oof && child.items_in_phases() {
+                has_items = true;
+                monotonic = false;
+            }
+            if !monotonic {
+                continue;
+            }
+            if oof
+                || child.transform().is_some()
+                || child.flags.contains(NodeFlags::HAS_INK_OVERFLOW)
+                || child.stacking_context.is_some()
+                || child.column_fragments().is_some()
+                || child.scroll_offset().y != 0.0
+                || child.paint_children.borrow().iter().flatten().any(|&gc| {
+                    tree.get(gc).is_some_and(|n| n.taffy_position().is_out_of_flow())
+                })
+            {
+                monotonic = false;
+                continue;
+            }
+            let layout = child.final_layout();
+            let loc_y = layout.location.y;
+            let ov_rect = layout.scrollable_overflow_rect;
+            let client_y = layout.border.top + layout.scrollbar_size.height;
+            let ov = child.scrollable_overflow().union(*child.hit_overflow());
+            let y_top = loc_y + 0.0_f32.min(ov_rect.top()).min((ov.y0 / scale) as f32);
+            let y_bot = loc_y + layout.size.height.max(ov_rect.bottom() + client_y).max((ov.y1 / scale) as f32);
+            if y_top < prev_top || !y_top.is_finite() || !y_bot.is_finite() {
+                monotonic = false;
+                continue;
+            }
+            prev_top = y_top;
+            max_bot = max_bot.max(y_bot);
+            bands.push((y_top, max_bot));
+        }
+        HitYIndex {
+            epoch,
+            scale,
+            len: children.len(),
+            first_id: children[0],
+            last_id: children[children.len() - 1],
+            has_items,
+            vertical_bands: (monotonic && !has_items).then_some(bands),
+        }
+    }
+
     fn hit_inner_in_run(
         &self, x: f32, y: f32, scale: f64, scrollbar: &mut Option<crate::node::ScrollbarRef>,
         inherited_run: Option<(&crate::ColumnFragments, f32)>,
@@ -3565,6 +3653,55 @@ impl Node {
             crate::util::ensure_stack(|| child.hit_inner_in_run(child_x, child_y, scale, scrollbar, run))
         };
 
+        // Fast path for large containers (> 32 paint children): lazily build a
+        // `HitYIndex` keyed on `geometry_generation` + `scale` so repeated hit
+        // tests skip the O(N) `has_items()` scan and binary-search monotonic
+        // vertical block lists in O(log N) instead of scanning all N children.
+        let mut fast_children_checked = false;
+        let mut cached_has_items: Option<bool> = None;
+        if !items_only && !no_items && self.column_fragments().is_none() && !self.flags.is_inline_root() {
+            let paint_guard = self.paint_children.borrow();
+            if let Some(children) = paint_guard.as_deref() {
+                if children.len() > 32 {
+                    let epoch = self.tree().geometry_generation();
+                    let first_id = children[0];
+                    let last_id = children[children.len() - 1];
+                    let mut idx_slot = self.hit_y_index.borrow_mut();
+                    let valid = idx_slot.as_deref().is_some_and(|idx| {
+                        idx.epoch == epoch
+                            && idx.scale == scale
+                            && idx.len == children.len()
+                            && idx.first_id == first_id
+                            && idx.last_id == last_id
+                    });
+                    if !valid {
+                        *idx_slot = Some(Box::new(self.build_hit_y_index(children, epoch, scale)));
+                    }
+                    if let Some(idx) = idx_slot.as_deref() {
+                        cached_has_items = Some(idx.has_items);
+                        if let Some(bands) = idx.vertical_bands.as_deref() {
+                            let hi = bands.partition_point(|&(top, _)| top <= y);
+                            for i in (0..hi).rev() {
+                                if bands[i].1 < y {
+                                    break;
+                                }
+                                let Some(child) = self.tree().get(children[i]) else {
+                                    continue;
+                                };
+                                #[cfg(test)]
+                                crate::util::HIT_STEPS.with(|steps| steps.set(steps.get() + 1));
+                                if let Some(hit) = hit_child(child, scrollbar) {
+                                    return Some(hit);
+                                }
+                            }
+                            fast_children_checked = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !fast_children_checked {
         // pyro: the items of a flex or grid child painted with the inline content of this box's
         // painter (`Node::items_in_phases`) lie over every child's own box painted with the block
         // backgrounds: they are hit first, as they paint (a later empty block's background does not
@@ -3572,6 +3709,9 @@ impl Node {
         // (The positioned-level children painted after that content, a positioned sibling over
         // an item, go before the items: hit in reverse paint order with them.)
         let has_items = || {
+            if let Some(v) = cached_has_items {
+                return v;
+            }
             self.paint_children.borrow().iter().flatten().any(|&id| {
                 self.tree().get(id).is_some_and(|c| !c.taffy_position().is_out_of_flow() && c.items_in_phases())
             })
@@ -3649,6 +3789,7 @@ impl Node {
             if let Some(hit) = hit {
                 return Some(hit);
             }
+        }
         }
 
         // Inline children

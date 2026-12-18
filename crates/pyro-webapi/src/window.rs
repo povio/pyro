@@ -314,8 +314,14 @@ where
         "PushSubscriptionOptions",
         "PaymentManager",
         "LanguageModel",
+        "LanguageDetector",
         "Summarizer",
         "Translator",
+        "Writer",
+        "Rewriter",
+        "Proofreader",
+        "DecisionModel",
+        "SemanticEmbedder",
         "CrashReportContext",
         "Viewport",
         "Serial",
@@ -549,6 +555,7 @@ where
         },
         |s, w, v| replace_window_attribute(s, w.page(), "visualViewport", v),
     );
+    def.getter("persistentWidgetOpener", |s, _w| Ok(s.null()));
     def.method("getComputedStyle", 1, |s, _, a| {
         let element = s.unwrap::<crate::node::Element>(a.get(0))
             .ok_or_else(|| JsError::Type("Window.getComputedStyle requires an Element".into()))?;
@@ -600,8 +607,14 @@ where
     def.promise_method("scroll", 0, |s, w, a| window_scroll(s, w.page(), &a, "scroll", false));
     def.promise_method("scrollTo", 0, |s, w, a| window_scroll(s, w.page(), &a, "scrollTo", false));
     def.promise_method("scrollBy", 0, |s, w, a| window_scroll(s, w.page(), &a, "scrollBy", true));
-    def.method("atob", 1, |s, _w, a| Ok(s.string(&crate::encoding::atob(&arg_string(&a, 0, "Window.atob")?)?)));
-    def.method("btoa", 1, |s, _w, a| Ok(s.string(&crate::encoding::btoa(&arg_string(&a, 0, "Window.btoa")?)?)));
+    def.pure_method("atob", 1, |s, _w, a| {
+        a.require(1, "Window.atob")?;
+        crate::encoding::atob_js(s, a.get(0))
+    });
+    def.pure_method("btoa", 1, |s, _w, a| {
+        a.require(1, "Window.btoa")?;
+        crate::encoding::btoa_js(s, a.get(0))
+    });
     def.global_getter("frameElement", |s, _w| Ok(s.null()));
     def.global_getter("fence", |s, _w| Ok(s.null()));
     def.global_getter("opener", |s, _w| Ok(s.null()));
@@ -696,7 +709,6 @@ where
         let page = w.page().clone();
         if let Some(hooks) = page.hooks() {
             hooks.stop_loading();
-            crate::lifecycle::stop_document_loads(&page);
             let doc = page.document();
             if page.ready_state(doc) != "complete" {
                 crate::lifecycle::set_ready_state(&page, doc, "complete");
@@ -872,111 +884,296 @@ fn compatibility_mode(user_agent: &str) -> CompatibilityMode {
     }
 }
 
-const NAMED_PROPERTIES_FALLBACK_JS: &str = r#"((doc, resolve) => {
-  const g = globalThis;
-  const getProto = Object.getPrototypeOf;
-  const getDesc = Object.getOwnPropertyDescriptor;
-  const defineProp = Object.defineProperty;
-  const deleteProp = Reflect.deleteProperty;
-  const proto = getProto(g);
-  const tag = proto && getDesc(proto, Symbol.toStringTag);
-  if (tag && tag.value === 'WindowProperties') return;
-  const wp = g.Window && g.Window.prototype && getProto(g.Window.prototype);
-  const wpTag = wp && getDesc(wp, Symbol.toStringTag);
-  if (wpTag && wpTag.value === 'WindowProperties') return;
+#[derive(Default)]
+pub(crate) struct NamedFallbackState {
+    pub(crate) observer_id: Option<pyro_dom::mutation::ObserverId>,
+    pub(crate) realms: rustc_hash::FxHashMap<
+        pyro_js::RealmId,
+        (pyro_js::WeakRealm, rustc_hash::FxHashMap<String, usize>),
+    >,
+}
 
-  const ownGetters = new WeakSet();
-  const NAMED_TAGS = new Set(['EMBED', 'FORM', 'FRAME', 'IFRAME', 'IMG', 'OBJECT']);
+fn is_named_element_tag(dom: &pyro_dom::Dom, id: pyro_dom::NodeId) -> bool {
+    dom.tag_name_parts(id).ok().flatten().is_some_and(|(local, is_html)| {
+        is_html && matches!(local.as_ref(), "embed" | "form" | "frame" | "iframe" | "img" | "object")
+    })
+}
 
-  const syncName = (name) => {
-    if (!name) return;
-    const desc = getDesc(g, name);
-    const val = resolve(name);
-    if (val === undefined) {
-      if (desc && desc.get && ownGetters.has(desc.get)) {
-        deleteProp(g, name);
-      }
-      return;
+fn push_unique_name(name: &str, seen: &mut rustc_hash::FxHashSet<String>, out: &mut Vec<String>) {
+    if !name.is_empty() && seen.insert(name.to_owned()) {
+        out.push(name.to_owned());
     }
-    if (desc || (name in g)) {
-      return;
+}
+
+fn collect_named_subtree(
+    dom: &pyro_dom::Dom,
+    root: pyro_dom::NodeId,
+    seen: &mut rustc_hash::FxHashSet<String>,
+    out: &mut Vec<String>,
+) {
+    if !dom.is_alive(root) || dom.element(root).is_err() {
+        return;
     }
-    const get = () => {
-      const current = resolve(name);
-      if (current === undefined) {
-        const d = getDesc(g, name);
-        if (d && d.get === get) deleteProp(g, name);
-      }
-      return current;
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if let Ok(Some(id_val)) = dom.get_attribute(id, "id") {
+            push_unique_name(id_val, seen, out);
+        }
+        if is_named_element_tag(dom, id) {
+            if let Ok(Some(name_val)) = dom.get_attribute(id, "name") {
+                push_unique_name(name_val, seen, out);
+            }
+        }
+        if let Ok(children) = dom.element_children(id) {
+            for child in children {
+                stack.push(child);
+            }
+        }
+    }
+}
+
+fn collect_named_fallback_initial(dom: &pyro_dom::Dom, doc_id: pyro_dom::NodeId) -> Vec<String> {
+    let Ok(Some(root)) = dom.document_element(doc_id) else {
+        return Vec::new();
     };
-    const set = (v) => {
-      defineProp(g, name, { value: v, writable: true, enumerable: true, configurable: true });
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut out = Vec::new();
+    collect_named_subtree(dom, root, &mut seen, &mut out);
+    out
+}
+
+fn has_window_properties_chain(_s: &Scope<'_>) -> bool {
+    pyro_js::Realm::can_set_global_chain()
+}
+
+fn define_data_prop(
+    s: &Scope<'_>,
+    define_prop: Option<&pyro_js::Object<'_>>,
+    g: &pyro_js::Object<'_>,
+    name: &str,
+    val: Value<'_>,
+) -> JsResult<()> {
+    if let Some(define_prop) = define_prop {
+        let desc = s.object();
+        desc.set_atom("value", val)?;
+        desc.set_atom("writable", s.boolean(true))?;
+        desc.set_atom("enumerable", s.boolean(true))?;
+        desc.set_atom("configurable", s.boolean(true))?;
+        define_prop.call(None, &[g.value(), s.string(name), desc.value()])?;
+    } else {
+        g.set(name, val)?;
+    }
+    Ok(())
+}
+
+fn sync_named_fallback_names(s: &Scope<'_>, page: &Rc<PageDom>, names: &[String]) -> JsResult<()> {
+    if names.is_empty() || page.is_disposed() {
+        return Ok(());
+    }
+    let g = s.global();
+    let Some(obj_ctor) = g.get_atom("Object")?.as_object() else {
+        return Ok(());
     };
-    ownGetters.add(get);
-    try {
-      defineProp(g, name, { get, set, enumerable: false, configurable: true });
-    } catch (_) {}
-  };
-
-  const collectNames = (node, out) => {
-    if (!node || node.nodeType !== 1) return;
-    const id = node.getAttribute('id');
-    if (id) out.add(id);
-    if (NAMED_TAGS.has(node.tagName)) {
-      const nm = node.getAttribute('name');
-      if (nm) out.add(nm);
-    }
-    let child = node.firstElementChild;
-    while (child) {
-      collectNames(child, out);
-      child = child.nextElementSibling;
-    }
-  };
-
-  const mo = new MutationObserver((records) => {
-    const names = new Set();
-    for (let i = 0; i < records.length; i++) {
-      const r = records[i];
-      if (r.type === 'attributes') {
-        if (r.oldValue) names.add(r.oldValue);
-        if (r.target && r.target.nodeType === 1) {
-          const cur = r.target.getAttribute(r.attributeName);
-          if (cur) names.add(cur);
+    let Some(gopd) = obj_ctor.get_atom("getOwnPropertyDescriptor")?.as_object() else {
+        return Ok(());
+    };
+    let Some(define_prop) = page
+        .define_properties
+        .borrow()
+        .get(&s.realm_id())
+        .map(|p| p.get(s))
+        .and_then(|v| v.as_object())
+    else {
+        return Ok(());
+    };
+    let realm_id = s.realm_id();
+    for name in names {
+        if name.is_empty() {
+            continue;
         }
-      } else if (r.type === 'childList') {
-        for (let j = 0; j < r.addedNodes.length; j++) {
-          collectNames(r.addedNodes[j], names);
+        let name_js = s.string(name);
+        let desc = gopd.call(Some(obj_ctor), &[g.value(), name_js])?;
+        let own_ptr = page
+            .named_fallback
+            .borrow()
+            .realms
+            .get(&realm_id)
+            .and_then(|(_, m)| m.get(name).copied());
+        let is_ours = if let Some(desc_obj) = desc.as_object() {
+            let cur_get = desc_obj.get_atom("get").ok().map(|v| v.as_raw() as usize);
+            match (own_ptr, cur_get) {
+                (Some(expected), Some(actual)) if expected == actual => true,
+                _ => continue,
+            }
+        } else {
+            false
+        };
+        let resolved = pyro_js::NamedProperties::resolve(&WindowNamedProperties(page.clone()), s, name)?;
+        if resolved.is_none() {
+            if is_ours {
+                let _ = g.delete(name);
+                if let Some((_, map)) = page.named_fallback.borrow_mut().realms.get_mut(&realm_id) {
+                    map.remove(name);
+                }
+            }
+            continue;
         }
-        for (let j = 0; j < r.removedNodes.length; j++) {
-          collectNames(r.removedNodes[j], names);
+        if is_ours || g.has(name) {
+            continue;
         }
-      }
+        let name_for_get = name.clone();
+        let get = s.function("get", move |s, _, _| {
+            let Ok(page) = crate::target::page_of(s) else {
+                return Ok(s.undefined());
+            };
+            if page.is_disposed() {
+                return Ok(s.undefined());
+            }
+            let resolved = pyro_js::NamedProperties::resolve(&WindowNamedProperties(page.clone()), s, &name_for_get)?;
+            if let Some(v) = resolved {
+                return Ok(v);
+            }
+            let g = s.global();
+            if let Ok(Some(obj_ctor)) = g.get_atom("Object").map(|v| v.as_object()) {
+                if let Ok(Some(gopd)) = obj_ctor.get_atom("getOwnPropertyDescriptor").map(|v| v.as_object()) {
+                    if let Ok(desc) = gopd.call(Some(obj_ctor), &[g.value(), s.string(&name_for_get)]) {
+                        if let Some(desc_obj) = desc.as_object() {
+                            let expected = page
+                                .named_fallback
+                                .borrow()
+                                .realms
+                                .get(&s.realm_id())
+                                .and_then(|(_, m)| m.get(&name_for_get).copied());
+                            if let (Some(exp), Ok(cur)) = (expected, desc_obj.get_atom("get")) {
+                                if cur.as_raw() as usize == exp {
+                                    let _ = g.delete(&name_for_get);
+                                    if let Some((_, map)) = page.named_fallback.borrow_mut().realms.get_mut(&s.realm_id()) {
+                                        map.remove(&name_for_get);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(s.undefined())
+        })?;
+        let name_for_set = name.clone();
+        let set = s.function("set", move |s, _, args| {
+            let g = s.global();
+            let val = args.get(0);
+            let page = crate::target::page_of(s)?;
+            let dp = page
+                .define_properties
+                .borrow()
+                .get(&s.realm_id())
+                .map(|p| p.get(s))
+                .and_then(|v| v.as_object());
+            let _ = define_data_prop(s, dp.as_ref(), &g, &name_for_set, val);
+            if let Some((_, map)) = page.named_fallback.borrow_mut().realms.get_mut(&s.realm_id()) {
+                map.remove(&name_for_set);
+            }
+            Ok(s.undefined())
+        })?;
+        let desc = s.object();
+        desc.set_atom("get", get.value())?;
+        desc.set_atom("set", set.value())?;
+        desc.set_atom("enumerable", s.boolean(false))?;
+        desc.set_atom("configurable", s.boolean(true))?;
+        if define_prop.call(None, &[g.value(), name_js, desc.value()]).is_ok() {
+            page.named_fallback
+                .borrow_mut()
+                .realms
+                .entry(realm_id)
+                .or_insert_with(|| (s.realm().downgrade(), Default::default()))
+                .1
+                .insert(name.clone(), get.as_raw() as usize);
+        }
     }
-    names.forEach(syncName);
-  });
+    Ok(())
+}
 
-  mo.observe(doc, {
-    subtree: true,
-    childList: true,
-    attributes: true,
-    attributeFilter: ['id', 'name'],
-    attributeOldValue: true,
-  });
+pub(crate) fn ensure_named_fallback_observer(page: &PageDom) {
+    let mut nf = page.named_fallback.borrow_mut();
+    if nf.observer_id.is_some() {
+        return;
+    }
+    let mut dom = page.dom.borrow_mut();
+    let id = dom.create_observer();
+    let _ = dom.observe(
+        id,
+        page.document(),
+        pyro_dom::mutation::ObserveInit {
+            child_list: true,
+            attributes: Some(true),
+            character_data: Some(false),
+            subtree: true,
+            attribute_old_value: Some(true),
+            character_data_old_value: Some(false),
+            attribute_filter: Some(vec!["id".to_owned(), "name".to_owned()]),
+        },
+    );
+    nf.observer_id = Some(id);
+}
 
-  if (doc.documentElement) {
-    const initial = new Set();
-    collectNames(doc.documentElement, initial);
-    initial.forEach(syncName);
-  }
-})"#;
+pub(crate) fn process_named_fallback_records(page: &Rc<PageDom>, obs_id: pyro_dom::mutation::ObserverId) {
+    let records = page.dom.borrow_mut().take_records(obs_id);
+    if records.is_empty() {
+        return;
+    }
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut names = Vec::new();
+    {
+        let dom = page.dom.borrow();
+        for rec in &records {
+            match rec.kind {
+                pyro_dom::mutation::RecordKind::Attributes => {
+                    if let Some(old) = &rec.old_value {
+                        push_unique_name(old, &mut seen, &mut names);
+                    }
+                    if let Some(attr) = &rec.attribute_name {
+                        if dom.is_alive(rec.target) {
+                            if let Ok(Some(cur)) = dom.get_attribute(rec.target, attr) {
+                                push_unique_name(cur, &mut seen, &mut names);
+                            }
+                        }
+                    }
+                }
+                pyro_dom::mutation::RecordKind::ChildList => {
+                    for &id in rec.added.iter().chain(rec.removed.iter()) {
+                        collect_named_subtree(&dom, id, &mut seen, &mut names);
+                    }
+                }
+                pyro_dom::mutation::RecordKind::CharacterData => {}
+            }
+        }
+    }
+    if names.is_empty() {
+        return;
+    }
+    let targets: Vec<_> = page
+        .named_fallback
+        .borrow()
+        .realms
+        .values()
+        .filter_map(|(w, _)| w.upgrade())
+        .collect();
+    for realm in targets {
+        if !realm.is_disposed() && !realm.is_deferred() {
+            if let Ok(s) = realm.scope() {
+                let _ = sync_named_fallback_names(&s, page, &names);
+            }
+        }
+    }
+}
 
 /// Fallback for engines without `WindowProperties` in the global prototype chain
 /// (e.g. unpatched system JavaScriptCore): tracks `id` and qualifying `name`
-/// attributes via `MutationObserver` and exposes them as configurable,
+/// attributes via a native DOM observer and exposes them as configurable,
 /// non-enumerable accessors on `globalThis` without shadowing JS globals or
 /// prototype members.
 fn install_named_properties_fallback(s: &Scope<'_>) -> JsResult<()> {
-    if pyro_js::Realm::can_set_global_chain() {
+    if has_window_properties_chain(s) {
         return Ok(());
     }
     let Ok(page) = crate::target::page_of(s) else {
@@ -985,24 +1182,17 @@ fn install_named_properties_fallback(s: &Scope<'_>) -> JsResult<()> {
     if page.is_disposed() {
         return Ok(());
     }
-    let doc = crate::node::wrap_node(s, &page, page.document())?;
-    let resolve_page = page.clone();
-    let resolve_fn = s.function("resolveWindowNamed", move |s, _this, args| {
-        if resolve_page.is_disposed() || args.len() == 0 {
-            return Ok(s.undefined());
-        }
-        let name = crate::util::dom_string(args.get(0))?;
-        let resolved = pyro_js::NamedProperties::resolve(&WindowNamedProperties(resolve_page.clone()), s, &name)?;
-        Ok(resolved.unwrap_or_else(|| s.undefined()))
-    })?;
-    let setup = s.eval(
-        NAMED_PROPERTIES_FALLBACK_JS,
-        Some("pyro://internal/window_named_properties.js"),
-        1,
-    )?;
-    if let Some(setup_fn) = setup.as_object() {
-        setup_fn.call(None, &[doc.value(), resolve_fn.value()])?;
-    }
+    page.named_fallback
+        .borrow_mut()
+        .realms
+        .entry(s.realm_id())
+        .or_insert_with(|| (s.realm().downgrade(), Default::default()));
+    ensure_named_fallback_observer(&page);
+    let initial = {
+        let dom = page.dom.borrow();
+        collect_named_fallback_initial(&dom, page.document())
+    };
+    sync_named_fallback_names(s, &page, &initial)?;
     Ok(())
 }
 
@@ -2233,6 +2423,22 @@ impl JsClass for Fence {
     }
 }
 
+/// `PersistentWidgetOpener` (`window.persistentWidgetOpener` interface; non-constructible).
+pub struct PersistentWidgetOpener;
+impl JsClass for PersistentWidgetOpener {
+    const NAME: &'static str = "PersistentWidgetOpener";
+    type Data = crate::target::EventTargetData;
+    type Parent = crate::target::EventTarget;
+    fn define(def: &mut ClassDef<Self>) {
+        def.upcast(|d: &crate::target::EventTargetData| d);
+        def.constructor(0, |_, _, _| Err(JsError::Type("Illegal constructor".into())));
+        def.method("postMessage", 1, |s, _, a| {
+            a.require(1, "PersistentWidgetOpener.postMessage")?;
+            Ok(s.undefined())
+        });
+    }
+}
+
 /// `window.external` (HTML obsolete `External`): its search provider methods do nothing.
 pub struct External;
 impl JsClass for External {
@@ -2382,6 +2588,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<External>();
     engine.register::<FencedFrameConfig>();
     engine.register::<Fence>();
+    engine.register::<PersistentWidgetOpener>();
     engine.register::<MimeTypeArray>();
     engine.register::<MimeType>();
     engine.register::<crate::user_activation::UserActivation>();
@@ -2430,22 +2637,10 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
         .and_then(|realm| realm.scope().ok().and_then(|scope| crate::target::page_of(&scope).ok()))
         .unwrap_or_else(|| page.clone());
     if !Rc::ptr_eq(&entry_page, page) {
-        let doc_url = |p: &PageDom| {
-            p.dom
-                .borrow()
-                .document_data(p.document())
-                .ok()
-                .map(|d| d.url.split(['#', '?']).next().unwrap_or_default().to_owned())
-        };
-        let entry_url = doc_url(&entry_page);
         let stack = s.current_stack().ok();
         let bottom_url = stack.as_deref().and_then(bottom_js_stack_url);
         if let Some(u) = bottom_url {
-            if entry_url.as_deref().is_some_and(|e| !e.starts_with("about:"))
-                && !u.is_empty()
-                && !u.starts_with("about:")
-                && entry_url.as_deref() != Some(u)
-            {
+            if !u.is_empty() && !u.starts_with("about:") && !entry_page.matches_script_url_base(u) {
                 entry_page = page.clone();
             }
         }
@@ -2495,6 +2690,7 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
                     form_entries: None,
                     replace: false,
                     user_initiated: false,
+                    creator_base_url: None,
                 });
             }
             return Ok(window);
@@ -2547,6 +2743,16 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
         (Some(ticket), Some(popup))
     };
     let opener = ticket.is_some();
+    let creator_base_url = (!Rc::ptr_eq(&entry_page, page))
+        .then(|| {
+            entry_page
+                .dom
+                .borrow()
+                .document_base_url(entry_page.document())
+                .ok()
+                .map(str::to_owned)
+        })
+        .flatten();
     let nav_source = if same_context { page } else { &entry_page };
     nav_source.navigate(crate::page::NavigationRequest {
         url,
@@ -2563,6 +2769,7 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
         form_entries: None,
         replace: false,
         user_initiated: false,
+        creator_base_url,
     });
     if sandboxed {
         return Ok(s.null());

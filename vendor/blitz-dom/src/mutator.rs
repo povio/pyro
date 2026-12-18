@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::mem;
 use std::ops::{Deref, DerefMut, Range};
 
-use crate::layout::damage::{ALL_DAMAGE, CHILDREN_CHANGED};
+use crate::layout::damage::{ALL_DAMAGE, BOX_DAMAGE, CHILDREN_CHANGED};
 use crate::net::{ImageHandler, ResourceHandler, StylesheetHandler};
 use crate::node::{CanvasData, NodeFlags, SpecialElementData};
 use crate::stylo_device::DeviceChanges;
@@ -300,9 +300,13 @@ impl DocumentMutator<'_> {
                     MutationRecord::CharacterDataChanged(CharacterDataChanged { node_id })
                 );
             }
-            // Mark ancestors dirty so the style traversal visits this subtree.
-            // Without this, the traversal may skip nodes with pending damage.
-            node.mark_ancestors_dirty();
+            // Text content changes cannot match CSS selectors unless `:empty`
+            // flipped; only mark ancestors dirty for Stylo when emptiness
+            // changed (layout damage is still propagated via CHILDREN_CHANGED
+            // on the parent below).
+            if emptiness_flipped {
+                node.mark_ancestors_dirty();
+            }
             let parent_id = node.parent;
 
             // Also insert damage on the parent element, since text content changes
@@ -312,11 +316,19 @@ impl DocumentMutator<'_> {
                 parent.insert_damage(CHILDREN_CHANGED);
                 self.respace_operators(parent_id);
                 if emptiness_flipped {
+                    self.doc.text_only_disqualified = true;
                     self.restyle_for_text_emptiness_change(parent_id);
+                } else if !self.doc.text_only_disqualified {
+                    match self.doc.text_only_dirty_parent {
+                        None => self.doc.text_only_dirty_parent = Some(parent_id),
+                        Some(existing) if existing == parent_id => {}
+                        Some(_) => self.doc.text_only_disqualified = true,
+                    }
                 }
             }
 
             self.maybe_record_node(parent_id);
+            self.doc.bump_text_content_version();
         }
     }
 
@@ -348,6 +360,7 @@ impl DocumentMutator<'_> {
                         self.restyle_for_text_emptiness_change(parent_id);
                     }
                 }
+                self.doc.bump_text_content_version();
                 Ok(())
             }
             None => Err(AppendTextErr::NotTextNode),
@@ -539,6 +552,14 @@ impl DocumentMutator<'_> {
     }
 
     fn set_attribute_impl(&mut self, node_id: NodeId, name: QualName, value: &str) {
+        if self.doc.image_owner_nodes.contains(&node_id) {
+            self.doc.image_owners_version = self.doc.image_owners_version.wrapping_add(1);
+        }
+        if matches!(&*name.local, "value" | "placeholder" | "label")
+            && self.doc.nodes[node_id].element_data().is_some_and(|e| matches!(&*e.name.local, "input" | "textarea" | "option"))
+        {
+            self.doc.bump_text_content_version();
+        }
         let engine = self.state_write;
         // pyro: what a link's visited state is decided against (`flush_link_visited`), for an
         // `href` change only.
@@ -547,7 +568,7 @@ impl DocumentMutator<'_> {
         if node_is_in_document {
             self.doc.snapshot_node(node_id, &name.local);
 
-            self.restyle_for_attribute_change(node_id, &name.local);
+            self.restyle_for_attribute_change_with_value(node_id, &name.local, Some(value));
             self.restyle_siblings_for_attribute_change(node_id, &name, Some(value));
             let is_ol_or_li_attr = match &*name.local {
                 "start" | "reversed" => self.doc.nodes[node_id]
@@ -604,6 +625,9 @@ impl DocumentMutator<'_> {
                 self.doc.add_to_id_map(value, node_id);
             }
         }
+
+        let paint_only_value_edit = name.local == local_name!("value")
+            && is_paint_only_text_input_value_edit(&self.doc.nodes[node_id], value);
 
         let node = &mut self.doc.nodes[node_id];
 
@@ -694,13 +718,23 @@ impl DocumentMutator<'_> {
         }
 
         if *attr == local_name!("value") {
-            if let Some(input_data) = element.text_input_data_mut() {
-                // Update text input value
-                input_data.set_text(
-                    &mut self.doc.font_ctx.lock().unwrap(),
-                    &mut self.doc.layout_ctx,
-                    value,
-                );
+            if paint_only_value_edit {
+                let changed = element
+                    .text_input_data_mut()
+                    .is_some_and(|input_data| input_data.set_text_deferred(value));
+                if changed {
+                    self.doc.dirty_text_inputs.insert(node_id);
+                }
+            } else {
+                if let Some(input_data) = element.text_input_data_mut() {
+                    input_data.set_text(
+                        &mut self.doc.font_ctx.lock().unwrap(),
+                        &mut self.doc.layout_ctx,
+                        value,
+                    );
+                    input_data.layout_dirty = false;
+                }
+                self.doc.dirty_text_inputs.remove(&node_id);
             }
             return;
         }
@@ -886,6 +920,9 @@ impl DocumentMutator<'_> {
     }
 
     fn clear_attribute_impl(&mut self, node_id: NodeId, name: QualName) {
+        if self.doc.image_owner_nodes.contains(&node_id) {
+            self.doc.image_owners_version = self.doc.image_owners_version.wrapping_add(1);
+        }
         let engine = self.state_write;
         // pyro: what a link's visited state is decided against (`flush_link_visited`), for an
         // `href` change only.
@@ -894,7 +931,7 @@ impl DocumentMutator<'_> {
         if node_is_in_document {
             self.doc.snapshot_node(node_id, &name.local);
 
-            self.restyle_for_attribute_change(node_id, &name.local);
+            self.restyle_for_attribute_change_with_value(node_id, &name.local, None);
             self.restyle_siblings_for_attribute_change(node_id, &name, None);
             let is_ol_or_li_attr = match &*name.local {
                 "start" | "reversed" => self.doc.nodes[node_id]
@@ -1176,11 +1213,125 @@ impl DocumentMutator<'_> {
                 );
             }
             self.maybe_record_node(parent_id);
+            self.doc.bump_text_content_version();
         }
     }
 
     pub fn remove_and_drop_node(&mut self, node_id: NodeId) -> Option<Node> {
         self.remove_and_drop_node_with(node_id, &mut |_| {})
+    }
+
+    /// Batch-detach multiple children of `parent_id` without dropping them, shrinking
+    /// `parent.children` in one pass and running child-list restyle once.
+    pub fn remove_nodes(&mut self, parent_id: NodeId, removing: &[NodeId]) {
+        if removing.len() <= 1 {
+            if let Some(&id) = removing.first() {
+                self.remove_node(id);
+            }
+            return;
+        }
+        self.batch_detach_from_parent(parent_id, removing, false);
+    }
+
+    /// Batch-detach and drop multiple children of `parent_id` in one pass.
+    pub fn remove_and_drop_children(&mut self, parent_id: NodeId, removing: &[NodeId]) {
+        if removing.len() <= 1 {
+            if let Some(&id) = removing.first() {
+                self.remove_and_drop_node(id);
+            }
+            return;
+        }
+        self.batch_detach_from_parent(parent_id, removing, true);
+    }
+
+    fn batch_detach_from_parent(&mut self, parent_id: NodeId, removing: &[NodeId], drop_nodes: bool) {
+        let mut set = style::FxHashSet::default();
+        set.reserve(removing.len());
+        let mut detached = Vec::with_capacity(removing.len());
+        let mut any_element = false;
+        let mut min_idx = usize::MAX;
+        // Pass 1: run relative-selector invalidation while `parent.children` and
+        // all `removing` nodes are still alive in the tree (`Node::forward` /
+        // `Node::backward` read sibling `NodeId`s out of `parent.children`).
+        for &node_id in removing {
+            if self.doc.nodes.get(node_id).is_none() {
+                continue;
+            }
+            if self.doc.nodes[node_id].parent != Some(parent_id) {
+                if drop_nodes {
+                    self.remove_and_drop_node(node_id);
+                } else {
+                    self.remove_node(node_id);
+                }
+                continue;
+            }
+            if !set.insert(node_id) {
+                continue;
+            }
+            detached.push(node_id);
+            any_element |= self.doc.nodes[node_id].is_element();
+            if let Some(hint) = self.doc.nodes[node_id].child_index() {
+                min_idx = min_idx.min(hint);
+            }
+            self.doc.invalidate_relative_selectors_for_removal(node_id);
+        }
+        if detached.is_empty() {
+            return;
+        }
+        let parent_is_in_doc = self.doc.nodes[parent_id].flags.is_in_document();
+        self.mutations_occurred |= parent_is_in_doc;
+        let first_removed_idx = {
+            let parent = &mut self.doc.nodes[parent_id];
+            parent.insert_damage(CHILDREN_CHANGED);
+            let mut first = min_idx;
+            let mut write = 0usize;
+            for read in 0..parent.children.len() {
+                let cid = parent.children[read];
+                if set.contains(&cid) {
+                    if read < first {
+                        first = read;
+                    }
+                } else {
+                    if write != read {
+                        parent.children[write] = cid;
+                    }
+                    write += 1;
+                }
+            }
+            parent.children.truncate(write);
+            first.min(write)
+        };
+        for (idx, &cid) in self.doc.nodes[parent_id].children.iter().enumerate().skip(first_removed_idx) {
+            self.doc.nodes[cid]
+                .child_index_hint
+                .store(idx as u32, std::sync::atomic::Ordering::Relaxed);
+        }
+        // Pass 2: tear down and optionally drop the detached nodes now that
+        // `parent.children` no longer references them.
+        for &node_id in &detached {
+            self.process_removed_subtree(node_id);
+            self.doc.unlist_hoisted_leaving(node_id);
+            if drop_nodes {
+                let _ = self.doc.drop_node_ignoring_parent(node_id);
+            } else {
+                self.doc.nodes[node_id].parent = None;
+            }
+        }
+        if parent_is_in_doc {
+            self.restyle_for_child_list_change(parent_id, first_removed_idx..first_removed_idx, any_element);
+            if self.doc.nodes[parent_id].data.is_element_with_tag_name(&local_name!("slot")) {
+                self.doc.invalidate_slot_dependents(parent_id);
+            }
+            for &node_id in &detached {
+                let _ = node_id;
+                devtools!(
+                    self,
+                    MutationRecord::NodeRemoved(NodeRemoved { parent_id, node_id })
+                );
+            }
+        }
+        self.maybe_record_node(parent_id);
+        self.doc.bump_text_content_version();
     }
 
     /// Like [`Self::remove_and_drop_node`], but calls `on_drop` with the id of
@@ -1190,12 +1341,15 @@ impl DocumentMutator<'_> {
         node_id: NodeId,
         on_drop: &mut dyn FnMut(NodeId),
     ) -> Option<Node> {
-        // pyro: a dropped element inside a `:has()` argument
-        // changes its anchors, as in `remove_node`.
-        self.doc.invalidate_relative_selectors_for_removal(node_id);
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
-        self.process_removed_subtree(node_id);
-        self.doc.unlist_hoisted_leaving(node_id);
+        let has_parent = self.doc.nodes[node_id].parent.is_some();
+        if node_is_in_document || has_parent {
+            // pyro: a dropped element inside a `:has()` argument
+            // changes its anchors, as in `remove_node`.
+            self.doc.invalidate_relative_selectors_for_removal(node_id);
+            self.process_removed_subtree(node_id);
+            self.doc.unlist_hoisted_leaving(node_id);
+        }
 
         let node = self.doc.drop_node_ignoring_parent_with(node_id, on_drop);
         self.mutations_occurred |= node_is_in_document;
@@ -1218,6 +1372,7 @@ impl DocumentMutator<'_> {
             }
 
             self.maybe_record_node(parent_id);
+            self.doc.bump_text_content_version();
         }
 
         node
@@ -1394,6 +1549,10 @@ impl DocumentMutator<'_> {
     }
 
     fn restyle_for_attribute_change(&mut self, node_id: NodeId, attr: &LocalName) {
+        self.restyle_for_attribute_change_with_value(node_id, attr, None);
+    }
+
+    fn restyle_for_attribute_change_with_value(&mut self, node_id: NodeId, attr: &LocalName, new_value: Option<&str>) {
         // pyro: `exportparts` changes which `::part()` rules match descendants in nested shadow trees.
         if &**attr == "exportparts" {
             let node = &mut self.doc.nodes[node_id];
@@ -1420,13 +1579,29 @@ impl DocumentMutator<'_> {
         // Attributes that box construction or layout read directly. Any other attribute only
         // reaches layout through the cascade, so its damage comes from the computed-style diff.
         // Inline SVG is rendered from its serialized source, so every SVG attribute counts.
-        let is_svg = node
-            .element_data()
-            .is_some_and(|element| element.name.ns == markup5ever::ns!(svg));
+        // Inline SVG is rendered from its serialized source, so SVG attributes must
+        // damage the SVG, but only layout-affecting `<svg>` / `<foreignObject>` attrs
+        // need `ALL_DAMAGE`; descendant geometry/presentation attrs (`d`, `fill`, etc.)
+        // only invalidate the cached `usvg::Tree` (`REPAINT`).
+        let (is_svg_layout_attr, is_svg_paint_attr) = node.element_data().map_or((false, false), |element| {
+            if element.name.ns != markup5ever::ns!(svg) {
+                (false, false)
+            } else if element.name.local == local_name!("svg") {
+                if matches!(&**attr, "width" | "height" | "viewBox" | "preserveAspectRatio") {
+                    (true, false)
+                } else {
+                    (false, !is_style)
+                }
+            } else if element.name.local == local_name!("foreignObject") {
+                (true, false)
+            } else {
+                (false, !is_style)
+            }
+        });
         let is_meter = node
             .element_data()
             .is_some_and(|element| element.name.ns == markup5ever::ns!(html) && element.name.local == local_name!("meter"));
-        let read_by_layout = is_svg
+        let read_by_layout = is_svg_layout_attr
             || (is_meter && matches!(&**attr, "min" | "max" | "low" | "high" | "optimum"))
             || matches!(
                 *attr,
@@ -1475,6 +1650,9 @@ impl DocumentMutator<'_> {
         let restyles_cells = restyles_cells
             || *attr == local_name!("dir")
             || matches!(&**attr, "headingoffset" | "headingreset");
+        let paint_only_edit = is_svg_paint_attr
+            || (*attr == local_name!("value")
+                && is_paint_only_text_input_value_edit(node, new_value.unwrap_or("")));
         if let Some(mut data) = node.try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
             data.hint |= if is_style {
                 RestyleHint::RESTYLE_STYLE_ATTRIBUTE
@@ -1484,11 +1662,13 @@ impl DocumentMutator<'_> {
             if restyles_cells {
                 data.hint |= RestyleHint::RESTYLE_DESCENDANTS;
             }
-            if read_by_layout {
+            if paint_only_edit {
+                data.damage.insert(style::selector_parser::RestyleDamage::REPAINT);
+            } else if read_by_layout {
                 data.damage.insert(ALL_DAMAGE);
             }
         }
-        if read_by_layout {
+        if read_by_layout || paint_only_edit {
             node.mark_damaged();
         }
         let picture_parent = if matches!(
@@ -1808,58 +1988,204 @@ impl DocumentMutator<'_> {
         // only their siblings changed, and `restyle_for_child_list_change` restyles them for
         // that; a move under a non-element parent keeps the subtree restyle.
         let parent_is_element = self.doc.nodes[parent_id].is_element();
-        let mut same_parent_moves: Vec<NodeId> = Vec::new();
-        for child_id in child_ids.iter().copied() {
-            if parent_is_element
-                && self.doc.nodes[child_id].parent == Some(parent_id)
-                && self.doc.nodes[child_id].flags.is_in_document()
-            {
-                same_parent_moves.push(child_id);
+        enum SameParentMoves {
+            Vec(Vec<NodeId>),
+            Set(style::FxHashSet<NodeId>),
+        }
+        impl SameParentMoves {
+            fn insert(&mut self, id: NodeId) {
+                match self {
+                    Self::Vec(v) => v.push(id),
+                    Self::Set(s) => {
+                        s.insert(id);
+                    }
+                }
             }
-            // pyro: a moved child leaves its old parent as
-            // `remove_node` does (`:has()` anchors, `:empty`), checked while
-            // it is still linked.
-            if self.doc.nodes[child_id].parent.is_some() {
-                self.doc.invalidate_relative_selectors_for_removal(child_id);
+            fn contains(&self, id: NodeId) -> bool {
+                match self {
+                    Self::Vec(v) => v.contains(&id),
+                    Self::Set(s) => s.contains(&id),
+                }
             }
-            let child = &self.doc.nodes[child_id];
-            if child.contains_focus() {
-                focus_within_old_chain = Some(self.doc.maybe_node_element_ancestors(child.parent));
-            }
+        }
+        let mut same_parent_moves = if child_ids.len() > 8 {
+            SameParentMoves::Set(style::FxHashSet::default())
+        } else {
+            SameParentMoves::Vec(Vec::new())
+        };
+        if child_ids.len() <= 1 {
+            for child_id in child_ids.iter().copied() {
+                if parent_is_element
+                    && self.doc.nodes[child_id].parent == Some(parent_id)
+                    && self.doc.nodes[child_id].flags.is_in_document()
+                {
+                    same_parent_moves.insert(child_id);
+                }
+                // pyro: a moved child leaves its old parent as
+                // `remove_node` does (`:has()` anchors, `:empty`), checked while
+                // it is still linked.
+                if self.doc.nodes[child_id].parent.is_some() {
+                    self.doc.invalidate_relative_selectors_for_removal(child_id);
+                }
+                let child = &self.doc.nodes[child_id];
+                if child.contains_focus() {
+                    focus_within_old_chain = Some(self.doc.maybe_node_element_ancestors(child.parent));
+                }
 
-            if self.doc.nodes[child_id].parent.is_some() {
-                self.doc.unlist_hoisted_leaving(child_id);
+                if self.doc.nodes[child_id].parent.is_some() {
+                    self.doc.unlist_hoisted_leaving(child_id);
+                }
+                let child = &mut self.doc.nodes[child_id];
+                let child_was_in_doc = child.flags.is_in_document();
+                self.mutations_occurred |= child_was_in_doc;
+                let Some(old_parent_id) = child.parent.take() else {
+                    continue;
+                };
+
+                let old_parent = &mut self.doc.nodes[old_parent_id];
+                old_parent.insert_damage(CHILDREN_CHANGED);
+                let index = old_parent.index_of_child(child_id).unwrap_or(0);
+                if old_parent.children.get(index) == Some(&child_id) {
+                    old_parent.children.remove(index);
+                } else {
+                    old_parent.children.retain(|id| *id != child_id);
+                }
+
+                if child_was_in_doc {
+                    let removed_element = self.doc.nodes[child_id].is_element();
+                    self.restyle_for_child_list_change(old_parent_id, index..index, removed_element);
+                    devtools!(
+                        self,
+                        MutationRecord::NodeRemoved(NodeRemoved {
+                            parent_id: old_parent_id,
+                            node_id: child_id,
+                        })
+                    );
+                }
+
+                self.maybe_record_node(old_parent_id);
             }
-            let child = &mut self.doc.nodes[child_id];
-            let child_was_in_doc = child.flags.is_in_document();
-            self.mutations_occurred |= child_was_in_doc;
-            let Some(old_parent_id) = child.parent.take() else {
-                continue;
-            };
-
-            let old_parent = &mut self.doc.nodes[old_parent_id];
-            old_parent.insert_damage(CHILDREN_CHANGED);
-            let index = old_parent.index_of_child(child_id).unwrap_or(0);
-            old_parent.children.retain(|id| *id != child_id);
-
-            if child_was_in_doc {
-                let removed_element = self.doc.nodes[child_id].is_element();
-                self.restyle_for_child_list_change(old_parent_id, index..index, removed_element);
-                devtools!(
-                    self,
-                    MutationRecord::NodeRemoved(NodeRemoved {
-                        parent_id: old_parent_id,
-                        node_id: child_id,
-                    })
-                );
+        } else {
+            struct DetachedFromParent {
+                any_in_doc_element: bool,
+                any_in_doc: bool,
+                nodes: Vec<(NodeId, bool, usize)>,
             }
-
-            self.maybe_record_node(old_parent_id);
+            let mut by_old_parent: style::FxHashMap<NodeId, DetachedFromParent> = style::FxHashMap::default();
+            let mut old_parent_order: Vec<NodeId> = Vec::new();
+            for child_id in child_ids.iter().copied() {
+                if parent_is_element
+                    && self.doc.nodes[child_id].parent == Some(parent_id)
+                    && self.doc.nodes[child_id].flags.is_in_document()
+                {
+                    same_parent_moves.insert(child_id);
+                }
+                if self.doc.nodes[child_id].parent.is_some() {
+                    self.doc.invalidate_relative_selectors_for_removal(child_id);
+                }
+                let child = &self.doc.nodes[child_id];
+                if child.contains_focus() {
+                    focus_within_old_chain = Some(self.doc.maybe_node_element_ancestors(child.parent));
+                }
+                if self.doc.nodes[child_id].parent.is_some() {
+                    self.doc.unlist_hoisted_leaving(child_id);
+                }
+                let is_el = self.doc.nodes[child_id].is_element();
+                let hint_idx = self.doc.nodes[child_id].child_index().unwrap_or(usize::MAX);
+                let child = &mut self.doc.nodes[child_id];
+                let child_was_in_doc = child.flags.is_in_document();
+                self.mutations_occurred |= child_was_in_doc;
+                let Some(old_parent_id) = child.parent.take() else {
+                    continue;
+                };
+                let entry = by_old_parent.entry(old_parent_id).or_insert_with(|| {
+                    old_parent_order.push(old_parent_id);
+                    DetachedFromParent {
+                        any_in_doc_element: false,
+                        any_in_doc: false,
+                        nodes: Vec::new(),
+                    }
+                });
+                entry.any_in_doc |= child_was_in_doc;
+                entry.any_in_doc_element |= child_was_in_doc && is_el;
+                entry.nodes.push((child_id, child_was_in_doc, hint_idx));
+            }
+            for old_parent_id in old_parent_order {
+                let detached = by_old_parent.remove(&old_parent_id).unwrap();
+                let first_idx = if detached.nodes.len() == 1 {
+                    let (cid, _, _) = detached.nodes[0];
+                    let old_parent = &mut self.doc.nodes[old_parent_id];
+                    old_parent.insert_damage(CHILDREN_CHANGED);
+                    let index = old_parent.index_of_child(cid).unwrap_or(0);
+                    if old_parent.children.get(index) == Some(&cid) {
+                        old_parent.children.remove(index);
+                    } else {
+                        old_parent.children.retain(|id| *id != cid);
+                    }
+                    index
+                } else {
+                    let remove_set: style::FxHashSet<NodeId> =
+                        detached.nodes.iter().map(|&(cid, _, _)| cid).collect();
+                    let old_parent = &mut self.doc.nodes[old_parent_id];
+                    old_parent.insert_damage(CHILDREN_CHANGED);
+                    let mut first = usize::MAX;
+                    let mut write = 0usize;
+                    for read in 0..old_parent.children.len() {
+                        let cid = old_parent.children[read];
+                        if remove_set.contains(&cid) {
+                            if read < first {
+                                first = read;
+                            }
+                        } else {
+                            if write != read {
+                                old_parent.children[write] = cid;
+                            }
+                            write += 1;
+                        }
+                    }
+                    old_parent.children.truncate(write);
+                    let first = first.min(write);
+                    first
+                };
+                for (idx, &cid) in self.doc.nodes[old_parent_id].children.iter().enumerate().skip(first_idx) {
+                    self.doc.nodes[cid]
+                        .child_index_hint
+                        .store(idx as u32, std::sync::atomic::Ordering::Relaxed);
+                }
+                if detached.any_in_doc {
+                    self.restyle_for_child_list_change(
+                        old_parent_id,
+                        first_idx..first_idx,
+                        detached.any_in_doc_element,
+                    );
+                    for (_child_id, child_was_in_doc, _) in detached.nodes {
+                        if child_was_in_doc {
+                            devtools!(
+                                self,
+                                MutationRecord::NodeRemoved(NodeRemoved {
+                                    parent_id: old_parent_id,
+                                    node_id: _child_id,
+                                })
+                            );
+                        }
+                    }
+                }
+                self.maybe_record_node(old_parent_id);
+            }
         }
 
         let new_parent = &mut self.doc.nodes[parent_id];
         new_parent.insert_damage(CHILDREN_CHANGED);
         let index = insert_children_fn(new_parent, child_ids);
+        let tail_start = index + child_ids.len();
+        if tail_start < self.doc.nodes[parent_id].children.len() {
+            for idx in tail_start..self.doc.nodes[parent_id].children.len() {
+                let cid = self.doc.nodes[parent_id].children[idx];
+                self.doc.nodes[cid]
+                    .child_index_hint
+                    .store(idx as u32, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
 
         if new_parent_is_in_document {
             self.restyle_for_child_list_change(parent_id, index..index + child_ids.len(), false);
@@ -1882,7 +2208,7 @@ impl DocumentMutator<'_> {
             // pyro: a move within the same parent changed no ancestor (see `same_parent_moves`),
             // while a new wrapper parent (`primary_styles().is_none()`) may hold already-styled
             // moved descendants whose ancestors changed too.
-            if new_parent_is_in_document && !same_parent_moves.contains(&child_id) {
+            if new_parent_is_in_document && !same_parent_moves.contains(child_id) {
                 if child.primary_styles().is_some() {
                     child.set_restyle_hint(RestyleHint::restyle_subtree());
                 } else {
@@ -2166,6 +2492,9 @@ impl DocumentMutator<'_> {
 
 impl<'doc> DocumentMutator<'doc> {
     pub fn flush(&mut self) {
+        if !self.eager_op_queue.is_empty() {
+            self.flush_eager_ops();
+        }
         if self.recompute_is_animating {
             self.doc.has_canvas = self.doc.compute_has_canvas();
         }
@@ -2237,16 +2566,40 @@ impl<'doc> DocumentMutator<'doc> {
     }
 
     fn process_added_subtree(&mut self, node_id: NodeId) {
-        self.doc.iter_subtree_mut(node_id, |node_id, doc| {
-            let node = &mut doc.nodes[node_id];
+        let preserve_inline = self.doc.nodes[node_id].primary_styles().is_some();
+        self.doc.iter_subtree_mut(node_id, |id, doc| {
+            let node = &mut doc.nodes[id];
             node.flags.set(NodeFlags::IS_IN_DOCUMENT, true);
-            node.insert_damage(ALL_DAMAGE);
+            if preserve_inline {
+                if id == node_id {
+                    node.insert_damage(BOX_DAMAGE);
+                } else if node.is_element() && node.primary_styles().is_none() {
+                    node.insert_damage(ALL_DAMAGE);
+                }
+            } else {
+                node.insert_damage(ALL_DAMAGE);
+            }
+
+            let node_id = id;
 
             // If the node has an "id" attribute, store it in the ID map.
             if let Some(id_attr) = node.attr(local_name!("id")).map(ToString::to_string) {
                 doc.add_to_id_map(&id_attr, node_id);
             }
 
+            let is_potential_image = doc.nodes[node_id]
+                .element_data()
+                .is_some_and(crate::node::ElementData::is_potential_image_owner);
+            if is_potential_image {
+                doc.record_image_owner(node_id);
+            }
+
+            let node = &mut doc.nodes[node_id];
+            if node.text_data().is_some()
+                || node.element_data().is_some_and(|e| matches!(&*e.name.local, "input" | "textarea" | "option"))
+            {
+                doc.bump_text_content_version();
+            }
             let node = &mut doc.nodes[node_id];
             let NodeData::Element(ref mut element) = node.data else {
                 return;
@@ -2342,6 +2695,18 @@ impl<'doc> DocumentMutator<'doc> {
             doc.nodes[node_id]
                 .flags
                 .set(NodeFlags::IS_IN_DOCUMENT, false);
+            if doc.image_owner_nodes.remove(&node_id) {
+                doc.image_owners_version = doc.image_owners_version.wrapping_add(1);
+            }
+            if !doc.sticky_nodes.is_empty() {
+                doc.sticky_nodes.remove(&node_id);
+            }
+            if !doc.effect_nodes.is_empty() {
+                doc.effect_nodes.remove(&node_id);
+            }
+            if !doc.container_unit_nodes.is_empty() {
+                doc.container_unit_nodes.remove(&node_id);
+            }
 
             // Clear any interaction state that references this node, running
             // the usual teardown steps (unhover/unactive the surviving
@@ -2371,6 +2736,12 @@ impl<'doc> DocumentMutator<'doc> {
                 doc.remove_from_id_map(&id_attr, node_id);
             }
 
+            let node = &mut doc.nodes[node_id];
+            if node.text_data().is_some()
+                || node.element_data().is_some_and(|e| matches!(&*e.name.local, "input" | "textarea" | "option"))
+            {
+                doc.bump_text_content_version();
+            }
             let node = &mut doc.nodes[node_id];
             let NodeData::Element(ref mut element) = node.data else {
                 return;
@@ -2515,6 +2886,7 @@ impl<'doc> DocumentMutator<'doc> {
             return;
         }
         self.doc.font_ctx.lock().unwrap().collection.unregister_rule_fonts(node_id.as_u64());
+        self.doc.registered_web_fonts.retain(|(_, ov)| ov.sheet_id != node_id.as_u64());
         self.doc.adopted_stylesheets.remove(&node_id);
         let guard = self.doc.guard.read();
         self.doc.stylist.remove_stylesheet(stylesheet, &guard);
@@ -2529,6 +2901,7 @@ impl<'doc> DocumentMutator<'doc> {
 
     fn load_image(&mut self, target_id: NodeId) {
         if let Some(previous) = self.doc.nodes[target_id].element_data_mut().and_then(|element| element.take_source_image_request()) {
+            self.doc.image_owners_version = self.doc.image_owners_version.wrapping_add(1);
             let (url, options) = *previous;
             if let Some(waiters) = self.doc.pending_images.get_mut(&options.cache_key(&url)) {
                 waiters.retain(|(id, kind)| *id != target_id || !matches!(kind, ImageType::Image));
@@ -2649,6 +3022,7 @@ impl<'doc> DocumentMutator<'doc> {
                 if matches!(src.scheme(), "http" | "https") {
                     self.doc.nodes[target_id].element_data_mut().unwrap().rare_mut().source_image_request =
                         Some(Box::new((src.to_string(), options.clone())));
+                    self.doc.record_image_owner(target_id);
                 }
                 let src_string = key.as_str();
 
@@ -2844,6 +3218,76 @@ fn is_state_attribute(element: &QualName, name: &QualName, engine: bool) -> bool
 #[inline]
 fn is_lp_state(name: &QualName) -> bool {
     &*name.local == "state" && &*name.ns == crate::PYRO_STATE_NS
+}
+
+/// Returns `true` when updating `<input value="...">` only alters the text
+/// painted inside an already-built text-entry control without affecting box
+/// construction, `:placeholder-shown`, or intrinsic layout sizing.
+fn is_paint_only_text_input_value_edit(node: &Node, new_value: &str) -> bool {
+    if !node.flags.is_in_document() {
+        return false;
+    }
+    let Some(el) = node.element_data() else {
+        return false;
+    };
+    if el.name.ns != markup5ever::ns!(html) || el.name.local != local_name!("input") {
+        return false;
+    }
+    let Some(input_data) = el.text_input_data() else {
+        return false;
+    };
+    let is_text_entry_type = match el.attr(local_name!("type")) {
+        None => true,
+        Some(t) => {
+            let t = t.trim();
+            t.is_empty()
+                || t.eq_ignore_ascii_case("text")
+                || t.eq_ignore_ascii_case("search")
+                || t.eq_ignore_ascii_case("tel")
+                || t.eq_ignore_ascii_case("url")
+                || t.eq_ignore_ascii_case("email")
+                || t.eq_ignore_ascii_case("password")
+                || t.eq_ignore_ascii_case("number")
+        }
+    };
+    if !is_text_entry_type {
+        return false;
+    }
+    if input_data.editor.raw_text().is_empty() != new_value.is_empty() {
+        return false;
+    }
+    let Some(style) = node.primary_styles() else {
+        return false;
+    };
+    if style.get_ui().field_sizing == style::values::computed::FieldSizing::Content {
+        return false;
+    }
+    use style::values::computed::{MaxSize, Size};
+    let pos = style.get_position();
+    let is_intrinsic_size = |s: &Size| {
+        matches!(
+            s,
+            Size::MinContent
+                | Size::MaxContent
+                | Size::FitContent
+                | Size::FitContentFunction(_)
+                | Size::CalcSizeMinContent(_)
+                | Size::CalcSizeMaxContent(_)
+                | Size::CalcSizeFitContent(_)
+        )
+    };
+    let is_intrinsic_max = |s: &MaxSize| {
+        matches!(
+            s,
+            MaxSize::MinContent
+                | MaxSize::MaxContent
+                | MaxSize::FitContent
+                | MaxSize::FitContentFunction(_)
+        )
+    };
+    !is_intrinsic_size(&pos.width)
+        && !is_intrinsic_size(&pos.min_width)
+        && !is_intrinsic_max(&pos.max_width)
 }
 
 /// Set 'checked' state on an input based on given attributevalue

@@ -47,6 +47,18 @@ path = "tests/integration.rs"
 name = "dom_index_bench"
 harness = false
 
+[[bench]]
+name = "perf_hotpaths_bench"
+harness = false
+
+[[bench]]
+name = "round1_perf_bench"
+harness = false
+
+[[bench]]
+name = "phase2_arch_bench"
+harness = false
+
 [lints]
 workspace = true
 

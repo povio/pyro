@@ -150,7 +150,7 @@ pub(crate) fn object_shows_image(image: &crate::node::ImageData) -> bool {
     match image {
         crate::node::ImageData::Raster(_) => true,
         #[cfg(feature = "svg")]
-        crate::node::ImageData::Svg(_) => true,
+        crate::node::ImageData::Svg(_) | crate::node::ImageData::InlineSvgPending(_) => true,
         crate::node::ImageData::None => false,
     }
 }
@@ -172,6 +172,11 @@ pub(crate) fn has_natural_ratio(element: &ElementData) -> bool {
             ImageData::Svg(svg) => {
                 matches!((svg.intrinsic_width(), svg.intrinsic_height()), (Some(w), Some(h)) if w > 0.0 && h > 0.0)
                     || svg.viewbox_aspect_ratio().is_some()
+            }
+            #[cfg(feature = "svg")]
+            ImageData::InlineSvgPending(dims) => {
+                matches!((dims.intrinsic_width(), dims.intrinsic_height()), (Some(w), Some(h)) if w > 0.0 && h > 0.0)
+                    || dims.viewbox_aspect_ratio().is_some()
             }
             ImageData::None => false,
         },
@@ -252,6 +257,11 @@ pub(crate) fn natural_ratio(element: &ElementData) -> Option<f32> {
             ImageData::Svg(svg) => match (svg.intrinsic_width(), svg.intrinsic_height()) {
                 (Some(width), Some(height)) if width > 0.0 && height > 0.0 => usable(width / height),
                 _ => svg.viewbox_aspect_ratio().and_then(usable),
+            },
+            #[cfg(feature = "svg")]
+            ImageData::InlineSvgPending(dims) => match (dims.intrinsic_width(), dims.intrinsic_height()) {
+                (Some(width), Some(height)) if width > 0.0 && height > 0.0 => usable(width / height),
+                _ => dims.viewbox_aspect_ratio().and_then(usable),
             },
             ImageData::None => None,
         },

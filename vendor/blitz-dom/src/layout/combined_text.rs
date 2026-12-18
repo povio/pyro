@@ -218,6 +218,7 @@ fn set_box_text(doc: &mut BaseDocument, root: NodeId, box_id: NodeId, content: &
                 && data.content != content
             {
                 data.content = content.to_string();
+                doc.bump_text_content_version();
             }
             text_id
         }

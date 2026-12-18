@@ -5,13 +5,385 @@
 //! testing, text ranges, carets, scroll anchoring).
 
 use std::cell::RefCell;
+use std::ops::{Deref, Index};
 use std::rc::Rc;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 
 use crate::dom::Dom;
 use crate::layout::{Layout, Rect};
 use crate::node::NodeId;
+
+/// Dense sparse-set map keyed by [`NodeId`], using `NodeId::idx` for O(1)
+/// two-read lookups without hashing and contiguous slice iteration.
+#[derive(Clone, Debug)]
+pub struct SlotNodeMap<V> {
+    sparse: Vec<u32>,
+    dense: Vec<(NodeId, V)>,
+}
+
+impl<V> Default for SlotNodeMap<V> {
+    #[inline]
+    fn default() -> Self {
+        Self { sparse: Vec::new(), dense: Vec::new() }
+    }
+}
+
+impl<V: PartialEq> PartialEq for SlotNodeMap<V> {
+    fn eq(&self, other: &Self) -> bool {
+        if self.dense.len() != other.dense.len() {
+            return false;
+        }
+        self.dense.iter().all(|(k, v)| other.get(k) == Some(v))
+    }
+}
+
+pub enum SlotNodeEntry<'a, V> {
+    Occupied(&'a mut V),
+    Vacant { map: &'a mut SlotNodeMap<V>, key: NodeId },
+}
+
+impl<'a, V> SlotNodeEntry<'a, V> {
+    #[inline]
+    pub fn or_insert_with<F: FnOnce() -> V>(self, default: F) -> &'a mut V {
+        match self {
+            SlotNodeEntry::Occupied(v) => v,
+            SlotNodeEntry::Vacant { map, key } => map.insert_vacant_mut(key, default()),
+        }
+    }
+
+    #[inline]
+    pub fn or_insert(self, default: V) -> &'a mut V {
+        match self {
+            SlotNodeEntry::Occupied(v) => v,
+            SlotNodeEntry::Vacant { map, key } => map.insert_vacant_mut(key, default),
+        }
+    }
+
+    #[inline]
+    pub fn or_default(self) -> &'a mut V
+    where
+        V: Default,
+    {
+        match self {
+            SlotNodeEntry::Occupied(v) => v,
+            SlotNodeEntry::Vacant { map, key } => map.insert_vacant_mut(key, V::default()),
+        }
+    }
+}
+
+impl<V> SlotNodeMap<V> {
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn with_capacity(cap: usize) -> Self {
+        Self { sparse: Vec::new(), dense: Vec::with_capacity(cap) }
+    }
+
+    #[inline]
+    pub fn reserve(&mut self, additional: usize) {
+        self.dense.reserve(additional);
+    }
+
+    #[inline]
+    pub fn reserve_slots(&mut self, max_slot: usize) {
+        if max_slot > self.sparse.len() {
+            self.sparse.resize(max_slot, u32::MAX);
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.dense.clear();
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.dense.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.dense.is_empty()
+    }
+
+    #[inline]
+    pub fn get(&self, k: &NodeId) -> Option<&V> {
+        let i = *self.sparse.get(k.idx as usize)? as usize;
+        self.dense.get(i).filter(|(id, _)| *id == *k).map(|(_, v)| v)
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, k: &NodeId) -> Option<&mut V> {
+        let i = *self.sparse.get(k.idx as usize)? as usize;
+        self.dense.get_mut(i).filter(|(id, _)| *id == *k).map(|(_, v)| v)
+    }
+
+    #[inline]
+    pub fn contains_key(&self, k: &NodeId) -> bool {
+        self.get(k).is_some()
+    }
+
+    #[inline]
+    pub fn insert(&mut self, k: NodeId, v: V) -> Option<V> {
+        let slot = k.idx as usize;
+        if slot >= self.sparse.len() {
+            self.sparse.resize(slot + 1, u32::MAX);
+        }
+        let i = self.sparse[slot] as usize;
+        if let Some(entry) = self.dense.get_mut(i).filter(|(id, _)| *id == k) {
+            return Some(std::mem::replace(&mut entry.1, v));
+        }
+        self.sparse[slot] = self.dense.len() as u32;
+        self.dense.push((k, v));
+        None
+    }
+
+    #[inline]
+    fn insert_vacant_mut(&mut self, k: NodeId, v: V) -> &mut V {
+        let slot = k.idx as usize;
+        if slot >= self.sparse.len() {
+            self.sparse.resize(slot + 1, u32::MAX);
+        }
+        let idx = self.dense.len();
+        self.sparse[slot] = idx as u32;
+        self.dense.push((k, v));
+        &mut self.dense[idx].1
+    }
+
+    #[inline]
+    pub fn entry(&mut self, k: NodeId) -> SlotNodeEntry<'_, V> {
+        let slot = k.idx as usize;
+        if let Some(&i) = self.sparse.get(slot) {
+            let i = i as usize;
+            if i < self.dense.len() && self.dense[i].0 == k {
+                return SlotNodeEntry::Occupied(&mut self.dense[i].1);
+            }
+        }
+        SlotNodeEntry::Vacant { map: self, key: k }
+    }
+
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = (&NodeId, &V)> {
+        self.dense.iter().map(|(k, v)| (k, v))
+    }
+
+    #[inline]
+    pub fn keys(&self) -> impl Iterator<Item = &NodeId> {
+        self.dense.iter().map(|(k, _)| k)
+    }
+
+    #[inline]
+    pub fn values(&self) -> impl Iterator<Item = &V> {
+        self.dense.iter().map(|(_, v)| v)
+    }
+}
+
+impl<V> Index<&NodeId> for SlotNodeMap<V> {
+    type Output = V;
+    #[inline]
+    fn index(&self, k: &NodeId) -> &V {
+        self.get(k).expect("no entry found for NodeId")
+    }
+}
+
+impl<V> IntoIterator for SlotNodeMap<V> {
+    type Item = (NodeId, V);
+    type IntoIter = std::vec::IntoIter<(NodeId, V)>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.dense.into_iter()
+    }
+}
+
+pub struct SlotNodeMapIter<'a, V>(std::slice::Iter<'a, (NodeId, V)>);
+
+impl<'a, V> Iterator for SlotNodeMapIter<'a, V> {
+    type Item = (&'a NodeId, &'a V);
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|(k, v)| (k, v))
+    }
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<'a, V> IntoIterator for &'a SlotNodeMap<V> {
+    type Item = (&'a NodeId, &'a V);
+    type IntoIter = SlotNodeMapIter<'a, V>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        SlotNodeMapIter(self.dense.iter())
+    }
+}
+
+impl<V> FromIterator<(NodeId, V)> for SlotNodeMap<V> {
+    fn from_iter<T: IntoIterator<Item = (NodeId, V)>>(iter: T) -> Self {
+        let iter = iter.into_iter();
+        let (lo, _) = iter.size_hint();
+        let mut map = Self::with_capacity(lo);
+        for (k, v) in iter {
+            map.insert(k, v);
+        }
+        map
+    }
+}
+
+impl<V> Extend<(NodeId, V)> for SlotNodeMap<V> {
+    fn extend<T: IntoIterator<Item = (NodeId, V)>>(&mut self, iter: T) {
+        let iter = iter.into_iter();
+        let (lo, _) = iter.size_hint();
+        self.reserve(lo);
+        for (k, v) in iter {
+            self.insert(k, v);
+        }
+    }
+}
+
+/// Dense sparse-set keyed by [`NodeId`], O(1) lookup and O(1) clear.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SlotNodeSet {
+    sparse: Vec<u32>,
+    dense: Vec<NodeId>,
+}
+
+impl SlotNodeSet {
+    #[inline]
+    pub(crate) fn contains(&self, k: &NodeId) -> bool {
+        let Some(&i) = self.sparse.get(k.idx as usize) else { return false };
+        self.dense.get(i as usize).is_some_and(|id| *id == *k)
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, k: NodeId) -> bool {
+        let slot = k.idx as usize;
+        if slot >= self.sparse.len() {
+            self.sparse.resize(slot + 1, u32::MAX);
+        }
+        let i = self.sparse[slot] as usize;
+        if self.dense.get(i).is_some_and(|id| *id == k) {
+            return false;
+        }
+        self.sparse[slot] = self.dense.len() as u32;
+        self.dense.push(k);
+        true
+    }
+}
+
+/// Compact inline-capable stacking-order key (avoids `Rc<[PaintEntry]>` heap
+/// allocation for the common <= 4 stacking-entry depth).
+#[derive(Clone, Debug)]
+pub(crate) enum PaintKey {
+    Inline { len: u8, buf: [PaintEntry; 4] },
+    Heap(Rc<[PaintEntry]>),
+}
+
+impl Default for PaintKey {
+    #[inline]
+    fn default() -> Self {
+        PaintKey::Inline { len: 0, buf: [(0, 0, 0); 4] }
+    }
+}
+
+impl Deref for PaintKey {
+    type Target = [PaintEntry];
+    #[inline]
+    fn deref(&self) -> &[PaintEntry] {
+        match self {
+            PaintKey::Inline { len, buf } => &buf[..*len as usize],
+            PaintKey::Heap(rc) => rc,
+        }
+    }
+}
+
+impl PartialEq for PaintKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for PaintKey {}
+
+impl PartialOrd for PaintKey {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PaintKey {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (**self).cmp(&**other)
+    }
+}
+
+impl PaintKey {
+    #[inline]
+    pub(crate) fn from_slice(entries: &[PaintEntry]) -> Self {
+        if entries.len() <= 4 {
+            let mut buf = [(0, 0, 0); 4];
+            buf[..entries.len()].copy_from_slice(entries);
+            PaintKey::Inline { len: entries.len() as u8, buf }
+        } else {
+            PaintKey::Heap(Rc::from(entries))
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_entry(&self, extra: PaintEntry) -> Self {
+        let base: &[PaintEntry] = self;
+        if base.len() < 4 {
+            let mut buf = [(0, 0, 0); 4];
+            buf[..base.len()].copy_from_slice(base);
+            buf[base.len()] = extra;
+            PaintKey::Inline { len: (base.len() + 1) as u8, buf }
+        } else {
+            let mut vec = Vec::with_capacity(base.len() + 1);
+            vec.extend_from_slice(base);
+            vec.push(extra);
+            PaintKey::Heap(vec.into())
+        }
+    }
+
+    #[inline]
+    pub(crate) fn with_extra(&self, a: Option<PaintEntry>, b: Option<PaintEntry>, tail: PaintEntry) -> Self {
+        let base: &[PaintEntry] = self;
+        let total = base.len() + usize::from(a.is_some()) + usize::from(b.is_some()) + 1;
+        if total <= 4 {
+            let mut buf = [(0, 0, 0); 4];
+            buf[..base.len()].copy_from_slice(base);
+            let mut i = base.len();
+            if let Some(e) = a {
+                buf[i] = e;
+                i += 1;
+            }
+            if let Some(e) = b {
+                buf[i] = e;
+                i += 1;
+            }
+            buf[i] = tail;
+            PaintKey::Inline { len: (i + 1) as u8, buf }
+        } else {
+            let mut vec = Vec::with_capacity(total);
+            vec.extend_from_slice(base);
+            if let Some(e) = a {
+                vec.push(e);
+            }
+            if let Some(e) = b {
+                vec.push(e);
+            }
+            vec.push(tail);
+            PaintKey::Heap(vec.into())
+        }
+    }
+}
 
 /// An element's `position`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1064,6 +1436,36 @@ pub trait GeometrySource {
     fn subtree_words(&self, _key: u64) -> Option<Vec<(u64, ExternalWord)>> {
         None
     }
+    /// Zero-alloc visitor variant of [`Self::geometry`].
+    fn visit_geometry(
+        &self,
+        on_box: &mut dyn FnMut(u64, ExternalBox),
+        on_sticky: &mut dyn FnMut(u64, ExternalSticky),
+    ) -> Option<(f64, f64)> {
+        let g = self.geometry()?;
+        for (k, b) in g.boxes {
+            on_box(k, b);
+        }
+        for (k, s) in g.sticky {
+            on_sticky(k, s);
+        }
+        Some((g.document_width, g.document_height))
+    }
+    /// Zero-alloc visitor variant of [`Self::text_words`] / [`Self::subtree_words`].
+    fn visit_words(
+        &self,
+        within: Option<u64>,
+        on_word: &mut dyn FnMut(u64, ExternalWord),
+    ) -> Option<()> {
+        let words = match within {
+            Some(key) => self.subtree_words(key)?,
+            None => self.text_words()?,
+        };
+        for (k, w) in words {
+            on_word(k, w);
+        }
+        Some(())
+    }
     /// The `position: sticky` elements as of the last sync, with their
     /// inputs: [`ExternalGeometry::sticky`] without the boxes.
     fn sticky_elements(&self) -> Vec<(u64, ExternalSticky)> {
@@ -1137,6 +1539,16 @@ pub trait GeometrySource {
     fn layout_stale(&self) -> bool {
         self.stale()
     }
+    /// pyro: whether the document's screen layout itself is out of date with its own state
+    /// (arrived sub-resources or scroll offsets), excluding lazy post-PDF viewport restores that
+    /// do not alter screen geometry.
+    fn screen_layout_stale(&self) -> bool {
+        self.layout_stale()
+    }
+    /// Monotonic counter bumped only when laid-out box geometry changed (0 if unsupported).
+    fn geometry_generation(&self) -> u64 {
+        0
+    }
     /// pyro: whether a web font the engine asked its network for has not arrived yet
     /// (`document.fonts`: `status`, `ready`).
     fn fonts_pending(&self) -> bool {
@@ -1167,6 +1579,11 @@ pub trait GeometrySource {
     }
     /// One element's computed style with forced colors suppressed (for CSS Typed OM).
     fn element_unforced_style(&self, _key: u64) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
+        None
+    }
+    /// Whether SVG `<filter>` `key` or any descendant has a `:visited` `flood-color`
+    /// or `lighting-color` that differs from its unvisited value.
+    fn svg_filter_visited_differs(&self, _key: u64) -> Option<bool> {
         None
     }
     fn generated_hit(&self, _owner: u64, _x: f64, _y: f64) -> Option<GeneratedHit> { None }
@@ -1261,6 +1678,11 @@ pub trait GeometrySource {
     /// the markers of the scroll container `owner`'s group in order, and the index of the active one.
     fn scroll_marker_group_targets(&self, _owner: u64) -> Option<(Vec<Option<(u64, Option<u32>)>>, Option<usize>)> {
         None
+    }
+    /// pyro: the `::scroll-marker` boxes of `owner`'s group that have `scroll-snap-align` set:
+    /// `(target_key, [x, y, width, height], fixed, align, always)`.
+    fn scroll_marker_snap_areas(&self, _owner: u64) -> Vec<(u64, [f64; 4], bool, String, bool)> {
+        Vec::new()
     }
     /// pyro: the `::scroll-button()` of the element `owner` that the painted hit test finds at the
     /// client point (`x`, `y`), as [`Self::generated_hit`]: the physical direction it scrolls
@@ -1446,6 +1868,16 @@ pub trait GeometrySource {
     fn may_have_generated_before_after(&self) -> bool {
         true
     }
+    /// Generation bumped on geometry changes and non-geometric paint/hit-test
+    /// changes (`pointer-events`, `visibility`), but not on no-op or text-only syncs.
+    fn hit_generation(&self) -> u64 {
+        self.geometry_generation()
+    }
+    /// Whether the element keyed `key` currently has generated `::before` or
+    /// `::after` pseudo-element styles.
+    fn element_has_generated_before_after(&self, _key: u64) -> bool {
+        true
+    }
     /// The element a hit at document point (`x`, `y`) lands on through the pseudo-elements of a
     /// running view transition (their originating element), `None` when it is over none of them.
     fn transition_pseudo_owner_at(&self, _x: f64, _y: f64) -> Option<u64> {
@@ -1574,11 +2006,20 @@ impl TextRun {
 /// [`crate::layout::Layout::element_from_point`]).
 #[derive(Clone, Debug, Default)]
 pub struct LayoutResult {
-    pub boxes: FxHashMap<NodeId, LayoutBox>,
+    pub boxes: SlotNodeMap<LayoutBox>,
+    /// Elements in insertion (`order`) sequence, avoiding O(N log N) re-sort in hit-index builds.
+    pub(crate) order: Vec<NodeId>,
+    /// True while `order` is strictly ascending by `LayoutBox::order`.
+    pub(crate) order_sorted: bool,
+    /// Last inserted `LayoutBox::order` (for maintaining `order_sorted`).
+    pub(crate) last_order: u32,
+    /// True once any inserted box has `in_positioned == true`; while false, static boxes skip
+    /// ancestor lookups in `insert_box`.
+    pub(crate) any_positioned: bool,
     /// Document scroll size (at least the viewport).
     pub document_width: f64,
     pub document_height: f64,
-    pub sticky: FxHashMap<NodeId, ExternalSticky>,
+    pub sticky: SlotNodeMap<ExternalSticky>,
     /// Hit testing's derived data, filled per box on first use: it depends
     /// only on the tree, the styles and the boxes, which this result is
     /// valid for (a new result is read after any of them change).
@@ -1589,12 +2030,21 @@ pub struct LayoutResult {
 #[derive(Clone, Debug, Default)]
 pub struct TextResult {
     /// Text nodes: the union of their words, and whether inside a fixed box.
-    pub texts: FxHashMap<NodeId, (Rect, bool)>,
+    pub texts: SlotNodeMap<(Rect, bool)>,
     /// Every word, in layout order.
     pub text_runs: Vec<TextRun>,
+    /// Indices into `text_runs` grouped by `NodeId` for O(1) per-node lookup.
+    pub text_runs_by_node: SlotNodeMap<Vec<usize>>,
 }
 
 impl TextResult {
+    pub fn runs_for(&self, node: NodeId) -> impl Iterator<Item = &TextRun> {
+        self.text_runs_by_node
+            .get(&node)
+            .into_iter()
+            .flat_map(|idxs| idxs.iter().map(|&i| &self.text_runs[i]))
+    }
+
     pub fn from_words(dom: &Dom, words: Vec<(u64, ExternalWord)>) -> TextResult {
         let mut out = TextResult::default();
         let mut seen = FxHashSet::default();
@@ -1612,9 +2062,35 @@ impl TextResult {
                 let (x1, y1) = ((r.x + r.width).max(rect.x + rect.width), (r.y + r.height).max(rect.y + rect.height));
                 union.0 = Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
             }
+            let idx = out.text_runs.len();
             out.text_runs.push(TextRun { node, start, end, rect, fixed: w.fixed, vertical_edges: w.vertical_edges, edges: w.edges.into() });
+            out.text_runs_by_node.entry(node).or_default().push(idx);
         }
         out
+    }
+
+    pub fn from_source(dom: &Dom, source: &dyn GeometrySource, within: Option<u64>) -> Option<TextResult> {
+        let mut out = TextResult::default();
+        let mut seen = FxHashSet::default();
+        source.visit_words(within, &mut |key, w| {
+            let Some(node) = node_of(dom, key) else { return };
+            let (Some(first), Some(last)) = (w.edges.first(), w.edges.last()) else { return };
+            let rect = Rect { x: w.x, y: w.y, width: w.width, height: w.height };
+            let (start, end) = (first.0.min(last.0), first.0.max(last.0));
+            let union = out.texts.entry(node).or_insert((rect, w.fixed));
+            if seen.insert(node) {
+                *union = (rect, w.fixed);
+            } else {
+                let r = union.0;
+                let (x0, y0) = (r.x.min(rect.x), r.y.min(rect.y));
+                let (x1, y1) = ((r.x + r.width).max(rect.x + rect.width), (r.y + r.height).max(rect.y + rect.height));
+                union.0 = Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+            }
+            let idx = out.text_runs.len();
+            out.text_runs.push(TextRun { node, start, end, rect, fixed: w.fixed, vertical_edges: w.vertical_edges, edges: w.edges.into() });
+            out.text_runs_by_node.entry(node).or_default().push(idx);
+        })?;
+        Some(out)
     }
 }
 
@@ -1626,7 +2102,7 @@ pub(crate) type PaintEntry = (u8, i32, u32);
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PaintChain {
     /// The stacking contexts entered, outermost first.
-    pub(crate) contexts: Rc<[PaintEntry]>,
+    pub(crate) contexts: PaintKey,
     /// The z-auto positioned box whose layer the content belongs to.
     pub(crate) positioned_layer: Option<PaintEntry>,
     /// The non-positioned float whose pseudo-stacking-context the content belongs to (CSS 2.1 §E.2 Step 5).
@@ -1642,11 +2118,15 @@ pub(crate) struct PaintChain {
 /// Per-box hit-testing data of one [`LayoutResult`].
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HitTestData {
-    pub(crate) chains: FxHashMap<NodeId, PaintChain>,
-    pub(crate) keys: FxHashMap<NodeId, Rc<[PaintEntry]>>,
+    pub(crate) chains: SlotNodeMap<PaintChain>,
+    pub(crate) keys: SlotNodeMap<PaintKey>,
     /// The overflow clips that apply to an element: (ancestor, its clipped
     /// axes), nearest first.
-    pub(crate) clips: FxHashMap<NodeId, Rc<[(NodeId, crate::style::ScrollAxes)]>>,
+    pub(crate) clips: SlotNodeMap<Rc<[(NodeId, crate::style::ScrollAxes)]>>,
+    /// Cached `(has_first_line_bg, non_whitespace_text_children, inline_in_flow_children)`
+    /// for `inline_text_paint_key`; `None` when an element has neither non-whitespace text
+    /// children nor a `::first-line` background.
+    pub(crate) inline_text: SlotNodeMap<Option<(bool, Rc<[NodeId]>, Rc<[NodeId]>)>>,
 }
 
 /// The node `key` names, when it is still in `dom`.
@@ -1666,6 +2146,12 @@ impl LayoutResult {
             document_height: g.document_height,
             ..LayoutResult::default()
         };
+        let slot_cap = dom.walk_slice().len();
+        out.boxes.reserve_slots(slot_cap);
+        out.boxes.reserve(g.boxes.len());
+        out.order.reserve(g.boxes.len());
+        out.order_sorted = true;
+        out.sticky.reserve(g.sticky.len());
         // Tree order: an element's ancestors are in before it.
         for (i, (key, b)) in g.boxes.iter().enumerate() {
             if let Some(el) = node_of(dom, *key) {
@@ -1680,19 +2166,63 @@ impl LayoutResult {
         out
     }
 
+    pub fn from_source(dom: &Dom, source: &dyn GeometrySource) -> Option<LayoutResult> {
+        let mut out = LayoutResult { order_sorted: true, ..LayoutResult::default() };
+        let slot_cap = dom.walk_slice().len();
+        out.boxes.reserve_slots(slot_cap);
+        let mut sticky = SlotNodeMap::default();
+        let mut i = 0u32;
+        let (document_width, document_height) = source.visit_geometry(
+            &mut |key, b| {
+                if let Some(el) = node_of(dom, key) {
+                    i += 1;
+                    out.insert_box(dom, el, LayoutBox::from_external(&b, i));
+                }
+            },
+            &mut |key, s| {
+                if let Some(el) = node_of(dom, key) {
+                    sticky.insert(el, s);
+                }
+            },
+        )?;
+        out.sticky = sticky;
+        out.document_width = document_width;
+        out.document_height = document_height;
+        Some(out)
+    }
+
     /// Adds `el`'s box, inheriting the positioned layer from the nearest
     /// ancestor with a box (the ancestors are added before their
     /// descendants).
     pub(crate) fn insert_box(&mut self, dom: &Dom, el: NodeId, mut b: LayoutBox) {
-        let mut cur = dom.parent_element(el).ok().flatten();
-        while let Some(p) = cur {
-            if let Some(pb) = self.boxes.get(&p) {
-                b.in_positioned |= pb.in_positioned;
-                break;
+        if !b.in_positioned && self.any_positioned {
+            let mut cur = dom.w(el.idx).parent;
+            while cur != crate::node::NIL {
+                if dom.n(cur).is_element() {
+                    let p = dom.id_of(cur);
+                    if let Some(pb) = self.boxes.get(&p) {
+                        b.in_positioned |= pb.in_positioned;
+                        break;
+                    }
+                }
+                cur = dom.w(cur).parent;
             }
-            cur = dom.parent_element(p).ok().flatten();
         }
-        self.boxes.insert(el, b);
+        if b.in_positioned {
+            self.any_positioned = true;
+        }
+        let ord = b.order;
+        if self.boxes.insert(el, b).is_none() {
+            if self.order.is_empty() {
+                self.order_sorted = true;
+            } else if ord < self.last_order {
+                self.order_sorted = false;
+            }
+            self.last_order = ord;
+            self.order.push(el);
+        } else {
+            self.order_sorted = false;
+        }
     }
 }
 

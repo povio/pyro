@@ -19,11 +19,11 @@
 //! system call; a path that was not read then (a file added later, one past
 //! the budget, or none at all) is looked up on disk.
 
-use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
+use rustc_hash::FxHashMap;
 use url::Url;
 
 /// Total bytes of files held in memory per process; larger builds fall back
@@ -38,12 +38,15 @@ pub struct StaticFile {
     pub content_type: &'static str,
 }
 
-type FileMap = HashMap<String, Arc<StaticFile>>;
+type FileMap = FxHashMap<String, Arc<StaticFile>>;
 
 #[derive(Debug)]
 struct StaticRoot {
     /// Storage-key form of the origin: `scheme://host[:port]`.
     origin: String,
+    scheme: String,
+    host: String,
+    port: u16,
     dir: PathBuf,
     /// Relative path (`/`-separated, no leading slash) → file contents.
     /// Read on a background thread so `serve` binds its port without
@@ -53,37 +56,69 @@ struct StaticRoot {
 
 #[derive(Debug, Default)]
 struct Preloaded {
+    fast: OnceLock<Arc<FileMap>>,
     files: std::sync::Mutex<Option<Arc<FileMap>>>,
     ready: std::sync::Condvar,
 }
 
 impl Preloaded {
     fn set(&self, files: FileMap) {
-        *self.files.lock().unwrap() = Some(Arc::new(files));
+        let files = Arc::new(files);
+        let _ = self.fast.set(files.clone());
+        *self.files.lock().unwrap() = Some(files);
         self.ready.notify_all();
     }
 
-    fn get(&self) -> Arc<FileMap> {
+    fn get(&self) -> &Arc<FileMap> {
+        if let Some(files) = self.fast.get() {
+            return files;
+        }
         let mut guard = self.files.lock().unwrap();
         while guard.is_none() {
             guard = self.ready.wait(guard).unwrap();
         }
-        guard.as_ref().expect("set above").clone()
+        self.fast.get().expect("set above")
     }
 
     /// The files once read, without waiting.
-    fn ready(&self) -> Option<Arc<FileMap>> {
-        self.files.lock().unwrap().clone()
+    fn ready(&self) -> Option<&Arc<FileMap>> {
+        self.fast.get()
     }
+}
+
+/// Fast path for clean URL paths without percent-encoding, backslashes, empty segments, `.` or `..`.
+fn fast_relative_key(url_path: &str) -> Option<&str> {
+    let trimmed = url_path.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return Some("");
+    }
+    if trimmed.as_bytes().iter().any(|&b| matches!(b, b'%' | b'\\')) {
+        return None;
+    }
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+    }
+    Some(trimmed)
+}
+
+/// The preloaded file at normalized key `key`, or its directory's `index.html`.
+fn memory_file_key<'a>(files: &'a FileMap, key: &str) -> Option<&'a Arc<StaticFile>> {
+    if key.is_empty() {
+        return files.get("index.html");
+    }
+    files.get(key).or_else(|| files.get(&format!("{key}/index.html")))
 }
 
 /// The preloaded file at `relative`, or its directory's `index.html`.
 fn memory_file<'a>(files: &'a FileMap, relative: &Path) -> Option<&'a Arc<StaticFile>> {
-    let key = relative.to_str()?.replace(std::path::MAIN_SEPARATOR, "/");
-    if key.is_empty() {
-        return files.get("index.html");
+    let raw = relative.to_str()?;
+    if std::path::MAIN_SEPARATOR == '/' || !raw.contains(std::path::MAIN_SEPARATOR) {
+        return memory_file_key(files, raw);
     }
-    files.get(&key).or_else(|| files.get(&format!("{key}/index.html")))
+    let key = raw.replace(std::path::MAIN_SEPARATOR, "/");
+    memory_file_key(files, &key)
 }
 
 /// The configured static roots of a process; `Clone` shares them.
@@ -144,7 +179,13 @@ impl StaticFiles {
     pub fn new(roots: Vec<(String, PathBuf)>) -> Result<Self, String> {
         let out: Vec<StaticRoot> = Self::validate(&roots)?
             .into_iter()
-            .map(|(origin, dir)| StaticRoot { origin, dir, files: Preloaded::default() })
+            .map(|(origin, dir)| {
+                let url = Url::parse(&origin).expect("validated tuple origin");
+                let scheme = url.scheme().to_owned();
+                let host = url.host_str().expect("tuple origin host").to_owned();
+                let port = url.port_or_known_default().expect("tuple origin port");
+                StaticRoot { origin, scheme, host, port, dir, files: Preloaded::default() }
+            })
             .collect();
         let roots = Arc::new(out);
         let reader = roots.clone();
@@ -192,25 +233,43 @@ impl StaticFiles {
 
     /// (files, bytes) held in memory across all roots; waits for the preload.
     pub fn preloaded(&self) -> (usize, usize) {
-        let maps: Vec<Arc<FileMap>> = self.roots.iter().map(|r| r.files.get()).collect();
+        let maps: Vec<&Arc<FileMap>> = self.roots.iter().map(|r| r.files.get()).collect();
         let files = maps.iter().map(|m| m.len()).sum();
         let bytes = maps.iter().flat_map(|m| m.values()).map(|f| f.body.len()).sum();
         (files, bytes)
+    }
+
+    fn find_root(&self, url: &Url) -> Option<&StaticRoot> {
+        if self.roots.is_empty() {
+            return None;
+        }
+        if url.scheme() != "blob" {
+            let scheme = url.scheme();
+            let host = url.host_str()?;
+            let port = url.port_or_known_default()?;
+            return self.roots.iter().find(|r| r.port == port && r.scheme == scheme && r.host == host);
+        }
+        let origin = url.origin();
+        if !matches!(origin, url::Origin::Tuple(..)) {
+            return None;
+        }
+        let origin = origin.ascii_serialization();
+        self.roots.iter().find(|r| r.origin == origin)
     }
 
     /// The in-memory file answering `url`, if any (same resolution rules as
     /// `resolve`, without touching the file system). A root's file that did
     /// not fit the preload budget is only found by `resolve`.
     pub fn lookup(&self, url: &Url, document: bool) -> Option<StaticMemoryHit> {
-        let origin = url.origin();
-        if !matches!(origin, url::Origin::Tuple(..)) {
-            return None;
-        }
-        let origin = origin.ascii_serialization();
-        let root = self.roots.iter().find(|r| r.origin == origin)?;
-        let relative = relative_path(url.path())?;
+        let root = self.find_root(url)?;
         let files = root.files.get();
-        if let Some(file) = memory_file(&files, &relative) {
+        let hit = if let Some(key) = fast_relative_key(url.path()) {
+            memory_file_key(files, key)
+        } else {
+            let relative = relative_path(url.path())?;
+            memory_file(files, &relative)
+        };
+        if let Some(file) = hit {
             return Some(StaticMemoryHit { file: file.clone(), spa_fallback: false });
         }
         if document && self.spa_fallback {
@@ -257,15 +316,31 @@ impl StaticFiles {
     /// The file answering `url`, if its origin has a root and a file exists.
     /// `document`: a navigation, eligible for the `index.html` fallback.
     pub fn resolve(&self, url: &Url, document: bool) -> Option<StaticHit> {
-        let origin = url.origin();
-        if !matches!(origin, url::Origin::Tuple(..)) {
+        let root = self.find_root(url)?;
+        // A file read at startup is answered without a file system call.
+        if let Some(key) = fast_relative_key(url.path()) {
+            if let Some(file) = root.files.ready().and_then(|files| memory_file_key(files, key)) {
+                return Some(StaticHit { path: file.path.clone(), spa_fallback: false });
+            }
+            let candidate = if key.is_empty() { root.dir.clone() } else { root.dir.join(key) };
+            let candidate = match std::fs::metadata(&candidate) {
+                Ok(meta) if meta.is_dir() => Some(candidate.join("index.html")).filter(|index| index.is_file()),
+                Ok(meta) if meta.is_file() => Some(candidate),
+                _ => None,
+            };
+            if let Some(candidate) = candidate {
+                return Some(StaticHit { path: candidate, spa_fallback: false });
+            }
+            if document && self.spa_fallback {
+                let index = root.dir.join("index.html");
+                if index.is_file() {
+                    return Some(StaticHit { path: index, spa_fallback: true });
+                }
+            }
             return None;
         }
-        let origin = origin.ascii_serialization();
-        let root = self.roots.iter().find(|r| r.origin == origin)?;
         let relative = relative_path(url.path())?;
-        // A file read at startup is answered without a file system call.
-        if let Some(file) = root.files.ready().as_deref().and_then(|files| memory_file(files, &relative)) {
+        if let Some(file) = root.files.ready().and_then(|files| memory_file(files, &relative)) {
             return Some(StaticHit { path: file.path.clone(), spa_fallback: false });
         }
         // One call for a path that has nothing (an API request on the same
@@ -291,8 +366,8 @@ impl StaticFiles {
 
 /// Reads every regular file under `dir` (symlinks followed) into memory, up
 /// to `budget` bytes; files that do not fit are left to disk.
-fn preload(dir: &Path, budget: usize) -> HashMap<String, Arc<StaticFile>> {
-    let mut files = HashMap::new();
+fn preload(dir: &Path, budget: usize) -> FileMap {
+    let mut files = FileMap::default();
     let mut used = 0usize;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {

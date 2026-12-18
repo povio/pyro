@@ -88,7 +88,6 @@ struct Descent<'a> {
     offset: &'a dyn Fn(u64) -> (f64, f64),
     shifting: bool,
     scale: f64,
-    transforms: FxHashMap<NodeId, (Affine, bool, bool)>,
     /// Never culled: shift sources, their ancestors, and the paths opened
     /// to out-of-flow boxes under the point.
     no_cull: FxHashSet<NodeId>,
@@ -107,6 +106,7 @@ struct Descent<'a> {
     /// is shown in the column where it lies ([`Geometry::transform`]), and none is culled (a
     /// box split by a column break has its parts in different columns).
     columns: FxHashSet<NodeId>,
+    columns_checked: FxHashSet<NodeId>,
     path: Vec<Path>,
     out: Vec<HitVisit>,
     order: u32,
@@ -118,23 +118,23 @@ struct Descent<'a> {
 /// of any element's box, consulted when `shifted` is not empty.
 #[derive(Default)]
 struct HitScratch {
-    transforms: FxHashMap<NodeId, (Affine, bool, bool)>,
     no_cull: FxHashSet<NodeId>,
     unions: FxHashMap<NodeId, Rect>,
     inline_growth: FxHashMap<NodeId, (f64, f64)>,
     rows: FxHashMap<NodeId, Rect>,
     columns: FxHashSet<NodeId>,
+    columns_checked: FxHashSet<NodeId>,
     path: Vec<Path>,
 }
 
 impl HitScratch {
     fn clear(&mut self) {
-        self.transforms.clear();
         self.no_cull.clear();
         self.unions.clear();
         self.inline_growth.clear();
         self.rows.clear();
         self.columns.clear();
+        self.columns_checked.clear();
         self.path.clear();
     }
 }
@@ -153,14 +153,6 @@ fn needs_item_order(doc: &BaseDocument, id: NodeId, children: &[NodeId]) -> bool
         })
     });
     ordered && children.iter().any(|&c| doc.get_node(c).is_some_and(|n| n.order() != 0))
-}
-
-/// The items of a flex or grid container `id`, in `children` (its DOM children), in order-modified document
-/// order (the stable sort by `order`): a no-op for any other box and while no child has an `order`.
-pub(crate) fn order_items(doc: &BaseDocument, id: NodeId, children: &mut [NodeId]) {
-    if needs_item_order(doc, id, children) {
-        children.sort_by_cached_key(|&c| doc.get_node(c).map_or(0, |n| n.order()));
-    }
 }
 
 pub(crate) fn candidates(
@@ -184,13 +176,13 @@ pub(crate) fn candidates(
         offset,
         shifting: !shifted.is_empty(),
         scale,
-        transforms: scratch.transforms,
         no_cull: scratch.no_cull,
         unions: scratch.unions,
         inline_growth: scratch.inline_growth,
         rows: scratch.rows,
         multicol: doc.has_multicol(),
         columns: scratch.columns,
+        columns_checked: scratch.columns_checked,
         path: scratch.path,
         out: Vec::new(),
         order: 0,
@@ -221,12 +213,12 @@ pub(crate) fn candidates(
     }
     let mut out = d.out;
     let returned = HitScratch {
-        transforms: d.transforms,
         no_cull: d.no_cull,
         unions: d.unions,
         inline_growth: d.inline_growth,
         rows: d.rows,
         columns: d.columns,
+        columns_checked: d.columns_checked,
         path: d.path,
     };
     let _ = HIT_SCRATCH.try_with(|s| {
@@ -243,47 +235,37 @@ impl Descent<'_> {
         self.transform_and_planes(id).map(|(t, fixed, _)| (t, fixed))
     }
 
+    fn mark_columns(&mut self, id: NodeId) -> bool {
+        if !self.columns_checked.insert(id) {
+            return self.columns.contains(&id);
+        }
+        let Some(p) = self.doc.get_node(id).and_then(|n| n.containing_block()) else {
+            return false;
+        };
+        let in_cols = self.mark_columns(p) || self.doc.get_node(p).is_some_and(|n| n.columns_with_axes().is_some());
+        if in_cols {
+            self.columns.insert(id);
+        }
+        in_cols
+    }
+
     /// [`Self::transform`], and whether a plane placed by its homography is on `id`'s
     /// containing-block chain (pyro, lane H2: its box is then where `Geometry::projective` puts it).
+    /// Delegates directly to `Geometry`'s persistent dense `TransformCache`.
+    #[inline]
     fn transform_and_planes(&mut self, id: NodeId) -> Option<(Affine, bool, bool)> {
-        if let Some(t) = self.transforms.get(&id) {
-            return Some(*t);
+        if self.multicol {
+            self.mark_columns(id);
         }
-        let node = self.doc.get_node(id)?;
-        if let Some(p) = node.containing_block().filter(|_| self.multicol) {
-            let (_, _, above) = self.transform_and_planes(p)?;
-            if self.columns.contains(&p) || self.doc.get_node(p)?.columns_with_axes().is_some() {
-                self.columns.insert(id);
-                let (t, fixed) = self.g.transform(self.doc, id)?;
-                let projective = above || node.plane_3d().is_some_and(geometry::is_projective_plane);
-                self.transforms.insert(id, (t, fixed, projective));
-                return Some((t, fixed, projective));
-            }
-        }
-        let (base, fixed, projective) = match node.containing_block() {
-            Some(p) => {
-                let (t, fixed, projective) = self.transform_and_planes(p)?;
-                let scroll = self.doc.get_node(p)?.scroll_offset();
-                (t * Affine::translate((-scroll.x, -scroll.y)), fixed, projective)
-            }
-            None => (Affine::IDENTITY, false, false),
-        };
-        let node = self.doc.get_node(id)?;
-        let fixed = fixed
-            || node.primary_styles().is_some_and(|s| s.clone_position() == style::computed_values::position::T::Fixed);
-        let projective = projective || node.plane_3d().is_some_and(geometry::is_projective_plane);
-        // Composed as `Geometry::transform` composes it (the placement first), to the bit.
-        let t = base * geometry::placement(self.doc, node, self.scale);
-        debug_assert_eq!(Some((t, fixed)), self.g.transform(self.doc, id), "memoized transform of {id:?}");
-        self.transforms.insert(id, (t, fixed, projective));
-        Some((t, fixed, projective))
+        self.g.transform_and_planes(self.doc, id)
     }
 
     /// pyro (lane H2): `local` (CSS px, `id`'s border box's coordinates) where paint draws it:
     /// through `t`, or through the homography of a plane drawn through a perspective on `id`'s
     /// containing-block chain.
-    fn placed(&mut self, id: NodeId, t: &Affine, local: Rect) -> Rect {
-        if self.transform_and_planes(id).is_some_and(|(_, _, projective)| projective) {
+    #[inline]
+    fn placed_with(&self, id: NodeId, t: &Affine, projective: bool, local: Rect) -> Rect {
+        if projective {
             if let Some(h) = self.g.projective(self.doc, id) {
                 return h.bbox(local).unwrap_or(Rect::ZERO);
             }
@@ -333,20 +315,34 @@ impl Descent<'_> {
     /// own box does in [`Self::visit`]: an out-of-flow cell, whose row does
     /// not hold it, was culled at a point in its gutters.
     fn bound(&mut self, id: NodeId) -> Option<(Rect, bool)> {
-        let (t, fixed) = self.transform(id)?;
+        let (t, fixed, projective) = self.transform_and_planes(id)?;
         let l = self.doc.physical_unrounded_layout(id);
         let node = self.doc.get_node(id)?;
-        let border = Rect::new(0.0, 0.0, l.size.width as f64, l.size.height as f64);
+        let gutters = if geometry::is_cell(self.doc, id) { geometry::cell_gutters(self.doc, id) } else { None };
+        Some((self.bound_with(id, node, &t, projective, l.size.width as f64, l.size.height as f64, gutters), fixed))
+    }
+
+    #[inline]
+    fn bound_with(
+        &self,
+        id: NodeId,
+        node: &blitz_dom::Node,
+        t: &Affine,
+        projective: bool,
+        w: f64,
+        h: f64,
+        gutters: Option<(f64, f64, f64)>,
+    ) -> Rect {
+        let border = Rect::new(0.0, 0.0, w, h);
         let local = border.union(node.hit_overflow().scale_from_origin(1.0 / self.scale));
-        // pyro (lane H2): both where a plane drawn through a perspective is and where its stand-in
-        // puts what is placed by it (inline fragments, table rows), as `Node::hit_bound_in_parent`.
-        let mut r = t.transform_rect_bbox(local).union(self.placed(id, &t, local));
-        if geometry::is_cell(self.doc, id) {
-            if let Some((gx, top, bottom)) = geometry::cell_gutters(self.doc, id) {
-                r = Rect::new(r.x0 - gx, r.y0 - top, r.x1 + gx, r.y1 + bottom);
-            }
+        let mut r = t.transform_rect_bbox(local);
+        if projective {
+            r = r.union(self.placed_with(id, t, true, local));
         }
-        Some((self.grown(r, &t), fixed))
+        if let Some((gx, top, bottom)) = gutters {
+            r = Rect::new(r.x0 - gx, r.y0 - top, r.x1 + gx, r.y1 + bottom);
+        }
+        self.grown(r, t)
     }
 
     fn visit(&mut self, id: NodeId) {
@@ -388,17 +384,19 @@ impl Descent<'_> {
             let l = self.doc.physical_unrounded_layout(id);
             let (w, h) = (l.size.width as f64, l.size.height as f64);
             // pyro (lane H2): a box in a plane drawn through a perspective is where paint draws it
-            // (`Self::placed`); pyro: a box in columns, the union of its pieces in them
+            // (`Self::placed_with`); pyro: a box in columns, the union of its pieces in them
             // (`Geometry::columns_box`). The order is `Geometry::laid_out`'s.
-            let mut own = match self.columns.contains(&id) && (!projective || node.plane_3d().is_some_and(geometry::is_projective_plane)) {
+            let mut own = match self.multicol
+                && self.columns.contains(&id)
+                && (!projective || node.plane_3d().is_some_and(geometry::is_projective_plane))
+            {
                 true => self.g.columns_hit_box(self.doc, id),
                 false => None,
             }
-            .unwrap_or_else(|| self.placed(id, &t, Rect::new(0.0, 0.0, w, h)));
-            if is_cell {
-                if let Some((gx, top, bottom)) = geometry::cell_gutters(self.doc, id) {
-                    own = Rect::new(own.x0 - gx, own.y0 - top, own.x1 + gx, own.y1 + bottom);
-                }
+            .unwrap_or_else(|| self.placed_with(id, &t, projective, Rect::new(0.0, 0.0, w, h)));
+            let gutters = if is_cell { geometry::cell_gutters(self.doc, id) } else { None };
+            if let Some((gx, top, bottom)) = gutters {
+                own = Rect::new(own.x0 - gx, own.y0 - top, own.x1 + gx, own.y1 + bottom);
             }
             let own = Rect::new(own.x0 - EPS, own.y0 - EPS, own.x1 + EPS, own.y1 + EPS);
             let p = self.point(fixed, shift);
@@ -407,17 +405,27 @@ impl Descent<'_> {
             // pyro: nor is a multi-column container's subtree: its hit bound (its strip's overflow
             // cut at the breaks, `resolve.rs`) missed content the scan of every box reached
             // (`hit_adversarial`'s interleaved-mutations page 26).
-            let in_columns = self.columns.contains(&id) || (self.multicol && node.columns_with_axes().is_some());
+            let in_columns =
+                self.multicol && (self.columns.contains(&id) || node.columns_with_axes().is_some());
             // The synthetic ::details-content slot has no pyro-dom node, so `offset`
             // cannot report the scroll/sticky shift its children inherit. Its unshifted
             // bound must not prune those children; their own boxes have real keys and
             // apply the correct shift below.
             let synthetic_shift = self.shifting && node.is_details_content_slot();
-            let cull = if in_columns || node.is_split_inline() || synthetic_shift { None } else { self.bound(id).map(|(r, _)| r) };
+            let cull = if in_columns || node.is_split_inline() || synthetic_shift {
+                None
+            } else {
+                Some(self.bound_with(id, node, &t, projective, w, h, gutters))
+            };
             let may_hit_text = (w == 0.0 || h == 0.0) && (node.flags.is_inline_root() || !node.anonymous_blocks.is_empty());
             (candidate || (may_hit_text && cull.is_none_or(|r| self.contains_any(&r, shift))), cull)
         } else if is_table_part {
-            match self.rows.get(&id).copied() {
+            let cached_row = if !self.multicol {
+                self.g.hit_table_cache.borrow().rows.get(&id).copied()
+            } else {
+                self.rows.get(&id).copied()
+            };
+            match cached_row {
                 // Both fixed states: the row's box takes its table's.
                 Some(r) => (self.contains_any(&r, shift), Some(r)),
                 // A row the table's grid does not know: nothing is culled.
@@ -438,7 +446,7 @@ impl Descent<'_> {
         self.path.push(Path { key, order, needed: false, reported: false });
         // pyro: a box a line clamp discarded (a float after the clamp point too) is not hit; its
         // place stays in the order (blitz-dom `NodeFlags::HIDDEN_BY_CLAMP`).
-        let candidate = candidate && !geometry::hidden_by_clamp(self.doc, id);
+        let candidate = candidate && !self.g.hidden_by_clamp_cached(self.doc, id);
         if candidate {
             if let (Some(key), Some(b)) = (key, self.g.element_box(self.doc, id)) {
                 if b.width > 0.0 || b.height > 0.0 {
@@ -456,7 +464,7 @@ impl Descent<'_> {
         for p_id in [node.interest_button(), node.picker()].into_iter().flatten() {
             let Some(p_node) = self.doc.get_node(p_id) else { continue };
             let visible = !p_node.hidden_by_anchor()
-                && !geometry::hidden_by_clamp(self.doc, p_id)
+                && !self.g.hidden_by_clamp_cached(self.doc, p_id)
                 && p_node.primary_styles().is_some_and(|s| {
                     !s.clone_display().is_none()
                         && matches!(s.clone_visibility(), style::computed_values::visibility::T::Visible)
@@ -465,13 +473,13 @@ impl Descent<'_> {
             if !visible {
                 continue;
             }
-            let Some((pt, pfixed, _)) = self.transform_and_planes(p_id) else { continue };
+            let Some((pt, pfixed, pproj)) = self.transform_and_planes(p_id) else { continue };
             let pl = self.doc.physical_unrounded_layout(p_id);
             let (pw, ph) = (pl.size.width as f64, pl.size.height as f64);
             if pw <= 0.0 && ph <= 0.0 {
                 continue;
             }
-            let pown = self.placed(p_id, &pt, Rect::new(0.0, 0.0, pw, ph));
+            let pown = self.placed_with(p_id, &pt, pproj, Rect::new(0.0, 0.0, pw, ph));
             let pown = Rect::new(pown.x0 - EPS, pown.y0 - EPS, pown.x1 + EPS, pown.y1 + EPS);
             let pp = self.point(pfixed, shift);
             if self.contains(&pown, pp) {
@@ -591,18 +599,13 @@ impl Descent<'_> {
     /// anonymous blocks).
     fn enter_inline_roots(&mut self, id: NodeId) {
         let Some(node) = self.doc.get_node(id) else { return };
-        let mut roots = Vec::new();
         if node.flags.is_inline_root() {
-            roots.push(id);
+            self.collect_unions(id, id);
         }
-        roots.extend(
-            node.anonymous_blocks
-                .iter()
-                .copied()
-                .filter(|&a| self.doc.get_node(a).is_some_and(|a| a.flags.is_inline_root())),
-        );
-        for root in roots {
-            self.collect_unions(root, id);
+        for &a in &node.anonymous_blocks {
+            if self.doc.get_node(a).is_some_and(|n| n.flags.is_inline_root()) {
+                self.collect_unions(a, id);
+            }
         }
     }
 
@@ -658,14 +661,23 @@ impl Descent<'_> {
         if !node.flags.is_table_root() {
             return;
         }
-        let Some(SpecialElementData::TableRoot(ctx)) = node.element_data().map(|e| &e.special_data) else { return };
-        let ctx = std::sync::Arc::clone(ctx);
-        let Some((t, _)) = self.transform(id) else { return };
         // pyro: a table in a multi-column container's strip may be cut across columns, its rows
         // shown in other columns than its origin's: they keep no bound (nothing is culled).
-        if self.columns.contains(&id) {
+        if self.multicol && self.columns.contains(&id) {
             return;
         }
+        if !self.multicol {
+            let gen = self.doc.root_node().tree().geometry_generation();
+            let scale_bits = self.scale.to_bits();
+            let mut cache = self.g.hit_table_cache.borrow_mut();
+            cache.reset_if_stale(gen, scale_bits);
+            if cache.entered.contains(&id) {
+                return;
+            }
+        }
+        let Some(SpecialElementData::TableRoot(ctx)) = node.element_data().map(|e| &e.special_data) else { return };
+        let ctx = std::sync::Arc::clone(ctx);
+        let Some((t, _, projective)) = self.transform_and_planes(id) else { return };
         let doc = self.doc;
         let scale = self.scale;
         let mut extents: Vec<Rect> =
@@ -687,11 +699,12 @@ impl Descent<'_> {
                 }
             }
         }
-        let base = geometry::table_gutter_base(doc, id);
+        let base = self.g.table_gutter_base_cached(doc, id);
         let mut groups: FxHashMap<NodeId, Rect> = FxHashMap::default();
+        let mut row_entries: Vec<(NodeId, Rect)> = Vec::with_capacity(ctx.rows.len());
         for (row, extent) in ctx.rows.iter().zip(extents) {
             if extent.width() <= 0.0 && extent.height() <= 0.0 {
-                self.rows.insert(row.node_id, Rect::ZERO);
+                row_entries.push((row.node_id, Rect::ZERO));
                 continue;
             }
             let (gx, top, bottom) =
@@ -699,13 +712,24 @@ impl Descent<'_> {
             let local = extent.scale_from_origin(1.0 / scale);
             let local = Rect::new(local.x0 - gx, local.y0 - top, local.x1 + gx, local.y1 + bottom);
             // pyro (lane H2): in a plane drawn through a perspective, where it is drawn too.
-            let placed = t.transform_rect_bbox(local).union(self.placed(id, &t, local));
+            let mut placed = t.transform_rect_bbox(local);
+            if projective {
+                placed = placed.union(self.placed_with(id, &t, true, local));
+            }
             let r = self.grown(placed, &t);
-            self.rows.insert(row.node_id, r);
+            row_entries.push((row.node_id, r));
             if let Some(g) = row.group {
                 groups.entry(g).and_modify(|u| *u = u.union(r)).or_insert(r);
             }
         }
-        self.rows.extend(groups);
+        if !self.multicol {
+            let mut cache = self.g.hit_table_cache.borrow_mut();
+            cache.entered.insert(id);
+            cache.rows.extend(row_entries);
+            cache.rows.extend(groups);
+        } else {
+            self.rows.extend(row_entries);
+            self.rows.extend(groups);
+        }
     }
 }

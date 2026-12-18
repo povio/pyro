@@ -330,7 +330,8 @@ pub(crate) fn float_bands(
     if height <= 0.0 {
         return None;
     }
-    Some(path_bands(&path, size.0 as f64, height, shape_margin, even_odd(style)))
+    let interior_horizontal = matches!(style.get_box().shape_outside, ShapeOutside::Box(_));
+    Some(path_bands(&path, size.0 as f64, height, shape_margin, even_odd(style), interior_horizontal))
 }
 
 /// Whether the float area's shape fills by the even-odd rule (`polygon()`, `path()`, `shape()`).
@@ -444,14 +445,29 @@ fn flatten_segment(seg: kurbo::PathSeg, region: Rect, tolerance: f64, depth: u32
 /// `width` by `height`) grown by `shape_margin`, as [`Band`]s of 1px (at most 2,000 of them).
 /// The area is clipped to the margin box before each row's extent is taken: pieces of it wholly
 /// outside the box take nothing, even with pieces on both sides of it.
-fn path_bands(path: &BezPath, width: f64, height: f64, shape_margin: f64, even_odd: bool) -> Vec<Band> {
+fn path_bands(
+    path: &BezPath,
+    width: f64,
+    height: f64,
+    shape_margin: f64,
+    even_odd: bool,
+    interior_horizontal: bool,
+) -> Vec<Band> {
     let m = shape_margin;
     let region = Rect::new(-m - 1.0, -m - 1.0, width + m + 1.0, height + m + 1.0);
     let edges = path_edges(path, region);
     let top = |e: &(Point, Point)| e.0.y.min(e.1.y);
     let bottom = |e: &(Point, Point)| e.0.y.max(e.1.y);
-    let shape_y0 = edges.iter().map(top).fold(f64::INFINITY, f64::min);
-    let shape_y1 = edges.iter().map(bottom).fold(f64::NEG_INFINITY, f64::max);
+    let interior_y = if interior_horizontal && !edges.is_empty() {
+        let (mut sy0, mut sy1) = (f64::INFINITY, f64::NEG_INFINITY);
+        for e in &edges {
+            sy0 = sy0.min(top(e));
+            sy1 = sy1.max(bottom(e));
+        }
+        Some((sy0, sy1))
+    } else {
+        None
+    };
     // The edges by their top, swept down the rows: each row looks only at the edges in it.
     let mut order: Vec<usize> = (0..edges.len()).filter(|&i| bottom(&edges[i]) + m >= 0.0).collect();
     order.sort_by(|&i, &j| top(&edges[i]).total_cmp(&top(&edges[j])));
@@ -482,8 +498,8 @@ fn path_bands(path: &BezPath, width: f64, height: f64, shape_margin: f64, even_o
             let (a, b) = edges[i];
             let mirror = |p: Point| Point::new(-p.x, p.y);
             if let (Some(r), Some(l)) = (
-                edge_max_x(a, b, y, y1, m, shape_y0, shape_y1),
-                edge_max_x(mirror(a), mirror(b), y, y1, m, shape_y0, shape_y1),
+                edge_max_x(a, b, y, y1, m, interior_y),
+                edge_max_x(mirror(a), mirror(b), y, y1, m, interior_y),
             ) {
                 take(-l, r);
             }
@@ -522,7 +538,14 @@ fn path_bands(path: &BezPath, width: f64, height: f64, shape_margin: f64, even_o
 /// The rightmost x of the points within `m` of the edge `a`-`b` whose y is in the row `y0..y1`
 /// (`None`: none is). With no margin an edge only touching the row's top or bottom is not in it,
 /// nor is a horizontal edge (the area has no height there; the other edges bound it).
-fn edge_max_x(a: Point, b: Point, y0: f64, y1: f64, m: f64, shape_y0: f64, shape_y1: f64) -> Option<f64> {
+fn edge_max_x(
+    a: Point,
+    b: Point,
+    y0: f64,
+    y1: f64,
+    m: f64,
+    interior_horizontal: Option<(f64, f64)>,
+) -> Option<f64> {
     let (top, bottom) = if a.y <= b.y { (a, b) } else { (b, a) };
     let dy = bottom.y - top.y;
     let horizontal = dy.abs() < 1e-9;
@@ -530,13 +553,14 @@ fn edge_max_x(a: Point, b: Point, y0: f64, y1: f64, m: f64, shape_y0: f64, shape
     let x_at = |y: f64| if horizontal { top.x.max(bottom.x) } else { top.x + k * (y - top.y) };
     let mut best: Option<f64> = None;
     let mut take = |v: f64| best = Some(best.map_or(v, |b: f64| b.max(v)));
-    // The part of the edge in the row. A horizontal edge strictly inside the shape's vertical
-    // extent (such as a `notch` corner's midpoint step) is included in the row it touches.
-    let interior_horizontal = horizontal && top.y > shape_y0 + 1e-6 && top.y < shape_y1 - 1e-6 && top.y >= y0 && top.y <= y1;
     let inside = if m > 0.0 {
         bottom.y >= y0 && top.y <= y1
+    } else if horizontal {
+        interior_horizontal.is_some_and(|(sy0, sy1)| {
+            top.y > sy0 + 1e-9 && top.y < sy1 - 1e-9 && bottom.y >= y0 && top.y <= y1
+        })
     } else {
-        interior_horizontal || (!horizontal && bottom.y > y0 && top.y < y1)
+        bottom.y > y0 && top.y < y1
     };
     if inside {
         let (from, to) = (top.y.max(y0), bottom.y.min(y1));

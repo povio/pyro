@@ -263,10 +263,7 @@ impl LineHeight {
             Self::Absolute(value) => value,
             Self::FontSizeRelative(value) => value * font_size,
             Self::MetricsRelative(value) if quantum > 0. => {
-                (round_to(metrics.ascent, quantum)
-                    + round_to(metrics.descent, quantum)
-                    + round_to(metrics.leading, quantum))
-                    * value
+                round_to(metrics.ascent + metrics.descent + metrics.leading, quantum) * value
             }
             Self::MetricsRelative(value) => {
                 (metrics.ascent + metrics.descent + metrics.leading) * value

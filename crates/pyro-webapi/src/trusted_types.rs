@@ -406,7 +406,7 @@ pub fn javascript_url_script(s: &Scope<'_>, page: &Rc<PageDom>, source: &str) ->
             if script != source && !parses_as_javascript_url(&script) {
                 match sink_violation(s, page, "Location href", source) {
                     Ok(true) => return None,
-                    Ok(false) => {}
+                    Ok(false) => return Some(source.to_owned()),
                     Err(e) => {
                         s.report_exception(&e);
                         return None;
@@ -839,6 +839,15 @@ fn report(
     Ok(())
 }
 
+/// Trusted Types `tt-policy-name` ABNF:
+/// `1*( ALPHA / DIGIT / "-" / "#" / "=" / "_" / "/" / "@" / "." / "%" )`.
+fn is_valid_tt_policy_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'#' | b'=' | b'_' | b'/' | b'@' | b'.' | b'%'))
+}
+
 /// CSP "Should Trusted Type policy creation be blocked by Content Security Policy?": each policy's `trusted-types`
 /// directive must list `name` (or `*`) and, for a name already created, `'allow-duplicates'`. A violation is
 /// reported to every policy it violates; whether an enforced one blocks.
@@ -848,7 +857,7 @@ fn policy_creation_blocked(s: &Scope<'_>, page: &Rc<PageDom>, name: &str, duplic
         let directives = directives_of(&policy.text);
         let Some(directive) = directives.iter().find(|d| d.name == "trusted-types") else { continue };
         let allows_duplicates = directive.value.iter().any(|v| v.eq_ignore_ascii_case("'allow-duplicates'"));
-        let names_it = directive.value.iter().any(|v| v == "*" || v == name);
+        let names_it = directive.value.iter().any(|v| v == "*" || (is_valid_tt_policy_name(v) && v == name));
         if (duplicate && !allows_duplicates) || !names_it {
             report(s, page, &policy, "trusted-types", "trusted-types-policy", &clipped(name))?;
             if !policy.report_only {
@@ -992,5 +1001,15 @@ mod tests {
         assert!(!parses_as_javascript_url("//make:invalid/"));
         assert!(parses_as_javascript_url("executeJavaScript();"));
         assert!(parses_as_javascript_url("//make/valid"));
+    }
+
+    #[test]
+    fn policy_name_grammar_matches_trusted_types_abnf() {
+        assert!(is_valid_tt_policy_name("policy-name=1_/@.%#"));
+        assert!(!is_valid_tt_policy_name(""));
+        assert!(!is_valid_tt_policy_name("policy*name"));
+        assert!(!is_valid_tt_policy_name("policy$name"));
+        assert!(!is_valid_tt_policy_name("policy?name"));
+        assert!(!is_valid_tt_policy_name("policy!name"));
     }
 }

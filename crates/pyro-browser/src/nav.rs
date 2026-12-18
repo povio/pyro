@@ -281,6 +281,8 @@ pub struct HistoryEntry {
 
 struct NavState {
     url: String,
+    parsed_url: Option<Url>,
+    origin_ascii: String,
     entries: Vec<Entry>,
     index: usize,
     doc_seq: u64,
@@ -326,6 +328,16 @@ struct Activation {
 }
 
 impl NavState {
+    fn set_url(&mut self, url: String) {
+        let parsed = Url::parse(&url).ok();
+        self.origin_ascii = match parsed.as_ref().map(|u| u.origin()) {
+            Some(o @ url::Origin::Tuple(..)) => o.ascii_serialization(),
+            Some(url::Origin::Opaque(_)) => "null".into(),
+            None => String::new(),
+        };
+        self.parsed_url = parsed;
+        self.url = url;
+    }
     fn next_entry_id(&mut self) -> u64 {
         self.entry_seq += 1;
         self.entry_seq
@@ -567,6 +579,8 @@ impl PageNav {
             sched,
             state: RefCell::new(NavState {
                 url: "about:blank".into(),
+                parsed_url: Url::parse("about:blank").ok(),
+                origin_ascii: "null".into(),
                 entries: Vec::new(),
                 index: 0,
                 doc_seq: 0,
@@ -617,6 +631,11 @@ impl PageNav {
 
     pub fn url(&self) -> String {
         self.state.borrow().url.clone()
+    }
+
+    /// Calls `f` with the borrowed current URL string without cloning it.
+    pub fn with_url<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        f(&self.state.borrow().url)
     }
 
     /// The step of the page's first (top-level) frame's entry that covers `current`: its last
@@ -934,7 +953,7 @@ impl PageNav {
         }
         st.entries = entries;
         st.index = target_index;
-        st.url = target_entry.url.clone();
+        st.set_url(target_entry.url.clone());
         st.state_version += 1;
         drop(st);
         if assign_doc {
@@ -977,7 +996,7 @@ impl PageNav {
             });
             st.index = index;
             st.doc_seq = restored.doc;
-            st.url = restored.url.clone();
+            st.set_url(restored.url.clone());
             st.state_version += 1;
             st.activation = Some(Activation {
                 ty: "traverse",
@@ -1005,7 +1024,7 @@ impl PageNav {
         }
     }
 
-    fn notify_navigation_hooks(&self, kind: &str) {
+    pub(crate) fn notify_navigation_hooks(&self, kind: &str) {
         if self.navigation_hooks.borrow().is_empty() {
             return;
         }
@@ -1099,8 +1118,14 @@ impl PageNav {
         let keeps_push = self.push_same_url.take();
         let same_url = !keeps_push && st.entries.get(st.index).is_some_and(|e| e.url == entry_url);
         let replaces = matches!(history, HistoryHandling::Replace) || same_url;
+        let same_origin_replace = st.entries.get(st.index).is_some_and(|current| {
+            Url::parse(&current.url)
+                .ok()
+                .zip(Url::parse(entry_url).ok())
+                .is_some_and(|(a, b)| a.origin() == b.origin() && (a.origin().is_tuple() || current.url == entry_url))
+        });
         let key = match st.entries.get(st.index) {
-            Some(current) if replaces => current.key,
+            Some(current) if replaces && same_origin_replace => current.key,
             _ => st.next_entry_id(),
         };
         let current_step = match st.entries.get(st.index) {
@@ -1179,7 +1204,7 @@ impl PageNav {
                 }
             }
         }
-        st.url = url.to_string();
+        st.set_url(url.to_string());
         // `from` is null across origins (and for an opaque origin such as about:blank's): the
         // Navigation API shows only the same-origin entries around the current one.
         let prerender_from = st.prerender_from.take();
@@ -1402,7 +1427,7 @@ impl PageNav {
             st.entry_seq = seq;
             st.initial = false;
             st.first_blank = false;
-            st.url = url.to_string();
+            st.set_url(url.to_string());
             let origin = |url: &str| Url::parse(url).ok().map(|u| u.origin());
             let here = origin(&entry.url);
             let from = left.as_ref().filter(|left| here.as_ref().is_some_and(|o| o.is_tuple()) && origin(&left.url) == here);
@@ -1774,14 +1799,14 @@ impl PageNav {
     }
 
     fn set_url_sync(&self, url: &str) {
-        self.state.borrow_mut().url = url.to_string();
+        self.state.borrow_mut().set_url(url.to_string());
         if let Some((dom, doc)) = self.document.borrow().as_ref() {
             let _ = dom.borrow_mut().set_document_url(*doc, url);
         }
     }
 
     fn set_url_sync_preserving_target(&self, url: &str) {
-        self.state.borrow_mut().url = url.to_string();
+        self.state.borrow_mut().set_url(url.to_string());
         if let Some((dom, doc)) = self.document.borrow().as_ref() {
             let _ = dom.borrow_mut().set_document_url_preserving_target(*doc, url);
         }
@@ -1975,6 +2000,7 @@ impl PageNav {
         // for: a navigation started before the task runs (a link's default action after its onclick set
         // `location = "javascript:..."`) supersedes it, and nothing is evaluated.
         let asked = self.page_dom.borrow().upgrade().map(|dom| dom.navigation_started());
+        self.navigation_stopped();
         self.queue_javascript_url();
         self.sched.post(TaskSource::Navigation, move |b| {
             let Some(key) = b.page(page).and_then(|p| p.frames.key(&frame_id)) else { return };
@@ -2028,7 +2054,7 @@ impl PageNav {
         });
     }
 
-    fn navigate(&self, url: String, history: HistoryHandling) {
+    pub(crate) fn navigate(&self, url: String, history: HistoryHandling) {
         self.navigate_from(url, history, NavSource::default());
     }
 
@@ -2737,12 +2763,15 @@ impl PageNav {
         let frame_id = self.frame_id.clone();
         self.sched.post(TaskSource::Navigation, move |b| {
             let Some(page) = b.page(page).and_then(|p| p.frames.key(&frame_id)) else { return };
-            let Some(p) = b.doc(page) else { return };
-            // Only for the document that navigated.
-            if p.nav.state.borrow().doc_seq != document {
-                return;
-            }
-            if let Some(dom) = p.main_frame.page_dom.clone() {
+            let dom = {
+                let Some(p) = b.doc(page) else { return };
+                // Only for the document that navigated.
+                if p.nav.state.borrow().doc_seq != document {
+                    return;
+                }
+                p.main_frame.page_dom.clone()
+            };
+            if let Some(dom) = dom {
                 pyro_webapi::lifecycle::hashchange(&dom, &old_url, &new_url);
             }
         });
@@ -2762,11 +2791,8 @@ impl PageNav {
     fn state_value<'s>(nav: &Rc<PageNav>, s: &Scope<'s>) -> JsResult<Value<'s>> {
         const VALUE: &str = "lpHistoryState";
         const VERSION: &str = "lpHistoryStateVersion";
-        let version = {
-            let st = nav.state.borrow();
-            st.entries.get(st.index).map_or(0, |e| e.id) as f64
-        };
-        let history = s.wrap::<History>(nav.clone(), Some(pyro_js::IdentityKey(crate::window::KEY_HISTORY, 0)))?;
+        let version = nav.state.borrow().state_version as f64;
+        let history = crate::window::history_object(s, nav)?;
         if let (Some(v), Some(cached)) = (s.get_hidden(history, VERSION)?, s.get_hidden(history, VALUE)?) {
             if v.to_number().ok() == Some(version) {
                 return Ok(cached);
@@ -3559,6 +3585,39 @@ fn assign(s: &Scope<'_>, nav: &PageNav, input: Value<'_>, replace: bool) -> JsRe
     if !nav.fully_active() || !is_current_document(s, nav) {
         return Ok(());
     }
+    // HTML "allowed by sandboxing to navigate": a sandboxed source frame may not navigate another
+    // frame's popup (only its own permitted sandboxed navigator) or disallowed ancestor/top.
+    if let (Some((source_host, source_key)), Some(win)) = (
+        crate::frames::incumbent_window(),
+        s.global_data::<crate::window::Window>(),
+    ) {
+        if let (Some(target_host), Some(target_key)) = (win.frame_host(), win.frame_key()) {
+            let activation = source_host
+                .frame(source_key)
+                .and_then(|f| f.page_dom)
+                .is_some_and(|d| d.has_transient_activation());
+            let allowed = if Rc::ptr_eq(&source_host, &target_host) {
+                source_host.allowed_by_sandboxing(source_key, target_key, activation)
+            } else {
+                let is_permitted_navigator = target_key.child.is_none()
+                    && target_host
+                        .opener
+                        .borrow()
+                        .as_ref()
+                        .and_then(|w| w.upgrade())
+                        .is_some_and(|h| Rc::ptr_eq(&h, &source_host))
+                    && target_host.opener_frame.get() == Some(source_key);
+                is_permitted_navigator
+                    || !source_host.with_frame(source_key, |f| f.sandbox.navigation_blocked).unwrap_or(false)
+            };
+            if !allowed {
+                return Err(JsError::dom(
+                    "SecurityError",
+                    "The frame attempting navigation is sandboxed and is not allowed to navigate this frame.",
+                ));
+            }
+        }
+    }
     let target = parse_location(nav, input)?;
     // HTML "navigate": a navigable whose active document's unload counter is above 0 (its
     // `beforeunload`, `pagehide` or `unload` listeners are running) ignores the navigation, so
@@ -3732,18 +3791,82 @@ pub(crate) fn is_current_document(s: &Scope<'_>, nav: &PageNav) -> bool {
 
 /// The URL a Location of the realm `s` runs in reports: the frame's while this realm's document is the one it
 /// shows, else that document's own (what `document.URL` still says).
-fn location_url(s: &Scope<'_>, nav: &PageNav) -> String {
+fn with_location_url<R>(s: &Scope<'_>, nav: &PageNav, f: impl FnOnce(&str) -> R) -> R {
     if is_current_document(s, nav) {
-        return nav.url();
+        return f(&nav.state.borrow().url);
     }
-    let Some(window) = s.global_data::<crate::Window>() else { return "about:blank".into() };
+    let Some(window) = s.global_data::<crate::Window>() else { return f("about:blank") };
     let page = pyro_webapi::WindowHost::page(window);
     let dom = page.dom.borrow();
-    dom.document_data(page.document()).ok().map_or_else(|| "about:blank".into(), |d| d.url.to_string())
+    match dom.document_data(page.document()) {
+        Ok(d) => f(&d.url),
+        Err(_) => f("about:blank"),
+    }
 }
 
-fn url_part(s: &Scope<'_>, nav: &PageNav, f: impl Fn(&Url) -> String) -> String {
-    Url::parse(&location_url(s, nav)).map(|u| f(&u)).unwrap_or_default()
+/// Evaluates `f` against the parsed URL and cached serialized origin of the Location's document
+/// without cloning or re-parsing on the active-document fast path.
+fn with_location_parsed<R>(
+    s: &Scope<'_>,
+    nav: &PageNav,
+    default: R,
+    f: impl FnOnce(&Url, Option<&str>) -> R,
+) -> R {
+    if is_current_document(s, nav) {
+        let st = nav.state.borrow();
+        return match st.parsed_url.as_ref() {
+            Some(u) => f(u, Some(&st.origin_ascii)),
+            None => default,
+        };
+    }
+    let Some(window) = s.global_data::<crate::Window>() else {
+        return Url::parse("about:blank").map(|u| f(&u, None)).unwrap_or(default);
+    };
+    let page = pyro_webapi::WindowHost::page(window);
+    let dom = page.dom.borrow();
+    let url_str = dom.document_data(page.document()).ok().map_or("about:blank", |d| &d.url);
+    Url::parse(url_str).map(|u| f(&u, None)).unwrap_or(default)
+}
+
+#[inline]
+fn url_protocol_str(u: &Url) -> std::borrow::Cow<'static, str> {
+    match u.scheme() {
+        "https" => std::borrow::Cow::Borrowed("https:"),
+        "http" => std::borrow::Cow::Borrowed("http:"),
+        "about" => std::borrow::Cow::Borrowed("about:"),
+        "file" => std::borrow::Cow::Borrowed("file:"),
+        "data" => std::borrow::Cow::Borrowed("data:"),
+        "blob" => std::borrow::Cow::Borrowed("blob:"),
+        other => std::borrow::Cow::Owned(format!("{other}:")),
+    }
+}
+
+#[inline]
+fn url_host_slice(u: &Url) -> &str {
+    if u.host_str().is_none() {
+        return "";
+    }
+    if u.port().is_some() {
+        &u[url::Position::BeforeHost..url::Position::AfterPort]
+    } else {
+        u.host_str().unwrap_or("")
+    }
+}
+
+#[inline]
+fn url_search_slice(u: &Url) -> &str {
+    match u.query() {
+        Some(q) if !q.is_empty() => &u[url::Position::AfterPath..url::Position::AfterQuery],
+        _ => "",
+    }
+}
+
+#[inline]
+fn url_hash_slice(u: &Url) -> &str {
+    match u.fragment() {
+        Some(f) if !f.is_empty() => &u[url::Position::AfterQuery..url::Position::AfterFragment],
+        _ => "",
+    }
 }
 
 /// A Location setter: `change` edits a copy of the URL and says whether to
@@ -3816,8 +3939,8 @@ impl JsClass for Location {
         // HTML: Location's [[SetPrototypeOf]] is SetImmutablePrototype and its [[PreventExtensions]]
         // fails (WPT the-location-interface/location-prototype-setting-same-origin.html).
         def.immutable_prototype();
-        def.accessor("href", |s, n| Ok(s.string(&location_url(s, n))), |s, n, v| assign(s, n, v, false));
-        def.pure_method("toString", 0, |s, n, _a| Ok(s.string(&location_url(s, n))));
+        def.accessor("href", |s, n| Ok(with_location_url(s, n, |u| s.string(u))), |s, n, v| assign(s, n, v, false));
+        def.pure_method("toString", 0, |s, n, _a| Ok(with_location_url(s, n, |u| s.string(u))));
         def.method("assign", 1, |s, n, a| {
             a.require(1, "assign")?;
             assign(s, n, a.get(0), false)?;
@@ -3842,14 +3965,17 @@ impl JsClass for Location {
         });
         def.getter_this("ancestorOrigins", ancestor_origins);
         def.getter("origin", |s, n| {
-            Ok(s.string(&url_part(s, n, |u| match u.origin() {
-                o @ url::Origin::Tuple(..) => o.ascii_serialization(),
-                url::Origin::Opaque(_) => "null".into(),
-            })))
+            Ok(with_location_parsed(s, n, s.string(""), |u, cached| match cached {
+                Some(origin) => s.string(origin),
+                None => match u.origin() {
+                    o @ url::Origin::Tuple(..) => s.string(&o.ascii_serialization()),
+                    url::Origin::Opaque(_) => s.string("null"),
+                },
+            }))
         });
         def.accessor(
             "protocol",
-            |s, n| Ok(s.string(&url_part(s, n, |u| format!("{}:", u.scheme())))),
+            |s, n| Ok(with_location_parsed(s, n, s.string(""), |u, _| s.string(&url_protocol_str(u)))),
             |s, n, v| {
                 let value = v.to_string()?;
                 set_url_part(s, n, |u| {
@@ -3874,13 +4000,7 @@ impl JsClass for Location {
         );
         def.accessor(
             "host",
-            |s, n| {
-                Ok(s.string(&url_part(s, n, |u| match (u.host_str(), u.port()) {
-                    (Some(h), Some(p)) => format!("{h}:{p}"),
-                    (Some(h), None) => h.to_string(),
-                    _ => String::new(),
-                })))
-            },
+            |s, n| Ok(with_location_parsed(s, n, s.string(""), |u, _| s.string(url_host_slice(u)))),
             |s, n, v| {
                 let value = v.to_string()?;
                 set_url_part(s, n, |u| Ok(!u.cannot_be_a_base() && url::quirks::set_host(u, &value).is_ok()))
@@ -3888,7 +4008,7 @@ impl JsClass for Location {
         );
         def.accessor(
             "hostname",
-            |s, n| Ok(s.string(&url_part(s, n, |u| u.host_str().unwrap_or("").to_string()))),
+            |s, n| Ok(with_location_parsed(s, n, s.string(""), |u, _| s.string(u.host_str().unwrap_or("")))),
             |s, n, v| {
                 let value = v.to_string()?;
                 set_url_part(s, n, |u| Ok(!u.cannot_be_a_base() && url::quirks::set_hostname(u, &value).is_ok()))
@@ -3896,7 +4016,12 @@ impl JsClass for Location {
         );
         def.accessor(
             "port",
-            |s, n| Ok(s.string(&url_part(s, n, |u| u.port().map(|p| p.to_string()).unwrap_or_default()))),
+            |s, n| {
+                Ok(with_location_parsed(s, n, s.string(""), |u, _| match u.port() {
+                    Some(_) => s.string(&u[url::Position::BeforePort..url::Position::AfterPort]),
+                    None => s.string(""),
+                }))
+            },
             |s, n, v| {
                 let value = v.to_string()?;
                 set_url_part(s, n, |u| {
@@ -3910,7 +4035,7 @@ impl JsClass for Location {
         );
         def.accessor(
             "pathname",
-            |s, n| Ok(s.string(&url_part(s, n, |u| u.path().to_string()))),
+            |s, n| Ok(with_location_parsed(s, n, s.string(""), |u, _| s.string(u.path()))),
             |s, n, v| {
                 let value = v.to_string()?;
                 set_url_part(s, n, |u| {
@@ -3924,12 +4049,7 @@ impl JsClass for Location {
         );
         def.accessor(
             "search",
-            |s, n| {
-                Ok(s.string(&url_part(s, n, |u| match u.query() {
-                    Some(q) if !q.is_empty() => format!("?{q}"),
-                    _ => String::new(),
-                })))
-            },
+            |s, n| Ok(with_location_parsed(s, n, s.string(""), |u, _| s.string(url_search_slice(u)))),
             |s, n, v| {
                 let value = v.to_string()?;
                 set_url_part(s, n, |u| {
@@ -3940,12 +4060,7 @@ impl JsClass for Location {
         );
         def.accessor(
             "hash",
-            |s, n| {
-                Ok(s.string(&url_part(s, n, |u| match u.fragment() {
-                    Some(f) if !f.is_empty() => format!("#{f}"),
-                    _ => String::new(),
-                })))
-            },
+            |s, n| Ok(with_location_parsed(s, n, s.string(""), |u, _| s.string(url_hash_slice(u)))),
             |s, n, v| {
                 let h = v.to_string()?;
                 if !n.fully_active() || !is_current_document(s, n) {
@@ -3973,9 +4088,6 @@ impl JsClass for History {
     type Parent = NoParent;
 
     fn define(def: &mut ClassDef<Self>) {
-        // Browsers accept an unbound receiver here; TanStack History calls
-        // `(push ? history.pushState : history.replaceState)(state, "", url)`.
-        def.global_receiver(|s| s.global_data::<crate::Window>().map(|w| w.nav()));
         def.getter("length", |s, n| {
             require_fully_active(s, n, "length")?;
             Ok(s.number(n.history_length() as f64))
@@ -4638,7 +4750,7 @@ pub(crate) fn observer_module<'s>(
 /// History object (one per realm).
 pub(crate) fn navigation_module<'s>(s: &Scope<'s>, nav: &Rc<PageNav>) -> JsResult<pyro_js::Object<'s>> {
     const KEY: &str = "lpNavigation";
-    let history = s.wrap::<History>(nav.clone(), Some(pyro_js::IdentityKey(crate::window::KEY_HISTORY, 0)))?;
+    let history = crate::window::history_object(s, nav)?;
     if let Some(module) = s.get_hidden(history, KEY)?.and_then(|v| v.as_object()) {
         return Ok(module);
     }

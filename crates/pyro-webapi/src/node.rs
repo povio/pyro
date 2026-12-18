@@ -831,7 +831,11 @@ fn define_parent_node<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
             let focused = dom.focused(n.page().document()).ok().flatten();
             focused.is_some_and(|f| dom.contains(c, f).unwrap_or(false))
         };
+        let sel_before = crate::editing::selection_endpoints(n.page());
         n.page().dom.borrow_mut().move_before(n.id, c, r).js()?;
+        if let Some((old_start, old_end)) = sel_before {
+            crate::editing::snap_selection_after_move_before(n.page(), c, old_start, old_end);
+        }
         if n.page().hovered().is_some() {
             n.page().hover_dirty_on_frame.set(true);
         }
@@ -1841,37 +1845,52 @@ impl JsClass for Element {
             a.require(2, "Element.setAttribute")?;
             let (name, value_arg) = (a.get(0), a.get(1));
             let name = n.page().names.arg(s, &name)?;
-            let trusted = crate::trusted_types::attribute_value(s, n.page(), n.id, &setattribute_local(n, name.text()), None, value_arg)?;
-            let value_cow;
-            let value: &str = if let Some(t) = trusted {
-                value_cow = std::borrow::Cow::Owned(t);
-                n.page().dom.borrow_mut().set_attribute(n.id, name.text(), &value_cow).js()?;
-                &value_cow
-            } else {
-                match DomText::from_value(value_arg)? {
-                    DomText::Wtf16(u) => {
-                        n.page().dom.borrow_mut().set_attribute_wtf16(n.id, name.text(), &u).js()?;
-                        value_cow = std::borrow::Cow::Owned(String::from_utf16_lossy(&u));
-                        &value_cow
-                    }
-                    DomText::Utf8(str_val) => {
-                        match &name {
-                            NameArg::Name(name) => n.page().dom.borrow_mut().set_attribute_named(n.id, name, &str_val),
-                            NameArg::Text(name) => n.page().dom.borrow_mut().set_attribute(n.id, name, &str_val),
-                        }
-                        .js()?;
-                        value_cow = std::borrow::Cow::Owned(str_val);
-                        &value_cow
-                    }
+            let name_text = name.text();
+            let trusted = crate::trusted_types::attribute_value(s, n.page(), n.id, &setattribute_local(n, name_text), None, value_arg)?;
+            let is_handler = name_text.len() >= 2
+                && name_text.as_bytes()[0].eq_ignore_ascii_case(&b'o')
+                && name_text.as_bytes()[1].eq_ignore_ascii_case(&b'n');
+            if let Some(t) = trusted {
+                n.page().dom.borrow_mut().set_attribute(n.id, name_text, &t).js()?;
+                if is_handler {
+                    handler_attribute_changed(s, n, name_text, Some(&t))?;
                 }
-            };
-            if (name.text().eq_ignore_ascii_case("src") || name.text().eq_ignore_ascii_case("srcset"))
+            } else {
+                with_dom_text(value_arg, |dom_text| {
+                    match dom_text {
+                        DomTextRef::Wtf16(u) => {
+                            n.page().dom.borrow_mut().set_attribute_wtf16(n.id, name_text, u).js()?;
+                            if is_handler {
+                                let lossy = String::from_utf16_lossy(u);
+                                handler_attribute_changed(s, n, name_text, Some(&lossy))?;
+                            }
+                        }
+                        DomTextRef::Utf8(str_val) => {
+                            match &name {
+                                NameArg::Name(name) => n.page().dom.borrow_mut().set_attribute_named(n.id, name, str_val),
+                                NameArg::Text(name) => n.page().dom.borrow_mut().set_attribute(n.id, name, str_val),
+                            }
+                            .js()?;
+                            if is_handler {
+                                handler_attribute_changed(s, n, name_text, Some(str_val))?;
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            if (name_text.eq_ignore_ascii_case("src") || name_text.eq_ignore_ascii_case("srcset"))
                 && n.page().dom.borrow().element(n.id).is_ok_and(|e| e.is_html() && &*e.name.local == "img")
             {
                 n.page().note_image_source_location(s, n.id);
             }
-            handler_attribute_changed(s, n, name.text(), Some(&value))?;
-            crate::input::blur_if_focus_disabled(n.page(), n.id, name.text());
+            if name_text.eq_ignore_ascii_case("disabled")
+                || name_text.eq_ignore_ascii_case("inert")
+                || name_text.eq_ignore_ascii_case("hidden")
+                || name_text.eq_ignore_ascii_case("tabindex")
+            {
+                crate::input::blur_if_focus_disabled(n.page(), n.id, name_text);
+            }
             Ok(s.undefined())
         });
         def.method("setAttributeNS", 3, |s, n, a| {
@@ -2189,12 +2208,13 @@ fn assigned_slot<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<'s>> {
 
 fn element_matches<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> JsResult<Value<'s>> {
     let page = n.page();
-    let sel = a.get(0).to_string().unwrap_or_default();
-    if sel.contains("target-current") || sel.contains("target-before") || sel.contains("target-after") {
-        let dom = page.dom.borrow();
-        let _ = page.layout().synced_geometry_source(&dom);
-    }
-    let r = with_selector(&a, 0, "Element.matches", page, |q| page.dom.borrow().element_matches(n.id, q))?;
+    let r = with_selector(&a, 0, "Element.matches", page, |q| {
+        if q.needs_target_pseudo_sync() {
+            let dom = page.dom.borrow();
+            let _ = page.layout().synced_geometry_source(&dom);
+        }
+        page.dom.borrow().element_matches(n.id, q)
+    })?;
     Ok(s.boolean(r.js()?))
 }
 
@@ -2705,6 +2725,7 @@ impl JsClass for Document {
                 }
                 if !n.page().origin_keyed() {
                     n.page().set_document_domain(value.to_ascii_lowercase());
+                    s.realm().set_may_be_cross_origin(true);
                 }
                 Ok(())
             },
@@ -2784,9 +2805,25 @@ impl JsClass for Document {
         });
         def.method("createTextNode", 1, |s, n, a| {
             a.require(1, "Document.createTextNode")?;
-            let d = DomText::from_value(a.get(0))?;
-            let t = create_char_node(&mut n.page().dom.borrow_mut(), n.id, d, false).js()?;
-            Ok(wrap_created_node(s, n.page(), n.id, t)?.value())
+            let page = n.page();
+            let page_rc = page_of(s)?;
+            let same_doc = n.id == page.document() && page_rc.id() == page.id();
+            let t = with_dom_text(a.get(0), |d| {
+                let mut dom = page.dom.borrow_mut();
+                let id = match d {
+                    DomTextRef::Utf8(text) => dom.create_text(n.id, text),
+                    DomTextRef::Wtf16(u) => dom.create_text_wtf16(n.id, u),
+                }
+                .js()?;
+                if same_doc {
+                    dom.add_ref(id).js()?;
+                }
+                Ok(id)
+            })?;
+            if same_doc {
+                return Ok(make_node_wrapper(s, page, page_rc, t, NodeType::Text, crate::html::ElClass::Other, false)?.value());
+            }
+            Ok(wrap_node(s, page, t)?.value())
         });
         def.method("createComment", 1, |s, n, a| {
             a.require(1, "Document.createComment")?;
@@ -3048,10 +3085,13 @@ fn registrable_domain_suffix_or_equal(host_suffix: &str, original: &str) -> bool
 /// The local name `setAttribute(name)` sets: `name` lowercased on an HTML element of an HTML
 /// document (DOM), else as given.
 fn setattribute_local<'a>(n: &NodeData, name: &'a str) -> std::borrow::Cow<'a, str> {
+    if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+        return std::borrow::Cow::Borrowed(name);
+    }
     let dom = n.page().dom.borrow();
     let html = dom.element(n.id).is_ok_and(|e| e.is_html())
         && dom.node_document(n.id).ok().and_then(|d| dom.document_data(d).ok()).is_some_and(|d| d.kind == pyro_dom::DocumentKind::Html);
-    if html && name.bytes().any(|b| b.is_ascii_uppercase()) {
+    if html {
         std::borrow::Cow::Owned(name.to_ascii_lowercase())
     } else {
         std::borrow::Cow::Borrowed(name)

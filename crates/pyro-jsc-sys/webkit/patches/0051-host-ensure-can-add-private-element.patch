@@ -1,0 +1,212 @@
+Pyro patch 0051: HostEnsureCanAddPrivateElement for WindowProxy and Location.
+
+diff --git a/Source/JavaScriptCore/API/JSCallbackObject.cpp b/Source/JavaScriptCore/API/JSCallbackObject.cpp
+index 5d835b0d..7fdd6f25 100644
+--- a/Source/JavaScriptCore/API/JSCallbackObject.cpp
++++ b/Source/JavaScriptCore/API/JSCallbackObject.cpp
+@@ -149,6 +149,12 @@ Structure* JSCallbackObject<JSNonFinalObject>::createMasqueradesAsUndefinedStruc
+     return Structure::create(vm, globalObject, proto, TypeInfo(ObjectType, StructureFlags | MasqueradesAsUndefined), info());
+ }
+ 
++template <>
++Structure* JSCallbackObject<JSNonFinalObject>::createImmutablePrototypeStructure(VM& vm, JSGlobalObject* globalObject, JSValue proto)
++{
++    return Structure::create(vm, globalObject, proto, TypeInfo(ObjectType, StructureFlags | ProhibitsPrivateElements), info());
++}
++
+ template <>
+ Structure* JSCallbackObject<JSGlobalObject>::createStructure(VM& vm, JSGlobalObject* globalObject, JSValue proto)
+ { 
+diff --git a/Source/JavaScriptCore/API/JSCallbackObject.h b/Source/JavaScriptCore/API/JSCallbackObject.h
+index a64c965d..a54b9fab 100644
+--- a/Source/JavaScriptCore/API/JSCallbackObject.h
++++ b/Source/JavaScriptCore/API/JSCallbackObject.h
+@@ -203,6 +203,7 @@ public:
+     // never cached.
+     static Structure* createImpureNamedStructure(VM&, JSGlobalObject*, JSValue);
+     static Structure* createMasqueradesAsUndefinedStructure(VM&, JSGlobalObject*, JSValue);
++    static Structure* createImmutablePrototypeStructure(VM&, JSGlobalObject*, JSValue);
+     
+     JSValue getPrivateProperty(const Identifier& propertyName) const
+     {
+diff --git a/Source/JavaScriptCore/API/JSFork.cpp b/Source/JavaScriptCore/API/JSFork.cpp
+index 62ae2874..040cebda 100644
+--- a/Source/JavaScriptCore/API/JSFork.cpp
++++ b/Source/JavaScriptCore/API/JSFork.cpp
+@@ -34,6 +34,7 @@
+ #include "JSGlobalProxy.h"
+ #include "JSLock.h"
+ #include "OpaqueJSString.h"
++#include "ProxyObject.h"
+ #include "VM.h"
+ #include "VMTraps.h"
+ #include <wtf/CryptographicallyRandomNumber.h>
+@@ -169,6 +170,18 @@ void JSSetWrapperPropertyAddedCallback(void (*callback)(JSContextRef, JSObjectRe
+     JSC::wrapperPropertyAddedCallback = callback;
+ }
+ 
++void JSObjectRefusePrivateElements(JSContextRef ctx, JSObjectRef object)
++{
++    if (!ctx || !object)
++        return;
++    JSGlobalObject* globalObject = toJS(ctx);
++    VM& vm = globalObject->vm();
++    JSLockHolder locker(vm);
++    JSObject* jsObject = toJS(object);
++    if (jsObject && jsObject->inherits<ProxyObject>())
++        static_cast<ProxyObject*>(jsObject)->setRefusesPrivateElements();
++}
++
+ bool JSObjectSetCustomAccessor(JSContextRef ctx, JSObjectRef object, JSStringRef propertyName, JSCustomGetterCallback getter, JSCustomSetterCallback setter, JSPropertyAttributes attributes)
+ {
+     if (!ctx || !object || !propertyName || !getter)
+diff --git a/Source/JavaScriptCore/API/JSForkPrivate.h b/Source/JavaScriptCore/API/JSForkPrivate.h
+index 52fa389c..cfe9ccb7 100644
+--- a/Source/JavaScriptCore/API/JSForkPrivate.h
++++ b/Source/JavaScriptCore/API/JSForkPrivate.h
+@@ -359,6 +359,10 @@ JS_EXPORT bool JSGlobalContextSetPromiseRejectionTracker(JSGlobalContextRef ctx,
+ */
+ JS_EXPORT void JSObjectRefuseDeleteProperty(JSContextRef ctx);
+ 
++/* Pyro: marks a ProxyObject (WindowProxy / cross-origin Location) as refusing private elements
++   (HTML HostEnsureCanAddPrivateElement). */
++JS_EXPORT void JSObjectRefusePrivateElements(JSContextRef ctx, JSObjectRef object);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/Source/JavaScriptCore/API/JSObjectRef.cpp b/Source/JavaScriptCore/API/JSObjectRef.cpp
+index 20b62c3d..e1e12a51 100644
+--- a/Source/JavaScriptCore/API/JSObjectRef.cpp
++++ b/Source/JavaScriptCore/API/JSObjectRef.cpp
+@@ -101,6 +101,14 @@ JSObjectRef JSObjectMake(JSContextRef ctx, JSClassRef jsClass, void* data)
+         return toRef(JSCallbackObject<JSNonFinalObject>::create(globalObject, structure, jsClass, data));
+     }
+ 
++    if (jsClass->immutablePrototype) {
++        JSValue prototype = jsClass->prototype(globalObject);
++        if (!prototype)
++            prototype = globalObject->objectPrototype();
++        Structure* structure = JSCallbackObject<JSNonFinalObject>::createImmutablePrototypeStructure(vm, globalObject, prototype);
++        return toRef(JSCallbackObject<JSNonFinalObject>::create(globalObject, structure, jsClass, data));
++    }
++
+     Structure* structure = globalObject->callbackObjectStructure();
+     if (Options::cacheCallbackObjectLookups()) {
+         if (jsClass->wrappersAreCacheable)
+diff --git a/Source/JavaScriptCore/API/JSWeakPrivate.cpp b/Source/JavaScriptCore/API/JSWeakPrivate.cpp
+index 22222222..33333333 100644
+--- a/Source/JavaScriptCore/API/JSWeakPrivate.cpp
++++ b/Source/JavaScriptCore/API/JSWeakPrivate.cpp
+@@ -114,6 +114,11 @@ JSWrapperShapeRef JSWrapperShapeCreate(JSContextRef ctx, JSClassRef jsClass, JSO
+         prototype->didBecomePrototype(vm);
+         return new OpaqueJSWrapperShape(vm, JSCallbackObject<JSNonFinalObject>::createMasqueradesAsUndefinedStructure(vm, globalObject, prototype), jsClass);
+     }
++    if (jsClass->immutablePrototype) {
++        JSObject* prototype = toJS(prototypeRef);
++        prototype->didBecomePrototype(vm);
++        return new OpaqueJSWrapperShape(vm, JSCallbackObject<JSNonFinalObject>::createImmutablePrototypeStructure(vm, globalObject, prototype), jsClass);
++    }
+     Structure* structure = globalObject->callbackObjectStructure();
+     if (Options::cacheCallbackObjectLookups()) {
+         if (jsClass->wrappersAreCacheable)
+@@ -181,5 +186,7 @@ JSObjectRef JSObjectMakeTrackedWrapper(JSContextRef ctx, JSWrapperShapeRef shape
+         Structure* structure = globalObject->callbackObjectStructure();
+         if (jsClass->masqueradesAsUndefined) {
+             structure = JSCallbackObject<JSNonFinalObject>::createMasqueradesAsUndefinedStructure(vm, globalObject, globalObject->objectPrototype());
++        } else if (jsClass->immutablePrototype) {
++            structure = JSCallbackObject<JSNonFinalObject>::createImmutablePrototypeStructure(vm, globalObject, globalObject->objectPrototype());
+         } else if (Options::cacheCallbackObjectLookups()) {
+             if (jsClass->wrappersAreCacheable)
+diff --git a/Source/JavaScriptCore/runtime/JSObjectInlines.h b/Source/JavaScriptCore/runtime/JSObjectInlines.h
+index bf439b4e..2423805f 100644
+--- a/Source/JavaScriptCore/runtime/JSObjectInlines.h
++++ b/Source/JavaScriptCore/runtime/JSObjectInlines.h
+@@ -941,6 +941,8 @@ inline void JSObject::setPrivateField(JSGlobalObject* globalObject, PropertyName
+     putDirect(vm, propertyName, value, putSlot);
+ }
+ 
++bool proxyRefusesPrivateElements(JSObject*);
++
+ inline void JSObject::definePrivateField(JSGlobalObject* globalObject, PropertyName propertyName, JSValue value, PutPropertySlot& putSlot)
+ {
+     VM& vm = getVM(globalObject);
+@@ -950,6 +952,10 @@ inline void JSObject::definePrivateField(JSGlobalObject* globalObject, PropertyN
+         throwTypeError(globalObject, scope, "Cannot define private field on a WebAssembly GC object"_s);
+         return;
+     }
++    if (type() == GlobalProxyType || structure()->typeInfo().prohibitsPrivateElements() || (type() == ProxyObjectType && proxyRefusesPrivateElements(this))) {
++        throwTypeError(globalObject, scope, "Cannot define private field on this object"_s);
++        return;
++    }
+ 
+     PropertySlot slot(this, PropertySlot::InternalMethodType::HasProperty);
+     if (JSObject::getPrivateFieldSlot(this, globalObject, propertyName, slot)) {
+@@ -1023,6 +1029,10 @@ inline void JSObject::setPrivateBrand(JSGlobalObject* globalObject, JSValue bran
+         throwTypeError(globalObject, scope, "Cannot add private method to a WebAssembly GC object"_s);
+         return;
+     }
++    if (type() == GlobalProxyType || structure->typeInfo().prohibitsPrivateElements() || (type() == ProxyObjectType && proxyRefusesPrivateElements(this))) {
++        throwTypeError(globalObject, scope, "Cannot add private method to this object"_s);
++        return;
++    }
+ 
+     scope.release();
+ 
+diff --git a/Source/JavaScriptCore/runtime/JSTypeInfo.h b/Source/JavaScriptCore/runtime/JSTypeInfo.h
+index b8c90f37..f15cf1dc 100644
+--- a/Source/JavaScriptCore/runtime/JSTypeInfo.h
++++ b/Source/JavaScriptCore/runtime/JSTypeInfo.h
+@@ -62,6 +62,7 @@ static constexpr unsigned StructureIsImmortal = 1 << 17;
+ static constexpr unsigned OverridesPut = 1 << 18;
+ static constexpr unsigned GetOwnPropertySlotMayBeWrongAboutDontEnum = 1 << 20;
+ static constexpr unsigned OverridesIsExtensible = 1 << 21;
++static constexpr unsigned ProhibitsPrivateElements = 1 << 22;
+ 
+ static constexpr unsigned numberOfInlineBits = 8;
+ 
+@@ -113,6 +114,7 @@ public:
+     bool newImpurePropertyFiresWatchpoints() const { return isSetOnFlags2<NewImpurePropertyFiresWatchpoints>(); }
+     bool isImmutablePrototypeExoticObject() const { return isSetOnFlags2<IsImmutablePrototypeExoticObject>(); }
+     bool interceptsGetOwnPropertySlotByIndexEvenWhenLengthIsNotZero() const { return isSetOnFlags2<InterceptsGetOwnPropertySlotByIndexEvenWhenLengthIsNotZero>(); }
++    bool prohibitsPrivateElements() const { return isSetOnFlags2<ProhibitsPrivateElements>(); }
+ 
+     static bool isArgumentsType(JSType type)
+     {
+diff --git a/Source/JavaScriptCore/runtime/ProxyObject.cpp b/Source/JavaScriptCore/runtime/ProxyObject.cpp
+index 362bcdaf..e0a0e9d6 100644
+--- a/Source/JavaScriptCore/runtime/ProxyObject.cpp
++++ b/Source/JavaScriptCore/runtime/ProxyObject.cpp
+@@ -1302,6 +1302,11 @@ void ProxyObject::visitChildrenImpl(JSCell* cell, Visitor& visitor)
+ 
+ DEFINE_VISIT_CHILDREN(ProxyObject);
+ 
++bool proxyRefusesPrivateElements(JSObject* object)
++{
++    return static_cast<ProxyObject*>(object)->refusesPrivateElements();
++}
++
+ } // namespace JSC
+ 
+ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+diff --git a/Source/JavaScriptCore/runtime/ProxyObject.h b/Source/JavaScriptCore/runtime/ProxyObject.h
+index 1435a0cf..f416fb5b 100644
+--- a/Source/JavaScriptCore/runtime/ProxyObject.h
++++ b/Source/JavaScriptCore/runtime/ProxyObject.h
+@@ -89,6 +89,8 @@ public:
+ 
+     JSObject* target() const { return uncheckedDowncast<JSObject>(internalField(Field::Target).get()); }
+     JSValue handler() const { return internalField(Field::Handler).get(); }
++    bool refusesPrivateElements() const { return m_refusesPrivateElements; }
++    void setRefusesPrivateElements() { m_refusesPrivateElements = true; }
+ 
+     static void validateNegativeHasTrapResult(JSGlobalObject*, JSObject*, PropertyName);
+     static void validatePositiveSetTrapResult(JSGlobalObject*, JSObject*, PropertyName, JSValue putValue);
+@@ -199,6 +201,7 @@ private:
+     WriteBarrierStructureID m_handlerStructureID;
+     WriteBarrierStructureID m_handlerPrototypeStructureID;
+     std::array<ProxyHandlerOffset, numberOfCachedHandlerTrapsOffsets> m_handlerTrapsOffsetsCache { };
++    bool m_refusesPrivateElements { false };
+ };
+ 
+ ALWAYS_INLINE bool ProxyObject::isHandlerTrapsCacheValid(JSObject* handler)

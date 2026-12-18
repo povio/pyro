@@ -109,3 +109,32 @@ fn opfs_writer_copies_a_mutable_view_in_a_storage_task() {
     settle(&mut t);
     assert_eq!(eval(&t, page, "outcome"), "false,1,9");
 }
+
+#[test]
+fn opfs_get_directory_from_opened_popup() {
+    let mut t = crate::browser_thread().unwrap();
+    let url = "https://app.test/open";
+    let loader = Rc::new(StaticLoader::default());
+    loader.insert(url, "text/html", r#"<script type="module">
+        globalThis.outcome = 'pending';
+        let a = window.open();
+        try {
+            let dir = await a.navigator.storage.getDirectory();
+            let hdl = await dir.getFileHandle("test-cross-realm", { create: true });
+            let map = new Map([[]]);
+            let b = ReadableStream.from(map);
+            let c = await hdl.createWritable({});
+            await b.pipeTo(c, {}).catch(() => {});
+            globalThis.outcome = 'done';
+        } catch (e) {
+            globalThis.outcome = 'err:' + String(e);
+        } finally {
+            a.close();
+        }
+    </script>"#, Duration::ZERO);
+    t.browser.set_loader(Some(loader));
+    let page = t.browser.create_page().unwrap();
+    t.browser.navigate(page, NavigateOpts::address_bar(url)).unwrap();
+    settle(&mut t);
+    assert_eq!(eval(&t, page, "outcome"), "done");
+}

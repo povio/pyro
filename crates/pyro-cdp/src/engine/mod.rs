@@ -347,6 +347,7 @@ impl EngineHooks for Collector {
 /// Per-session CDP state. Handles are shared with pending asynchronous
 /// replies (`awaitPromise`), which run as engine microtasks.
 pub(crate) struct Session {
+    pub(crate) id: Rc<str>,
     pub(crate) page_enabled: bool,
     pub(crate) dom_enabled: bool,
     pub(crate) lifecycle_events: bool,
@@ -396,7 +397,7 @@ struct PopupOpen {
 pub(crate) struct PageState {
     pub(crate) id: PageId,
     pub(crate) context: ContextKey,
-    pub(crate) sessions: Vec<String>,
+    pub(crate) sessions: Vec<Rc<str>>,
     /// Ordered protocol notification state; native snapshots remain the source
     /// of truth for live documents, realms, and reached lifecycle milestones.
     pub(crate) frames: HashMap<FrameId, page::FrameEvents>,
@@ -514,8 +515,8 @@ pub struct EngineHost {
     renders: screenshot::Renders,
     /// `Page.startScreencast` of its sessions (`screencast.rs`).
     screencasts: screencast::Screencasts,
-    pub(crate) pages: HashMap<PageKey, PageState>,
-    pub(crate) sessions: HashMap<String, Session>,
+    pub(crate) pages: driver::FxHashMap<PageKey, PageState>,
+    pub(crate) sessions: driver::FxHashMap<Rc<str>, Session>,
     pub(crate) next_exception_id: i64,
     /// Remote-object handles all sessions of this connection may retain.
     pub(crate) handle_budget: HandleBudget,
@@ -658,6 +659,7 @@ impl EngineHost {
     /// fetcher.
     pub(crate) fn forget_thread_state() {
         aria_snapshot::forget_refs();
+        driver::forget_locator_cache();
     }
 
     /// Starts the pages of `profiles` on a prepared thread, before any
@@ -771,8 +773,8 @@ impl EngineHost {
             renders: screenshot::Renders::default(),
             screencasts: screencast::Screencasts::default(),
             timezone: None,
-            pages: HashMap::new(),
-            sessions: HashMap::new(),
+            pages: driver::FxHashMap::default(),
+            sessions: driver::FxHashMap::default(),
             next_exception_id: 1,
             handle_budget: HandleBudget::new(HandleBudget::DEFAULT_LIMIT),
             next_backend_node: 1,
@@ -820,8 +822,23 @@ impl EngineHost {
         // One ready task or due timer first: `run_until` checks `wake` before
         // running anything, and with a client that always has a command
         // waiting (pipelined or concurrent requests) it would return at once
-        // every time, so no timer ever ran between commands.
-        thread.event_loop.run_one(&mut thread.browser);
+        // every time, so no timer ever ran between commands. When a burst of
+        // already-ready tasks is queued (e.g. parallel fetch completions or an
+        // intercept wake followed by its pump task), drain up to 16 before
+        // returning to flush so their CDP events and replies batch together.
+        if thread.event_loop.run_one(&mut thread.browser) {
+            for _ in 0..7 {
+                if renders.ready()
+                    || waiters.ready(&mut thread.browser)
+                    || screencasts.due(&mut thread.browser)
+                {
+                    break;
+                }
+                if !thread.event_loop.run_one(&mut thread.browser) {
+                    break;
+                }
+            }
+        }
         let mut ready = |b: &mut pyro_browser::Browser| {
             wake()
                 || !collector.is_empty()
@@ -888,7 +905,7 @@ impl EngineHost {
     /// Tells the dialog gate which sessions of `page` have Page enabled.
     pub(crate) fn sync_dialog_sessions(&self, page: PageKey) {
         let Some(state) = self.pages.get(&page) else { return };
-        let sessions = self.sessions_of(page, |s| s.page_enabled);
+        let sessions: Vec<String> = self.sessions_of(page, |s| s.page_enabled).iter().map(|s| s.to_string()).collect();
         let target = self.thread.browser.page(state.id).map(|p| p.main_frame.id.0.clone()).unwrap_or_default();
         let context = self.context_names.get(&state.context).cloned().unwrap_or_default();
         self.collector.dialogs.set_sessions(state.id, target, context, sessions);
@@ -974,10 +991,10 @@ impl EngineHost {
         self.thread.browser.page(state.id)?.main_frame.main_realm().cloned()
     }
 
-    /// Sessions of `page` with a predicate, in attach order.
-    pub(crate) fn sessions_of(&self, page: PageKey, pred: impl Fn(&Session) -> bool) -> Vec<String> {
+    /// Sessions of `page` with a predicate, in attach order (cheap `Rc<str>` clones).
+    pub(crate) fn sessions_of(&self, page: PageKey, pred: impl Fn(&Session) -> bool) -> Vec<Rc<str>> {
         let Some(state) = self.pages.get(&page) else { return Vec::new() };
-        state.sessions.iter().filter(|s| self.sessions.get(*s).is_some_and(&pred)).cloned().collect()
+        state.sessions.iter().filter(|s| self.sessions.get(&**s).is_some_and(&pred)).cloned().collect()
     }
 
     pub(crate) fn event<T: serde::Serialize + ?Sized>(&self, method: &str, params: &T, session_id: &str) {
@@ -986,16 +1003,46 @@ impl EngineHost {
 
     /// One event to several sessions: `params` is serialized once and its
     /// JSON text copied into each session's frame.
-    pub(crate) fn event_to<T: serde::Serialize + ?Sized>(&self, method: &str, params: &T, sessions: &[String]) {
+    pub(crate) fn event_to<T: serde::Serialize + ?Sized, S: AsRef<str>>(
+        &self,
+        method: &str,
+        params: &T,
+        sessions: &[S],
+    ) {
         match sessions {
             [] => {}
-            [one] => self.event(method, params, one),
+            [one] => self.event(method, params, one.as_ref()),
             many => {
                 let raw = serde_json::value::to_raw_value(params).expect("CDP params serialize");
                 for session_id in many {
-                    self.event(method, &*raw, session_id);
+                    self.event(method, &*raw, session_id.as_ref());
                 }
             }
+        }
+    }
+
+    /// One event to every session of `page` matching `pred`, without allocating
+    /// a `Vec` of session ids. For multiple matching sessions `params` is
+    /// serialized once and reused across frames.
+    pub(crate) fn event_to_page<T: serde::Serialize + ?Sized>(
+        &self,
+        page: PageKey,
+        pred: impl Fn(&Session) -> bool,
+        method: &str,
+        params: &T,
+    ) {
+        let Some(state) = self.pages.get(&page) else { return };
+        let mut iter = state.sessions.iter().filter(|s| self.sessions.get(&**s).is_some_and(&pred));
+        let Some(first) = iter.next() else { return };
+        let Some(second) = iter.next() else {
+            self.event(method, params, first);
+            return;
+        };
+        let raw = serde_json::value::to_raw_value(params).expect("CDP params serialize");
+        self.event(method, &*raw, first);
+        self.event(method, &*raw, second);
+        for s in iter {
+            self.event(method, &*raw, s);
         }
     }
 
@@ -1564,12 +1611,12 @@ impl EngineHost {
             let Some(context) = self.pages.values().find(|p| p.id == page_id).map(|p| p.context) else {
                 continue;
             };
-            let sessions: Vec<String> = self
+            let sessions: Vec<Rc<str>> = self
                 .pages
                 .values()
                 .filter(|p| p.context == context)
                 .flat_map(|p| p.sessions.iter())
-                .filter(|s| self.sessions.get(*s).is_some_and(|s| s.preload_enabled))
+                .filter(|s| self.sessions.get(&**s).is_some_and(|s| s.preload_enabled))
                 .cloned()
                 .collect();
             if !sessions.is_empty() {
@@ -1806,7 +1853,7 @@ impl Host for EngineHost {
         let mut bluetooth = false;
         for session in &state.sessions {
             self.pending.cancel_session(session);
-            if let Some(session) = self.sessions.remove(session) {
+            if let Some(session) = self.sessions.remove(session.as_ref()) {
                 webauthn |= session.webauthn_enabled;
                 fedcm |= session.fedcm_enabled;
                 bluetooth |= session.bluetooth_enabled;
@@ -1850,12 +1897,14 @@ impl Host for EngineHost {
     }
 
     fn session_attached(&mut self, page: PageKey, session_id: &str) {
+        let id: Rc<str> = Rc::from(session_id);
         if let Some(state) = self.pages.get_mut(&page) {
-            state.sessions.push(session_id.to_owned());
+            state.sessions.push(id.clone());
         }
         self.sessions.insert(
-            session_id.to_owned(),
+            id.clone(),
             Session {
+                id,
                 page_enabled: false,
                 dom_enabled: false,
                 lifecycle_events: false,
@@ -1937,7 +1986,7 @@ impl Host for EngineHost {
 
     fn session_detached(&mut self, page: PageKey, session_id: &str) {
         if let Some(state) = self.pages.get_mut(&page) {
-            state.sessions.retain(|s| s != session_id);
+            state.sessions.retain(|s| s.as_ref() != session_id);
         }
         // No reply may reach a detached session; its handles go away even if
         // pending promise reactions are still referenced by JavaScript.
@@ -1970,7 +2019,8 @@ impl Host for EngineHost {
     fn page_command(&mut self, cmd: PageCommand<'_, '_>, _out: &mut dyn Sink) {
         // A `Pyro.cancelRun` for this session stops a script it runs (or
         // the microtasks after it) that does not return.
-        let _running = self.running.enter(cmd.session_id, cmd.command.id);
+        let session_rc = self.sessions.get(cmd.session_id).map(|s| s.id.clone());
+        let _running = self.running.enter(session_rc.unwrap_or_else(|| Rc::from(cmd.session_id)), cmd.command.id);
         let result = self.page_command_result(&cmd);
         // Synchronous inspector JS runs outside loop tasks. Release command
         // borrows before starting DOM resources and dispatching native events.

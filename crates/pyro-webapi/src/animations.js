@@ -1332,7 +1332,7 @@
         const activeAfter = Math.max(Math.min(t.delay + activeDuration(t), endTime(t)), 0);
         const tt = timelineTime(anim.timeline);
         const unclamped = tt !== null && anim.startTime !== null ? (tt - anim.startTime) * rate : localTime;
-        const atStart = state[0] <= 0 || (rate === -1 && state[0] >= state[7]);
+        const atStart = state[0] <= 0;
         const atEnd = state[0] >= state[7] && (unclamped === null || unclamped <= activeAfter + 1e-5);
         bounds = [atStart, atEnd];
       }
@@ -1967,7 +1967,7 @@
     }
     // (A scroll-driven CSS animation `animation-play-state` holds is reported too: the engine would
     // follow the scroll position.)
-    if (a.css !== undefined && !a.scripted && !a.cssHeld) return;
+    if (a.css !== undefined && !a.scripted && !a.cssHeld && !a.cssTimelineConverted) return;
     const e = a.effect;
     if (a.key === undefined) {
       if (!e && a.css === undefined) return;
@@ -2031,7 +2031,11 @@
   function finishNotification(a, seeked) {
     if (playStateOf(a) !== 'finished') return;
     settle(a.finished, a.self, false);
-    queueEvent(a, 'finish', currentTimeOf(a));
+    const ct = currentTimeOf(a);
+    const scheduled = !seeked && !progressBased(a) && a.startTime !== null && a.rate !== 0 && ct !== null
+      ? a.startTime + ct / a.rate
+      : undefined;
+    queueEvent(a, 'finish', ct, undefined, stepEvents, scheduled);
     // (A finish the timeline's ticking reached replaces right here; one a seek or a timing change
     // caused waits for the next "update animations and send events".)
     if (seeked) replaceAtNextFrame(a); else removeReplaced(a);
@@ -2064,7 +2068,7 @@
   let stepEvents = null;
   let stepRemoves = null;
   const pendingFrameEvents = [];
-  function queueEvent(a, type, currentTime, time = timelineTime(a.timeline), targetQueue = stepEvents) {
+  function queueEvent(a, type, currentTime, time = timelineTime(a.timeline), targetQueue = stepEvents, scheduled = undefined) {
     let tt = time;
     // (On a progress-based timeline the times are percentages: CSSNumberish.)
     if (progressBased(a)) {
@@ -2072,10 +2076,11 @@
       if (tt !== null) tt = percent(tt);
     }
     const event = new AnimationPlaybackEvent(type, { currentTime, timelineTime: tt });
+    const sortTime = scheduled ?? tt ?? Infinity;
     if (targetQueue !== null) {
-      targetQueue.push([a, event]);
+      targetQueue.push([a, event, sortTime]);
     } else if (type === 'cancel' && native.requestRenderingUpdate()) {
-      pendingFrameEvents.push([a, event]);
+      pendingFrameEvents.push([a, event, sortTime]);
     } else {
       schedule(0, () => { apply(dispatch, a.self, [event]); });
     }
@@ -2154,6 +2159,14 @@
       const list = [...replaceTriggers];
       replaceTriggers.clear();
       for (const t of list) if (t.effect) removeReplaced(t);
+    }
+    if (stepEvents.length > 1) {
+      stepEvents.sort((x, y) => {
+        const tx = x[2] ?? Infinity;
+        const ty = y[2] ?? Infinity;
+        if (tx !== ty) return tx - ty;
+        return compareComposite(x[0], y[0]);
+      });
     }
     const batch = stepEvents.concat(stepRemoves);
     stepEvents = prevStep;
@@ -2737,7 +2750,7 @@
 
   function setEffect(a, effect) {
     if (a.effect === effect) return;
-    const trackCssEvents = a.css === CSS_ANIMATION && a.cssId != null && !a.scrollDriven;
+    const trackCssEvents = (a.css === CSS_ANIMATION || a.css === CSS_TRANSITION) && a.cssId != null && !a.scrollDriven;
     const wasPhase = trackCssEvents ? cssPhaseForEvent(a) : null;
     if (effect && effect.animation && effect.animation !== a) {
       const other = effect.animation;
@@ -2748,13 +2761,9 @@
     a.effect = effect;
     if (effect) effect.animation = a;
     updateFinished(a, false, false);
-    if (trackCssEvents) {
-      const newPhase = cssPhaseForEvent(a);
-      if (wasPhase === 'active' && newPhase !== 'active') {
-        native.fireCssEvent(a.cssId, 'animationend');
-      } else if (wasPhase !== 'active' && newPhase === 'active') {
-        native.fireCssEvent(a.cssId, 'animationstart');
-      }
+    if (trackCssEvents && !effect && wasPhase === 'active') {
+      const prefix = a.css === CSS_TRANSITION ? 'transition' : 'animation';
+      native.fireCssEvent(a.cssId, prefix + 'end');
     }
     // A new effect that is finished and fills replaces what it covers, at the next "update
     // animations and send events" (and may itself be replaced by what already covers it).
@@ -3589,11 +3598,48 @@
       }
       const next = scrollDriven ? cssTimeline(timelineText[0], target, pseudo) : documentTimeline;
       a.scrollDriven = scrollDriven;
-      if (wasProgress || scrollDriven) setTimelineOf(a, next);
+      if (wasProgress || scrollDriven) {
+        setTimelineOf(a, next);
+        if (next === null && !a.cssPaused && !ov.has('playState')) {
+          a.cssTimelineConverted = false;
+          if (!a.scripted && !a.cssHeld && a.key !== undefined) reportState(a.key, null);
+          if (key === 'none') {
+            a.holdTime = 0;
+            a.startTime = null;
+          } else {
+            a.holdTime = null;
+            a.startTime = null;
+            a.pending = null;
+            schedulePending(a, 'play');
+            a.autoAlign = true;
+            a.unresolvedProgress = null;
+          }
+        } else if (wasProgress && !scrollDriven && next === documentTimeline && a.startTime !== null) {
+          a.cssTimelineConverted = true;
+          track(a);
+          report(a);
+        } else if (next === documentTimeline && a.startTime === null && a.holdTime === null && !a.cssPaused && !ov.has('playState')) {
+          a.cssTimelineConverted = false;
+          play(a, false);
+        } else if (scrollDriven && next !== null && a.cssTimelineConverted) {
+          a.cssTimelineConverted = false;
+          if (!a.scripted && !a.cssHeld && a.key !== undefined) reportState(a.key, null);
+        }
+      }
     } else if (scrollDriven && a.scrollDriven) {
       if (key && key.startsWith('--') && !ov.has('timeline')) {
         const next = cssTimeline(key, target, pseudo);
-        if (next !== a.timeline) setTimelineOf(a, next);
+        if (next !== a.timeline) {
+          setTimelineOf(a, next);
+          if (next === null && !a.cssPaused && !ov.has('playState')) {
+            a.holdTime = null;
+            a.startTime = null;
+            a.pending = null;
+            schedulePending(a, 'play');
+            a.autoAlign = true;
+            a.unresolvedProgress = null;
+          }
+        }
       }
       // A new `animation-range`.
       let moved = false;
@@ -3683,10 +3729,12 @@
         const timelineNow = timelineTime(a.timeline);
         if (timelineNow !== null && a.rate !== 0) {
           a.cssHeld = false;
-          a.startTime = timelineNow - a.holdTime / a.rate;
+          const range = rangeOffsets(a) || [0, 100];
+          a.startTime = a.rate >= 0 ? range[0] : range[1];
           a.holdTime = null;
           a.pending = null;
           a.autoAlign = true;
+          if (!a.scripted && !a.cssTimelineConverted && a.key !== undefined) reportState(a.key, null);
           settle(a.ready, a.self, false);
           track(a);
           updateFinished(a, false, false);
@@ -3711,17 +3759,21 @@
       a.startTime = null;
       a.holdTime = null;
       const savedProgress = a.unresolvedProgress;
+      const savedPlayState = a.unresolvedPlayState;
       a.unresolvedProgress = null;
-      if (previous === 'running' || previous === 'finished') {
+      a.unresolvedPlayState = null;
+      const effectivePrevious = previous !== 'idle' ? previous : (savedPlayState ?? previous);
+      if (effectivePrevious === 'running' || effectivePrevious === 'finished') {
         if (a.pending === null) a.ready = deferred();
         cancelPending(a);
         schedulePending(a, 'play');
-      } else if (previous === 'paused') {
+      } else if (effectivePrevious === 'paused') {
         const p = savedProgress !== null && savedProgress !== undefined ? savedProgress : progress;
         if (p !== null) a.holdTime = p * endOf(a);
       }
     } else if (progress !== null) {
       a.unresolvedProgress = next === null ? progress : null;
+      a.unresolvedPlayState = next === null ? previous : null;
       a.autoAlign = false;
       a.alignedStart = false;
       if (a.startTime !== null) a.holdTime = null;
@@ -3732,6 +3784,7 @@
       }
     } else {
       a.unresolvedProgress = null;
+      a.unresolvedPlayState = next === null && previous !== 'idle' ? previous : null;
     }
     track(a);
     updateFinished(a, false, false);

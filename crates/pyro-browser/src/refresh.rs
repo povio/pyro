@@ -30,12 +30,19 @@ pub(crate) struct Refresh {
     immediate_active: bool,
     /// Bumped when `document.open()` aborts any pending or scheduled refresh.
     generation: u64,
+    /// `PageNav::stop_count` when this refresh was claimed, so `document_reopened`
+    /// only cancels refreshes from before `document.open()`.
+    stop_count: u64,
 }
 
 impl Refresh {
     /// Whether an immediate (0-second) declarative refresh is pending or scheduled.
     pub(crate) fn has_immediate(&self) -> bool {
         self.immediate_active
+    }
+
+    pub(crate) fn stop_count(&self) -> u64 {
+        self.stop_count
     }
 
     /// Cancels any pending or scheduled declarative refresh (HTML "abort a document").
@@ -131,6 +138,11 @@ impl Browser {
 
     fn declarative_refresh(&mut self, page: FrameKey, input: &str, base: Option<String>) {
         let Some(mut doc) = self.doc_mut(page) else { return };
+        let nav_stops = doc.nav.stop_count();
+        if doc.refresh.stop_count != nav_stops {
+            doc.refresh.cancel();
+            doc.refresh.stop_count = nav_stops;
+        }
         if doc.refresh.claimed || doc.main_frame.sandbox.automatic_features_blocked {
             return;
         }

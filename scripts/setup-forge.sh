@@ -4,7 +4,7 @@
 #
 # Environment overrides:
 #   FORGE_HOME            Install directory (default: ~/.forge)
-#   FORGE_VERSION         Pinned Forge release tag (default: v0.1.3)
+#   FORGE_VERSION         Pinned Forge release tag (default: v0.2.1)
 #   FORGE_INSTALL_REF     Immutable 0xtlt/forge commit SHA for install.sh
 #   FORGE_INSTALL_SHA256  Expected SHA-256 of install.sh at FORGE_INSTALL_REF
 set -euo pipefail
@@ -12,9 +12,9 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 
 FORGE_HOME="${FORGE_HOME:-$HOME/.forge}"
-FORGE_VERSION="${FORGE_VERSION:-v0.1.3}"
-FORGE_INSTALL_REF="${FORGE_INSTALL_REF:-3b644fe08c9dd26981d297d13a7eb77c783053ec}"
-FORGE_INSTALL_SHA256="${FORGE_INSTALL_SHA256:-85ff2be2865b48b39a25f59cb4f11563ea8026d675e0d4d09270025aef4a3fc3}"
+FORGE_VERSION="${FORGE_VERSION:-v0.2.1}"
+FORGE_INSTALL_REF="${FORGE_INSTALL_REF:-349bab09df746bb4e036789a39e9a7d60cc1ce93}"
+FORGE_INSTALL_SHA256="${FORGE_INSTALL_SHA256:-28148defacf42f6e1c591ccae9c882461734feccc970ceb2e17296cc14008413}"
 
 os_arch="$(uname -s)-$(uname -m)"
 case "$os_arch" in

@@ -32,7 +32,7 @@ fn test_binaries_are_signed_the_same_way() {
 #[test]
 fn timeout_terminates_a_jit_compiled_loop() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_pyro"))
-        .args(["eval", "--timeout-ms", "300", "-e", "for (;;) {}"])
+        .args(["run-js", "--timeout-ms", "300", "-e", "for (;;) {}"])
         .env_remove("JSC_usePollingTraps")
         .spawn()
         .expect("spawn pyro");
@@ -44,7 +44,7 @@ fn timeout_terminates_a_jit_compiled_loop() {
         }
         if Instant::now() > deadline {
             let _ = child.kill();
-            panic!("eval --timeout-ms 300 did not terminate the loop");
+            panic!("run-js --timeout-ms 300 did not terminate the loop");
         }
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -56,7 +56,7 @@ fn timeout_terminates_a_jit_compiled_loop() {
 fn heap_growth_default_yields_to_the_environment() {
     let growth = |value: Option<&str>| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_pyro"));
-        cmd.args(["eval", "-e", "1"]).env("JSC_dumpOptions", "2").env_remove("JSC_heapGrowthMaxIncrease");
+        cmd.args(["run-js", "-e", "1"]).env("JSC_dumpOptions", "2").env_remove("JSC_heapGrowthMaxIncrease");
         if let Some(value) = value {
             cmd.env("JSC_heapGrowthMaxIncrease", value);
         }
@@ -75,7 +75,7 @@ fn heap_growth_default_yields_to_the_environment() {
 fn young_generation_default_yields_to_the_environment() {
     let size = |value: Option<&str>| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_pyro"));
-        cmd.args(["eval", "-e", "1"]).env("JSC_dumpOptions", "2").env_remove("JSC_smallHeapSize");
+        cmd.args(["run-js", "-e", "1"]).env("JSC_dumpOptions", "2").env_remove("JSC_smallHeapSize");
         if let Some(value) = value {
             cmd.env("JSC_smallHeapSize", value);
         }

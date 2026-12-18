@@ -125,6 +125,15 @@ const FEATURES: &[(&str, DefaultAllowlist)] = {
         ("webnn", SelfOrigin),
         ("xr-spatial-tracking", SelfOrigin),
         ("speaker-selection", SelfOrigin),
+        ("decision-model", SelfOrigin),
+        ("language-detector", SelfOrigin),
+        ("language-model", SelfOrigin),
+        ("proofreader", SelfOrigin),
+        ("rewriter", SelfOrigin),
+        ("semantic-embedder", SelfOrigin),
+        ("summarizer", SelfOrigin),
+        ("translator", SelfOrigin),
+        ("writer", SelfOrigin),
     ]
 };
 

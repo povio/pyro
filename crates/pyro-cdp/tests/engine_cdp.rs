@@ -5203,8 +5203,9 @@ const DRIVER_SITE_QUIET: &str = r#"<!doctype html><body>
 
 /// Settle waits for everything an action set off (a short timeout, frames
 /// chained from it, the fetch they start) but not for the page's background
-/// work (an animation loop, an interval, a far timeout); `idle` waits the
-/// same way and reports what kept the page busy when it gives up.
+/// work (an animation loop, an interval, a far timeout, or a recursive
+/// `setTimeout` polling loop past the nesting limit); `idle` waits the same
+/// way and reports what kept the page busy when it gives up.
 #[test]
 fn driver_settles_when_the_page_goes_quiet() {
     let address = driver_site();
@@ -5228,13 +5229,22 @@ fn driver_settles_when_the_page_goes_quiet() {
     // 30 ms timeout + 100 ms response, well short of the 1 s cap.
     let settle = results[2]["settleMs"].as_f64().unwrap();
     assert!((120.0..900.0).contains(&settle), "{r}");
-    assert_eq!(results[5]["settled"], false, "{r}");
-    assert_eq!(results[5]["pending"]["timers"], 1, "{r}");
+    // Recursive `setTimeout(tick, 20)` polling settles once nesting exceeds `TIMER_NESTING_LIMIT` (5).
+    assert!(results[5].get("settled").is_none(), "recursive setTimeout polling should settle past nesting limit: {r}");
+    assert!(results[5]["settleMs"].as_f64().unwrap() < 200.0, "{r}");
 
-    // `Pyro.idle` is the same wait as one command.
+    // `Pyro.idle` settles immediately now that the polling chain is past the nesting limit.
     let r = h.page("Pyro.idle", json!({ "timeout": 100 }));
-    assert_eq!(r["result"]["settled"], false, "{r}");
-    assert_eq!(r["result"]["pending"]["timers"], 1, "{r}");
+    assert!(r["result"].get("settled").is_none(), "{r}");
+
+    // A shallow short timer (`level <= 5`, `delay <= 50 ms`) still holds `Pyro.idle` and reports `pending.timers`.
+    let r = h.page("Pyro.run", json!({"steps": [
+        {"eval": {"expression": "setTimeout(() => {}, 40); null"}},
+        {"idle": {"timeout": 15}},
+    ]}));
+    let r2 = &r["result"]["results"][1];
+    assert_eq!(r2["settled"], false, "{r}");
+    assert_eq!(r2["pending"]["timers"], 1, "{r}");
 }
 
 /// `Pyro.run`: navigation, actions, checks and reads in one command. A click's
@@ -6186,6 +6196,94 @@ fn driver_run_frames_upload_drag_download_and_popup() {
     let r = h.page("Pyro.run", json!({"timeout": 100, "steps": [{"popup": {}}]}));
     assert!(r["error"]["message"].as_str().unwrap_or_default().contains("no popup yet"), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn driver_drag_tracks_handle_shifted_by_hover_before_press() {
+    let mut h = Harness::new();
+    load_html(
+        &mut h,
+        r#"<!doctype html>
+        <style>
+          body { margin: 0; }
+          #row { display: flex; align-items: center; }
+          #other { display: none; width: 20px; height: 20px; margin-right: 4px; padding: 0; border: 0; }
+          #handle { width: 20px; height: 20px; padding: 0; border: 0; }
+          #target { margin-top: 40px; width: 80px; height: 40px; }
+        </style>
+        <div id="row">
+          <button id="other" type="button">o</button>
+          <button id="handle" type="button">d</button>
+        </div>
+        <div id="target">drop</div>
+        <div id="out"></div>
+        <script>
+          let active = false;
+          let events = [];
+          document.getElementById('row').addEventListener('mouseenter', () => {
+            document.getElementById('other').style.display = 'inline-block';
+          });
+          document.getElementById('other').addEventListener('pointerdown', () => {
+            events.push('down:other');
+          });
+          document.getElementById('handle').addEventListener('pointerdown', () => {
+            active = true;
+            events.push('down:handle');
+          });
+          document.getElementById('target').addEventListener('pointerup', () => {
+            if (active) {
+              events.push('up:target');
+              document.getElementById('out').textContent = events.join(',');
+            }
+          });
+        </script>"#,
+    );
+    let r = h.page(
+        "Pyro.run",
+        json!({"steps": [
+            {"act": {"locator": {"css": "#handle"}, "action": "drag", "to": {"css": "#target"}}},
+            {"check": {"locator": {"css": "#out"}, "assert": "text", "expected": "down:handle,up:target"}},
+        ]}),
+    );
+    assert!(r.get("error").is_none(), "{r}");
+}
+
+#[test]
+fn driver_drag_preserves_source_when_drop_target_needs_scroll() {
+    let mut h = Harness::new();
+    load_html(
+        &mut h,
+        r#"<!doctype html>
+        <style>
+          body { margin: 0; }
+          #src { width: 60px; height: 24px; }
+          #spacer { height: 1500px; }
+          #dst { width: 80px; height: 40px; }
+        </style>
+        <button id="src" type="button">drag</button>
+        <div id="spacer"></div>
+        <div id="dst">drop</div>
+        <div id="out"></div>
+        <script>
+          let dragging = false;
+          document.getElementById('src').addEventListener('pointerdown', () => {
+            dragging = true;
+          });
+          document.getElementById('dst').addEventListener('pointerup', () => {
+            if (dragging) {
+              document.getElementById('out').textContent = `dropped:${window.scrollY > 0}`;
+            }
+          });
+        </script>"#,
+    );
+    let r = h.page(
+        "Pyro.run",
+        json!({"steps": [
+            {"act": {"locator": {"css": "#src"}, "action": "drag", "to": {"css": "#dst"}}},
+            {"check": {"locator": {"css": "#out"}, "assert": "text", "expected": "dropped:true"}},
+        ]}),
+    );
+    assert!(r.get("error").is_none(), "{r}");
 }
 
 /// Runs the engine until every response in `ids` arrived; the replies by id.
@@ -9018,6 +9116,103 @@ mod screenshot {
             let r = h.page("Page.printToPDF", json!({"paperWidth": w, "paperHeight": hh}));
             assert_eq!(r["error"]["code"], -32602, "{w}x{hh}: {r}");
         }
+    }
+
+    #[test]
+    fn print_to_pdf_keeps_web_font_across_same_tab_navigations() {
+        let dir = std::env::temp_dir().join(format!("pyro-pdf-font-nav-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let font_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../pyro-render/tests/fonts/Inter-subset.ttf");
+        let font_dst = dir.join("Inter-subset.ttf");
+        std::fs::copy(&font_src, &font_dst).expect("copy test font");
+
+        // Inline `<script>` reads `getComputedStyle` before `document.fonts.ready` and
+        // `Page.printToPDF`, exercising the style-only -> full-layout `replace_font_ctx`
+        // upgrade path across repeated navigations on the same tab.
+        let html_path = dir.join("index.html");
+        std::fs::write(
+            &html_path,
+            r#"<!doctype html><html><head><style>
+@font-face {
+  font-family: 'Inter';
+  src: url('./Inter-subset.ttf') format('truetype');
+  font-weight: 400;
+  font-style: normal;
+}
+body { font-family: 'Inter', Arial, sans-serif; font-size: 24px; }
+</style></head><body><p>Hello Inter WebFont</p><script>
+window.__c = getComputedStyle(document.querySelector('p')).color;
+</script></body></html>"#,
+        )
+        .unwrap();
+        let file_url = url::Url::from_file_path(&html_path).unwrap().to_string();
+
+        let extract_base_fonts = |pdf: &[u8]| -> Vec<String> {
+            let text = String::from_utf8_lossy(pdf);
+            text.match_indices("/BaseFont")
+                .map(|(i, _)| {
+                    text[i + 9..]
+                        .trim_start()
+                        .trim_start_matches('/')
+                        .split(|c: char| c.is_whitespace() || c == '/' || c == '>' || c == ']')
+                        .next()
+                        .unwrap_or("")
+                        .to_owned()
+                })
+                .collect()
+        };
+        let navigate_and_wait = |h: &mut Harness, url: &str| {
+            let session = h.session.clone();
+            let id = h.send(Some(&session), "Page.navigate", json!({"url": url}));
+            let msgs = h.until_response(id);
+            if !msgs.iter().any(|m| m["method"] == "Page.loadEventFired") {
+                h.until_event(|m| m["method"] == "Page.loadEventFired");
+            }
+        };
+
+        let mut h = Harness::new();
+        h.page("Page.enable", json!({}));
+        h.page("Runtime.enable", json!({}));
+        for nav in 1..=3 {
+            h.page("Emulation.setEmulatedMedia", json!({"media": "screen"}));
+            h.page(
+                "Emulation.setDeviceMetricsOverride",
+                json!({"width": 794, "height": 1123, "deviceScaleFactor": 1, "mobile": false}),
+            );
+            navigate_and_wait(&mut h, &file_url);
+            let ready = h.page(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "document.fonts.ready.then(() => [...document.fonts].map(f => `${f.family}:${f.status}`).join(','))",
+                    "awaitPromise": true,
+                    "returnByValue": true
+                }),
+            );
+            let font_status = ready["result"]["result"]["value"].as_str().unwrap_or("");
+            assert!(
+                font_status.contains("Inter:loaded"),
+                "nav {nav}: expected Inter:loaded in document.fonts, got {font_status:?} ({ready})"
+            );
+            let r = h.page(
+                "Page.printToPDF",
+                json!({
+                    "printBackground": true,
+                    "marginTop": 0, "marginBottom": 0, "marginLeft": 0, "marginRight": 0,
+                    "preferCSSPageSize": false, "generateTaggedPDF": false
+                }),
+            );
+            let pdf = pyro_cdp::fetch_protocol::base64_decode(
+                r["result"]["data"].as_str().unwrap_or_else(|| panic!("nav {nav}: {r}")),
+            )
+            .unwrap();
+            let base_fonts = extract_base_fonts(&pdf);
+            assert!(
+                base_fonts.iter().any(|f| f.contains("Inter")),
+                "nav {nav}: expected Inter in PDF /BaseFont, got {base_fonts:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -13872,4 +14067,449 @@ fn click_and_hover_on_sticky_table_cells_do_not_scroll_container() {
     assert!(r.get("error").is_none(), "{r}");
     assert_eq!(r["result"]["reads"]["afterClick"], json!({"acts": 1, "scroll": 0}), "{r}");
     assert_eq!(r["result"]["reads"]["afterHover"], json!(200), "{r}");
+}
+
+#[test]
+fn unmock_releases_in_flight_passthrough_hold_without_parking() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (second_arrived_tx, second_arrived_rx) = std::sync::mpsc::channel::<()>();
+    let (allow_second_tx, allow_second_rx) = std::sync::mpsc::channel::<()>();
+    let allow_second_rx = Arc::new(Mutex::new(allow_second_rx));
+    let second_arrived_tx = Arc::new(Mutex::new(Some(second_arrived_tx)));
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let allow_second_rx = allow_second_rx.clone();
+            let second_arrived_tx = second_arrived_tx.clone();
+            thread::spawn(move || {
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+                if path == "/api?second" {
+                    if let Some(tx) = second_arrived_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = allow_second_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                    let body = r#"{"item":"second"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if path.starts_with("/api") {
+                    let body = r#"{"item":"first"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let html = r#"<!doctype html><div id="first"></div><div id="second"></div><script>
+                        window.loadBoth = () => {
+                            fetch('/api?first').then(r => r.json()).then(d => { document.getElementById('first').textContent = d.item; });
+                            fetch('/api?second').then(r => r.json()).then(d => { document.getElementById('second').textContent = d.item; });
+                        };
+                    </script>"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        html.len(),
+                        html
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+        }
+    });
+
+    let mut h = Harness::new();
+    let r = h.page(
+        "Pyro.run",
+        json!({"timeout": 5000, "steps": [
+            {"goto": {"url": format!("http://{address}/")}},
+            {"mock": {"url": "/api", "passthrough": true, "hold": "list"}},
+            {"eval": {"expression": "loadBoth(); 1"}},
+            {"held": {"hold": "list", "count": 1, "status": 200}},
+        ]}),
+    );
+    assert!(r.get("error").is_none(), "{r}");
+    second_arrived_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Release the 1st response and unmock while the 2nd passthrough response is still in flight.
+    let r = h.page(
+        "Pyro.run",
+        json!({"timeout": 5000, "steps": [
+            {"release": {"hold": "list"}},
+            {"unmock": {"url": "/api"}},
+            {"check": {"locator": {"css": "#first"}, "assert": "containsText", "expected": "first"}},
+        ]}),
+    );
+    assert!(r.get("error").is_none(), "{r}");
+    // Now let the backend finish the 2nd response: it must continue to the page, not park forever.
+    let _ = allow_second_tx.send(());
+    let r = h.page(
+        "Pyro.run",
+        json!({"timeout": 5000, "steps": [
+            {"check": {"locator": {"css": "#second"}, "assert": "containsText", "expected": "second"}},
+        ]}),
+    );
+    assert!(r.get("error").is_none(), "2nd passthrough response stayed parked after unmock: {r}");
+}
+
+#[test]
+fn reload_step_uses_reload_history_handling_and_eval_reload_waits_for_navigation() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let loads = Arc::new(AtomicUsize::new(0));
+    let loads_srv = loads.clone();
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let n = loads_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            let html = format!(r#"<!doctype html><div id="gen">load-{n}</div>"#);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                html.len(),
+                html
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let mut h = Harness::new();
+    let r = h.page(
+        "Pyro.run",
+        json!({"timeout": 5000, "steps": [
+            {"goto": {"url": format!("http://{address}/")}},
+            {"check": {"locator": {"css": "#gen"}, "assert": "containsText", "expected": "load-1"}},
+            {"reload": {}},
+            {"check": {"locator": {"css": "#gen"}, "assert": "containsText", "expected": "load-2"}},
+            {"eval": {"expression": "performance.getEntriesByType('navigation')[0].type", "as": "navType"}},
+            {"eval": {"expression": "location.reload()"}},
+            {"check": {"locator": {"css": "#gen"}, "assert": "containsText", "expected": "load-3"}},
+        ]}),
+    );
+    assert!(r.get("error").is_none(), "{r}");
+    assert_eq!(r["result"]["reads"]["navType"], json!("reload"), "{r}");
+}
+
+#[test]
+fn settle_does_not_wait_for_unobserved_ending_resize_animation() {
+    let mut h = Harness::new();
+    load_html(
+        &mut h,
+        r#"<!doctype html><style>
+  @keyframes grow { from { width: 40px } to { width: 220px } }
+  #obs { width: 100px; height: 20px }
+  #toast { width: 40px; height: 10px }
+  #toast.on { width: 220px; animation: grow 800ms linear forwards }
+</style>
+<div id="obs"></div><div id="toast"></div><button id="b">Go</button>
+<script>
+  window.rounds = 0;
+  new ResizeObserver(() => { rounds++; }).observe(document.getElementById('obs'));
+</script>"#,
+    );
+    let r = h.page(
+        "Pyro.run",
+        json!({"timeout": 3000, "settle": true, "steps": [
+            {"idle": {}},
+            {"eval": {"expression": "document.getElementById('toast').className = 'on'; null"}},
+            {"act": {"locator": {"css": "#b"}, "action": "click"}},
+            {"eval": {"expression": "document.getAnimations().filter(a => a.playState === 'running').length > 0", "as": "stillRunning"}},
+        ]}),
+    );
+    assert!(r.get("error").is_none(), "{r}");
+    assert_eq!(r["result"]["reads"]["stillRunning"], true, "{r}");
+    let click = &r["result"]["results"][2];
+    assert!(click.get("settled").is_none(), "{r}");
+    assert!(click["settleMs"].as_f64().unwrap() < 150.0, "{r}");
+}
+
+#[test]
+fn settle_stops_waiting_after_unchanged_pacing_samples_on_ancestor() {
+    let mut h = Harness::new();
+    load_html(
+        &mut h,
+        r#"<!doctype html><style>
+  @keyframes grow { from { width: 20px } to { width: 120px } }
+  #outer { width: 200px; height: 60px; overflow: hidden }
+  #inner { width: 20px; height: 20px }
+  #inner.on { width: 120px; animation: grow 800ms linear forwards }
+</style>
+<div id="outer"><div id="inner"></div></div><button id="b">Go</button>
+<script>
+  window.outerSizes = [];
+  new ResizeObserver(entries => outerSizes.push(entries[0].contentRect.width)).observe(document.getElementById('outer'));
+</script>"#,
+    );
+    let r = h.page(
+        "Pyro.run",
+        json!({"timeout": 3000, "settle": true, "steps": [
+            {"idle": {}},
+            {"eval": {"expression": "document.getElementById('inner').className = 'on'; null"}},
+            {"act": {"locator": {"css": "#b"}, "action": "click"}},
+            {"eval": {"expression": "[document.getAnimations().filter(a => a.playState === 'running').length > 0, outerSizes.join()].join(' ')", "as": "state"}},
+        ]}),
+    );
+    assert!(r.get("error").is_none(), "{r}");
+    assert_eq!(r["result"]["reads"]["state"], "true 200", "{r}");
+    let click = &r["result"]["results"][2];
+    assert!(click.get("settled").is_none(), "{r}");
+    assert!(click["settleMs"].as_f64().unwrap() < 200.0, "{r}");
+}
+
+#[test]
+fn settle_does_not_wait_for_originally_long_timer_in_final_horizon() {
+    let mut h = Harness::new();
+    load_html(&mut h, r#"<button id="b" onclick="window.clicked = true">Go</button>"#);
+    let r = h.page(
+        "Pyro.run",
+        json!({"timeout": 3000, "settle": true, "steps": [
+            {"eval": {"expression": "window.longFired = false; setTimeout(() => { window.longFired = true; }, 220); null"}},
+            {"eval": {"expression": "new Promise(resolve => setTimeout(resolve, 185))"}},
+            {"act": {"locator": {"css": "#b"}, "action": "click"}},
+            {"eval": {"expression": "window.longFired", "as": "longFired"}},
+        ]}),
+    );
+    assert!(r.get("error").is_none(), "{r}");
+    let click = &r["result"]["results"][2];
+    assert!(click.get("settled").is_none(), "{r}");
+    assert!(click["settleMs"].as_f64().unwrap() < 30.0, "{r}");
+}
+
+#[test]
+fn intersection_observer_without_track_visibility_ignores_opacity_animation() {
+    let mut h = Harness::new();
+    let rows: String = (0..100)
+        .map(|i| format!(r#"<tr class="pulse"><td>Row {i}</td><td>Loading...</td></tr>"#))
+        .collect();
+    load_html(
+        &mut h,
+        &format!(
+            r#"<!doctype html><style>
+  @keyframes pulse {{ 0%, 100% {{ opacity: 1 }} 50% {{ opacity: .5 }} }}
+  .pulse {{ animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite }}
+</style>
+<table><tbody id="skel">{rows}</tbody></table>
+<div id="obs" style="width:120px;height:24px"></div>
+<script>
+  window.ioCount = 0;
+  new IntersectionObserver(() => window.ioCount++).observe(document.getElementById('obs'));
+</script>"#
+        ),
+    );
+    let init = h.page("Pyro.run", json!({"timeout": 2000, "steps": [
+        {"eval": {"expression": "new Promise(resolve => setTimeout(() => { document.getElementById('obs').getBoundingClientRect(); resolve(true); }, 50))"}}
+    ]}));
+    assert!(init.get("error").is_none(), "{init}");
+    let syncs_of = |h: &Harness| -> u64 {
+        h.browser
+            .host()
+            .thread
+            .browser
+            .pages
+            .iter()
+            .filter_map(|p| p.main_frame.page_dom.as_ref())
+            .map(|dom| dom.layout().sync_count())
+            .sum()
+    };
+    let before = syncs_of(&h);
+    let r = h.page("Pyro.run", json!({"timeout": 2000, "steps": [
+        {"eval": {"expression": "new Promise(resolve => setTimeout(() => { setTimeout(() => resolve(window.ioCount), 60); }, 60))", "as": "out"}}
+    ]}));
+    assert!(r.get("error").is_none(), "{r}");
+    let after = syncs_of(&h);
+    assert_eq!(after, before, "opacity-only pulse animation should not trigger IntersectionObserver layout syncs (before={before}, after={after})");
+}
+
+#[test]
+fn virtual_time_jumps_past_timers_despite_preexisting_long_poll_and_sse() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::thread;
+
+    if std::env::var_os("PYRO_VIRTUAL_TIME_SSE_CHILD").is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "engine_cdp::virtual_time_jumps_past_timers_despite_preexisting_long_poll_and_sse",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("PYRO_VIRTUAL_TIME_SSE_CHILD", "1")
+            .env("PYRO_VIRTUAL_TIME", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "virtual_time child failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (hold_tx, hold_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut held_streams = Vec::new();
+        for mut stream in listener.incoming().flatten() {
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req.split_whitespace().nth(1).unwrap_or("/");
+            if path == "/longpoll" {
+                held_streams.push(stream);
+            } else if path == "/sse" {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\ndata: ready\n\n",
+                );
+                let _ = stream.flush();
+                held_streams.push(stream);
+            } else {
+                let html = r#"<!doctype html><button id="go">Go</button><script>
+                  window.ticks = 0;
+                  document.getElementById('go').onclick = () => {
+                    const step = () => { window.ticks++; if (window.ticks < 4) setTimeout(step, 40); };
+                    setTimeout(step, 40);
+                  };
+                </script>"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html.len(),
+                    html
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+        let _ = hold_rx.try_recv();
+    });
+
+    let mut h = Harness::new();
+    let setup = h.page(
+        "Pyro.run",
+        json!({"timeout": 5000, "steps": [
+            {"goto": {"url": format!("http://{address}/")}},
+            {"eval": {"expression": "new Promise(resolve => { const ctrl = new AbortController(); window.abortLongPoll = () => ctrl.abort(); window.lp = fetch('/longpoll', { signal: ctrl.signal }).catch(() => {}); const es = new EventSource('/sse'); es.onmessage = () => resolve('sse-open'); })"}},
+        ]}),
+    );
+    assert!(setup.get("error").is_none(), "{setup}");
+
+    // Phase::Settle jumps past timers despite BOTH a pre-existing long-poll and an open SSE stream.
+    let started_settle = Instant::now();
+    let r_settle = h.page(
+        "Pyro.run",
+        json!({"timeout": 5000, "steps": [
+            {"act": {"locator": {"css": "#go"}, "action": "click", "settle": true}},
+            {"eval": {"expression": "window.ticks", "as": "ticks"}},
+        ]}),
+    );
+    let settle_elapsed = started_settle.elapsed();
+    assert!(r_settle.get("error").is_none(), "{r_settle}");
+    assert_eq!(r_settle["result"]["reads"]["ticks"], 4, "{r_settle}");
+    assert!(settle_elapsed < Duration::from_millis(120), "Phase::Settle virtual time failed to jump ({settle_elapsed:?}): {r_settle}");
+
+    // Phase::Await jumps past timers despite an open SSE stream (once the non-SSE long-poll is aborted).
+    let started_await = Instant::now();
+    let r_await = h.page(
+        "Pyro.run",
+        json!({"timeout": 5000, "steps": [
+            {"eval": {"expression": "window.abortLongPoll(); new Promise(resolve => setTimeout(() => resolve('awaited'), 800))", "as": "awaited"}},
+        ]}),
+    );
+    let await_elapsed = started_await.elapsed();
+    let _ = hold_tx.send(());
+    assert!(r_await.get("error").is_none(), "{r_await}");
+    assert_eq!(r_await["result"]["reads"]["awaited"], "awaited", "{r_await}");
+    assert!(await_elapsed < Duration::from_millis(250), "Phase::Await virtual time failed to jump ({await_elapsed:?}): {r_await}");
+}
+
+#[test]
+fn dialog_hidden_and_region_within_heading_visible() {
+    let mut h = Harness::new();
+    load_html(
+        &mut h,
+        r#"<!doctype html>
+        <style>.box:has(.item) { border: 1px solid #000; }</style>
+        <div class="box" id="list">
+            <div class="item">1</div>
+            <div class="item">2</div>
+            <div class="item">3</div>
+        </div>
+        <dialog id="dlg" open><h2>Upload</h2><button id="close">Close</button></dialog>
+        <section aria-labelledby="sec-h">
+            <h2 id="sec-h">What we need from you</h2>
+            <h3>Retained text request</h3>
+        </section>"#,
+    );
+
+    let r = h.page(
+        "Pyro.expect",
+        json!({
+            "locator": {"role": "dialog"},
+            "assert": "visible",
+            "timeout": 2000
+        }),
+    );
+    assert!(r.get("error").is_none(), "dialog should initially be visible: {r}");
+
+    let r = h.page(
+        "Pyro.expect",
+        json!({
+            "locator": {
+                "exact": true,
+                "name": "Retained text request",
+                "role": "heading",
+                "within": {
+                    "exact": true,
+                    "name": "What we need from you",
+                    "role": "region"
+                }
+            },
+            "assert": "visible",
+            "timeout": 2000
+        }),
+    );
+    assert!(r.get("error").is_none(), "heading within section[aria-labelledby] should be visible: {r}");
+
+    // Close the <dialog>, batch-remove multiple children inside :has(), and
+    // dynamically insert a <div role="region" aria-label="..."> after the
+    // semantic index is already materialized.
+    let r = h.page(
+        "Pyro.run",
+        json!({
+            "timeout": 2000,
+            "steps": [
+                {"eval": {"expression": "document.getElementById('dlg').close(); document.getElementById('list').replaceChildren();"}},
+                {"check": {"locator": {"role": "dialog"}, "assert": "hidden"}},
+                {"eval": {"expression": "const reg = document.createElement('div'); reg.setAttribute('role', 'region'); reg.setAttribute('aria-label', 'Dynamic region'); const hd = document.createElement('h3'); hd.textContent = 'Dynamic heading'; reg.appendChild(hd); document.body.appendChild(reg);"}},
+                {"check": {"locator": {"exact": true, "name": "Dynamic heading", "role": "heading", "within": {"exact": true, "name": "Dynamic region", "role": "region"}}, "assert": "visible"}}
+            ]
+        }),
+    );
+    assert!(r.get("error").is_none(), "dialog hidden / dynamic region within heading failed: {r}");
+
+    #[cfg(feature = "render")]
+    {
+        let shot = h.page("Page.captureScreenshot", json!({}));
+        assert!(shot.get("error").is_none(), "screenshot after batch detach in :has() failed: {shot}");
+    }
 }

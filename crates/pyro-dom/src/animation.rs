@@ -577,6 +577,11 @@ pub fn same_computed_value(longhand: &str, a: &crate::timing::StyleSnapshot, b: 
             return false;
         }
     }
+    if id == style::properties::PropertyDeclarationId::Longhand(style::properties::LonghandId::ListStyleType)
+        && a.get_list().list_style_type != b.get_list().list_style_type
+    {
+        return false;
+    }
     transition_endpoint_css(id, a) == transition_endpoint_css(id, b)
 }
 

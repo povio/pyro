@@ -63,16 +63,20 @@ pub const TIMER_HORIZON: Duration = Duration::from_millis(50);
 /// still counts.
 const LOOP_DEPTH: u32 = 2;
 
+struct RafEntry {
+    cb: Persistent,
+    depth: u32,
+    attribution: u64,
+    initiator_url: Option<String>,
+    callback_loc: Option<pyro_webapi::perf::script::CallbackLocation>,
+}
+
 #[derive(Default)]
 struct AnimationFrame {
-    /// Handle, callback, and how many frame callbacks it was requested
-    /// from in a chain (0: from outside a frame).
-    callbacks: Vec<(u32, Persistent, u32)>,
-    /// The `pyro_runtime::ambient` attribution (Soft Navigations' user interaction) each callback
-    /// was requested under: only those requested under one have an entry.
-    attribution: Vec<(u32, u64)>,
-    initiator_urls: Vec<(u32, String)>,
-    callback_locs: Vec<(u32, pyro_webapi::perf::script::CallbackLocation)>,
+    /// Queued animation frame callbacks keyed by handle.
+    callbacks: rustc_hash::FxHashMap<u32, RafEntry>,
+    /// FIFO registration order of handles.
+    order: Vec<u32>,
     native_callbacks: Vec<Rc<Cell<bool>>>,
     timer: Option<TimerId>,
     /// With an eager frame (an idle timer, run when nothing else is ready): the frame interval's
@@ -217,13 +221,25 @@ impl WindowData {
     }
 
     /// Script work this window has scheduled that can still change the page
-    /// soon: `setTimeout`s due by `now + TIMER_HORIZON`, and animation frame
+    /// soon: `setTimeout`s due by `now + TIMER_HORIZON` (excluding recursive
+    /// timer chains beyond [`TIMER_NESTING_LIMIT`] and timers scheduled with
+    /// an original delay longer than [`TIMER_HORIZON`]), and animation frame
     /// callbacks unless they belong to an animation loop.
     pub fn pending_work(&self, now: Instant) -> (usize, usize) {
         let horizon = now + TIMER_HORIZON;
-        let timers = self.timers.borrow().values().filter(|t| t.due.is_some_and(|d| d <= horizon)).count();
+        let max_delay_ms = TIMER_HORIZON.as_millis() as u64;
+        let timers = self
+            .timers
+            .borrow()
+            .values()
+            .filter(|t| {
+                t.level <= TIMER_NESTING_LIMIT
+                    && t.timer.delay_ms <= max_delay_ms
+                    && t.due.is_some_and(|d| d <= horizon)
+            })
+            .count();
         let animation = self.animation.borrow();
-        let frames = animation.callbacks.iter().filter(|(_, _, depth)| *depth < LOOP_DEPTH).count()
+        let frames = animation.callbacks.values().filter(|entry| entry.depth < LOOP_DEPTH).count()
             + animation.native_callbacks.len();
         (timers, frames)
     }
@@ -248,6 +264,29 @@ const KEY_LOCATION: u64 = 0x4c6f_6361_7469_6f6e;
 pub(crate) const KEY_HISTORY: u64 = 0x4869_7374_6f72_7900;
 const KEY_PERFORMANCE: u64 = 0x5065_7266_6f72_6d00;
 
+/// Realm helper-cache slots that strongly root the per-document `location` and `history`
+/// wrappers so GC (including `--fork` pre-fork GC) cannot collect them and drop expando
+/// properties such as `history.replaceState = ...`.
+const LOCATION_SLOT: &str = "pyroWindowLocation";
+const HISTORY_SLOT: &str = "pyroWindowHistory";
+
+/// The realm's `History` wrapper, strongly rooted for the lifetime of the current document.
+pub(crate) fn history_object<'s>(s: &Scope<'s>, nav: &Rc<PageNav>) -> JsResult<Object<'s>> {
+    let key = IdentityKey(KEY_HISTORY, 0);
+    if let Some(o) = s.lookup_identity(key) {
+        return Ok(o);
+    }
+    let history = s.wrap::<History>(nav.clone(), Some(key))?;
+    s.keep_value(HISTORY_SLOT, history.value());
+    Ok(history)
+}
+
+/// Drops the realm's cached `History` wrapper when a reused `Window` switches to a new document.
+pub(crate) fn reset_history(s: &Scope<'_>) {
+    s.forget_identity(IdentityKey(KEY_HISTORY, 0));
+    s.keep_value(HISTORY_SLOT, s.undefined());
+}
+
 impl pyro_webapi::WindowHost for WindowData {
     fn page(&self) -> &Rc<pyro_webapi::PageDom> {
         &self.target.page
@@ -269,6 +308,7 @@ fn location_object<'s>(s: &Scope<'s>, w: &WindowData) -> JsResult<Object<'s>> {
         return Ok(o);
     }
     let location = s.wrap::<Location>(w.nav.clone(), Some(key))?;
+    s.keep_value(LOCATION_SLOT, location.value());
     let install = s.kept_value(LOCATION_INSTALL);
     if let Some(install) = install.and_then(|v| v.as_object()) {
         let target_frame = w.frame;
@@ -335,6 +375,7 @@ fn location_object<'s>(s: &Scope<'s>, w: &WindowData) -> JsResult<Object<'s>> {
         })?;
         let res = install.call(None, &[location.value(), check_origin.value(), deny.value()])?;
         if let Some(proxy) = res.as_object() {
+            s.refuse_private_elements(proxy);
             s.set_hidden(location, PROXY_SLOT, proxy.value())?;
             return Ok(proxy);
         }
@@ -482,7 +523,7 @@ impl JsClass for Window {
             },
         )
         .unforgeable_last_accessor();
-        def.getter("history", |s, w| Ok(s.wrap::<History>(w.nav.clone(), Some(IdentityKey(KEY_HISTORY, 0)))?.value()));
+        def.getter("history", |s, w| Ok(history_object(s, &w.nav)?.value()));
         // Navigation API, made on the realm's first use.
         def.accessor(
             "navigation",
@@ -600,7 +641,10 @@ impl JsClass for Window {
                                     .names_by_origin
                                     .insert(child.main_frame.origin.clone(), name.clone());
                             }
-                            child.main_frame.name = name;
+                            if child.main_frame.name != name {
+                                child.main_frame.name = name;
+                                host.invalidate_child_name_cache();
+                            }
                         }
                     }
                     None => {
@@ -627,7 +671,7 @@ impl JsClass for Window {
                 }
                 match (w.frames.upgrade(), w.frame) {
                     (Some(host), Some(key))
-                        if host.frame(key).is_some()
+                        if host.has_frame(key)
                             && !host.container_removed(key)
                             && host.page_dom(key).is_some_and(|d| Rc::ptr_eq(&d, &w.target.page)) =>
                     {
@@ -737,8 +781,8 @@ impl JsClass for Window {
 /// ancestor; an about:blank or about:srcdoc document counts as its parent).
 fn is_secure_context(w: &WindowData) -> bool {
     match (w.frames.upgrade(), w.frame) {
-        (Some(host), Some(key)) => frame_chain_secure(&host, key, &w.url()),
-        _ => trustworthy_url(&w.url()),
+        (Some(host), Some(key)) => w.nav.with_url(|url| frame_chain_secure(&host, key, url)),
+        _ => w.nav.with_url(trustworthy_url),
     }
 }
 
@@ -769,6 +813,14 @@ pub(crate) fn top_level_origin_keying_secure(host: &crate::frames::FrameHost, ke
 /// document are potentially trustworthy (also the page's `[SecureContext]` members,
 /// `PageHooks::is_secure_context`).
 pub(crate) fn frame_chain_secure(host: &crate::frames::FrameHost, mut key: crate::frames::FrameKey, url: &str) -> bool {
+    if key.child.is_none() {
+        if crate::matches_about_blank(url) || crate::matches_about_srcdoc(url) {
+            if let Some(secure) = host.creator_secure.get() {
+                return secure;
+            }
+        }
+        return document_trustworthy(host, key, url);
+    }
     let mut url = url.to_owned();
     loop {
         // A popup's about:blank / about:srcdoc document: its creator's state (`FrameHost::creator_secure`),
@@ -795,6 +847,66 @@ pub(crate) fn frame_chain_secure(host: &crate::frames::FrameHost, mut key: crate
     }
 }
 
+/// Fast path for checking whether a serialized origin string (`Frame::origin`) is a
+/// potentially trustworthy tuple origin without invoking `url::Url::parse`.
+/// Returns `None` for opaque / non-tuple origins (`"null"`, empty, or unparseable).
+#[inline]
+fn origin_str_trustworthy(origin: &str) -> Option<bool> {
+    if origin == "null" || origin.is_empty() {
+        return None;
+    }
+    fn ascii_host_port(rest: &str) -> Option<&str> {
+        let (host, port) = match rest.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (rest, None),
+        };
+        if host.is_empty()
+            || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+            || host
+                .strip_suffix('.')
+                .unwrap_or(host)
+                .rsplit('.')
+                .next()
+                .is_some_and(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()))
+                && host != "127.0.0.1"
+        {
+            return None;
+        }
+        if let Some(p) = port {
+            if p.is_empty() || p.parse::<u16>().is_err() {
+                return None;
+            }
+        }
+        Some(host)
+    }
+    if let Some(rest) = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("wss://")) {
+        if ascii_host_port(rest).is_some() {
+            return Some(true);
+        }
+    } else if let Some(rest) = origin.strip_prefix("http://") {
+        if let Some(host) = ascii_host_port(rest) {
+            if host == "127.0.0.1" {
+                return Some(true);
+            }
+            let host_no_dot = host.strip_suffix('.').unwrap_or(host);
+            if host_no_dot.eq_ignore_ascii_case("localhost")
+                || (host_no_dot.len() > ".localhost".len()
+                    && host_no_dot[host_no_dot.len() - ".localhost".len()..].eq_ignore_ascii_case(".localhost"))
+            {
+                return Some(true);
+            }
+            if !host.as_bytes()[0].is_ascii_digit() {
+                return Some(false);
+            }
+        }
+    }
+    pyro_net::Url::parse(origin)
+        .ok()
+        .map(|u| u.origin())
+        .filter(|o| o.is_tuple())
+        .map(|o| pyro_net::is_potentially_trustworthy_origin(&o))
+}
+
 /// Whether any ancestor frame's document of frame `key` is potentially trustworthy (Mixed Content
 /// § 4.3 for a document of an opaque origin, `PageHooks::embedder_trustworthy`).
 pub(crate) fn ancestor_trustworthy(host: &crate::frames::FrameHost, mut key: crate::frames::FrameKey) -> bool {
@@ -805,11 +917,7 @@ pub(crate) fn ancestor_trustworthy(host: &crate::frames::FrameHost, mut key: cra
         }
         key = parent;
         // The ancestor's tuple origin only: an opaque one (a `data:` ancestor) is not trustworthy.
-        let origin = host
-            .with_frame(key, |f| pyro_net::Url::parse(&f.origin).ok().map(|u| u.origin()))
-            .flatten()
-            .filter(|o| o.is_tuple());
-        if origin.is_some_and(|o| pyro_net::is_potentially_trustworthy_origin(&o)) {
+        if host.with_frame(key, |f| origin_str_trustworthy(&f.origin)).flatten() == Some(true) {
             return true;
         }
     }
@@ -821,12 +929,8 @@ pub(crate) fn ancestor_trustworthy(host: &crate::frames::FrameHost, mut key: cra
 /// from its creator (a popup's initial document from an http page is not trustworthy, though
 /// about:blank URLs are); an opaque origin by its URL (data:, a sandboxed frame).
 fn document_trustworthy(host: &crate::frames::FrameHost, key: crate::frames::FrameKey, url: &str) -> bool {
-    let origin = host
-        .with_frame(key, |f| pyro_net::Url::parse(&f.origin).ok().map(|u| u.origin()))
-        .flatten()
-        .filter(|o| o.is_tuple());
-    match origin {
-        Some(origin) => pyro_net::is_potentially_trustworthy_origin(&origin),
+    match host.with_frame(key, |f| origin_str_trustworthy(&f.origin)).flatten() {
+        Some(trustworthy) => trustworthy,
         None => {
             // A top-level `data:` document has an opaque origin and is NOT a secure context (Secure Contexts §3.1/§3.2).
             // Embedded `data:` iframes are checked via `frame_chain_secure` against their creator/parent.
@@ -929,10 +1033,10 @@ fn schedule<'s>(
         .is_none()
         .then(|| pyro_webapi::perf::script::capture_callback_location(&w.target.page, s))
         .flatten();
-    let timer = JsTimer { handle, cb, source_url, initiator_url, callback_loc, args, delay_ms, repeat };
+    let timer = Rc::new(JsTimer { handle, cb, source_url, initiator_url, callback_loc, args, delay_ms, repeat });
     let level = nesting.saturating_add(1);
     let delay = Duration::from_millis(delay_ms);
-    let id = arm_timer(s.realm().downgrade(), w, timer.clone(), level, delay);
+    let id = arm_timer(s.realm().downgrade(), w, Rc::clone(&timer), level, delay);
     let due = (!repeat).then(|| crate::clock::now() + delay);
     w.timers.borrow_mut().insert(handle, TimerEntry { id, due, timer, level });
     Ok(s.number(handle as f64))
@@ -954,20 +1058,26 @@ struct JsTimer {
 struct TimerEntry {
     id: TimerId,
     due: Option<Instant>,
-    timer: JsTimer,
+    timer: Rc<JsTimer>,
     level: u32,
 }
 
 struct PausedTimer {
     handle: u32,
     remaining: Duration,
-    timer: JsTimer,
+    timer: Rc<JsTimer>,
     level: u32,
 }
 
 /// Sets the loop timer of `timer`, whose task runs at nesting level `level`
 /// (an interval's repetitions one deeper each).
-fn arm_timer(realm_weak: pyro_js::WeakRealm, w: &WindowData, timer: JsTimer, level: u32, initial_delay: Duration) -> TimerId {
+fn arm_timer(
+    realm_weak: pyro_js::WeakRealm,
+    w: &WindowData,
+    timer: Rc<JsTimer>,
+    level: u32,
+    initial_delay: Duration,
+) -> TimerId {
     let level = Cell::new(level);
     let (delay_ms, repeat) = (timer.delay_ms, timer.repeat);
     // Timers must not keep a disposed realm alive: hold it weakly.
@@ -994,7 +1104,7 @@ fn arm_timer(realm_weak: pyro_js::WeakRealm, w: &WindowData, timer: JsTimer, lev
             let run_level = level.get();
             let outer = w.timer_nesting.replace(run_level);
             // Arguments are rooted by `args` (Persistent) while this call runs.
-            let vals: Vec<Value<'_>> = timer.args.iter().map(|p| p.get(&scope)).collect();
+            let vals: smallvec::SmallVec<[Value<'_>; 4]> = timer.args.iter().map(|p| p.get(&scope)).collect();
             // Long Animation Frames: the callback and its microtask checkpoint are one script entry.
             let span = pyro_webapi::perf::script::ScriptSpan::begin_with_location(
                 &w.target.page,
@@ -1014,7 +1124,8 @@ fn arm_timer(realm_weak: pyro_js::WeakRealm, w: &WindowData, timer: JsTimer, lev
                     if let Some(cb_realm) = scope.object_realm(f).filter(|r| !r.is_disposed() && r.id() != realm.id()) {
                         if let Ok(cb_scope) = cb_realm.scope() {
                             let cb_f = cb_scope.rehome_object(f);
-                            let cb_vals: Vec<Value<'_>> = vals.iter().map(|v| cb_scope.rehome(*v)).collect();
+                            let cb_vals: smallvec::SmallVec<[Value<'_>; 4]> =
+                                vals.iter().map(|v| cb_scope.rehome(*v)).collect();
                             cb_f.call(None, &cb_vals).map(|_| ())
                         } else {
                             f.call(None, &vals).map(|_| ())
@@ -1042,7 +1153,7 @@ fn arm_timer(realm_weak: pyro_js::WeakRealm, w: &WindowData, timer: JsTimer, lev
             let mut timers = w.timers.borrow_mut();
             if let Some(entry) = timers.get_mut(&handle) {
                 let old = entry.id;
-                let clamped = JsTimer {
+                let clamped = Rc::new(JsTimer {
                     handle,
                     cb: timer.cb.clone(),
                     source_url: timer.source_url.clone(),
@@ -1051,12 +1162,12 @@ fn arm_timer(realm_weak: pyro_js::WeakRealm, w: &WindowData, timer: JsTimer, lev
                     args: timer.args.clone(),
                     delay_ms: NESTED_TIMER_MIN_MS,
                     repeat: true,
-                };
+                });
                 let next_level = run_level.saturating_add(1);
                 entry.id = arm_timer(
                     realm.downgrade(),
                     w,
-                    clamped.clone(),
+                    Rc::clone(&clamped),
                     next_level,
                     Duration::from_millis(NESTED_TIMER_MIN_MS),
                 );
@@ -1118,17 +1229,11 @@ fn request_animation_frame<'s>(s: &Scope<'s>, w: &WindowData, cb: Persistent) ->
     w.next_frame_handle.set(handle.wrapping_add(1).max(1));
     let mut frame = w.animation.borrow_mut();
     let depth = frame.running.map_or(0, |d| d.saturating_add(1));
-    frame.callbacks.push((handle, cb, depth));
     let attribution = pyro_runtime::ambient();
-    if attribution != 0 {
-        frame.attribution.push((handle, attribution));
-    }
-    if let Some(initiator_url) = pyro_webapi::resource_timing::current_initiator_url(Some(s)) {
-        frame.initiator_urls.push((handle, initiator_url));
-    }
-    if let Some(callback_loc) = pyro_webapi::perf::script::capture_callback_location(&w.target.page, s) {
-        frame.callback_locs.push((handle, callback_loc));
-    }
+    let initiator_url = pyro_webapi::resource_timing::current_initiator_url(Some(s));
+    let callback_loc = pyro_webapi::perf::script::capture_callback_location(&w.target.page, s);
+    frame.callbacks.insert(handle, RafEntry { cb, depth, attribution, initiator_url, callback_loc });
+    frame.order.push(handle);
     schedule_animation_frame(s, w, &mut frame);
     Ok(s.number(handle as f64))
 }
@@ -1142,7 +1247,7 @@ fn root_animation_realm(w: &WindowData) -> Option<Realm> {
     key.child?;
     let host = w.frame_host()?;
     let root = crate::FrameKey { page: key.page, child: None };
-    let realm = host.frame(root)?.realms.into_iter().find(|r| r.world.is_none())?.realm;
+    let realm = host.with_frame(root, |f| f.main_realm().cloned()).flatten()?;
     (!realm.is_deferred() && !realm.is_disposed()).then_some(realm)
 }
 
@@ -1151,7 +1256,7 @@ fn any_child_has_animation_callbacks(w: &WindowData) -> bool {
     let mut stack = vec![self_key];
     while let Some(key) = stack.pop() {
         if key != self_key {
-            if let Some(realm) = host.frame(key).and_then(|f| f.realms.into_iter().find(|r| r.world.is_none()).map(|r| r.realm)) {
+            if let Some(realm) = host.with_frame(key, |f| f.main_realm().cloned()).flatten() {
                 if !realm.is_deferred() && !realm.is_disposed() {
                     if let Ok(scope) = realm.scope() {
                         if let Some(cw) = scope.global_data::<Window>() {
@@ -1534,7 +1639,7 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     // so a parent callback requesting a frame on a child schedules for the *next* rendering update.
     let (root_handles, root_native): (Vec<u32>, _) = {
         let mut frame = w.animation.borrow_mut();
-        (frame.callbacks.iter().map(|(h, _, _)| *h).collect(), std::mem::take(&mut frame.native_callbacks))
+        (std::mem::take(&mut frame.order), std::mem::take(&mut frame.native_callbacks))
     };
     let mut child_queues: Vec<(Realm, Vec<u32>, Vec<Rc<Cell<bool>>>)> = Vec::new();
     for (_, _, realm) in &tree_realms {
@@ -1543,7 +1648,7 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
                 if let Some(cw) = cs.global_data::<Window>() {
                     clear_frame_timers(cw);
                     let mut cf = cw.animation.borrow_mut();
-                    let hs: Vec<u32> = cf.callbacks.iter().map(|(h, _, _)| *h).collect();
+                    let hs = std::mem::take(&mut cf.order);
                     let nat = std::mem::take(&mut cf.native_callbacks);
                     if !hs.is_empty() || !nat.is_empty() {
                         child_queues.push((realm.clone(), hs, nat));
@@ -1556,31 +1661,30 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
         let now = win_scope.number(now_ms);
         let mut suppressed = false;
         let outer_attribution = pyro_runtime::ambient();
-        for handle in handles {
+        for (idx, &handle) in handles.iter().enumerate() {
             // A callback that began a view transition's rendering suppression (the update callback runs
             // after its old state was captured, at the start of this frame's callbacks): the callbacks
             // after it stay queued for the first frame after the suppression.
             if win_data.target.page.view_transition_suppressed() {
+                let mut frame = win_data.animation.borrow_mut();
+                let mut rest = handles[idx..].to_vec();
+                rest.extend(frame.order.drain(..));
+                frame.order = rest;
                 suppressed = true;
                 break;
             }
             // A callback may cancel a later one of the same frame.
-            let (cb, attribution, initiator_url, callback_loc) = {
+            let Some(entry) = ({
                 let mut frame = win_data.animation.borrow_mut();
-                let Some(i) = frame.callbacks.iter().position(|(h, _, _)| *h == handle) else { continue };
-                let (_, cb, depth) = frame.callbacks.remove(i);
-                frame.running = Some(depth);
-                let at = frame.attribution.iter().position(|(h, _)| *h == handle);
-                let attribution = match at {
-                    Some(at) => frame.attribution.swap_remove(at).1,
-                    None => 0,
-                };
-                let init_at = frame.initiator_urls.iter().position(|(h, _)| *h == handle);
-                let initiator_url = init_at.map(|pos| frame.initiator_urls.swap_remove(pos).1);
-                let loc_at = frame.callback_locs.iter().position(|(h, _)| *h == handle);
-                let callback_loc = loc_at.map(|pos| frame.callback_locs.swap_remove(pos).1);
-                (cb, attribution, initiator_url, callback_loc)
+                let entry = frame.callbacks.remove(&handle);
+                if let Some(ref e) = entry {
+                    frame.running = Some(e.depth);
+                }
+                entry
+            }) else {
+                continue;
             };
+            let RafEntry { cb, attribution, initiator_url, callback_loc, .. } = entry;
             let Some(f) = cb.get(win_scope).as_object() else { continue };
             // The callback (and the microtasks its return runs) descends from what requested it.
             pyro_runtime::set_ambient(attribution);
@@ -1647,16 +1751,18 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     for frame in &frame_tree_extra {
         pyro_webapi::layout_api::record_remembered_sizes(frame);
     }
-    // HTML "update the rendering": the focused element loses focus when it is no longer
-    // rendered (the focus fixup rule, after the frame's style update).
-    pyro_webapi::input::run_rendering_focus_fixup(&w.target.page);
     // HTML "update the rendering": the ResizeObserver step, after the callbacks' and the style
     // update's changes (no work without an observer, or when the layout did not change).
     pyro_webapi::resize_observer::rendering_step(&w.target.page);
-    // HTML "update the rendering": update intersection observations after ResizeObserver.
-    pyro_webapi::intersection_observer::after_task(&w.target.page);
     for frame in &frame_tree_extra {
-        pyro_webapi::intersection_observer::after_task(frame);
+        pyro_webapi::resize_observer::rendering_step(frame);
+    }
+    // HTML "update the rendering": the focus fixup rule runs after ResizeObserver.
+    pyro_webapi::input::run_rendering_focus_fixup(&w.target.page);
+    // HTML "update the rendering": update intersection observations after ResizeObserver.
+    pyro_webapi::intersection_observer::after_frame(&w.target.page);
+    for frame in &frame_tree_extra {
+        pyro_webapi::intersection_observer::after_frame(frame);
     }
     // Layout is final from here: the frame's paint time.
     let paint_time = w.now_ms();
@@ -1700,11 +1806,17 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     // frozen page clock (virtual time policy) never moves: the bounded wait then falls back to
     // the next grid value.
     let mut presented = w.now_ms();
-    if presented <= paint_time {
-        let waited_from = std::time::Instant::now();
-        while presented <= paint_time && waited_from.elapsed() < std::time::Duration::from_micros(500) {
-            std::hint::spin_loop();
-            presented = w.now_ms();
+    let needs_tick = presented <= paint_time
+        && (pyro_webapi::perf::needs_presentation_tick(&w.target.page)
+            || tree_realms.iter().any(|(_, frame, _)| pyro_webapi::perf::needs_presentation_tick(frame)));
+    if needs_tick {
+        // A frozen page clock (virtual time policy) never moves: skip the spin-wait completely.
+        if !crate::clock::frozen() {
+            let waited_from = std::time::Instant::now();
+            while presented <= paint_time && waited_from.elapsed() < std::time::Duration::from_micros(110) {
+                std::hint::spin_loop();
+                presented = w.now_ms();
+            }
         }
         if presented <= paint_time {
             presented = ((paint_time * 10.0).round() + 1.0) / 10.0;
@@ -1796,15 +1908,13 @@ fn cancel_animation_frame<'s>(s: &Scope<'s>, w: &WindowData, a: Args<'s>) -> JsR
     if n.is_finite() && n >= 1.0 && n <= u32::MAX as f64 {
         let handle = n as u32;
         let mut frame = w.animation.borrow_mut();
-        if let Some(i) = frame.callbacks.iter().position(|(h, _, _)| *h == handle) {
-            frame.callbacks.remove(i);
-            frame.attribution.retain(|(h, _)| *h != handle);
-            frame.initiator_urls.retain(|(h, _)| *h != handle);
-            frame.callback_locs.retain(|(h, _)| *h != handle);
-            if frame.callbacks.is_empty() && frame.native_callbacks.is_empty() {
-                for id in [frame.timer.take(), frame.backup.take()].into_iter().flatten() {
-                    w.sched.clear_timer(id);
-                }
+        if frame.callbacks.remove(&handle).is_some()
+            && frame.callbacks.is_empty()
+            && frame.native_callbacks.is_empty()
+        {
+            frame.order.clear();
+            for id in [frame.timer.take(), frame.backup.take()].into_iter().flatten() {
+                w.sched.clear_timer(id);
             }
         }
     }
@@ -1841,9 +1951,9 @@ pub(crate) fn resume_timers(realm: &Realm) {
         let mut timers = w.timers.borrow_mut();
         for mut p in paused {
             if !p.timer.repeat {
-                p.timer.delay_ms = p.remaining.as_millis() as u64;
+                Rc::make_mut(&mut p.timer).delay_ms = p.remaining.as_millis() as u64;
             }
-            let id = arm_timer(realm.downgrade(), w, p.timer.clone(), p.level, p.remaining);
+            let id = arm_timer(realm.downgrade(), w, Rc::clone(&p.timer), p.level, p.remaining);
             let due = (!p.timer.repeat).then(|| now + p.remaining);
             timers.insert(p.handle, TimerEntry { id, due, timer: p.timer, level: p.level });
         }
@@ -1863,7 +1973,7 @@ pub(crate) fn cancel_timers(realm: &Realm) {
         w.paused_timers.borrow_mut().clear();
         let mut frame = w.animation.borrow_mut();
         frame.callbacks.clear();
-        frame.attribution.clear();
+        frame.order.clear();
         for ready in frame.native_callbacks.drain(..) {
             ready.set(true);
         }
@@ -1915,24 +2025,87 @@ pub(crate) fn refresh_frame_indices(
 ) -> JsResult<()> {
     let scope = realm.scope()?;
     let w = scope.global_data::<Window>().ok_or(JsError::ContextDestroyed)?;
-    let Some(define) = w.frame_definer.borrow().clone() else { return Ok(()) };
-    let count = host.document_tree_child_keys(key).len();
+    let count = host.document_tree_child_count(key);
     let old = w.frame_index_count.replace(count);
+    if count == old {
+        return Ok(());
+    }
+    let Some(define) = w.frame_definer.borrow().clone() else { return Ok(()) };
     for i in count..old {
         scope.global().delete(&i.to_string())?;
     }
-    for i in 0..count {
-        let host = Rc::downgrade(host);
-        let get = scope.function("get frame", move |s, _, _| {
-            let Some(host) = host.upgrade() else { return Ok(s.undefined()) };
-            let Some(target) = host.document_tree_child_keys(key).get(i).copied() else { return Ok(s.undefined()) };
-            host.window_value_for_incumbent(s, key, target)
-        })?;
-        define
-            .get(&scope)
-            .as_object()
-            .ok_or(JsError::ContextDestroyed)?
-            .call(None, &[scope.global().value(), scope.string(&i.to_string()), get.value()])?;
+    if old < count {
+        let define_obj = define.get(&scope).as_object().ok_or(JsError::ContextDestroyed)?;
+        let global = scope.global().value();
+        for i in old..count {
+            let host = Rc::downgrade(host);
+            let get = scope.function("get frame", move |s, this, _| {
+                if let Some(obj) = this.as_object() {
+                    if s.is_cross_origin_window_proxy(obj) {
+                        return Err(JsError::dom("SecurityError", "Blocked a frame from accessing a cross-origin frame."));
+                    }
+                }
+                let Some(host) = host.upgrade() else { return Ok(s.undefined()) };
+                let Some(target) = host.document_tree_child_keys(key).get(i).copied() else { return Ok(s.undefined()) };
+                host.window_value_for_incumbent(s, key, target)
+            })?;
+            define_obj.call(None, &[global, scope.string(&i.to_string()), get.value()])?;
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod pending_work_tests {
+    use super::*;
+    use crate::{BrowserThread, PageId};
+
+    fn eval(t: &BrowserThread, page: PageId, src: &str) {
+        let realm = t.browser.page(page).unwrap().main_frame.main_realm().unwrap().clone();
+        let s = realm.scope().unwrap();
+        s.eval(src, Some("test.js"), 1).unwrap();
+    }
+
+    fn pending_timers(t: &BrowserThread, page: PageId, at: Instant) -> usize {
+        let realm = t.browser.page(page).unwrap().main_frame.main_realm().unwrap().clone();
+        let s = realm.scope().unwrap();
+        s.global_data::<Window>().unwrap().pending_work(at).0
+    }
+
+    #[test]
+    fn pending_work_excludes_originally_long_timers_and_deep_polling_chains() {
+        let mut t = BrowserThread::new().unwrap();
+        let page = t.browser.create_page().unwrap();
+
+        // A timer scheduled with delay_ms > 50 ms must not count even in its final 50 ms.
+        eval(&t, page, "setTimeout(() => {}, 200);");
+        let now = crate::clock::now();
+        assert_eq!(pending_timers(&t, page, now), 0);
+        assert_eq!(
+            pending_timers(&t, page, now + Duration::from_millis(180)),
+            0,
+            "originally-long timer must remain excluded in its final 50 ms"
+        );
+
+        // A recursive timer chain counts up to TIMER_NESTING_LIMIT (5) and is excluded past it.
+        eval(
+            &t,
+            page,
+            "window.levelTicks = 0; function tick() { levelTicks++; if (levelTicks < 7) setTimeout(tick, 10); } setTimeout(tick, 10);",
+        );
+        assert_eq!(pending_timers(&t, page, crate::clock::now()), 1, "level 1 counts");
+
+        // Advance until tick 5 has run and scheduled tick 6 (level 6 > TIMER_NESTING_LIMIT).
+        let r = t.run_until(Some(Instant::now() + Duration::from_secs(2)), |b| {
+            let realm = b.page(page).unwrap().main_frame.main_realm().unwrap().clone();
+            let s = realm.scope().unwrap();
+            s.eval("window.levelTicks >= 5", Some("test.js"), 1).unwrap().to_string().unwrap() == "true"
+        });
+        assert_eq!(r, pyro_runtime::RunOutcome::Done);
+        assert_eq!(
+            pending_timers(&t, page, crate::clock::now()),
+            0,
+            "timer chain past TIMER_NESTING_LIMIT must not count as pending settle work"
+        );
+    }
 }

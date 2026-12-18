@@ -24,8 +24,8 @@
 //!   (RSV1 clear, which RFC 7692 allows for any message). No back-reference
 //!   can then reach farther than the window.
 
-use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 use http::{header, HeaderMap};
+use zlib_rs::{Deflate as ZlibDeflate, DeflateFlush, Inflate, InflateFlush, Status as ZlibStatus};
 
 /// The request's `Sec-WebSocket-Extensions`, as Chrome sends it.
 pub(crate) const OFFER: &str = "permessage-deflate; client_max_window_bits";
@@ -243,8 +243,8 @@ pub(crate) fn negotiate(headers: &HeaderMap) -> Result<Option<(Params, String)>,
 /// The compression state of a negotiated connection.
 pub(crate) struct Deflate {
     params: Params,
-    deflater: Option<Box<Compress>>,
-    inflater: Option<Box<Decompress>>,
+    deflater: Option<Box<ZlibDeflate>>,
+    inflater: Option<Box<Inflate>>,
 }
 
 /// Why an inbound message could not be inflated: the Close code and message.
@@ -268,28 +268,42 @@ impl Deflate {
         if limited && payload.len() > 1usize << bits {
             return None;
         }
-        let c = self.deflater.get_or_insert_with(|| Box::new(Compress::new(Compression::default(), false)));
+        // RFC 7692 §7.2.3.6: an empty message compresses to a single empty
+        // non-final stored block (0x00 followed by the 4-byte sync-flush tail,
+        // which is stripped), leaving the LZ77 window untouched. Returning it
+        // directly also avoids zlib's duplicate-SyncFlush BufError when an
+        // empty message immediately follows a previous SyncFlush.
+        if payload.is_empty() {
+            return Some(vec![0x00]);
+        }
+        let c = self.deflater.get_or_insert_with(|| Box::new(ZlibDeflate::new(6, false, 15)));
         let mut out = Vec::with_capacity((payload.len() / 2).min(COMPRESS_SLICE) + 64);
         let mut consumed = 0usize;
         loop {
             let end = payload.len().min(consumed + COMPRESS_SLICE);
             // Only the last slice flushes; the others leave the stream open.
-            let flush = if end == payload.len() { FlushCompress::Sync } else { FlushCompress::None };
+            let flush = if end == payload.len() { DeflateFlush::SyncFlush } else { DeflateFlush::NoFlush };
             loop {
-                if out.capacity() - out.len() < 64 {
+                if out.len() == out.capacity() {
                     out.reserve(out.capacity().max(1024));
                 }
-                let before = c.total_in();
-                if c.compress_vec(&payload[consumed..end], &mut out, flush).is_err() {
+                let filled = out.len();
+                let spare = out.spare_capacity_mut();
+                let (in_before, out_before) = (c.total_in(), c.total_out());
+                let res = c.compress_uninit(&payload[consumed..end], spare, flush);
+                let written = (c.total_out() - out_before) as usize;
+                // SAFETY: zlib-rs initialized the first `written` bytes of `spare`.
+                unsafe { out.set_len(filled + written) };
+                if res.is_err() {
                     // The in-memory compressor does not fail; if it did, its
                     // state is unknown, so start over and send this one as is.
                     c.reset();
                     return None;
                 }
-                consumed += (c.total_in() - before) as usize;
-                // Done with the slice once its input is in and the flush (if
-                // any) did not fill the buffer.
-                if consumed == end && out.capacity() - out.len() >= 64 {
+                consumed += (c.total_in() - in_before) as usize;
+                // Done with the slice once its input is in and zlib left
+                // spare output space (meaning no pending flush bytes remain).
+                if consumed == end && out.len() < out.capacity() {
                     break;
                 }
             }
@@ -315,7 +329,7 @@ impl Deflate {
     /// A final block (BFINAL) resets the decompressor and inflating goes on
     /// with the bytes after it, as in Chromium.
     pub(crate) async fn decompress(&mut self, payload: &[u8], max: usize) -> Result<Vec<u8>, InflateError> {
-        let d = self.inflater.get_or_insert_with(|| Box::new(Decompress::new(false)));
+        let d = self.inflater.get_or_insert_with(|| Box::new(Inflate::new(false, 15)));
         let too_big = || InflateError(1009, "Message is too big".into());
         let corrupt = || InflateError(1002, "Invalid frame header".into());
         // Room for one byte past the limit, to tell "exactly max" from more.
@@ -337,14 +351,14 @@ impl Deflate {
                 if filled >= cap {
                     return Err(too_big());
                 }
-                // Zero only the room this call may use; `resize` grows the
-                // allocation geometrically.
                 let room = filled.max(payload.len().saturating_mul(2)).clamp(4096, INFLATE_SLICE).min(cap - filled);
-                out.resize(filled + room, 0);
+                out.reserve(room);
+                let spare = &mut out.spare_capacity_mut()[..room];
                 let (in_before, out_before) = (d.total_in(), d.total_out());
-                let status = d.decompress(&chunk[pos..], &mut out[filled..], FlushDecompress::Sync);
+                let status = d.decompress_uninit(&chunk[pos..], spare, InflateFlush::SyncFlush);
                 let written = (d.total_out() - out_before) as usize;
-                out.truncate(filled + written);
+                // SAFETY: zlib-rs initialized the first `written` bytes of `spare`.
+                unsafe { out.set_len(filled + written) };
                 let status = status.map_err(|_| corrupt())?;
                 let read = (d.total_in() - in_before) as usize;
                 pos += read;
@@ -352,8 +366,8 @@ impl Deflate {
                     return Err(too_big());
                 }
                 since_yield += written;
-                let spare = written < room;
-                if status == Status::StreamEnd {
+                let spare_left = written < room;
+                if status == ZlibStatus::StreamEnd {
                     // A final block ends the deflate stream; what follows in
                     // the message starts a new one.
                     d.reset(false);
@@ -361,11 +375,11 @@ impl Deflate {
                 } else if read > 0 {
                     stream_ended = false;
                 }
-                if status != Status::StreamEnd && spare && read == 0 && written == 0 && pos < chunk.len() {
+                if status != ZlibStatus::StreamEnd && spare_left && read == 0 && written == 0 && pos < chunk.len() {
                     // No progress with input and room left: not a stream.
                     return Err(corrupt());
                 }
-                if pos == chunk.len() && spare {
+                if pos == chunk.len() && spare_left {
                     break;
                 }
                 if since_yield >= INFLATE_SLICE {
@@ -438,11 +452,11 @@ mod tests {
     }
 
     fn inflate_reference(data: &[u8]) -> Vec<u8> {
-        let mut d = Decompress::new(false);
+        let mut d = flate2::Decompress::new(false);
         let mut input = data.to_vec();
         input.extend_from_slice(&TAIL);
         let mut out = Vec::with_capacity(1 << 20);
-        d.decompress_vec(&input, &mut out, FlushDecompress::Sync).unwrap();
+        d.decompress_vec(&input, &mut out, flate2::FlushDecompress::Sync).unwrap();
         out
     }
 
@@ -496,7 +510,7 @@ mod tests {
         let mut d = Deflate::new(Params::default());
         assert_eq!(d.decompress(&[0xff, 0xff, 0xff, 0xff, 0x00], 1 << 20).await.unwrap_err().0, 1002);
         // A final block resets the stream for the next message.
-        let mut c = flate2::write::DeflateEncoder::new(Vec::new(), Compression::default());
+        let mut c = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
         std::io::Write::write_all(&mut c, b"final").unwrap();
         let fin = c.finish().unwrap();
         let mut d = Deflate::new(Params::default());
@@ -507,7 +521,7 @@ mod tests {
     async fn data_after_a_final_block_is_inflated() {
         // Two finished streams in one message, as Chromium inflates them.
         let finished = |text: &[u8]| {
-            let mut c = flate2::write::DeflateEncoder::new(Vec::new(), Compression::default());
+            let mut c = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
             std::io::Write::write_all(&mut c, text).unwrap();
             c.finish().unwrap()
         };

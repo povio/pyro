@@ -1,0 +1,229 @@
+diff --git a/Source/JavaScriptCore/API/JSFork.cpp b/Source/JavaScriptCore/API/JSFork.cpp
+index b892cb86..9bef1b03 100644
+--- a/Source/JavaScriptCore/API/JSFork.cpp
++++ b/Source/JavaScriptCore/API/JSFork.cpp
+@@ -246,6 +246,25 @@ JSObjectRef JSObjectMakeSharedArrayBufferWithContents(JSContextRef ctx, void* ha
+     return toRef(jsBuffer);
+ }
+ 
++void JSContextGroupSetCrossOriginGlobalProxyDelegateCallback(JSContextGroupRef group, JSCrossOriginGlobalProxyDelegateCallback callback, void* info)
++{
++    if (!group)
++        return;
++    VM& vm = *toJS(group);
++    JSLockHolder locker(vm);
++    vm.setCrossOriginGlobalProxyDelegateCallback(reinterpret_cast<VM::CrossOriginGlobalProxyDelegateCallback>(callback), info);
++}
++
++void JSGlobalContextSetMayBeCrossOrigin(JSContextRef ctx, bool mayBeCrossOrigin)
++{
++    if (!ctx)
++        return;
++    JSGlobalObject* globalObject = toJS(ctx);
++    VM& vm = globalObject->vm();
++    JSLockHolder locker(vm);
++    globalObject->setMayBeCrossOrigin(mayBeCrossOrigin);
++}
++
+ bool JSObjectSetCustomAccessor(JSContextRef ctx, JSObjectRef object, JSStringRef propertyName, JSCustomGetterCallback getter, JSCustomSetterCallback setter, JSPropertyAttributes attributes)
+ {
+     if (!ctx || !object || !propertyName || !getter)
+diff --git a/Source/JavaScriptCore/API/JSForkPrivate.h b/Source/JavaScriptCore/API/JSForkPrivate.h
+index e93c4c7a..4d2a1589 100644
+--- a/Source/JavaScriptCore/API/JSForkPrivate.h
++++ b/Source/JavaScriptCore/API/JSForkPrivate.h
+@@ -381,6 +381,11 @@ JS_EXPORT void* JSObjectCopySharedArrayBufferContents(JSContextRef ctx, JSObject
+ JS_EXPORT void JSReleaseSharedArrayBufferContents(void* handle);
+ JS_EXPORT JSObjectRef JSObjectMakeSharedArrayBufferWithContents(JSContextRef ctx, void* handle, JSValueRef* exception);
+ 
++/* Pyro: cross-origin WindowProxy delegation when caller and target global are cross-origin (shield or document.domain). */
++typedef JSObjectRef (*JSCrossOriginGlobalProxyDelegateCallback)(JSContextRef callerCtx, JSObjectRef proxy, JSContextRef targetGlobal, void* info);
++JS_EXPORT void JSContextGroupSetCrossOriginGlobalProxyDelegateCallback(JSContextGroupRef group, JSCrossOriginGlobalProxyDelegateCallback callback, void* info);
++JS_EXPORT void JSGlobalContextSetMayBeCrossOrigin(JSContextRef ctx, bool mayBeCrossOrigin);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/Source/JavaScriptCore/runtime/JSGlobalObject.h b/Source/JavaScriptCore/runtime/JSGlobalObject.h
+index ac94290a..4e3d3e6b 100644
+--- a/Source/JavaScriptCore/runtime/JSGlobalObject.h
++++ b/Source/JavaScriptCore/runtime/JSGlobalObject.h
+@@ -220,6 +220,7 @@ private:
+     QueuedTaskResult m_microtaskRunnability { QueuedTaskResult::Executed };
+     bool m_associatedContextIsFullyActive { true };
+     bool m_canFastQueueMicrotask { true };
++    bool m_mayBeCrossOrigin { false };
+     Ref<MicrotaskQueue> m_microtaskQueue;
+ 
+     ALWAYS_INLINE void updateCanFastQueueMicrotask()
+@@ -1298,6 +1299,8 @@ public:
+         m_associatedContextIsFullyActive = value;
+         updateCanFastQueueMicrotask();
+     }
++    bool mayBeCrossOrigin() const { return m_mayBeCrossOrigin; }
++    void setMayBeCrossOrigin(bool value) { m_mayBeCrossOrigin = value; }
+ 
+     MicrotaskQueue& microtaskQueue() const;
+     JS_EXPORT_PRIVATE void setMicrotaskQueue(Ref<MicrotaskQueue>&&);
+diff --git a/Source/JavaScriptCore/runtime/JSGlobalProxy.cpp b/Source/JavaScriptCore/runtime/JSGlobalProxy.cpp
+index e7e8388e..4014f0b4 100644
+--- a/Source/JavaScriptCore/runtime/JSGlobalProxy.cpp
++++ b/Source/JavaScriptCore/runtime/JSGlobalProxy.cpp
+@@ -26,11 +26,29 @@
+ #include "config.h"
+ #include "JSGlobalProxy.h"
+ 
++#include "APICast.h"
+ #include "JSCInlines.h"
+ #include "JSGlobalObject.h"
+ 
+ namespace JSC {
+ 
++static ALWAYS_INLINE JSObject* crossOriginDelegate(JSGlobalProxy* thisObject, JSGlobalObject* globalObject)
++{
++    JSGlobalObject* target = thisObject->target();
++    if (!target)
++        return nullptr;
++    VM& vm = globalObject->vm();
++    auto callback = vm.crossOriginGlobalProxyDelegateCallback();
++    if (!callback) [[likely]]
++        return nullptr;
++    if (!target->mayBeCrossOrigin() && !globalObject->mayBeCrossOrigin()) [[likely]]
++        return nullptr;
++    JSObjectRef delegateRef = const_cast<JSObjectRef>(callback(toRef(globalObject), toRef(thisObject), toRef(target), vm.crossOriginGlobalProxyDelegateInfo()));
++    if (!delegateRef)
++        return nullptr;
++    return toJS(delegateRef);
++}
++
+ STATIC_ASSERT_IS_TRIVIALLY_DESTRUCTIBLE(JSGlobalProxy);
+ 
+ const ClassInfo JSGlobalProxy::s_info = { "JSGlobalProxy"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSGlobalProxy) };
+@@ -61,48 +79,64 @@ void JSGlobalProxy::setTarget(VM& vm, JSGlobalObject* globalObject)
+ bool JSGlobalProxy::getOwnPropertySlot(JSObject* object, JSGlobalObject* globalObject, PropertyName propertyName, PropertySlot& slot)
+ {
+     JSGlobalProxy* thisObject = uncheckedDowncast<JSGlobalProxy>(object);
++    if (JSObject* delegate = crossOriginDelegate(thisObject, globalObject)) [[unlikely]]
++        return delegate->methodTable()->getOwnPropertySlot(delegate, globalObject, propertyName, slot);
+     return thisObject->target()->methodTable()->getOwnPropertySlot(thisObject->target(), globalObject, propertyName, slot);
+ }
+ 
+ bool JSGlobalProxy::getOwnPropertySlotByIndex(JSObject* object, JSGlobalObject* globalObject, unsigned propertyName, PropertySlot& slot)
+ {
+     JSGlobalProxy* thisObject = uncheckedDowncast<JSGlobalProxy>(object);
++    if (JSObject* delegate = crossOriginDelegate(thisObject, globalObject)) [[unlikely]]
++        return delegate->methodTable()->getOwnPropertySlotByIndex(delegate, globalObject, propertyName, slot);
+     return thisObject->target()->methodTable()->getOwnPropertySlotByIndex(thisObject->target(), globalObject, propertyName, slot);
+ }
+ 
+ bool JSGlobalProxy::put(JSCell* cell, JSGlobalObject* globalObject, PropertyName propertyName, JSValue value, PutPropertySlot& slot)
+ {
+     JSGlobalProxy* thisObject = uncheckedDowncast<JSGlobalProxy>(cell);
++    if (JSObject* delegate = crossOriginDelegate(thisObject, globalObject)) [[unlikely]]
++        return delegate->methodTable()->put(delegate, globalObject, propertyName, value, slot);
+     return thisObject->target()->methodTable()->put(thisObject->target(), globalObject, propertyName, value, slot);
+ }
+ 
+ bool JSGlobalProxy::putByIndex(JSCell* cell, JSGlobalObject* globalObject, unsigned propertyName, JSValue value, bool shouldThrow)
+ {
+     JSGlobalProxy* thisObject = uncheckedDowncast<JSGlobalProxy>(cell);
++    if (JSObject* delegate = crossOriginDelegate(thisObject, globalObject)) [[unlikely]]
++        return delegate->methodTable()->putByIndex(delegate, globalObject, propertyName, value, shouldThrow);
+     return thisObject->target()->methodTable()->putByIndex(thisObject->target(), globalObject, propertyName, value, shouldThrow);
+ }
+ 
+ bool JSGlobalProxy::defineOwnProperty(JSObject* object, JSGlobalObject* globalObject, PropertyName propertyName, const PropertyDescriptor& descriptor, bool shouldThrow)
+ {
+     JSGlobalProxy* thisObject = uncheckedDowncast<JSGlobalProxy>(object);
++    if (JSObject* delegate = crossOriginDelegate(thisObject, globalObject)) [[unlikely]]
++        return delegate->methodTable()->defineOwnProperty(delegate, globalObject, propertyName, descriptor, shouldThrow);
+     return thisObject->target()->methodTable()->defineOwnProperty(thisObject->target(), globalObject, propertyName, descriptor, shouldThrow);
+ }
+ 
+ bool JSGlobalProxy::deleteProperty(JSCell* cell, JSGlobalObject* globalObject, PropertyName propertyName, DeletePropertySlot& slot)
+ {
+     JSGlobalProxy* thisObject = uncheckedDowncast<JSGlobalProxy>(cell);
++    if (JSObject* delegate = crossOriginDelegate(thisObject, globalObject)) [[unlikely]]
++        return delegate->methodTable()->deleteProperty(delegate, globalObject, propertyName, slot);
+     return thisObject->target()->methodTable()->deleteProperty(thisObject->target(), globalObject, propertyName, slot);
+ }
+ 
+ bool JSGlobalProxy::isExtensible(JSObject* object, JSGlobalObject* globalObject)
+ {
+     JSGlobalProxy* thisObject = uncheckedDowncast<JSGlobalProxy>(object);
++    if (JSObject* delegate = crossOriginDelegate(thisObject, globalObject)) [[unlikely]]
++        return delegate->methodTable()->isExtensible(delegate, globalObject);
+     return thisObject->target()->methodTable()->isExtensible(thisObject->target(), globalObject);
+ }
+ 
+ bool JSGlobalProxy::preventExtensions(JSObject* object, JSGlobalObject* globalObject)
+ {
+     JSGlobalProxy* thisObject = uncheckedDowncast<JSGlobalProxy>(object);
++    if (JSObject* delegate = crossOriginDelegate(thisObject, globalObject)) [[unlikely]]
++        return delegate->methodTable()->preventExtensions(delegate, globalObject);
+     // Pyro patch 0043: HTML's WindowProxy [[PreventExtensions]] returns false.
+     if (thisObject->m_refusesPreventExtensions)
+         return false;
+@@ -112,24 +146,34 @@ bool JSGlobalProxy::preventExtensions(JSObject* object, JSGlobalObject* globalOb
+ bool JSGlobalProxy::deletePropertyByIndex(JSCell* cell, JSGlobalObject* globalObject, unsigned propertyName)
+ {
+     JSGlobalProxy* thisObject = uncheckedDowncast<JSGlobalProxy>(cell);
++    if (JSObject* delegate = crossOriginDelegate(thisObject, globalObject)) [[unlikely]]
++        return delegate->methodTable()->deletePropertyByIndex(delegate, globalObject, propertyName);
+     return thisObject->target()->methodTable()->deletePropertyByIndex(thisObject->target(), globalObject, propertyName);
+ }
+ 
+ void JSGlobalProxy::getOwnPropertyNames(JSObject* object, JSGlobalObject* globalObject, PropertyNameArrayBuilder& propertyNames, DontEnumPropertiesMode mode)
+ {
+     JSGlobalProxy* thisObject = uncheckedDowncast<JSGlobalProxy>(object);
++    if (JSObject* delegate = crossOriginDelegate(thisObject, globalObject)) [[unlikely]] {
++        delegate->methodTable()->getOwnPropertyNames(delegate, globalObject, propertyNames, mode);
++        return;
++    }
+     thisObject->target()->methodTable()->getOwnPropertyNames(thisObject->target(), globalObject, propertyNames, mode);
+ }
+ 
+ bool JSGlobalProxy::setPrototype(JSObject* object, JSGlobalObject* globalObject, JSValue prototype, bool shouldThrowIfCantSet)
+ {
+     JSGlobalProxy* thisObject = uncheckedDowncast<JSGlobalProxy>(object);
++    if (JSObject* delegate = crossOriginDelegate(thisObject, globalObject)) [[unlikely]]
++        return delegate->methodTable()->setPrototype(delegate, globalObject, prototype, shouldThrowIfCantSet);
+     return thisObject->target()->methodTable()->setPrototype(thisObject->target(), globalObject, prototype, shouldThrowIfCantSet);
+ }
+ 
+ JSValue JSGlobalProxy::getPrototype(JSObject* object, JSGlobalObject* globalObject)
+ {
+     JSGlobalProxy* thisObject = uncheckedDowncast<JSGlobalProxy>(object);
++    if (JSObject* delegate = crossOriginDelegate(thisObject, globalObject)) [[unlikely]]
++        return delegate->methodTable()->getPrototype(delegate, globalObject);
+     return thisObject->target()->methodTable()->getPrototype(thisObject->target(), globalObject);
+ }
+ 
+diff --git a/Source/JavaScriptCore/runtime/VM.h b/Source/JavaScriptCore/runtime/VM.h
+index 56dadf2a..d1485e07 100644
+--- a/Source/JavaScriptCore/runtime/VM.h
++++ b/Source/JavaScriptCore/runtime/VM.h
+@@ -431,6 +431,8 @@ public:
+ private:
+     bool m_isInService { false };
+     RefPtr<CrossTaskToken> m_crossTaskToken;
++    const struct OpaqueJSValue* (*m_crossOriginGlobalProxyDelegateCallback)(const struct OpaqueJSContext*, struct OpaqueJSValue*, const struct OpaqueJSContext*, void*) { nullptr };
++    void* m_crossOriginGlobalProxyDelegateInfo { nullptr };
+     VMIdentifier m_identifier;
+     const Ref<JSLock> m_apiLock;
+     VMThreadContext m_threadContext;
+@@ -928,6 +930,14 @@ public:
+     RefPtr<TypedArrayController> m_typedArrayController;
+     CrossTaskToken* crossTaskToken() const { return m_crossTaskToken.get(); }
+     JS_EXPORT_PRIVATE void setCrossTaskToken(RefPtr<CrossTaskToken>&&);
++    using CrossOriginGlobalProxyDelegateCallback = const struct OpaqueJSValue* (*)(const struct OpaqueJSContext*, struct OpaqueJSValue*, const struct OpaqueJSContext*, void*);
++    CrossOriginGlobalProxyDelegateCallback crossOriginGlobalProxyDelegateCallback() const { return m_crossOriginGlobalProxyDelegateCallback; }
++    void* crossOriginGlobalProxyDelegateInfo() const { return m_crossOriginGlobalProxyDelegateInfo; }
++    void setCrossOriginGlobalProxyDelegateCallback(CrossOriginGlobalProxyDelegateCallback callback, void* info)
++    {
++        m_crossOriginGlobalProxyDelegateCallback = callback;
++        m_crossOriginGlobalProxyDelegateInfo = info;
++    }
+     std::unique_ptr<RegExpCache> m_regExpCache;
+     BumpPointerAllocator m_regExpAllocator;
+     ConcurrentJSLock m_regExpAllocatorLock;

@@ -40,31 +40,138 @@ pub struct EventTargetData {
 /// wrapper, so a wrapper made anew for the same target starts empty, like its
 /// array. Unallocated until the first listener.
 #[derive(Default)]
-struct ListenerFns(std::cell::RefCell<Option<Box<Vec<usize>>>>);
+pub(crate) struct ListenerFns(std::cell::RefCell<Option<Box<ListenerMirror>>>);
+
+#[derive(Default)]
+struct ListenerMirror {
+    slots: Vec<usize>,
+    /// Populated once `slots.len() > 16` for O(1) lookup by raw `JSObjectRef`.
+    index: Option<rustc_hash::FxHashMap<usize, u32>>,
+    /// Vacant slot indices (`< slots.len()`) tracked once `index` is active.
+    vacant: std::collections::BTreeSet<u32>,
+}
+
+impl ListenerMirror {
+    fn set(&mut self, slot: u32, raw: usize) {
+        let idx_usize = slot as usize;
+        if raw == 0 {
+            if idx_usize < self.slots.len() {
+                let prev = std::mem::replace(&mut self.slots[idx_usize], 0);
+                if prev != 0 {
+                    if let Some(ref mut index) = self.index {
+                        if index.get(&prev) == Some(&slot) {
+                            index.remove(&prev);
+                        }
+                        self.vacant.insert(slot);
+                    }
+                }
+            }
+            return;
+        }
+        let old_len = self.slots.len();
+        if old_len <= idx_usize {
+            self.slots.resize(idx_usize + 1, 0);
+            if self.index.is_some() {
+                for i in old_len..idx_usize {
+                    self.vacant.insert(i as u32);
+                }
+            }
+        }
+        let prev = std::mem::replace(&mut self.slots[idx_usize], raw);
+        if self.index.is_none() && self.slots.len() > 16 {
+            let mut index = rustc_hash::FxHashMap::default();
+            index.reserve(self.slots.len());
+            for (i, &ptr) in self.slots.iter().enumerate() {
+                if ptr == 0 {
+                    self.vacant.insert(i as u32);
+                } else {
+                    index.insert(ptr, i as u32);
+                }
+            }
+            self.index = Some(index);
+        } else if let Some(ref mut index) = self.index {
+            if prev != 0 && prev != raw && index.get(&prev) == Some(&slot) {
+                index.remove(&prev);
+            }
+            index.insert(raw, slot);
+            self.vacant.remove(&slot);
+        }
+    }
+
+    fn find_or_vacant(&self, raw: usize) -> (Option<u32>, Option<u32>, u32) {
+        let len = self.slots.len() as u32;
+        if let Some(ref index) = self.index {
+            return (index.get(&raw).copied(), self.vacant.first().copied(), len);
+        }
+        let mut vacant = None;
+        for (i, &ptr) in self.slots.iter().enumerate() {
+            if ptr == 0 && vacant.is_none() {
+                vacant = Some(i as u32);
+            }
+            if ptr == raw {
+                return (Some(i as u32), vacant, len);
+            }
+        }
+        (None, vacant, len)
+    }
+
+    fn find(&self, raw: usize) -> Option<u32> {
+        if let Some(ref index) = self.index {
+            return index.get(&raw).copied();
+        }
+        self.slots.iter().position(|&ptr| ptr == raw).map(|i| i as u32)
+    }
+
+    fn first_vacant(&self) -> u32 {
+        if self.index.is_some() {
+            return self.vacant.first().copied().unwrap_or(self.slots.len() as u32);
+        }
+        self.slots.iter().position(|&ptr| ptr == 0).unwrap_or(self.slots.len()) as u32
+    }
+}
 
 impl ListenerFns {
     fn get(&self, slot: u32) -> Option<usize> {
-        self.0.borrow().as_ref()?.get(slot as usize).copied().filter(|&raw| raw != 0)
+        self.0.borrow().as_ref()?.slots.get(slot as usize).copied().filter(|&raw| raw != 0)
     }
     fn set(&self, slot: u32, raw: usize) {
         let mut fns = self.0.borrow_mut();
-        let fns = fns.get_or_insert_with(Default::default);
-        if fns.len() <= slot as usize {
-            fns.resize(slot as usize + 1, 0);
+        if raw == 0 && fns.is_none() {
+            return;
         }
-        fns[slot as usize] = raw;
+        fns.get_or_insert_with(Default::default).set(slot, raw);
+    }
+    fn find_or_vacant(&self, raw: usize) -> (Option<u32>, Option<u32>, u32) {
+        let fns = self.0.borrow();
+        match fns.as_ref() {
+            Some(m) => m.find_or_vacant(raw),
+            None => (None, None, 0),
+        }
+    }
+    fn find(&self, raw: usize) -> Option<u32> {
+        self.0.borrow().as_ref()?.find(raw)
+    }
+    fn first_vacant(&self) -> u32 {
+        self.0.borrow().as_ref().map_or(0, |m| m.first_vacant())
     }
 }
 
 /// Writes slot `slot` of `holder`'s listener array `array`, and of the
-/// mirror in `holder`'s payload (the Window has no such payload: its array
-/// is read directly). Every write of a listener array goes through here.
+/// Rust mirror in `holder`'s payload (or `PageDom::window_listeners` for `Window`).
+/// Every write of a listener array goes through here.
 fn set_listener_slot(s: &Scope<'_>, holder: Object<'_>, array: Object<'_>, slot: u32, value: Value<'_>) -> JsResult<()> {
     array.set_index(slot, value)?;
+    let raw = value.as_object().map_or(0, |o| o.as_raw() as usize);
+    if holder.as_raw() == s.global().as_raw() {
+        if let Ok(page) = page_of(s) {
+            page.window_listeners.borrow_mut().entry(s.realm_id()).or_default().set(slot, raw);
+        }
+        return Ok(());
+    }
     // SAFETY: `holder` is the receiver or a wrapper found live by the
     // caller, which keeps it for this call.
     if let Some(t) = unsafe { s.unwrap_rooted::<EventTarget>(holder.value()) } {
-        t.listeners.set(slot, value.as_object().map_or(0, |o| o.as_raw() as usize));
+        t.listeners.set(slot, raw);
     }
     Ok(())
 }
@@ -383,15 +490,32 @@ fn listener_holder<'s>(s: &Scope<'s>, t: &EventTargetData, this: Object<'s>) -> 
 fn add_listener<'s>(s: &Scope<'s>, t: &EventTargetData, obj: Object<'s>, a: Args<'s>) -> JsResult<()> {
     a.require(2, "EventTarget.addEventListener")?;
     crate::handlers::drain_inline(&t.page);
-    let ty = a.get(0);
-    let ty = str_of(&ty)?;
-    let cb = a.get(1);
+    let ty_val = a.get(0);
+    let opts_val = a.get(2);
+    if !opts_val.is_object() {
+        let capture = opts_val.to_bool();
+        let opts = AddOptions { capture, once: false, passive: None };
+        return with_str(ty_val, |ty| add_listener_inner(s, t, obj, ty, a.get(1), opts, None));
+    }
+    let ty = str_of(&ty_val)?;
     // The options are converted before a null callback returns: their getters
     // run (feature detection) and a bad `signal` throws either way.
-    let (mut opts, signal) = parse_options(s, a.get(2))?;
+    let (opts, signal) = parse_options(s, opts_val)?;
+    add_listener_inner(s, t, obj, &ty, a.get(1), opts, signal)
+}
+
+fn add_listener_inner<'s>(
+    s: &Scope<'s>,
+    t: &EventTargetData,
+    obj: Object<'s>,
+    ty: &str,
+    cb: Value<'s>,
+    mut opts: AddOptions,
+    signal: Option<Object<'s>>,
+) -> JsResult<()> {
     let Some(cb_obj) = cb.as_object() else { return Ok(()) };
     if opts.passive.is_none() {
-        opts.passive = Some(default_passive(&t.page, t.key, &ty));
+        opts.passive = Some(default_passive(&t.page, t.key, ty));
     }
     if let Some(sig) = signal {
         if let Some(sd) = s.unwrap::<crate::abort::AbortSignal>(sig.value()) {
@@ -403,20 +527,40 @@ fn add_listener<'s>(s: &Scope<'s>, t: &EventTargetData, obj: Object<'s>, a: Args
     let obj = listener_holder(s, t, obj)?.ok_or_else(|| JsError::Type("Illegal invocation".into()))?;
     let arr = listener_array(s, obj, true)?.expect("created");
     // Reuse the slot of an identical callback so native de-duplication by
-    // handle matches JS identity.
-    let len = arr.get_atom("length")?.to_number()? as u32;
-    let mut slot = None;
-    let mut vacant = None;
-    for i in 0..len {
-        let value = arr.get_index(i)?;
-        if value.is_undefined() && vacant.is_none() {
-            vacant = Some(i);
+    // handle matches JS identity. Use the Rust-side mirror when available to
+    // avoid O(N) FFI reads across the JS array.
+    let raw = cb_obj.as_raw() as usize;
+    let mirror_result = if obj.as_raw() == s.global().as_raw() {
+        Some(
+            t.page
+                .window_listeners
+                .borrow()
+                .get(&s.realm_id())
+                .map_or((None, None, 0), |m| m.find_or_vacant(raw)),
+        )
+    } else {
+        // SAFETY: `obj` is a live wrapper kept by the caller for this call.
+        unsafe { s.unwrap_rooted::<EventTarget>(obj.value()) }.map(|holder| holder.listeners.find_or_vacant(raw))
+    };
+    let (slot, vacant, len) = match mirror_result {
+        Some(res) => res,
+        None => {
+            let len = arr.get_atom("length")?.to_number()? as u32;
+            let mut slot = None;
+            let mut vacant = None;
+            for i in 0..len {
+                let value = arr.get_index(i)?;
+                if value.is_undefined() && vacant.is_none() {
+                    vacant = Some(i);
+                }
+                if value.strict_equals(cb) {
+                    slot = Some(i);
+                    break;
+                }
+            }
+            (slot, vacant, len)
         }
-        if value.strict_equals(cb) {
-            slot = Some(i);
-            break;
-        }
-    }
+    };
     let slot = match slot {
         Some(i) => i,
         None => {
@@ -428,7 +572,7 @@ fn add_listener<'s>(s: &Scope<'s>, t: &EventTargetData, obj: Object<'s>, a: Args
     let realm = s.realm();
     let handle = handle_for(realm.id(), slot);
     t.page.register_realm(&realm);
-    let added = t.page.dom.borrow_mut().add_listener(t.key, &ty, handle, opts);
+    let added = t.page.dom.borrow_mut().add_listener(t.key, ty, handle, opts);
     if added {
         if let Some(inc) = pyro_js::entry_realm().filter(|r| r.id() != realm.id() && !r.is_disposed()) {
             t.page.listener_incumbents.borrow_mut().insert((t.key, handle.0), inc.downgrade());
@@ -436,14 +580,14 @@ fn add_listener<'s>(s: &Scope<'s>, t: &EventTargetData, obj: Object<'s>, a: Args
         if let Some(loc) = crate::perf::script::capture_callback_location(&t.page, s) {
             t.page.listener_locations.borrow_mut().insert((t.key, handle.0), loc);
         }
-        crate::smil::listener_added(&t.page, &ty);
-        crate::sensors::listener_added(s, &t.page, t.key, &ty);
+        crate::smil::listener_added(&t.page, ty);
+        crate::sensors::listener_added(s, &t.page, t.key, ty);
         maybe_pin(s, &t.page, t.key, obj);
-        if &*ty == "prioritychange" { crate::task_signal::sync_listener(s, obj)?; }
-        if &*ty == "change" { crate::layout_api::sync_media_listener(s, obj); }
+        if ty == "prioritychange" { crate::task_signal::sync_listener(s, obj)?; }
+        if ty == "change" { crate::layout_api::sync_media_listener(s, obj); }
         if let Some(sig) = signal {
             if let Some(sd) = s.unwrap::<crate::abort::AbortSignal>(sig.value()) {
-                let registration = t.page.dom.borrow().listener_registration(t.key, &ty, handle, opts.capture);
+                let registration = t.page.dom.borrow().listener_registration(t.key, ty, handle, opts.capture);
                 if let Some(registration) = registration {
                     sd.on_abort_remove(t.key, registration);
                 }
@@ -455,26 +599,62 @@ fn add_listener<'s>(s: &Scope<'s>, t: &EventTargetData, obj: Object<'s>, a: Args
 
 fn remove_listener<'s>(s: &Scope<'s>, t: &EventTargetData, obj: Object<'s>, a: Args<'s>) -> JsResult<()> {
     a.require(2, "EventTarget.removeEventListener")?;
-    let ty = a.get(0);
-    let ty = str_of(&ty)?;
-    let cb = a.get(1);
-    let capture = parse_capture(a.get(2))?;
-    if !cb.is_object() {
-        return Ok(());
+    let ty_val = a.get(0);
+    let opts_val = a.get(2);
+    if !opts_val.is_object() {
+        let capture = opts_val.to_bool();
+        return with_str(ty_val, |ty| remove_listener_inner(s, t, obj, ty, a.get(1), capture));
     }
+    let ty = str_of(&ty_val)?;
+    let capture = parse_capture(opts_val)?;
+    remove_listener_inner(s, t, obj, &ty, a.get(1), capture)
+}
+
+fn remove_listener_inner<'s>(
+    s: &Scope<'s>,
+    t: &EventTargetData,
+    obj: Object<'s>,
+    ty: &str,
+    cb: Value<'s>,
+    capture: bool,
+) -> JsResult<()> {
+    let Some(cb_obj) = cb.as_object() else { return Ok(()) };
     let Some(obj) = listener_holder(s, t, obj)? else { return Ok(()) };
     let Some(arr) = listener_array(s, obj, false)? else { return Ok(()) };
-    let len = arr.get_atom("length")?.to_number()? as u32;
-    for i in 0..len {
-        if arr.get_index(i)?.strict_equals(cb) {
-            let handle = handle_for(s.realm_id(), i);
-            let mut dom = t.page.dom.borrow_mut();
-            if dom.remove_listener(t.key, &ty, handle, capture).is_some() && !dom.handle_in_use(t.key, handle) {
-                drop(dom);
-                t.page.listener_locations.borrow_mut().remove(&(t.key, handle.0));
-                set_listener_slot(s, obj, arr, i, s.undefined())?;
+    let raw = cb_obj.as_raw() as usize;
+    let matched = if obj.as_raw() == s.global().as_raw() {
+        Some(
+            t.page
+                .window_listeners
+                .borrow()
+                .get(&s.realm_id())
+                .and_then(|m| m.find(raw)),
+        )
+    } else {
+        // SAFETY: `obj` is a live wrapper kept by the caller for this call.
+        unsafe { s.unwrap_rooted::<EventTarget>(obj.value()) }.map(|holder| holder.listeners.find(raw))
+    };
+    let found_slot = match matched {
+        Some(slot) => slot,
+        None => {
+            let len = arr.get_atom("length")?.to_number()? as u32;
+            let mut found = None;
+            for i in 0..len {
+                if arr.get_index(i)?.strict_equals(cb) {
+                    found = Some(i);
+                    break;
+                }
             }
-            break;
+            found
+        }
+    };
+    if let Some(i) = found_slot {
+        let handle = handle_for(s.realm_id(), i);
+        let mut dom = t.page.dom.borrow_mut();
+        if dom.remove_listener(t.key, ty, handle, capture).is_some() && !dom.handle_in_use(t.key, handle) {
+            drop(dom);
+            t.page.listener_locations.borrow_mut().remove(&(t.key, handle.0));
+            set_listener_slot(s, obj, arr, i, s.undefined())?;
         }
     }
     if &*ty == "prioritychange" { crate::task_signal::sync_listener(s, obj)?; }
@@ -659,6 +839,10 @@ struct Invoker<'a> {
     /// was built (DOM "invocation-target-in-shadow-tree"); a listener that
     /// moves a node during dispatch does not change it.
     in_shadow: Vec<TargetKey>,
+    /// Cached `(target, dom_version)` confirmed to belong to `page.document()`.
+    last_target_same_doc: Option<(TargetKey, u64)>,
+    /// Cached `(realm_id, Realm)` to avoid `HashMap` lookup + `Weak::upgrade` per listener.
+    last_realm: Option<(RealmId, pyro_js::Realm)>,
 }
 
 /// ECMAScript IsArray throws for a revoked Proxy and runs no trap of a live
@@ -696,16 +880,52 @@ fn target_is_fully_active(page: &PageDom, target: TargetKey) -> bool {
 impl ListenerInvoker for Invoker<'_> {
     fn invoke(&mut self, callback: ListenerHandle, current: TargetKey, target: TargetKey) {
         // DOM "inner invoke": skip listeners when the event target's relevant
-        // global object's associated Document is not fully active.
-        if !target_is_fully_active(self.page, target) {
-            return;
+        // global object's associated Document is not fully active (except
+        // ToggleEvent from hidePopover on an inactive document, where active
+        // parent listeners still run; `cannot_run` below still checks the
+        // callback's own realm).
+        if self.event.iface != crate::event::EventInterface::ToggleEvent {
+            let active = if matches!(target, TargetKey::Node(_)) {
+                let ver = self.page.dom.borrow().version();
+                if self.last_target_same_doc == Some((target, ver)) {
+                    self.page.is_fully_active()
+                } else {
+                    let same_doc = {
+                        let dom = self.page.dom.borrow();
+                        dom.key_node(target)
+                            .and_then(|id| dom.node_document(id).ok())
+                            .is_some_and(|doc| doc == self.page.document())
+                    };
+                    if same_doc {
+                        self.last_target_same_doc = Some((target, ver));
+                        self.page.is_fully_active()
+                    } else {
+                        target_is_fully_active(self.page, target)
+                    }
+                }
+            } else {
+                self.page.is_fully_active()
+            };
+            if !active {
+                return;
+            }
         }
         // The relatedTarget as this invocation target sees it (DOM "invoke").
-        self.event.fields.borrow_mut().related_target = self.event.state.borrow().related_target;
+        let rt = self.event.state.borrow().related_target;
+        if rt.is_some() || self.event.fields.is_allocated() {
+            self.event.fields.borrow_mut().related_target = rt;
+        }
         let realm_id = RealmId((callback.0 >> 32) as u32);
         let is_handler = callback.0 as u32 & HANDLER_SLOT != 0;
         let slot = callback.0 as u32 & !HANDLER_SLOT;
-        let Some(realm) = self.page.listener_realm(realm_id) else { return };
+        let realm = match &self.last_realm {
+            Some((id, r)) if *id == realm_id && !r.is_disposed() => r.clone(),
+            _ => {
+                let Some(r) = self.page.listener_realm(realm_id) else { return };
+                self.last_realm = Some((realm_id, r.clone()));
+                r
+            }
+        };
         // A lingering realm (e.g. an iframe that navigated away) still keeps its
         // wrappers alive so a cross-realm listener owned by an active parent can run;
         // `realm.scope()` rejects truly destroyed realms, and `cannot_run` below
@@ -739,7 +959,7 @@ impl ListenerInvoker for Invoker<'_> {
             Ok(None) => return,
             Err(e) => return s.report_exception(&e),
         };
-        let callback_realm = s.object_realm(owner).filter(|r| r.id() != realm_id && !r.is_disposed());
+        let callback_realm = s.other_object_realm(owner).filter(|r| !r.is_disposed());
         let callback_scope = callback_realm.as_ref().and_then(|r| r.scope().ok());
         // `cs`: the callback's realm, which is entered for the call, owns the
         // current event and reports the exception.
@@ -747,10 +967,14 @@ impl ListenerInvoker for Invoker<'_> {
         // HTML "check if we can run script" for the callback's realm: a listener or handler
         // function its embedder added to a document sandboxed without `allow-scripts` or to an
         // inactive child document still runs if the callback's own document is fully active.
-        let cannot_run = page_of(cs).map_or_else(
-            |_| !self.page.is_fully_active() || self.page.scripting_disabled(),
-            |p| !p.is_fully_active() || p.scripting_disabled(),
-        );
+        let cannot_run = if callback_scope.is_none() {
+            !self.page.is_fully_active() || self.page.scripting_disabled()
+        } else {
+            page_of(cs).map_or_else(
+                |_| !self.page.is_fully_active() || self.page.scripting_disabled(),
+                |p| !p.is_fully_active() || p.scripting_disabled(),
+            )
+        };
         if cannot_run {
             return;
         }
@@ -763,12 +987,16 @@ impl ListenerInvoker for Invoker<'_> {
         // back, past the call, its microtask checkpoint and the exception
         // report, which run script; the previous value is rooted the same way
         // by the listener call one level up.
-        let in_shadow = self.in_shadow.contains(&current);
+        let in_shadow = !self.in_shadow.is_empty() && self.in_shadow.contains(&current);
         let mut swapped: Option<Option<Value<'_>>> = None;
         let mut ev_root: Option<Value<'_>> = None;
         // Long Animation Frames' script entry of this listener (the call and the microtask
         // checkpoint it ends with; the exception report below is not part of it).
-        let listener_loc = self.page.listener_locations.borrow().get(&(current, callback.0)).cloned();
+        let listener_loc = if !pyro_js::in_script() {
+            self.page.listener_locations.borrow().get(&(current, callback.0)).cloned()
+        } else {
+            None
+        };
         let span = crate::perf::script::ScriptSpan::begin_with_location(
             self.page,
             &s,
@@ -811,13 +1039,17 @@ impl ListenerInvoker for Invoker<'_> {
             // HTML "callback context": if `addEventListener` was called from a different incumbent
             // realm (e.g. a parent frame registering a child's bound function or listener object),
             // invoke the callback through that incumbent realm's scope so `entry_realm()` sees it.
-            let incumbent_realm = self
-                .page
-                .listener_incumbents
-                .borrow()
-                .get(&(current, callback.0))
-                .and_then(|w| w.upgrade())
-                .filter(|r| !r.is_disposed() && r.id() != cs.realm().id());
+            let incumbent_realm = {
+                let incumbents = self.page.listener_incumbents.borrow();
+                if incumbents.is_empty() {
+                    None
+                } else {
+                    incumbents
+                        .get(&(current, callback.0))
+                        .and_then(|w| w.upgrade())
+                        .filter(|r| !r.is_disposed() && r.id() != cs.realm().id())
+                }
+            };
             let incumbent_scope = incumbent_realm.as_ref().and_then(|r| r.scope().ok());
             let call_s = incumbent_scope.as_ref().unwrap_or(cs);
             let (Some(fo), ev) = (call_s.rehome(fo.value()).as_object(), call_s.rehome(ev.value())) else { return Ok(()) };
@@ -870,6 +1102,13 @@ impl ListenerInvoker for Invoker<'_> {
 /// mirror in `holder`'s payload ([`ListenerFns`]), or, for the Window (whose
 /// array is the realm's holder, with no wrapper payload), from the array.
 fn listener_function<'s>(s: &Scope<'s>, holder: Object<'s>, slot: u32) -> JsResult<Option<Object<'s>>> {
+    if holder.as_raw() == s.global().as_raw() {
+        if let Ok(page) = page_of(s) {
+            if let Some(raw) = page.window_listeners.borrow().get(&s.realm_id()).and_then(|m| m.get(slot)) {
+                return Ok(Some(unsafe { Object::from_raw(s.ctx(), raw as pyro_js::sys::JSObjectRef) }));
+            }
+        }
+    }
     // SAFETY: `holder` is a live wrapper the caller keeps for this call.
     if let Some(t) = unsafe { s.unwrap_rooted::<EventTarget>(holder.value()) } {
         return Ok(t.listeners.get(slot).map(|raw| {
@@ -979,14 +1218,13 @@ fn dispatch_at(
         // Dispatch retargets the relatedTarget for each invocation target.
         let mut state = event.state.borrow_mut();
         state.target = Some(target);
-        let fields = event.fields.borrow();
         // Use the source visible to the initial target when trimming an
         // interest event's path. A host can itself receive interest from its
         // shadow tree. The IDL getter retains the original source.
         state.related_target = if event.iface == crate::event::EventInterface::InterestEvent {
-            fields.submitter.map(|key| page.dom.borrow().retarget_live(key, target))
+            event.fields.with(|f| f.submitter).flatten().map(|key| page.dom.borrow().retarget_live(key, target))
         } else {
-            fields.related_target
+            event.fields.with(|f| f.related_target).flatten()
         };
     }
     event.refresh_wrappers();
@@ -1052,14 +1290,23 @@ fn dispatch_at(
             Vec::new()
         }
     };
-    let mut inv = Invoker { page, event, in_shadow };
+    let mut inv = Invoker {
+        page,
+        event,
+        in_shadow,
+        last_target_same_doc: None,
+        last_realm: None,
+    };
     // Event Timing and Soft Navigations see the listeners of trusted events run (`perf`).
     let perf_tokens = crate::perf::dispatch_begin(page, event);
     let result = dispatch_on_path(&page.dom, target, &path, &event.state, &mut inv, before_listeners);
     crate::perf::dispatch_end(page, event, perf_tokens);
     // The relatedTarget stays as the outermost invocation target saw it, or
     // is reset with the target ("clearTargets").
-    event.fields.borrow_mut().related_target = event.state.borrow().related_target;
+    let rt = event.state.borrow().related_target;
+    if rt.is_some() || event.fields.is_allocated() {
+        event.fields.borrow_mut().related_target = rt;
+    }
     event.refresh_wrappers();
     result
 }
@@ -1295,7 +1542,7 @@ fn store_event_handler(
                 };
                 let cancel = match error_fields {
                     Some((message, filename, lineno, colno, error)) => {
-                        let error = error.as_ref().map_or(s.null(), |e| e.get(s));
+                        let error = error.as_ref().map_or(s.undefined(), |e| e.get(s));
                         let args = [
                             s.string(&message),
                             s.string(&filename),
@@ -1348,14 +1595,26 @@ fn store_event_handler(
         Ok(s.undefined())
     })?;
     let array = listener_array(s, object, true)?.expect("created listener array");
-    let len = array.get_atom("length")?.to_number()? as u32;
-    let mut slot = len;
-    for i in 0..len {
-        if array.get_index(i)?.is_undefined() {
-            slot = i;
-            break;
+    let slot = if object.as_raw() == s.global().as_raw() {
+        target
+            .page
+            .window_listeners
+            .borrow()
+            .get(&s.realm_id())
+            .map_or(0, |m| m.first_vacant())
+    } else if let Some(holder) = unsafe { s.unwrap_rooted::<EventTarget>(object.value()) } {
+        holder.listeners.first_vacant()
+    } else {
+        let len = array.get_atom("length")?.to_number()? as u32;
+        let mut slot = len;
+        for i in 0..len {
+            if array.get_index(i)?.is_undefined() {
+                slot = i;
+                break;
+            }
         }
-    }
+        slot
+    };
     set_listener_slot(s, object, array, slot, callback.value())?;
     handler_set(s, object, &slot_key, s.number(slot as f64))?;
     let handle = handler_handle_for(s.realm_id(), slot);

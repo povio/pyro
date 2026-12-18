@@ -202,6 +202,11 @@ impl PageDom {
 
     /// Returns the pre-`onpaint` presented snapshot if no post-`onpaint` DOM/sheet changes occurred.
     pub fn pre_paint_snapshot(&self, stamp: &(u64, u64, u64), base_url: &str) -> Option<RenderSnapshot> {
+        if self.view_transition_suppressed() {
+            if let Some(snap) = self.suppressed_render.borrow().as_ref() {
+                return Some(snap.clone());
+            }
+        }
         let borrowed = self.pre_paint_render.borrow();
         let (snap, recorded_stamp, base) = borrowed.as_ref()?;
         if recorded_stamp == stamp && base == base_url {
@@ -247,12 +252,14 @@ impl PageDom {
     /// can paint directly on the browser thread without serializing a `Snapshot` or
     /// maintaining a second `BaseDocument` on `RenderWorker`.
     pub fn can_paint_live(&self) -> bool {
+        self.flush_dirty_cssom_sheets();
         if !self.highlights.borrow().is_empty()
             || !self.target_text.borrow().is_empty()
             || !self.canvas_bitmaps_for_render().is_empty()
             || !self.video_frames().is_empty()
             || !self.image_anim_times().is_empty()
             || self.pre_paint_render.borrow().is_some()
+            || self.view_transition_suppressed()
             || self.has_layout_worklet()
             || crate::editing::composed_selection_range(self).is_some()
         {
@@ -294,12 +301,14 @@ impl PageDom {
     /// (tree, attributes, text, form state, image sizes) or the style
     /// engine's sheets. Viewport and scroll are not included.
     pub fn render_stamp(&self) -> (u64, u64, u64) {
+        self.flush_dirty_cssom_sheets();
         let dom = self.dom.borrow();
         let (version, generation, _, _) = self.layout.borrow().style().observation_stamp(&dom);
         (dom.uid(), version, generation)
     }
 
     fn snapshot_as(&self, base_url: &str, mark: Option<(NodeId, &str)>, form: Form, keyed: &[u64]) -> RenderSnapshot {
+        self.flush_dirty_cssom_sheets();
         // pyro: a mandatory snap container starts at a snap position (CSS Scroll Snap 1 § 6.3),
         // which a capture shows even when no rendering update ran since the page loaded.
         if let (Ok(dom), Ok(mut layout)) = (self.dom.try_borrow(), self.layout.try_borrow_mut()) {

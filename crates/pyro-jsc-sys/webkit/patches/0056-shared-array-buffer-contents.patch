@@ -1,0 +1,81 @@
+diff --git a/Source/JavaScriptCore/API/JSFork.cpp b/Source/JavaScriptCore/API/JSFork.cpp
+index 698d9184..1e5a2960 100644
+--- a/Source/JavaScriptCore/API/JSFork.cpp
++++ b/Source/JavaScriptCore/API/JSFork.cpp
+@@ -6,7 +6,9 @@
+ #include "JSForkPrivate.h"
+ 
+ #include "APICast.h"
++#include "ArrayBuffer.h"
+ #include "Heap.h"
++#include "JSArrayBuffer.h"
+ #include "IntlObject.h"
+ #include "JITWorklist.h"
+ #include "JSCInlines.h"
+@@ -200,6 +202,50 @@ void JSClassSetNonEnumerablePropertyNamesCallback(JSClassRef jsClass, JSObjectGe
+         jsClass->getNonEnumerablePropertyNames = callback;
+ }
+ 
++void* JSObjectCopySharedArrayBufferContents(JSContextRef ctx, JSObjectRef object)
++{
++    if (!ctx || !object)
++        return nullptr;
++    JSGlobalObject* globalObject = toJS(ctx);
++    VM& vm = globalObject->vm();
++    JSLockHolder locker(vm);
++    auto* jsBuffer = dynamicDowncast<JSArrayBuffer>(toJS(object));
++    if (!jsBuffer || !jsBuffer->isShared())
++        return nullptr;
++    auto* contents = new ArrayBufferContents();
++    if (!jsBuffer->impl()->shareWith(*contents)) {
++        delete contents;
++        return nullptr;
++    }
++    return contents;
++}
++
++void JSReleaseSharedArrayBufferContents(void* handle)
++{
++    delete static_cast<ArrayBufferContents*>(handle);
++}
++
++JSObjectRef JSObjectMakeSharedArrayBufferWithContents(JSContextRef ctx, void* handle, JSValueRef* exception)
++{
++    if (!ctx || !handle)
++        return nullptr;
++    JSGlobalObject* globalObject = toJS(ctx);
++    VM& vm = globalObject->vm();
++    JSLockHolder locker(vm);
++    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
++    ArrayBufferContents copy;
++    static_cast<const ArrayBufferContents*>(handle)->shareWith(copy);
++    Ref<ArrayBuffer> buffer = ArrayBuffer::create(WTF::move(copy));
++    JSArrayBuffer* jsBuffer = JSArrayBuffer::create(vm, globalObject->arrayBufferStructure(ArrayBufferSharingMode::Shared), WTF::move(buffer));
++    if (scope.exception()) {
++        if (exception)
++            *exception = toRef(globalObject, scope.exception()->value());
++        scope.clearException();
++        return nullptr;
++    }
++    return toRef(jsBuffer);
++}
++
+ bool JSObjectSetCustomAccessor(JSContextRef ctx, JSObjectRef object, JSStringRef propertyName, JSCustomGetterCallback getter, JSCustomSetterCallback setter, JSPropertyAttributes attributes)
+ {
+     if (!ctx || !object || !propertyName || !getter)
+diff --git a/Source/JavaScriptCore/API/JSForkPrivate.h b/Source/JavaScriptCore/API/JSForkPrivate.h
+index 1c68f211..e93c4c7a 100644
+--- a/Source/JavaScriptCore/API/JSForkPrivate.h
++++ b/Source/JavaScriptCore/API/JSForkPrivate.h
+@@ -376,6 +376,11 @@ JS_EXPORT void JSClassSetIndexedWritable(JSClassRef jsClass, bool writable);
+    (Object.getOwnPropertyNames / Reflect.ownKeys), before ordinary own properties on the structure. */
+ JS_EXPORT void JSClassSetNonEnumerablePropertyNamesCallback(JSClassRef jsClass, JSObjectGetPropertyNamesCallback callback);
+ 
++/* Pyro: thread-safe SharedArrayBuffer backing contents sharing across realms/VMs in the same agent cluster. */
++JS_EXPORT void* JSObjectCopySharedArrayBufferContents(JSContextRef ctx, JSObjectRef object);
++JS_EXPORT void JSReleaseSharedArrayBufferContents(void* handle);
++JS_EXPORT JSObjectRef JSObjectMakeSharedArrayBufferWithContents(JSContextRef ctx, void* handle, JSValueRef* exception);
++
+ #ifdef __cplusplus
+ }
+ #endif

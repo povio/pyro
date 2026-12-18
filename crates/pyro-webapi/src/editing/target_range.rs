@@ -353,12 +353,16 @@ pub(super) fn deletion_plan(
         && !is_text(dom, caret.0)
         && layout_block_of(page, dom, p.0, host) != layout_block_of(page, dom, caret.0, host)
     {
-        let prev = deep_backward(dom, caret);
-        if prev != caret
-            && layout_block_of(page, dom, prev.0, host) == layout_block_of(page, dom, caret.0, host)
-            && !is_layout_block(page, dom, prev.0)
-        {
-            p = prev;
+        if super::placeholder_block_in(page, dom, caret.0) {
+            p = caret;
+        } else {
+            let prev = deep_backward(dom, caret);
+            if prev != caret
+                && layout_block_of(page, dom, prev.0, host) == layout_block_of(page, dom, caret.0, host)
+                && !is_layout_block(page, dom, prev.0)
+            {
+                p = prev;
+            }
         }
     }
     let mut normalized = caret;
@@ -453,6 +457,43 @@ pub(super) fn deletion_plan(
                         }
                     }
                 }
+                if !backward
+                    && to == len(dom, p.0)
+                    && from + 1 == to
+                    && text.ends_with(' ')
+                    && collapses
+                {
+                    let same_block = layout_block_of(page, dom, p.0, host);
+                    let mut cur = p.0;
+                    let next_sib = loop {
+                        if let Ok(Some(sib)) = dom.next_sibling(cur) {
+                            break Some(sib);
+                        }
+                        let Ok(Some(parent)) = dom.parent(cur) else { break None };
+                        if cur == same_block || parent == host || layout_block_of(page, dom, parent, host) != same_block {
+                            break None;
+                        }
+                        cur = parent;
+                    };
+                    let next_text = next_sib.and_then(|sib| {
+                        if is_text(dom, sib) {
+                            Some(sib)
+                        } else {
+                            let edge = editable_edge(dom, (sib, 0), true);
+                            is_text(dom, edge.0).then_some(edge.0)
+                        }
+                    });
+                    if let Some(next) = next_text.filter(|&n| {
+                        editing_host(dom, n) == Some(host)
+                            && layout_block_of(page, dom, n, host) == same_block
+                            && rendered(page, dom, n)
+                            && dom.char_data(n).ok().is_some_and(|s| s.starts_with(' '))
+                            && super::whitespace::collapses(page, dom, n)
+                            && len(dom, n) > 0
+                    }) {
+                        return (normalized, Some(((p.0, from), (next, 1))));
+                    }
+                }
                 return (normalized, Some(((p.0, from), (p.0, to))));
             }
         }
@@ -488,6 +529,8 @@ pub(super) fn deletion_plan(
                 .is_some_and(|c| matches!(local(dom, c).as_str(), "script" | "style" | "title"));
         if in_text_only_element(dom, p.0)
             || child_text_only
+            || cell(dom, host, from.0) != cell(dom, host, p.0)
+            || cell(dom, host, to.0) != cell(dom, host, p.0)
             || (from.0 != to.0
                 && (in_text_only_element(dom, from.0)
                     || in_text_only_element(dom, to.0)
@@ -898,7 +941,9 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
                 || (block != host && trailing_collapsed_only(sibling)))
         {
             if !backward {
-                let after = if block != host {
+                let after = if block != host
+                    && !dom.next_sibling(sibling).ok().flatten().is_some_and(|n| is_layout_block(page, dom, n))
+                {
                     dom.parent(block).ok().flatten().zip(dom.index_in_parent(block).ok()).map(|(p, i)| (p, i + 1))
                 } else {
                     let mut cur = sibling;

@@ -600,6 +600,7 @@ pub struct FrameRealm {
 pub struct Frame {
     pub id: FrameId,
     pub parent: Option<FrameId>,
+    pub(crate) parent_key: Option<frames::FrameKey>,
     pub owner: Option<pyro_dom::NodeId>,
     pub name: String,
     pub(crate) names_by_origin: std::collections::HashMap<String, String>,
@@ -699,6 +700,9 @@ pub struct DocumentState {
     /// Current/pending navigation was deferred as `loading="lazy"`, so it does
     /// not delay the parent document's `load` event.
     pub(crate) lazy_navigation: bool,
+    /// A superseded initial child navigation unblocked the parent's `load` event
+    /// while a replacement navigation is still pending in the child.
+    pub(crate) unblocked_parent_load: bool,
     pub(crate) pending_cancel: Option<ResourceCancellation>,
     /// The loader and URL of `pending_loader` when the frame's scripts
     /// started it, which `document.open()` stops (HTML "stop loading").
@@ -1001,7 +1005,12 @@ pub(crate) fn update_frame_documents_of(frames: &frames::FrameHost, main: Option
     let mut keys: Vec<(usize, frames::FrameKey)> =
         frames.keys().into_iter().filter(|k| k.child.is_some()).map(|k| (depth(k), k)).collect();
     keys.sort_by(|a, b| b.0.cmp(&a.0));
-    let mut documents = Vec::new();
+    let mut updated_frames: rustc_hash::FxHashSet<frames::FrameKey> = Default::default();
+    let mut current_owners: Vec<pyro_dom::NodeId> = Vec::with_capacity(keys.len());
+    // Deferred per-frame metadata for animations/cues (cheap Arc/Vec clones) and only clone
+    // cached `FrameDocument`s if we actually need a full `dom.set_frame_documents` sync.
+    let mut synced_entries: Vec<(pyro_dom::NodeId, frames::FrameKey, Option<pyro_dom::FrameDocument>)> =
+        Vec::with_capacity(keys.len());
     let mut frame_animations = Vec::new();
     let mut frame_video_cues = Vec::new();
     for (_, key) in keys {
@@ -1015,6 +1024,7 @@ pub(crate) fn update_frame_documents_of(frames: &frames::FrameHost, main: Option
             continue;
         };
         let (Some(owner), Some(page_dom)) = (owner, page_dom) else { continue };
+        current_owners.push(owner);
         // Each frame's HTML is taken after its own frames' documents are set (deeper first).
         // (Its animated elements keyed, its animations kept for the renderer.)
         // pyro: at the frame document's own base (its `<base href>`), as the top document's
@@ -1025,46 +1035,112 @@ pub(crate) fn update_frame_documents_of(frames: &frames::FrameHost, main: Option
         let table = page_dom.dom.try_borrow().map(|dom| dom.frame_table(page_dom.document())).unwrap_or_default();
         let start = transitions.len();
         page_dom.transition_frames(&table.nonce, &mut transitions);
-        let (snapshot, animations, cues) = page_dom.render_snapshot_frame(&base, &transitions[start..]);
-        let document = pyro_dom::FrameDocument {
-            html: snapshot.html,
-            document_url: (url != base).then_some(url),
-            url: base,
-            scroll: (snapshot.scroll_x, snapshot.scroll_y),
-            client,
-            frames: table,
-            // pyro: its own sheets, with it (never merged into the page's by URL).
-            sheets: snapshot.sheets.into_iter().collect(),
-            highlights: snapshot.frame_highlights,
-            vertical_scroll_disabled: snapshot.vertical_scroll_disabled,
-            xml_document: snapshot.xml_document,
+        let child_updated = !updated_frames.is_empty() && frames.child_keys(key).iter().any(|c| updated_frames.contains(c));
+        let stamp = if transitions[start..].is_empty() && !child_updated {
+            page_dom.try_layout().zip(page_dom.dom.try_borrow().ok()).map(|(l, dom)| l.observation_stamp(&dom))
+        } else {
+            None
         };
-        if let Ok(mut dom) = page_dom.dom.try_borrow_mut() {
-            dom.set_frame_document(owner, Some(document.clone()));
+        let cache_hit = stamp.and_then(|stamp| {
+            let cache = frames.snapshot_cache.borrow();
+            let entry = cache.get(&key)?;
+            (entry.stamp == stamp && entry.client == client && entry.base == base && entry.url == url)
+                .then(|| (entry.document.client.clone(), entry.animations.clone(), entry.cues.clone()))
+        });
+        if let Some((doc_client, animations, cues)) = cache_hit {
+            if !cues.is_empty() {
+                frame_video_cues.push((doc_client.clone(), cues));
+            }
+            if let Some(animations) = animations {
+                frame_animations.push((doc_client, animations));
+            }
+            synced_entries.push((owner, key, None));
+        } else {
+            updated_frames.insert(key);
+            let (snapshot, animations, cues) = page_dom.render_snapshot_frame(&base, &transitions[start..]);
+            let document = pyro_dom::FrameDocument {
+                html: snapshot.html,
+                document_url: (url != base).then_some(url.clone()),
+                url: base.clone(),
+                scroll: (snapshot.scroll_x, snapshot.scroll_y),
+                client: client.clone(),
+                frames: table,
+                // pyro: its own sheets, with it (never merged into the page's by URL).
+                sheets: snapshot.sheets.into_iter().collect(),
+                highlights: snapshot.frame_highlights,
+                vertical_scroll_disabled: snapshot.vertical_scroll_disabled,
+                xml_document: snapshot.xml_document,
+            };
+            if let Ok(mut dom) = page_dom.dom.try_borrow_mut() {
+                dom.set_frame_document(owner, Some(document.clone()));
+            }
+            let animations = animations.map(std::sync::Arc::new);
+            let doc_client = document.client.clone();
+            if let Some(stamp) = stamp {
+                frames.snapshot_cache.borrow_mut().insert(
+                    key,
+                    frames::CachedFrameSnapshot {
+                        stamp,
+                        client,
+                        base,
+                        url,
+                        document,
+                        animations: animations.clone(),
+                        cues: cues.clone(),
+                    },
+                );
+                synced_entries.push((owner, key, None));
+            } else {
+                synced_entries.push((owner, key, Some(document)));
+            }
+            if !cues.is_empty() {
+                frame_video_cues.push((doc_client.clone(), cues));
+            }
+            if let Some(animations) = animations {
+                frame_animations.push((doc_client, animations));
+            }
         }
-        if !cues.is_empty() {
-            frame_video_cues.push((document.client.clone(), cues));
-        }
-        frame_animations.push((document.client.clone(), animations));
-        documents.push((owner, document));
     }
+    let main_doc_id = main.map(|p| p.document());
     let store = main.map(|p| p.dom.clone());
     if let Some(store) = store {
-        if let Ok(mut dom) = store.try_borrow_mut() {
-            if only.is_some() {
+        if only.is_some() {
+            *frames.last_frame_docs_sync.borrow_mut() = None;
+            if let Ok(mut dom) = store.try_borrow_mut() {
                 // (Each frame's document is set above; those of the frames left out stay.)
-                dom.frame_animations = frame_animations
-                    .into_iter()
-                    .filter_map(|(client, frame)| Some((client, std::sync::Arc::new(frame?))))
-                    .collect();
+                dom.frame_animations = frame_animations.into_iter().collect();
                 dom.frame_video_cues = frame_video_cues.into_iter().collect();
-                return transitions;
             }
-            dom.set_frame_documents(&frame_tree_documents_of(frames, main), documents);
-            dom.frame_animations = frame_animations
-                .into_iter()
-                .filter_map(|(client, frame)| Some((client, std::sync::Arc::new(frame?))))
-                .collect();
+            return transitions;
+        }
+        let owners_unchanged = main_doc_id.is_some_and(|md| {
+            frames
+                .last_frame_docs_sync
+                .borrow()
+                .as_ref()
+                .is_some_and(|(prev_md, prev_owners)| *prev_md == md && *prev_owners == current_owners)
+        });
+        if owners_unchanged && updated_frames.is_empty() {
+            return transitions;
+        }
+        if let Ok(mut dom) = store.try_borrow_mut() {
+            if !owners_unchanged {
+                let cache = frames.snapshot_cache.borrow();
+                let mut documents = Vec::with_capacity(synced_entries.len());
+                for (owner, key, uncached) in synced_entries {
+                    if let Some(doc) = uncached {
+                        documents.push((owner, doc));
+                    } else if let Some(entry) = cache.get(&key) {
+                        documents.push((owner, entry.document.clone()));
+                    }
+                }
+                drop(cache);
+                dom.set_frame_documents(&frame_tree_documents_of(frames, main), documents);
+                if let Some(md) = main_doc_id {
+                    *frames.last_frame_docs_sync.borrow_mut() = Some((md, current_owners));
+                }
+            }
+            dom.frame_animations = frame_animations.into_iter().collect();
             dom.frame_video_cues = frame_video_cues.into_iter().collect();
         }
     }
@@ -1366,25 +1442,45 @@ impl pyro_net::ReportingSink for ContextReporting {
 }
 
 impl Browser {
-    /// A loaded single-frame page with nothing queued: every step of the
-    /// checkpoint below would be a no-op. Checked first because the
-    /// checkpoint runs after every CDP command.
+    /// A loaded page (single-frame or multi-frame) with nothing queued: every step of the
+    /// checkpoint below would be a no-op. Checked first because the checkpoint runs after every
+    /// task and CDP command.
     fn page_idle(p: &Page) -> bool {
         if p.root_dirty.get()
             || !p.main_frame.loaded
             || p.nav.has_pending_frame_url()
-            || p.frames.has_children()
             || p.frames.has_retired()
+            || p.frames.has_pending_checkpoint_work()
+            || p.document.images.has_checkpoint_work()
         {
             return false;
         }
         {
             let Ok(dom) = p.frames.dom.try_borrow() else { return false };
-            if dom.has_iframe_events() || dom.has_resource_events() {
+            if dom.has_iframe_events()
+                || dom.has_media_events()
+                || dom.has_resource_events()
+                || dom.has_pending_base_checks()
+            {
                 return false;
             }
         }
-        p.main_frame.page_dom.as_ref().is_none_or(|d| d.quiet_since_last_task())
+        if !p.main_frame.page_dom.as_ref().is_none_or(|d| d.quiet_since_last_task()) {
+            return false;
+        }
+        if p.frames.has_children() {
+            let Ok(children) = p.frames.children.try_borrow() else { return false };
+            for d in children.values() {
+                if !d.main_frame.loaded
+                    || d.nav.has_pending_frame_url()
+                    || d.images.has_checkpoint_work()
+                    || !d.main_frame.page_dom.as_ref().is_none_or(|pd| pd.quiet_since_last_task())
+                {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Paint Timing: with the paint module (`pyro_webapi::perf::paint`) the entries are reported
@@ -1449,7 +1545,7 @@ impl Browser {
                 dom.end_task_time();
             }
         }
-        let pages: Vec<_> = self.pages.iter().filter(|p| !Self::page_idle(p)).map(|p| p.id).collect();
+        let pages: smallvec::SmallVec<[PageId; 4]> = self.pages.iter().filter(|p| !Self::page_idle(p)).map(|p| p.id).collect();
         for id in pages {
             let Some(host) = self.page(id).map(|p| p.frames.clone()) else { continue };
             self.sync_root(id);
@@ -1553,6 +1649,7 @@ impl BrowserThread {
         pyro_webapi::register(&engine);
         engine.register::<frames::CrossWindow>();
         engine.register::<frames::WindowShield>();
+        engine.set_cross_origin_proxy_delegate(frames::cross_origin_proxy_delegate);
         engine.register::<frames::CrossLocation>();
         engine.register::<Window>();
         engine.register::<Location>();
@@ -1884,15 +1981,34 @@ impl Browser {
             let origin = origin.to_owned();
             let _ = handle.post(move |browser: &mut Browser| browser.clear_origin_storage(id, &origin));
         })));
+        client.set_clear_cookies_sink(Some(std::sync::Arc::new(|origin: &str| {
+            pyro_webapi::rotate_origin_device_salt(origin);
+        })));
         let part_handle = self.loop_handle();
         client.set_clear_storage_partition_sink(Some(std::sync::Arc::new(move |key: &str| {
             let key = key.to_owned();
             let _ = part_handle.post(move |browser: &mut Browser| browser.clear_origin_storage(id, &key));
         })));
+        let exec_handle = self.loop_handle();
+        client.set_clear_execution_contexts_sink(Some(std::sync::Arc::new(move |origin: &str| {
+            let origin = origin.to_owned();
+            let _ = exec_handle.post(move |browser: &mut Browser| browser.reload_origin_contexts(id, &origin));
+        })));
         client.set_dbsc_keys(Some(pyro_webapi::dbsc_keys()));
         let dbsc_handle = self.loop_handle();
         client.set_dbsc_observer_sink(Some(std::sync::Arc::new(move |session| {
             let _ = dbsc_handle.post(move |browser: &mut Browser| browser.dispatch_dbsc_registration(id, session));
+        })));
+        let idle_handle = self.loop_handle();
+        let idle_queued = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        client.set_activity_idle_waker(Some(std::sync::Arc::new(move || {
+            if idle_queued.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                return;
+            }
+            let idle_queued = idle_queued.clone();
+            let _ = idle_handle.post(move |_: &mut Browser| {
+                idle_queued.store(false, std::sync::atomic::Ordering::Release);
+            });
         })));
         if let Some(c) = self.contexts.iter_mut().find(|c| c.id == id) {
             c.loader = Some(Rc::new(NetLoader::new(client.clone())));
@@ -2320,6 +2436,7 @@ impl Browser {
         let frame = Frame {
             id: FrameId(format!("{:032X}", self.next())),
             parent: None,
+            parent_key: None,
             owner: None,
             name: String::new(),
             names_by_origin: Default::default(),
@@ -2380,6 +2497,7 @@ impl Browser {
                 pending_loader: None,
                 pending_frame_attributes: 0,
                 lazy_navigation: false,
+                unblocked_parent_load: false,
                 pending_cancel: None,
                 pending_script: None,
                 pending_planned: None,
@@ -2773,6 +2891,11 @@ impl Browser {
         let page = &mut self.pages[index];
         page.root_dirty.set(true);
         Some(page)
+    }
+
+    pub(crate) fn page_mut_untracked(&mut self, id: PageId) -> Option<&mut Page> {
+        let index = self.page_index(id)?;
+        Some(&mut self.pages[index])
     }
 
     /// Changes this page's navigator and native request defaults atomically.
@@ -3239,7 +3362,31 @@ impl Browser {
         }
         let loader_id = LoaderId(format!("{:032X}", self.next()));
         // Invalidate the previous fetch even for blank or failed navigation.
+        if page.child.is_some()
+            && self.doc(page).is_some_and(|d| d.nav.is_initial_blank() && d.pending_loader.is_some())
+        {
+            if let Some(mut d) = self.doc_mut(page) {
+                d.unblocked_parent_load = true;
+            }
+            if let Some(parent) = self
+                .page(page.page)
+                .and_then(|p| p.frames.frame(page))
+                .and_then(|f| f.parent)
+                .and_then(|id| self.page(page.page).and_then(|p| p.frames.key(&id)))
+            {
+                self.scheduler().post(pyro_runtime::TaskSource::Navigation, move |b| b.maybe_fire_load(parent));
+            }
+        }
         self.cancel_pending_document(page);
+        if page.child.is_none()
+            && opts.url.starts_with("data:")
+            && opts.cdp_request_id.is_none()
+            && !matches!(opts.reason, NavigationReason::AddressBar | NavigationReason::History)
+        {
+            self.navigation_failed(page, &opts, loader_id.clone(), "Not allowed to navigate top frame to data URL".into());
+            self.close_blocked_popup(page);
+            return Ok(loader_id);
+        }
         let frame_id = self.doc(page).ok_or(JsError::Type("no such page".into()))?.main_frame.id.clone();
         self.emit(
             page.page,
@@ -3261,7 +3408,8 @@ impl Browser {
             // top-level main-world realms are deferred (no scripts or bindings).
             let needs_eager_realm = page.child.is_some()
                 || self.page(page.page).is_some_and(|p| {
-                    !p.bindings.is_empty()
+                    p.main_frame.realms.iter().any(|r| r.world.is_none() && !r.realm.is_deferred())
+                        || p.bindings.iter().any(|b| b.applies_to(None))
                         || p.init_scripts.iter().any(|s| s.world.is_none() && !s.source.trim().is_empty())
                 });
             if needs_eager_realm {
@@ -3672,7 +3820,7 @@ impl Browser {
             }
         }
         let mut parked_children = if bfcache_meta.is_some() {
-            std::mem::take(&mut *host.children.borrow_mut())
+            host.take_children()
         } else {
             host.retire_children(page);
             host.drain_retired();
@@ -4116,8 +4264,8 @@ impl Browser {
         // left to the next release or JavaScriptCore's own collections.)
         drop(old_dom);
         match replaced {
-            Replaced::Loaded => self.engine.release_closed(),
-            Replaced::FilledBlank => self.engine.defer_release_if_due(),
+            Replaced::Loaded if page.child.is_none() => self.engine.release_navigated(),
+            Replaced::Loaded | Replaced::FilledBlank => self.engine.defer_release_if_due(),
             Replaced::Nothing => self.engine.note_release_point(),
         }
         // Worlds: main plus every world named by an init script.
@@ -4461,15 +4609,8 @@ impl Browser {
     }
 
     /// Restores a top-level document from the back/forward cache if `entry.doc` is parked.
-    pub(crate) fn has_live_or_bfcached_loader(&self, frame: FrameKey, loader: &LoaderId) -> bool {
-        if self.doc(frame).is_some_and(|p| p.main_frame.loader_id == *loader) {
-            return true;
-        }
-        let Some(page) = self.page(frame.page) else { return false };
-        page.bfcache.iter().any(|entry| match frame.child {
-            None => entry.loader_id == *loader,
-            Some(child_id) => entry.children.get(&child_id).is_some_and(|c| c.main_frame.loader_id == *loader),
-        })
+    pub(crate) fn has_live_loader(&self, frame: FrameKey, loader: &LoaderId) -> bool {
+        self.doc(frame).is_some_and(|p| p.main_frame.loader_id == *loader)
     }
 
     pub(crate) fn try_restore_bfcache(&mut self, page_id: PageId, index: usize, entry: &nav::Entry) -> bool {
@@ -4587,7 +4728,9 @@ impl Browser {
         }
         let mut child_doms = Vec::with_capacity(cached.children.len());
         let mut child_realms = Vec::new();
+        let mut child_navs = Vec::with_capacity(cached.children.len());
         for child in cached.children.values() {
+            child_navs.push(child.nav.clone());
             if let Some(cd) = &child.main_frame.page_dom {
                 cd.bfcache_gate().exit();
                 child_doms.push(cd.clone());
@@ -4597,7 +4740,7 @@ impl Browser {
                 child_realms.push(r.realm.clone());
             }
         }
-        *host.children.borrow_mut() = cached.children;
+        host.restore_children(cached.children);
         cached.page_dom.bfcache_gate().exit();
         nav.restore_from_bfcache(index, entry, leaving_entry.as_ref(), cached.nav_hooks, cached.nav_modules);
         nav.set_navigation_destination_url(None);
@@ -4614,6 +4757,10 @@ impl Browser {
         pyro_webapi::lifecycle::restore_from_bfcache(&cached.page_dom);
         for cd in &child_doms {
             pyro_webapi::lifecycle::restore_from_bfcache(cd);
+        }
+        nav.notify_navigation_hooks("dispose");
+        for child_nav in &child_navs {
+            child_nav.notify_navigation_hooks("dispose");
         }
         for realm in &restored_realms {
             window::resume_frames(realm);
@@ -4662,6 +4809,21 @@ impl Drop for Browser {
 /// HTML "matches about:blank": an `about:` URL whose path is `blank`, with no credentials or
 /// host, whatever its query and fragment.
 pub(crate) fn matches_about_blank(url: &str) -> bool {
+    let bytes = url.as_bytes();
+    let Some(&first) = bytes.first() else { return false };
+    // `url::Url::parse` trims leading C0 controls/spaces (<= 0x20) and strips \t/\r/\n;
+    // any URL starting with a printable byte other than 'a'/'A' cannot have scheme "about".
+    if first > 0x20 && first != b'a' && first != b'A' {
+        return false;
+    }
+    if url == "about:blank" {
+        return true;
+    }
+    if let Some(rest) = url.strip_prefix("about:blank") {
+        if rest.as_bytes().first().is_some_and(|&b| b == b'?' || b == b'#') {
+            return true;
+        }
+    }
     url::Url::parse(url).is_ok_and(|u| {
         u.scheme() == "about"
             && u.path() == "blank"
@@ -4672,6 +4834,19 @@ pub(crate) fn matches_about_blank(url: &str) -> bool {
 }
 
 pub(crate) fn matches_about_srcdoc(url: &str) -> bool {
+    let bytes = url.as_bytes();
+    let Some(&first) = bytes.first() else { return false };
+    if first > 0x20 && first != b'a' && first != b'A' {
+        return false;
+    }
+    if url == "about:srcdoc" {
+        return true;
+    }
+    if let Some(rest) = url.strip_prefix("about:srcdoc") {
+        if rest.as_bytes().first().is_some_and(|&b| b == b'?' || b == b'#') {
+            return true;
+        }
+    }
     url::Url::parse(url).is_ok_and(|u| {
         u.scheme() == "about"
             && u.path() == "srcdoc"

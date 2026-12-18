@@ -15,7 +15,9 @@
 // Without a matching build macOS falls back to the system framework (public C
 // API plus the ObjC module-loader shim in `shim/modules.m`) and warns;
 // patched-only entry points are then missing and are reported unsupported at
-// runtime (`spi`).
+// runtime (`spi`). Under `--profile wptiter`, silent fallback is refused so WPT
+// runs cannot accidentally use the unpatched system framework (set
+// `PYRO_JSC=system` to opt in explicitly).
 //
 // PYRO_JSC=system forces the system framework; PYRO_JSC_DIR=<dir> uses the library in
 // <dir>/lib; PYRO_JSC_CACHE overrides the artifact root build.sh writes to.
@@ -51,6 +53,8 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(pyro_jsc_named_properties_chain)");
     println!("cargo::rustc-check-cfg=cfg(pyro_jsc_refuse_delete)");
     println!("cargo::rustc-check-cfg=cfg(pyro_jsc_immutable_prototype_wrappers)");
+    println!("cargo::rustc-check-cfg=cfg(pyro_jsc_module_phases)");
+    println!("cargo::rustc-check-cfg=cfg(pyro_jsc_lock_sessions)");
 
     if target_os == "windows" {
         let Some(dir) = source_jsc(&inputs, &["JavaScriptCore.lib"], &windows_cache, false) else {
@@ -105,7 +109,9 @@ fn main() {
         .flag("-Werror")
         .compile("pyro_foundation_fork");
 
-    match source_jsc(&inputs, &["libJavaScriptCore.a", "libJavaScriptCore.dylib"], &macos_cache, true) {
+    let is_wptiter = is_wptiter_profile();
+    let explicit_system = env::var("PYRO_JSC").as_deref() == Ok("system");
+    match source_jsc(&inputs, &["libJavaScriptCore.a", "libJavaScriptCore.dylib"], &macos_cache, !is_wptiter) {
         Some(dir) => {
             let lib = dir.join("lib");
             if lib.join("libJavaScriptCore.a").is_file() {
@@ -121,6 +127,19 @@ fn main() {
                 println!("cargo:jsc=source");
             }
             source_shim(&lib);
+        }
+        None if is_wptiter && !explicit_system => {
+            let cache = env::var("PYRO_JSC_CACHE")
+                .map(PathBuf::from)
+                .ok()
+                .or_else(macos_cache)
+                .map(|c| c.display().to_string())
+                .unwrap_or_default();
+            panic!(
+                "pyro-jsc-sys: no patched JavaScriptCore build for webkit/REVISION + patches in {cache}; \
+                 wptiter refuses silent fallback to the system framework. Run scripts/jsc/build.sh, \
+                 point PYRO_JSC_DIR at a build, or set PYRO_JSC=system to opt in explicitly."
+            );
         }
         None => {
             println!("cargo:rustc-link-lib=framework=JavaScriptCore");
@@ -142,6 +161,7 @@ fn source_shim(lib: &Path) {
     }
     if lib.parent().is_some_and(|dir| dir.join("inputs/patches/0037-module-graph-phases.patch").is_file()) {
         build.define("PYRO_JSC_MODULE_PHASES", None);
+        println!("cargo:rustc-cfg=pyro_jsc_module_phases");
     }
     // Patch 0038: inline module scripts' registered base URLs.
     if lib.parent().is_some_and(|dir| dir.join("inputs/patches/0038-inline-module-bases.patch").is_file()) {
@@ -199,6 +219,22 @@ fn link_static(lib: &Path, archive: &str) {
     if lib.parent().is_some_and(|dir| dir.join("inputs/patches/0043-immutable-prototype-wrappers.patch").is_file()) {
         println!("cargo:rustc-cfg=pyro_jsc_immutable_prototype_wrappers");
     }
+    // Patch 0059 (API lock sessions, explicit microtask drain, value layout, bulk SPIs).
+    if lib.parent().is_some_and(|dir| dir.join("inputs/patches/0059-api-lock-sessions-and-bulk-spis.patch").is_file()) {
+        println!("cargo:rustc-cfg=pyro_jsc_lock_sessions");
+    }
+}
+
+fn is_wptiter_profile() -> bool {
+    let Ok(out_dir) = env::var("OUT_DIR") else {
+        return false;
+    };
+    let comps: Vec<_> = Path::new(&out_dir).components().map(|c| c.as_os_str()).collect();
+    comps
+        .iter()
+        .rposition(|c| *c == "build")
+        .and_then(|i| i.checked_sub(1))
+        .is_some_and(|i| comps[i] == "wptiter")
 }
 
 fn macos_cache() -> Option<PathBuf> {

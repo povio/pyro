@@ -141,6 +141,9 @@ fn fast_exit() -> bool {
 /// Ends a forked child that is done. With the fast exit, without the C
 /// library's exit handlers and destructors: nothing in it is needed any more.
 fn exit_child(code: i32) -> ! {
+    if let Some(cache) = pyro_js::bytecode_cache::default() {
+        cache.flush(Duration::from_millis(500));
+    }
     if fast_exit() {
         // `_exit` skips the profile runtime's exit hook.
         #[cfg(pyro_pgo_training)]
@@ -782,6 +785,8 @@ struct TemplateProcess {
     /// Non-blocking self-pipe `child_notification` writes 1 byte to on `SIGCHLD`.
     sigchld_read: Option<OwnedFd>,
     sigchld_write: Option<OwnedFd>,
+    /// Earliest time to retry `ForkSession::begin` after a failed `prepare_for_fork`.
+    fork_retry_at: Option<Instant>,
 }
 
 /// Entry point of a template process launched as `serve --template <socket>`
@@ -930,6 +935,7 @@ fn run_template_with_ready(
         spare_taken_write: Some(spare_taken_write),
         sigchld_read: Some(sigchld_read),
         sigchld_write: Some(sigchld_write),
+        fork_retry_at: None,
     };
     t.reset_watch();
 
@@ -958,8 +964,11 @@ fn run_template_with_ready(
             t.derives.retain(|derive| {
                 !derive.base.is_some_and(|base| t.snapshot.browser.prepared_profile_failure(base).is_some())
             });
-            if !t.derives.is_empty() || !t.waiting.is_empty() || t.spares.len() < spares_wanted() {
+            if (!t.derives.is_empty() || !t.waiting.is_empty() || t.spares.len() < spares_wanted())
+                && t.fork_retry_at.is_none_or(|at| Instant::now() >= at)
+            {
                 if let Some(mut session) = ForkSession::begin(&t.snapshot) {
+                    t.fork_retry_at = None;
                     let mut forked_derived = false;
                     let mut attempted_derive = false;
                     while let Some(derive) = t.derives.pop_front() {
@@ -1017,6 +1026,8 @@ fn run_template_with_ready(
                         exit_child(child);
                     }
                     session.finish(&t.snapshot);
+                } else {
+                    t.fork_retry_at = Some(Instant::now() + Duration::from_millis(100));
                 }
             }
         }
@@ -1030,7 +1041,7 @@ fn run_template_with_ready(
         let boot_until = (!ready).then(|| boot_deadline(&t.snapshot)).flatten();
         let derive_until = earliest_derive_deadline(&t.forwards, &t.pending_derives);
         let term_until = earliest_terminating_deadline(&t.terminating);
-        let deadline = [boot_until, derive_until, term_until].into_iter().flatten().min();
+        let deadline = [boot_until, derive_until, term_until, t.fork_retry_at].into_iter().flatten().min();
         t.watch_listener();
         let watch = &t.watch;
         let _ = watch.take_ready();
@@ -1769,6 +1780,7 @@ impl TemplateProcess {
                 self.pinned.clear();
                 self.leases.clear(); // the root's ends: only the root watches them
                 self.pending_derives.clear();
+                self.fork_retry_at = None;
                 self.reset_watch();
                 let profiles = &mut self.snapshot.profiles;
                 while profiles.len() <= derive.id {
@@ -2275,6 +2287,7 @@ fn earliest_terminating_deadline(terminating: &[(libc::pid_t, Instant, bool)]) -
 struct BootWatch {
     page_id: pyro_browser::PageId,
     was_loaded: bool,
+    was_host_loaded: bool,
     loaded_at: Option<Instant>,
     started: Instant,
 }
@@ -2303,6 +2316,7 @@ fn collect_boot_watches(snapshot: &Snapshot) -> Vec<BootWatch> {
         watches.push(BootWatch {
             page_id,
             was_loaded: browser_page_loaded(&host.thread.browser, page_id),
+            was_host_loaded: loaded,
             loaded_at: state.loaded_at,
             started: state.started,
         });
@@ -2317,6 +2331,9 @@ fn boot_transitioned(b: &pyro_browser::Browser, w: &BootWatch, now: Instant) -> 
     }
     if !now_loaded {
         return true;
+    }
+    if !w.was_host_loaded {
+        return now.saturating_duration_since(w.started) >= LOAD_WAIT;
     }
     let work = b.page_work(w.page_id);
     let timeouts = b.page_timeouts_due(w.page_id, QUIET_WAIT);

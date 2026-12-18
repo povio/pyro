@@ -2,9 +2,8 @@
 //! constant-time RSA and ES256 over p256. A key lives only in the object that signs with it:
 //! there is no way to read the private half back, and it is never stored outside the session.
 
-use super::{p256_ops, rsa, Hash};
+use super::{rsa, Hash};
 use base64::Engine as _;
-use crypto_bigint::zeroize::Zeroize;
 use pyro_net::{KeyFactory, SessionKey};
 use std::sync::Arc;
 
@@ -12,17 +11,11 @@ fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-/// The RSA key as PKCS #8 (the form every operation here parses and checks again), zeroed when dropped.
+/// The RSA key, parsed once at generation and zeroed when dropped.
 struct Rs256 {
-    private: Vec<u8>,
+    key: rsa::PrivateKey,
     n: Vec<u8>,
     e: Vec<u8>,
-}
-
-impl Drop for Rs256 {
-    fn drop(&mut self) {
-        self.private.zeroize();
-    }
 }
 
 impl SessionKey for Rs256 {
@@ -35,22 +28,14 @@ impl SessionKey for Rs256 {
     }
 
     fn sign(&self, data: &[u8]) -> Option<Vec<u8>> {
-        let key = rsa::PrivateKey::from_pkcs8(&self.private).ok()?;
-        rsa::sign("PKCS1", Hash::Sha256, 0, &key, data).ok()
+        rsa::sign("PKCS1", Hash::Sha256, 0, &self.key, data).ok()
     }
 }
 
 struct Es256 {
-    /// PKCS #8, as the other P-256 operations here take it.
-    private: Vec<u8>,
+    key: ring::signature::EcdsaKeyPair,
     x: Vec<u8>,
     y: Vec<u8>,
-}
-
-impl Drop for Es256 {
-    fn drop(&mut self) {
-        self.private.zeroize();
-    }
 }
 
 impl SessionKey for Es256 {
@@ -63,8 +48,7 @@ impl SessionKey for Es256 {
     }
 
     fn sign(&self, data: &[u8]) -> Option<Vec<u8>> {
-        // JWS ES256 is r || s, 64 bytes: what the ECDSA signature type serializes to.
-        p256_ops::sign(&self.private, &super::ecdsa_prehash("P-256", Hash::Sha256, data)).ok()
+        self.key.sign(&ring::rand::SystemRandom::new(), data).ok().map(|s| s.as_ref().to_vec())
     }
 }
 
@@ -77,12 +61,31 @@ impl KeyFactory for SessionKeys {
             "RS256" => {
                 let key = rsa::PrivateKey::generate(2048, &[1, 0, 1]).ok()?;
                 let public = key.public();
-                Some(Arc::new(Rs256 { private: key.to_pkcs8().ok()?, n: public.n_bytes(), e: public.e_bytes() }))
+                let n = public.n_bytes();
+                let e = public.e_bytes();
+                Some(Arc::new(Rs256 { key, n, e }))
             }
             "ES256" => {
-                let (private, public) = p256_ops::generate().ok()?;
-                let (x, y) = p256_ops::jwk_public(&public).ok()?;
-                Some(Arc::new(Es256 { private, x, y }))
+                use ring::signature::KeyPair;
+                let rng = ring::rand::SystemRandom::new();
+                let pkcs8 = ring::signature::EcdsaKeyPair::generate_pkcs8(
+                    &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+                    &rng,
+                )
+                .ok()?;
+                let key = ring::signature::EcdsaKeyPair::from_pkcs8(
+                    &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+                    pkcs8.as_ref(),
+                    &rng,
+                )
+                .ok()?;
+                let pub_bytes = key.public_key().as_ref();
+                if pub_bytes.len() != 65 || pub_bytes[0] != 0x04 {
+                    return None;
+                }
+                let x = pub_bytes[1..33].to_vec();
+                let y = pub_bytes[33..65].to_vec();
+                Some(Arc::new(Es256 { key, x, y }))
             }
             _ => None,
         }

@@ -88,6 +88,8 @@ pub(crate) struct Timeline {
     last_local_ms: Option<f64>,
     /// Whether a cancel event has already been dispatched for the current idle transition.
     canceled: bool,
+    /// Set when `Animation.effect` is cleared to `null` (so a subsequent `cancel()` does not fire `animationcancel`).
+    effect_cleared: bool,
     /// Pending scripted state (`(start, hold, rate, origin)`) to flush at end of task.
     pending_script: Option<(Option<f64>, Option<f64>, f64, Option<f64>)>,
     /// The animation's name, or the transitioning longhand.
@@ -204,8 +206,13 @@ pub(crate) struct State {
     /// The style stamp at which `layout_flush` already synced layout and
     /// verified there were no active animations/transitions.
     idle_layout_stamp: Cell<Option<Stamp>>,
+    /// Cached `is_document_object` nodes (`dom.version_raw()`, owners) so
+    /// repeated `layout_flush` calls skip walking the full DOM.
+    object_owners_cache: RefCell<Option<(u64, Vec<NodeId>)>>,
     queued: Cell<bool>,
     pending_script: RefCell<Vec<u64>>,
+    pending_script_cancels: RefCell<Vec<Planned>>,
+    pending_frame_cancels: RefCell<Vec<Planned>>,
     script_flush_queued: Cell<bool>,
     animations: RefCell<Vec<Timeline>>,
     transitions: RefCell<Vec<Timeline>>,
@@ -262,6 +269,8 @@ pub(crate) struct State {
     backdrop_before: RefCell<FxHashMap<NodeId, StyleSnapshot>>,
     /// Last rendered `@position-try` fallback style of out-of-flow elements.
     try_style_before: RefCell<FxHashMap<NodeId, StyleSnapshot>>,
+    /// Last `StyleEngine::timeline_epoch()` seen when syncing CSS runs.
+    timeline_epoch: Cell<u64>,
 }
 
 /// A CSS animation or transition `getAnimations()` lists.
@@ -381,6 +390,11 @@ impl State {
         self.report_keys.get()
     }
 
+    #[inline]
+    pub(crate) fn is_idle_at(&self, dom: &pyro_dom::Dom, stamp: Stamp) -> bool {
+        self.idle_flush_stamp.get() == Some(stamp) && !dom.smil_seen() && !self.listed.get()
+    }
+
     pub(crate) fn clear(&self) {
         for timeline in self.animations.take().into_iter().chain(self.transitions.take()) {
             timeline.live.set(false);
@@ -414,7 +428,7 @@ impl State {
 
     /// The rules of the document's sheets (the style engine's, read again
     /// only when the sheets changed), looked up once per observation stamp.
-    fn rules(&self, dom: &pyro_dom::Dom, style: &pyro_dom::style::StyleEngine) -> Rc<TimingRules> {
+    pub(crate) fn rules(&self, dom: &pyro_dom::Dom, style: &pyro_dom::style::StyleEngine) -> Rc<TimingRules> {
         let stamp = style.observation_stamp(dom);
         if self.rules_stamp.replace(Some(stamp)) == Some(stamp) {
             if let Some(rules) = &*self.rules.borrow() {
@@ -446,6 +460,8 @@ struct Planned {
     step: Option<(Rc<Cell<u32>>, u32)>,
     /// The run (`Timeline::id`) whose `CSSAnimation`/`CSSTransition` the event's `animation` is.
     run: Option<u64>,
+    /// Scheduled event time (ms relative to `now_ms`) for sorting simultaneous events.
+    scheduled_ms: f64,
 }
 
 /// [`Timeline::progress`] once `animationend` fired.
@@ -455,15 +471,48 @@ const ENDED: u32 = u32::MAX;
 /// (ms) on, replacing those planned before, as [`plan_animation`] does for an animation: one its
 /// time reached already fires now (a transition sought or finished by script, WPT
 /// `inherit-background-color-transition`), a later one when its time gets there at `rate`.
-fn plan_transition(t: &mut Timeline, local: f64, rate: f64, held: bool, scripted: bool, planned: &mut Vec<Planned>) {
+fn plan_transition(
+    t: &mut Timeline,
+    local: f64,
+    rate: f64,
+    held: bool,
+    scripted: bool,
+    timing: Option<(f64, f64, f64)>,
+    planned: &mut Vec<Planned>,
+) {
     t.last_local_ms = Some(local);
+    let was_canceled = t.canceled;
     t.canceled = false;
     t.epoch.set(false);
     t.epoch = Rc::new(Cell::new(true));
     if !t.live.get() {
         return;
     }
-    let (delay, duration) = (t.delay_ms, t.duration_ms);
+    let (delay, active, end_delay) = timing.unwrap_or((t.delay_ms, t.duration_ms, 0.0));
+    let end = (delay + active + end_delay).max(0.0);
+    let before_active = delay.min(end).max(0.0);
+    let active_after = (delay + active).min(end).max(0.0);
+    let start_elapsed = active.min((-delay).max(0.0));
+    let end_elapsed = active.min((active_after - delay).max(0.0));
+    if was_canceled && scripted {
+        let run_elapsed = start_elapsed;
+        let scheduled_ms = if rate != 0.0 { (delay + run_elapsed - local) / rate } else { 0.0 };
+        planned.push(Planned {
+            el: t.el,
+            pseudo: pseudo_name(t.pseudo),
+            ty: "transitionrun",
+            transition: true,
+            name: t.name.clone(),
+            elapsed_s: run_elapsed / 1000.0,
+            after: Duration::ZERO,
+            live: t.live.clone(),
+            ends: None,
+            epoch: None,
+            step: None,
+            run: Some(t.id),
+            scheduled_ms,
+        });
+    }
     let moving = !held && rate > 0.0;
     let at = |time: f64| {
         if time <= local {
@@ -495,13 +544,13 @@ fn plan_transition(t: &mut Timeline, local: f64, rate: f64, held: bool, scripted
             epoch: (!due).then(|| t.epoch.clone()),
             step: (!due).then(|| (t.progress.clone(), step)),
             run: Some(t.id),
+            scheduled_ms: 0.0,
         }
     };
     if scripted {
-        let end = delay + duration;
-        let phase = if local > end || (local == end && rate >= 0.0) {
+        let phase = if local > active_after || (local == active_after && rate >= 0.0) {
             2
-        } else if local < delay || (local == delay && rate < 0.0) {
+        } else if local < before_active || (local == before_active && rate < 0.0) {
             0
         } else {
             1
@@ -526,12 +575,13 @@ fn plan_transition(t: &mut Timeline, local: f64, rate: f64, held: bool, scripted
                 t.ended.set(false);
             }
             if start {
-                let start_elapsed = if was == 2 { duration } else { (-delay).max(0.0) };
-                planned.push(event("transitionstart", 0.0, start_elapsed, 1));
+                let elapsed = if was == 2 { end_elapsed } else { start_elapsed };
+                planned.push(event("transitionstart", 0.0, elapsed, 1));
             }
             if finish {
                 t.ended_before.set(phase == 0);
-                planned.push(event("transitionend", 0.0, if phase == 2 { duration } else { 0.0 }, ENDED));
+                let elapsed = if phase == 2 { end_elapsed } else { active.min((before_active - delay).max(0.0)) };
+                planned.push(event("transitionend", 0.0, elapsed, ENDED));
             }
         }
     }
@@ -542,19 +592,22 @@ fn plan_transition(t: &mut Timeline, local: f64, rate: f64, held: bool, scripted
     if scripted {
         t.ended_before.set(rate < 0.0);
         if rate < 0.0 {
-            if !held && local > delay {
-                planned.push(event("transitionend", (local - delay) / -rate, 0.0, ENDED));
+            if !held && local > before_active {
+                let elapsed = active.min((before_active - delay).max(0.0));
+                planned.push(event("transitionend", (local - before_active) / -rate, elapsed, ENDED));
             }
             return;
         }
     }
     if progress < 1 {
-        if let Some(at_ms) = at(delay) {
-            planned.push(event("transitionstart", at_ms, (-delay).max(0.0), 1));
+        if let Some(at_ms) = at(before_active) {
+            planned.push(event("transitionstart", at_ms, start_elapsed, 1));
         }
     }
-    if let Some(at_ms) = at(delay + duration) {
-        planned.push(event("transitionend", at_ms, duration, ENDED));
+    if active_after.is_finite() {
+        if let Some(at_ms) = at(active_after) {
+            planned.push(event("transitionend", at_ms, end_elapsed, ENDED));
+        }
     }
 }
 
@@ -564,7 +617,15 @@ fn plan_transition(t: &mut Timeline, local: f64, rate: f64, held: bool, scripted
 /// them; `animationstart` before the rest), the later ones when it gets
 /// there, playing at `rate` (none while `held`). Iteration boundaries it
 /// passed without playing through fire nothing.
-fn plan_animation(t: &mut Timeline, local: f64, rate: f64, held: bool, scripted: bool, planned: &mut Vec<Planned>) {
+fn plan_animation(
+    t: &mut Timeline,
+    local: f64,
+    rate: f64,
+    held: bool,
+    scripted: bool,
+    timing: Option<(f64, f64, f64)>,
+    planned: &mut Vec<Planned>,
+) {
     t.last_local_ms = Some(local);
     t.canceled = false;
     t.epoch.set(false);
@@ -572,7 +633,7 @@ fn plan_animation(t: &mut Timeline, local: f64, rate: f64, held: bool, scripted:
     if !t.live.get() {
         return;
     }
-    let (delay, duration, iterations) = (t.delay_ms, t.duration_ms, t.iterations);
+    let (delay, duration, iterations) = timing.unwrap_or((t.delay_ms, t.duration_ms, t.iterations));
     let triggered = t.timing.as_ref().is_some_and(|x| x.trigger.is_some());
     let tracked = scripted || triggered;
     let moving = !held && rate > 0.0;
@@ -593,6 +654,11 @@ fn plan_animation(t: &mut Timeline, local: f64, rate: f64, held: bool, scripted:
                 t.ended.set(true);
             }
         }
+        let scheduled_ms = if due && rate != 0.0 {
+            (delay + elapsed_ms - local) / rate
+        } else {
+            at_ms
+        };
         Planned {
             el: t.el,
             pseudo: pseudo_name(t.pseudo),
@@ -606,6 +672,7 @@ fn plan_animation(t: &mut Timeline, local: f64, rate: f64, held: bool, scripted:
             epoch: (!due).then(|| t.epoch.clone()),
             step: (!due).then(|| (t.progress.clone(), step)),
             run: Some(t.id),
+            scheduled_ms,
         }
     };
     if tracked {
@@ -646,6 +713,11 @@ fn plan_animation(t: &mut Timeline, local: f64, rate: f64, held: bool, scripted:
                     1
                 };
                 planned.push(event("animationstart", 0.0, start_elapsed, step));
+                if was == 2 && phase == 0 {
+                    if let Some(last) = planned.last_mut() {
+                        last.scheduled_ms = if rate != 0.0 { (delay - local) / rate } else { 0.0 };
+                    }
+                }
             }
             if finish {
                 t.ended_before.set(phase == 0);
@@ -858,12 +930,14 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                     epoch: None,
                     step: None,
                     run: Some(known.id),
+                    scheduled_ms: 0.0,
                 });
             }
         }
         // pyro: a run script controls changed: its object takes the CSS properties script did not
         // override (`animations.js` `cssFollow`), in a task.
         let mut scripted_changed = false;
+        let mut force_create = false;
         let mut any_trigger = false;
         // (Each known run is one wanted animation's: two of one name are two runs.)
         for (el, pseudo, animation, known) in matches.into_iter().rev() {
@@ -907,20 +981,35 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                             known.ended.set(false);
                         }
                         let (local, held) = (known.local_ms(now_ms), known.paused_at.is_some());
-                        plan_animation(&mut known, local, 1.0, held, false, &mut planned);
+                        plan_animation(&mut known, local, 1.0, held, false, None, &mut planned);
                     }
                 }
                 // A change of how it plays: paused holds its local time,
                 // running again goes on from there, and its events follow
                 // (unless script controls it: then its object's state does).
                 // (Its timeline may have changed: `animation-timeline` is not part of the run.)
-                known.driven = timeline_driven_now(&style_of_target(style, &dom, el, pseudo), animation.index);
-                known.timeline_none = timeline_none_now(&style_of_target(style, &dom, el, pseudo), animation.index);
-                if scripted_ids.contains(&known.id) || state.listed.get() {
-                    let text = known.driven.then(|| timeline_text_of(style, &dom, el, pseudo, animation.index)).flatten();
-                    if text != known.timeline_text {
-                        known.timeline_text = text;
-                        changed = true;
+                let driven = timeline_driven_now(&style_of_target(style, &dom, el, pseudo), animation.index);
+                let timeline_none = timeline_none_now(&style_of_target(style, &dom, el, pseudo), animation.index);
+                let was_driven = known.driven;
+                if driven != known.driven || timeline_none != known.timeline_none {
+                    known.driven = driven;
+                    known.timeline_none = timeline_none;
+                    if !driven {
+                        known.snapshotted.set(false);
+                    }
+                    changed = true;
+                    if was_driven != driven {
+                        force_create = true;
+                        scripted_changed = true;
+                    } else if scripted_ids.contains(&known.id) || state.listed.get() {
+                        scripted_changed = true;
+                    }
+                }
+                let text = known.driven.then(|| timeline_text_of(style, &dom, el, pseudo, animation.index)).flatten();
+                if text != known.timeline_text {
+                    known.timeline_text = text;
+                    changed = true;
+                    if scripted_ids.contains(&known.id) || state.listed.get() {
                         scripted_changed = true;
                     }
                 }
@@ -943,7 +1032,7 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                     scripted_changed |= scripted_ids.contains(&known.id);
                     if replan && !scripted_ids.contains(&known.id) {
                         let (local, held) = (known.local_ms(now_ms), known.paused_at.is_some());
-                        plan_animation(&mut known, local, 1.0, held, false, &mut planned);
+                        plan_animation(&mut known, local, 1.0, held, false, None, &mut planned);
                     }
                 }
                 animations.push(known);
@@ -973,6 +1062,7 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                 snapshotted: Cell::new(false),
                 last_local_ms: None,
                 canceled: false,
+                effect_cleared: false,
                 pending_script: None,
                 name: animation.name.clone(),
                 live: Rc::new(Cell::new(true)),
@@ -994,16 +1084,20 @@ fn update(page: &Rc<PageDom>, defer: bool) {
             // no time-based events.)
             if !timeline.driven {
                 // (A triggered one waits just before its start: no `animationstart` yet.)
-                plan_animation(&mut timeline, if triggered { -1e-6 } else { 0.0 }, 1.0, paused, false, &mut planned);
+                plan_animation(&mut timeline, if triggered { -1e-6 } else { 0.0 }, 1.0, paused, false, None, &mut planned);
             }
             animations.push(timeline);
+        }
+        let epoch = page.try_layout().map_or(0, |l| l.timeline_epoch());
+        if epoch != state.timeline_epoch.replace(epoch) && state.listed.get() {
+            scripted_changed = true;
         }
         drop(animations);
         if changed {
             state.bump();
         }
         if scripted_changed || any_trigger {
-            crate::animations::push_css_runs(page, any_trigger);
+            crate::animations::push_css_runs(page, any_trigger || force_create);
         }
         // Style change events of the elements whose style changed.
         if state.transitions_tracked(&dom, style) {
@@ -1064,6 +1158,7 @@ pub(crate) fn scripted_state(
     hold: Option<f64>,
     rate: f64,
     origin: Option<f64>,
+    has_effect: bool,
 ) {
     if page.is_disposed() || page.scripting_disabled() {
         return;
@@ -1075,49 +1170,66 @@ pub(crate) fn scripted_state(
         (None, Some(start), Some(origin)) => Some((now_ms - origin - start) * rate),
         _ => None,
     };
-    if let Ok(mut transitions) = state.transitions.try_borrow_mut() {
-        if let Some(t) = transitions.iter_mut().find(|t| t.id == id) {
-            let mut planned = Vec::new();
-            match local {
-                Some(local) => plan_transition(t, local, rate, hold.is_some(), true, &mut planned),
-                None => {
-                    t.epoch.set(false);
-                    if !t.canceled && t.progress.get() != ENDED {
-                        let elapsed_ms = t.last_local_ms.map_or(0.0, |l| (l - t.delay_ms).clamp(0.0, t.duration_ms));
-                        t.progress.set(0);
-                        t.canceled = true;
-                        planned.push(Planned {
-                            el: t.el,
-                            pseudo: pseudo_name(t.pseudo),
-                            ty: "transitioncancel",
-                            transition: true,
-                            name: t.name.clone(),
-                            elapsed_s: elapsed_ms / 1000.0,
-                            after: Duration::ZERO,
-                            live: t.live.clone(),
-                            ends: None,
-                            epoch: None,
-                            step: None,
-                            run: Some(t.id),
-                        });
-                    }
-                }
-            }
-            drop(transitions);
-            schedule(page, planned, true);
-            return;
-        }
-    }
     let mut queued_cancel = Vec::new();
     let mut should_flush = false;
+    if let Ok(mut transitions) = state.transitions.try_borrow_mut() {
+        if let Some(t) = transitions.iter_mut().find(|t| t.id == id) {
+            if !has_effect {
+                t.effect_cleared = true;
+                t.pending_script = None;
+                t.epoch.set(false);
+            } else if local.is_none() {
+                let was_cleared = std::mem::take(&mut t.effect_cleared);
+                t.pending_script = None;
+                t.epoch.set(false);
+                if !was_cleared && !t.canceled && t.progress.get() != ENDED {
+                    let elapsed_ms = if origin.is_none() && hold.is_none() {
+                        0.0
+                    } else {
+                        t.last_local_ms.map_or(0.0, |l| (l - t.delay_ms).clamp(0.0, t.duration_ms))
+                    };
+                    t.progress.set(0);
+                    t.canceled = true;
+                    queued_cancel.push(Planned {
+                        el: t.el,
+                        pseudo: pseudo_name(t.pseudo),
+                        ty: "transitioncancel",
+                        transition: true,
+                        name: t.name.clone(),
+                        elapsed_s: elapsed_ms / 1000.0,
+                        after: Duration::ZERO,
+                        live: t.live.clone(),
+                        ends: None,
+                        epoch: None,
+                        step: None,
+                        run: Some(t.id),
+                        scheduled_ms: 0.0,
+                    });
+                }
+            } else {
+                t.effect_cleared = false;
+                t.pending_script = Some((start, hold, rate, origin));
+                should_flush = true;
+            }
+        }
+    }
     if let Ok(mut animations) = state.animations.try_borrow_mut() {
         if let Some(t) = animations.iter_mut().find(|t| t.id == id) {
             if !t.driven {
-                if local.is_none() {
+                if !has_effect {
+                    t.effect_cleared = true;
                     t.pending_script = None;
                     t.epoch.set(false);
-                    if !t.canceled && t.progress.get() != ENDED {
-                        let elapsed_ms = t.last_local_ms.map_or(0.0, |l| {
+                } else if local.is_none() {
+                    let was_cleared = std::mem::take(&mut t.effect_cleared);
+                    let pending_local = t.pending_script.take().and_then(|(s, h, r, o)| match (h, s, o) {
+                        (Some(hold), _, _) => Some(hold),
+                        (None, Some(start), Some(origin)) => Some((now_ms - origin - start) * r),
+                        _ => None,
+                    });
+                    t.epoch.set(false);
+                    if !was_cleared && !t.canceled && t.progress.get() != ENDED {
+                        let elapsed_ms = pending_local.or(t.last_local_ms).map_or(0.0, |l| {
                             (l - t.delay_ms).clamp(0.0, t.duration_ms * t.iterations)
                         });
                         t.progress.set(0);
@@ -1135,9 +1247,11 @@ pub(crate) fn scripted_state(
                             epoch: None,
                             step: None,
                             run: Some(t.id),
+                            scheduled_ms: 0.0,
                         });
                     }
                 } else {
+                    t.effect_cleared = false;
                     t.pending_script = Some((start, hold, rate, origin));
                     should_flush = true;
                 }
@@ -1145,7 +1259,14 @@ pub(crate) fn scripted_state(
         }
     }
     if !queued_cancel.is_empty() {
-        schedule(page, queued_cancel, true);
+        if let Some(hooks) = page.hooks() {
+            state.pending_frame_cancels.borrow_mut().extend(queued_cancel);
+            hooks.request_animation_frame();
+        } else if state.script_flush_queued.get() {
+            state.pending_script_cancels.borrow_mut().extend(queued_cancel);
+        } else {
+            schedule(page, queued_cancel, true);
+        }
     }
     if !should_flush {
         return;
@@ -1166,20 +1287,72 @@ pub(crate) fn scripted_state(
     }
 }
 
+/// Dispatches script-triggered CSS cancel events deferred to HTML "update the rendering" Step 11
+/// (after WAAPI playback `cancel` events in `flush_due_finished`).
+pub fn flush_frame_cancels(page: &Rc<PageDom>) {
+    if page.is_disposed() || page.scripting_disabled() {
+        page.animation_events.pending_frame_cancels.borrow_mut().clear();
+        return;
+    }
+    let cancels = std::mem::take(&mut *page.animation_events.pending_frame_cancels.borrow_mut());
+    if !cancels.is_empty() {
+        schedule(page, cancels, false);
+    }
+}
+
 fn flush_script_events(page: &Rc<PageDom>) {
     let state = &page.animation_events;
     state.script_flush_queued.set(false);
     if page.is_disposed() || page.scripting_disabled() {
         state.pending_script.borrow_mut().clear();
+        state.pending_script_cancels.borrow_mut().clear();
         return;
     }
+    let cancels = std::mem::take(&mut *state.pending_script_cancels.borrow_mut());
+    let frame_cancels = std::mem::take(&mut *state.pending_frame_cancels.borrow_mut());
     let ids = std::mem::take(&mut *state.pending_script.borrow_mut());
-    if ids.is_empty() {
+    if cancels.is_empty() && frame_cancels.is_empty() && ids.is_empty() {
         return;
+    }
+    if !frame_cancels.is_empty() {
+        schedule(page, frame_cancels, false);
+    }
+    if !cancels.is_empty() {
+        schedule(page, cancels, true);
     }
     let now_ms = state.task_now(page);
     let mut planned = Vec::new();
     for id in ids {
+        if let Ok(mut transitions) = state.transitions.try_borrow_mut() {
+            if let Some(t) = transitions.iter_mut().find(|t| t.id == id) {
+                if let Some((start, hold, rate, origin)) = t.pending_script.take() {
+                    let local = match (hold, start, origin) {
+                        (Some(hold), _, _) => Some(hold),
+                        (None, Some(start), Some(origin)) => Some((now_ms - origin - start) * rate),
+                        _ => None,
+                    };
+                    if let Some(local) = local {
+                        let effect_timing = state
+                            .scripted
+                            .try_borrow()
+                            .ok()
+                            .and_then(|s| {
+                                s.values().find(|e| e.css_id() == Some(id)).map(|e| {
+                                    let tm = e.effect_timing();
+                                    let active = if tm.duration > 0.0 && tm.iterations > 0.0 {
+                                        tm.duration * tm.iterations
+                                    } else {
+                                        0.0
+                                    };
+                                    (tm.delay, active, tm.end_delay)
+                                })
+                            });
+                        plan_transition(t, local, rate, hold.is_some(), true, effect_timing, &mut planned);
+                    }
+                }
+                continue;
+            }
+        }
         if let Ok(mut animations) = state.animations.try_borrow_mut() {
             if let Some(t) = animations.iter_mut().find(|t| t.id == id) {
                 if t.driven {
@@ -1192,13 +1365,24 @@ fn flush_script_events(page: &Rc<PageDom>) {
                         _ => None,
                     };
                     if let Some(local) = local {
-                        plan_animation(t, local, rate, hold.is_some(), true, &mut planned);
+                        let effect_timing = state
+                            .scripted
+                            .try_borrow()
+                            .ok()
+                            .and_then(|s| {
+                                s.values().find(|e| e.css_id() == Some(id)).map(|e| {
+                                    let tm = e.effect_timing();
+                                    (tm.delay, tm.duration, tm.iterations)
+                                })
+                            });
+                        plan_animation(t, local, rate, hold.is_some(), true, effect_timing, &mut planned);
                     }
                 }
             }
         }
     }
-    schedule(page, planned, false);
+    planned.sort_by(|a, b| a.scheduled_ms.total_cmp(&b.scheduled_ms).then_with(|| a.run.cmp(&b.run)));
+    schedule(page, planned, true);
 }
 
 /// pyro: the `ty` event (`animationstart`, `animationiteration`, `animationend`) of scroll-driven CSS
@@ -1210,21 +1394,29 @@ pub(crate) fn fire_driven_event(page: &Rc<PageDom>, id: u64, ty: &'static str) {
         return;
     }
     let planned = {
-        let Ok(animations) = page.animation_events.animations.try_borrow() else { return };
-        let Some(t) = animations.iter().find(|t| t.id == id) else { return };
+        let anim_match = page.animation_events.animations.try_borrow().ok().and_then(|animations| {
+            animations.iter().find(|t| t.id == id).map(|t| (t.el, pseudo_name(t.pseudo), false, t.name.clone(), t.live.clone(), t.id))
+        });
+        let found = anim_match.or_else(|| {
+            page.animation_events.transitions.try_borrow().ok().and_then(|transitions| {
+                transitions.iter().find(|t| t.id == id).map(|t| (t.el, pseudo_name(t.pseudo), true, t.name.clone(), t.live.clone(), t.id))
+            })
+        });
+        let Some((el, pseudo, transition, name, live, run_id)) = found else { return };
         Planned {
-            el: t.el,
-            pseudo: pseudo_name(t.pseudo),
+            el,
+            pseudo,
             ty,
-            transition: false,
-            name: t.name.clone(),
+            transition,
+            name,
             elapsed_s: 0.0,
             after: Duration::ZERO,
-            live: t.live.clone(),
+            live,
             ends: None,
             epoch: None,
             step: None,
-            run: Some(t.id),
+            run: Some(run_id),
+            scheduled_ms: 0.0,
         }
     };
     schedule(page, vec![planned], true);
@@ -1271,6 +1463,16 @@ fn snapshot_driven(page: &Rc<PageDom>) {
 }
 
 pub(crate) fn before_render(page: &Rc<PageDom>) {
+    before_render_inner(page, true);
+}
+
+/// Same as [`before_render`], but runs during HTML "update the rendering" Step 11 so due events
+/// fire synchronously before `requestAnimationFrame` callbacks are snapshotted.
+pub(crate) fn before_render_in_frame(page: &Rc<PageDom>) {
+    before_render_inner(page, false);
+}
+
+fn before_render_inner(page: &Rc<PageDom>, defer: bool) {
     let state = &page.animation_events;
     if page.is_disposed() || page.scripting_disabled() {
         return;
@@ -1284,7 +1486,7 @@ pub(crate) fn before_render(page: &Rc<PageDom>) {
             return;
         }
     }
-    update(page, true);
+    update(page, defer);
     // Any newly created scroll-driven animation discovered during this rendering frame's own
     // pre-rAF update is also snapshotted for this frame.
     snapshot_driven(page);
@@ -1559,17 +1761,26 @@ fn finish_overlay_exits(page: &Rc<PageDom>) {
 pub(crate) fn layout_flush(page: &Rc<PageDom>, el: NodeId) {
     // Embedded `<object>` / `<embed>` documents contribute their SVG intrinsic size to the
     // parent box; refresh their frame documents even when only the child DOM mutated.
+    let state = &page.animation_events;
     if let (Ok(dom), Some(hooks)) = (page.dom.try_borrow(), page.hooks()) {
         if dom.object_or_embed_seen() {
-            let owners: Vec<NodeId> = dom
-                .document_element(page.document())
-                .ok()
-                .flatten()
-                .and_then(|root| dom.descendants(root).ok())
-                .into_iter()
-                .flatten()
-                .filter(|&node| dom.is_document_object(node))
-                .collect();
+            let version = dom.version_raw();
+            let mut cache = state.object_owners_cache.borrow_mut();
+            let needs_scan = cache.as_ref().is_none_or(|(v, _)| *v != version);
+            if needs_scan {
+                let owners: Vec<NodeId> = dom
+                    .document_element(page.document())
+                    .ok()
+                    .flatten()
+                    .and_then(|root| dom.descendants(root).ok())
+                    .into_iter()
+                    .flatten()
+                    .filter(|&node| dom.is_document_object(node))
+                    .collect();
+                *cache = Some((version, owners));
+            }
+            let owners = cache.as_ref().map(|(_, o)| o.clone()).unwrap_or_default();
+            drop(cache);
             drop(dom);
             if !owners.is_empty() {
                 hooks.refresh_frame_documents(&owners);
@@ -1579,7 +1790,6 @@ pub(crate) fn layout_flush(page: &Rc<PageDom>, el: NodeId) {
     // Fast path: repeated layout reads (`getBoundingClientRect`, `offset*`,
     // `client*`) within the same unchanged DOM/style stamp when no animations
     // or transitions are tracked and layout is already synced.
-    let state = &page.animation_events;
     if let (Ok(dom), Some(layout)) = (page.dom.try_borrow(), page.try_layout()) {
         let stamp = layout.style().observation_stamp(&dom);
         if state.idle_layout_stamp.get() == Some(stamp)
@@ -1889,6 +2099,14 @@ fn transitions_from_changes(
                 drop_hidden_content(state, dom, el);
                 if !was_none {
                     hidden.insert(el);
+                    if dom.in_top_layer(el) && transitions_discrete_property(dom, style, &rules, el, None, &now, "overlay") {
+                        let mut only = Starting::default();
+                        start_transitions(state, dom, style, &rules, el, &before, &now, now_ms, &mut only);
+                        only.timelines.retain(|t| t.name == "overlay");
+                        only.events.retain(|e| e.name == "overlay");
+                        only.keys.clear();
+                        only.commit(state, planned);
+                    }
                 }
             }
             if was_content {
@@ -2098,7 +2316,9 @@ fn transitions_from_changes(
         let mut running = state.transitions.borrow_mut();
         let previous = running.len();
         running.retain(|transition| {
-            if !hidden.iter().any(|&root| root == transition.el || is_ancestor(dom, root, transition.el)) {
+            if !hidden.iter().any(|&root| root == transition.el || is_ancestor(dom, root, transition.el))
+                || (transition.name == "overlay" && dom.in_top_layer(transition.el))
+            {
                 return true;
             }
             cancel_running(state, transition, now_ms, planned);
@@ -2259,6 +2479,23 @@ fn transitions_display(
     transitions_display_for(dom, style, rules, el, None, now)
 }
 
+fn transitions_discrete_property(
+    dom: &pyro_dom::Dom,
+    style: &pyro_dom::style::StyleEngine,
+    rules: &TimingRules,
+    el: NodeId,
+    pseudo: Option<PseudoElement>,
+    now: &StyleSnapshot,
+    prop: &str,
+) -> bool {
+    let style_of = |e: NodeId| if e == el && pseudo.is_none() { Some(now.clone()) } else { style.stylo_style(dom, e) };
+    rules
+        .element_for(dom, el, pseudo, &style_of)
+        .transitions
+        .iter()
+        .any(|t| t.allow_discrete && (t.property == prop || t.property == "all"))
+}
+
 fn transitions_display_for(
     dom: &pyro_dom::Dom,
     style: &pyro_dom::style::StyleEngine,
@@ -2267,12 +2504,7 @@ fn transitions_display_for(
     pseudo: Option<PseudoElement>,
     now: &StyleSnapshot,
 ) -> bool {
-    let style_of = |e: NodeId| if e == el && pseudo.is_none() { Some(now.clone()) } else { style.stylo_style(dom, e) };
-    rules
-        .element_for(dom, el, pseudo, &style_of)
-        .transitions
-        .iter()
-        .any(|t| t.allow_discrete && matches!(t.property.as_str(), "display" | "all"))
+    transitions_discrete_property(dom, style, rules, el, pseudo, now, "display")
 }
 
 fn animation_display_suppressed(
@@ -2557,6 +2789,7 @@ fn cancel_event(el: NodeId, pseudo: Option<PseudoElement>, name: &str) -> Planne
         epoch: None,
         step: None,
         run: None,
+        scheduled_ms: 0.0,
     }
 }
 
@@ -2725,6 +2958,7 @@ fn start_transitions_of(
                 snapshotted: Cell::new(true),
                 last_local_ms: Some(0.0),
                 canceled: false,
+                effect_cleared: false,
                 pending_script: None,
                 name: longhand.to_owned(),
                 live: Rc::new(Cell::new(true)),
@@ -2756,6 +2990,7 @@ fn start_transitions_of(
                 epoch: step.map(|_| timeline.epoch.clone()),
                 step: step.map(|step| (timeline.progress.clone(), step)),
                 run: Some(timeline.id),
+                scheduled_ms: 0.0,
             };
             starting.events.push(event("transitionrun", 0.0, (-delay).max(0.0), None));
             starting.events.push(event("transitionstart", delay, (-delay).max(0.0), Some(1)));

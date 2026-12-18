@@ -1,126 +1,65 @@
 # Coming from Playwright
 
-`@povio/pyro/wright` is Playwright's test API and library API implemented on Pyro. You replace the imports of `@playwright/test` and `playwright` with it, run `pyro run` instead of `playwright test`, and keep your tests. Playwright itself is not installed or used.
-
-This section is for teams with an existing Playwright suite. It covers what carries over unchanged, what behaves differently, and what is missing.
-
-## The one-line change
+`@povio/pyro/wright` (aliased as `@povio/pyro/test`) implements Playwright's test runner, `expect`, and library API directly on Pyro—replace the imports and run `pyro run` without installing Playwright.
 
 ```ts
-// before
-import { test, expect, type Page } from '@playwright/test';
-
-// after
+// Before: import { test, expect, type Page } from '@playwright/test';
 import { test, expect, type Page } from '@povio/pyro/wright';
 ```
 
 ```sh
-# before
-npx playwright test
-# after
-npx pyro run        # or: bunx pyro run (Bun must be on PATH either way)
+npx pyro run    # or: bunx pyro run (requires Bun on PATH)
 ```
 
-The same module replaces both `@playwright/test` (the runner, fixtures and `expect`) and `playwright` (the library: `chromium.launch()`, `Browser`, `Page`, ...). `@povio/pyro/test` is an alias of the same module.
+## Feature map
 
-A test like this one runs unchanged:
+| Area | Included | Details |
+| --- | --- | --- |
+| Test runner & fixtures | `test`, `describe` modes, hooks, `extend`, `use`, `step`, `info()`, retries | [Fixtures, hooks and steps](/playwright/fixtures) |
+| Config & CLI | `pyro`/`playwright.config.*`, `projects`, `webServer`, `--shard`, `-u` | [Config and the test runner](/playwright/runner) |
+| Assertions | Web-first `expect`, `.not`, `.soft`, `.poll`, `.configure`, `toPass` | [Assertions](/playwright/assertions) |
+| Library & locators | `chromium`, `Browser`, `Context`, `Page`, `Frame`, `Locator`, `devices` | [Locators](/playwright/locators), [API coverage](/playwright/api-coverage) |
+| Network & HAR | `route()`, `routeFromHAR`, `recordHar`, `waitForRequest`/`Response`, WS | [Network, routes and HAR](/playwright/network) |
+| Visual & media | `toHaveScreenshot`, `toMatchSnapshot`, `toMatchAriaSnapshot`, `video` | [Screenshots and snapshots](/playwright/snapshots) |
+| Advanced APIs | `clock`, `coverage`, `ariaSnapshot`, `aria-ref=`, CDP, dialogs, downloads | [Clock, coverage, ARIA](/playwright/advanced) |
 
-```ts
-import { test, expect } from '@povio/pyro/wright';
+## Key changes
 
-test('closes a position', async ({ page }) => {
-  await page.goto('/positions/42');
-  await page.getByRole('button', { name: 'Settings', exact: true }).press('Enter');
-  const done = page.waitForResponse((r) => r.url().endsWith('/close') && r.status() === 200);
-  await page
-    .getByRole('dialog')
-    .filter({ hasText: 'will be closed' })
-    .getByRole('button', { name: 'Close Position', exact: true })
-    .click();
-  await done;
-  await expect(page.getByRole('button', { name: 'Reopen Position' })).toHaveCount(1);
-});
-```
-
-## What you get
-
-- **The runner** on `bun test`: `test`, `test.describe` (`only`, `skip`, `fixme`, `serial`, `parallel`, `configure`), the four hooks with fixtures, `test.extend` (test and worker fixtures, options, `auto`, overrides), `test.use`, `test.step`, `test.info()`, `skip` / `fixme` / `fail` / `slow`, retries and timeouts. See [Fixtures, hooks and steps](/playwright/fixtures).
-- **The config file**: `playwright.config.ts` is read as it is, with `use`, `projects` (and their `dependencies` and `teardown`), `webServer`, `globalSetup`, `testDir` / `testMatch` / `testIgnore`, `workers`, `fullyParallel`, `shard` and more. See [Config and the test runner](/playwright/runner).
-- **`expect`** with every web-first matcher on locators, pages and API responses, plus `.not`, `.soft`, `.poll`, `.configure`, `.extend` and `toPass`. See [Assertions](/playwright/assertions).
-- **The library**: `Browser`, `BrowserContext`, `Page`, `Frame`, `Locator`, `FrameLocator`, handles, `Request`, `Response`, `Route`, `Download`, `Dialog`, `Worker`, `FileChooser`, `WebSocket`, `request`, `devices`, `errors`, `selectors`. See [API coverage](/playwright/api-coverage) for a method-by-method table.
-- **Context options and devices**: `viewport`, `deviceScaleFactor`, `isMobile`, `locale`, `timezoneId`, `geolocation`, `permissions`, `proxy`, `httpCredentials`, `offline` and the rest, with Playwright's `devices` table. See [use options](/playwright/runner#use-options).
-- **Screenshots and video of failed tests**: the `screenshot` and `video` options and `recordVideo`. See [Video](/playwright/runner#video).
-- **Network control**: `page.route()`, `context.route()`, `routeFromHAR` (replay and recording), `recordHar`, `waitForRequest` / `waitForResponse`, WebSocket events. See [Network, routes and HAR](/playwright/network).
-- **Snapshots**: `toHaveScreenshot`, `toMatchSnapshot`, `toMatchAriaSnapshot` at Playwright's snapshot paths. See [Screenshots and snapshots](/playwright/snapshots).
-- **Clock, coverage, ARIA snapshots** including `mode: 'ai'` and `aria-ref=` locators. See [Clock, coverage, ARIA](/playwright/advanced).
-- **Playwright's types**: `expect()` offers Locator, Page or APIResponse matchers by what it is given, `evaluate` infers argument and return types, and `getByRole` takes the ARIA role union.
-
-## What stays the same
-
-- Test files, fixtures, page objects and helpers, as long as they import from the new module.
-- The config file. `pyro run` looks for `pyro.config.*` first, then `playwright.config.*`.
-- Locators, auto-waiting, actionability checks and web-first assertions. Default timeouts are Playwright's: 30 s per test, 5 s per `expect`.
-- Snapshot file paths (`<test file>-snapshots/<name>-<project>-<platform>.png`, or your `snapshotPathTemplate`).
-- Most command-line flags: `-c`, `--project`, `-j`, `-g`, `--grep-invert`, `--retries`, `--timeout`, `-u`, `-x`, `--max-failures`, `--list`, `--reporter list|line|dot`.
-
-## What changes
-
-- **The browser is Pyro, not Chromium.** Every project runs on it, whatever `browserName` says. Its user agent is `Mozilla/5.0 (compatible; pyro/<version>)`. Its web platform support is broad but partial. See [Web platform support](/reference/web-platform).
-- **Actions settle before they return.** A click returns once the page is quiet: no queued task, no request the action started, no timer due within 50 ms. An assertion on a transient state between the action and its result (a spinner, a "Saving..." label) can miss it. See [Behaviour differences](/playwright/differences).
-- **Screenshots come from Pyro's CPU renderer.** Chromium baselines do not match. Re-baseline once when you migrate. See [Screenshots and snapshots](/playwright/snapshots).
-- **Tests run on `bun test`.** `pyro run` needs [Bun](https://bun.sh) on `PATH`. The library API (`chromium.launch()` in a script) also runs on Node.js 22+.
-- **Each awaited call is one command to the browser.** Locating, actionability checks, waiting and settling run inside the browser, in one round trip, instead of the many CDP calls Playwright makes per action.
-- **Some Playwright APIs are left out.** The selector-first page methods (`page.click(selector)`, `page.fill(selector, value)`, ...) are not implemented; use locators. Deprecated APIs are type errors. See [API coverage](/playwright/api-coverage).
+- **Pyro browser, not Chromium**: Every project runs on Pyro (`Mozilla/5.0 (compatible; pyro/<version>)`) with broad but partial [web platform support](/reference/web-platform).
+- **Actions settle before returning**: `click()` and similar actions wait for tasks, started requests, and timers due within 50 ms; assertions on transient spinners/labels may miss them ([Behaviour differences](/playwright/differences)).
+- **CPU-rendered screenshots**: Chromium baselines fail pixel checks; re-baseline once per platform ([Screenshots and snapshots](/playwright/snapshots)).
+- **Runs on `bun test`**: `pyro run` requires [Bun](https://bun.sh) on `PATH`; the library API (`chromium.launch()`) also runs on Node.js 22+.
+- **Single-round-trip commands**: Locating, actionability checks, execution, and settling run inside the browser in one command instead of multiple CDP calls.
+- **No selector-first or deprecated APIs**: `page.click(selector)` and deprecated Playwright APIs are omitted; use locators ([API coverage](/playwright/api-coverage)).
 
 ## Speed
 
-The package's README reports this measurement for TOS's "close a position" flow (`packages/pyro/test/wright/tos-flow.ts`, Playwright code as TOS writes it):
+Measured on TOS's "close a position" flow (`packages/pyro/test/wright/tos-flow.ts`—seed over HTTP, open context, navigate, click through dialog, wait for two responses):
 
-| How the flow runs | Time per test |
-| --- | --- |
-| `@povio/pyro/wright` on Pyro | 14.7 ms (median of 40, fresh page) |
-| Stock Playwright driving the same Pyro over CDP | 41-44 ms |
+| Runner | Median per test | Notes |
+| --- | --- | --- |
+| `@povio/pyro/wright` on Pyro | 14.7 ms (fresh page, median of 40) | One browser command per awaited call |
+| Stock Playwright on Pyro (CDP) | 41–44 ms | Multiple CDP round trips per action |
+| Native driver (`page.run([...])`) | 8.6 ms fresh / 2.7 ms (4 conns) | `bench/results/pyro-tos-e501cef` vs 34.2 ms stock Playwright; see [Why a native driver](/e2e/overview) |
 
-The flow seeds a position over HTTP, opens a context, navigates, clicks through a dialog and waits for two responses. The gain comes from sending each awaited call as one browser command.
-
-Pages booted ahead cut more: with `use.pyro.boot`, a test's first `goto` becomes a route change in an app that has already loaded. See [Booting pages ahead](/playwright/boot-pools).
-
-The native driver (`page.run([...])`, one command per test) is faster still. In the bench run recorded in `bench/results/pyro-tos-e501cef`, the same flow took 8.6 ms on a fresh page and 2.7 ms per test over four connections, against 34.2 ms for stock Playwright over CDP on the same busy host. If you are willing to rewrite tests, see [Why a native driver](/e2e/overview).
-
-::: tip Measure your own suite
-These numbers come from one flow on one machine. Your app's own JavaScript is often the larger cost. To know what your suite gains, run it on both browsers from one set of files and time both: [Run the same suite on Chromium and Pyro](/recipes/playwright-side-by-side) shows how, with a script that lists the tests whose results differ.
-:::
+Pre-booting pages with `use.pyro.boot` turns a test's first `goto` into an in-app route change ([Booting pages ahead](/playwright/boot-pools)). Measure your own suite with [Run the same suite on Chromium and Pyro](/recipes/playwright-side-by-side).
 
 ## What is not there
 
 | Playwright feature | Status |
 | --- | --- |
-| HTML report (`--reporter html`) | Not available. Reporters are `list`, `line` and `dot`. The config's `reporter` field is ignored. |
-| Trace viewer, `trace` option | Not available. The option is accepted and records nothing; `context.tracing` methods exist and do nothing. |
-| UI mode, `--headed`, `--debug` | Print a warning and have no effect. Pyro is headless. |
-| Codegen, inspector, `page.pause()` | Not available. `page.pause()` returns at once. |
-| Firefox and WebKit | Every project runs on Pyro, so a three-browser matrix runs every test three times on the same browser. |
+| HTML / JUnit / JSON / blob reporters, `merge-reports` | Unavailable (`list`/`line`/`dot` only; `reporter` ignored; exit `1` on fail). |
+| Trace viewer, `trace` option | Not available. `use.trace` and `context.tracing` methods are no-ops. |
+| UI mode, `--headed`, `--debug` | Print a warning and have no effect; Pyro is headless. |
+| Codegen, inspector, `page.pause()` | Not available; `page.pause()` returns immediately. |
+| Firefox and WebKit | All projects run on Pyro; a 3-browser matrix runs every test 3 times on Pyro. |
 | Custom selector engines (`selectors.register`) | Throws. |
 | Component testing | Not available. |
-| JUnit / JSON / blob reporters, `merge-reports` | Not in `pyro run`. Results are in the log; the exit status is 1 on failure. |
 
-If one of these is essential, keep Playwright for that job. Pyro and Playwright can run side by side during a migration; see [Run the same suite on Chromium and Pyro](/recipes/playwright-side-by-side).
+If you still need any of these during migration, run Pyro and Playwright side by side ([Run the same suite on Chromium and Pyro](/recipes/playwright-side-by-side)).
 
-## Judging the risk
+## Next
 
-Before you commit, find out what your suite will need. The work usually comes from these:
-
-1. **Transient-state assertions.** Actions settle before they return, so checks on a spinner or "Saving..." between an action and its result fail. Every such test needs a small rewrite.
-2. **Screenshot baselines.** Every Chromium baseline fails once. Plan a review of the new images, per platform.
-3. **Selector-first page methods** (`page.click(selector)`, ...). `tsc --noEmit` against the new import lists them all.
-4. **Reports and traces.** A CI workflow that uploads the HTML report or traces needs a change. Setup projects, `--shard`, and the `screenshot` and `video` options work as they are.
-5. **Shadow DOM and missing web APIs.** These depend on your app. Running the suite on both browsers finds them.
-
-[Triage the first red run](/recipes/playwright-triage-first-failures) shows each failure as you will see it, with the fix. One run of your suite on both browsers, grouped by error, tells you most of the cost.
-
-## Next steps
-
-1. [Migrate a suite](/playwright/migration) step by step.
-2. Set up [both browsers on one suite](/recipes/playwright-side-by-side), so every failure can be checked against Chromium.
-3. Work through [the first red run](/recipes/playwright-triage-first-failures).
-4. Check [API coverage](/playwright/api-coverage) for any API your suite depends on.
+- [Migrating a suite](/playwright/migration) — step-by-step setup and import rewrite
+- [Triage the first red run](/recipes/playwright-triage-first-failures) — common first errors and fixes
+- [API coverage](/playwright/api-coverage) — method-by-method support matrix

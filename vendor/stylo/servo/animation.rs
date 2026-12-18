@@ -1656,11 +1656,31 @@ pub struct DocumentAnimationSet {
     /// The `ElementAnimationSet`s that this set contains.
     #[ignore_malloc_size_of = "Arc is hard"]
     pub sets: Arc<RwLock<FxHashMap<AnimationSetKey, ElementAnimationSet>>>,
+    /// Lock-free hint: `false` guarantees `sets` is empty, avoiding `RwLock`
+    /// contention across parallel style threads on documents with no animations.
+    #[ignore_malloc_size_of = "Arc is hard"]
+    has_any: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl DocumentAnimationSet {
+    /// Fast lock-free check that is `true` only when `sets` is definitely empty.
+    #[inline]
+    pub fn is_empty_fast(&self) -> bool {
+        !self.has_any.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Inserts an `ElementAnimationSet` and records that `sets` may be non-empty.
+    #[inline]
+    pub fn insert(&self, key: AnimationSetKey, set: ElementAnimationSet) {
+        self.has_any.store(true, std::sync::atomic::Ordering::Release);
+        self.sets.write().insert(key, set);
+    }
+
     /// Return whether or not the provided node has active CSS animations.
     pub fn has_active_animations(&self, key: &AnimationSetKey) -> bool {
+        if self.is_empty_fast() {
+            return false;
+        }
         self.sets
             .read()
             .get(key)
@@ -1669,14 +1689,20 @@ impl DocumentAnimationSet {
 
     /// Return whether or not the provided node has active CSS transitions.
     pub fn has_active_transitions(&self, key: &AnimationSetKey) -> bool {
+        if self.is_empty_fast() {
+            return false;
+        }
         self.sets
             .read()
             .get(key)
             .map_or(false, |set| set.has_active_transition())
     }
 
-    /// Return whether or not the provided node has active CSS animations or transitions 
+    /// Return whether or not the provided node has active CSS animations or transitions
     pub fn has_active_animations_or_transitions(&self, key: &AnimationSetKey) -> bool {
+        if self.is_empty_fast() {
+            return false;
+        }
         self.sets
             .read()
             .get(key)
@@ -1691,6 +1717,9 @@ impl DocumentAnimationSet {
         time: f64,
         shared_lock: &SharedRwLock,
     ) -> Option<Arc<Locked<PropertyDeclarationBlock>>> {
+        if self.is_empty_fast() {
+            return None;
+        }
         self.sets
             .read()
             .get(key)
@@ -1709,6 +1738,9 @@ impl DocumentAnimationSet {
         time: f64,
         shared_lock: &SharedRwLock,
     ) -> Option<Arc<Locked<PropertyDeclarationBlock>>> {
+        if self.is_empty_fast() {
+            return None;
+        }
         self.sets
             .read()
             .get(key)
@@ -1729,6 +1761,9 @@ impl DocumentAnimationSet {
         time: f64,
         shared_lock: &SharedRwLock,
     ) -> AnimationDeclarations {
+        if self.is_empty_fast() {
+            return Default::default();
+        }
         let sets = self.sets.read();
         let set = match sets.get(key) {
             Some(set) => set,
@@ -1753,6 +1788,12 @@ impl DocumentAnimationSet {
 
     /// Cancel all animations for set at the given key.
     pub fn cancel_all_animations_for_key(&self, key: &AnimationSetKey) {
+        if self.is_empty_fast() {
+            return;
+        }
+        if !self.sets.read().contains_key(key) {
+            return;
+        }
         if let Some(set) = self.sets.write().get_mut(key) {
             set.cancel_all_animations();
         }

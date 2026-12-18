@@ -276,14 +276,150 @@ pub(super) fn apply_transitions_with_allowance(
 }
 
 /// Premultiplied RGBA8 `pixels` over the opaque colour `base`.
-fn under_base(pixels: &std::sync::Arc<Vec<u8>>, base: [u8; 3]) -> std::sync::Arc<Vec<u8>> {
-    let mut out = Vec::with_capacity(pixels.len());
-    for pixel in pixels.chunks_exact(4) {
-        let behind = 255 - u32::from(pixel[3]);
-        for channel in 0..3 { out.push((u32::from(pixel[channel]) + (u32::from(base[channel]) * behind + 127) / 255).min(255) as u8); }
-        out.push(255);
+pub(crate) fn under_base(pixels: &std::sync::Arc<Vec<u8>>, base: [u8; 3]) -> std::sync::Arc<Vec<u8>> {
+    let pixel_count = pixels.len() / 4;
+    let out_len = pixel_count * 4;
+    if out_len == 0 {
+        return std::sync::Arc::new(Vec::new());
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(out_len);
+    let src = &pixels[..out_len];
+    const PARALLEL_BYTES: usize = 2 * 1024 * 1024;
+    if out_len >= PARALLEL_BYTES {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
+        if threads >= 2 {
+            // Split on 64-byte (16-pixel) boundaries for aligned SIMD bands.
+            let chunk_bytes = ((out_len / threads + 63) & !63).max(64);
+            let dst = &mut out.spare_capacity_mut()[..out_len];
+            let tasks: Vec<_> = src
+                .chunks(chunk_bytes)
+                .zip(dst.chunks_mut(chunk_bytes))
+                .map(|(s, d)| move || under_base_slice(s, d, base))
+                .collect();
+            crate::compare::run_parallel(tasks);
+            // SAFETY: every byte in `0..out_len` was initialized by `under_base_slice`.
+            unsafe {
+                out.set_len(out_len);
+            }
+            return std::sync::Arc::new(out);
+        }
+    }
+    under_base_slice(src, &mut out.spare_capacity_mut()[..out_len], base);
+    // SAFETY: every byte in `0..out_len` was initialized by `under_base_slice`.
+    unsafe {
+        out.set_len(out_len);
     }
     std::sync::Arc::new(out)
+}
+
+#[inline]
+fn under_base_slice(src: &[u8], dst: &mut [std::mem::MaybeUninit<u8>], base: [u8; 3]) {
+    let pixels = src.len() / 4;
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{
+            uint8x16x4_t, vaddq_u16, vcombine_u8, vdup_n_u8, vdupq_n_u16, vdupq_n_u8, vget_high_u8,
+            vget_low_u8, vld4q_u8, vmull_u8, vqaddq_u8, vshrn_n_u16, vshrq_n_u16, vst4q_u8,
+            vsubq_u8,
+        };
+        let blocks = pixels / 16;
+        // SAFETY: `blocks * 64 <= src.len() == dst.len()` and every byte is written.
+        unsafe {
+            let v255 = vdupq_n_u8(255);
+            let v128 = vdupq_n_u16(128);
+            let br = vdup_n_u8(base[0]);
+            let bg = vdup_n_u8(base[1]);
+            let bb = vdup_n_u8(base[2]);
+            let mut sp = src.as_ptr();
+            let mut dp = dst.as_mut_ptr() as *mut u8;
+            for _ in 0..blocks {
+                let px = vld4q_u8(sp);
+                let behind = vsubq_u8(v255, px.3);
+                let blo = vget_low_u8(behind);
+                let bhi = vget_high_u8(behind);
+                // Exact `(base * behind + 127) / 255`: for all 0..=255 x 0..=255,
+                // `t = base * behind + 128; (t + (t >> 8)) >> 8 == (base * behind + 127) / 255`.
+                let r_lo = vaddq_u16(vmull_u8(blo, br), v128);
+                let r_hi = vaddq_u16(vmull_u8(bhi, br), v128);
+                let r_add = vcombine_u8(
+                    vshrn_n_u16(vaddq_u16(r_lo, vshrq_n_u16(r_lo, 8)), 8),
+                    vshrn_n_u16(vaddq_u16(r_hi, vshrq_n_u16(r_hi, 8)), 8),
+                );
+                let g_lo = vaddq_u16(vmull_u8(blo, bg), v128);
+                let g_hi = vaddq_u16(vmull_u8(bhi, bg), v128);
+                let g_add = vcombine_u8(
+                    vshrn_n_u16(vaddq_u16(g_lo, vshrq_n_u16(g_lo, 8)), 8),
+                    vshrn_n_u16(vaddq_u16(g_hi, vshrq_n_u16(g_hi, 8)), 8),
+                );
+                let b_lo = vaddq_u16(vmull_u8(blo, bb), v128);
+                let b_hi = vaddq_u16(vmull_u8(bhi, bb), v128);
+                let b_add = vcombine_u8(
+                    vshrn_n_u16(vaddq_u16(b_lo, vshrq_n_u16(b_lo, 8)), 8),
+                    vshrn_n_u16(vaddq_u16(b_hi, vshrq_n_u16(b_hi, 8)), 8),
+                );
+                let out = uint8x16x4_t(
+                    vqaddq_u8(px.0, r_add),
+                    vqaddq_u8(px.1, g_add),
+                    vqaddq_u8(px.2, b_add),
+                    v255,
+                );
+                vst4q_u8(dp, out);
+                sp = sp.add(64);
+                dp = dp.add(64);
+            }
+            for i in (blocks * 16)..pixels {
+                let off = i * 4;
+                let behind = 255 - u32::from(src[off + 3]);
+                for c in 0..3 {
+                    let v = (u32::from(src[off + c]) + (u32::from(base[c]) * behind + 127) / 255).min(255) as u8;
+                    dst[off + c].write(v);
+                }
+                dst[off + 3].write(255);
+            }
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for i in 0..pixels {
+        let off = i * 4;
+        let behind = 255 - u32::from(src[off + 3]);
+        for c in 0..3 {
+            let v = (u32::from(src[off + c]) + (u32::from(base[c]) * behind + 127) / 255).min(255) as u8;
+            dst[off + c].write(v);
+        }
+        dst[off + 3].write(255);
+    }
+}
+
+#[cfg(test)]
+mod under_base_tests {
+    use super::*;
+
+    #[test]
+    fn under_base_matches_scalar_exhaustively() {
+        // Test every (base_c, alpha) combination across multiple pixel values and tail lengths.
+        for base in [[0u8, 0, 0], [18, 18, 18], [127, 128, 200], [255, 255, 255]] {
+            let mut src = Vec::with_capacity(256 * 17 * 4);
+            for a in 0..=255u8 {
+                for step in 0..17u8 {
+                    let c = step.wrapping_mul(15);
+                    src.extend_from_slice(&[c, c.wrapping_add(7), c.wrapping_add(13), a]);
+                }
+            }
+            // Add odd tail (3 pixels) so both NEON blocks and scalar remainder run.
+            src.extend_from_slice(&[10, 20, 30, 100, 200, 210, 220, 250, 0, 0, 0, 0]);
+            let got = under_base(&std::sync::Arc::new(src.clone()), base);
+            assert_eq!(got.len(), src.len());
+            for (i, (sp, gp)) in src.chunks_exact(4).zip(got.chunks_exact(4)).enumerate() {
+                let behind = 255 - u32::from(sp[3]);
+                for c in 0..3 {
+                    let want = (u32::from(sp[c]) + (u32::from(base[c]) * behind + 127) / 255).min(255) as u8;
+                    assert_eq!(gp[c], want, "mismatch at pixel {i} ch {c} base={base:?} sp={sp:?}");
+                }
+                assert_eq!(gp[3], 255);
+            }
+        }
+    }
 }
 
 fn record_live(doc: &mut BaseDocument, targets: &[Option<(NodeId, bool)>], phases:&[(f64,f64)], transforms:&[[f64;6]], budget: &mut pyro_dom::geometry::TransitionAllowance, recordings: &mut usize, threshold: Option<u8>) -> Option<FxHashMap<(NodeId, bool), blitz_dom::view_transition::Raster>> {

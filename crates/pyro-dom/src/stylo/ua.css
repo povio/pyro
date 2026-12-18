@@ -471,6 +471,7 @@ table {
     display: table;
     border-spacing: 2px;
     border-collapse: separate;
+    border-color: gray;
     /* XXXldb do we want this if we're border-collapse:collapse ? */
     box-sizing: border-box;
     text-indent: 0;
@@ -510,9 +511,10 @@ table[rules] {
 /* :-moz-table-border-nonzero is like [border]:not([border="0"]) except it
      also checks for other zero-like values according to HTML attribute
      parsing rules */
-table:-moz-table-border-nonzero {
+table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"])) {
     border-width: thin;
     border-style: outset;
+    border-color: gray;
 }
 
 table[frame] {
@@ -558,14 +560,15 @@ table[frame="border" i] {
 
 /* 'border' cell borders first */
 
-table:-moz-table-border-nonzero>*>tr>td,
-table:-moz-table-border-nonzero>*>tr>th,
-table:-moz-table-border-nonzero>*>td,
-table:-moz-table-border-nonzero>*>th,
-table:-moz-table-border-nonzero>td,
-table:-moz-table-border-nonzero>th {
+table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>*>tr>td,
+table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>*>tr>th,
+table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>*>td,
+table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>*>th,
+table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>td,
+table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>th {
     border-width: thin;
     border-style: inset;
+    border-color: gray;
 }
 
 /* HTML §15.3.9 tables: collapse borders whenever rules attribute is present and non-empty */
@@ -1305,8 +1308,12 @@ dialog:popover-open {
 /* pyro: css-position-4 overlay: what is in the top layer is rendered there (a discrete
    transition of it keeps an element there past its removal). Not `!important` as in the spec:
    the sampled transition values rank below important declarations here. */
-*|*:not(:modal):not(:popover-open):not(:fullscreen) {
+*|*:not(:modal):not(:popover-open):not(:fullscreen):not(:-moz-topmost-modal) {
     overlay: none !important;
+}
+
+*|*:-moz-topmost-modal:not(:modal):not(:popover-open):not(:fullscreen) {
+    overlay: none;
 }
 
 dialog:modal, :popover-open {

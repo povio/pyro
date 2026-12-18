@@ -181,6 +181,11 @@ impl BaseDocument {
             return RestyleDamage::empty();
         };
         let mut damage = own_damage;
+        if !self.anchor_transform_dirty.is_empty() && self.anchor_transform_dirty.remove(&node_id) {
+            damage |= ONLY_RELAYOUT;
+        }
+        #[cfg(feature = "svg")]
+        let own_effective_damage = damage;
         if !own_damage.is_empty() {
             if !self.anchor_transform_users.get_mut().is_empty()
                 && let Some((old, blocks)) = self.anchor_transform_users.get_mut().get_mut(&node_id)
@@ -266,10 +271,50 @@ impl BaseDocument {
             }
         }
         damage |= damage_from_children;
-        if !self.anchor_transform_dirty.is_empty() && self.anchor_transform_dirty.remove(&node_id) { damage |= ONLY_RELAYOUT; }
 
         // Put children back
         self.nodes[node_id].children = children;
+
+        // An inline `<svg>` whose own style/attributes did not cause layout damage and whose
+        // descendant damage involves no `<foreignObject>` keeps its CSS layout box and Taffy cache:
+        // mark its `usvg::Tree` stale for lazy materialization (`dirty_inline_svgs`) and keep
+        // damage to `REPAINT` (plus any own stacking-context rebuild).
+        #[cfg(feature = "svg")]
+        let is_svg = self.nodes[node_id]
+            .data
+            .is_element_with_tag_name(&local_name!("svg"));
+        #[cfg(feature = "svg")]
+        let mut svg_paint_only = false;
+        #[cfg(feature = "svg")]
+        if is_svg && (!damage.is_empty() || !damage_from_children.is_empty()) {
+            let own_reaches_layout = reaches_layout(own_effective_damage)
+                || own_effective_damage.intersects(RestyleDamage::RECALCULATE_OVERFLOW | REORDER_CHILDREN);
+            let constructed = self.nodes[node_id].layout_children.borrow().is_some()
+                && self.nodes[node_id].element_data().is_some_and(|e| {
+                    matches!(
+                        e.image_data(),
+                        Some(crate::node::ImageData::Svg(_) | crate::node::ImageData::InlineSvgPending(_))
+                    )
+                });
+            let fo_damage = !damage_from_children.is_empty()
+                && self.svg_damage_involves_foreign_object(node_id);
+            if !own_reaches_layout && constructed && !fo_damage {
+                svg_paint_only = true;
+                if !damage_from_children.is_empty()
+                    || own_effective_damage.contains(RestyleDamage::REPAINT)
+                {
+                    self.dirty_inline_svgs.insert(node_id);
+                    self.viewport_svgs.borrow_mut().remove(&node_id);
+                    self.unfiltered_svgs.borrow_mut().remove(&node_id);
+                }
+                let mut kept = own_effective_damage;
+                if !damage_from_children.is_empty() {
+                    kept.insert(RestyleDamage::REPAINT);
+                }
+                damage = kept;
+                pos_child = false;
+            }
+        }
 
         if reorder {
             damage.insert(CONSTRUCT_FC);
@@ -294,13 +339,10 @@ impl BaseDocument {
 
         // An inline `<svg>` is rendered from a snapshot of its subtree (with
         // `currentColor` resolved) taken during box construction, so it must be
-        // rebuilt whenever the style of the `<svg>` or any descendant changes.
+        // rebuilt whenever the style of the `<svg>` or any descendant changes
+        // (unless handled via `svg_paint_only` above).
         #[cfg(feature = "svg")]
-        if !damage.is_empty()
-            && self.nodes[node_id]
-                .data
-                .is_element_with_tag_name(&local_name!("svg"))
-        {
+        if !damage.is_empty() && is_svg && !svg_paint_only {
             damage.insert(CONSTRUCT_BOX);
         }
 
@@ -409,6 +451,57 @@ impl BaseDocument {
 
         // Propagate damage to parent
         damage_for_parent
+    }
+
+    /// Returns `true` if any damaged descendant path under `svg_id` involves a `<foreignObject>`
+    /// (existing `<foreignObject>` detached/removed/damaged, or newly added/revealed one).
+    #[cfg(feature = "svg")]
+    fn svg_damage_involves_foreign_object(&self, svg_id: NodeId) -> bool {
+        if let Some(foreign_objects) = self.svg_foreign_objects.get(&svg_id) {
+            for &fo in foreign_objects {
+                let Some(mut cur) = self.nodes.get(fo) else {
+                    return true;
+                };
+                if !cur.flags.is_in_document() || !cur.has_no_damage_below() {
+                    return true;
+                }
+                loop {
+                    let Some(pid) = cur.parent else {
+                        return true;
+                    };
+                    if pid == svg_id {
+                        break;
+                    }
+                    let Some(parent) = self.nodes.get(pid) else {
+                        return true;
+                    };
+                    if parent.damage().is_some_and(|d| !d.is_empty()) {
+                        return true;
+                    }
+                    cur = parent;
+                }
+            }
+        }
+        let mut stack: Vec<NodeId> = self.nodes[svg_id]
+            .children
+            .iter()
+            .copied()
+            .filter(|&cid| self.nodes.get(cid).is_some_and(|n| !n.has_no_damage_below()))
+            .collect();
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.nodes.get(id) else {
+                continue;
+            };
+            if super::construct::is_foreign_object(node) {
+                return true;
+            }
+            for &cid in &node.children {
+                if self.nodes.get(cid).is_some_and(|n| !n.has_no_damage_below()) {
+                    stack.push(cid);
+                }
+            }
+        }
+        false
     }
 
     /// Notes `node_id` in its table if it is a table cell: to transform and visit in the paint
@@ -1060,6 +1153,7 @@ impl BaseDocument {
                 input.editor.set_scale(scale);
                 let mut font_ctx = font_ctx.lock().unwrap();
                 input.editor.refresh_layout(&mut font_ctx, layout_ctx);
+                input.layout_dirty = false;
                 // pyro: the placeholder is shaped again too (a textarea's is broken into
                 // lines again by the relayout).
                 if let Some(placeholder) = input.placeholder.as_deref_mut() {
@@ -1144,12 +1238,16 @@ impl BaseDocument {
         let node = &mut self.nodes[node_id];
         let element = node.element_data_mut().unwrap();
         element.special_data = SpecialElementData::None;
+        let had_content_image = had;
         let rare = element.rare_mut();
         rare.content_image = wanted.clone();
         rare.content_image_options = wanted_options.clone();
         node.clear_layout_cache();
         node.insert_damage(ALL_DAMAGE);
         node.mark_damaged();
+        if wanted.is_some() || had_content_image {
+            self.record_image_owner_with_parent(node_id);
+        }
         if let Some((url, _)) = wanted {
             self.load_generated_image(node_id, &url, &wanted_options);
         }
@@ -1280,8 +1378,15 @@ impl BaseDocument {
             }
         }
         let loaded = new.iter().flatten().any(|data| !matches!(data.image, ImageData::None));
+        let has_refs = !new.is_empty();
+        let mut had_refs = false;
         if let Some(elem) = self.nodes.get_mut(node_id).and_then(|node| node.data.downcast_element_mut()) {
-            elem.rare_mut().reference_images = new;
+            let rare = elem.rare_mut();
+            had_refs = !rare.reference_images.is_empty();
+            rare.reference_images = new;
+        }
+        if has_refs || had_refs {
+            self.record_image_owner_with_parent(node_id);
         }
         // From the cache: an inline `<svg>` is written again with the document.
         if loaded {
@@ -1364,6 +1469,7 @@ impl BaseDocument {
             ImageLayerKind::Cursor => &mut rare.cursor_images,
             ImageLayerKind::ContentCrossFade => &mut rare.content_cross_fade_images,
         };
+        let prev_len = elem_images.len();
         elem_images.resize(len, None);
 
         for idx in 0..len {
@@ -1458,6 +1564,9 @@ impl BaseDocument {
 
             // Element will always exist due to resize_with above
             elem_images[idx] = new_image;
+        }
+        if len > 0 || prev_len > 0 {
+            self.record_image_owner_with_parent(node_id);
         }
     }
 }

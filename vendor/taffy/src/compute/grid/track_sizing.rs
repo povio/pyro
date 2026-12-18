@@ -698,12 +698,19 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
                     // If the container size is indefinite and has not yet been resolved then percentage sized
                     // tracks are treated as auto
                     _ if track.min_track_sizing_function.behaves_as_auto(axis_inner_node_size) => {
-                        // pyro: the spec says that under a min- or max-content constraint the items' limited min-content
-                        // contributions are used in place of their minimum contributions here; Blink never does (its
-                        // intrinsic minimums are the minimum contributions alone, "kForIntrinsicMinimums"), so an item
-                        // with `min-width: 0` (or a scroll container, whose automatic minimum is zero) adds nothing to a
-                        // min-content sized grid (WPT css-sizing `range-percent-intrinsic-size-1`).
-                        f32_max(track.base_size, item_sizer.minimum_contribution(item, axis_tracks))
+                        let min_contrib = item_sizer.minimum_contribution(item, axis_tracks);
+                        let contrib = if axis_available_grid_space == AvailableSpace::MaxContent
+                            && !track.max_track_sizing_function.is_min_content()
+                        {
+                            let limit = track.growth_limit.min(track.fit_content_limit());
+                            item_sizer
+                                .max_content_contribution(item, axis_tracks)
+                                .min(limit)
+                                .max(min_contrib)
+                        } else {
+                            min_contrib
+                        };
+                        f32_max(track.base_size, contrib)
                     }
                     // Do nothing as it's not an intrinsic track sizing function
                     _ => track.base_size,

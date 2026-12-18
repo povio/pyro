@@ -42,6 +42,9 @@ const TRAILER_LEN: usize = 128;
 const ALIGN: usize = 16;
 /// No entry is larger (a bound for the lengths read from a trailer).
 const MAX_ENTRY_LEN: u64 = 1 << 30;
+/// Strong in-memory references kept for recently looked-up entries so
+/// reloads and navigations reuse validated mappings without re-opening.
+const LRU_CAP: usize = 2048;
 /// Version directories of other builds are removed once unused this long.
 const STALE_VERSION_AGE: Duration = Duration::from_secs(14 * 24 * 3600);
 /// A temporary file this old belongs to a writer that died.
@@ -204,27 +207,11 @@ pub struct EntryParts<'a> {
     pub record: &'a [u8],
 }
 
-/// What tells a file from the one that replaces it under the same name.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Identity {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mtime: (i64, i64),
-}
-
-impl Identity {
-    fn of(meta: &fs::Metadata) -> Self {
-        Self { dev: meta.dev(), ino: meta.ino(), len: meta.len(), mtime: (meta.mtime(), meta.mtime_nsec()) }
-    }
-}
-
-/// A validated entry. Its source text stays mapped while it lives.
+/// A validated entry. Its source text stays mapped and its file descriptor
+/// stays open while it lives.
 pub struct Entry {
-    path: PathBuf,
-    identity: Identity,
-    /// The file as opened for validation, for the first [`Entry::bytecode_file`].
-    file: Mutex<Option<fs::File>>,
+    /// The file as opened for validation, reused across [`Entry::bytecode_file`] calls.
+    file: fs::File,
     /// Covers the source text (from the start of the page it starts in).
     text: Map,
     text_offset: usize,
@@ -279,14 +266,10 @@ impl Entry {
         self.bytecode_len
     }
 
-    /// The validated file, to map the bytecode from. `None` once another
-    /// file has the entry's name (the entry was removed or written again).
-    pub fn bytecode_file(&self) -> Option<fs::File> {
-        if let Some(file) = self.file.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
-            return Some(file);
-        }
-        let file = open_private(&self.path).ok()?;
-        (Identity::of(&file.metadata().ok()?) == self.identity).then_some(file)
+    /// The validated file, to map the bytecode from. Kept open on the entry
+    /// because JavaScriptCore only `mmap`s the descriptor without keeping or closing it.
+    pub fn bytecode_file(&self) -> Option<&fs::File> {
+        Some(&self.file)
     }
 
     /// The module record (empty for a classic script).
@@ -356,14 +339,106 @@ struct Counters {
     write_errors: AtomicU64,
 }
 
+struct LruNode {
+    key: Key,
+    entry: Arc<Entry>,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Bounded O(1) LRU of strong `Arc<Entry>` references.
+struct EntryLru {
+    cap: usize,
+    nodes: Vec<LruNode>,
+    index: HashMap<Key, usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl EntryLru {
+    fn new(cap: usize) -> Self {
+        Self { cap, nodes: Vec::new(), index: HashMap::new(), head: None, tail: None }
+    }
+
+    fn get(&mut self, key: &Key) -> Option<Arc<Entry>> {
+        let idx = *self.index.get(key)?;
+        self.move_to_front(idx);
+        Some(self.nodes[idx].entry.clone())
+    }
+
+    fn insert(&mut self, key: Key, entry: Arc<Entry>) {
+        if self.cap == 0 {
+            return;
+        }
+        if let Some(&idx) = self.index.get(&key) {
+            self.nodes[idx].entry = entry;
+            self.move_to_front(idx);
+            return;
+        }
+        if self.nodes.len() < self.cap {
+            let idx = self.nodes.len();
+            self.nodes.push(LruNode { key, entry, prev: None, next: None });
+            self.index.insert(key, idx);
+            self.link_front(idx);
+            return;
+        }
+        let idx = self.tail.expect("non-empty LRU when nodes.len() == cap > 0");
+        self.unlink(idx);
+        self.index.remove(&self.nodes[idx].key);
+        self.nodes[idx].key = key;
+        self.nodes[idx].entry = entry;
+        self.index.insert(key, idx);
+        self.link_front(idx);
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        self.unlink(idx);
+        self.link_front(idx);
+    }
+
+    fn unlink(&mut self, idx: usize) {
+        let prev = self.nodes[idx].prev;
+        let next = self.nodes[idx].next;
+        match prev {
+            Some(p) => self.nodes[p].next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => self.nodes[n].prev = prev,
+            None => self.tail = prev,
+        }
+        self.nodes[idx].prev = None;
+        self.nodes[idx].next = None;
+    }
+
+    fn link_front(&mut self, idx: usize) {
+        self.nodes[idx].prev = None;
+        self.nodes[idx].next = self.head;
+        if let Some(h) = self.head {
+            self.nodes[h].prev = Some(idx);
+        }
+        self.head = Some(idx);
+        if self.tail.is_none() {
+            self.tail = Some(idx);
+        }
+    }
+}
+
+struct EntryCache {
+    /// Live entries held by realms/engines (or in `lru`).
+    open: HashMap<Key, Weak<Entry>>,
+    /// Strong bounded LRU so reloads after realm teardown avoid disk I/O and XXH3.
+    lru: EntryLru,
+}
+
 /// The entries of one cache directory for one version.
 pub struct Store {
     dir: PathBuf,
     version: u64,
-    /// The entries something still holds. They were validated when mapped,
-    /// and a process forked from this one inherits them: another load of the
-    /// same source opens and reads nothing, and gets the same text.
-    open: Mutex<HashMap<Key, Weak<Entry>>>,
+    cache: Mutex<EntryCache>,
     counters: Counters,
     /// The directory was tidied ([`remove_stale`]): by the first write, so
     /// that a process that only reads lists no directory.
@@ -417,6 +492,10 @@ impl Store {
     /// `version`. Entries of other versions live in directories of their own
     /// and are never read; the first write removes those unused for two weeks.
     pub fn open(root: &Path, version: u64) -> io::Result<Self> {
+        Self::open_with_lru_cap(root, version, LRU_CAP)
+    }
+
+    fn open_with_lru_cap(root: &Path, version: u64, lru_cap: usize) -> io::Result<Self> {
         private_dir(root)?;
         let name = format!("v-{version:016x}");
         let dir = root.join(&name);
@@ -426,7 +505,13 @@ impl Store {
             // SAFETY: a NUL-terminated path; null times mean "now".
             unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), std::ptr::null(), 0) };
         }
-        Ok(Self { dir, version, open: Mutex::default(), counters: Counters::default(), tidied: Once::new() })
+        Ok(Self {
+            dir,
+            version,
+            cache: Mutex::new(EntryCache { open: HashMap::new(), lru: EntryLru::new(lru_cap) }),
+            counters: Counters::default(),
+            tidied: Once::new(),
+        })
     }
 
     /// The directory that holds this version's entries.
@@ -447,7 +532,17 @@ impl Store {
     /// make. A file that fails validation is removed, so that the source is
     /// cached anew.
     pub fn lookup(&self, key: &Key, kind: SourceKind, parts: &[&str]) -> Lookup {
-        let mapped = self.open.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(key).and_then(Weak::upgrade);
+        let mapped = {
+            let mut cache = self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = cache.lru.get(key) {
+                Some(entry)
+            } else if let Some(entry) = cache.open.get(key).and_then(Weak::upgrade) {
+                cache.lru.insert(*key, entry.clone());
+                Some(entry)
+            } else {
+                None
+            }
+        };
         if let Some(entry) = mapped {
             if !entry.has_text(parts) {
                 return Lookup::OtherText;
@@ -463,11 +558,12 @@ impl Store {
                     return Lookup::OtherText;
                 }
                 let entry = Arc::new(entry);
-                let mut open = self.open.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if open.len() >= 64 && open.len().is_power_of_two() {
-                    open.retain(|_, e| e.strong_count() > 0);
+                let mut cache = self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if cache.open.len() >= 64 && cache.open.len().is_power_of_two() {
+                    cache.open.retain(|_, e| e.strong_count() > 0);
                 }
-                open.insert(*key, Arc::downgrade(&entry));
+                cache.open.insert(*key, Arc::downgrade(&entry));
+                cache.lru.insert(*key, entry.clone());
                 self.counters.hits.fetch_add(1, Ordering::Relaxed);
                 Lookup::Hit(entry)
             }
@@ -554,9 +650,7 @@ impl Store {
         let text_offset = source.0 - map_offset as usize;
         let text = Map::new(&file, map_offset, text_offset + source.1).map_err(|_| Rejected::Io)?;
         Ok(Some(Entry {
-            path: path.to_path_buf(),
-            identity: Identity::of(&meta),
-            file: Mutex::new(Some(file)),
+            file,
             text,
             text_offset,
             text_bytes: source.1,
@@ -841,5 +935,39 @@ mod tests {
         assert_ne!(base, key(SourceKind::Classic, "a.test", &["var a = 2;"]));
         // The host and the text do not run into each other.
         assert_ne!(key(SourceKind::Classic, "a.test", &["v"]), key(SourceKind::Classic, "a.testv", &[""]));
+    }
+
+    #[test]
+    fn strong_lru_caches_dropped_entries_reuses_fd_and_evicts_oldest() {
+        let dir = Dir::new("lru");
+        let store = Store::open_with_lru_cap(&dir.0, 1, 2).unwrap();
+        let k1 = Key::new(SourceKind::Classic, "a.test", &["var a = 1;"]);
+        let k2 = Key::new(SourceKind::Classic, "a.test", &["var a = 2;"]);
+        let k3 = Key::new(SourceKind::Classic, "a.test", &["var a = 3;"]);
+        write(&store, &k1, "var a = 1;");
+        write(&store, &k2, "var a = 2;");
+        write(&store, &k3, "var a = 3;");
+
+        // Cold open from disk; Entry stays in the strong LRU after being dropped.
+        let Lookup::Hit(e1) = store.lookup(&k1, SourceKind::Classic, &["var a = 1;"]) else { panic!("k1 miss") };
+        assert!(e1.bytecode_file().is_some());
+        assert!(e1.bytecode_file().is_some(), "bytecode_file must be reusable");
+        drop(e1);
+        assert_eq!(store.stats().mapped_hits, 0);
+
+        // Reload after dropping Arc<Entry>: hits strong LRU (`mapped_hits`), even if deleted on disk.
+        let Lookup::Hit(e1_again) = store.lookup(&k1, SourceKind::Classic, &["var a = 1;"]) else { panic!("k1 lru miss") };
+        assert!(e1_again.bytecode_file().is_some());
+        drop(e1_again);
+        assert_eq!(store.stats().mapped_hits, 1);
+
+        // Touch k2 then k3 (both dropped): LRU cap 2 evicts k1, keeps k2 and k3.
+        let Lookup::Hit(_) = store.lookup(&k2, SourceKind::Classic, &["var a = 2;"]) else { panic!("k2 miss") };
+        let Lookup::Hit(_) = store.lookup(&k3, SourceKind::Classic, &["var a = 3;"]) else { panic!("k3 miss") };
+        fs::remove_file(store.entry_path(&k1)).unwrap();
+        fs::remove_file(store.entry_path(&k2)).unwrap();
+        assert!(matches!(store.lookup(&k2, SourceKind::Classic, &["var a = 2;"]), Lookup::Hit(_)));
+        assert_eq!(store.stats().mapped_hits, 2);
+        assert!(matches!(store.lookup(&k1, SourceKind::Classic, &["var a = 1;"]), Lookup::Miss));
     }
 }

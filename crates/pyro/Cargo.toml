@@ -33,6 +33,7 @@ vpx = ["pyro-media/vpx"]
 pyro-js.workspace = true
 pyro-runtime.workspace = true
 pyro-browser.workspace = true
+pyro-dom.workspace = true
 pyro-net.workspace = true
 pyro-cdp.workspace = true
 pyro-agent.workspace = true
@@ -40,9 +41,11 @@ pyro-render = { workspace = true, optional = true }
 # Only for the codec features above.
 pyro-media.workspace = true
 mimalloc = { version = "0.1.52", default-features = false }
+rustc-hash = "2"
 # Only for the `pyro_pgo_training` signal handler (scripts/pgo) and the
 # `heap-profile` feature.
 libc = "0.2"
+serde_json.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

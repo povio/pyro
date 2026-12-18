@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::protocol::{
@@ -107,7 +108,27 @@ pub fn run_command(
         args,
         explicit_security,
         cwd,
+        want_data: out_opts.json,
     };
+
+    if out_opts.json {
+        return match send_request_raw(stream, &req) {
+            Ok(line) => {
+                #[derive(Deserialize)]
+                struct ExitOnly {
+                    #[serde(default, rename = "exitCode")]
+                    exit_code: u8,
+                }
+                let trimmed = line.trim();
+                let code = serde_json::from_str::<ExitOnly>(trimmed)
+                    .map(|e| e.exit_code)
+                    .unwrap_or(1);
+                println!("{trimmed}");
+                ExitCode::from(code)
+            }
+            Err(e) => print_client_error(&e, out_opts, 1),
+        };
+    }
 
     match send_request(stream, &req) {
         Ok(resp) => render_response(&resp, out_opts),
@@ -218,6 +239,7 @@ fn close_one(session_name: &str) -> Result<String, String> {
                 args: Value::Null,
                 explicit_security: None,
                 cwd: None,
+                want_data: false,
             };
             let _ = send_request(stream, &req);
             // Wait briefly for the socket to disappear.
@@ -237,13 +259,14 @@ fn close_one(session_name: &str) -> Result<String, String> {
 
 fn connect_or_spawn(init: &SessionInitConfig) -> Result<UnixStream, String> {
     let dir = session_dir()?;
-    fs::create_dir_all(&dir).map_err(|e| format!("create session dir: {e}"))?;
-    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-
     let sock = socket_path(&dir, &init.session);
+    // Fast path: connect directly when the daemon is already running, skipping stat/mkdir/chmod.
     if let Ok(stream) = UnixStream::connect(&sock) {
         return Ok(stream);
     }
+
+    fs::create_dir_all(&dir).map_err(|e| format!("create session dir: {e}"))?;
+    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
 
     // Acquire flock so concurrent CLI invocations don't race to spawn the daemon.
     let lock = OpenOptions::new()
@@ -296,6 +319,7 @@ fn connect_or_spawn(init: &SessionInitConfig) -> Result<UnixStream, String> {
         .map_err(|e| format!("spawn pyro daemon: {e}"))?;
 
     let deadline = Instant::now() + Duration::from_secs(10);
+    let mut delay_ms = 1u64;
     let result = loop {
         if let Ok(stream) = UnixStream::connect(&sock) {
             break Ok(stream);
@@ -307,7 +331,8 @@ fn connect_or_spawn(init: &SessionInitConfig) -> Result<UnixStream, String> {
             let _ = child.kill();
             break Err("timed out waiting for pyro daemon to start".into());
         }
-        std::thread::sleep(Duration::from_millis(15));
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        delay_ms = (delay_ms * 2).min(15);
     };
 
     unsafe {
@@ -316,11 +341,11 @@ fn connect_or_spawn(init: &SessionInitConfig) -> Result<UnixStream, String> {
     result
 }
 
-fn send_request(mut stream: UnixStream, req: &CommandRequest) -> Result<CommandResponse, String> {
-    let raw = serde_json::to_string(req).map_err(|e| format!("serialize request: {e}"))?;
+fn send_request_raw(mut stream: UnixStream, req: &CommandRequest) -> Result<String, String> {
+    let mut raw = serde_json::to_vec(req).map_err(|e| format!("serialize request: {e}"))?;
+    raw.push(b'\n');
     stream
-        .write_all(raw.as_bytes())
-        .and_then(|_| stream.write_all(b"\n"))
+        .write_all(&raw)
         .and_then(|_| stream.flush())
         .map_err(|e| format!("write to daemon: {e}"))?;
 
@@ -332,6 +357,11 @@ fn send_request(mut stream: UnixStream, req: &CommandRequest) -> Result<CommandR
     if n == 0 {
         return Err("daemon closed connection without replying".into());
     }
+    Ok(line)
+}
+
+fn send_request(stream: UnixStream, req: &CommandRequest) -> Result<CommandResponse, String> {
+    let line = send_request_raw(stream, req)?;
     serde_json::from_str::<CommandResponse>(line.trim())
         .map_err(|e| format!("invalid response from daemon: {e}"))
 }

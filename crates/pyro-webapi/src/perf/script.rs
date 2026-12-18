@@ -184,7 +184,6 @@ pub struct ScriptSpan<'a, 's> {
     /// The document's clock at the start; `None`: not an entry point, or no clock (not recorded).
     start: Option<f64>,
     start_instant: Instant,
-    source_page_id: u64,
     counts_top_level: bool,
     paused: u64,
     synced: u64,
@@ -251,11 +250,6 @@ impl<'a, 's> ScriptSpan<'a, 's> {
     ) -> Self {
         let start = if measure { page.event_time() } else { None };
         let start_instant = Instant::now();
-        let source_page_id = if start.is_some() {
-            source_page_for_callback(page, scope, func)
-        } else {
-            0
-        };
         if start.is_some() {
             TIMED.with(|n| n.set(n.get() + 1));
         }
@@ -269,7 +263,6 @@ impl<'a, 's> ScriptSpan<'a, 's> {
             location,
             start,
             start_instant,
-            source_page_id,
             counts_top_level,
             paused: PAUSED_MICROS.with(|p| p.get()),
             synced: pyro_dom::layout::sync_micros(),
@@ -282,6 +275,24 @@ impl<'a, 's> ScriptSpan<'a, 's> {
 impl Drop for ScriptSpan<'_, '_> {
     fn drop(&mut self) {
         let Some(start) = self.start else { return };
+        if self.counts_top_level {
+            super::loaf::note_top_level_script(self.page, start);
+            if !matches!(self.page.container(), crate::page::FrameContainer::Top) {
+                if let Some(ancestors) = self.page.hooks().map(|h| h.same_origin_ancestors()) {
+                    for ancestor in &ancestors {
+                        if let Some(clock) = ancestor.clock_for_entries() {
+                            super::loaf::note_top_level_script(ancestor, clock(self.start_instant));
+                        }
+                    }
+                }
+            }
+        }
+        let Some(end) = self.page.event_time() else { return };
+        let duration = end - start;
+        if duration < MIN_SCRIPT_MS {
+            return;
+        }
+        let source_page_id = source_page_for_callback(self.page, self.scope, self.func);
         let loc = self.location.take();
         let opaque_loc = loc.as_ref().is_some_and(|l| l.is_opaque);
         // Strip a single `bound ` prefix for non-opaque callbacks while keeping double-bound
@@ -323,8 +334,8 @@ impl Drop for ScriptSpan<'_, '_> {
             source_column,
             start,
             self.start_instant,
-            self.source_page_id,
-            self.counts_top_level,
+            source_page_id,
+            false,
             self.paused,
             self.synced,
             self.synced_style,

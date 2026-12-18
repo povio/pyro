@@ -30,11 +30,24 @@ fn eagain() -> i32 {
 }
 
 impl Av1 {
-    pub(super) fn new() -> Option<Av1> {
-        Self::open(None, None)
+    pub(super) fn for_size(width: u32, height: u32) -> Option<Av1> {
+        let threads = if u64::from(width) * u64::from(height) >= 480 * 270 {
+            std::thread::available_parallelism().map_or(1, |n| n.get().min(8) as i32)
+        } else {
+            1
+        };
+        Self::open_with_threads(None, None, threads)
     }
 
     pub(super) fn open(packet_area: Option<u32>, declared_color: Option<super::packet::Av1Color>) -> Option<Av1> {
+        Self::open_with_threads(packet_area, declared_color, 1)
+    }
+
+    fn open_with_threads(
+        packet_area: Option<u32>,
+        declared_color: Option<super::packet::Av1Color>,
+        n_threads: i32,
+    ) -> Option<Av1> {
         let mut settings = MaybeUninit::<Dav1dSettings>::uninit();
         let mut ctx: Option<Dav1dContext> = None;
         // SAFETY: dav1d_default_settings initializes every field of the
@@ -42,7 +55,7 @@ impl Av1 {
         unsafe {
             dav1d_default_settings(NonNull::new(settings.as_mut_ptr())?);
             let mut settings = settings.assume_init();
-            settings.n_threads = 1;
+            settings.n_threads = n_threads.max(1);
             settings.max_frame_delay = 1;
             if let Some(area) = packet_area {
                 settings.frame_size_limit = area;
@@ -77,7 +90,7 @@ impl Av1 {
             };
             // SAFETY: the picture came from dav1d_get_picture.
             unsafe { dav1d_picture_unref(NonNull::new(&mut pic)) };
-            out.push(Decoded { tag, image, native_yuv: None });
+            out.push(Decoded { tag, image, display_p3: None, native_yuv: None });
         }
     }
 }

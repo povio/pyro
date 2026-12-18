@@ -1456,6 +1456,28 @@ impl BaseDocument {
         Some((markers.iter().map(|&marker| self.marker_target(marker)).collect(), active))
     }
 
+    /// pyro: the `::scroll-marker` nodes of `owner`'s group that have `scroll-snap-align` set,
+    /// with their originating target element, `scroll-snap-align`, and whether `scroll-snap-stop` is `always`.
+    pub fn scroll_marker_snap_areas(&self, owner: NodeId) -> Vec<(NodeId, NodeId, String, bool)> {
+        use style_traits::ToCss;
+        let Some(group) = self.nodes.get(owner).and_then(|n| n.scroll_pseudos()).and_then(|p| p.group) else {
+            return Vec::new();
+        };
+        let Some(group_node) = self.nodes.get(group) else { return Vec::new() };
+        let mut out = Vec::new();
+        for &marker in &group_node.children {
+            let Some(style) = self.nodes.get(marker).and_then(|n| n.primary_styles()) else { continue };
+            let align = style.get_box().scroll_snap_align.to_css_string();
+            if align.is_empty() || align == "none" {
+                continue;
+            }
+            let always = style.get_box().scroll_snap_stop == style::values::computed::ScrollSnapStop::Always;
+            let Some((target, _)) = self.marker_target(marker) else { continue };
+            out.push((marker, target, align, always));
+        }
+        out
+    }
+
     /// The marker the painted hit test finds at the document point (`x`, `y`), unless its group is
     /// inert.
     fn marker_hit(&mut self, x: f32, y: f32) -> Option<NodeId> {

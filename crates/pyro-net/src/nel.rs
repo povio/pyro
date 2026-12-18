@@ -118,6 +118,11 @@ pub(crate) struct Nel {
 }
 
 impl Nel {
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        self.has_sink.load(Ordering::Acquire)
+    }
+
     pub(crate) fn set_sink(&self, sink: Option<Arc<dyn ReportingSink>>) {
         self.has_sink.store(sink.is_some(), Ordering::Release);
         *self.sink.lock().unwrap_or_else(|e| e.into_inner()) = sink;
@@ -144,7 +149,7 @@ impl Nel {
         &self,
         url: &Url,
         method: &Method,
-        referrer: Option<&Url>,
+        referrer: impl FnOnce() -> Option<Url>,
         headers: &HeaderMap,
         started: Instant,
         outcome: Outcome,
@@ -186,7 +191,7 @@ impl Nel {
         let body = if same_origin {
             NelBody {
                 sampling_fraction: fraction,
-                referrer: referrer.map(strip).unwrap_or_default(),
+                referrer: referrer().as_ref().map(strip).unwrap_or_default(),
                 server_ip: String::new(),
                 protocol: protocol.to_owned(),
                 method: method.as_str().to_owned(),
@@ -574,7 +579,7 @@ mod tests {
         nel.record(
             &Url::parse(url).unwrap(),
             &Method::GET,
-            None,
+            || None,
             h,
             Instant::now(),
             Outcome::Response { status, protocol: http::Version::HTTP_11 },
@@ -623,7 +628,7 @@ mod tests {
         nel.record(
             &Url::parse("https://www.a.test/q").unwrap(),
             &Method::GET,
-            None,
+            || None,
             &HeaderMap::new(),
             Instant::now(),
             Outcome::Failure { phase: "dns", kind: "dns.name_not_resolved" },
@@ -654,5 +659,15 @@ mod tests {
         assert!(parse_object("{").is_none());
         assert!(parse_object("[]").is_none());
         assert!(parse_object(r#"{"a":1} x"#).is_none());
+    }
+
+    #[test]
+    fn is_active_tracks_sink_presence() {
+        let nel = Nel::default();
+        assert!(!nel.is_active());
+        nel.set_sink(Some(Arc::new(Collect::default())));
+        assert!(nel.is_active());
+        nel.set_sink(None);
+        assert!(!nel.is_active());
     }
 }

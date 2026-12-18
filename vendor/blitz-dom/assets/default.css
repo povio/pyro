@@ -1224,6 +1224,7 @@ table {
     display: table;
     border-spacing: 2px;
     border-collapse: separate;
+    border-color: gray;
     /* XXXldb do we want this if we're border-collapse:collapse ? */
     box-sizing: border-box;
     text-indent: 0;
@@ -1311,25 +1312,12 @@ table[frame="border" i] {
     border-style: outset;
 }
 
+table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"])) {
+    border-color: gray;
+}
+
 
 /* Internal Table Borders */
-
-/* 'border' cell borders first */
-
-table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>*>tr>td,
-table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>*>tr>th,
-table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>*>td,
-table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>*>th,
-table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>td,
-table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>th {
-    border-width: thin;
-    border-style: inset;
-}
-
-/* collapse only if rules are really specified */
-table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i]) {
-    border-collapse: collapse;
-}
 
 /* only specified rules override 'border' settings
   (increased specificity to achieve this) */
@@ -1341,6 +1329,24 @@ table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i
 table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>th {
     border-width: thin;
     border-style: none;
+}
+
+/* 'border' cell borders first */
+
+table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>*>tr>td,
+table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>*>tr>th,
+table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>*>td,
+table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>*>th,
+table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>td,
+table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>th {
+    border-width: thin;
+    border-style: inset;
+    border-color: gray;
+}
+
+/* collapse only if rules are really specified */
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i]) {
+    border-collapse: collapse;
 }
 
 
@@ -1362,6 +1368,7 @@ table[rules][rules="all" i]>td,
 table[rules][rules="all" i]>th {
     border-width: thin;
     border-style: solid;
+    border-color: gray;
 }
 
 table[rules][rules="rows" i]>tr,
@@ -1571,8 +1578,8 @@ nobr {
 }
 
 mark {
-    background: rgb(255, 255, 0);
-    color: black;
+    background: Mark;
+    color: MarkText;
 }
 
 /* titles */
@@ -1932,7 +1939,7 @@ video>img:-moz-native-anonymous {
 }
 
 audio:not([controls]) {
-    display: none;
+    display: none !important;
 }
 
 audio[controls] {
@@ -2170,8 +2177,12 @@ dialog:popover-open {
 /* pyro: css-position-4 overlay: what is in the top layer is rendered there (a discrete
    transition of it keeps an element there past its removal). Not `!important` as in the spec:
    the sampled transition values rank below important declarations here. */
-*|*:not(:modal):not(:popover-open):not(:fullscreen) {
+*|*:not(:modal):not(:popover-open):not(:fullscreen):not(:-moz-topmost-modal) {
     overlay: none !important;
+}
+
+*|*:-moz-topmost-modal:not(:modal):not(:popover-open):not(:fullscreen) {
+    overlay: none;
 }
 
 dialog:modal, :popover-open {

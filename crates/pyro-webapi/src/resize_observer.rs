@@ -66,7 +66,7 @@ fn combined_stamp(page: &PageDom, own_dom: Option<&pyro_dom::Dom>) -> Option<u64
     let observers: Vec<_> = page.resizes.observers.borrow().iter().filter_map(Weak::upgrade).collect();
     let mut seen_pages = Vec::new();
     for obs in observers {
-        for t in obs.targets.borrow().iter() {
+        for t in obs.targets.borrow().iter().flatten() {
             let Some(tp) = t.node.page.upgrade() else { continue };
             let tid = tp.id();
             if tid == page.id() || seen_pages.contains(&tid) {
@@ -139,6 +139,10 @@ pub(crate) struct BindingState {
     pub(crate) pins: RefCell<FxHashMap<u64, Persistent>>,
     stamp: Cell<Option<u64>>,
     queued: Cell<bool>,
+    /// An immediate `post_task` has already been queued to deliver `queued`
+    /// ResizeObserver notifications (avoids duplicate tasks if
+    /// `request_update` is called repeatedly before the task runs).
+    immediate_delivery_queued: Cell<bool>,
     /// Flow layout pacing: when the next gather may run, and the identity
     /// of the delayed wake that may perform it.
     next_gather: Cell<Option<Instant>>,
@@ -158,6 +162,13 @@ pub(crate) struct BindingState {
     /// When a rendering update may gather again: twice the last gather's cost on, so a frame does
     /// not lay a heavy document out again and again (a task's checkpoint keeps its 16 ms floor).
     frame_gather_after: Cell<Option<Instant>>,
+    /// DOM/focus/hover/scroll/animation-generation signature at the last `after_task`
+    /// so non-animation changes reset `unchanged_pacing_samples`, while animation
+    /// restyle ticks do not.
+    pacing_baseline: Cell<Option<((u64, u32, u32), u64, u64)>>,
+    /// Consecutive animation-tick `gather` samples that observed zero size
+    /// changes across all targets.
+    unchanged_pacing_samples: Cell<u8>,
 }
 impl BindingState {
     pub(crate) fn deliveries(&self) -> u64 {
@@ -267,19 +278,22 @@ struct Observation {
     observed: ObservedBox,
     /// The size last reported (logical, inline then block); none before the
     /// first report, so a target is reported once even at 0x0 (a `display:
-    /// none` or inline one: WPT `notify` test11, `observe-017`).
+    /// `None` before the first report, or when skipped (`display: none` or inline one: WPT `notify` test11, `observe-017`).
     last: Option<(f64, f64)>,
+    last_fragments: Vec<(f64, f64)>,
 }
 
 /// A target's boxes as an entry reports them: width and height as laid out
 /// (in CSS px of the target's own `zoom`, but for the device pixel box).
-#[derive(Copy, Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 struct Sizes {
     /// `contentRect`'s origin: the padding's left and top.
     origin: (f64, f64),
     content: (f64, f64),
     border: (f64, f64),
     device_pixel_content: (f64, f64),
+    /// Per-fragment `(content, border, device_pixel_content)` when the box is fragmented.
+    fragments: Vec<((f64, f64), (f64, f64), (f64, f64))>,
     /// The target's `writing-mode` is vertical: its inline size is its height.
     vertical: bool,
 }
@@ -299,6 +313,18 @@ impl Sizes {
             ObservedBox::DevicePixelContent => self.device_pixel_content,
         })
     }
+    fn fragments_of(&self, observed: ObservedBox) -> Vec<(f64, f64)> {
+        self.fragments
+            .iter()
+            .map(|&(c, b, d)| {
+                self.logical(match observed {
+                    ObservedBox::Content => c,
+                    ObservedBox::Border => b,
+                    ObservedBox::DevicePixelContent => d,
+                })
+            })
+            .collect()
+    }
 }
 
 struct Pending {
@@ -313,7 +339,8 @@ pub struct Observer {
     identity: IdentityKey,
     id: u64,
     live: Cell<bool>,
-    targets: RefCell<Vec<Observation>>,
+    targets: RefCell<Vec<Option<Observation>>>,
+    target_index: RefCell<FxHashMap<(u64, NodeId), usize>>,
     records: RefCell<Vec<Pending>>,
 }
 
@@ -322,7 +349,7 @@ impl Observer {
         self.page.upgrade().filter(|p| !p.is_disposed() && self.live.get()).ok_or(JsError::ContextDestroyed)
     }
     fn reconcile(&self, page: &PageDom) -> JsResult<()> {
-        if self.targets.borrow().is_empty() && self.records.borrow().is_empty() {
+        if self.target_index.borrow().is_empty() && self.records.borrow().is_empty() {
             let old = page.resizes.pins.borrow_mut().remove(&self.id);
             drop(old);
         } else if !page.resizes.pins.borrow().contains_key(&self.id) {
@@ -370,11 +397,34 @@ fn measure(page: &PageDom, id: NodeId) -> Sizes {
     let dpr = layout.device_pixel_ratio();
     let (ox, oy) = layout.content_box_origin(&dom, id);
     let snap = |start: f64, len: f64| (((start + len) * dpr).round() - (start * dpr).round()).max(0.0);
+    let rects = layout.client_rects(&dom, id);
+    let fragments = if rects.len() > 1 {
+        let [b_top, b_right, b_bottom, b_left] = layout.border_widths(&dom, id);
+        let top_bp = (b_top + top) / zoom;
+        let bot_bp = (b_bottom + bottom) / zoom;
+        let horiz_bp = (b_left + left + b_right + right) / zoom;
+        let n = rects.len();
+        rects
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let bw = r.width;
+                let bh = r.height;
+                let cw = (bw - horiz_bp).max(0.0);
+                let ch = (bh - if i == 0 { top_bp } else { 0.0 } - if i + 1 == n { bot_bp } else { 0.0 }).max(0.0);
+                let dpc = (snap(ox, cw * zoom), snap(oy, ch * zoom));
+                ((cw, ch), (bw, bh), dpc)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let sizes = Sizes {
         origin: (left / zoom, top / zoom),
         content: (width / zoom, height / zoom),
         border: (layout.offset_width(&dom, id) / zoom, layout.offset_height(&dom, id) / zoom),
         device_pixel_content: (snap(ox, width), snap(oy, height)),
+        fragments,
         vertical: false,
     };
     Sizes { vertical: has_vertical_writing_mode(&layout, &dom, id), ..sizes }
@@ -450,6 +500,7 @@ fn measure_svg(page: &PageDom, id: NodeId) -> Sizes {
         border: size,
         device_pixel_content: ((size.0 * zoom * dpr).round(), (size.1 * zoom * dpr).round()),
         vertical: false,
+        fragments: Vec::new(),
     }
 }
 
@@ -492,6 +543,7 @@ impl JsClass for ResizeObserver {
                 id,
                 live: Cell::new(true),
                 targets: RefCell::new(Vec::new()),
+                target_index: RefCell::new(FxHashMap::default()),
                 records: RefCell::new(Vec::new()),
             });
             let wrapper = s.wrap_new::<Self>(observer.clone(), nt, Some(identity))?;
@@ -520,14 +572,32 @@ impl JsClass for ResizeObserver {
                 }
             }
             let page = o.page()?;
-            let same_target = |t: &Observation| {
-                t.node.id == id && t.node.page.upgrade().is_some_and(|p| p.id() == target_page.id())
-            };
+            let key = (target_page.id(), id);
+            let existing = o.target_index.borrow().get(&key).copied();
             // Observing again with another box starts a new observation.
-            if !o.targets.borrow().iter().any(|t| same_target(t) && t.observed == observed) {
-                o.targets.borrow_mut().retain(|t| !same_target(t));
-                let node = NodeLease::new(&target_page, id)?;
-                o.targets.borrow_mut().push(Observation { node, observed, last: None });
+            let changed = match existing {
+                Some(slot) => {
+                    let mut targets = o.targets.borrow_mut();
+                    let matches_box = targets[slot].as_ref().is_some_and(|t| t.observed == observed);
+                    if matches_box {
+                        false
+                    } else {
+                        let node = NodeLease::new(&target_page, id)?;
+                        targets[slot] = Some(Observation { node, observed, last: None, last_fragments: Vec::new() });
+                        true
+                    }
+                }
+                None => {
+                    let node = NodeLease::new(&target_page, id)?;
+                    let mut targets = o.targets.borrow_mut();
+                    let slot = targets.len();
+                    targets.push(Some(Observation { node, observed, last: None, last_fragments: Vec::new() }));
+                    drop(targets);
+                    o.target_index.borrow_mut().insert(key, slot);
+                    true
+                }
+            };
+            if changed {
                 if target_page.id() != page.id() {
                     let mut linked = target_page.resizes.linked_owners.borrow_mut();
                     linked.retain(|w| w.strong_count() > 0);
@@ -536,6 +606,7 @@ impl JsClass for ResizeObserver {
                     }
                 }
                 page.resizes.stamp.set(None);
+                page.resizes.unchanged_pacing_samples.set(0);
                 o.reconcile(&page)?;
             }
             Ok(s.undefined())
@@ -544,16 +615,35 @@ impl JsClass for ResizeObserver {
             args.require(1, "ResizeObserver.unobserve")?;
             let (target_page, id) = o.element(s, args.get(0))?;
             let page = o.page()?;
-            o.targets.borrow_mut().retain(|t| {
-                !(t.node.id == id && t.node.page.upgrade().is_some_and(|p| p.id() == target_page.id()))
-            });
+            let key = (target_page.id(), id);
+            let removed = o.target_index.borrow_mut().remove(&key);
+            if let Some(slot) = removed {
+                let mut targets = o.targets.borrow_mut();
+                targets[slot] = None;
+                let live_len = o.target_index.borrow().len();
+                if targets.len() > 64 && live_len.saturating_mul(2) <= targets.len() {
+                    let mut compacted = Vec::with_capacity(live_len);
+                    let mut index = o.target_index.borrow_mut();
+                    index.clear();
+                    for obs in targets.drain(..).flatten() {
+                        if let Some(tp) = obs.node.page.upgrade() {
+                            index.insert((tp.id(), obs.node.id), compacted.len());
+                        }
+                        compacted.push(Some(obs));
+                    }
+                    *targets = compacted;
+                }
+                page.resizes.unchanged_pacing_samples.set(0);
+            }
             o.reconcile(&page)?;
             Ok(s.undefined())
         });
         def.method("disconnect", 0, |s, o, _| {
             let page = o.page()?;
             o.targets.borrow_mut().clear();
+            o.target_index.borrow_mut().clear();
             o.records.borrow_mut().clear();
+            page.resizes.unchanged_pacing_samples.set(0);
             o.reconcile(&page)?;
             Ok(s.undefined())
         });
@@ -578,9 +668,9 @@ impl JsClass for ResizeObserverEntry {
             let (width, height) = d.sizes.content;
             crate::canvas::rect_value(s, &d.target.page, true, Rect { x, y, width, height })
         });
-        def.getter("borderBoxSize", |s, d| sizes(s, d.sizes.logical(d.sizes.border)));
-        def.getter("contentBoxSize", |s, d| sizes(s, d.sizes.logical(d.sizes.content)));
-        def.getter("devicePixelContentBoxSize", |s, d| sizes(s, d.sizes.logical(d.sizes.device_pixel_content)));
+        def.getter("borderBoxSize", |s, d| sizes_list(s, &d.sizes, ObservedBox::Border));
+        def.getter("contentBoxSize", |s, d| sizes_list(s, &d.sizes, ObservedBox::Content));
+        def.getter("devicePixelContentBoxSize", |s, d| sizes_list(s, &d.sizes, ObservedBox::DevicePixelContent));
     }
 }
 
@@ -595,9 +685,17 @@ impl JsClass for ResizeObserverSize {
     }
 }
 
-fn sizes<'s>(s: &Scope<'s>, size: (f64, f64)) -> JsResult<Value<'s>> {
-    let item = s.wrap::<ResizeObserverSize>(size, None)?;
-    let list = s.array(&[item.value()])?;
+fn sizes_list<'s>(s: &Scope<'s>, sz: &Sizes, observed: ObservedBox) -> JsResult<Value<'s>> {
+    let list = if sz.fragments.is_empty() {
+        let item = s.wrap::<ResizeObserverSize>(sz.of(observed), None)?;
+        s.array(&[item.value()])?
+    } else {
+        let mut items = Vec::with_capacity(sz.fragments.len());
+        for frag in sz.fragments_of(observed) {
+            items.push(s.wrap::<ResizeObserverSize>(frag, None)?.value());
+        }
+        s.array(&items)?
+    };
     let freeze = s.global().get_atom("Object")?.as_object().expect("Object").get_atom("freeze")?;
     freeze.as_object().expect("Object.freeze").call(None, &[list.value()])
 }
@@ -615,17 +713,41 @@ fn entries<'s>(s: &Scope<'s>, _page: &Rc<PageDom>, records: Vec<Pending>) -> JsR
 
 /// Input needs the current rendering update before pressing, and a page
 /// that is otherwise quiet has no reason to wait out the pacing interval.
-/// Expedite a dirty gather, but leave already queued callback delivery to
-/// its own task.
+/// Expedite a dirty gather, and schedule any queued callback delivery as an
+/// immediate browser task rather than waiting for the 5ms/50ms fallback timer.
 pub(crate) fn request_update(page: &PageDom) {
     if page.resizes.visiting.replace(true) {
         return;
     }
-    request_update_inner(page);
+    request_update_inner(page, false);
+    schedule_immediate_delivery(page);
     page.resizes.visiting.set(false);
 }
 
-fn request_update_inner(page: &PageDom) {
+fn schedule_immediate_delivery(page: &PageDom) {
+    if !page.resizes.queued.get() || page.resizes.immediate_delivery_queued.get() {
+        return;
+    }
+    let Some(owner) = page.resizes.owner.borrow().upgrade() else {
+        return;
+    };
+    let Some(hooks) = owner.hooks().or_else(|| page.hooks()) else {
+        return;
+    };
+    page.resizes.immediate_delivery_queued.set(true);
+    let weak = Rc::downgrade(&owner);
+    hooks.post_task(Box::new(move || {
+        if let Some(page) = weak.upgrade() {
+            page.resizes.immediate_delivery_queued.set(false);
+            if page.resizes.queued.get() {
+                notify(&page);
+                crate::html_in_canvas::run_paint_step(&page);
+            }
+        }
+    }));
+}
+
+fn request_update_inner(page: &PageDom, queue_delivery: bool) {
     if page.is_disposed() || !page.resizes.has_observers() {
         return;
     }
@@ -636,7 +758,7 @@ fn request_update_inner(page: &PageDom) {
     // A stale delayed closure still exists, but cannot consume a later wake.
     page.resizes.wake_queued.borrow_mut().take();
     page.resizes.next_gather.set(None);
-    after_task_inner(page);
+    after_task_inner_with(page, queue_delivery);
 }
 
 /// pyro: the ResizeObserver step of a rendering update (an animation frame; HTML "update the
@@ -664,7 +786,7 @@ pub fn rendering_step(page: &Rc<PageDom>) {
         if too_soon && !owed && !page.resizes.queued.get() {
             after_task_inner(page);
         } else {
-            request_update_inner(page);
+            request_update_inner(page, false);
             if page.resizes.queued.get() {
                 notify(page);
             }
@@ -697,6 +819,10 @@ pub(crate) fn after_task(page: &PageDom) {
 }
 
 fn after_task_inner(page: &PageDom) {
+    after_task_inner_with(page, true);
+}
+
+fn after_task_inner_with(page: &PageDom, queue_delivery: bool) {
     if page.is_disposed() {
         return;
     }
@@ -717,6 +843,14 @@ fn after_task_inner(page: &PageDom) {
     if !page.resizes.has_observers() {
         return;
     }
+    let baseline = {
+        let ((dom_ver, _, focused, hovered), scroll_gen) = page.layout().observation_stamp(&page.dom.borrow());
+        ((dom_ver, focused, hovered), scroll_gen, page.animation_events.generation.get())
+    };
+    let same_baseline = page.resizes.pacing_baseline.replace(Some(baseline)) == Some(baseline);
+    if !same_baseline {
+        page.resizes.unchanged_pacing_samples.set(0);
+    }
     let stamp = combined_stamp(page, None);
     if page.resizes.stamp.get() != stamp && !page.resizes.observers.borrow().is_empty() {
         // Each gather lays out the whole document under the flow layout.
@@ -725,14 +859,32 @@ fn after_task_inner(page: &PageDom) {
         // once more so the final size is still delivered.
         let now = Instant::now();
         if let Some(next) = page.resizes.next_gather.get().filter(|&n| n > now) {
-            schedule_gather(&owner, next - now, Wake::Owed);
+            let owed_queued = page.resizes.wake_queued.borrow().is_some() && page.resizes.wake_kind.get() == Wake::Owed;
+            let wake = if same_baseline && !owed_queued {
+                match resizing_animation_pacing_scoped(page) {
+                    Some((_, ending)) => Wake::Pacing {
+                        ending: ending && page.resizes.unchanged_pacing_samples.get() < 2,
+                    },
+                    None => Wake::Owed,
+                }
+            } else {
+                Wake::Owed
+            };
+            schedule_gather(&owner, next - now, wake);
             return;
         }
     }
     let started = Instant::now();
     if stamp.is_none() || page.resizes.stamp.replace(stamp) != stamp {
         page.resizes.deferred.set(false);
-        gather(page, &owner, None);
+        let (_, changed) = gather_with_changes(page, &owner, None);
+        if changed {
+            page.resizes.unchanged_pacing_samples.set(0);
+        } else if same_baseline {
+            page.resizes
+                .unchanged_pacing_samples
+                .set(page.resizes.unchanged_pacing_samples.get().saturating_add(1));
+        }
         let cost = started.elapsed();
         page.resizes.next_gather.set(Some(Instant::now() + (cost * 2).max(Duration::from_millis(16))));
         // (Only a heavy gather holds the frames' off: a light one is cheaper than the wait.)
@@ -741,7 +893,8 @@ fn after_task_inner(page: &PageDom) {
     let pending =
         page.resizes.observers.borrow().iter().filter_map(Weak::upgrade).any(|o| !o.records.borrow().is_empty());
     if !page.resizes.pins.borrow().is_empty() && page.resizes.wake_queued.borrow().is_none() {
-        if let Some((interval, ending)) = page.resizing_animation_pacing() {
+        if let Some((interval, ending)) = resizing_animation_pacing_scoped(page) {
+            let ending = ending && page.resizes.unchanged_pacing_samples.get() < 2;
             let remaining = page.resizes.next_gather.get().map_or(Duration::ZERO, |next| next.saturating_duration_since(Instant::now()));
             schedule_gather(&owner, interval.max(remaining), Wake::Pacing { ending });
         }
@@ -749,26 +902,127 @@ fn after_task_inner(page: &PageDom) {
     if pending && !page.resizes.queued.get() {
         if let Some(hooks) = page.hooks() {
             page.resizes.queued.set(true);
-            let weak = Rc::downgrade(&owner);
-            let deliver: Box<dyn FnOnce()> = Box::new(move || {
-                // (A rendering update that delivered these records already ran `notify`: nothing is queued
-                // then, and a second round is not owed to this task.)
-                if let Some(page) = weak.upgrade().filter(|p| p.resizes.queued.get()) {
-                    notify(&page);
-                    crate::html_in_canvas::run_paint_step(&page);
+            if queue_delivery {
+                let weak = Rc::downgrade(&owner);
+                let deliver: Box<dyn FnOnce()> = Box::new(move || {
+                    // (A rendering update that delivered these records already ran `notify`: nothing is queued
+                    // then, and a second round is not owed to this task.)
+                    if let Some(page) = weak.upgrade().filter(|p| p.resizes.queued.get()) {
+                        notify(&page);
+                        crate::html_in_canvas::run_paint_step(&page);
+                    }
+                });
+                // Animation frame callbacks run before the observers' step of the update (HTML "update
+                // the rendering"): ask for a rendering update when none is waiting so ResizeObserver
+                // callbacks run inside the rendering step (`styleAndLayoutStart..paintTime`), with the
+                // delayed task only as fallback for headless/non-window hosts that tick no frames (WPT
+                // css-sizing contain-intrinsic-size/auto-008, long-animation-frame).
+                if !hooks.animation_frame_pending() {
+                    hooks.request_rendering_frame();
                 }
-            });
-            // Animation frame callbacks run before the observers' step of the update (HTML "update
-            // the rendering"): ask for a rendering update when none is waiting so ResizeObserver
-            // callbacks run inside the rendering step (`styleAndLayoutStart..paintTime`), with the
-            // delayed task only as fallback for headless/non-window hosts that tick no frames (WPT
-            // css-sizing contain-intrinsic-size/auto-008, long-animation-frame).
-            if !hooks.animation_frame_pending() {
-                hooks.request_rendering_frame();
+                hooks.post_delayed_task(Duration::from_millis(50), deliver);
             }
-            hooks.post_delayed_task(Duration::from_millis(50), deliver);
         }
     }
+}
+
+fn is_ancestor_in_tree(dom: &pyro_dom::Dom, ancestor: NodeId, node: NodeId) -> bool {
+    let mut cur = node;
+    while let Some(up) = dom.parent(cur).ok().flatten().or_else(|| dom.fragment_host(cur).ok().flatten()) {
+        if up == ancestor {
+            return true;
+        }
+        cur = up;
+    }
+    false
+}
+
+fn is_layout_coupled_container(layout: &pyro_dom::layout::Layout, dom: &pyro_dom::Dom, id: NodeId) -> bool {
+    matches!(
+        layout.style().computed_value(dom, id, "display").as_deref(),
+        Some(
+            "flex"
+                | "inline-flex"
+                | "grid"
+                | "inline-grid"
+                | "table"
+                | "inline-table"
+                | "table-row"
+                | "table-row-group"
+                | "table-header-group"
+                | "table-footer-group"
+                | "inline"
+                | "inline-block"
+        )
+    )
+}
+
+fn animation_affects_any_target(
+    dom: &pyro_dom::Dom,
+    layout: Option<&pyro_dom::layout::Layout>,
+    anim_el: NodeId,
+    targets: &[NodeId],
+) -> bool {
+    let out_of_flow = layout.is_some_and(|l| {
+        matches!(l.style().computed_value(dom, anim_el, "position").as_deref(), Some("fixed" | "absolute"))
+    });
+    targets.iter().copied().any(|obs| {
+        if anim_el == obs || is_ancestor_in_tree(dom, anim_el, obs) {
+            return true;
+        }
+        if out_of_flow {
+            return false;
+        }
+        if is_ancestor_in_tree(dom, obs, anim_el) {
+            return true;
+        }
+        let Some(layout) = layout else { return false };
+        let mut cur = obs;
+        while let Some(up) = dom.parent(cur).ok().flatten().or_else(|| dom.fragment_host(cur).ok().flatten()) {
+            if is_layout_coupled_container(layout, dom, up) && is_ancestor_in_tree(dom, up, anim_el) {
+                return true;
+            }
+            cur = up;
+        }
+        false
+    })
+}
+
+fn resizing_animation_pacing_scoped(page: &PageDom) -> Option<(Duration, bool)> {
+    let mut targets: Vec<NodeId> = Vec::new();
+    let mut cross_page = false;
+    for obs in page.resizes.observers.borrow().iter().filter_map(Weak::upgrade) {
+        if !obs.live.get() {
+            continue;
+        }
+        for t in obs.targets.borrow().iter().flatten() {
+            let Some(tp) = t.node.page.upgrade() else { continue };
+            if tp.id() != page.id() {
+                cross_page = true;
+                break;
+            }
+            targets.push(t.node.id);
+        }
+        if cross_page {
+            break;
+        }
+    }
+    if cross_page {
+        return page.resizing_animation_pacing();
+    }
+    if targets.is_empty() {
+        return page.resizing_animation_pacing_for(|_| false);
+    }
+    if page.try_layout().is_some_and(|l| l.style().has_anchor_sources()) {
+        return page.resizing_animation_pacing();
+    }
+    let Ok(dom) = page.dom.try_borrow() else {
+        return page.resizing_animation_pacing();
+    };
+    let layout = page.try_layout();
+    page.resizing_animation_pacing_for(|anim_el| {
+        animation_affects_any_target(&dom, layout.as_deref(), anim_el, &targets)
+    })
 }
 
 fn target_depth(tpage: &PageDom, id: NodeId) -> usize {
@@ -782,7 +1036,11 @@ fn target_depth(tpage: &PageDom, id: NodeId) -> usize {
 /// differs from the one last reported becomes a record of its observer, unless its target is not
 /// deeper than `limit` (the shallowest target the loop delivered last): then the observation is
 /// skipped and stays active. Returns whether one was skipped.
-fn gather(page: &PageDom, _owner: &Rc<PageDom>, limit: Option<usize>) -> bool {
+fn gather(page: &PageDom, owner: &Rc<PageDom>, limit: Option<usize>) -> bool {
+    gather_with_changes(page, owner, limit).0
+}
+
+fn gather_with_changes(page: &PageDom, _owner: &Rc<PageDom>, limit: Option<usize>) -> (bool, bool) {
     // HTML "update the rendering" (whatwg/html#11613): update post-layout scroll-state snapshots
     // (`scroll-state(stuck)`) inside the ResizeObserver loop before gathering observations.
     if let (Ok(dom), Some(layout)) = (page.dom.try_borrow(), page.try_layout()) {
@@ -792,15 +1050,17 @@ fn gather(page: &PageDom, _owner: &Rc<PageDom>, limit: Option<usize>) -> bool {
         layout.push_stuck(&dom);
     }
     let mut skipped = false;
+    let mut changed = false;
     let observers: Vec<_> = page.resizes.observers.borrow().iter().filter_map(Weak::upgrade).collect();
     for observer in observers {
         if !observer.live.get() {
             continue;
         }
-        for target in observer.targets.borrow_mut().iter_mut() {
+        let mut pushed: Vec<Pending> = Vec::new();
+        for target in observer.targets.borrow_mut().iter_mut().flatten() {
             let Some(tpage) = target.node.page.upgrade() else { continue };
-            let (sizes, depth) = if tpage.is_disposed() {
-                (Sizes::default(), 0)
+            let sizes = if tpage.is_disposed() {
+                Sizes::default()
             } else {
                 // Contents `content-visibility` skips are not rendered, so their targets are not
                 // observed until they are again: what they had last stays the size to compare (CSS
@@ -808,27 +1068,46 @@ fn gather(page: &PageDom, _owner: &Rc<PageDom>, limit: Option<usize>) -> bool {
                 if tpage.layout().style().in_ancestors_skipped_contents(&tpage.dom.borrow(), target.node.id) {
                     continue;
                 }
-                (measure(&tpage, target.node.id), target_depth(&tpage, target.node.id))
+                measure(&tpage, target.node.id)
             };
             let size = sizes.of(target.observed);
-            if target.last == Some(size) {
+            let frags = sizes.fragments_of(target.observed);
+            if target.last == Some(size) && target.last_fragments == frags {
                 continue;
             }
-            if limit.is_some_and(|limit| depth <= limit) {
-                skipped = true;
-                continue;
+            if let Some(limit) = limit {
+                let depth = target_depth(&tpage, target.node.id);
+                if depth <= limit {
+                    skipped = true;
+                    continue;
+                }
             }
             target.last = Some(size);
+            target.last_fragments = frags;
             if let Ok(node) = NodeLease::new(&tpage, target.node.id) {
-                let mut records = observer.records.borrow_mut();
-                // Only the latest size per target is reported.
-                records.retain(|r| !(r.target.id == target.node.id && r.target.page.as_ptr() == node.page.as_ptr()));
-                records.push(Pending { target: node, sizes });
+                pushed.push(Pending { target: node, sizes });
             }
+        }
+        if !pushed.is_empty() {
+            changed = true;
+            // Only the latest size per target is reported, preserving last-push delivery order.
+            let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(pushed.len(), Default::default());
+            let mut deduped = Vec::with_capacity(pushed.len());
+            for r in pushed.into_iter().rev() {
+                if seen.insert((r.target.id, r.target.page.as_ptr() as usize)) {
+                    deduped.push(r);
+                }
+            }
+            deduped.reverse();
+            let mut records = observer.records.borrow_mut();
+            if !records.is_empty() {
+                records.retain(|r| !seen.contains(&(r.target.id, r.target.page.as_ptr() as usize)));
+            }
+            records.extend(deduped);
         }
     }
     page.resizes.observers.borrow_mut().retain(|o| o.strong_count() > 0);
-    skipped
+    (skipped, changed)
 }
 
 /// HTML "update the rendering", the ResizeObserver steps: broadcast what was gathered, then gather
@@ -845,6 +1124,7 @@ pub(crate) fn deliver_if_queued(page: &Rc<PageDom>) {
 
 fn notify(page: &Rc<PageDom>) {
     page.resizes.queued.set(false);
+    page.resizes.immediate_delivery_queued.set(false);
     if page.is_disposed() {
         return;
     }
@@ -962,6 +1242,7 @@ pub(crate) fn cancel_realm(page: &PageDom, realm: RealmId) {
     for observer in observers {
         observer.live.set(false);
         observer.targets.borrow_mut().clear();
+        observer.target_index.borrow_mut().clear();
         observer.records.borrow_mut().clear();
         let old = page.resizes.pins.borrow_mut().remove(&observer.id);
         drop(old);
@@ -973,6 +1254,7 @@ pub(crate) fn dispose(page: &PageDom) {
     for observer in observers {
         observer.live.set(false);
         observer.targets.borrow_mut().clear();
+        observer.target_index.borrow_mut().clear();
         observer.records.borrow_mut().clear();
     }
     let pins = std::mem::take(&mut *page.resizes.pins.borrow_mut());

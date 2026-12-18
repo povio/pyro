@@ -143,10 +143,8 @@ pub(crate) struct Renders {
     pdf_waits: Vec<PdfWait>,
     /// Screenshots waiting for the lazy content they started.
     shot_waits: Vec<ShotWait>,
-    /// The poll thread for waits on the page's own loads (lazy content) runs: one at a time.
-    polling: Arc<AtomicBool>,
-    /// Bumped by each poll thread start: an older thread still running exits.
-    poll_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Repeating event-loop timer for waits on the page's own loads (lazy content).
+    poll_timer: std::cell::Cell<Option<pyro_runtime::TimerId>>,
     /// pyro: how many times a PDF wait was parked ([`EngineHost::pdf_parks`]).
     pdf_parks: u64,
 }
@@ -704,15 +702,15 @@ impl EngineHost {
                             let layout = dom.layout();
                             let style = layout.style();
                             let fast_ops = if restyled.is_empty() && !style.has_adopted() {
-                                d.fast_dom_changes(dom.document(), l.stamp.1).map(|changes| {
+                                d.fast_dom_changes(dom.document(), l.stamp.1).and_then(|changes| {
                                     use pyro_dom::snapshot::FastDomChange;
                                     changes
                                         .into_iter()
                                         .map(|c| match c {
                                             FastDomChange::Text { key, text } => {
-                                                DeltaOp::Node { key, kind: TreeKind::Text(text.to_owned()) }
+                                                Some(DeltaOp::Node { key, kind: TreeKind::Text(text.to_owned()) })
                                             }
-                                            FastDomChange::PlainElementAttrs { key, name, attrs } => DeltaOp::Node {
+                                            FastDomChange::PlainElementAttrs { key, name, attrs } => Some(DeltaOp::Node {
                                                 key,
                                                 kind: TreeKind::Element {
                                                     name: name.clone(),
@@ -721,9 +719,10 @@ impl EngineHost {
                                                         .map(|a| (a.name.clone(), a.value.to_string()))
                                                         .collect(),
                                                 },
-                                            },
+                                            }),
+                                            FastDomChange::ReplaceSingleText { .. } => None,
                                         })
-                                        .collect::<Vec<_>>()
+                                        .collect::<Option<Vec<_>>>()
                                 })
                             } else {
                                 None
@@ -741,7 +740,7 @@ impl EngineHost {
                                     mark: None,
                                     adopted: style.has_adopted().then_some(&adopted as _),
                                 };
-                                d.render_delta(dom.document(), l.stamp.1, &opts).map(|mut delta| {
+                                d.render_delta_light(dom.document(), l.stamp.1, &opts).map(|mut delta| {
                                     delta.ops.extend(restyled.iter().filter_map(|&owner| d.render_style_text(owner, &opts)));
                                     delta.ops
                                 })
@@ -1017,32 +1016,30 @@ impl EngineHost {
         self.start_capture(id, session, pid, area, format, out, started).map(|()| None)
     }
 
-    /// Checks the waiting captures and prints again every 50 ms (the page's own loads end
-    /// without a waker): one poll thread, which stops once nothing waits on such loads.
+    /// Checks the waiting captures and prints again every 10 ms on the browser event loop
+    /// (the page's own loads end without a waker), stopping once nothing waits on such loads.
     fn poll_waits(&self) {
-        if self.renders.polling.swap(true, Ordering::AcqRel) {
+        if self.renders.poll_timer.get().is_some() {
             return;
         }
-        // A thread stopped and a new one started before it saw the stop: the old one exits on
-        // the generation change, so only one ever polls.
-        let generation = self.renders.poll_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let poll = self.renders.deliver(self.thread.handle());
-        let (running, current) = (self.renders.polling.clone(), self.renders.poll_generation.clone());
-        let _ = std::thread::Builder::new().name("pyro-capture-poll".into()).spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            if !running.load(Ordering::Acquire) || current.load(Ordering::Acquire) != generation {
-                break;
-            }
-            poll(Finished::Fetched);
-        });
+        let id = self.thread.browser.scheduler().set_timer(
+            std::time::Duration::from_millis(10),
+            true,
+            false,
+            move |_| poll(Finished::Fetched),
+        );
+        self.renders.poll_timer.set(Some(id));
     }
 
-    /// Stops the poll thread when no capture or print waits on the page's own loads.
+    /// Stops the poll timer when no capture or print waits on the page's own loads.
     fn stop_polling_if_idle(&self) {
         let waiting = !self.renders.shot_waits.is_empty()
             || self.renders.pdf_waits.iter().any(|w| self.thread.browser.content_loading(w.pid));
         if !waiting {
-            self.renders.polling.store(false, Ordering::Release);
+            if let Some(id) = self.renders.poll_timer.take() {
+                self.thread.browser.scheduler().clear_timer(id);
+            }
         }
     }
 
@@ -1372,7 +1369,7 @@ impl EngineHost {
             print_background: bool,
             page_ranges: Option<String>,
             transfer_mode: Option<String>,
-            // Accepted, not produced.
+            #[serde(rename = "preferCSSPageSize", alias = "preferCssPageSize")]
             prefer_css_page_size: Option<bool>,
             #[allow(dead_code)]
             display_header_footer: Option<bool>,

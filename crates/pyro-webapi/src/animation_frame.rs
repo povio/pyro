@@ -301,6 +301,10 @@ fn scroll_bounds(page: &PageDom, r: &ScrollRef, s: &Scripted) -> (bool, bool) {
 }
 
 impl Scripted {
+    pub(crate) fn effect_timing(&self) -> &Timing {
+        &self.timing
+    }
+
     /// The current time at `now`: on a progress-based timeline, from the scroll position.
     fn current_on(&self, page: &PageDom, now: f64) -> Option<f64> {
         let Some(r) = &self.scroll else { return self.current(now) };
@@ -400,7 +404,7 @@ impl Scripted {
 pub(crate) fn report(page: &Rc<PageDom>, seq: u64, state: Option<ReportedState>) {
     let events = &page.animation_events;
     // A CSS animation's object: its events follow the object's state.
-    let css_state = state.as_ref().and_then(|s| Some((s.css?, s.start, s.hold, s.rate, s.origin)));
+    let css_state = state.as_ref().and_then(|s| Some((s.css?, s.start, s.hold, s.rate, s.origin, s.el.is_some())));
     {
         let Ok(mut scripted) = events.scripted.try_borrow_mut() else { return };
         match state {
@@ -440,8 +444,8 @@ pub(crate) fn report(page: &Rc<PageDom>, seq: u64, state: Option<ReportedState>)
     if let Some(layout) = page.try_layout() {
         events.install_source(page, layout.style());
     }
-    if let Some((id, start, hold, rate, origin)) = css_state {
-        crate::animation_events::scripted_state(page, id, start, hold, rate, origin);
+    if let Some((id, start, hold, rate, origin, has_effect)) = css_state {
+        crate::animation_events::scripted_state(page, id, start, hold, rate, origin, has_effect);
     }
 }
 
@@ -726,9 +730,16 @@ impl Impact {
 }
 
 impl Motion {
-    /// One more effect: whether it `moves`, how long it has `left`, and
-    /// its layout/geometry impact (asked only of one that moves).
-    fn add(&mut self, moves: bool, left: f64, impact: impl FnOnce() -> Impact) {
+    /// One more effect: whether it `moves`, how long it has `left`, its
+    /// layout/geometry impact, and whether a resizing ending effect can affect
+    /// an observed target (asked only of one that moves).
+    fn add(
+        &mut self,
+        moves: bool,
+        left: f64,
+        impact: impl FnOnce() -> Impact,
+        relevant: impl FnOnce() -> bool,
+    ) {
         if !moves {
             return;
         }
@@ -743,7 +754,9 @@ impl Motion {
                 Impact::Resizing => {
                     self.geometry = true;
                     self.resizing = true;
-                    self.resizing_ending |= ending;
+                    if ending && !self.resizing_ending && relevant() {
+                        self.resizing_ending = true;
+                    }
                 }
             }
         }
@@ -915,6 +928,16 @@ fn remaining_ms(timing: &Timing, local: f64, rate: f64) -> f64 {
 }
 
 fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn FnMut(NodeId, Level, Effect)) -> Motion {
+    walk_motion_for(page, clock, transitions, visit, &mut |_| true)
+}
+
+fn walk_motion_for(
+    page: &PageDom,
+    clock: Clock,
+    transitions: bool,
+    visit: &mut dyn FnMut(NodeId, Level, Effect),
+    relevant_resizing: &mut dyn FnMut(NodeId) -> bool,
+) -> Motion {
     let now = clock.now();
     let settled = matches!(clock, Clock::Settled);
     let state = &page.animation_events;
@@ -937,10 +960,6 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
         };
         let Some(p) = progress(&timing, local, rate) else { continue };
         let moves = p.moving && overrides.get(&t.id()).is_none_or(|s| s.hold.is_none() && s.rate != 0.0);
-        motion.add(moves, remaining_ms(&timing, local, rate), || match overrides.get(&t.id()) {
-            Some(s) if !s.keyframes.frames.is_empty() => keyframes_impact(&s.keyframes),
-            _ => longhand_impact(t.name()),
-        });
         // An effect script gave the object replaces the transition's.
         let (el, keyframes, composite, iteration_accumulate) = match overrides.get(&t.id()) {
             Some(s) if s.replaced_keyframes || !s.keyframes.frames.is_empty() => (
@@ -957,6 +976,15 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
             ),
             None => (t.el(), keyframes, Composite::Replace, 0),
         };
+        motion.add(
+            moves,
+            remaining_ms(&timing, local, rate),
+            || match overrides.get(&t.id()) {
+                Some(s) if !s.keyframes.frames.is_empty() => keyframes_impact(&s.keyframes),
+                _ => longhand_impact(t.name()),
+            },
+            || relevant_resizing(el),
+        );
         if keyframes.frames.is_empty() {
             continue;
         }
@@ -982,8 +1010,14 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
     }
     // SMIL `<animate>` elements, under the CSS animations of their targets.
     let now_or_settled = (!settled).then_some(now);
-    let smil = crate::smil::walk(page, now_or_settled, &mut |el, effect| visit(el, Level::Animation, effect));
-    motion.add(smil, 0.0, || Impact::Resizing);
+    let mut smil_relevant = false;
+    let smil = crate::smil::walk(page, now_or_settled, &mut |el, effect| {
+        if !smil_relevant && relevant_resizing(el) {
+            smil_relevant = true;
+        }
+        visit(el, Level::Animation, effect);
+    });
+    motion.add(smil, 0.0, || Impact::Resizing, || smil_relevant);
     // CSS animations, in each element's `animation-name` order.
     for t in animations.iter().filter(|t| t.is_live()) {
         let Some((own_timing, style)) = css_animation_timing(t) else { continue };
@@ -1077,13 +1111,20 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
             .unwrap_or((false, false));
         let Some((p, level)) = in_effect_or_current_bounded(&timing, local, rate, settled, bounds) else { continue };
         let moves = p.moving && !held;
-        motion.add(moves, remaining_ms(&timing, local, rate), || match overrides.get(&t.id()) {
-            Some(s) if !s.keyframes.frames.is_empty() => keyframes_impact(&s.keyframes),
-            _ => match rules.as_ref().and_then(|rules| rules.keyframes_longhands(t.name())) {
-                Some(longhands) => longhands.iter().fold(Impact::PaintOnly, |acc, l| acc.max(longhand_impact(l))),
-                None => Impact::Resizing,
+        let el = overrides.get(&t.id()).and_then(|s| s.el).unwrap_or(t.el());
+        motion.add(
+            moves,
+            remaining_ms(&timing, local, rate),
+            || match overrides.get(&t.id()) {
+                Some(s) if !s.keyframes.frames.is_empty() => keyframes_impact(&s.keyframes),
+                _ => match rules.as_ref().and_then(|rules| rules.keyframes_longhands(t.name())) {
+                    Some(longhands) => longhands.iter().fold(Impact::PaintOnly, |acc, l| acc.max(longhand_impact(l))),
+                    None => Impact::Resizing,
+                },
             },
-        });
+            || relevant_resizing(el),
+        );
+        let el = overrides.get(&t.id()).and_then(|s| s.el).unwrap_or(t.el());
         let effect = match overrides.get(&t.id()) {
             // An effect script gave the object replaces the `@keyframes`.
             Some(s) if !s.keyframes.frames.is_empty() => Effect {
@@ -1110,7 +1151,6 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
                 timeline: None,
             },
         };
-        let el = overrides.get(&t.id()).and_then(|s| s.el).unwrap_or(t.el());
         // On the element's `::before`/`::after` (as its object's effect targets, once script
         // reported it): its values in effect only.
         let pseudo = match overrides.get(&t.id()) {
@@ -1143,7 +1183,18 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
         let Some((p, level)) = in_effect_or_current_bounded(&s.timing, local, s.rate, settled, bounds) else { continue };
         // (One on a progress-based timeline moves with scrolling: the stamp follows the scroll.)
         let moves = p.moving && s.hold.is_none() && s.rate != 0.0 && s.scroll.is_none();
-        motion.add(moves, remaining_ms(&s.timing, local, s.rate), || keyframes_impact(&s.keyframes));
+        motion.add(
+            moves,
+            remaining_ms(&s.timing, local, s.rate),
+            || keyframes_impact(&s.keyframes),
+            || {
+                relevant_resizing(el)
+                    || use_clones
+                        .as_ref()
+                        .and_then(|m| m.get(&el))
+                        .is_some_and(|clones| clones.iter().any(|&c| relevant_resizing(c)))
+            },
+        );
         let effect = Effect {
             keyframes: Keyframes::Text(s.keyframes.clone()),
             progress: p.progress,
@@ -1786,7 +1837,20 @@ impl PageDom {
     /// Motion that is only painted (opacity, transforms, colors) changes no
     /// observed size, so neither samples nor holds a settle.
     pub(crate) fn resizing_animation_pacing(&self) -> Option<(std::time::Duration, bool)> {
-        let motion = walk_motion(self, Clock::At(crate::event::page_now_ms(self)), true, &mut |_, _, _| {});
+        self.resizing_animation_pacing_for(|_| true)
+    }
+
+    pub(crate) fn resizing_animation_pacing_for(
+        &self,
+        mut relevant: impl FnMut(NodeId) -> bool,
+    ) -> Option<(std::time::Duration, bool)> {
+        let motion = walk_motion_for(
+            self,
+            Clock::At(crate::event::page_now_ms(self)),
+            true,
+            &mut |_, _, _| {},
+            &mut relevant,
+        );
         motion.resizing.then(|| (std::time::Duration::from_millis(FRAME_MS as u64), motion.resizing_ending))
     }
 
@@ -1820,7 +1884,11 @@ impl PageDom {
 
     fn update_animations_inner(self: &Rc<Self>, push_stuck: bool) {
         // Scroll timelines take the frame's scroll position (their times hold still until a frame).
+        // Sync the geometry mirror first so newly-inserted scroll containers exist before `push_scroll`.
         if let Some(layout) = self.try_layout() {
+            if let Ok(dom) = self.dom.try_borrow() {
+                let _ = layout.synced_geometry_source(&dom);
+            }
             layout.push_scroll();
             layout.set_scroll_pushed_at(crate::event::page_now_ms(self));
             layout.bump_timeline_epoch();
@@ -1831,7 +1899,12 @@ impl PageDom {
                 }
             }
         }
-        crate::animation_events::before_render(self);
+        if push_stuck {
+            crate::animation_events::before_render(self);
+        } else {
+            crate::animation_events::before_render_in_frame(self);
+        }
+        crate::animations::sync_css_runs_now(self);
         self.sync_image_animations();
     }
 
@@ -1841,6 +1914,9 @@ impl PageDom {
     /// animations first, as at a rendering opportunity.
     pub fn animation_frame(self: &Rc<Self>) -> AnimationFrame {
         if let Some(layout) = self.try_layout() {
+            if let Ok(dom) = self.dom.try_borrow() {
+                let _ = layout.synced_geometry_source(&dom);
+            }
             layout.push_scroll();
             layout.set_scroll_pushed_at(crate::event::page_now_ms(self));
             layout.bump_timeline_epoch();

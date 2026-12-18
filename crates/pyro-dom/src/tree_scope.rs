@@ -14,8 +14,9 @@ use std::borrow::Borrow;
 use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
 
+use indexmap::IndexSet;
 use markup5ever::{local_name, ns, LocalName};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use crate::dom::Dom;
 use crate::error::DomResult;
@@ -528,16 +529,18 @@ pub(crate) fn is_role_affecting_attr(local: &LocalName) -> bool {
 ///
 /// Costs **0 bytes and 0 ns** until the first semantic query (`nodes_with_role`,
 /// `nodes_with_testid`, `semantic_index_candidates`, etc.) is called on the scope.
+type SlotSet = IndexSet<u32, FxBuildHasher>;
+
 #[derive(Debug)]
 pub(crate) struct SemanticIndex {
-    /// Slot indices per [`RoleId`] (unordered; swap-removed in O(1)).
-    by_role: [Vec<u32>; RoleId::COUNT],
+    /// Slot indices per [`RoleId`] (O(1) insert/swap_remove via `IndexSet`).
+    by_role: [SlotSet; RoleId::COUNT],
     /// Whether `by_role[r]` is already sorted in DFS document order.
     role_sorted: [bool; RoleId::COUNT],
     /// Attribute local name indexed in `by_testid` (default: `data-testid`).
     testid_attr: LocalName,
     /// Exact attribute value -> slot indices for `testid_attr`.
-    by_testid: FxHashMap<Box<str>, Vec<u32>>,
+    by_testid: FxHashMap<Box<str>, SlotSet>,
     /// Slots carrying a valid explicit `role` attribute.
     explicit_roles: FxHashSet<u32>,
     /// Number of elements in this scope with explicit `role="grid"` or `role="treegrid"`.
@@ -547,7 +550,7 @@ pub(crate) struct SemanticIndex {
 impl SemanticIndex {
     fn new(testid_attr: LocalName) -> Self {
         SemanticIndex {
-            by_role: std::array::from_fn(|_| Vec::new()),
+            by_role: std::array::from_fn(|_| SlotSet::with_hasher(FxBuildHasher)),
             role_sorted: [false; RoleId::COUNT],
             testid_attr,
             by_testid: FxHashMap::default(),
@@ -566,7 +569,7 @@ impl SemanticIndex {
         }
         for r in roles.iter_buckets() {
             let idx = r.index();
-            self.by_role[idx].push(slot);
+            self.by_role[idx].insert(slot);
             self.role_sorted[idx] = false;
         }
     }
@@ -581,9 +584,7 @@ impl SemanticIndex {
         }
         for r in roles.iter_buckets() {
             let idx = r.index();
-            let bucket = &mut self.by_role[idx];
-            if let Some(pos) = bucket.iter().rposition(|&x| x == slot) {
-                bucket.swap_remove(pos);
+            if self.by_role[idx].swap_remove(&slot) {
                 self.role_sorted[idx] = false;
             }
         }
@@ -591,16 +592,17 @@ impl SemanticIndex {
 
     #[inline]
     fn add_testid(&mut self, slot: u32, val: &str) {
-        self.by_testid.entry(Box::<str>::from(val)).or_default().push(slot);
+        self.by_testid
+            .entry(Box::<str>::from(val))
+            .or_insert_with(|| SlotSet::with_hasher(FxBuildHasher))
+            .insert(slot);
     }
 
     #[inline]
     fn remove_testid(&mut self, slot: u32, val: &str) {
-        if let Some(vec) = self.by_testid.get_mut(val) {
-            if let Some(pos) = vec.iter().position(|&x| x == slot) {
-                vec.swap_remove(pos);
-            }
-            if vec.is_empty() {
+        if let Some(set) = self.by_testid.get_mut(val) {
+            set.swap_remove(&slot);
+            if set.is_empty() {
                 self.by_testid.remove(val);
             }
         }
@@ -673,6 +675,69 @@ struct IdEntry {
     count: u32,
 }
 
+/// Lazily-built tree-order class and tag index for a tree scope, validated against
+/// `(Dom::topology_version(), Dom::class_version())`. Built only after repeated selector queries
+/// at the same `(topology_version, class_version)` so unrelated attr/text edits preserve it.
+#[derive(Debug)]
+pub(crate) struct SelectorIndex {
+    version: (u64, u64),
+    by_class: FxHashMap<Box<str>, Vec<u32>>,
+    by_tag: FxHashMap<Box<str>, Vec<u32>>,
+}
+
+impl SelectorIndex {
+    fn build(dom: &Dom, scope: u32) -> Self {
+        let mut by_class: FxHashMap<Box<str>, Vec<u32>> = FxHashMap::default();
+        let mut by_tag: FxHashMap<Box<str>, Vec<u32>> = FxHashMap::default();
+        let walk = dom.walk_slice();
+        let mut cur = walk[scope as usize].first_child;
+        while cur != NIL {
+            let w = walk[cur as usize];
+            if w.sum != 0 {
+                if let NodeKind::Element(e) = &dom.n(cur).kind {
+                    let local: &str = &e.name.local;
+                    if !local.bytes().any(|b| b.is_ascii_uppercase()) {
+                        if let Some(v) = by_tag.get_mut(local) {
+                            v.push(cur);
+                        } else {
+                            by_tag.insert(local.into(), vec![cur]);
+                        }
+                    } else {
+                        let lower = local.to_ascii_lowercase();
+                        by_tag.entry(lower.into_boxed_str()).or_default().push(cur);
+                    }
+                    for cls in e.classes() {
+                        let c: &str = cls;
+                        if let Some(v) = by_class.get_mut(c) {
+                            if v.last() != Some(&cur) {
+                                v.push(cur);
+                            }
+                        } else {
+                            by_class.insert(c.into(), vec![cur]);
+                        }
+                    }
+                }
+            }
+            cur = crate::select_query::next_in_walk(walk, cur, w, scope);
+        }
+        SelectorIndex {
+            version: (dom.topology_version(), dom.class_version()),
+            by_class,
+            by_tag,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn by_class(&self, class: &str) -> &[u32] {
+        self.by_class.get(class).map_or(&[], Vec::as_slice)
+    }
+
+    #[inline]
+    pub(crate) fn by_tag_lower(&self, lower_tag: &str) -> &[u32] {
+        self.by_tag.get(lower_tag).map_or(&[], Vec::as_slice)
+    }
+}
+
 /// One tree scope's index: its elements by (non-empty) id, its HTML
 /// `<label>` elements by (non-empty) `for`, and its lazily-built
 /// [`SemanticIndex`] for O(1) role and test-id lookups.
@@ -687,6 +752,10 @@ pub(crate) struct ScopeIndex {
     /// Lazily built on first semantic query (`nodes_with_role`, `nodes_with_testid`,
     /// `semantic_index_candidates`); `None` until then so non-semantic pages pay 0 bytes / 0 ns.
     semantic: RefCell<Option<Box<SemanticIndex>>>,
+    /// Lazily built class/tag index for repeated selector queries at the same `(topology_version, class_version)`.
+    selector_index: RefCell<Option<Box<SelectorIndex>>>,
+    /// `((topology_version, class_version), query_count)` tracking repeated queries at the current version.
+    selector_queries: Cell<((u64, u64), u32)>,
     /// Declarative `shadowrootadoptedstylesheets` attribute value stored out-of-line from `Node`.
     pub(crate) adopted_stylesheets: Option<String>,
 }
@@ -902,6 +971,31 @@ impl Dom {
             NodeKind::Fragment(f) if f.shadow.is_some() => Some(f.ids.as_deref()),
             _ => None,
         }
+    }
+
+    /// Runs `f` with the lazily-built [`SelectorIndex`] for tree scope `scope` if it is already
+    /// warm at the current `tree_version` (or builds it on the 2nd query at the same `tree_version`).
+    /// Returns `Some(r)` when answered from the index, `None` when the caller should fall back to
+    /// a direct walk.
+    pub(crate) fn with_selector_index<R>(&self, scope: u32, f: impl FnOnce(&SelectorIndex) -> R) -> Option<R> {
+        let si = self.lookup_index(scope)??;
+        let ver = (self.topology_version(), self.class_version());
+        {
+            let guard = si.selector_index.borrow();
+            if let Some(idx) = guard.as_deref().filter(|idx| idx.version == ver) {
+                return Some(f(idx));
+            }
+        }
+        let (last_ver, count) = si.selector_queries.get();
+        if last_ver != ver {
+            si.selector_queries.set((ver, 1));
+            return None;
+        }
+        si.selector_queries.set((ver, count.saturating_add(1)));
+        let built = Box::new(SelectorIndex::build(self, scope));
+        let mut guard = si.selector_index.borrow_mut();
+        *guard = Some(built);
+        Some(f(guard.as_deref().unwrap()))
     }
 
     /// Element `el` with id `id` joined `scope`: as part of the subtree
@@ -1210,9 +1304,9 @@ impl Dom {
                     && sem.by_role[idx].len() > 1
             };
             if need_sort {
-                let mut slots = {
+                let mut slots: Vec<u32> = {
                     let guard = si.semantic.borrow();
-                    guard.as_deref().unwrap().by_role[role.index()].clone()
+                    guard.as_deref().unwrap().by_role[role.index()].iter().copied().collect()
                 };
                 if slots.len() <= 8 {
                     slots.sort_by(|&a, &b| {
@@ -1229,7 +1323,9 @@ impl Dom {
                 }
                 let mut guard = si.semantic.borrow_mut();
                 if let Some(sem) = guard.as_deref_mut() {
-                    sem.by_role[role.index()] = slots;
+                    let bucket = &mut sem.by_role[role.index()];
+                    bucket.clear();
+                    bucket.extend(slots);
                     sem.role_sorted[role.index()] = true;
                 }
             }
@@ -1246,8 +1342,8 @@ impl Dom {
             let primary = &sem.by_role[role.index()];
             if role == RoleId::Gridcell && sem.grid_role_count > 0 {
                 let cells = &sem.by_role[RoleId::Cell.index()];
-                let mut v = Vec::with_capacity(primary.len() + cells.len());
-                v.extend_from_slice(primary);
+                let mut v: Vec<u32> = Vec::with_capacity(primary.len() + cells.len());
+                v.extend(primary.iter().copied());
                 for &c in cells {
                     if !primary.contains(&c) {
                         v.push(c);
@@ -1255,7 +1351,7 @@ impl Dom {
                 }
                 v
             } else {
-                primary.clone()
+                primary.iter().copied().collect()
             }
         };
         Ok(self.finalize_semantic_slots(scope, r, raw_slots))
@@ -1294,7 +1390,7 @@ impl Dom {
             let si = self.scope_index(scope).unwrap();
             let guard = si.semantic.borrow();
             let sem = guard.as_deref().unwrap();
-            sem.by_testid.get(value).cloned().unwrap_or_default()
+            sem.by_testid.get(value).map(|s| s.iter().copied().collect()).unwrap_or_default()
         };
         Ok(self.finalize_semantic_slots(scope, r, raw_slots))
     }

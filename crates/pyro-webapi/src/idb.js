@@ -28,6 +28,15 @@
   const dvBytes = getter(DV.prototype, 'byteLength');
   const u8Slice = U8.prototype.slice;
   const dateTime = Date.prototype.getTime;
+  const DECODE_ERR = Symbol('idbDecodeError');
+  if (N.setDecodeError) N.setDecodeError((msg) => ({ [DECODE_ERR]: msg }));
+  function isDecodeError(v) {
+    return v !== null && typeof v === 'object' && hasOwn(v, DECODE_ERR);
+  }
+  function unwrapValue(v) {
+    if (isDecodeError(v)) throw fail('DataCloneError', v[DECODE_ERR]);
+    return v;
+  }
   const iteratorKey = Symbol.iterator, tagKey = Symbol.toStringTag;
   const token = Symbol('IndexedDB');
   const illegal = () => new TE('Illegal constructor');
@@ -407,7 +416,7 @@
       return this.#primaryKey;
     }
     get value() {
-      return this.#value;
+      return unwrapValue(this.#value);
     }
   }
   tag(IDBRecord, 'IDBRecord', 'key', 'primaryKey', 'value');
@@ -521,7 +530,7 @@
     get result() {
       const s = this.#s;
       if (!s.done) throw fail('InvalidStateError', "Failed to read the 'result' property from 'IDBRequest': The request has not finished.");
-      return s.result;
+      return unwrapValue(s.result);
     }
     get error() {
       const s = this.#s;
@@ -1082,7 +1091,10 @@
       const flat = storage.getAll(h.x.conn.name, h.m.backingName, name, ...range, a.count, a.dir, kind !== 1);
       const out = [];
       for (let i = 0; i < flat.length; i += 3) {
-        if (kind === 0) out.push(flat[i + 2]);
+        if (kind === 0) {
+          if (isDecodeError(flat[i + 2])) return flat[i + 2];
+          out.push(flat[i + 2]);
+        }
         else if (kind === 1) out.push(decodeKey(flat[i + 1]));
         else out.push(new IDBRecord(token, decodeKey(flat[i]), decodeKey(flat[i + 1]), flat[i + 2]));
       }
@@ -1538,7 +1550,7 @@
       this.#v = c;
     }
     get value() {
-      return this.#v.value;
+      return unwrapValue(this.#v.value);
     }
   }
   tag(IDBCursorWithValue, 'IDBCursorWithValue', 'value');

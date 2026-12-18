@@ -306,6 +306,10 @@ impl crate::document::BaseDocument {
             }
             self.cis_auto
                 .extend(std::mem::take(traverser.cis_auto_nodes.get_mut().unwrap()));
+            self.cv_auto_candidates
+                .extend(std::mem::take(traverser.cv_auto_candidates.get_mut().unwrap()));
+            self.auto_scrollbar_nodes
+                .extend(std::mem::take(traverser.auto_scrollbar_nodes.get_mut().unwrap()));
             style_changes = std::mem::take(traverser.style_changes.get_mut().unwrap());
             first_styled = std::mem::take(traverser.first_styled.get_mut().unwrap());
             let mut first_letter_changed =
@@ -343,6 +347,9 @@ impl crate::document::BaseDocument {
             if traverser.column_span_styles.into_inner() {
                 self.column_span_styles = true;
             }
+            if traverser.run_in_styles.into_inner() {
+                self.has_run_in_styles = true;
+            }
             if traverser.scroll_marker_groups.into_inner() {
                 self.scroll_marker_groups = true;
             }
@@ -367,29 +374,30 @@ impl crate::document::BaseDocument {
         if !self.sticky_nodes.is_empty() {
             let nodes = &self.nodes;
             self.sticky_nodes
-                .retain(|id| nodes.get(*id).is_some_and(|node| is_sticky(node)));
+                .retain(|id| nodes.get(*id).is_some_and(|node| node.flags.is_in_document() && is_sticky(node)));
         }
         if !self.effect_nodes.is_empty() {
             let nodes = &self.nodes;
             self.effect_nodes.retain(|id| {
                 nodes
                     .get(*id)
-                    .is_some_and(|node| node.primary_styles().is_some_and(|s| has_document_effects(&s)))
+                    .is_some_and(|node| node.flags.is_in_document() && node.primary_styles().is_some_and(|s| has_document_effects(&s)))
             });
         }
         if !self.container_unit_nodes.is_empty() {
             let nodes = &self.nodes;
             self.container_unit_nodes.retain(|id| {
                 nodes.get(*id).is_some_and(|node| {
-                    node.primary_styles().is_some_and(|s| uses_container_units(&s))
-                        || node.borrow_data().is_some_and(|d| {
-                            d.styles
-                                .pseudos
-                                .as_array()
-                                .iter()
-                                .flatten()
-                                .any(|s| uses_container_units(s))
-                        })
+                    node.flags.is_in_document()
+                        && (node.primary_styles().is_some_and(|s| uses_container_units(&s))
+                            || node.borrow_data().is_some_and(|d| {
+                                d.styles
+                                    .pseudos
+                                    .as_array()
+                                    .iter()
+                                    .flatten()
+                                    .any(|s| uses_container_units(s))
+                            }))
                 })
             });
         }
@@ -761,6 +769,24 @@ impl crate::document::BaseDocument {
     /// for every element (it may stay `true` after they are gone).
     pub fn may_have_generated_before_after(&self) -> bool {
         self.generated_before_after
+    }
+
+    /// pyro: whether `node_id` currently stores an eagerly cascaded
+    /// `::before` or `::after` pseudo-element style (generated content).
+    pub fn element_has_generated_before_after(&self, node_id: NodeId) -> bool {
+        let Some(node) = self.nodes.get(node_id) else {
+            return false;
+        };
+        if !node.flags.is_in_document() {
+            return false;
+        }
+        node.try_stylo_element_data()
+            .and_then(|d| d.get())
+            .is_some_and(|d| {
+                !d.styles.pseudos.is_empty()
+                    && (d.styles.pseudos.get(&style::selector_parser::PseudoElement::Before).is_some()
+                        || d.styles.pseudos.get(&style::selector_parser::PseudoElement::After).is_some())
+            })
     }
 
     /// pyro: the style `getComputedStyle(element, pseudo)` reads
@@ -1427,6 +1453,74 @@ impl crate::document::BaseDocument {
         };
 
         Some(styles)
+    }
+
+    /// Whether `filter_id` or any descendant has a `:visited` style whose resolved
+    /// `flood-color` or `lighting-color` differs from its unvisited value, treating
+    /// any ancestor link as visited if not already visited (Filter Effects: tainted
+    /// filter primitives).
+    pub fn svg_filter_visited_differs(&self, filter_id: NodeId) -> bool {
+        let mut cur = Some(filter_id);
+        let mut inside_link = false;
+        let mut steps = 0usize;
+        while let Some(id) = cur {
+            steps += 1;
+            if steps > 4096 {
+                break;
+            }
+            let Some(node) = self.nodes.get(id) else { break };
+            if node.element_state().intersects(ElementState::VISITED_OR_UNVISITED) {
+                inside_link = true;
+                break;
+            }
+            cur = node.parent;
+        }
+        if !inside_link {
+            return false;
+        }
+
+        let mut stack = vec![filter_id];
+        let mut visited_nodes = 0usize;
+        while let Some(id) = stack.pop() {
+            visited_nodes += 1;
+            if visited_nodes > 4096 {
+                break;
+            }
+            let Some(node) = self.nodes.get(id) else { continue };
+            if node.is_element() {
+                let cv = node
+                    .primary_styles()
+                    .map(|s| (*s).clone())
+                    .or_else(|| self.resolve_undisplayed_style(id));
+                let cv = cv.and_then(|s| {
+                    if s.visited_style().is_some() {
+                        Some(s)
+                    } else {
+                        style::properties::with_forced_visited_links(|| {
+                            self.resolve_undisplayed_styles(id, None)
+                                .and_then(|styles| styles.primary.clone())
+                        })
+                    }
+                });
+                if let Some(cv) = cv {
+                    if let Some(vs) = cv.visited_style() {
+                        let unvisited_view = cv.pyro_unvisited_view();
+                        let u_cv: &ComputedValues = unvisited_view.as_ref().unwrap_or(&cv);
+                        let u_fg = u_cv.slow_clone_color();
+                        let v_fg = vs.slow_clone_color();
+                        if u_cv.get_svg().flood_color.resolve_to_absolute(&u_fg)
+                            != vs.get_svg().flood_color.resolve_to_absolute(&v_fg)
+                            || u_cv.get_svg().lighting_color.resolve_to_absolute(&u_fg)
+                                != vs.get_svg().lighting_color.resolve_to_absolute(&v_fg)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            stack.extend(node.children.iter().copied());
+        }
+        false
     }
 }
 
@@ -2551,6 +2645,7 @@ impl<'a> TElement for BlitzNode<'a> {
     // gives its colours (`StyleAdjuster::adjust_for_links`).
     fn is_visited_link(&self) -> bool {
         self.element_state().contains(ElementState::VISITED)
+            || (style::properties::force_visited_links_active() && self.is_link())
     }
 
     fn is_html_document_body_element(&self) -> bool {
@@ -3003,7 +3098,9 @@ impl Node {
         /// property's value (`property` is its name): the declarations of a
         /// shorthand's longhands (`overflow`), or the longhand's.
         fn parse_svg_presentation_attr(property: &str, value: &str) -> Vec<PropertyDeclaration> {
-            parse_presentation_attr_with(property, value, &crate::url::DocumentUrl::default().url_extra_data())
+            static DEFAULT_URL_DATA: std::sync::LazyLock<style::stylesheets::UrlExtraData> =
+                std::sync::LazyLock::new(|| crate::url::DocumentUrl::default().url_extra_data());
+            parse_presentation_attr_with(property, value, &DEFAULT_URL_DATA)
         }
 
         /// pyro: [`parse_svg_presentation_attr`] with the URL data its `url()`s are written with
@@ -3656,7 +3753,9 @@ impl Node {
                     let value = if named == "none" {
                         ListStyleType::none()
                     } else {
-                        ListStyleType(CounterStyle::Name(style::values::CustomIdent(style::Atom::from(named))))
+                        ListStyleType(style::values::generics::position::TreeScoped::with_default_level(
+                            CounterStyle::Name(style::values::CustomIdent(style::Atom::from(named))),
+                        ))
                     };
                     push_style(PropertyDeclaration::ListStyleType(value));
                 }
@@ -3857,11 +3956,13 @@ impl Node {
                     .ok()
                     .filter(|&n| n >= 0)
                     .unwrap_or(1);
-                let width = BorderSideWidth::from_px(px as f32);
-                push_style(PropertyDeclaration::BorderTopWidth(width.clone()));
-                push_style(PropertyDeclaration::BorderRightWidth(width.clone()));
-                push_style(PropertyDeclaration::BorderBottomWidth(width.clone()));
-                push_style(PropertyDeclaration::BorderLeftWidth(width));
+                if px > 0 || !elem.attrs.iter().any(|a| a.name.local == local_name!("frame")) {
+                    let width = BorderSideWidth::from_px(px as f32);
+                    push_style(PropertyDeclaration::BorderTopWidth(width.clone()));
+                    push_style(PropertyDeclaration::BorderRightWidth(width.clone()));
+                    push_style(PropertyDeclaration::BorderBottomWidth(width.clone()));
+                    push_style(PropertyDeclaration::BorderLeftWidth(width));
+                }
             }
 
             // pyro: HTML § 15.3.9: a table's `bordercolor` attribute maps to `border-color`
@@ -4160,6 +4261,12 @@ pub struct RecalcStyle<'a> {
     /// pyro: elements styled with `contain-intrinsic-size: auto` in an axis (or
     /// `content-visibility: auto`) in this traversal (`BaseDocument::cis_auto`).
     cis_auto_nodes: Mutex<Vec<NodeId>>,
+    /// pyro: elements styled with `content-visibility: auto` without `CV_DETERMINED`
+    /// in this traversal (`BaseDocument::cv_auto_candidates`).
+    cv_auto_candidates: Mutex<Vec<NodeId>>,
+    /// pyro: elements styled with `overflow: auto`/`scroll` or `scrollbar-gutter: stable`
+    /// in this traversal (`BaseDocument::auto_scrollbar_nodes`).
+    auto_scrollbar_nodes: Mutex<Vec<NodeId>>,
     /// pyro: the elements whose primary style this traversal replaced, with the old
     /// and new style, when `track_style_changes` (`BaseDocument::style_changes`).
     style_changes: Mutex<Vec<crate::StyleChange>>,
@@ -4186,6 +4293,7 @@ pub struct RecalcStyle<'a> {
     text_box_trim_styles: std::sync::atomic::AtomicBool,
     /// pyro: an element was styled `column-span: all` (`BaseDocument::column_span_styles`).
     column_span_styles: std::sync::atomic::AtomicBool,
+    run_in_styles: std::sync::atomic::AtomicBool,
     /// pyro: an element was styled with a `scroll-snap-type` (`BaseDocument::scroll_snap_styles`).
     scroll_snap_styles: std::sync::atomic::AtomicBool,
     /// pyro: an element was styled `scroll-initial-target: nearest`
@@ -4215,6 +4323,8 @@ impl<'a> RecalcStyle<'a> {
             container_unit_nodes: Mutex::new(Vec::new()),
             has_layout_damage: std::sync::atomic::AtomicBool::new(false),
             cis_auto_nodes: Mutex::new(Vec::new()),
+            cv_auto_candidates: Mutex::new(Vec::new()),
+            auto_scrollbar_nodes: Mutex::new(Vec::new()),
             style_changes: Mutex::new(Vec::new()),
             first_styled: Mutex::new(Vec::new()),
             track_style_changes: false,
@@ -4227,6 +4337,7 @@ impl<'a> RecalcStyle<'a> {
             generated_counters: std::sync::atomic::AtomicBool::new(false),
             text_box_trim_styles: std::sync::atomic::AtomicBool::new(false),
             column_span_styles: std::sync::atomic::AtomicBool::new(false),
+            run_in_styles: std::sync::atomic::AtomicBool::new(false),
             scroll_snap_styles: std::sync::atomic::AtomicBool::new(false),
             scroll_initial_target_styles: std::sync::atomic::AtomicBool::new(false),
             track_counters: false,
@@ -4271,6 +4382,9 @@ impl crate::BaseDocument {
         let mut inherited = ElementSelectorFlags::empty();
         if let Some(parent) = <BlitzNode<'_> as TNode>::parent_element(&node) {
             inherited |= parent.relative_selector_search_direction();
+        }
+        if inherited.is_empty() && !self.uses_relative_selectors() {
+            return;
         }
         if let Some(prev) = node.prev_sibling_element() {
             inherited |= prev.relative_selector_search_direction();
@@ -4657,6 +4771,9 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
                 if style.get_column().column_span == style::values::computed::ColumnSpan::All {
                     self.column_span_styles.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
+                if style.get_box().original_display.is_run_in() {
+                    self.run_in_styles.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 if style.get_box().scroll_snap_type != style::values::computed::ScrollSnapType::none() {
                     self.scroll_snap_styles.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -4676,11 +4793,27 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
                 self.sticky_nodes.lock().unwrap().push(el.id);
             }
 
-            if data.styles.get_primary().is_some_and(|style| {
+            if let Some(style) = data.styles.get_primary() {
                 let (width, height) = crate::resolve::contain_intrinsic_auto(style);
-                width || height
-            }) {
-                self.cis_auto_nodes.lock().unwrap().push(el.id);
+                if width || height {
+                    self.cis_auto_nodes.lock().unwrap().push(el.id);
+                }
+                let box_s = style.get_box();
+                if !node.flags.contains(crate::node::NodeFlags::CV_DETERMINED)
+                    && box_s.slow_clone_content_visibility()
+                        == style::values::specified::box_::ContentVisibility::Auto
+                {
+                    self.cv_auto_candidates.lock().unwrap().push(el.id);
+                }
+                use style::values::computed::{Overflow, ScrollbarGutter};
+                let (ox, oy) = (box_s.overflow_x, box_s.overflow_y);
+                if matches!(ox, Overflow::Auto | Overflow::Scroll)
+                    || matches!(oy, Overflow::Auto | Overflow::Scroll)
+                    || (box_s.scrollbar_gutter.contains(ScrollbarGutter::STABLE)
+                        && (matches!(ox, Overflow::Hidden) || matches!(oy, Overflow::Hidden)))
+                {
+                    self.auto_scrollbar_nodes.lock().unwrap().push(el.id);
+                }
             }
 
             if el.element_data().is_some_and(|element| element.marker_style.is_some()) {

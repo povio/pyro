@@ -236,7 +236,7 @@ index 048180f2..02c034fe 100644
  }
  
  bool AutomaticThread::tryStop(const AbstractLocker&)
-@@ -166,6 +184,49 @@ void AutomaticThread::join()
+@@ -166,6 +184,55 @@ void AutomaticThread::join()
          m_isRunningCondition.wait(*m_lock);
  }
  
@@ -244,6 +244,7 @@ index 048180f2..02c034fe 100644
 +{
 +    auto deadline = MonotonicTime::now() + timeout;
 +    Vector<Ref<Thread>> exited;
++    unsigned iterations = 0;
 +    for (;;) {
 +        bool pending = false;
 +        {
@@ -279,14 +280,19 @@ index 048180f2..02c034fe 100644
 +                thread->detach();
 +            return false;
 +        }
-+        Thread::yield();
++        if (++iterations <= 16)
++            Thread::yield();
++        else if (iterations <= 64)
++            sleep(Seconds(0.0001));
++        else
++            sleep(Seconds(0.0005));
 +    }
 +}
 +
  void AutomaticThread::start(const AbstractLocker&)
  {
      RELEASE_ASSERT(m_isRunning);
-@@ -173,6 +234,7 @@ void AutomaticThread::start(const AbstractLocker&)
+@@ -173,6 +240,7 @@ void AutomaticThread::start(const AbstractLocker&)
      RefPtr<AutomaticThread> preserveThisForThread = this;
      
      m_hasUnderlyingThread = true;
@@ -294,7 +300,7 @@ index 048180f2..02c034fe 100644
  
      auto stackSpec = stackSpecification();
      switch (stackSpec.kind()) {
-@@ -186,7 +248,10 @@ void AutomaticThread::start(const AbstractLocker&)
+@@ -186,7 +254,10 @@ void AutomaticThread::start(const AbstractLocker&)
          break;
      }
  
@@ -306,7 +312,7 @@ index 048180f2..02c034fe 100644
          name(),
          [=, this] () {
              if (verbose)
-@@ -230,6 +295,11 @@ void AutomaticThread::start(const AbstractLocker&)
+@@ -230,6 +301,11 @@ void AutomaticThread::start(const AbstractLocker&)
                          m_isWaiting = true;
                          bool awokenByNotify =
                              m_waitCondition.waitFor(*m_lock, m_timeout);
@@ -318,7 +324,7 @@ index 048180f2..02c034fe 100644
                          if (verbose && !awokenByNotify && !m_isWaiting)
                              dataLog(RawPointer(this), ": waitFor timed out, but notified via m_isWaiting flag!\n");
                          if (m_isWaiting && shouldSleep(locker)) {
-@@ -251,7 +321,7 @@ void AutomaticThread::start(const AbstractLocker&)
+@@ -251,7 +327,7 @@ void AutomaticThread::start(const AbstractLocker&)
                  }
                  RELEASE_ASSERT(result == WorkResult::Continue);
              }

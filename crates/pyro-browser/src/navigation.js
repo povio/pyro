@@ -38,6 +38,7 @@
   const ErrorEventC = ErrorEvent;
   const HTMLElementC = HTMLElement;
   const querySelectorAllF = document.querySelectorAll;
+  const matchesF = Element.prototype.matches;
   const AbortControllerC = AbortController;
   const DOMExceptionC = DOMException;
   const PromiseC = Promise;
@@ -548,7 +549,7 @@
     // else the focus goes back to the document and the sequential focus navigation starting point
     // is reset, so that a Tab starts from the top of the document.
     for (const el of querySelectorAllF.call(document, '[autofocus]')) {
-      if (el.closest('dialog') !== null) continue;
+      if (el.closest('dialog') !== null || matchesF.call(el, ':disabled')) continue;
       try {
         if (o.event.userInitiated) native.focusElement(el);
         else el.focus();
@@ -932,6 +933,7 @@
     if (kind === 'commit') onCommit(a);
     if (kind === 'dispose') flushDisposals();
     if (kind === 'bfcache-restore') {
+      ongoing = null;
       activationInfo = native.activation();
       activationObject = null;
       activationEntries.entry = null;

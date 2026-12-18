@@ -1,0 +1,142 @@
+diff --git a/Source/JavaScriptCore/API/JSCallbackObjectFunctions.h b/Source/JavaScriptCore/API/JSCallbackObjectFunctions.h
+index fd9b2e5c..0438bd06 100644
+--- a/Source/JavaScriptCore/API/JSCallbackObjectFunctions.h
++++ b/Source/JavaScriptCore/API/JSCallbackObjectFunctions.h
+@@ -163,9 +163,9 @@ bool JSCallbackObject<Parent>::tryIndexedGetter(JSGlobalObject* globalObject, un
+             JSLock::APICallbackScope callbackScope(globalObject);
+             value = getPropertyByIndex(toRef(globalObject), toRef(static_cast<JSObject*>(this)), index, &exception);
+         }
+-        // Enumerable, as WebIDL's indexed properties are (Chrome: writable false, enumerable and
+-        // configurable true), so spread and Object.assign copy them.
+-        unsigned attributes = static_cast<unsigned>(PropertyAttribute::ReadOnly);
++        // Enumerable, as WebIDL's indexed properties are (Chrome: writable false unless
++        // an indexed setter is present, enumerable and configurable true).
++        unsigned attributes = jsClass->indexedWritable ? static_cast<unsigned>(PropertyAttribute::None) : static_cast<unsigned>(PropertyAttribute::ReadOnly);
+         if (exception) {
+             throwException(globalObject, scope, toJS(globalObject, exception));
+             slot.setValue(this, attributes, jsUndefined());
+@@ -464,7 +464,7 @@ bool JSCallbackObject<Parent>::defineOwnProperty(JSObject* object, JSGlobalObjec
+                 bool handled;
+                 {
+                     JSLock::APICallbackScope callbackScope(globalObject);
+-                    handled = callback(ctx, thisRef, propertyNameRef.get(), shouldThrow, &handledResult, &exception);
++                    handled = callback(ctx, thisRef, propertyNameRef.get(), descriptor.isAccessorDescriptor(), shouldThrow, &handledResult, &exception);
+                 }
+                 if (exception) {
+                     throwException(globalObject, scope, toJS(globalObject, exception));
+@@ -832,6 +832,13 @@ void JSCallbackObject<Parent>::getOwnSpecialPropertyNames(JSObject* object, JSGl
+             getPropertyNames(execRef, thisRef, toRef(&propertyNames));
+         }
+ 
++        if (mode == DontEnumPropertiesMode::Include) {
++            if (JSObjectGetPropertyNamesCallback getNonEnum = jsClass->getNonEnumerablePropertyNames) {
++                JSLock::APICallbackScope callbackScope(globalObject);
++                getNonEnum(execRef, thisRef, toRef(&propertyNames));
++            }
++        }
++
+         // Pyro: JSClassSetOwnPropertyNames.
+         if (!jsClass->ownListedNames.isEmpty()) {
+             for (auto& [identifier, dontEnum] : jsClass->ownListedIdentifiers(globalObject)) {
+diff --git a/Source/JavaScriptCore/API/JSClassRef.h b/Source/JavaScriptCore/API/JSClassRef.h
+index bb7df783..620348cf 100644
+--- a/Source/JavaScriptCore/API/JSClassRef.h
++++ b/Source/JavaScriptCore/API/JSClassRef.h
+@@ -154,6 +154,10 @@ struct OpaqueJSClass : public ThreadSafeRefCounted<OpaqueJSClass> {
+     bool masqueradesAsUndefined { false };
+     // JSClassSetDefineOwnPropertyCallback (JSForkPrivate.h).
+     JSClassDefineOwnPropertyCallback defineOwnProperty { nullptr };
++    // JSClassSetIndexedWritable (JSForkPrivate.h).
++    bool indexedWritable { false };
++    // JSClassSetNonEnumerablePropertyNamesCallback (JSForkPrivate.h).
++    JSObjectGetPropertyNamesCallback getNonEnumerablePropertyNames { nullptr };
+     // Whether a new object of this class has anything to run or to get (an initialize
+     // callback or convertToType, here or in a parent class): JSCallbackObject::init walks the
+     // class chain to find out, per object; a tracked wrapper reads this instead.
+diff --git a/Source/JavaScriptCore/API/JSFork.cpp b/Source/JavaScriptCore/API/JSFork.cpp
+index 8a9ff170..698d9184 100644
+--- a/Source/JavaScriptCore/API/JSFork.cpp
++++ b/Source/JavaScriptCore/API/JSFork.cpp
+@@ -188,6 +188,18 @@ void JSClassSetDefineOwnPropertyCallback(JSClassRef jsClass, JSClassDefineOwnPro
+         jsClass->defineOwnProperty = callback;
+ }
+ 
++void JSClassSetIndexedWritable(JSClassRef jsClass, bool writable)
++{
++    if (jsClass)
++        jsClass->indexedWritable = writable;
++}
++
++void JSClassSetNonEnumerablePropertyNamesCallback(JSClassRef jsClass, JSObjectGetPropertyNamesCallback callback)
++{
++    if (jsClass)
++        jsClass->getNonEnumerablePropertyNames = callback;
++}
++
+ bool JSObjectSetCustomAccessor(JSContextRef ctx, JSObjectRef object, JSStringRef propertyName, JSCustomGetterCallback getter, JSCustomSetterCallback setter, JSPropertyAttributes attributes)
+ {
+     if (!ctx || !object || !propertyName || !getter)
+diff --git a/Source/JavaScriptCore/API/JSForkPrivate.h b/Source/JavaScriptCore/API/JSForkPrivate.h
+index cf0eb25e..1c68f211 100644
+--- a/Source/JavaScriptCore/API/JSForkPrivate.h
++++ b/Source/JavaScriptCore/API/JSForkPrivate.h
+@@ -366,9 +366,16 @@ JS_EXPORT void JSObjectRefusePrivateElements(JSContextRef ctx, JSObjectRef objec
+ /* Pyro: optional [[DefineOwnProperty]] hook for a JSClass. Called before Parent::defineOwnProperty;
+    if the callback returns true, *result is returned (throwing TypeError when !*result && shouldThrow
+    && !*exception); if it returns false, ordinary Parent::defineOwnProperty runs. */
+-typedef bool (*JSClassDefineOwnPropertyCallback)(JSContextRef ctx, JSObjectRef object, JSStringRef propertyName, bool shouldThrow, bool* result, JSValueRef* exception);
++typedef bool (*JSClassDefineOwnPropertyCallback)(JSContextRef ctx, JSObjectRef object, JSStringRef propertyName, bool isAccessor, bool shouldThrow, bool* result, JSValueRef* exception);
+ JS_EXPORT void JSClassSetDefineOwnPropertyCallback(JSClassRef jsClass, JSClassDefineOwnPropertyCallback callback);
+ 
++/* Pyro: mark indexed properties on this JSClass as writable (WebIDL indexed setter). */
++JS_EXPORT void JSClassSetIndexedWritable(JSClassRef jsClass, bool writable);
++
++/* Pyro: optional non-enumerable property names callback, called only when DontEnumPropertiesMode::Include
++   (Object.getOwnPropertyNames / Reflect.ownKeys), before ordinary own properties on the structure. */
++JS_EXPORT void JSClassSetNonEnumerablePropertyNamesCallback(JSClassRef jsClass, JSObjectGetPropertyNamesCallback callback);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/Source/JavaScriptCore/runtime/CyclicModuleRecord.cpp b/Source/JavaScriptCore/runtime/CyclicModuleRecord.cpp
+index 6f10d4aa..aa51a721 100644
+--- a/Source/JavaScriptCore/runtime/CyclicModuleRecord.cpp
++++ b/Source/JavaScriptCore/runtime/CyclicModuleRecord.cpp
+@@ -104,15 +104,15 @@ void CyclicModuleRecord::initializeEnvironment(JSGlobalObject* globalObject, Ref
+         // 1.c. If resolution is either null or AMBIGUOUS, throw a SyntaxError exception.
+         switch (resolution.type) {
+         case Resolution::Type::NotFound:
+-            throwSyntaxError(globalObject, scope, makeString("Indirectly exported binding name '"_s, StringView(e.exportName.impl()), "' is not found."_s));
++            throwSyntaxError(globalObject, scope, makeString("Indirectly exported binding name '"_s, StringView(e.exportName.impl()), "' in '"_s, StringView(moduleKey().impl()), "' is not found."_s));
+             return;
+ 
+         case Resolution::Type::Ambiguous:
+-            throwSyntaxError(globalObject, scope, makeString("Indirectly exported binding name '"_s, StringView(e.exportName.impl()), "' cannot be resolved due to ambiguous multiple bindings."_s));
++            throwSyntaxError(globalObject, scope, makeString("Indirectly exported binding name '"_s, StringView(e.exportName.impl()), "' in '"_s, StringView(moduleKey().impl()), "' cannot be resolved due to ambiguous multiple bindings."_s));
+             return;
+ 
+         case Resolution::Type::Error:
+-            throwSyntaxError(globalObject, scope, "Indirectly exported binding name 'default' cannot be resolved by star export entries."_s);
++            throwSyntaxError(globalObject, scope, makeString("Indirectly exported binding name 'default' in '"_s, StringView(moduleKey().impl()), "' cannot be resolved by star export entries."_s));
+             return;
+ 
+         default:
+@@ -185,15 +185,15 @@ void CyclicModuleRecord::initializeEnvironment(JSGlobalObject* globalObject, Ref
+                 switch (resolution.type) {
+                 // 7.c.ii. If resolution is either null or AMBIGUOUS, throw a SyntaxError exception.
+                 case Resolution::Type::NotFound:
+-                    throwSyntaxError(globalObject, scope, makeString("Importing binding name '"_s, StringView(in.importName.impl()), "' is not found."_s));
++                    throwSyntaxError(globalObject, scope, makeString("Importing binding name '"_s, StringView(in.importName.impl()), "' in '"_s, StringView(importedModule->moduleKey().impl()), "' is not found."_s));
+                     return;
+ 
+                 case Resolution::Type::Ambiguous:
+-                    throwSyntaxError(globalObject, scope, makeString("Importing binding name '"_s, StringView(in.importName.impl()), "' cannot be resolved due to ambiguous multiple bindings."_s));
++                    throwSyntaxError(globalObject, scope, makeString("Importing binding name '"_s, StringView(in.importName.impl()), "' in '"_s, StringView(importedModule->moduleKey().impl()), "' cannot be resolved due to ambiguous multiple bindings."_s));
+                     return;
+ 
+                 case Resolution::Type::Error:
+-                    throwSyntaxError(globalObject, scope, "Importing binding name 'default' cannot be resolved by star export entries."_s);
++                    throwSyntaxError(globalObject, scope, makeString("Importing binding name 'default' in '"_s, StringView(importedModule->moduleKey().impl()), "' cannot be resolved by star export entries."_s));
+                     return;
+ 
+                 case Resolution::Type::Resolved:
