@@ -152,9 +152,10 @@ export async function ensureDaemon(
   if (existing) removeSessionFile(name, existing.pid);
 
   ensureSessionsDir();
-  const cliEntry = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../cli.js');
-  // In dev/test under Bun, cli.ts lives next to dist or src.
-  const entry = fs.existsSync(cliEntry) ? cliEntry : cliEntry.replace(/\.js$/, '.ts');
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  // When bundled flat into dist/index-*.js, cli.js sits in the same dir; in dev/test under Bun, it is ../cli.ts.
+  const candidates = [path.resolve(dir, 'cli.js'), path.resolve(dir, '../cli.js'), path.resolve(dir, '../cli.ts')];
+  const entry = candidates.find((c) => fs.existsSync(c)) ?? candidates[0];
   const payload = Buffer.from(JSON.stringify({ session: name, options, idleTimeoutMs })).toString('base64url');
   const logFile = path.join(sessionsDir(), `${name}.start.log`);
   const logFd = fs.openSync(logFile, 'w', 0o600);
