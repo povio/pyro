@@ -401,9 +401,14 @@ impl AgentSession {
 
         // Enable target discovery and create an isolated browser context concurrently.
         let mut ctx_params = json!({});
+        let has_proxy = session.init.proxy.is_some();
         if let Some(ref proxy) = session.init.proxy {
             ctx_params["proxyServer"] = Value::String(proxy.clone());
+            if let Some(ref bypass) = session.init.proxy_bypass {
+                ctx_params["proxyBypassList"] = Value::String(bypass.clone());
+            }
         }
+        let has_proxy = session.init.proxy.is_some();
         let (_, ctx_res) = tokio::join!(
             session
                 .cdp
@@ -412,7 +417,12 @@ impl AgentSession {
                 .cdp
                 .send("Target.createBrowserContext", ctx_params, None),
         );
-        if let Ok(res) = ctx_res {
+        let ctx_val = if has_proxy {
+            Some(ctx_res?)
+        } else {
+            ctx_res.ok()
+        };
+        if let Some(res) = ctx_val {
             session.browser_context_id = res
                 .get("browserContextId")
                 .and_then(Value::as_str)
