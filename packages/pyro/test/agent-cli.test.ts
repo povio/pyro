@@ -210,9 +210,9 @@ describe('agent-cli stateful daemon end-to-end (native binary)', () => {
       expect(parsedSessions.sessions.some((s) => s.session === session)).toBe(true);
 
       const closed = await runCli(['close', '--json']);
-      const parsedClosed = JSON.parse(closed.stdout) as { ok: boolean; closed: string[] };
+      const parsedClosed = JSON.parse(closed.stdout) as { ok: boolean; session: string };
       expect(parsedClosed.ok).toBe(true);
-      expect(parsedClosed.closed).toContain(session);
+      expect(parsedClosed.session).toBe(session);
     },
     60_000,
   );
