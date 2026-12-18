@@ -100,5 +100,22 @@
       "mutate2k": 2.27,
       "pdfAvoid": 4.2669
     }
+  },
+  {
+    "sha": "4ceae41d6a9f6d70907395e315d7499849056793",
+    "shortSha": "4ceae41d6",
+    "date": "2026-12-18T14:01:20+01:00",
+    "subject": "feat(space): add the Pyro Space renderer service (space-daemon) and its engine support (#572)",
+    "host": "Ubuntu 24.04.5 LTS x64 (4 CPUs, INTEL(R) XEON(R) PLATINUM 8573C)",
+    "event": "push",
+    "runId": "50300607539",
+    "keyMetrics": {
+      "dom2k": 10.4154,
+      "targetLifecycle": 0.9529,
+      "pwFlow": 27.557,
+      "getByRole": 0.08,
+      "mutate2k": 1.87,
+      "pdfAvoid": 4.3146
+    }
   }
 ]
