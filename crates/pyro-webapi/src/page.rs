@@ -3988,36 +3988,7 @@ impl PageDom {
         if !self.css_font_faces().is_empty() {
             return true;
         }
-        fn sheet_has_resource(css: &str) -> bool {
-            let b = css.as_bytes();
-            let mut i = 0;
-            while i + 4 <= b.len() {
-                if (b[i].eq_ignore_ascii_case(&b'u') && b[i..i + 4].eq_ignore_ascii_case(b"url("))
-                    || (i + 6 <= b.len() && b[i].eq_ignore_ascii_case(&b's') && (b[i..i + 6].eq_ignore_ascii_case(b"sticky") || (i + 7 <= b.len() && b[i..i + 7].eq_ignore_ascii_case(b"scroll-"))))
-                    || (i + 10 <= b.len() && b[i].eq_ignore_ascii_case(&b'i') && b[i..i + 10].eq_ignore_ascii_case(b"image-set("))
-                    || (i + 7 <= b.len() && b[i] == b'@' && (b[i..i + 7].eq_ignore_ascii_case(b"@import") || (i + 10 <= b.len() && b[i..i + 10].eq_ignore_ascii_case(b"@font-face"))))
-                    || (i + 10 <= b.len() && b[i].eq_ignore_ascii_case(&b't') && b[i..i + 10].eq_ignore_ascii_case(b"transition"))
-                {
-                    return true;
-                }
-                i += 1;
-            }
-            false
-        }
-        let mut found = false;
-        style.for_each_author_sheet(dom, &mut |css| {
-            if !found && sheet_has_resource(css) {
-                found = true;
-            }
-        });
-        if !found {
-            style.for_each_scoped_author_sheet(dom, &mut |_scope, css| {
-                if !found && sheet_has_resource(css) {
-                    found = true;
-                }
-            });
-        }
-        found
+        style.any_author_sheet_has_layout_resource(dom)
     }
 
     /// Starts layout-dependent resource requests when a rendering opportunity observes changed styles.

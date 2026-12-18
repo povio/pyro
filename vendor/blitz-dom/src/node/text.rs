@@ -401,6 +401,8 @@ pub struct TextInputData {
     pub ellipsis: Option<(Box<parley::layout::Layout<TextBrush>>, String)>,
     /// pyro: emphasis marks (`text-emphasis`) for the control's text, if any.
     pub emphasis: Option<crate::node::TextAnnotation>,
+    /// pyro: `value` updated lazily without re-shaping `editor` until painted/measured.
+    pub layout_dirty: bool,
 }
 
 /// pyro: the placeholder text of an `<input>` or `<textarea>`, laid out in its
@@ -484,6 +486,7 @@ impl TextInputData {
             placeholder: None,
             ellipsis: None,
             emphasis: None,
+            layout_dirty: false,
         }
     }
 
@@ -503,6 +506,34 @@ impl TextInputData {
         if self.editor.text() != text {
             self.editor.set_text(text);
             self.editor.driver(font_ctx, layout_ctx).refresh_layout();
+            self.layout_dirty = false;
+        } else if self.layout_dirty {
+            self.editor.driver(font_ctx, layout_ctx).refresh_layout();
+            self.layout_dirty = false;
+        }
+    }
+
+    /// pyro: updates the editor's raw text without running Parley shaping/layout yet.
+    /// Returns `true` if the text changed and `layout_dirty` was set.
+    pub fn set_text_deferred(&mut self, text: &str) -> bool {
+        if self.editor.text() != text {
+            self.editor.set_text(text);
+            self.layout_dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// pyro: shapes the editor layout if a deferred text update left it dirty.
+    pub fn ensure_layout(
+        &mut self,
+        font_ctx: &mut FontContext,
+        layout_ctx: &mut LayoutContext<TextBrush>,
+    ) {
+        if self.layout_dirty {
+            self.editor.driver(font_ctx, layout_ctx).refresh_layout();
+            self.layout_dirty = false;
         }
     }
 
@@ -1246,5 +1277,22 @@ mod tests {
             BlitzImeEvent::Commit("text".into()),
         );
         assert_eq!(input.editor.text(), "text");
+    }
+
+    #[test]
+    fn deferred_text_update_shapes_on_ensure_layout() {
+        let mut font_ctx = FontContext::new();
+        let mut layout_ctx = LayoutContext::new();
+        let mut input = TextInputData::new(false);
+        assert!(!input.layout_dirty);
+        assert!(!input.set_text_deferred(""));
+        assert!(!input.layout_dirty);
+        assert!(input.set_text_deferred("hello"));
+        assert!(input.layout_dirty);
+        assert_eq!(input.editor.raw_text(), "hello");
+        assert!(input.editor.try_layout().is_none());
+        input.ensure_layout(&mut font_ctx, &mut layout_ctx);
+        assert!(!input.layout_dirty);
+        assert!(input.editor.try_layout().is_some());
     }
 }

@@ -236,6 +236,11 @@ impl BaseDocument {
 
         // Single-line inputs scroll their text horizontally, multi-line inputs vertically.
         node.element_data()?.text_input_data()?;
+        let dirty = node.element_data().and_then(|e| e.text_input_data()).is_some_and(|t| t.layout_dirty);
+        if dirty {
+            self.flush_text_input_layouts();
+        }
+        let node = self.nodes.get_mut(node_id)?;
         let content_box_width = node.final_layout().content_box_width();
         let content_box_height = node.final_layout().content_box_height();
         let input = node

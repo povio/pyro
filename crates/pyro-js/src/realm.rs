@@ -571,6 +571,12 @@ pub(crate) struct RealmInner {
     compile_hooks: RefCell<Option<[Persistent; 2]>>,
     /// Whether each class's members are installed in this realm.
     populated: RefCell<Vec<bool>>,
+    /// Whether each class's JS constructor / interface object has been created.
+    interface_created: RefCell<Vec<bool>>,
+    /// Recursion guard while `defineExposed` replaces a `CustomValue` on `global`.
+    defining_exposed: Cell<Option<ClassId>>,
+    /// Global class chain ids whose interface prototypes use `immutable_proto_class`.
+    immutable_chain_ids: RefCell<Vec<ClassId>>,
     /// Prototype members to delete when a lazy class is first populated.
     deferred_proto_deletes: RefCell<Vec<(ClassId, &'static [&'static str])>>,
     identity: RefCell<rustc_hash::FxHashMap<IdentityKey, sys::JSWeakRef>>,
@@ -783,6 +789,15 @@ impl RealmInner {
     /// functions, 2 interface objects); an error once disposed, and for a
     /// prototype not made yet (`materialize`).
     fn interface_object<'s>(&self, scope: &Scope<'s>, list: usize, id: ClassId) -> JsResult<Value<'s>> {
+        if list != 0
+            && self
+                .interface_created
+                .borrow()
+                .get(id as usize)
+                .is_some_and(|&created| !created)
+        {
+            ensure_interface_created(scope, id)?;
+        }
         let lists = self.interfaces.borrow();
         let lists = lists.as_ref().ok_or(JsError::ContextDestroyed)?;
         if id as usize >= self.populated.borrow().len() {
@@ -921,6 +936,9 @@ impl RealmInner {
         self.interfaces.borrow_mut().take();
         self.compile_hooks.borrow_mut().take();
         self.populated.borrow_mut().clear();
+        self.interface_created.borrow_mut().clear();
+        self.defining_exposed.set(None);
+        self.immutable_chain_ids.borrow_mut().clear();
         self.deferred_proto_deletes.borrow_mut().clear();
         self.helpers.borrow_mut().take();
         self.helper_cache.borrow_mut().clear();
@@ -1808,7 +1826,10 @@ impl<'s> Scope<'s> {
 
     /// Evaluates a static internal script using thread-cached `JSStringRef` atoms
     /// for both source and URL, avoiding re-allocating and copying the source per realm.
-    fn eval_static(&self, source: &'static str, url: &'static str) -> JsResult<Value<'s>> {
+    pub fn eval_static(&self, source: &'static str, url: &'static str) -> JsResult<Value<'s>> {
+        if self.realm.engine.bytecode_cache_for(source.len()).is_some() {
+            return self.eval(source, Some(url), 1);
+        }
         let tls = crate::engine::callback_tls();
         let _pool = crate::autorelease::Pool::new_with(tls);
         let _entry = crate::engine::EntryGuard::enter_with(self.ctx, tls);
@@ -4020,6 +4041,9 @@ fn allocate(engine: &Rc<EngineInner>, options: RealmOptions) -> JsResult<Realm> 
         interfaces: RefCell::new(None),
         compile_hooks: RefCell::new(None),
         populated: RefCell::new(Vec::new()),
+        interface_created: RefCell::new(Vec::new()),
+        defining_exposed: Cell::new(None),
+        immutable_chain_ids: RefCell::new(Vec::new()),
         deferred_proto_deletes: RefCell::new(Vec::new()),
         identity: RefCell::new(rustc_hash::FxHashMap::default()),
         shared_strings: RefCell::new(rustc_hash::FxHashMap::default()),
@@ -4165,31 +4189,9 @@ fn install_classes(scope: &Scope<'_>, object_proto: Value<'_>) -> JsResult<()> {
     let realm = scope.realm;
     let reg = realm.engine.classes.borrow();
     let global = scope.global();
-    let install = realm.helper(scope, "installInterfaces")?;
     let populate = make_native_fn(scope, "populate", populate_tramp);
     let keys = MemberKeys::new(Some(realm));
     let n = reg.classes.len();
-    // One call into JavaScript for all classes: per-class calls cost a VM
-    // entry each, which dominated realm creation. The class table is the
-    // registry's, kept as it registers classes: one string of names and
-    // one Int32Array (`ClassRegistry::spec_names`).
-    let (spec_names, spec_data) = reg.spec();
-    let names = scope.string(spec_names);
-    let data = scope.int32_array(spec_data)?;
-    // Filled in one JSObjectMakeArray call: the Vec on this stack keeps
-    // each new function alive without per-element JSObjectSetPropertyAtIndex.
-    let mut natives_raw = Vec::with_capacity(n);
-    for info in reg.classes.iter() {
-        let native = match info.def.constructor {
-            Some(c) => {
-                make_member_fn(scope.ctx, &realm.engine, reg.member, c, None, info.name, info.def.ctor_length, &keys)?
-                    .raw as sys::JSValueRef
-            }
-            None => scope.null().raw,
-        };
-        natives_raw.push(native);
-    }
-    let natives = raw_array(scope, &natives_raw)?;
     let global_chain = realm.global_class.map(|gid| {
         let mut chain = vec![gid];
         while let Some(p) = reg.classes[*chain.last().expect("non-empty") as usize].parent {
@@ -4199,18 +4201,69 @@ fn install_classes(scope: &Scope<'_>, object_proto: Value<'_>) -> JsResult<()> {
         chain
     });
     let spi = sys::spi::get();
-    let immutable_chain = if spi.set_global_proxy_refuses_prevent_extensions.is_some()
-        && spi.set_named_properties_chain.is_some()
-    {
-        let ids: Vec<i32> = global_chain.iter().flatten().map(|&id| id as i32).collect();
-        scope.int32_array(&ids)?.value()
+    let target = realm.global_target.get();
+    let use_lazy = spi.set_custom_value.is_some()
+        && spi.throw_exception.is_some()
+        && !target.is_null()
+        && n <= crate::accessors::CLASS_SLOTS;
+    let immutable_chain_ids: Vec<ClassId> =
+        if spi.set_global_proxy_refuses_prevent_extensions.is_some() && spi.set_named_properties_chain.is_some() {
+            global_chain.iter().flatten().copied().collect()
+        } else {
+            Vec::new()
+        };
+    *realm.immutable_chain_ids.borrow_mut() = immutable_chain_ids.clone();
+    let result = if use_lazy {
+        let init = realm.helper(scope, "initLazyInterfaces")?;
+        let custom_value = spi.set_custom_value.expect("checked in use_lazy");
+        for (i, info) in reg.classes.iter().enumerate() {
+            if info.def.exposed {
+                let ok = unsafe {
+                    custom_value(
+                        scope.ctx,
+                        target,
+                        crate::string::atom_raw(info.name),
+                        Some(crate::accessors::CLASS_GETTERS[i]),
+                        None,
+                        sys::kJSPropertyAttributeDontEnum,
+                    )
+                };
+                debug_assert!(ok, "JSObjectSetCustomValue failed for {}", info.name);
+            }
+        }
+        *realm.interface_created.borrow_mut() = vec![false; n];
+        init.call(None, &[object_proto, populate.value()])?
     } else {
-        scope.int32_array(&[])?.value()
+        let install = realm.helper(scope, "installInterfaces")?;
+        // One call into JavaScript for all classes: per-class calls cost a VM
+        // entry each, which dominated realm creation. The class table is the
+        // registry's, kept as it registers classes: one string of names and
+        // one Int32Array (`ClassRegistry::spec_names`).
+        let (spec_names, spec_data) = reg.spec();
+        let names = scope.string(spec_names);
+        let data = scope.int32_array(spec_data)?;
+        // Filled in one JSObjectMakeArray call: the Vec on this stack keeps
+        // each new function alive without per-element JSObjectSetPropertyAtIndex.
+        let mut natives_raw = Vec::with_capacity(n);
+        for info in reg.classes.iter() {
+            let native = match info.def.constructor {
+                Some(c) => {
+                    make_member_fn(scope.ctx, &realm.engine, reg.member, c, None, info.name, info.def.ctor_length, &keys)?
+                        .raw as sys::JSValueRef
+                }
+                None => scope.null().raw,
+            };
+            natives_raw.push(native);
+        }
+        let natives = raw_array(scope, &natives_raw)?;
+        let immutable_ids: Vec<i32> = immutable_chain_ids.iter().map(|&id| id as i32).collect();
+        let immutable_chain = scope.int32_array(&immutable_ids)?.value();
+        *realm.interface_created.borrow_mut() = vec![true; n];
+        install.call(
+            None,
+            &[names, data.value(), natives.value(), object_proto, global.value(), populate.value(), immutable_chain],
+        )?
     };
-    let result = install.call(
-        None,
-        &[names, data.value(), natives.value(), object_proto, global.value(), populate.value(), immutable_chain],
-    )?;
     let result = result.as_object().expect("installInterfaces result");
     let lists: Vec<Object<'_>> = (0..3)
         .map(|k| result.get_index(k).map(|v| v.as_object().expect("installInterfaces list")))
@@ -4466,14 +4519,110 @@ fn install_classes(scope: &Scope<'_>, object_proto: Value<'_>) -> JsResult<()> {
         }
     }
     // Eagerly populate core DOM interfaces that were installed directly without
-    // a lazy `Proxy` wrapper (`SPEC_EAGER`) so their prototypes and static
-    // constants (`Node.ELEMENT_NODE`, `Element.prototype`, etc.) are ready
-    // before any script runs.
-    let eager_ids = realm.engine.classes.borrow().eager_ids.clone();
-    for id in eager_ids {
-        populate_class(scope, id)?;
+    // a lazy `Proxy` wrapper (`SPEC_EAGER`) when not using lazy custom values.
+    if !use_lazy {
+        let eager_ids = realm.engine.classes.borrow().eager_ids.clone();
+        for id in eager_ids {
+            populate_class(scope, id)?;
+        }
     }
     Ok(())
+}
+
+/// Ensures the JS constructor / interface object (and its parent chain) exists
+/// in `realm.interfaces` for `id`.
+pub(crate) fn ensure_interface_created<'s>(scope: &Scope<'s>, id: ClassId) -> JsResult<Value<'s>> {
+    let realm = scope.realm;
+    let chain = {
+        let reg = realm.engine.classes.borrow();
+        let created = realm.interface_created.borrow();
+        if created.get(id as usize).copied().unwrap_or(true) {
+            return realm.interface_object(scope, 2, id);
+        }
+        let mut chain = Vec::new();
+        let mut c = Some(id);
+        while let Some(cur) = c {
+            if created.get(cur as usize).copied().unwrap_or(true) {
+                break;
+            }
+            chain.push(cur);
+            c = reg.classes[cur as usize].parent;
+        }
+        chain.reverse();
+        chain
+    };
+    let keys = MemberKeys::new(Some(realm));
+    let ensure = realm.cached_helper(scope, "ensureInterface")?;
+    for c in chain {
+        let (name, parent, ctor_length, flags, ctor, member_class, eager) = {
+            let reg = realm.engine.classes.borrow();
+            let info = reg.classes.get(c as usize).ok_or(JsError::Type("unknown class".into()))?;
+            let d = &info.def;
+            let eager = crate::class::is_eager_dom_interface(info.name);
+            let flags = reg.spec().1[c as usize * crate::class::SPEC_STRIDE + 2];
+            (
+                info.name,
+                info.parent.map_or(-1, |p| p as i32),
+                d.ctor_length,
+                flags,
+                d.constructor,
+                reg.member,
+                eager,
+            )
+        };
+        let native = match ctor {
+            Some(f) => make_member_fn(scope.ctx, &realm.engine, member_class, f, None, name, ctor_length, &keys)?.value(),
+            None => scope.null(),
+        };
+        let is_immutable = realm.immutable_chain_ids.borrow().contains(&c);
+        let js_name =
+            unsafe { Value::from_raw(scope.ctx, sys::JSValueMakeString(scope.ctx, crate::string::atom_raw(name))) };
+        ensure.call(
+            None,
+            &[
+                scope.number(f64::from(c)),
+                js_name,
+                scope.number(f64::from(parent)),
+                scope.number(f64::from(ctor_length)),
+                scope.number(f64::from(flags)),
+                native,
+                scope.boolean(is_immutable),
+            ],
+        )?;
+        realm.interface_created.borrow_mut()[c as usize] = true;
+        if eager {
+            populate_class(scope, c)?;
+        }
+    }
+    realm.interface_object(scope, 2, id)
+}
+
+/// Materializes a lazy exposed WebIDL interface property on `globalThis` upon first
+/// read (or `Object.getOwnPropertyDescriptor`) and replaces the custom value with a
+/// plain configurable, writable, non-enumerable data property.
+pub(crate) fn read_exposed_class_interface(scope: &Scope<'_>, id: ClassId) -> JsResult<sys::JSValueRef> {
+    let realm = scope.realm;
+    if realm.defining_exposed.get() == Some(id) {
+        return Ok(realm.interface_object(scope, 2, id)?.raw);
+    }
+    let ctor = ensure_interface_created(scope, id)?;
+    let name = {
+        let reg = realm.engine.classes.borrow();
+        reg.classes.get(id as usize).ok_or(JsError::Type("unknown class".into()))?.name
+    };
+    struct DefiningGuard<'a>(&'a RealmInner, Option<ClassId>);
+    impl Drop for DefiningGuard<'_> {
+        fn drop(&mut self) {
+            self.0.defining_exposed.set(self.1);
+        }
+    }
+    let prev = realm.defining_exposed.replace(Some(id));
+    let _guard = DefiningGuard(realm, prev);
+    let js_name = unsafe { Value::from_raw(scope.ctx, sys::JSValueMakeString(scope.ctx, crate::string::atom_raw(name))) };
+    realm
+        .cached_helper(scope, "defineExposed")?
+        .call(None, &[scope.global().value(), js_name, ctor])?;
+    Ok(ctor.raw)
 }
 
 fn raw_array<'s>(scope: &Scope<'s>, items: &[sys::JSValueRef]) -> JsResult<Object<'s>> {
@@ -4607,6 +4756,7 @@ fn materialize(scope: &Scope<'_>, id: ClassId) -> JsResult<()> {
     if realm.protos.borrow().get(id as usize).is_some_and(|p| !p.is_null()) {
         return Ok(());
     }
+    ensure_interface_created(scope, id)?;
     let proto = realm.cached_helper(scope, "materialize")?.call(None, &[scope.number(f64::from(id))])?;
     // Kept alive by the protected prototype list, where `materialize` put it.
     if let Some(slot) = realm.protos.borrow_mut().get_mut(id as usize) {
@@ -5563,5 +5713,62 @@ mod tests {
             );
             assert_eq!(super::module_prefix(url), expected, "{url:?}");
         }
+    }
+
+    struct LazyFoo;
+    impl crate::JsClass for LazyFoo {
+        const NAME: &'static str = "LazyFoo";
+        type Data = ();
+        type Parent = crate::NoParent;
+        fn define(def: &mut crate::ClassDef<Self>) {
+            def.constructor(0, |s, target, _| s.wrap_new::<Self>((), target, None));
+        }
+    }
+    struct LazyBar;
+    impl crate::JsClass for LazyBar {
+        const NAME: &'static str = "LazyBar";
+        type Data = ();
+        type Parent = crate::NoParent;
+        fn define(_def: &mut crate::ClassDef<Self>) {}
+    }
+    struct LazyBaz;
+    impl crate::JsClass for LazyBaz {
+        const NAME: &'static str = "LazyBaz";
+        type Data = ();
+        type Parent = crate::NoParent;
+        fn define(_def: &mut crate::ClassDef<Self>) {}
+    }
+
+    #[test]
+    fn lazy_exposed_interfaces_behave_as_data_properties() {
+        let engine = crate::Engine::new().unwrap();
+        engine.register::<LazyFoo>();
+        engine.register::<LazyBar>();
+        engine.register::<LazyBaz>();
+        let realm = engine.create_realm(Default::default()).unwrap();
+        let s = realm.scope().unwrap();
+        let ok = s
+            .eval(
+                "(() => {
+                    if (!('LazyFoo' in globalThis)) throw new Error('missing in globalThis');
+                    if (!Object.getOwnPropertyNames(globalThis).includes('LazyFoo')) throw new Error('missing ownPropName');
+                    if (Object.keys(globalThis).includes('LazyFoo')) throw new Error('unexpectedly enumerable');
+                    const d = Object.getOwnPropertyDescriptor(globalThis, 'LazyFoo');
+                    if (!d || !('value' in d) || d.get || d.set) throw new Error('not a data descriptor');
+                    if (!d.writable || d.enumerable || !d.configurable) throw new Error('wrong attributes');
+                    const a = globalThis.LazyFoo;
+                    const b = LazyFoo;
+                    if (a !== b || a !== d.value) throw new Error('identity mismatch');
+                    globalThis.LazyBar = 123;
+                    if (globalThis.LazyBar !== 123) throw new Error('overwrite before first read failed');
+                    if (!delete globalThis.LazyBaz) throw new Error('delete before first read failed');
+                    if ('LazyBaz' in globalThis) throw new Error('still present after delete');
+                    return true;
+                })()",
+                None,
+                1,
+            )
+            .unwrap();
+        assert!(ok.to_bool());
     }
 }

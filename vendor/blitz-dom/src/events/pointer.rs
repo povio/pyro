@@ -316,6 +316,10 @@ pub(crate) fn handle_pointermove<F: FnMut(DomEvent)>(
         return changed;
     }
 
+    if doc.nodes[target].element_data().is_some_and(|el| el.text_input_data().is_some()) {
+        doc.flush_text_input_layouts();
+    }
+
     let node = &mut doc.nodes[target];
     let Some(el) = node.data.downcast_element_mut() else {
         // Handle text selection extension for non-element nodes
@@ -440,6 +444,9 @@ pub(crate) fn handle_pointerdown(
     // This may differ from `target` for anonymous blocks (which are layout children
     // but not DOM children), so we use the hit result for text selection.
     let actual_target = hit.node_id;
+    if doc.nodes[actual_target].element_data().is_some_and(|el| el.text_input_data().is_some()) {
+        doc.flush_text_input_layouts();
+    }
 
     // Check what kind of element we're dealing with and extract needed info
     enum ClickTarget {

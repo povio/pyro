@@ -16,6 +16,7 @@ use std::path::PathBuf;
 /// registration order. pyro-browser's `accessor_slots_fit_the_registry` test fails on overflow.
 /// Slot numbers are u16.
 const SLOTS: usize = 8192;
+const CLASS_SLOTS: usize = 1024;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -28,6 +29,7 @@ fn main() {
     };
     let mut out = String::new();
     writeln!(out, "pub(crate) const SLOTS: usize = {SLOTS};").unwrap();
+    writeln!(out, "pub(crate) const CLASS_SLOTS: usize = {CLASS_SLOTS};").unwrap();
     for i in 0..SLOTS {
         writeln!(
             out,
@@ -40,12 +42,26 @@ fn main() {
         )
         .unwrap();
     }
+    for i in 0..CLASS_SLOTS {
+        writeln!(
+            out,
+            "unsafe extern \"{abi}\" fn cg{i}(ctx: sys::JSContextRef, this: sys::JSValueRef, uid: *const c_void) -> sys::JSValueRef {{ unsafe {{ custom_class_getter_dispatch({i}, ctx, this, uid) }} }}"
+        )
+        .unwrap();
+    }
     let getters: Vec<String> = (0..SLOTS).map(|i| format!("g{i}")).collect();
     let setters: Vec<String> = (0..SLOTS).map(|i| format!("s{i}")).collect();
+    let class_getters: Vec<String> = (0..CLASS_SLOTS).map(|i| format!("cg{i}")).collect();
     writeln!(out, "pub(crate) static GETTERS: [sys::spi::JSCustomGetterCallback; SLOTS] = [{}];", getters.join(", "))
         .unwrap();
     writeln!(out, "pub(crate) static SETTERS: [sys::spi::JSCustomSetterCallback; SLOTS] = [{}];", setters.join(", "))
         .unwrap();
+    writeln!(
+        out,
+        "pub(crate) static CLASS_GETTERS: [sys::spi::JSCustomGetterCallback; CLASS_SLOTS] = [{}];",
+        class_getters.join(", ")
+    )
+    .unwrap();
     let path = PathBuf::from(env::var("OUT_DIR").unwrap()).join("accessor_trampolines.rs");
     fs::write(path, out).unwrap();
 }

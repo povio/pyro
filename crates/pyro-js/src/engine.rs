@@ -343,6 +343,7 @@ const RELEASE_CEILING_FACTOR: u64 = 4;
 /// `PYRO_RELEASE_PUT_OFF=<closes>` overrides it (benchmark
 /// comparison).
 const RELEASE_PUT_OFF_CLOSES: u32 = 1;
+const NAVIGATION_PUT_OFF_LIMIT: u32 = 7;
 
 impl ReleaseGate {
     fn new(growth: (u64, u64)) -> ReleaseGate {
@@ -403,12 +404,17 @@ impl ReleaseGate {
     /// Whether a close past the gate collects at once: past the ceiling, or
     /// after as many closes left theirs waiting with no idle moment since.
     /// Otherwise it counts as one more.
-    fn collect_due_now(&self, footprint: Option<u64>) -> bool {
-        if self.past_ceiling(footprint) || self.put_off.get() >= self.put_off_limit {
+    fn collect_due_now_with(&self, footprint: Option<u64>, limit: u32) -> bool {
+        if self.past_ceiling(footprint) || self.put_off.get() >= limit {
             return true;
         }
         self.put_off.set(self.put_off.get() + 1);
         false
+    }
+
+    #[cfg(test)]
+    fn collect_due_now(&self, footprint: Option<u64>) -> bool {
+        self.collect_due_now_with(footprint, self.put_off_limit)
     }
 
     /// Leaves a collection pending only when one is due (without a
@@ -1623,6 +1629,19 @@ impl Engine {
     }
 
     pub fn release_closed(&self) {
+        self.release_with_limit(self.inner.release_gate.put_off_limit);
+    }
+
+    /// Variant of [`Engine::release_closed`] for top-level document navigations:
+    /// allows up to `NAVIGATION_PUT_OFF_LIMIT` closes past the growth gate before
+    /// running a synchronous full GC during `commit_document` (still collects
+    /// immediately past the ceiling or during idle `settle`).
+    pub fn release_navigated(&self) {
+        let limit = self.inner.release_gate.put_off_limit.max(NAVIGATION_PUT_OFF_LIMIT);
+        self.release_with_limit(limit);
+    }
+
+    fn release_with_limit(&self, put_off_limit: u32) {
         if self.inner.release_gate.exiting.get()
             || std::env::var("PYRO_RELEASE_ON_CLOSE").is_ok_and(|v| v == "0")
         {
@@ -1630,7 +1649,7 @@ impl Engine {
         }
         let gate = &self.inner.release_gate;
         let footprint = process_footprint();
-        if gate.should_collect(footprint) && gate.collect_due_now(footprint) {
+        if gate.should_collect(footprint) && gate.collect_due_now_with(footprint, put_off_limit) {
             self.settle();
         } else {
             // The allocator's cheap pass only: the thread's delayed frees

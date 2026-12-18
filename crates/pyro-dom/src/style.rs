@@ -836,6 +836,8 @@ pub struct StyleEngine {
     /// ([`crate::gecko_only`]), for an observation stamp.
     /// for the [`StyleEngine::author_sheets_key`] they were parsed at.
     gecko_rules: RefCell<Option<(AuthorSheetsKey, Rc<Vec<crate::gecko_only::Rule>>)>>,
+    /// Cached result of [`StyleEngine::any_author_sheet_has_layout_resource`].
+    layout_resources_cache: RefCell<Option<(AuthorSheetsKey, bool)>>,
     /// The animation and transition rules of the sheets ([`crate::timing`]),
     /// for the [`StyleEngine::author_sheets_key`] (and the unregistered
     /// `<style>` elements, with their text revisions) they were read at.
@@ -944,6 +946,7 @@ impl StyleEngine {
             external_syncing: Cell::new(false),
             active_styled: Cell::new(true),
             gecko_rules: RefCell::new(None),
+            layout_resources_cache: RefCell::new(None),
             timing_rules: RefCell::new(None),
             timing_sheet_cache: RefCell::new(None),
             unregistered: RefCell::new(None),
@@ -3220,6 +3223,26 @@ impl StyleEngine {
         Some(crate::gecko_only::value(dom, &rules, el, name, &inline))
     }
 
+    /// Whether any active author or constructed sheet references layout-dependent resources
+    /// (`url(`, `image-set(`, `@import`, `@font-face`, `sticky`, `scroll-`, or `transition`),
+    /// cached per [`StyleEngine::author_sheets_key`].
+    pub fn any_author_sheet_has_layout_resource(&self, dom: &Dom) -> bool {
+        let key = self.author_sheets_key(dom);
+        if let Some((at, has)) = &*self.layout_resources_cache.borrow() {
+            if *at == key {
+                return *has;
+            }
+        }
+        let mut found = false;
+        self.for_each_author_sheet(dom, &mut |css| {
+            if !found && sheet_has_layout_resource(css) {
+                found = true;
+            }
+        });
+        *self.layout_resources_cache.borrow_mut() = Some((key, found));
+        found
+    }
+
     /// Resolve an SVG DOM font or viewport unit from the element's current computed
     /// font and writing mode. A detached SVGLength uses the initial style.
     pub fn svg_relative_unit(&self, dom: &Dom, el: Option<NodeId>, unit: &str) -> f64 {
@@ -3652,4 +3675,75 @@ fn link_not_stylesheet(dom: &Dom, owner: NodeId) -> bool {
                 // it is set: nothing waits for the loader to drop it.
                 || e.attr("disabled").is_some())
     })
+}
+
+fn sheet_has_layout_resource(css: &str) -> bool {
+    let b = css.as_bytes();
+    let len = b.len();
+    let mut i = 0;
+    while i + 4 <= len {
+        match b[i] | 0x20 {
+            b'u' if b[i..i + 4].eq_ignore_ascii_case(b"url(") => return true,
+            b's' if (i + 6 <= len && b[i..i + 6].eq_ignore_ascii_case(b"sticky"))
+                || (i + 7 <= len && b[i..i + 7].eq_ignore_ascii_case(b"scroll-")) =>
+            {
+                return true;
+            }
+            b'i' if i + 10 <= len && b[i..i + 10].eq_ignore_ascii_case(b"image-set(") => {
+                return true;
+            }
+            b't' if i + 10 <= len && b[i..i + 10].eq_ignore_ascii_case(b"transition") => {
+                return true;
+            }
+            _ if b[i] == b'@'
+                && ((i + 7 <= len && b[i..i + 7].eq_ignore_ascii_case(b"@import"))
+                    || (i + 10 <= len && b[i..i + 10].eq_ignore_ascii_case(b"@font-face"))) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg(test)]
+mod layout_resource_tests {
+    use super::*;
+
+    #[test]
+    fn detects_layout_resource_keywords_case_insensitively() {
+        assert!(!sheet_has_layout_resource("body { color: red; margin: 4px; }"));
+        assert!(!sheet_has_layout_resource("/* tiny */ div > span { display: flex; }"));
+        assert!(sheet_has_layout_resource("div { background: URL(a.png); }"));
+        assert!(sheet_has_layout_resource("div { position: Sticky; }"));
+        assert!(sheet_has_layout_resource(".x { scroll-snap-type: y mandatory; }"));
+        assert!(sheet_has_layout_resource("a { background-image: image-set('a.png' 1x); }"));
+        assert!(sheet_has_layout_resource("@IMPORT 'x.css';"));
+        assert!(sheet_has_layout_resource("@Font-Face { font-family: A; }"));
+        assert!(sheet_has_layout_resource("div { Transition: opacity 1s; }"));
+    }
+
+    #[test]
+    fn caches_and_invalidates_author_sheet_layout_resources() {
+        let mut dom = Dom::new();
+        let doc = dom.create_document(crate::node::DocumentKind::Html, "https://example.test/");
+        let html = dom.create_element(doc, "html").unwrap();
+        let style_el = dom.create_element(doc, "style").unwrap();
+        let txt = dom.create_text(doc, "body { color: black; }").unwrap();
+        dom.append_child(style_el, txt).unwrap();
+        dom.append_child(html, style_el).unwrap();
+        dom.append_child(doc, html).unwrap();
+
+        let mut style = StyleEngine::new(doc);
+        style.add_sheet(style_el, SheetSource::StyleElement);
+        assert!(!style.any_author_sheet_has_layout_resource(&dom));
+        // Second call hits cache.
+        assert!(!style.any_author_sheet_has_layout_resource(&dom));
+
+        // Mutating style text bumps text_revision and invalidates cache.
+        dom.set_char_data(txt, "body { background: url(bg.png); }").unwrap();
+        assert!(style.any_author_sheet_has_layout_resource(&dom));
+    }
 }
