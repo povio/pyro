@@ -83,5 +83,22 @@
       "mutate2k": 1.8,
       "pdfAvoid": 3.7201
     }
+  },
+  {
+    "sha": "1bd2983ffb87da9b14473df10e09030487c4e8fe",
+    "shortSha": "1bd2983ff",
+    "date": "2026-12-18T06:27:20+01:00",
+    "subject": "perf: defer paint-only input shaping, lazy WebIDL interfaces, and nav GC amortization (#570)",
+    "host": "Ubuntu 24.04.5 LTS x64 (4 CPUs, AMD EPYC 7763 64-Core Processor)",
+    "event": "push",
+    "runId": "50232361207",
+    "keyMetrics": {
+      "dom2k": 12.818,
+      "targetLifecycle": 1.004,
+      "pwFlow": 30.1404,
+      "getByRole": 0.13,
+      "mutate2k": 2.27,
+      "pdfAvoid": 4.2669
+    }
   }
 ]
