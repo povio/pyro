@@ -327,3 +327,109 @@ fn security_policies_and_immutability() {
 
     assert_ok(&env.run(&["--session", sess, "close"]), "close");
 }
+
+#[test]
+fn cli_global_flags_version_help_and_broken_pipe() {
+    let env = TestEnv::new("cli-flags");
+
+    // #583: -V, global flags before version/help, --json version, concise unknown command
+    let v_short = assert_ok(&env.run(&["-V"]), "-V");
+    assert!(v_short.contains("pyro "), "unexpected -V: {v_short}");
+
+    let v_after_global = assert_ok(
+        &env.run(&["--session", "s1", "--json", "version"]),
+        "--session s1 --json version",
+    );
+    let vj: Value = serde_json::from_str(&v_after_global).unwrap();
+    assert!(vj["version"].as_str().is_some(), "missing version in JSON: {vj}");
+
+    let help_after_global = assert_ok(
+        &env.run(&["-s", "s1", "--help"]),
+        "-s s1 --help",
+    );
+    assert!(help_after_global.contains("usage: pyro"));
+
+    let unknown = env.run(&["nonexistent-cmd"]);
+    assert_eq!(unknown.status.code(), Some(2));
+    let err = stderr_str(&unknown);
+    assert!(err.contains("unknown command 'nonexistent-cmd'"), "err: {err}");
+    assert!(err.lines().count() <= 3, "expected concise error, got: {err}");
+
+    // #574: run-js rejects unknown -* flags unless after --
+    let bad_flag = env.run(&["run-js", "--not-a-flag"]);
+    assert_eq!(bad_flag.status.code(), Some(2));
+    assert!(stderr_str(&bad_flag).contains("unexpected argument --not-a-flag"));
+
+    // #584: broken pipe on --help exits 0 without panic
+    let mut child = Command::new(pyro_bin())
+        .arg("--help")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "broken pipe should exit 0, got {:?}, stderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn fence_session_locked_and_init_mismatch_warnings() {
+    let base = start_test_server();
+    let env = TestEnv::new("fence-lock");
+    let sess = "fl1";
+
+    // #585: start session with --fence; subsequent command without --fence must still fence.
+    assert_ok(
+        &env.run(&["-s", sess, "--fence", "--viewport", "800x600", "open", &base]),
+        "open with --fence",
+    );
+    let fenced = assert_ok(&env.run(&["-s", sess, "get", "text", "h1"]), "fenced without flag");
+    assert!(
+        fenced.contains("<<<untrusted-page-content-"),
+        "expected session-locked fence, got: {fenced}"
+    );
+    assert!(fenced.contains("Login Form"));
+
+    // #574: mismatched --viewport / --proxy on running session emits warning to stderr.
+    let mismatch = env.run(&["-s", sess, "--viewport", "1024x768", "get", "url"]);
+    assert!(mismatch.status.success());
+    let err = stderr_str(&mismatch);
+    assert!(
+        err.contains("warning:") && err.contains("--viewport"),
+        "expected mismatch warning, got: {err}"
+    );
+
+    assert_ok(&env.run(&["-s", sess, "close"]), "close");
+}
+
+#[test]
+fn daemon_init_stdin_hides_credentials_and_reports_errors() {
+    let env = TestEnv::new("init-stdin");
+    let sess = "cred1";
+
+    // #575: proxy credentials passed via --proxy are sent over stdin, not argv,
+    // and daemon starts cleanly for about:blank / eval.
+    let out = assert_ok(
+        &env.run(&[
+            "-s",
+            sess,
+            "--proxy",
+            "http://alice:supersecret@127.0.0.1:19999",
+            "js",
+            "1 + 2",
+        ]),
+        "js with proxy credentials",
+    );
+    assert_eq!(out, "3");
+    assert_ok(&env.run(&["-s", sess, "close"]), "close");
+
+    // #575: invalid --init-stdin exits 2 cleanly.
+    let bad = env.run_stdin(&["__daemon", "--init-stdin"], "{not-json");
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(stderr_str(&bad).contains("invalid init config"));
+}

@@ -14,8 +14,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::protocol::{
-    CommandRequest, CommandResponse, SecurityConfig, SessionInitConfig, SessionMeta,
-    PROTOCOL_VERSION,
+    CommandRequest, CommandResponse, ExplicitInitOptions, SecurityConfig, SessionInitConfig,
+    SessionMeta, PROTOCOL_VERSION,
 };
 use crate::security::fence_untrusted;
 
@@ -63,10 +63,31 @@ pub struct OutputOptions {
     pub fence: bool,
 }
 
+pub(crate) fn write_stdout_line(line: impl std::fmt::Display) {
+    let res = writeln!(std::io::stdout().lock(), "{line}");
+    if let Err(e) = res {
+        let code = if e.kind() == std::io::ErrorKind::BrokenPipe {
+            0
+        } else {
+            let _ = writeln!(std::io::stderr(), "pyro: stdout: {e}");
+            1
+        };
+        #[cfg(unix)]
+        // SAFETY: `_exit` terminates the process immediately without running
+        // destructors or atexit handlers.
+        unsafe {
+            libc::_exit(code);
+        }
+        #[cfg(not(unix))]
+        std::process::exit(code);
+    }
+}
+
 /// Send a command to the session daemon (auto-spawning it if needed) and print output.
 pub fn run_command(
     init: &SessionInitConfig,
     explicit_security: Option<SecurityConfig>,
+    explicit_init: Option<ExplicitInitOptions>,
     cmd: &str,
     args: Value,
     out_opts: &OutputOptions,
@@ -80,12 +101,9 @@ pub fn run_command(
         return match close_one(&init.session) {
             Ok(msg) => {
                 if out_opts.json {
-                    println!(
-                        "{}",
-                        json!({ "ok": true, "session": init.session, "text": msg })
-                    );
+                    write_stdout_line(json!({ "ok": true, "session": init.session, "text": msg }));
                 } else {
-                    println!("{msg}");
+                    write_stdout_line(&msg);
                 }
                 ExitCode::SUCCESS
             }
@@ -107,6 +125,7 @@ pub fn run_command(
         cmd: cmd.to_string(),
         args,
         explicit_security,
+        explicit_init,
         cwd,
         want_data: out_opts.json,
     };
@@ -175,11 +194,11 @@ pub fn list_sessions(out_opts: &OutputOptions) -> ExitCode {
     active.sort_by(|a, b| a.session.cmp(&b.session));
 
     if out_opts.json {
-        println!("{}", json!({ "ok": true, "sessions": active }));
+        write_stdout_line(json!({ "ok": true, "sessions": active }));
         return ExitCode::SUCCESS;
     }
     if active.is_empty() {
-        println!("(no active sessions)");
+        write_stdout_line("(no active sessions)");
     } else {
         for s in active {
             let prof = s
@@ -187,7 +206,10 @@ pub fn list_sessions(out_opts: &OutputOptions) -> ExitCode {
                 .as_deref()
                 .map(|p| format!(" [profile={p}]"))
                 .unwrap_or_default();
-            println!("{} (pid {}){} — {}", s.session, s.pid, prof, s.url);
+            write_stdout_line(format_args!(
+                "{} (pid {}){} — {}",
+                s.session, s.pid, prof, s.url
+            ));
         }
     }
     ExitCode::SUCCESS
@@ -215,11 +237,15 @@ pub fn close_all(out_opts: &OutputOptions) -> ExitCode {
         }
     }
     if out_opts.json {
-        println!("{}", json!({ "ok": true, "closed": closed }));
+        write_stdout_line(json!({ "ok": true, "closed": closed }));
     } else if closed.is_empty() {
-        println!("No active sessions to close.");
+        write_stdout_line("No active sessions to close.");
     } else {
-        println!("Closed {} session(s): {}", closed.len(), closed.join(", "));
+        write_stdout_line(format_args!(
+            "Closed {} session(s): {}",
+            closed.len(),
+            closed.join(", ")
+        ));
     }
     ExitCode::SUCCESS
 }
@@ -238,6 +264,7 @@ fn close_one(session_name: &str) -> Result<String, String> {
                 cmd: "close".into(),
                 args: Value::Null,
                 explicit_security: None,
+                explicit_init: None,
                 cwd: None,
                 want_data: false,
             };
@@ -296,11 +323,10 @@ fn connect_or_spawn(init: &SessionInitConfig) -> Result<UnixStream, String> {
 
     let mut cmd = Command::new(exe);
     cmd.arg("__daemon")
-        .arg("--init-json")
-        .arg(&init_json)
-        .stdin(Stdio::null())
+        .arg("--init-stdin")
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
 
     // Detach daemon into its own session so it survives shell exit / SIGHUP.
     #[cfg(unix)]
@@ -318,6 +344,12 @@ fn connect_or_spawn(init: &SessionInitConfig) -> Result<UnixStream, String> {
         .spawn()
         .map_err(|e| format!("spawn pyro daemon: {e}"))?;
 
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(init_json.as_bytes());
+        let _ = stdin.flush();
+    }
+    let mut child_stderr = child.stderr.take();
+
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut delay_ms = 1u64;
     let result = loop {
@@ -325,7 +357,16 @@ fn connect_or_spawn(init: &SessionInitConfig) -> Result<UnixStream, String> {
             break Ok(stream);
         }
         if let Ok(Some(status)) = child.try_wait() {
-            break Err(format!("pyro daemon exited early with status {status}"));
+            let mut err_msg = String::new();
+            if let Some(mut stderr) = child_stderr.take() {
+                let _ = std::io::Read::read_to_string(&mut stderr, &mut err_msg);
+            }
+            let err_msg = err_msg.trim();
+            if err_msg.is_empty() {
+                break Err(format!("pyro daemon exited early with status {status}"));
+            } else {
+                break Err(format!("pyro daemon exited early with status {status}: {err_msg}"));
+            }
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -367,11 +408,12 @@ fn send_request(stream: UnixStream, req: &CommandRequest) -> Result<CommandRespo
 }
 
 fn render_response(resp: &CommandResponse, out_opts: &OutputOptions) -> ExitCode {
+    for w in &resp.warnings {
+        eprintln!("pyro: warning: {w}");
+    }
+
     if out_opts.json {
-        println!(
-            "{}",
-            serde_json::to_string(resp).unwrap_or_else(|_| "{}".into())
-        );
+        write_stdout_line(serde_json::to_string(resp).unwrap_or_else(|_| "{}".into()));
         return ExitCode::from(resp.exit_code);
     }
 
@@ -382,27 +424,27 @@ fn render_response(resp: &CommandResponse, out_opts: &OutputOptions) -> ExitCode
     }
 
     if !resp.text.is_empty() {
-        if out_opts.fence && resp.untrusted {
-            println!("{}", fence_untrusted(&resp.text));
+        if (out_opts.fence || resp.fence) && resp.untrusted {
+            write_stdout_line(fence_untrusted(&resp.text));
         } else {
-            println!("{}", resp.text);
+            write_stdout_line(&resp.text);
         }
     }
     if let Some(ref modal) = resp.modal {
-        println!("[modal] {modal}");
+        write_stdout_line(format_args!("[modal] {modal}"));
     }
     for ev in &resp.events {
-        println!("[event] {ev}");
+        write_stdout_line(format_args!("[event] {ev}"));
     }
     for err in &resp.errors {
-        println!("[console error] {err}");
+        write_stdout_line(format_args!("[console error] {err}"));
     }
     ExitCode::from(resp.exit_code)
 }
 
 fn print_client_error(msg: &str, out_opts: &OutputOptions, code: u8) -> ExitCode {
     if out_opts.json {
-        println!("{}", json!({ "ok": false, "exitCode": code, "error": msg }));
+        write_stdout_line(json!({ "ok": false, "exitCode": code, "error": msg }));
     } else {
         eprintln!("pyro: {msg}");
     }

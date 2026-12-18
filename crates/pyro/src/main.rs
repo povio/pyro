@@ -209,11 +209,11 @@ usage: pyro <command> [options]
 
 commands:
   version                      print version and engine capabilities
-  run-js [--timeout-ms N] (-e CODE | FILE | -)
+  run-js [--timeout-ms N] [--proxy URL] [--proxy-bypass LIST] (-e CODE | FILE | -)
                                run JavaScript in an about:blank page until no
                                task, timer or request is left
   serve [--host H] [--port P]  CDP server (see `serve --help`)
-  fetch [--dump html|none] [--wait-ms N] [--timeout-ms N] [--bytecode-cache DIR] URL
+  fetch [--dump html|none] [--wait-ms N] [--timeout-ms N] [--bytecode-cache DIR] [--proxy URL] [--proxy-bypass LIST] URL
                                load a page (scripts run), dump the DOM after `load`.
                                --wait-ms N: after `load`, run until the page is
                                quiet (no task, timer or request in flight) or
@@ -291,40 +291,99 @@ fn main() -> ExitCode {
     if let Some(code) = pyro_agent::try_run(&args) {
         return code;
     }
-    match args.first().map(String::as_str) {
-        Some("version") | Some("--version") => {
+    let (cmd_idx, json) = skip_leading_global_flags(&args);
+    let rest = args.get(cmd_idx..).unwrap_or(&[]);
+    match rest.first().map(String::as_str) {
+        Some("version") | Some("--version") | Some("-V") => {
             init_browser_process();
-            version()
+            version(json || rest.iter().any(|a| a == "--json"))
         }
         Some("run-js") => {
             init_browser_process();
-            eval(&args[1..])
+            eval(&rest[1..])
         }
         Some("serve") => {
             init_browser_process();
-            pyro_cdp::serve_main(&args[1..])
+            pyro_cdp::serve_main(&rest[1..])
         }
         Some("fetch") => {
             init_browser_process();
-            fetch(&args[1..])
+            fetch(&rest[1..])
         }
-        Some("mux-mp4") => mux_mp4::mux_mp4_main(&args[1..]),
-        Some("audio-duration") => mux_mp4::audio_duration_main(&args[1..]),
+        Some("mux-mp4") => mux_mp4::mux_mp4_main(&rest[1..]),
+        Some("audio-duration") => mux_mp4::audio_duration_main(&rest[1..]),
         Some("help") | Some("--help") | Some("-h") | None => {
-            print!("{USAGE}\n{}", pyro_agent::AGENT_COMMANDS_HELP);
+            let help = format!("{USAGE}\n{}", pyro_agent::AGENT_COMMANDS_HELP);
+            write_bytes(Stream::Stdout, help.as_bytes());
             ExitCode::SUCCESS
         }
         Some(other) => {
-            eprintln!("pyro: unknown command '{other}'\n\n{USAGE}\n{}", pyro_agent::AGENT_COMMANDS_HELP);
+            eprintln!("pyro: unknown command '{other}'\nRun 'pyro --help' for usage.");
             ExitCode::from(2)
         }
     }
 }
 
-fn version() -> ExitCode {
-    println!("pyro {}", env!("CARGO_PKG_VERSION"));
+fn skip_leading_global_flags(args: &[String]) -> (usize, bool) {
+    let mut i = 0;
+    let mut json = false;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            "--fence" | "--isolated" | "--fork" => {
+                i += 1;
+            }
+            "-s"
+            | "--session"
+            | "--ws"
+            | "--viewport"
+            | "--device-scale-factor"
+            | "--dpr"
+            | "--user-agent"
+            | "--proxy"
+            | "--proxy-bypass"
+            | "--profile"
+            | "--profile-dir"
+            | "--allowed-origins"
+            | "--blocked-origins"
+            | "--output-dir"
+            | "--file-roots"
+            | "--caps"
+            | "--idle-timeout"
+            | "--timeout"
+            | "--timeout-action"
+            | "--timeout-navigation" => {
+                if i + 1 < args.len() {
+                    i += 2;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    (i, json)
+}
+
+fn version(json: bool) -> ExitCode {
+    let ver = env!("CARGO_PKG_VERSION");
     let caps = pyro_js::Capabilities::detect();
-    println!("engine: JavaScriptCore; capabilities: {caps:?}");
+    if json {
+        let caps_str = format!("{caps:?}").replace('\\', "\\\\").replace('"', "\\\"");
+        let payload = format!(
+            "{{\"version\":\"{ver}\",\"engine\":\"JavaScriptCore\",\"capabilities\":\"{caps_str}\"}}"
+        );
+        write_line(Stream::Stdout, payload);
+    } else {
+        write_line(Stream::Stdout, format_args!("pyro {ver}"));
+        write_line(
+            Stream::Stdout,
+            format_args!("engine: JavaScriptCore; capabilities: {caps:?}"),
+        );
+    }
     ExitCode::SUCCESS
 }
 
@@ -554,35 +613,68 @@ impl PageObserver for NoopObserver {
 fn eval(args: &[String]) -> ExitCode {
     let mut timeout = Duration::from_secs(30);
     let mut source: Option<(String, String)> = None;
+    let mut proxy: Option<String> = None;
+    let mut proxy_bypass: Option<String> = None;
+    let mut after_double_dash = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        match a.as_str() {
-            "--timeout-ms" => match it.next().and_then(|v| v.parse().ok()) {
-                Some(ms) => timeout = Duration::from_millis(ms),
-                None => return usage_error("--timeout-ms needs a number"),
-            },
-            "-e" => match it.next() {
-                Some(code) => source = Some((code.clone(), "eval.js".into())),
-                None => return usage_error("-e needs code"),
-            },
-            "-" => {
-                let mut s = String::new();
-                if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut s) {
-                    eprintln!("pyro: stdin: {e}");
-                    return ExitCode::from(2);
+        if !after_double_dash {
+            match a.as_str() {
+                "--" => {
+                    after_double_dash = true;
+                    continue;
                 }
-                source = Some((s, "stdin.js".into()));
+                "--timeout-ms" => match it.next().and_then(|v| v.parse().ok()) {
+                    Some(ms) => timeout = Duration::from_millis(ms),
+                    None => return usage_error("--timeout-ms needs a number"),
+                },
+                "--proxy" => match it.next() {
+                    Some(p) => proxy = Some(p.clone()),
+                    None => return usage_error("--proxy needs a URL"),
+                },
+                "--proxy-bypass" => match it.next() {
+                    Some(b) => proxy_bypass = Some(b.clone()),
+                    None => return usage_error("--proxy-bypass needs a list"),
+                },
+                "-e" => match it.next() {
+                    Some(code) => source = Some((code.clone(), "eval.js".into())),
+                    None => return usage_error("-e needs code"),
+                },
+                "-" => {
+                    let mut s = String::new();
+                    if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut s) {
+                        eprintln!("pyro: stdin: {e}");
+                        return ExitCode::from(2);
+                    }
+                    source = Some((s, "stdin.js".into()));
+                }
+                flag if flag.starts_with('-') => {
+                    return usage_error(&format!("unexpected argument {flag}"));
+                }
+                path => match std::fs::read_to_string(path) {
+                    Ok(s) => source = Some((s, path.to_string())),
+                    Err(e) => {
+                        eprintln!("pyro: {path}: {e}");
+                        return ExitCode::from(2);
+                    }
+                },
             }
-            path => match std::fs::read_to_string(path) {
-                Ok(s) => source = Some((s, path.to_string())),
+        } else {
+            match std::fs::read_to_string(a) {
+                Ok(s) => source = Some((s, a.to_string())),
                 Err(e) => {
-                    eprintln!("pyro: {path}: {e}");
+                    eprintln!("pyro: {a}: {e}");
                     return ExitCode::from(2);
                 }
-            },
+            }
         }
     }
     let Some((code, name)) = source else { return usage_error("eval needs -e CODE, FILE or -") };
+
+    let net_proxy = match pyro_net::ProxyConfig::resolve(proxy.as_deref(), proxy_bypass.as_deref()) {
+        Ok(p) => p,
+        Err(e) => return usage_error(&e),
+    };
 
     let mut thread = match BrowserThread::new() {
         Ok(t) => t,
@@ -594,7 +686,7 @@ fn eval(args: &[String]) -> ExitCode {
     // `fetch()`, XHR and `import()` reach the network as in a page that
     // `fetch` loads; the page's origin is opaque (about:blank), so a
     // cross-origin response needs CORS headers, as in a browser.
-    if let Err(e) = thread.enable_network(pyro_net::NetConfig::default()) {
+    if let Err(e) = thread.enable_network(pyro_net::NetConfig { proxy: net_proxy, ..Default::default() }) {
         eprintln!("pyro: network init failed: {e}");
         return ExitCode::FAILURE;
     }
@@ -683,6 +775,8 @@ fn fetch(args: &[String]) -> ExitCode {
     let mut wait = Duration::ZERO;
     let mut timeout = Duration::from_secs(30);
     let mut url: Option<String> = None;
+    let mut proxy: Option<String> = None;
+    let mut proxy_bypass: Option<String> = None;
     let mut cache_dir =
         std::env::var_os(pyro_js::bytecode_cache::DIR_ENV).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
     let mut it = args.iter();
@@ -691,6 +785,14 @@ fn fetch(args: &[String]) -> ExitCode {
             "--bytecode-cache" => match it.next() {
                 Some(dir) => cache_dir = Some(dir.into()),
                 None => return usage_error("--bytecode-cache needs a directory"),
+            },
+            "--proxy" => match it.next() {
+                Some(p) => proxy = Some(p.clone()),
+                None => return usage_error("--proxy needs a URL"),
+            },
+            "--proxy-bypass" => match it.next() {
+                Some(b) => proxy_bypass = Some(b.clone()),
+                None => return usage_error("--proxy-bypass needs a list"),
             },
             "--dump" => match it.next().map(String::as_str) {
                 Some("html") => dump_html = true,
@@ -710,6 +812,10 @@ fn fetch(args: &[String]) -> ExitCode {
         }
     }
     let Some(url) = url else { return usage_error("fetch needs a URL") };
+    let net_proxy = match pyro_net::ProxyConfig::resolve(proxy.as_deref(), proxy_bypass.as_deref()) {
+        Ok(p) => p,
+        Err(e) => return usage_error(&e),
+    };
     // Before the engine: it takes the cache when it is made.
     let cache = match cache_dir.as_deref().map(pyro_js::bytecode_cache::use_dir) {
         Some(Err(e)) => {
@@ -726,7 +832,7 @@ fn fetch(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if let Err(e) = thread.enable_network(pyro_net::NetConfig::default()) {
+    if let Err(e) = thread.enable_network(pyro_net::NetConfig { proxy: net_proxy, ..Default::default() }) {
         eprintln!("pyro: network init failed: {e}");
         return ExitCode::FAILURE;
     }

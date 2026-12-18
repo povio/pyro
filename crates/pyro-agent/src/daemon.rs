@@ -17,7 +17,8 @@ use tokio::net::UnixListener;
 
 use crate::client::{meta_path, session_dir, socket_path};
 use crate::protocol::{
-    CommandRequest, CommandResponse, DeferredData, SessionInitConfig, SessionMeta, PROTOCOL_VERSION,
+    CommandRequest, CommandResponse, DeferredData, ExplicitInitOptions, SessionInitConfig,
+    SessionMeta, PROTOCOL_VERSION,
 };
 use crate::security::SecurityGuard;
 use crate::session::AgentSession;
@@ -26,16 +27,30 @@ const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 1800; // 30 minutes
 
 pub fn daemon_main(args: &[String]) -> ExitCode {
     let mut init_json: Option<String> = None;
+    let mut init_stdin = false;
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--init-json" {
-            i += 1;
-            init_json = args.get(i).cloned();
+        match args[i].as_str() {
+            "--init-stdin" => init_stdin = true,
+            "--init-json" => {
+                i += 1;
+                init_json = args.get(i).cloned();
+            }
+            _ => {}
         }
         i += 1;
     }
-    let Some(raw) = init_json else {
-        eprintln!("pyro __daemon: missing --init-json");
+    let raw = if init_stdin {
+        let mut buf = String::new();
+        if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf) {
+            eprintln!("pyro __daemon: failed to read --init-stdin: {e}");
+            return ExitCode::from(2);
+        }
+        buf
+    } else if let Some(raw) = init_json {
+        raw
+    } else {
+        eprintln!("pyro __daemon: missing --init-stdin or --init-json");
         return ExitCode::from(2);
     };
     let init: SessionInitConfig = match serde_json::from_str(&raw) {
@@ -142,20 +157,35 @@ async fn run_daemon(init: SessionInitConfig) -> Result<(), String> {
                 line.clear();
                 continue;
             }
-            let resp = match serde_json::from_str::<CommandRequest>(trimmed) {
+            let mut resp = match serde_json::from_str::<CommandRequest>(trimmed) {
                 Ok(req) => {
                     if let Some(ref explicit) = req.explicit_security {
                         if let Err(msg) = session.guard.check_immutable(explicit) {
                             CommandResponse::err(req.id, 2, msg)
                         } else {
-                            handle_request(&mut session, &req, &mut should_exit).await
+                            let mut r = handle_request(&mut session, &req, &mut should_exit).await;
+                            if req.cmd != "close" {
+                                if let Some(ref exp_init) = req.explicit_init {
+                                    r.warnings.extend(init_mismatch_warnings(&session.init, exp_init));
+                                }
+                            }
+                            r
                         }
                     } else {
-                        handle_request(&mut session, &req, &mut should_exit).await
+                        let mut r = handle_request(&mut session, &req, &mut should_exit).await;
+                        if req.cmd != "close" {
+                            if let Some(ref exp_init) = req.explicit_init {
+                                r.warnings.extend(init_mismatch_warnings(&session.init, exp_init));
+                            }
+                        }
+                        r
                     }
                 }
                 Err(e) => CommandResponse::err(0, 2, format!("invalid request JSON: {e}")),
             };
+            if session.guard.raw.fence {
+                resp.fence = true;
+            }
             resp_buf.clear();
             if resp.write_json(&mut resp_buf).is_err() {
                 resp_buf.clear();
@@ -221,6 +251,7 @@ async fn handle_request(
         };
         let mut lines = Vec::new();
         let mut all_ok = true;
+        let mut any_untrusted = false;
         for (idx, item) in items.iter().enumerate() {
             let cmd_name = item.get("cmd").and_then(Value::as_str).unwrap_or("").to_string();
             let sub_req = CommandRequest {
@@ -229,6 +260,7 @@ async fn handle_request(
                 cmd: cmd_name,
                 args: item.get("args").cloned().unwrap_or(Value::Null),
                 explicit_security: None,
+                explicit_init: None,
                 cwd: req.cwd.clone(),
                 want_data,
             };
@@ -243,6 +275,7 @@ async fn handle_request(
                 session.execute(&sub_req).await
             };
             let ok = r.ok;
+            any_untrusted |= r.untrusted;
             if !r.text.is_empty() {
                 lines.push(r.text.clone());
             } else if let Some(ref e) = r.error {
@@ -272,6 +305,7 @@ async fn handle_request(
         } else {
             CommandResponse::ok(req.id, lines.join("\n"), Value::Null)
         };
+        resp.untrusted = any_untrusted;
         if !all_ok {
             resp.ok = false;
             resp.exit_code = 1;
@@ -280,6 +314,53 @@ async fn handle_request(
     }
 
     session.execute(req).await
+}
+
+fn init_mismatch_warnings(init: &SessionInitConfig, explicit: &ExplicitInitOptions) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Some(ref p) = explicit.proxy {
+        let req_proxy = (p != "direct://").then_some(p.as_str());
+        let active_proxy = init.proxy.as_deref().filter(|s| *s != "direct://");
+        if req_proxy != active_proxy {
+            warnings.push(format!(
+                "--proxy ignored: session '{}' is already running (close the session first)",
+                init.session
+            ));
+        }
+    }
+    if let Some(ref b) = explicit.proxy_bypass {
+        if Some(b.as_str()) != init.proxy_bypass.as_deref() {
+            warnings.push(format!(
+                "--proxy-bypass ignored: session '{}' is already running (close the session first)",
+                init.session
+            ));
+        }
+    }
+    if let Some(v) = explicit.viewport {
+        if Some(v) != init.viewport {
+            warnings.push(format!(
+                "--viewport {}x{} ignored: session '{}' is already running (close the session first)",
+                v.0, v.1, init.session
+            ));
+        }
+    }
+    if let Some(dpr) = explicit.device_scale_factor {
+        if Some(dpr) != init.device_scale_factor {
+            warnings.push(format!(
+                "--device-scale-factor {dpr} ignored: session '{}' is already running (close the session first)",
+                init.session
+            ));
+        }
+    }
+    if let Some(ref ua) = explicit.user_agent {
+        if Some(ua.as_str()) != init.user_agent.as_deref() {
+            warnings.push(format!(
+                "--user-agent ignored: session '{}' is already running (close the session first)",
+                init.session
+            ));
+        }
+    }
+    warnings
 }
 
 fn write_meta(path: &Path, init: &SessionInitConfig, started_at: u64, url: &str) {
