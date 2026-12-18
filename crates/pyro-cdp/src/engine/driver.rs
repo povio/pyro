@@ -9411,7 +9411,7 @@ impl EngineHost {
                     }
                     if let Step::Loaded { dom_ready } = step {
                         let loader = loader_to_wait_for(&self.thread.browser, pid);
-                        w.phase = Phase::Load { loader, dom_ready, navigation: false };
+                        w.phase = Phase::Load { loader, dom_ready: *dom_ready, navigation: false };
                         continue;
                     }
                     if let Step::Idle = step {
