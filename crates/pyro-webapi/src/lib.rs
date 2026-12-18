@@ -359,7 +359,7 @@ const INSTALL_JS: &str = include_str!("install.js");
 
 /// Evaluates install.js in the realm: its pieces by name.
 pub(crate) fn install_helpers<'s>(scope: &Scope<'s>) -> JsResult<Object<'s>> {
-    let helpers = scope.eval(INSTALL_JS, Some("pyro://internal/install.js"), 1)?;
+    let helpers = scope.eval_static(INSTALL_JS, "pyro://internal/install.js")?;
     helpers.as_object().ok_or_else(|| pyro_js::JsError::Type("install.js helpers".into()))
 }
 

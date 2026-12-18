@@ -3408,7 +3408,8 @@ impl Browser {
             // top-level main-world realms are deferred (no scripts or bindings).
             let needs_eager_realm = page.child.is_some()
                 || self.page(page.page).is_some_and(|p| {
-                    p.bindings.iter().any(|b| b.applies_to(None))
+                    p.main_frame.realms.iter().any(|r| r.world.is_none() && !r.realm.is_deferred())
+                        || p.bindings.iter().any(|b| b.applies_to(None))
                         || p.init_scripts.iter().any(|s| s.world.is_none() && !s.source.trim().is_empty())
                 });
             if needs_eager_realm {
@@ -4263,7 +4264,7 @@ impl Browser {
         // left to the next release or JavaScriptCore's own collections.)
         drop(old_dom);
         match replaced {
-            Replaced::Loaded if page.child.is_none() => self.engine.release_closed(),
+            Replaced::Loaded if page.child.is_none() => self.engine.release_navigated(),
             Replaced::Loaded | Replaced::FilledBlank => self.engine.defer_release_if_due(),
             Replaced::Nothing => self.engine.note_release_point(),
         }

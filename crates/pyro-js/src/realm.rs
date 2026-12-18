@@ -1826,7 +1826,10 @@ impl<'s> Scope<'s> {
 
     /// Evaluates a static internal script using thread-cached `JSStringRef` atoms
     /// for both source and URL, avoiding re-allocating and copying the source per realm.
-    fn eval_static(&self, source: &'static str, url: &'static str) -> JsResult<Value<'s>> {
+    pub fn eval_static(&self, source: &'static str, url: &'static str) -> JsResult<Value<'s>> {
+        if self.realm.engine.bytecode_cache_for(source.len()).is_some() {
+            return self.eval(source, Some(url), 1);
+        }
         let tls = crate::engine::callback_tls();
         let _pool = crate::autorelease::Pool::new_with(tls);
         let _entry = crate::engine::EntryGuard::enter_with(self.ctx, tls);
