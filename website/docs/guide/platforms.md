@@ -17,7 +17,7 @@ bunx pyro version   # verify bundled binary and fork capability (fork: true | fa
 | Windows x64 | Bundled (final releases) | Emulated | Patched, bundled DLLs | `windows-latest` |
 | Older Linux / Alpine (musl) | None | — | — | Client only (remote browser) |
 
-`glibc 2.39+` (`ldd --version`) corresponds to Ubuntu 24.04, Debian 13, or Fedora 40+. The client needs Node 22+ or Bun; `pyro run` and `pyro e2e` require Bun on `PATH`.
+`glibc 2.39+` (`ldd --version`) corresponds to Ubuntu 24.04, Debian 13 (`trixie`), or Fedora 40+ (excluding `node:22` / `node:22-bookworm` with glibc 2.36 and `ubuntu:22.04` with glibc 2.35). An unpacked Linux install is ~168 MB (~131 MB binary + ICU `lib/`). The client needs Node 22+ or Bun; `pyro run` and `pyro e2e` require Bun on `PATH`.
 
 - **Intel Macs:** Use macOS's system JavaScriptCore — `--fork` errors (`pyro e2e` falls back to thread mode), import maps warn and are ignored, and `page.coverage` is unavailable. Use [profiles](/guide/profiles) with multiple connections instead.
 
@@ -42,12 +42,12 @@ Final releases (`0.0.50`+) bundle `win32-x64` with patched JavaScriptCore and **
 
 ## Docker and Linux
 
-Use `ubuntu:24.04` or `debian:trixie` (no Alpine/musl; no Linux benchmarks published yet). JavaScriptCore and fontconfig are linked in (`libatomic1` required on x64; `libfontconfig1` required for `<= 0.0.50-rc.17`), plus fonts for screenshots/PDFs:
+Use `ubuntu:24.04`, `debian:trixie`, or `node:22-trixie` (not `node:22-bookworm`, `ubuntu:22.04`, or Alpine/musl; no Linux benchmarks published yet). JavaScriptCore and fontconfig are linked in (`libfontconfig1` required for `<= 0.0.50-rc.17`), plus fonts for screenshots/PDFs:
 
 ```dockerfile
 FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends \
-  ca-certificates curl unzip libatomic1 fonts-dejavu-core && rm -rf /var/lib/apt/lists/*
+  ca-certificates curl unzip fonts-dejavu-core && rm -rf /var/lib/apt/lists/*
 RUN curl -fsSL https://bun.sh/install | bash
 ENV PATH=/root/.bun/bin:$PATH
 WORKDIR /app

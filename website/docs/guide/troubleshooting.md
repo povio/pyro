@@ -13,7 +13,7 @@ bunx pyro version && bunx pyro serve --port 9222   # verify binary, fork support
 | `Pyro has no bundled browser for <platform>-<arch>` | Unsupported OS/arch for local binary | Connect via `Pyro.connect(ws)` / `PYRO_WS` to a supported host, or set `PYRO_BIN` ([Platforms](/guide/platforms)). |
 | `Missing bundled browser: …/native/<platform>-<arch>/pyro` | `node_modules` pruned or `native/` missing | Reinstall `@povio/pyro` or set `PYRO_BIN`. |
 | `pyro serve did not start: …` | Binary failed to launch | Run `bunx pyro version` and inspect stderr output. |
-| `GLIBC_2.39 not found` | Linux glibc older than 2.39 | Run on `ubuntu:24.04` or `debian:trixie` (glibc 2.39+). |
+| `GLIBC_2.39 not found` | Linux glibc older than 2.39 (e.g. `node:22-bookworm` / `ubuntu:22.04`) | Run on `ubuntu:24.04`, `debian:trixie`, or `node:22-trixie` (glibc 2.39+). |
 | `libfontconfig.so.1` not found | Missing fontconfig (`<= 0.0.50-rc.17`) | Install `libfontconfig1` or upgrade `@povio/pyro`. |
 | `pyro run: needs Bun` / `pyro e2e: needs Bun` | Bun missing from `PATH` | Install Bun (CI: `oven-sh/setup-bun`). SDK itself works on Node 22+. |
 | `Address already in use (os error 48)` (`98` Linux) | Port `9222` occupied (often by Chrome) | Pass `--port <other>` (`Pyro.launch()` picks a free port automatically). |
