@@ -17,7 +17,7 @@ function findNativeBinary(): string | undefined {
     return resolveBinary();
   } catch {
     const exe = process.platform === 'win32' ? 'pyro.exe' : 'pyro';
-    for (const profile of ['release', 'debug']) {
+    for (const profile of ['test-fast', 'release', 'debug']) {
       const candidate = path.resolve(PKG_ROOT, '../../target', profile, exe);
       if (existsSync(candidate)) return candidate;
     }
@@ -173,8 +173,8 @@ describe('agent-cli stateful daemon end-to-end (native binary)', () => {
       expect(opened.stdout).toContain('Agent CLI Demo');
 
       const snap = await runCli(['snapshot', '-i']);
-      const inputRef = /textbox.*\[ref=(e\d+)\]/.exec(snap.stdout)?.[1];
-      const buttonRef = /button "Greet".*\[ref=(e\d+)\]/.exec(snap.stdout)?.[1];
+      const inputRef = /@(e\d+)\s+\[textbox\]/.exec(snap.stdout)?.[1];
+      const buttonRef = /@(e\d+)\s+\[button\]\s+"Greet"/.exec(snap.stdout)?.[1];
       expect(inputRef).toBeTruthy();
       expect(buttonRef).toBeTruthy();
       expect(snap.stdout).not.toContain('heading "Hello Pyro"');
