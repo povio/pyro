@@ -76,6 +76,8 @@ const MAX_WAITERS: usize = 1024;
 const MAX_STEPS: usize = 10_000;
 /// Longest an action waits for the page to go quiet.
 const SETTLE_MAX: Duration = Duration::from_millis(1_000);
+/// Longest an action waits for active network requests started by the action.
+const SETTLE_REQUEST_MAX: Duration = Duration::from_millis(5_000);
 /// How many times a turn's marker task lets queued tasks go first.
 const MARKER_HOPS: u32 = 4;
 
@@ -633,7 +635,7 @@ impl Settle {
 enum Step {
     /// Waits for the current document's `load` (a prepared page taken while
     /// it was still booting).
-    Loaded,
+    Loaded { dom_ready: bool },
     /// Reloads the current document and waits for its `load`.
     Reload,
     /// Waits until the page URL contains (or matches) the pattern.
@@ -800,7 +802,7 @@ impl Step {
     /// Fixed enum labels only: never serialize a selector, URL or payload.
     fn trace_kind(&self) -> &'static str {
         match self {
-            Step::Loaded => "loaded",
+            Step::Loaded { .. } => "loaded",
             Step::Reload => "reload",
             Step::Url(_) => "url",
             Step::Mock(_) => "mock",
@@ -831,7 +833,7 @@ impl Step {
     fn describe(&self) -> String {
         match self {
             Step::Goto { url, .. } => format!("goto {url}"),
-            Step::Loaded => "loaded".into(),
+            Step::Loaded { .. } => "loaded".into(),
             Step::Idle => "idle".into(),
             Step::Reload => "reload".into(),
             Step::Url(p) => format!("url {}", p.text),
@@ -1286,7 +1288,7 @@ enum Phase {
     /// (`Browser::request_mark`, taken before the action; 0 for all of them).
     /// `updates`: how many more times it may run the page's rendering update
     /// ahead of the frame interval ([`SETTLE_UPDATES`]).
-    Settle { after: u64, since: Instant, until: Instant, updates: u8, navigating: bool },
+    Settle { after: u64, since: Instant, until: Instant, updates: u8, navigating: bool, requests: bool },
     /// An action started a document navigation (`work.navigations > 0`) under
     /// [`Settle::Navigation`]; waits only for `work.navigations == 0` (up to
     /// `step_deadline`), without waiting for fetch/XHR, timers, rAF, or RO.
@@ -1964,7 +1966,15 @@ impl Waiter {
 
     fn deadline(&self) -> Instant {
         let step = match &self.phase {
-            Phase::Settle { until, navigating, .. } => if *navigating { self.step_deadline } else { *until },
+            Phase::Settle { since, until, navigating, requests, .. } => {
+                if *navigating {
+                    self.step_deadline
+                } else if *requests {
+                    self.step_deadline.min(*since + SETTLE_REQUEST_MAX)
+                } else {
+                    *until
+                }
+            }
             Phase::Deliver { until, .. } => *until,
             Phase::Act { hop: None, at, .. } => *at,
             _ => self.step_deadline,
@@ -3971,7 +3981,7 @@ impl Names<'_> {
             let own_ref = opts.labelledby.is_some_and(|r| labelledby.as_ref().is_some_and(|refs| refs.contains(&r)));
             if !own_label && !own_ref {
                 match role {
-                    "textbox" => {
+                    "textbox" | "searchbox" => {
                         self.visited.borrow_mut().insert(id);
                         return match tag {
                             "input" | "textarea" => dom.value(id).unwrap_or_default(),
@@ -4017,11 +4027,13 @@ impl Names<'_> {
                     }
                     "progressbar" | "scrollbar" | "slider" | "spinbutton" | "meter" => {
                         self.visited.borrow_mut().insert(id);
-                        return attr(dom, id, "aria-valuetext")
-                            .or_else(|| attr(dom, id, "aria-valuenow"))
-                            .or_else(|| attr(dom, id, "value"))
-                            .unwrap_or_default()
-                            .to_owned();
+                        if let Some(v) = attr(dom, id, "aria-valuetext").or_else(|| attr(dom, id, "aria-valuenow")) {
+                            return v.to_owned();
+                        }
+                        if tag == "input" {
+                            return dom.value(id).unwrap_or_default();
+                        }
+                        return attr(dom, id, "value").unwrap_or_default().to_owned();
                     }
                     "menu" => {
                         self.visited.borrow_mut().insert(id);
@@ -8325,6 +8337,8 @@ impl MockParams {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct LoadedParams {
     timeout: Option<u64>,
+    #[serde(default)]
+    dom_ready: bool,
 }
 
 #[derive(Deserialize)]
@@ -8545,7 +8559,7 @@ impl StepParams {
                 };
                 Ok((Step::Goto { url: p.url, dom_ready }, p.timeout))
             }
-            StepParams::Loaded(p) => Ok((Step::Loaded, p.timeout)),
+            StepParams::Loaded(p) => Ok((Step::Loaded { dom_ready: p.dom_ready }, p.timeout)),
             StepParams::Idle(p) => Ok((Step::Idle, p.timeout)),
             StepParams::Reload(p) => Ok((Step::Reload, p.timeout)),
             StepParams::Url(p) => Ok((Step::Url(p.url), p.timeout)),
@@ -8821,7 +8835,7 @@ impl EngineHost {
         let no_match = |locator: &Locator| Attempt::Retry(format!("{} matched no element", locator.describe()));
         match step {
             Step::Goto { .. }
-            | Step::Loaded
+            | Step::Loaded { .. }
             | Step::Idle
             | Step::Reload
             | Step::Url(_)
@@ -9031,7 +9045,7 @@ impl EngineHost {
                 (vec![(step, timeout_of(timeout, None))], true)
             }
             "idle" => {
-                let p = cmd.command.params::<Option<LoadedParams>>()?.unwrap_or(LoadedParams { timeout: None });
+                let p = cmd.command.params::<Option<LoadedParams>>()?.unwrap_or(LoadedParams { timeout: None, dom_ready: false });
                 (vec![(Step::Idle, timeout_of(p.timeout, None))], true)
             }
             "run" => {
@@ -9180,9 +9194,16 @@ impl EngineHost {
                     }
                     let quiet = work.is_none_or(|w| w.quiet());
                     let navigating = work.is_some_and(|w| w.navigations > 0);
-                    let limit = if navigating { w.step_deadline } else { until };
+                    let requests = work.is_some_and(|w| w.requests > 0);
+                    let limit = if navigating {
+                        w.step_deadline
+                    } else if requests {
+                        w.step_deadline.min(since + SETTLE_REQUEST_MAX)
+                    } else {
+                        until
+                    };
                     if !quiet && now < limit {
-                        w.phase = Phase::Settle { after, since, until, updates, navigating };
+                        w.phase = Phase::Settle { after, since, until, updates, navigating, requests };
                         return Ok(Drive::Park(Box::new(w)));
                     }
                     w.job.trace_settle(since.elapsed().as_secs_f64() * 1e3, work.as_ref().filter(|_| !quiet));
@@ -9388,15 +9409,21 @@ impl EngineHost {
                         w.phase = Phase::Load { loader: loader.0, dom_ready: *dom_ready, navigation: true };
                         continue;
                     }
-                    if let Step::Loaded = step {
+                    if let Step::Loaded { dom_ready } = step {
                         let loader = loader_to_wait_for(&self.thread.browser, pid);
-                        w.phase = Phase::Load { loader, dom_ready: false, navigation: false };
+                        w.phase = Phase::Load { loader, dom_ready, navigation: false };
                         continue;
                     }
                     if let Step::Idle = step {
                         w.job.results.push(StepJson::Value(json!({})));
-                        w.phase =
-                            Phase::Settle { after: 0, since: now, until: w.step_deadline, updates: SETTLE_UPDATES, navigating: false };
+                        w.phase = Phase::Settle {
+                            after: 0,
+                            since: now,
+                            until: w.step_deadline,
+                            updates: SETTLE_UPDATES,
+                            navigating: false,
+                            requests: false,
+                        };
                         continue;
                     }
                     if let Step::Reload = step {
@@ -9737,7 +9764,7 @@ impl EngineHost {
             Some(after) => {
                 // Frames the action's follow-up work asks for run once idle.
                 pyro_browser::note_client_activity();
-                w.phase = Phase::Settle { after, since: now, until: now + SETTLE_MAX, updates: SETTLE_UPDATES, navigating: false };
+                w.phase = Phase::Settle { after, since: now, until: now + SETTLE_MAX, updates: SETTLE_UPDATES, navigating: false, requests: false };
             }
             None if turn
                 && matches!(
@@ -10751,5 +10778,24 @@ mod tests {
             try_match_leaf_accessible_name(&dom, doc, style, &pseudo_content, false, &has_labels, aria_child_btn, "button", &prep_save),
             None
         );
+    }
+
+    #[test]
+    fn keyboard_params_accept_press_chord_and_loaded_dom_ready() {
+        let (step, _) = serde_json::from_value::<StepParams>(json!({
+            "keyboard": { "press": "Control+a" }
+        }))
+        .unwrap()
+        .step(Settle::None)
+        .unwrap();
+        assert!(matches!(step, Step::Keyboard { press: Some(ref k), .. } if k == "Control+a"));
+
+        let (loaded_step, _) = serde_json::from_value::<StepParams>(json!({
+            "loaded": { "domReady": true, "timeout": 1234 }
+        }))
+        .unwrap()
+        .step(Settle::None)
+        .unwrap();
+        assert!(matches!(loaded_step, Step::Loaded { dom_ready: true }));
     }
 }

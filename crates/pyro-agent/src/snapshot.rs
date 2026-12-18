@@ -493,7 +493,13 @@ fn write_node_line(out: &mut String, f: &NodeFields<'_>, depth: usize, ref_first
         }
     }
 
-    if (f.flags & F_HAS_ATTR) == 0 {
+    let interactive_value = if ref_first {
+        f.children.and_then(|c| extract_interactive_value(role, c))
+    } else {
+        None
+    };
+
+    if (f.flags & F_HAS_ATTR) == 0 && interactive_value.is_none() {
         return;
     }
 
@@ -547,6 +553,11 @@ fn write_node_line(out: &mut String, f: &NodeFields<'_>, depth: usize, ref_first
         open_attr(out, &mut has_attr);
         out.push_str("focused");
     }
+    if let Some(val) = interactive_value.as_deref() {
+        open_attr(out, &mut has_attr);
+        out.push_str("value=");
+        push_quoted(out, val);
+    }
     if let Some(ph) = f.placeholder {
         open_attr(out, &mut has_attr);
         out.push_str("placeholder=");
@@ -562,7 +573,66 @@ fn write_node_line(out: &mut String, f: &NodeFields<'_>, depth: usize, ref_first
     }
 }
 
-#[inline]
+fn extract_interactive_value(role: &str, children: &[Value]) -> Option<String> {
+    if !matches!(role, "textbox" | "searchbox" | "spinbutton" | "slider" | "combobox") {
+        return None;
+    }
+    if role == "combobox" {
+        let mut selected_names = Vec::new();
+        for child in children {
+            if let Some(s) = child.as_str() {
+                let t = s.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            } else if let Some(cobj) = child.as_object() {
+                let crole = cobj.get("role").and_then(Value::as_str).unwrap_or("");
+                if crole == "option" && cobj.get("selected").and_then(Value::as_bool) == Some(true) {
+                    if let Some(n) = cobj.get("name").and_then(Value::as_str) {
+                        if !n.is_empty() {
+                            selected_names.push(n.to_string());
+                        }
+                    }
+                } else if crole == "listbox" {
+                    if let Some(lchildren) = cobj.get("children").and_then(Value::as_array) {
+                        for lc in lchildren {
+                            if let Some(lobj) = lc.as_object() {
+                                if lobj.get("role").and_then(Value::as_str) == Some("option")
+                                    && lobj.get("selected").and_then(Value::as_bool) == Some(true)
+                                {
+                                    if let Some(n) = lobj.get("name").and_then(Value::as_str) {
+                                        if !n.is_empty() {
+                                            selected_names.push(n.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !selected_names.is_empty() {
+            return Some(selected_names.join(", "));
+        }
+        return None;
+    }
+    let mut parts = Vec::new();
+    for child in children {
+        if let Some(s) = child.as_str() {
+            if !s.is_empty() {
+                parts.push(s);
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+>>>>>>> 30553b6d6 (session-core: fix #576, #577, #578, #579, #580)
 fn push_quoted(out: &mut String, s: &str) {
     out.push('"');
     let bytes = s.as_bytes();
@@ -1044,5 +1114,37 @@ mod tests {
         assert!(snap.text.contains(
             "- checkbox \"Accept\" [ref=@e1] [checked=mixed disabled collapsed selected pressed focused placeholder=\"ph\\\"1\" url=https://a.test]"
         ));
+    }
+
+    #[test]
+    fn interactive_snapshot_renders_live_values() {
+        let tree = json!({
+            "role": "fragment",
+            "name": "",
+            "children": [
+                { "role": "textbox", "name": "Email", "ref": "e1", "props": { "placeholder": "you@example.com" }, "children": ["alice@example.com"] },
+                { "role": "searchbox", "name": "Search", "ref": "e2", "children": ["pyro"] },
+                { "role": "spinbutton", "name": "Qty", "ref": "e3", "children": ["3"] },
+                { "role": "slider", "name": "Volume", "ref": "e4", "children": ["75"] },
+                { "role": "combobox", "name": "Country", "ref": "e5", "children": [
+                    { "role": "option", "name": "USA", "selected": false },
+                    { "role": "option", "name": "Canada", "selected": true }
+                ]},
+                { "role": "textbox", "name": "Empty", "ref": "e6", "children": [] }
+            ]
+        });
+        let snap = render_snapshot(
+            &tree,
+            &SnapshotOptions {
+                interactive: true,
+                ..Default::default()
+            },
+        );
+        assert!(snap.text.contains("@e1 [textbox] \"Email\" [value=\"alice@example.com\" placeholder=\"you@example.com\"]"), "{}", snap.text);
+        assert!(snap.text.contains("@e2 [searchbox] \"Search\" [value=\"pyro\"]"), "{}", snap.text);
+        assert!(snap.text.contains("@e3 [spinbutton] \"Qty\" [value=\"3\"]"), "{}", snap.text);
+        assert!(snap.text.contains("@e4 [slider] \"Volume\" [value=\"75\"]"), "{}", snap.text);
+        assert!(snap.text.contains("@e5 [combobox] \"Country\" [value=\"Canada\"]"), "{}", snap.text);
+        assert!(snap.text.contains("@e6 [textbox] \"Empty\"\n") || snap.text.ends_with("@e6 [textbox] \"Empty\""), "{}", snap.text);
     }
 }
