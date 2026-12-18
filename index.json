@@ -117,5 +117,22 @@
       "mutate2k": 1.87,
       "pdfAvoid": 4.3146
     }
+  },
+  {
+    "sha": "967dabade3c74adf2c91042f6c7203c63a1f4259",
+    "shortSha": "967dabade",
+    "date": "2026-12-18T16:11:59+01:00",
+    "subject": "fix: resolve issues #573–#588 (CLI, daemon, proxy, settling, rendering, npm, docs) (#589)",
+    "host": "Ubuntu 24.04.5 LTS x64 (4 CPUs, AMD EPYC 9V74 80-Core Processor)",
+    "event": "push",
+    "runId": "50323700750",
+    "keyMetrics": {
+      "dom2k": 9.8751,
+      "targetLifecycle": 0.7622,
+      "pwFlow": 28.2411,
+      "getByRole": 0.07,
+      "mutate2k": 1.82,
+      "pdfAvoid": 3.5985
+    }
   }
 ]
