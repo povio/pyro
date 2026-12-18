@@ -506,3 +506,27 @@ unsafe fn custom_setter_dispatch(
         stands
     }
 }
+
+/// Dispatches a lazy exposed WebIDL interface read (`JSObjectSetCustomValue`)
+/// to [`crate::realm::read_exposed_class_interface`].
+unsafe fn custom_class_getter_dispatch(
+    id: u32,
+    ctx: sys::JSContextRef,
+    _this: sys::JSValueRef,
+    _uid: *const c_void,
+) -> sys::JSValueRef {
+    let mut exc: sys::JSValueRef = ptr::null();
+    unsafe {
+        let value = crate::class::guard(ctx, &mut exc, ptr::null(), |scope| {
+            crate::realm::read_exposed_class_interface(scope, id as crate::class::ClassId)
+        });
+        if !exc.is_null() {
+            throw(ctx, exc);
+            return crate::value::undefined_raw(ctx);
+        }
+        if value.is_null() {
+            return crate::value::undefined_raw(ctx);
+        }
+        value
+    }
+}

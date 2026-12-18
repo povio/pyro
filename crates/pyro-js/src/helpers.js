@@ -37,9 +37,9 @@
   // handler's traps reference this object) is reachable. `hooks[id]` runs
   // once class `id` is populated (realm.rs `after_populate`); most classes
   // have none, and a read of a missing one must not reach Array.prototype.
-  const classProtos = [];
-  const classTargets = [];
-  const populated = [];
+  const classProtos = { __proto__: null };
+  const classTargets = { __proto__: null };
+  const populated = { __proto__: null };
   const hooks = { __proto__: null };
   const P = Promise;
   const promiseThen = P.prototype.then;
@@ -256,7 +256,8 @@
   // name, hundreds per realm. Own keys stay length, name, prototype. Used
   // while the realm is made only, so an ordinary descriptor (JSC reads one
   // inheriting from an untouched Object.prototype without lookups).
-  const nameValue = { value: '', writable: false, enumerable: false, configurable: true };
+  const nameValue = { __proto__: null, value: '', writable: false, enumerable: false, configurable: true };
+  const lengthValue = { __proto__: null, value: 0 };
   const named = (fn, name) => {
     nameValue.value = name;
     defineProperty(fn, 'name', nameValue);
@@ -289,7 +290,7 @@
         return callNativeCtor(native, new.target, arguments);
       }
     }, name);
-    if (length !== 0) defineProperty(C, 'length', { value: length });
+    if (length !== 0) { lengthValue.value = length; defineProperty(C, 'length', lengthValue); }
     return C;
   }
 
@@ -305,7 +306,7 @@
       if (n === 3) return native(new.target, arguments[0], arguments[1], arguments[2]);
       return callNativeCtor(native, new.target, arguments);
     }, name);
-    if (length !== 0) defineProperty(C, 'length', { value: length });
+    if (length !== 0) { lengthValue.value = length; defineProperty(C, 'length', lengthValue); }
     return C;
   }
 
@@ -402,6 +403,45 @@
     // interface (NodeFilter) is not a constructor and has no `prototype`
     // property, so `instanceof` on it throws
     // (https://webidl.spec.whatwg.org/#legacy-callback-interface-object).
+    initLazyInterfaces(objectProto, populate) {
+      populateClass = populate;
+      interfaceNames = { __proto__: null };
+      interfaceData = { __proto__: null };
+      interfaceObjectProto = objectProto;
+      const protos = { __proto__: null }, targets = { __proto__: null }, ctors = { __proto__: null };
+      interfaceLists = [protos, targets, ctors];
+      derivedClass = { __proto__: null };
+      return interfaceLists;
+    },
+    ensureInterface(id, name, parent, length, flags, native, isImmutable) {
+      if (interfaceLists[2][id] !== undefined) return interfaceLists[2][id];
+      const k = id * SPEC_STRIDE;
+      interfaceNames[id] = name;
+      interfaceData[k] = parent;
+      interfaceData[k + 1] = length;
+      interfaceData[k + 2] = flags;
+      const callback = (flags & SPEC_CALLBACK) !== 0, eager = (flags & SPEC_EAGER) !== 0;
+      const useDerived = !!native && !isImmutable;
+      const C = native
+        ? (useDerived ? derivedConstructor(name, native, length) : nativeConstructor(name, native, length))
+        : callback
+          ? named(() => { throw new TypeError('Illegal constructor'); }, name)
+          : named(function () { throw new TypeError('Illegal constructor'); }, name);
+      derivedClass[id] = useDerived;
+      if (!native && length !== 0) { lengthValue.value = length; defineProperty(C, 'length', lengthValue); }
+      if (parent >= 0) setPrototypeOf(C, interfaceLists[2][parent]);
+      classTargets[id] = C;
+      const P = eager ? C : lazyProxy(C, id);
+      apply(wmSet, nativeInterfaceStrings, [P, id]);
+      interfaceLists[1][id] = C;
+      interfaceLists[2][id] = P;
+      interfaceLists[0][id] = undefined;
+      populated[id] = false;
+      return P;
+    },
+    defineExposed(global, name, value) {
+      defineData(global, name, hiddenValues[descriptorIndex()], value);
+    },
     installInterfaces(names, data, natives, objectProto, global, populate, immutableIds) {
       populateClass = populate;
       interfaceNames = names.split('\n');
