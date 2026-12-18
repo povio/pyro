@@ -6783,7 +6783,12 @@ fn dispatch_mouse_inner(
                         crate::interest::pointer_focus(page, |page| focus_element_with_options(page, f, true))
                     }
                     None => {
-                        page.pointer_modality.set(false);
+                        // Match Blink's `Document::ClearFocusedElement` early return when nothing is
+                        // focused: a pointer press on non-focusable content only clears pointer
+                        // modality when it actually clears a focused element.
+                        if page.dom.borrow().focused(page.document()).ok().flatten().is_some() {
+                            page.pointer_modality.set(false);
+                        }
                         // The press makes this document's frame the focused one (Chrome's
                         // `FocusController::SetFocusedFrame` on mouse down): blur descendant
                         // frames deepest-first via `request_focus` before clearing this
