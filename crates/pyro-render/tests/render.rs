@@ -1087,3 +1087,12 @@ fn deep_trees_lay_out_paint_and_print_on_a_small_stack() {
         .join()
         .expect("no stack overflow");
 }
+
+#[test]
+fn colour_emoji_renders_non_monochrome_rgba_pixels() {
+    let html = r#"<!doctype html><html><body style="margin:8px;background:#fff;font-family:sans-serif;font-size:48px">😀🎉</body></html>"#;
+    let mut r = Renderer::new();
+    let (img, _, _) = r.render(&snap(html), Area::Viewport, Backend::Cpu, &fetcher()).unwrap();
+    let has_color = img.data.chunks_exact(4).any(|p| p[0] != p[1] || p[1] != p[2]);
+    assert!(has_color, "expected non-monochrome RGBA pixels for colour emoji");
+}

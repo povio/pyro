@@ -85,6 +85,7 @@ version = "0.3"
 [dependencies.vello_cpu]
 version = "0.3"
 features = [
+    "png",
     "std",
     "text",
     "u8_pipeline",

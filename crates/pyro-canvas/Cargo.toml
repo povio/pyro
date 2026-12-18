@@ -17,7 +17,7 @@ parley = { version = "0.12", default-features = false, features = ["system", "by
 peniko = "0.6.0"
 png = "0.18"
 skrifa = "0.44"
-vello_cpu = { version = "0.3.0", default-features = false, features = ["std", "text", "u8_pipeline", "multithreading"] }
+vello_cpu = { version = "0.3.0", default-features = false, features = ["std", "text", "u8_pipeline", "multithreading", "png"] }
 
 [lints]
 workspace = true
