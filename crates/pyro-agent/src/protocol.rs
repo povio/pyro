@@ -190,6 +190,10 @@ struct WireCommandResponse<'a> {
     errors: &'a Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     modal: Option<&'a str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    fence: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: &'a Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -328,6 +332,8 @@ impl CommandResponse {
             events: &self.events,
             errors: &self.errors,
             modal: self.modal.as_deref(),
+            fence: self.fence,
+            warnings: &self.warnings,
         };
         serde_json::to_writer(out, &wire)
     }
