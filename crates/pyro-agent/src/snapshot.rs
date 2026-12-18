@@ -632,7 +632,6 @@ fn extract_interactive_value(role: &str, children: &[Value]) -> Option<String> {
     }
 }
 
->>>>>>> 30553b6d6 (session-core: fix #576, #577, #578, #579, #580)
 fn push_quoted(out: &mut String, s: &str) {
     out.push('"');
     let bytes = s.as_bytes();

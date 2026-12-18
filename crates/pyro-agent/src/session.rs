@@ -408,7 +408,6 @@ impl AgentSession {
                 ctx_params["proxyBypassList"] = Value::String(bypass.clone());
             }
         }
-        let has_proxy = session.init.proxy.is_some();
         let (_, ctx_res) = tokio::join!(
             session
                 .cdp
