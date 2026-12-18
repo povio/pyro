@@ -626,6 +626,9 @@ impl DocumentMutator<'_> {
             }
         }
 
+        let paint_only_value_edit = name.local == local_name!("value")
+            && is_paint_only_text_input_value_edit(&self.doc.nodes[node_id], value);
+
         let node = &mut self.doc.nodes[node_id];
 
         let NodeData::Element(ref mut element) = node.data else {
@@ -715,13 +718,23 @@ impl DocumentMutator<'_> {
         }
 
         if *attr == local_name!("value") {
-            if let Some(input_data) = element.text_input_data_mut() {
-                // Update text input value
-                input_data.set_text(
-                    &mut self.doc.font_ctx.lock().unwrap(),
-                    &mut self.doc.layout_ctx,
-                    value,
-                );
+            if paint_only_value_edit {
+                let changed = element
+                    .text_input_data_mut()
+                    .is_some_and(|input_data| input_data.set_text_deferred(value));
+                if changed {
+                    self.doc.dirty_text_inputs.insert(node_id);
+                }
+            } else {
+                if let Some(input_data) = element.text_input_data_mut() {
+                    input_data.set_text(
+                        &mut self.doc.font_ctx.lock().unwrap(),
+                        &mut self.doc.layout_ctx,
+                        value,
+                    );
+                    input_data.layout_dirty = false;
+                }
+                self.doc.dirty_text_inputs.remove(&node_id);
             }
             return;
         }

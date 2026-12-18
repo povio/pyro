@@ -2449,6 +2449,7 @@ impl LayoutPassState<'_> {
                             input.editor.set_width(Some(content_width * scale));
                             let mut font_ctx = doc.font_ctx.lock().unwrap();
                             input.editor.refresh_layout(&mut font_ctx, &mut doc.layout_ctx);
+                            input.layout_dirty = false;
                             // pyro: its value shown in its `text-transform` (WPT css-text
                             // `text-transform-upperlower-108`).
                             let display = style.as_deref().and_then(|style| {

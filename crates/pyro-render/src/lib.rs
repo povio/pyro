@@ -1649,6 +1649,7 @@ fn render_svg_document_scene(
     base.resolve(0.0);
     // SVG images drawn onto a canvas must never paint `:visited` link styles.
     let _unvisited = blitz_dom::node::UnvisitedPaint::enter();
+    base.flush_text_input_layouts();
     blitz_paint::paint_scene_recording_text(scene, &mut base, 1.0, vp_w, vp_h, 0, 0, true);
     true
 }
@@ -3316,6 +3317,7 @@ impl Renderer {
                 blitz_paint::with_glyph_grid(transform, subpixel, || {
                     crate::color_profile::with_document_color_profiles(doc, |doc| {
                         transition_frame::apply_transitions(doc, &mut transitions, &mut timings.transition_live_recordings, threshold);
+                        doc.flush_text_input_layouts();
                         blitz_paint::paint_scene_for_device(&mut scene, doc, dpr, extent_w, extent_h, 0, 0, transform);
                     });
                 });
@@ -3353,6 +3355,7 @@ impl Renderer {
                 blitz_paint::with_glyph_grid(transform, subpixel, || {
                     crate::color_profile::with_document_color_profiles(doc, |doc| {
                         transition_frame::apply_transitions(doc, &mut transitions, &mut timings.transition_live_recordings, threshold);
+                        doc.flush_text_input_layouts();
                         if transitions.is_empty() {
                             blitz_paint::paint_scene_for_device_clipped(
                                 &mut xform_scene, doc, dpr, extent_w, extent_h, 0, 0, transform, clip_rect,
@@ -7079,6 +7082,7 @@ impl Renderer {
             anyrender_svg::with_text_threshold(threshold, || {
                 blitz_paint::with_glyph_grid(transform, subpixel, || {
                     crate::color_profile::with_document_color_profiles(&mut m.doc, |doc| {
+                        doc.flush_text_input_layouts();
                         blitz_paint::paint_scene_for_device_clipped(
                             &mut xform_scene, doc, dpr, w, h, 0, 0, transform, paint_clip,
                         );
@@ -7298,6 +7302,7 @@ impl Renderer {
                     anyrender_svg::with_text_threshold(threshold, || {
                         blitz_paint::with_glyph_grid(transform, subpixel, || {
                             crate::color_profile::with_document_color_profiles(&mut m.doc, |doc| {
+                                doc.flush_text_input_layouts();
                                 blitz_paint::paint_scene_for_device_clipped(
                                     &mut xform_scene, doc, dpr, w, h, 0, 0, transform, paint_clip,
                                 );
@@ -7489,6 +7494,7 @@ impl Renderer {
             anyrender_svg::with_text_threshold(threshold, || {
                 blitz_paint::with_glyph_grid(transform, subpixel, || {
                     crate::color_profile::with_document_color_profiles(doc, |doc| {
+                        doc.flush_text_input_layouts();
                         blitz_paint::paint_scene_for_device(&mut scene, doc, dpr, extent_w, extent_h, 0, 0, transform);
                     });
                 });
@@ -7516,6 +7522,7 @@ impl Renderer {
             anyrender_svg::with_text_threshold(threshold, || {
                 blitz_paint::with_glyph_grid(transform, subpixel, || {
                     crate::color_profile::with_document_color_profiles(doc, |doc| {
+                        doc.flush_text_input_layouts();
                         blitz_paint::paint_scene_for_device_clipped(
                             &mut xform_scene, doc, dpr, extent_w, extent_h, 0, 0, transform, clip_rect,
                         );
@@ -8106,6 +8113,7 @@ impl Renderer {
                     anyrender_svg::with_text_threshold(threshold, || {
                         blitz_paint::with_glyph_grid(transform, subpixel, || {
                             crate::color_profile::with_document_color_profiles(doc, |doc| {
+                                doc.flush_text_input_layouts();
                                 blitz_paint::paint_scene_for_device_clipped(
                                     &mut xform_scene, doc, dpr, w, h, 0, 0, transform, paint_clip,
                                 );
@@ -8167,6 +8175,7 @@ impl Renderer {
         anyrender_svg::with_text_threshold(threshold, || {
             blitz_paint::with_glyph_grid(Affine::IDENTITY, subpixel, || {
                 crate::color_profile::with_document_color_profiles(doc, |doc| {
+                    doc.flush_text_input_layouts();
                     blitz_paint::paint_scene_for_device(&mut scene, doc, dpr, w, h, 0, 0, Affine::IDENTITY);
                 });
             });
@@ -8565,6 +8574,7 @@ fn paint_document_with_saved(
     let mut scene = Scene::new();
     let (w, h) = (extent_w.ceil() as u32, extent_h.ceil() as u32);
     let runs = crate::color_profile::with_document_color_profiles(doc, |doc| {
+        doc.flush_text_input_layouts();
         blitz_paint::paint_scene_recording_text(&mut scene, doc, dpr, w, h, 0, 0, opts.print_background)
     });
     timings.scene = t.elapsed();
@@ -8811,6 +8821,7 @@ fn paint_paper(
     let mut scene = Scene::new();
     let (w, h) = (extent_w.ceil() as u32, extent_h.ceil() as u32);
     let runs = crate::color_profile::with_document_color_profiles(doc, |doc| {
+        doc.flush_text_input_layouts();
         blitz_paint::paint_scene_recording_text(&mut scene, doc, dpr, w, h, 0, 0, opts.print_background)
     });
     let mut extras = pdf_extras(doc, &runs, dpr, opts.tagged);

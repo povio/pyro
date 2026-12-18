@@ -1153,6 +1153,7 @@ impl BaseDocument {
                 input.editor.set_scale(scale);
                 let mut font_ctx = font_ctx.lock().unwrap();
                 input.editor.refresh_layout(&mut font_ctx, layout_ctx);
+                input.layout_dirty = false;
                 // pyro: the placeholder is shaped again too (a textarea's is broken into
                 // lines again by the relayout).
                 if let Some(placeholder) = input.placeholder.as_deref_mut() {

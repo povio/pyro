@@ -982,6 +982,8 @@ pub struct BaseDocument {
     pub(crate) has_run_in_styles: bool,
     /// pyro: sticky flag set once any inline root has non-empty ruby annotations (`il.annotations`).
     pub(crate) has_ruby_annotations: bool,
+    /// pyro: text input nodes whose `editor` text was updated without shaping yet.
+    pub(crate) dirty_text_inputs: style::FxHashSet<NodeId>,
 
     // Tracks in-flight "critical" resources (e.g. stylesheets linked from the `<head>`),
     // keyed by request id
@@ -1369,6 +1371,7 @@ impl BaseDocument {
             image_owners_version: 0,
             text_content_version: 0,
             pending_fonts_version: None,
+            dirty_text_inputs: Default::default(),
         };
 
         // Initialise document with root Document node
@@ -3409,6 +3412,22 @@ impl BaseDocument {
     #[inline]
     pub(crate) fn bump_text_content_version(&mut self) {
         self.text_content_version = self.text_content_version.wrapping_add(1);
+    }
+
+    /// pyro: shapes any text input editors whose `value` was updated lazily.
+    pub fn flush_text_input_layouts(&mut self) {
+        if self.dirty_text_inputs.is_empty() {
+            return;
+        }
+        let dirty = std::mem::take(&mut self.dirty_text_inputs);
+        let mut font_ctx = self.font_ctx.lock().unwrap();
+        for node_id in dirty {
+            if let Some(node) = self.nodes.get_mut(node_id)
+                && let Some(input) = node.data.downcast_element_mut().and_then(|el| el.text_input_data_mut())
+            {
+                input.ensure_layout(&mut font_ctx, &mut self.layout_ctx);
+            }
+        }
     }
 
     pub fn start_pending_fonts(&mut self) {
