@@ -82,7 +82,7 @@ macro_rules! nist_group {
     ($m:ident, $c:ident, $scalar:expr, $element:expr) => {
         mod $m {
             use super::{operation_error, JsResult, Zeroizing};
-            use $c::elliptic_curve::sec1::ToEncodedPoint;
+            use $c::elliptic_curve::sec1::ToSec1Point;
             use $c::SecretKey;
             #[cfg(test)]
             use $c::PublicKey;
@@ -101,7 +101,7 @@ macro_rules! nist_group {
             /// The uncompressed SEC1 point `scalar * g`.
             pub(super) fn base(scalar: &[u8]) -> JsResult<Vec<u8>> {
                 let key = SecretKey::from_slice(scalar).map_err(|_| operation_error("Invalid scalar"))?;
-                Ok(key.public_key().to_encoded_point(false).as_bytes().to_vec())
+                Ok(key.public_key().to_sec1_point(false).as_bytes().to_vec())
             }
 
             /// ElementToSharedSecret(Exp(element, scalar)): the x coordinate of the product.

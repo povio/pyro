@@ -8,10 +8,10 @@
 //! assertion signatures that verify with the credential public key.
 
 use base64::Engine as _;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use p256::ecdsa::signature::hazmat::PrehashSigner;
 use p256::ecdsa::{Signature, SigningKey};
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey};
 use p256::SecretKey;
 use serde_json::{json, Value};
@@ -57,7 +57,7 @@ fn sha256(data: &[u8]) -> Vec<u8> {
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC takes keys of any length");
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC takes keys of any length");
     mac.update(data);
     mac.finalize().into_bytes().to_vec()
 }
@@ -98,7 +98,7 @@ fn sign_es256(pkcs8: &[u8], message: &[u8]) -> Option<Vec<u8>> {
 /// The uncompressed public point (x, y) of a PKCS #8 P-256 private key.
 fn public_point(pkcs8: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let secret = SecretKey::from_pkcs8_der(pkcs8).ok()?;
-    let point = secret.public_key().to_encoded_point(false);
+    let point = secret.public_key().to_sec1_point(false);
     Some((point.x()?.to_vec(), point.y()?.to_vec()))
 }
 
@@ -689,7 +689,7 @@ impl Authenticator {
     fn make(&mut self, req: &Value, rp_id: &str, resident_key: &str, user_verified: bool) -> Value {
         let ctap2 = self.protocol.ctap2();
         let discoverable = ctap2 && self.has_resident_key && resident_key != "discouraged";
-        let secret_key = SecretKey::random(&mut rand_core::OsRng);
+        let secret_key = pyro_webapi_crypto::random_p256_secret();
         let Ok(pkcs8) = secret_key.to_pkcs8_der().map(|d| d.as_bytes().to_vec()) else {
             return error("UnknownError", "The authenticator could not generate a key.");
         };

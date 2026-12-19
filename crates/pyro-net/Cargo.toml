@@ -37,9 +37,9 @@ urlpattern = "0.6.0"
 # `Content-Encoding: zstd` (src/zstd.rs): a pure-Rust decoder, no C build.
 ruzstd = "0.9.1"
 # Sec-WebSocket-Accept.
-sha1 = "0.10"
+sha1 = "0.11"
 # CSP hash-sources (src/csp.rs).
-sha2 = "0.10"
+sha2 = "0.11"
 # WebTransport (src/webtransport.rs): QUIC on the net thread's tokio runtime, with the rustls and ring already linked
 # for https (no aws-lc, no platform verifier). HTTP/3 framing is our own (src/h3wt.rs).
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }

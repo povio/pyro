@@ -1329,13 +1329,13 @@ pub(super) fn import_spki(name: &str, der: &[u8]) -> JsResult<Vec<u8>> {
 /// `ML-KEM-*-PrivateKey ::= CHOICE { seed [0] OCTET STRING (SIZE (64)), expandedKey OCTET STRING,
 /// both SEQUENCE { seed, expandedKey } }`.
 pub(super) fn import_pkcs8(name: &str, der_bytes: &[u8]) -> JsResult<Zeroizing<Vec<u8>>> {
-    let info = p256::pkcs8::PrivateKeyInfo::from_der(der_bytes).map_err(|_| data_error("Invalid PKCS #8 key data"))?;
+    let info = p256::pkcs8::PrivateKeyInfoRef::from_der(der_bytes).map_err(|_| data_error("Invalid PKCS #8 key data"))?;
     if info.algorithm.oid != oid(name)? || info.algorithm.parameters.is_some() {
         return Err(data_error(format!("The key is not an {name} key")));
     }
     let bad = || data_error("Invalid ML-KEM private key");
     let expanded = params(name)?.expanded;
-    let (tag, body, rest) = element(info.private_key).ok_or_else(bad)?;
+    let (tag, body, rest) = element(info.private_key.as_bytes()).ok_or_else(bad)?;
     if !rest.is_empty() {
         return Err(bad());
     }

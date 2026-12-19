@@ -35,13 +35,13 @@ pub(super) const MAX_BITS: u32 = 16384;
 const MAX_EXPONENT_BITS: u32 = 33;
 
 /// Buffered OS CSPRNG as a rand_core 0.10 RNG (avoids per-word `getrandom` syscalls during primegen/blinding).
-struct OsRng {
+pub(crate) struct OsRng {
     buf: [u8; 256],
     pos: usize,
 }
 
 impl OsRng {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { buf: [0u8; 256], pos: 256 }
     }
 
@@ -264,7 +264,7 @@ impl PublicKey {
         if spki.algorithm.oid != pkcs1::ALGORITHM_OID || spki.algorithm.parameters_any().ok() != Some(Null.into()) {
             return Err(invalid());
         }
-        let key = pkcs1::RsaPublicKey::from_der(spki.subject_public_key.as_bytes().ok_or_else(invalid)?)
+        let key = pkcs1::RsaPublicKeyRef::from_der(spki.subject_public_key.as_bytes().ok_or_else(invalid)?)
             .map_err(|_| invalid())?;
         PublicKey::from_components(key.modulus.as_bytes(), key.public_exponent.as_bytes())
     }
@@ -694,11 +694,11 @@ impl PrivateKey {
     /// parameters around a two-prime PKCS #1 RSAPrivateKey.
     pub(super) fn from_pkcs8(der: &[u8]) -> JsResult<PrivateKey> {
         let invalid = || data_error("Invalid RSA private key");
-        let info = pkcs8::PrivateKeyInfo::from_der(der).map_err(|_| invalid())?;
+        let info = pkcs8::PrivateKeyInfoRef::from_der(der).map_err(|_| invalid())?;
         if info.algorithm.oid != pkcs1::ALGORITHM_OID || info.algorithm.parameters_any().ok() != Some(Null.into()) {
             return Err(invalid());
         }
-        let key = pkcs1::RsaPrivateKey::from_der(info.private_key).map_err(|_| invalid())?;
+        let key = pkcs1::RsaPrivateKeyRef::from_der(info.private_key.as_bytes()).map_err(|_| invalid())?;
         if key.other_prime_infos.is_some() {
             return Err(data_error("Multi-prime RSA keys are not supported"));
         }
@@ -735,7 +735,8 @@ impl PrivateKey {
             other_prime_infos: None,
         };
         let mut key = key.to_der().map_err(|_| fail())?;
-        let info = pkcs8::PrivateKeyInfo::new(pkcs1::ALGORITHM_ID, &key).to_der().map_err(|_| fail());
+        let pk_octet = pkcs8::der::asn1::OctetStringRef::new(&key).map_err(|_| fail())?;
+        let info = pkcs8::PrivateKeyInfoRef::new(pkcs1::ALGORITHM_ID, pk_octet).to_der().map_err(|_| fail());
         key.zeroize();
         info
     }

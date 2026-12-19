@@ -14,7 +14,7 @@
 //! Errors carry the Web Crypto exception names: DataError for key data that
 //! does not parse, OperationError for a failed operation.
 
-use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use base64::Engine as _;
 use ghash::universal_hash::UniversalHash;
 use pyro_js::{JsError, JsResult, Object, Scope, Value};
@@ -23,6 +23,11 @@ use crypto_bigint::zeroize::{Zeroize, Zeroizing};
 use std::rc::Rc;
 
 pub mod dbsc;
+
+/// Generates a random P-256 secret key from the OS CSPRNG.
+pub fn random_p256_secret() -> p256::SecretKey {
+    p256::SecretKey::random(&mut rand_core::UnwrapErr(rsa::OsRng::new()))
+}
 #[cfg(target_arch = "aarch64")]
 mod aes_armv8;
 mod argon2;
@@ -961,9 +966,9 @@ macro_rules! nist_curve {
             use pyro_js::{JsError, JsResult};
             use $c::ecdsa::signature::hazmat::{PrehashSigner, PrehashVerifier};
             use $c::ecdsa::{Signature, SigningKey, VerifyingKey};
-            use $c::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
+            use $c::elliptic_curve::sec1::{FromSec1Point, ToSec1Point};
             use $c::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey};
-            use $c::{AffinePoint, EncodedPoint, FieldBytes, PublicKey, SecretKey};
+            use $c::{AffinePoint, FieldBytes, PublicKey, Sec1Point, SecretKey};
 
             pub(super) const FIELD: usize = std::mem::size_of::<FieldBytes>();
 
@@ -992,8 +997,8 @@ macro_rules! nist_curve {
                 if x.len() != FIELD || y.len() != FIELD {
                     return Err(data_error("The JWK x and y members have the wrong length for the curve"));
                 }
-                let point = EncodedPoint::from_affine_coordinates(FieldBytes::from_slice(x), FieldBytes::from_slice(y), false);
-                Option::<AffinePoint>::from(AffinePoint::from_encoded_point(&point))
+                let point = Sec1Point::from_affine_coordinates(FieldBytes::from_slice(x), FieldBytes::from_slice(y), false);
+                Option::<AffinePoint>::from(AffinePoint::from_sec1_point(&point))
                     .and_then(|p| PublicKey::from_affine(p).ok())
                     .ok_or_else(|| data_error("The JWK point is not on the curve"))
             }
@@ -1011,10 +1016,10 @@ macro_rules! nist_curve {
                 pkcs8(&key)
             }
             pub(super) fn raw(spki: &[u8]) -> JsResult<Vec<u8>> {
-                Ok(public(spki)?.to_encoded_point(false).as_bytes().to_vec())
+                Ok(public(spki)?.to_sec1_point(false).as_bytes().to_vec())
             }
             fn xy(key: &PublicKey) -> (Vec<u8>, Vec<u8>) {
-                let point = key.to_encoded_point(false);
+                let point = key.to_sec1_point(false);
                 (point.x().expect("affine").to_vec(), point.y().expect("uncompressed").to_vec())
             }
             pub(super) fn jwk_public(spki: &[u8]) -> JsResult<(Vec<u8>, Vec<u8>)> {
@@ -1058,7 +1063,7 @@ macro_rules! nist_curve {
                         }
                     }
                 }
-                let key = SecretKey::random(&mut rand_core::OsRng);
+                let key = SecretKey::random(&mut rand_core::UnwrapErr(crate::rsa::OsRng::new()));
                 Ok((pkcs8(&key)?, spki(&key.public_key())?))
             }
             pub(super) fn parse_signing(der: &[u8]) -> JsResult<SigningKey> {
@@ -1067,12 +1072,12 @@ macro_rules! nist_curve {
             #[allow(dead_code)]
             pub(super) fn raw_private_and_public(der: &[u8]) -> JsResult<(Zeroizing<Vec<u8>>, Vec<u8>)> {
                 let sk = secret(der)?;
-                let pub_bytes = sk.public_key().to_encoded_point(false).as_bytes().to_vec();
+                let pub_bytes = sk.public_key().to_sec1_point(false).as_bytes().to_vec();
                 Ok((Zeroizing::new(sk.to_bytes().to_vec()), pub_bytes))
             }
             #[allow(dead_code)]
             pub(super) fn raw_public_uncompressed(spki: &[u8]) -> JsResult<Vec<u8>> {
-                Ok(public(spki)?.to_encoded_point(false).as_bytes().to_vec())
+                Ok(public(spki)?.to_sec1_point(false).as_bytes().to_vec())
             }
             pub(super) fn sign_cached(key: &SigningKey, prehash: &[u8]) -> JsResult<Vec<u8>> {
                 let signature: Signature =
@@ -1080,7 +1085,7 @@ macro_rules! nist_curve {
                 Ok(signature.to_bytes().to_vec())
             }
             pub(super) fn parse_verifying(spki: &[u8]) -> JsResult<VerifyingKey> {
-                VerifyingKey::from_sec1_bytes(public(spki)?.to_encoded_point(false).as_bytes())
+                VerifyingKey::from_sec1_bytes(public(spki)?.to_sec1_point(false).as_bytes())
                     .map_err(|_| data_error("Invalid EC public key"))
             }
             pub(super) fn verify_cached(key: &VerifyingKey, prehash: &[u8], signature: &[u8]) -> bool {
@@ -1206,12 +1211,12 @@ fn okp_pkcs8(kind: &str, private: &[u8]) -> Vec<u8> {
 }
 
 fn okp_import_pkcs8(kind: &str, der: &[u8]) -> JsResult<Vec<u8>> {
-    let info = p256::pkcs8::PrivateKeyInfo::from_der(der).map_err(|_| data_error("Invalid PKCS #8 key data"))?;
+    let info = p256::pkcs8::PrivateKeyInfoRef::from_der(der).map_err(|_| data_error("Invalid PKCS #8 key data"))?;
     if info.algorithm.oid != okp_oid(kind) || info.algorithm.parameters.is_some() {
         return Err(data_error(format!("The key is not an {kind} key")));
     }
     // CurvePrivateKey ::= OCTET STRING
-    let key = p256::pkcs8::der::asn1::OctetStringRef::from_der(info.private_key)
+    let key = <&p256::pkcs8::der::asn1::OctetStringRef>::from_der(info.private_key.as_bytes())
         .map_err(|_| data_error("Invalid PKCS #8 key data"))?;
     let key = key.as_bytes();
     if key.len() != okp_len(kind) {
