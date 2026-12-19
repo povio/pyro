@@ -41,8 +41,8 @@ pub(crate) fn fetch_text(fetcher: &Arc<dyn Fetcher>, address: &str, timeout: Dur
 }
 
 fn parse_xml_or_html_resource(source: &str) -> Result<(roxmltree::Document<'_>, usize), roxmltree::Error> {
-    let opts = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
-    match roxmltree::Document::parse_with_options(source, opts) {
+    let opts = || roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
+    match roxmltree::Document::parse_with_options(source, opts()) {
         Ok(doc) => Ok((doc, 0)),
         Err(err) => {
             let trimmed = source.trim_start();
@@ -50,7 +50,7 @@ fn parse_xml_or_html_resource(source: &str) -> Result<(roxmltree::Document<'_>, 
             if trimmed.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("<!DOCTYPE")) {
                 if let Some(end) = trimmed.find('>') {
                     let skip = offset + end + 1;
-                    if let Ok(doc) = roxmltree::Document::parse_with_options(&source[skip..], opts) {
+                    if let Ok(doc) = roxmltree::Document::parse_with_options(&source[skip..], opts()) {
                         return Ok((doc, skip));
                     }
                 }

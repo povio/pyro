@@ -8,7 +8,7 @@
 
 use p256::ecdsa::signature::hazmat::PrehashSigner;
 use p256::ecdsa::{Signature, SigningKey};
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::SecretKey;
 use pyro_js::{ClassDef, JsClass, JsError, JsResult, Object, Scope, Value};
 use sha2::{Digest, Sha256};
@@ -90,8 +90,8 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     // have replaced.
     // p256Generate(): [private key material, "<uncompressed public point hex>"].
     let generate = s.function("p256Generate", |s, _, _| {
-        let key = SecretKey::random(&mut rand_core::OsRng);
-        let public = key.public_key().to_encoded_point(false);
+        let key = pyro_webapi_crypto::random_p256_secret();
+        let public = key.public_key().to_sec1_point(false);
         let secret = key.to_bytes();
         Ok(s.array(&[crate::crypto_subtle::key_handle(s, secret.to_vec())?, s.string(&to_hex(public.as_bytes()))])?.value())
     })?;

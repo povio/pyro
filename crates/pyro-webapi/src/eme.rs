@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use pyro_dom::NodeId;
 use pyro_js::{ClassDef, JsClass, JsError, JsResult, Object, Scope, Value};
 use pyro_media::cenc::BlockCipher;

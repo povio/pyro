@@ -1887,13 +1887,13 @@ pub(super) fn import_spki(name: &str, der_bytes: &[u8]) -> JsResult<Vec<u8>> {
 /// both SEQUENCE { seed, expandedKey } }` (RFC 9881). Only the seed forms import: `expandedKey`
 /// alone is a NotSupportedError, and `both` is accepted once its expanded key matches the seed.
 pub(super) fn import_pkcs8(name: &str, der_bytes: &[u8]) -> JsResult<Zeroizing<Vec<u8>>> {
-    let info = p256::pkcs8::PrivateKeyInfo::from_der(der_bytes).map_err(|_| data_error("Invalid PKCS #8 key data"))?;
+    let info = p256::pkcs8::PrivateKeyInfoRef::from_der(der_bytes).map_err(|_| data_error("Invalid PKCS #8 key data"))?;
     if info.algorithm.oid != oid(name)? || info.algorithm.parameters.is_some() {
         return Err(data_error(format!("The key is not an {name} key")));
     }
     let bad = || data_error("Invalid ML-DSA private key");
     let p = params(name)?;
-    let (tag, body, rest) = element(info.private_key).ok_or_else(bad)?;
+    let (tag, body, rest) = element(info.private_key.as_bytes()).ok_or_else(bad)?;
     if !rest.is_empty() {
         return Err(bad());
     }

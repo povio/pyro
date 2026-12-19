@@ -1889,7 +1889,7 @@ impl AgentSession {
             } else {
                 annotate_png(&bytes, &boxes)?
             };
-            let sha = format!("{:x}", Sha256::digest(&png));
+            let sha = to_hex(&Sha256::digest(&png));
             std::fs::write(&out_path, &png)
                 .map_err(|e| format!("write '{}': {e}", out_path.display()))?;
             (png.len(), sha)
@@ -1908,12 +1908,23 @@ impl AgentSession {
                 }
             };
             if direct_path.is_some() && shot.data.is_empty() {
+                use std::io::Read as _;
                 let mut f = std::fs::File::open(&out_path)
                     .map_err(|e| format!("read '{}': {e}", out_path.display()))?;
                 let mut hasher = Sha256::new();
-                let n = std::io::copy(&mut f, &mut hasher)
-                    .map_err(|e| format!("hash '{}': {e}", out_path.display()))? as usize;
-                let sha = format!("{:x}", hasher.finalize());
+                let mut buf = [0u8; 8192];
+                let mut n = 0usize;
+                loop {
+                    let read = f
+                        .read(&mut buf)
+                        .map_err(|e| format!("hash '{}': {e}", out_path.display()))?;
+                    if read == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..read]);
+                    n += read;
+                }
+                let sha = to_hex(&hasher.finalize());
                 (n, sha)
             } else {
                 if shot.data.is_empty() {
@@ -2004,7 +2015,7 @@ impl AgentSession {
                     }
                     bytes = annotate_png(&bytes, &boxes)?;
                 }
-                let sha = format!("{:x}", Sha256::digest(&bytes));
+                let sha = to_hex(&Sha256::digest(&bytes));
                 std::fs::write(&out_path, &bytes)
                     .map_err(|e| format!("write '{}': {e}", out_path.display()))?;
                 (bytes.len(), sha)
@@ -3083,6 +3094,16 @@ fn matches_status_filter(item: &NetworkItem, filter: &str) -> bool {
             _ => low.parse::<u64>().ok().is_some_and(|code| item.status == Some(code)),
         }
     })
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 fn matches_type_filter(item: &NetworkItem, filter: &str) -> bool {

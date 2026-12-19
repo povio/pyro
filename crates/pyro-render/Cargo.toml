@@ -17,7 +17,7 @@ gpu = ["dep:anyrender_vello"]
 [dependencies]
 pyro-raster = { path = "../pyro-raster" }
 data-url = "0.3"
-roxmltree = "0.20"
+roxmltree = "0.21"
 app_units = "0.7"
 rustc-hash = "2"
 style = { package = "stylo", version = "0.24.0" }
@@ -66,7 +66,7 @@ libc = "0.2"
 base64 = "0.23.1"
 pyro-raster = { path = "../pyro-raster", features = ["test-budgets"] }
 # Inflates PDF streams in the PDF tests.
-miniz_oxide = "0.8"
+miniz_oxide = "0.9"
 # ICC profiles for the tagged image tests (the image crate's colour management library).
 moxcms = "0.8"
 
