@@ -123,16 +123,16 @@
     "shortSha": "967dabade",
     "date": "2026-12-18T16:11:59+01:00",
     "subject": "fix: resolve issues #573–#588 (CLI, daemon, proxy, settling, rendering, npm, docs) (#589)",
-    "host": "Ubuntu 24.04.5 LTS x64 (4 CPUs, AMD EPYC 9V74 80-Core Processor)",
-    "event": "push",
-    "runId": "50323700750",
+    "host": "Ubuntu 24.04.5 LTS x64 (4 CPUs, Intel(R) Xeon(R) 6975P-C)",
+    "event": "schedule",
+    "runId": "50441051866",
     "keyMetrics": {
-      "dom2k": 9.8751,
-      "targetLifecycle": 0.7622,
-      "pwFlow": 28.2411,
-      "getByRole": 0.07,
-      "mutate2k": 1.82,
-      "pdfAvoid": 3.5985
+      "dom2k": 7.9707,
+      "targetLifecycle": 0.5634,
+      "pwFlow": 21.2096,
+      "getByRole": 0.06,
+      "mutate2k": 1.51,
+      "pdfAvoid": 3.7364
     }
   }
 ]
