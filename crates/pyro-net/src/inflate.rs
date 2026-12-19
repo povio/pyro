@@ -7,9 +7,8 @@
 //! `CompressionStream`) and change their output bytes. Inflated output is
 //! the same for any correct inflater, and the accept/reject decisions follow
 //! flate2's write decoders, which this replaces (checked against them in the
-//! tests): a truncated zlib or raw deflate stream ends the body with what it
-//! decoded, a truncated gzip member fails its trailer check, and bytes after
-//! the end of the stream fail. One difference, toward Chromium (which
+//! tests): a truncated gzip, zlib, or raw deflate stream fails its end check,
+//! and bytes after the end of the stream fail. One difference, toward Chromium (which
 //! inflates with zlib): a back-reference to before the start of the output
 //! ("invalid distance too far back") is an error, where miniz_oxide
 //! inflated it as zeros.
@@ -94,11 +93,14 @@ impl Inflater {
 
     /// The decoded output, once the body ended.
     pub(crate) fn finish(self) -> io::Result<Vec<u8>> {
-        if self.format == Format::Gzip && !self.ended {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "corrupt gzip stream does not have a matching checksum",
-            ));
+        if !self.ended {
+            return match self.format {
+                Format::Gzip => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "corrupt gzip stream does not have a matching checksum",
+                )),
+                Format::Zlib | Format::Raw => Err(corrupt_deflate()),
+            };
         }
         Ok(self.out)
     }
